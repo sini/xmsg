@@ -718,6 +718,14 @@ with the socket unavailable makes the command fail without changing the store.
 
 The shared federation dial resolver preserves static-address priority and existing operation-specific hub fallback. `check-peers` rejects source-dependent address omission when no source is available; malformed address values are rejected. Doctor uses the same authenticated direct-dial path under its existing shorter budget and never reports a hub certificate as the target leaf. See [peer discovery](/concepts/discovery/) for core-only build limits.
 
+Planned tailnet discovery uses `xmsg check-peers` to validate the
+per-node `discovery.tailnet` settings. `xmsg doctor` and `xmsg doctor --json`
+report the `discovery.tailnet` check from local health. Any reported
+daemon version is informational. Configured source failures and
+candidate truncation warn while the rest of the daemon keeps serving.
+See the [planned settings](/concepts/discovery/#planned-tailnet-discovery)
+and [diagnostic states](/operations/troubleshooting/#planned-tailnet-diagnostics).
+
 ## Locating a session
 
 <Status id="session-locator.cli" />

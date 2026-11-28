@@ -84,6 +84,15 @@ impl Fixture {
 
     /// Adds address-less pinned entries `(nickname, pin)` beside the CA entries.
     fn with_pins(ca: &Ca, entries: &[(&str, Option<String>)], pins: &[(&str, &str)]) -> Self {
+        Self::with_discovery(ca, entries, pins, Value::Null)
+    }
+
+    fn with_discovery(
+        ca: &Ca,
+        entries: &[(&str, Option<String>)],
+        pins: &[(&str, &str)],
+        discovery: Value,
+    ) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let root = tempfile::tempdir().unwrap();
         let ca_file = root.path().join("ca.pem");
@@ -106,7 +115,9 @@ impl Fixture {
         for (name, pin) in pins {
             peers.insert((*name).into(), json!({"pin":pin,"allow":["send"]}));
         }
-        let peers = PeersMap::load_from_json(&json!({"peers":peers}).to_string()).unwrap();
+        let peers =
+            PeersMap::load_from_json(&json!({"peers":peers, "discovery":discovery}).to_string())
+                .unwrap();
         let connection = rusqlite::Connection::open_in_memory().unwrap();
         crate::storage::init_db(&connection).unwrap();
         let fs = Arc::new(FedState {
@@ -147,10 +158,15 @@ impl Fixture {
     }
 
     fn inject(&self, server: &Server, hint: &str) -> Candidate {
+        self.inject_source(server, hint, Source::Mdns)
+    }
+
+    fn inject_source(&self, server: &Server, hint: &str, source: Source) -> Candidate {
         let now = Instant::now();
         let candidate = Candidate {
             addr: server.address,
-            source: Source::Mdns,
+            source,
+            insertion_gen: u64::from(source == Source::Tailnet),
             hint: Some(hint.into()),
             root_fp: None,
             seen_at: now,
@@ -974,6 +990,7 @@ async fn x6_surface_send(discovery_succeeds: bool, post_fails: bool) {
         .inject_for_test(Candidate {
             addr: target.address,
             source: Source::Mdns,
+            insertion_gen: 0,
             hint: Some(uri(N)),
             root_fp: None,
             seen_at: now,
@@ -1215,6 +1232,7 @@ async fn discovery_adapter_static_and_candidate_client_hello_omit_sni() {
                 .inject_for_test(Candidate {
                     addr,
                     source: Source::Mdns,
+                    insertion_gen: 0,
                     hint: None,
                     root_fp: None,
                     seen_at: now,
@@ -1278,6 +1296,7 @@ fn stale_metadata_read_cannot_prune_new_generation_presence() {
     let candidate = Candidate {
         addr: "192.0.2.1:7788".parse().unwrap(),
         source: Source::Mdns,
+        insertion_gen: 0,
         hint: None,
         root_fp: None,
         seen_at: now,
@@ -1369,4 +1388,595 @@ async fn pin_rule_dials_only_the_candidate_whose_spki_matches_past_a_decoy() {
         .fs
         .discovery
         .is_negative(decoy.address, "laptop", &policy, Instant::now()));
+}
+
+fn tailnet_only(port: u16) -> Value {
+    json!({"tailnet":{
+        "enabled":true, "provider":"tailscale", "ports":[port],
+        "tailscale":{"tags":["tag:xmsg"], "prefixes":["100.64.0.0/10"]}
+    }})
+}
+
+fn visible(fixture: &Fixture, rule: &str, identity: &str) -> bool {
+    fixture
+        .fs
+        .discovery
+        .lookup(
+            identity,
+            rule,
+            &fixture.fs.current_peers(),
+            Instant::now(),
+            crate::storage::now_epoch_secs(),
+        )
+        .is_some()
+}
+
+#[tokio::test]
+async fn tailnet_only_sweep_verifies_ca_and_pin_without_sending() {
+    let ca = Ca::new();
+    let (pinned, pin) = pinned_identity();
+    for (identity, rule, identity_key, entries, pins) in [
+        (
+            ca.issue(N),
+            N,
+            uri(N),
+            vec![(N, Some(String::new()))],
+            vec![],
+        ),
+        (
+            pinned,
+            "laptop",
+            pin.clone(),
+            vec![],
+            vec![("laptop", pin.as_str())],
+        ),
+    ] {
+        let fixture = Fixture::with_discovery(&ca, &entries, &pins, tailnet_only(7788));
+        let server = Server::start(identity, &fixture.client_pin).await;
+        fixture.inject_source(&server, "opaque", Source::Tailnet);
+        let features = &fixture.fs.current_peers().discovery;
+        assert!(features.source_enabled(Source::Tailnet));
+        assert!(!features.source_enabled(Source::Mdns));
+
+        let job = spawn_sweep(&fixture.fs);
+        let reached = tokio::time::timeout(Duration::from_secs(2), async {
+            while !visible(&fixture, rule, &identity_key) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        job.abort();
+        reached.expect("tailnet-only sweep did not publish verified presence without SEND");
+        assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
+        assert_eq!(server.requests.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn tailnet_manual_grant_without_known_address_delivers_send() {
+    use crate::pairing::auth::{device_id_from_pin, Authority, Grant, ManualEvidence};
+    use crate::pairing::codec::{ExposurePolicy, PairingProfile, SpkiDeviceId};
+
+    let ca = Ca::new();
+    let (identity, pin) = pinned_identity();
+    let mut fixture = Fixture::with_discovery(&ca, &[], &[], tailnet_only(7788));
+    let own = device_id_from_pin(&fixture.client_pin).unwrap();
+    let subject = device_id_from_pin(&pin).unwrap();
+    let name = SpkiDeviceId(subject).to_device_id_string();
+    let mut policy = (*fixture.fs.current_peers()).clone();
+    policy.own_device_id = Some(own);
+    let now = crate::storage::now_epoch_secs();
+    let profile = PairingProfile::Contact;
+    policy.manual_grants.push(Grant {
+        grant_id: [11; 16],
+        issuer: own,
+        subject,
+        not_after: Some(now + 60),
+        active: true,
+        authority: Authority::Manual {
+            profile,
+            exposure: ExposurePolicy {
+                profile,
+                target_selectors: vec!["receiver".into()],
+                principal_selectors: vec!["sender".into()],
+                max_body_bytes: 64,
+                max_attachment_bytes: 0,
+                rate_burst: 1,
+                rate_per_minute: 60,
+            },
+            evidence: ManualEvidence {
+                transaction_id: [12; 32],
+                exporter: [13; 32],
+                receipt_local: vec![1],
+                receipt_remote: vec![2],
+                ceremony_created: now - 2,
+                ceremony_expires: now + 15,
+                activated_at: now - 1,
+            },
+        },
+    });
+    Arc::get_mut(&mut fixture.fs).unwrap().peers = Arc::new(policy).into();
+    assert!(crate::pairing::service::known_peer_address(&subject).is_none());
+    assert!(fixture.peer(&name).address.is_empty());
+    let server = Server::start(identity, &fixture.client_pin).await;
+    fixture.inject_source(&server, "opaque", Source::Tailnet);
+    let (wrong, _) = pinned_identity();
+    let decoy = Server::start(wrong, &fixture.client_pin).await;
+    fixture.inject_source(&decoy, "opaque", Source::Tailnet);
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 0);
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::surface::send(
+            &x6_app(&fixture),
+            &crate::surface::Sender::service("sender"),
+            &format!("receiver@{name}"),
+            "fixture",
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .expect("active manual grant did not deliver via its tailnet candidate");
+    assert_eq!(result.outcome, "queued");
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        decoy.accepted.load(Ordering::SeqCst),
+        1,
+        "wrong-key control was not probed"
+    );
+    assert_eq!(decoy.requests.load(Ordering::SeqCst), 0);
+    assert!(visible(&fixture, &name, &pin));
+
+    let peer = fixture.peer(&name);
+    let authorized = fixture.fs.current_peers();
+    for changed in ["removed", "blocked", "denied"] {
+        let mut denied = (*authorized).clone();
+        match changed {
+            "removed" => {
+                denied.manual_removed.insert([11; 16]);
+            }
+            "blocked" => {
+                denied.manual_blocked.insert(subject);
+            }
+            "denied" => denied.deny.spkis.push(pin.clone()),
+            _ => unreachable!(),
+        }
+        install_fixture_policy(&fixture, Arc::new(denied));
+        assert!(
+            matches!(
+                resolve_dial(&fixture.fs, &peer).await,
+                Err(AppError::UnknownPeer(_))
+            ),
+            "{changed} grant reached discovery"
+        );
+        assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
+        assert_eq!(decoy.accepted.load(Ordering::SeqCst), 1);
+    }
+}
+
+fn install_fixture_policy(fixture: &Fixture, policy: Arc<PeersMap>) {
+    let acceptor = crate::fed::make_tls_acceptor(
+        &[CertificateDer::from(fixture.fs.cert_der.clone())],
+        &fixture.fs.key_der,
+        policy.clone(),
+    )
+    .unwrap();
+    *fixture.fs.dynamic_tls.write().unwrap() = Some(crate::fed::DynamicTls {
+        cert_der: fixture.fs.cert_der.clone(),
+        cert_chain_der: vec![],
+        key_der: fixture.fs.key_der.clone(),
+        ca_anchors: Default::default(),
+        acceptor,
+        peers: policy,
+    });
+}
+
+fn tailnet_snapshot(ips: &[&str]) -> super::super::tailnet::TailnetSnapshot {
+    use super::super::tailnet::{TailnetPeer, TailnetSnapshot};
+    TailnetSnapshot {
+        peers: ips
+            .iter()
+            .map(|ip| TailnetPeer {
+                ips: vec![ip.parse().unwrap()],
+                online: true,
+                tags: vec!["tag:xmsg".into()],
+            })
+            .collect(),
+        listed_raw: ips.len(),
+        version: None,
+    }
+}
+
+#[tokio::test]
+async fn late_tailnet_poll_cannot_publish_under_replaced_policy() {
+    use super::super::commit_tailnet_poll;
+    let ca = Ca::new();
+    let fixture = Fixture::with_discovery(&ca, &[(N, None)], &[], tailnet_only(7788));
+    let old = fixture.fs.current_peers();
+    let config = old.discovery.tailnet.as_ref().unwrap();
+    let now = Instant::now();
+    commit_tailnet_poll(
+        &fixture.fs,
+        &old,
+        config,
+        Ok(tailnet_snapshot(&["100.64.0.1"])),
+        now,
+    );
+    {
+        let mut table = fixture.fs.discovery.candidates.write().unwrap();
+        assert_eq!(table.addresses(), ["100.64.0.1:7788".parse().unwrap()]);
+        table.clear_source(Source::Tailnet);
+    }
+
+    let mut current = (*old).clone();
+    current.discovery.tailnet = None;
+    install_fixture_policy(&fixture, Arc::new(current));
+    commit_tailnet_poll(
+        &fixture.fs,
+        &old,
+        config,
+        Ok(tailnet_snapshot(&["100.64.0.2"])),
+        now,
+    );
+    assert!(
+        fixture.fs.discovery.candidates.read().unwrap().is_empty(),
+        "late old-policy poll published a tailnet candidate"
+    );
+}
+
+#[tokio::test]
+async fn copied_tailnet_candidate_is_rechecked_before_connect() {
+    let ca = Ca::new();
+    let fixture = Fixture::with_discovery(&ca, &[(N, None)], &[], tailnet_only(7788));
+    let server = Server::start(ca.issue(N), &fixture.client_pin).await;
+    let copied = fixture.inject_source(&server, "opaque", Source::Tailnet);
+    let policy = fixture.fs.current_peers();
+    let mut newer = copied.clone();
+    newer.insertion_gen += 1;
+    fixture
+        .fs
+        .discovery
+        .candidates
+        .write()
+        .unwrap()
+        .inject_for_test(newer);
+    let result = discovered(&fixture.fs, &fixture.peer(N), &policy, copied).await;
+    assert!(
+        matches!(result, Err(AppError::PeerRejected(ref detail)) if detail.contains("candidate expired")),
+        "a copied hint with a stale insertion stamp reached connect"
+    );
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 0);
+    assert!(!visible(&fixture, N, &uri(N)));
+}
+
+struct ProbePause {
+    proved: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+    result: tokio::sync::oneshot::Sender<bool>,
+}
+
+static PAUSED_PROBES: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, ProbePause>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+pub(super) async fn pause_after_proof(fs: &FedState) -> Option<tokio::sync::oneshot::Sender<bool>> {
+    let pause = PAUSED_PROBES
+        .lock()
+        .unwrap()
+        .remove(&(fs as *const FedState as usize))?;
+    pause.proved.send(()).unwrap();
+    pause.resume.await.unwrap();
+    Some(pause.result)
+}
+
+fn publish_loopback_candidate(
+    table: &mut super::super::CandidateTable,
+    config: &super::super::tailnet::TailnetConfig,
+    socket: std::net::SocketAddr,
+    prior: Option<&Candidate>,
+    now: Instant,
+) -> Candidate {
+    let overlay = "100.64.0.1:7788".parse().unwrap();
+    if let Some(prior) = prior {
+        assert!(table.remove(Source::Tailnet, socket));
+        table.inject_for_test(Candidate {
+            addr: overlay,
+            ..prior.clone()
+        });
+    }
+    // Reconcile the overlay row, then present its stamp on a loopback mTLS-only fixture.
+    // The overlay address never escapes the write guard.
+    table.reconcile_tailnet_snapshot(
+        config,
+        tailnet_snapshot(&["100.64.0.1"]),
+        now,
+        Duration::from_secs(60),
+    );
+    let mut published = table
+        .snapshot(now)
+        .into_iter()
+        .find(|row| row.addr == overlay)
+        .unwrap();
+    assert!(table.remove(Source::Tailnet, overlay));
+    published.addr = socket;
+    table.inject_for_test(published.clone());
+    published
+}
+
+#[tokio::test]
+async fn tailnet_post_proof_fence_rejects_remove_reinsert_and_reload_but_allows_refresh() {
+    let ca = Ca::new();
+    for sweep_path in [false, true] {
+        for (change, allowed) in [
+            ("remove", false),
+            ("reinsert", false),
+            ("reload", false),
+            ("refresh", true),
+        ] {
+            let fixture = Fixture::with_discovery(&ca, &[(N, None)], &[], tailnet_only(7788));
+            let server = Server::start(ca.issue(N), &fixture.client_pin).await;
+            let policy = fixture.fs.current_peers();
+            let config = policy.discovery.tailnet.as_ref().unwrap();
+            let start = Instant::now();
+            let copied = {
+                let mut table = fixture.fs.discovery.candidates.write().unwrap();
+                let copied =
+                    publish_loopback_candidate(&mut table, config, server.address, None, start);
+                assert_eq!(table.tailnet_snapshot_gen, copied.insertion_gen);
+                copied
+            };
+
+            let (proved, witnessed) = tokio::sync::oneshot::channel();
+            let (release, resume) = tokio::sync::oneshot::channel();
+            let (result, completed) = tokio::sync::oneshot::channel();
+            let key = Arc::as_ptr(&fixture.fs) as usize;
+            assert!(PAUSED_PROBES
+                .lock()
+                .unwrap()
+                .insert(
+                    key,
+                    ProbePause {
+                        proved,
+                        resume,
+                        result
+                    },
+                )
+                .is_none());
+            let (sweep, on_demand) = if sweep_path {
+                (Some(spawn_sweep(&fixture.fs)), None)
+            } else {
+                let fs = fixture.fs.clone();
+                let peer = fixture.peer(N);
+                (
+                    None,
+                    Some(tokio::spawn(async move { resolve_dial(&fs, &peer).await })),
+                )
+            };
+            let witness = tokio::time::timeout(Duration::from_secs(2), witnessed).await;
+            PAUSED_PROBES.lock().unwrap().remove(&key);
+            witness
+                .expect("fixture probe did not reach the completed mTLS barrier")
+                .unwrap();
+            assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
+            assert!(!visible(&fixture, N, &uri(N)));
+            let updated = Instant::now();
+            match change {
+                "reload" => {
+                    let mut current = (*policy).clone();
+                    current.discovery.tailnet = None;
+                    // Keep the injected row to isolate the stale policy fence from row membership.
+                    install_fixture_policy(&fixture, Arc::new(current));
+                }
+                "remove" | "reinsert" => {
+                    let mut table = fixture.fs.discovery.candidates.write().unwrap();
+                    table.reconcile_tailnet_snapshot(
+                        config,
+                        tailnet_snapshot(&[]),
+                        updated,
+                        Duration::from_secs(60),
+                    );
+                    assert!(table.is_empty());
+                    if change == "reinsert" {
+                        let replacement = publish_loopback_candidate(
+                            &mut table,
+                            config,
+                            server.address,
+                            None,
+                            updated,
+                        );
+                        assert_ne!(replacement.insertion_gen, copied.insertion_gen);
+                    } else {
+                        table.inject_for_test(Candidate {
+                            source: Source::Mdns,
+                            insertion_gen: 0,
+                            ..copied.clone()
+                        });
+                    }
+                }
+                "refresh" => {
+                    let mut table = fixture.fs.discovery.candidates.write().unwrap();
+                    let refreshed = publish_loopback_candidate(
+                        &mut table,
+                        config,
+                        server.address,
+                        Some(&copied),
+                        updated,
+                    );
+                    assert_eq!(refreshed.insertion_gen, copied.insertion_gen);
+                    assert!(table.tailnet_snapshot_gen > refreshed.insertion_gen);
+                    assert!(refreshed.expires_at >= copied.expires_at);
+                }
+                _ => unreachable!(),
+            }
+            release.send(()).unwrap();
+            let recorded = tokio::time::timeout(Duration::from_secs(2), completed)
+                .await
+                .expect("the post-proof dial did not terminate")
+                .unwrap();
+            assert_eq!(
+                recorded, allowed,
+                "post-proof result for {change}, sweep={sweep_path}"
+            );
+            if let Some(task) = on_demand {
+                let route = tokio::time::timeout(Duration::from_secs(2), task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    route.is_ok_and(|dial| dial.via_hub().is_none()),
+                    allowed,
+                    "on-demand resolution returned a stale direct route for {change}"
+                );
+            }
+            if let Some(task) = sweep {
+                task.abort();
+            }
+            assert_eq!(
+                visible(&fixture, N, &uri(N)),
+                allowed,
+                "published Presence for {change}, sweep={sweep_path}"
+            );
+            assert_eq!(server.requests.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn tailnet_poll_errors_preserve_existing_ttl_and_report_the_failure() {
+    use super::super::tailnet::TailnetError;
+    use super::super::{commit_tailnet_poll, TailnetState};
+    let ca = Ca::new();
+    let fixture = Fixture::with_discovery(&ca, &[], &[], tailnet_only(7788));
+    let policy = fixture.fs.current_peers();
+    let config = policy.discovery.tailnet.as_ref().unwrap();
+    let start = Instant::now();
+    let mdns = Candidate {
+        addr: "192.0.2.1:7788".parse().unwrap(),
+        source: Source::Mdns,
+        insertion_gen: 0,
+        hint: None,
+        root_fp: None,
+        seen_at: start,
+        expires_at: start + Duration::from_secs(60),
+    };
+    fixture
+        .fs
+        .discovery
+        .candidates
+        .write()
+        .unwrap()
+        .inject_for_test(mdns.clone());
+    commit_tailnet_poll(
+        &fixture.fs,
+        &policy,
+        config,
+        Ok(tailnet_snapshot(&["100.64.0.1"])),
+        start,
+    );
+    let snapshot = |now| {
+        let mut rows = fixture
+            .fs
+            .discovery
+            .candidates
+            .read()
+            .unwrap()
+            .snapshot(now);
+        rows.sort_by_key(|row| row.addr);
+        rows
+    };
+    let before = snapshot(start);
+    assert_eq!(before.len(), 2);
+    for (error, expected) in [
+        (TailnetError::Denied, TailnetState::Denied),
+        (TailnetError::Unavailable, TailnetState::Unavailable),
+        (
+            TailnetError::MalformedOrOversized,
+            TailnetState::MalformedOrOversized,
+        ),
+    ] {
+        let at = start + Duration::from_secs(1);
+        commit_tailnet_poll(&fixture.fs, &policy, config, Err(error), at);
+        assert_eq!(
+            snapshot(at),
+            before,
+            "tailnet error changed candidate TTL, created candidates or altered mDNS"
+        );
+        let status = fixture.fs.discovery.tailnet_status.lock().unwrap();
+        assert_eq!(status.state, expected, "tailnet error status was hidden");
+        assert_eq!(status.kept, 1);
+    }
+    let now = start + Duration::from_secs(2);
+    commit_tailnet_poll(&fixture.fs, &policy, config, Ok(tailnet_snapshot(&[])), now);
+    assert_eq!(snapshot(now), [mdns]);
+    assert_eq!(
+        fixture.fs.discovery.tailnet_status.lock().unwrap().state,
+        TailnetState::EmptyOk
+    );
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg(feature = "mdns")]
+async fn tailnet_and_mdns_share_probe_slots_and_resolution_budget() {
+    let ca = Ca::new();
+    let mut settings = tailnet_only(7788);
+    settings["mdns"] = json!({"browse":true, "announce":false});
+    let fixture = Fixture::with_discovery(&ca, &[(N, None), (M, None)], &[], settings);
+    let mdns = Server::start(ca.issue(N), &fixture.client_pin).await;
+    let tailnet = Server::start(ca.issue(M), &fixture.client_pin).await;
+    fixture.inject_source(&mdns, &uri(N), Source::Mdns);
+    fixture.inject_source(&tailnet, &uri(M), Source::Tailnet);
+    let n = fixture.peer(N);
+    let m = fixture.peer(M);
+
+    let occupied = fixture
+        .fs
+        .discovery
+        .probes
+        .acquire_many(super::super::MAX_PAIRING_HANDSHAKES as u32)
+        .await
+        .unwrap();
+    {
+        let first = resolve_dial(&fixture.fs, &n);
+        let second = resolve_dial(&fixture.fs, &m);
+        tokio::pin!(first, second);
+        assert!(futures_util::FutureExt::now_or_never(first.as_mut()).is_none());
+        assert!(futures_util::FutureExt::now_or_never(second.as_mut()).is_none());
+        tokio::time::advance(Duration::from_secs(7)).await;
+        assert!(futures_util::FutureExt::now_or_never(first.as_mut()).is_none());
+        assert!(futures_util::FutureExt::now_or_never(second.as_mut()).is_none());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(first.await.unwrap().via_hub(), Some("hub"));
+        assert_eq!(second.await.unwrap().via_hub(), Some("hub"));
+    }
+    assert_eq!(mdns.accepted.load(Ordering::SeqCst), 0);
+    assert_eq!(tailnet.accepted.load(Ordering::SeqCst), 0);
+    drop(occupied);
+
+    tokio::time::resume();
+    let (direct_n, direct_m) =
+        tokio::join!(resolve_dial(&fixture.fs, &n), resolve_dial(&fixture.fs, &m));
+    assert!(
+        direct_n.unwrap().into_direct().is_ok(),
+        "mDNS made no bounded progress"
+    );
+    assert!(
+        direct_m.unwrap().into_direct().is_ok(),
+        "tailnet made no bounded progress"
+    );
+    let policy = fixture.fs.current_peers();
+    for (identity, rule, source) in [(uri(N), N, Source::Mdns), (uri(M), M, Source::Tailnet)] {
+        let row = fixture
+            .fs
+            .discovery
+            .lookup(
+                &identity,
+                rule,
+                &policy,
+                Instant::now(),
+                crate::storage::now_epoch_secs(),
+            )
+            .unwrap();
+        assert_eq!(row.candidate.source, source);
+    }
 }

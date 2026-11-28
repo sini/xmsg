@@ -299,3 +299,10 @@ reader is added.
 <Status id="xmsg.discovery" />
 
 A discovery announcement supplies only an address and optional ordering hints. The application connection retains the exact configured identity verifier used for the TLS proof, and presence is keyed by the actual certificate URI or, for a pinned entry, the exact SPKI digest <Status id="xmsg.discovery-pin" />. A reloaded policy invalidates older proofs. This does not widen incoming admission or implement pattern probing. The standalone collector client remains outside daemon discovery; see [peer discovery](/concepts/discovery/).
+
+Planned tailnet discovery supplies candidate addresses from a local peer list.
+A tailnet IP, tag, hostname, or provider identity grants no xmsg authority.
+The daemon still verifies the exact certificate identity or SPKI pin and
+applies its peer policy, including removals and revocations. The provider
+does not participate in incoming admission or identity verification. See
+[planned tailnet discovery](/concepts/discovery/#planned-tailnet-discovery).

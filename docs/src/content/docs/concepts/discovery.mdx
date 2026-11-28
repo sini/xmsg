@@ -127,9 +127,10 @@ file, beside `peers`:
 | `announce` | `"timed"` | `"timed"` (browse-only at rest; announces for `120` s during pairing, which arrives with the pairing release), `"browse_only"` (never announce), or `"always"` (continuous announcement; emits a standing `discovery.announce` warning in `xmsg doctor`). |
 | `ttl_secs` | `600` | How long a candidate lives without a fresh sighting, `1` to `600`. |
 
-Unknown fields are refused, so a typo fails loudly. `tailnet` is refused with `"not supported by
-this build"`. `xmsg check-peers` applies the same rules. Reloading the peers file applies changes
-on the next `30`-second reconcile tick without restarting the daemon.
+Unknown fields are refused, so a typo fails loudly. `xmsg check-peers` applies the same
+rules. Reloading the peers file applies changes on the next `30`-second reconcile tick
+without restarting the daemon. See [planned tailnet discovery](#planned-tailnet-discovery)
+for settings on nodes that use the tailnet peer list.
 
 The `mdns` Cargo feature is enabled in the default build. In a build compiled without `mdns` (for
 example `--no-default-features --features daemon`), configuring `discovery.mdns` logs one warning,
@@ -211,3 +212,71 @@ The local [health response](/reference/http-and-sockets/#lan-discovery-health) r
 | `"always"` | Continuous announcement (`discovery.announce = "always"`). |
 
 LAN discovery reaches one network segment only: not a tailnet and not across k8s pods.
+
+## Planned tailnet discovery
+
+<Status id="xmsg.discovery-tailnet" />
+
+This optional address source is off by default. Configure it per node in the
+`discovery` wrapper of `peers.json`. xmsg reads the local Tailscale daemon's
+peer list through its Unix socket. Tailnet discovery works independently of
+the `mdns` Cargo feature. Static addresses still take priority, and existing
+hub fallback rules still apply.
+
+```json
+{
+  "discovery": {
+    "ttl_secs": 600,
+    "tailnet": {
+      "enabled": true,
+      "provider": "tailscale",
+      "ports": [7788],
+      "poll_interval_secs": 30,
+      "tailscale": {
+        "tags": ["tag:xmsg"],
+        "prefixes": ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
+      }
+    }
+  },
+  "peers": {
+    "alice.laptop": {
+      "ca": "/absolute/path/to/root.pem",
+      "identities": ["spiffe://example.test/host/laptop/user/alice"],
+      "allow": ["send"]
+    }
+  }
+}
+```
+
+| Setting under `discovery.tailnet` | Rule |
+| --- | --- |
+| `enabled` | Set `true` to poll. Omit the entire source or set `false` to disable it. |
+| `provider` | Required when the source is configured. The v1 value is `"tailscale"`. |
+| `ports` | One to four distinct, explicitly chosen federation ports in `1..=65535`. No default port. |
+| `poll_interval_secs` | Defaults to 30. Use at least 5 seconds and less than `discovery.ttl_secs` (at most 599 seconds). |
+| `tailscale.tags` | Required nonempty list of literal tags. A peer must be online and match at least one tag exactly. Wildcards and whole-tailnet selection are unavailable. |
+| `tailscale.prefixes` | Optional nonempty list of narrower CIDRs within `100.64.0.0/10` or `fd7a:115c:a1e0::/48`. Those two ranges are the default. |
+| `tailscale.socket` | Optional local Unix socket override. The provisional defaults are `/var/run/tailscale/tailscaled.sock` on Linux and `/var/run/tailscaled.socket` for a Darwin `tailscaled` daemon. |
+
+The provisional compatibility baseline is `tailscaled` 1.36 or later with a
+readable `/localapi/v0/status` endpoint. This includes compatible
+Headscale-enrolled Tailscale daemons. xmsg does not enforce a runtime version
+gate. The xmsg service account needs permission to read the local socket.
+There is no remote provider URL, CLI fallback, or privilege escalation.
+
+Each poll selects at most one IPv4 and one IPv6 address per peer before
+expanding the configured ports. The two discovery sources share 64 candidate
+slots and one probe budget. Each enabled source can reclaim its protected
+32 slots from the other, and unused slots can be borrowed. A successful
+snapshot removes peers that left scope. A failed poll admits no partial
+results and does not renew prior hints, which expire within the configured
+TTL. Persistent failed probes can spend up to the existing eight-second
+direct resolution budget before an operation's hub fallback.
+
+Use an exact configured identity for a static peer without an address.
+An active manual grant can use discovery if it has no cached address.
+A manual grant with a cached address continues to dial that address.
+Tailnet tags and addresses supply hints only. The authenticated
+[federation trust checks](/concepts/trust-model/#discovery-addresses)
+still decide authority. See [tailnet diagnostics](/operations/troubleshooting/#planned-tailnet-diagnostics)
+for failures and truncation.

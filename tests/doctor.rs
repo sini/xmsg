@@ -1195,3 +1195,41 @@ fn dialable_unreachable_peer_remains_warning() {
             .contains("TLS unreachable")
     );
 }
+
+#[test]
+fn tailnet_doctor_warns_on_truncation_and_reports_version() {
+    let fixture = Fixture::new(json!({
+        "status":"ok", "sessions_dir":"ok",
+        "discovery":{"tailnet":{
+            "state":"active", "listed":96, "kept":64, "dropped":32, "out_of_scope":0,
+            "version":"1.86.0-fixture"
+        }}
+    }));
+    let (_, report) = fixture.report();
+    let tailnet = check(&report, "discovery.tailnet");
+    assert_eq!(tailnet["status"], "warn", "tailnet truncation did not warn");
+    let message = tailnet["message"].as_str().unwrap();
+    assert!(message.contains("32 dropped"));
+    assert!(message.contains("1.86.0-fixture"));
+}
+
+#[test]
+fn tailnet_doctor_distinguishes_provider_errors_from_empty_and_disabled() {
+    for (state, expected) in [
+        ("disabled", "pass"),
+        ("empty_ok", "pass"),
+        ("unavailable", "warn"),
+        ("denied", "warn"),
+        ("malformed_or_oversized", "warn"),
+    ] {
+        let fixture = Fixture::new(json!({
+            "status":"ok", "sessions_dir":"ok", "discovery":{"tailnet":{"state":state}}
+        }));
+        let (_, report) = fixture.report();
+        let tailnet = check(&report, "discovery.tailnet");
+        assert_eq!(
+            tailnet["status"], expected,
+            "tailnet {state} reported wrong doctor status"
+        );
+    }
+}

@@ -7,6 +7,7 @@ pub mod dial;
 #[cfg(feature = "mdns")]
 pub mod mdns;
 pub mod state;
+pub mod tailnet;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -47,6 +48,7 @@ pub enum AnnounceMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub mdns: Option<MdnsConfig>,
+    pub tailnet: Option<tailnet::TailnetConfig>,
     pub announce: AnnounceMode,
     pub ttl_secs: u64,
 }
@@ -55,6 +57,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             mdns: None,
+            tailnet: None,
             announce: AnnounceMode::Timed,
             ttl_secs: MAX_TTL_SECS,
         }
@@ -79,10 +82,18 @@ fn yes() -> bool {
 struct RawConfig {
     #[serde(default)]
     mdns: Option<MdnsConfig>,
+    #[serde(default, deserialize_with = "deserialize_tailnet_config")]
+    tailnet: Option<tailnet::TailnetConfig>,
     #[serde(default)]
     announce: AnnounceMode,
     #[serde(default)]
     ttl_secs: Option<u64>,
+}
+
+fn deserialize_tailnet_config<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<tailnet::TailnetConfig>, D::Error> {
+    tailnet::TailnetConfig::deserialize(decoder).map(Some)
 }
 
 /// An entry may omit `address` only when it names one exact identity (an exact-SPKI pin, or a
@@ -97,9 +108,6 @@ impl Config {
         if value.is_null() {
             return Ok(Self::default());
         }
-        if value.get("tailnet").is_some() {
-            return Err("'discovery.tailnet' is not supported by this build".into());
-        }
         let raw: RawConfig =
             serde_json::from_value(value).map_err(|e| format!("invalid 'discovery': {e}"))?;
         let ttl_secs = raw.ttl_secs.unwrap_or(MAX_TTL_SECS);
@@ -108,8 +116,12 @@ impl Config {
                 "'discovery.ttl_secs' must be between 1 and {MAX_TTL_SECS}"
             ));
         }
+        if let Some(tailnet) = &raw.tailnet {
+            tailnet.validate(ttl_secs)?;
+        }
         let config = Self {
             mdns: raw.mdns,
+            tailnet: raw.tailnet,
             announce: raw.announce,
             ttl_secs,
         };
@@ -136,6 +148,7 @@ impl Config {
     /// The peers file turns this source on.
     pub fn configured(&self, source: Source) -> bool {
         match source {
+            Source::Tailnet => self.tailnet.as_ref().is_some_and(|config| config.enabled),
             Source::Mdns => self
                 .mdns
                 .is_some_and(|m| m.browse || self.mdns_announce_mode() != AnnounceMode::BrowseOnly),
@@ -146,13 +159,19 @@ impl Config {
     pub fn source_enabled(&self, source: Source) -> bool {
         match source {
             Source::Mdns => self.configured(source) && cfg!(feature = "mdns"),
+            Source::Tailnet => self.configured(source),
         }
+    }
+
+    pub fn any_source_enabled(&self) -> bool {
+        self.source_enabled(Source::Mdns) || self.source_enabled(Source::Tailnet)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
     Mdns,
+    Tailnet,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,12 +184,15 @@ pub struct Candidate {
     pub root_fp: Option<[u8; 32]>,
     pub seen_at: Instant,
     pub expires_at: Instant,
+    /// Assigned by the table when a tailnet row is first inserted.
+    pub insertion_gen: u64,
 }
 
 /// Plain data, no clock, no I/O; every method takes `now`.
 #[derive(Debug, Default)]
 pub struct CandidateTable {
     entries: HashMap<(Source, SocketAddr), Candidate>,
+    tailnet_snapshot_gen: u64,
 }
 
 impl CandidateTable {
@@ -181,12 +203,6 @@ impl CandidateTable {
 
 /// Shared handle to the candidate table.
 pub type SharedCandidates = std::sync::Arc<std::sync::RwLock<CandidateTable>>;
-
-fn cap(source: Source) -> usize {
-    match source {
-        Source::Mdns => MDNS_CAP,
-    }
-}
 
 /// Loopback, unspecified, multicast and link-local (IPv4 169.254/16, IPv6 fe80::/10) addresses
 /// are never candidates. A link-local address needs a scope id to be dialled, and none is kept.
@@ -215,27 +231,59 @@ impl CandidateTable {
 
     /// Insert or refresh by (source, addr). A refresh replaces hint/root_fp and extends expires_at.
     /// Refused (returns false): loopback, unspecified, multicast, IPv6 link-local, already-expired.
-    /// At the source's cap, evicts that source's entry with the oldest seen_at.
-    pub fn upsert(&mut self, c: Candidate, now: Instant) -> bool {
+    /// At capacity, reclaim a borrowed slot or replace the oldest row from this source.
+    pub fn upsert(&mut self, mut c: Candidate, now: Instant) -> bool {
         if !acceptable_ip(c.addr.ip()) || c.addr.port() == 0 || c.expires_at <= now {
             return false;
         }
+        self.expire(now);
         let key = (c.source, c.addr);
-        if !self.entries.contains_key(&key)
-            && self.entries.keys().filter(|k| k.0 == c.source).count() >= cap(c.source)
-        {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            c.insertion_gen = existing.insertion_gen;
+            *existing = c;
+            return true;
+        }
+        if self.entries.len() == GLOBAL_CANDIDATE_CAP {
+            let own_count = self
+                .entries
+                .keys()
+                .filter(|(source, _)| *source == c.source)
+                .count();
+            let reclaim = own_count < GLOBAL_CANDIDATE_CAP / 2;
             let oldest = self
                 .entries
                 .values()
-                .filter(|e| e.source == c.source)
-                .min_by_key(|e| e.seen_at)
-                .map(|e| (e.source, e.addr));
+                .filter(|entry| (entry.source != c.source) == reclaim)
+                .min_by_key(|entry| (entry.seen_at, entry.addr))
+                .map(|entry| (entry.source, entry.addr));
             if let Some(oldest) = oldest {
                 self.entries.remove(&oldest);
             }
         }
+        if c.source == Source::Tailnet {
+            c.insertion_gen = self.advance_tailnet_gen();
+        }
         self.entries.insert(key, c);
         true
+    }
+
+    fn advance_tailnet_gen(&mut self) -> u64 {
+        self.tailnet_snapshot_gen = self
+            .tailnet_snapshot_gen
+            .checked_add(1)
+            .expect("tailnet generation exhausted");
+        self.tailnet_snapshot_gen
+    }
+
+    pub(crate) fn is_current(&self, copied: &Candidate, now: Instant) -> bool {
+        copied.source != Source::Tailnet
+            || (copied.expires_at > now
+                && self
+                    .entries
+                    .get(&(copied.source, copied.addr))
+                    .is_some_and(|live| {
+                        live.insertion_gen == copied.insertion_gen && live.expires_at > now
+                    }))
     }
 
     /// Idempotent; true only when an entry was removed.
@@ -393,6 +441,217 @@ impl Status {
 
 pub type SharedStatus = Arc<Mutex<Status>>;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TailnetState {
+    #[default]
+    Disabled,
+    Starting,
+    EmptyOk,
+    Active,
+    Unavailable,
+    Denied,
+    MalformedOrOversized,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub(super) struct TailnetStatus {
+    state: TailnetState,
+    since: Option<u64>,
+    listed: usize,
+    kept: usize,
+    dropped: usize,
+    out_of_scope: usize,
+    snapshot_gen: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+}
+
+impl TailnetStatus {
+    fn starting() -> Self {
+        Self {
+            state: TailnetState::Starting,
+            since: Some(unix_now()),
+            ..Self::default()
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+impl CandidateTable {
+    pub(crate) fn reconcile_tailnet_policy(&mut self, previous: &Config, next: &Config) {
+        let Some(next) = next.tailnet.as_ref().filter(|config| config.enabled) else {
+            self.clear_source(Source::Tailnet);
+            return;
+        };
+        if previous
+            .tailnet
+            .as_ref()
+            .is_none_or(|old| !old.same_scope(next))
+        {
+            self.clear_source(Source::Tailnet);
+        } else {
+            self.retain_source(Source::Tailnet, |candidate| next.allows(candidate.addr));
+        }
+    }
+
+    fn reconcile_tailnet_snapshot(
+        &mut self,
+        config: &tailnet::TailnetConfig,
+        snapshot: tailnet::TailnetSnapshot,
+        now: Instant,
+        ttl: std::time::Duration,
+    ) -> TailnetStatus {
+        self.advance_tailnet_gen();
+        let (addresses, out_of_scope) = tailnet::expand_snapshot(&snapshot, config);
+        self.expire(now);
+        let occupied = self
+            .entries
+            .keys()
+            .filter(|(source, _)| *source == Source::Mdns)
+            .count();
+        let capacity = GLOBAL_CANDIDATE_CAP - occupied.min(GLOBAL_CANDIDATE_CAP / 2);
+        let count = addresses.len();
+        // All rows from this snapshot tie on seen_at. Keep the same rows as sorted eviction.
+        let retained = &addresses[count.saturating_sub(capacity)..];
+        self.retain_source(Source::Tailnet, |candidate| {
+            retained.binary_search(&candidate.addr).is_ok()
+        });
+        for &addr in retained {
+            self.upsert(
+                Candidate {
+                    addr,
+                    source: Source::Tailnet,
+                    hint: None,
+                    root_fp: None,
+                    seen_at: now,
+                    expires_at: now + ttl,
+                    insertion_gen: 0,
+                },
+                now,
+            );
+        }
+        let kept = self
+            .live(now)
+            .filter(|candidate| candidate.source == Source::Tailnet)
+            .count();
+        TailnetStatus {
+            state: if kept == 0 {
+                TailnetState::EmptyOk
+            } else {
+                TailnetState::Active
+            },
+            since: Some(unix_now()),
+            listed: snapshot.listed_raw,
+            kept,
+            dropped: count - kept,
+            out_of_scope,
+            snapshot_gen: self.tailnet_snapshot_gen,
+            version: snapshot.version,
+        }
+    }
+}
+
+fn commit_tailnet_poll(
+    fs: &crate::fed::FedState,
+    policy: &Arc<crate::fed::PeersMap>,
+    config: &tailnet::TailnetConfig,
+    result: Result<tailnet::TailnetSnapshot, tailnet::TailnetError>,
+    now: Instant,
+) {
+    let changed = fs.with_discovery_policy(policy, || {
+        let (status, changed) = match result {
+            Ok(snapshot) => {
+                let status = fs
+                    .discovery
+                    .candidates
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .reconcile_tailnet_snapshot(
+                        config,
+                        snapshot,
+                        now,
+                        std::time::Duration::from_secs(policy.discovery.ttl_secs),
+                    );
+                (status, true)
+            }
+            Err(error) => {
+                use tailnet::TailnetError;
+                let kept = fs
+                    .discovery
+                    .candidates
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .live(now)
+                    .filter(|candidate| candidate.source == Source::Tailnet)
+                    .count();
+                let state = match error {
+                    TailnetError::Unavailable => TailnetState::Unavailable,
+                    TailnetError::Denied => TailnetState::Denied,
+                    TailnetError::MalformedOrOversized => TailnetState::MalformedOrOversized,
+                };
+                (
+                    TailnetStatus {
+                        state,
+                        kept,
+                        since: Some(unix_now()),
+                        ..TailnetStatus::default()
+                    },
+                    false,
+                )
+            }
+        };
+        *fs.discovery
+            .tailnet_status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = status;
+        changed
+    });
+    if changed == Some(true) {
+        fs.discovery.changed.notify_one();
+    }
+}
+
+async fn poll_tailnet(fs: Arc<crate::fed::FedState>) {
+    use std::time::Duration;
+    use tailnet::{TailnetPeerSource, TailscaleLocalSource};
+
+    loop {
+        let reload = fs.discovery.tailnet_reload.notified();
+        let policy = fs.current_peers();
+        let Some(config) = policy
+            .discovery
+            .tailnet
+            .as_ref()
+            .filter(|config| config.enabled)
+        else {
+            reload.await;
+            continue;
+        };
+        fs.with_discovery_policy(&policy, || {
+            let mut status = fs
+                .discovery
+                .tailnet_status
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if matches!(status.state, TailnetState::Disabled) {
+                *status = TailnetStatus::starting();
+            }
+        });
+        let result = TailscaleLocalSource::from_config(config).poll_peers().await;
+        commit_tailnet_poll(&fs, &policy, config, result, Instant::now());
+        tokio::select! {
+            () = reload => {}
+            () = tokio::time::sleep(Duration::from_secs(config.poll_interval_secs)) => {}
+        }
+    }
+}
+
 /// The `discovery` health field: `{mdns: {state, announce_state, announce_mode, detail, since, candidates}}`.
 pub fn health(fed: Option<&crate::fed::FedState>) -> serde_json::Value {
     let now = Instant::now();
@@ -418,11 +677,44 @@ pub fn health(fed: Option<&crate::fed::FedState>) -> serde_json::Value {
     let announce_mode = config
         .as_ref()
         .map_or(AnnounceMode::Timed, Config::mdns_announce_mode);
-    if config.is_some_and(|c| c.configured(Source::Mdns) && !c.source_enabled(Source::Mdns)) {
+    if config
+        .as_ref()
+        .is_some_and(|c| c.configured(Source::Mdns) && !c.source_enabled(Source::Mdns))
+    {
         status.state = State::Off;
         status.posture = AnnouncePosture::AtRest;
         status.detail = "not compiled into this build".into();
     }
+    let tailnet = match fed {
+        Some(fs) => {
+            let policy = fs.current_peers();
+            fs.with_discovery_policy(&policy, || {
+                if !policy.discovery.source_enabled(Source::Tailnet) {
+                    return TailnetStatus::default();
+                }
+                let mut status = fs
+                    .discovery
+                    .tailnet_status
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                if matches!(status.state, TailnetState::Disabled) {
+                    status = TailnetStatus::starting();
+                }
+                status.kept = fs
+                    .discovery
+                    .candidates
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .live(now)
+                    .filter(|candidate| candidate.source == Source::Tailnet)
+                    .count();
+                status
+            })
+            .unwrap_or_else(TailnetStatus::starting)
+        }
+        None => TailnetStatus::default(),
+    };
     let announce_state = status.posture.snapshot(now);
     serde_json::json!({"mdns": {
         "state": status.state,
@@ -431,20 +723,18 @@ pub fn health(fed: Option<&crate::fed::FedState>) -> serde_json::Value {
         "detail": status.detail,
         "since": status.since,
         "candidates": candidates,
-    }})
+    }, "tailnet": tailnet})
 }
 
-/// Starts the discovery sources on their own thread, writing directly into `fed.discovery`.
-/// It never blocks the caller, and `serve` never waits on it.
+/// Starts the discovery sources without waiting for a snapshot.
 pub fn spawn(fed: Option<Arc<crate::fed::FedState>>, fed_listen: Option<SocketAddr>) {
-    #[cfg(feature = "mdns")]
     if let Some(fed) = fed {
-        mdns::spawn(fed, fed_listen);
+        #[cfg(feature = "mdns")]
+        mdns::spawn(fed.clone(), fed_listen);
+        tokio::spawn(poll_tailnet(fed));
     }
     #[cfg(not(feature = "mdns"))]
-    {
-        let _ = (fed, fed_listen, Ordering::SeqCst);
-    }
+    let _ = (fed_listen, Ordering::SeqCst);
 }
 
 /// Local activation hook: requests a bounded 120 s announcement window when `discovery.announce`
@@ -492,6 +782,7 @@ mod tests {
 
     fn cand(addr: &str, root: Option<[u8; 32]>, seen: Instant, ttl: u64) -> Candidate {
         Candidate {
+            insertion_gen: 0,
             addr: addr.parse().unwrap(),
             source: Source::Mdns,
             hint: None,
@@ -519,10 +810,11 @@ mod tests {
     }
 
     #[test]
-    fn refuses_tailnet_unknown_keys_and_bad_ttl() {
+    fn refuses_unknown_keys_and_bad_ttl() {
         let err = Config::parse(serde_json::json!({"tailnet": {"ports": [7788]}})).unwrap_err();
-        assert!(err.contains("not supported by this build"), "{err}");
+        assert!(err.contains("invalid 'discovery'"), "{err}");
         for bad in [
+            serde_json::json!({"tailnet": null}),
             serde_json::json!({"mdsn": {}}),
             serde_json::json!({"mdns": {"brwse": true}}),
             serde_json::json!({"ttl_secs": 601}),
@@ -643,7 +935,7 @@ mod tests {
         assert_eq!(map.discovery.ttl_secs, 120);
         assert!(!map.discovery.mdns.unwrap().announce);
         let err = load(r#"{"tailnet":{"ports":[7788]}}"#).unwrap_err();
-        assert!(err.contains("not supported by this build"), "{err}");
+        assert!(err.contains("invalid 'discovery'"), "{err}");
         assert!(load(r#"{"mdns":{"extra":1}}"#).is_err());
         let none = crate::fed::PeersMap::load_from_json(r#"{"peers":{}}"#).unwrap();
         assert_eq!(none.discovery, Config::default());
@@ -661,6 +953,241 @@ mod tests {
             "unavailable source accepted omission"
         );
         assert!(!permits_address_omission(false, false));
+    }
+
+    fn tailnet_config() -> Config {
+        Config::parse(serde_json::json!({
+            "tailnet": {
+                "enabled": true,
+                "provider": "tailscale",
+                "ports": [7788],
+                "tailscale": { "tags": ["tag:xmsg"] }
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn tailnet_only_permits_exact_address_omission() {
+        assert!(!Config::default().source_enabled(Source::Tailnet));
+        let config = tailnet_config();
+        assert!(
+            config.any_source_enabled(),
+            "tailnet-only configuration had no discovery source"
+        );
+        let peers = crate::fed::PeersMap::load_from_json(
+            r#"{
+                "discovery": {"tailnet": {"enabled":true, "provider":"tailscale", "ports":[7788],
+                    "tailscale":{"tags":["tag:xmsg"]}}},
+                "peers":{"p":{"pin":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}
+            }"#,
+        );
+        assert!(
+            peers.is_ok(),
+            "exact peer with omitted address failed: {:?}",
+            peers.err()
+        );
+    }
+
+    #[test]
+    fn tailnet_insertion_stamp_survives_refresh_only() {
+        let mut table = CandidateTable::new();
+        let now = Instant::now();
+        let mut c = cand("100.64.0.1:7788", None, now, 3);
+        c.source = Source::Tailnet;
+        assert!(table.upsert(c.clone(), now));
+        let old = table.snapshot(now).pop().unwrap();
+        let later = now + Duration::from_secs(1);
+        c.expires_at = later + Duration::from_secs(10);
+        assert!(table.upsert(c.clone(), later));
+        assert!(
+            table.is_current(&old, later),
+            "refresh invalidated the insertion stamp"
+        );
+        let expired = now + Duration::from_secs(11);
+        c.expires_at = expired + Duration::from_secs(10);
+        assert!(table.upsert(c, expired));
+        let new = table.snapshot(expired).pop().unwrap();
+        assert!(
+            new.insertion_gen > old.insertion_gen,
+            "expiry and reinsertion reused a stamp"
+        );
+        assert!(!table.is_current(&old, expired));
+    }
+
+    #[test]
+    fn sources_reclaim_only_borrowed_slots_in_both_directions() {
+        let start = Instant::now();
+        let make = |source, id: usize, now| {
+            let mut c = cand(
+                &format!(
+                    "100.64.{}.{id}:7788",
+                    if source == Source::Mdns { 1 } else { 2 }
+                ),
+                None,
+                now,
+                60,
+            );
+            c.source = source;
+            c
+        };
+        for (flood, other) in [
+            (Source::Mdns, Source::Tailnet),
+            (Source::Tailnet, Source::Mdns),
+        ] {
+            let mut table = CandidateTable::new();
+            let late = start + Duration::from_secs(2);
+            for i in 1..=GLOBAL_CANDIDATE_CAP {
+                assert!(table.upsert(make(flood, i, late), late));
+            }
+            assert_eq!(table.len(), GLOBAL_CANDIDATE_CAP);
+            for i in 1..=32 {
+                assert!(table.upsert(make(other, i, start), late));
+            }
+            for i in 65..=96 {
+                assert!(table.upsert(make(flood, i, late), late));
+            }
+            let count = |source| {
+                table
+                    .entries
+                    .keys()
+                    .filter(|(entry_source, _)| *entry_source == source)
+                    .count()
+            };
+            assert_eq!(
+                (count(flood), count(other)),
+                (32, 32),
+                "a flood evicted protected slots"
+            );
+        }
+    }
+
+    #[test]
+    fn tailnet_scope_reload_clears_or_prunes_only_tailnet_rows() {
+        let now = Instant::now();
+        let initial = tailnet_config();
+        let mut table = CandidateTable::new();
+        let entries = [
+            ("100.64.0.1:7788", Source::Tailnet),
+            ("100.65.0.1:7788", Source::Tailnet),
+            ("100.64.0.1:7789", Source::Tailnet),
+            ("10.0.0.1:7788", Source::Mdns),
+        ];
+        for (addr, source) in entries {
+            let mut row = cand(addr, None, now, 60);
+            row.source = source;
+            assert!(table.upsert(row, now));
+        }
+        let narrower = Config::parse(serde_json::json!({
+            "tailnet": {
+                "enabled": true, "provider": "tailscale", "ports": [7788],
+                "tailscale": {"tags":["tag:xmsg"], "prefixes":["100.64.0.0/16"]}
+            }
+        }))
+        .unwrap();
+        table.reconcile_tailnet_policy(&initial, &narrower);
+        let addresses = table.addresses();
+        assert_eq!(addresses.len(), 2);
+        assert!(addresses.contains(&"100.64.0.1:7788".parse().unwrap()));
+
+        let tags_changed = Config::parse(serde_json::json!({
+            "tailnet": {
+                "enabled": true, "provider": "tailscale", "ports": [7788],
+                "tailscale": {"tags":["tag:other"]}
+            }
+        }))
+        .unwrap();
+        table.reconcile_tailnet_policy(&narrower, &tags_changed);
+        assert_eq!(
+            table.addresses(),
+            ["10.0.0.1:7788".parse::<SocketAddr>().unwrap()]
+        );
+        let mut row = cand("100.64.0.1:7788", None, now, 60);
+        row.source = Source::Tailnet;
+        assert!(table.upsert(row, now));
+        table.reconcile_tailnet_policy(&tags_changed, &Config::default());
+        assert_eq!(
+            table.addresses(),
+            ["10.0.0.1:7788".parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn tailnet_copied_row_survives_a_refresh_poll() {
+        let config = tailnet_config();
+        let config = config.tailnet.as_ref().unwrap();
+        let snapshot = || tailnet::TailnetSnapshot {
+            peers: vec![tailnet::TailnetPeer {
+                ips: vec!["100.64.0.1".parse().unwrap()],
+                online: true,
+                tags: vec!["tag:xmsg".into()],
+            }],
+            listed_raw: 1,
+            version: None,
+        };
+        let mut table = CandidateTable::new();
+        let start = Instant::now();
+        let later = start + Duration::from_secs(1);
+        let first =
+            table.reconcile_tailnet_snapshot(config, snapshot(), start, Duration::from_secs(60));
+        let copied = table.snapshot(start).pop().unwrap();
+        let second =
+            table.reconcile_tailnet_snapshot(config, snapshot(), later, Duration::from_secs(60));
+        assert!(second.snapshot_gen > first.snapshot_gen);
+        assert!(
+            table.is_current(&copied, later),
+            "global poll generation invalidated a refreshed row"
+        );
+    }
+
+    #[test]
+    fn tailnet_snapshot_reports_deterministic_truncation_and_keeps_stamps() {
+        let config = tailnet_config();
+        let config = config.tailnet.as_ref().unwrap();
+        let start = Instant::now();
+        let mut table = CandidateTable::new();
+        let snapshot = tailnet::TailnetSnapshot {
+            peers: (1..=96)
+                .rev()
+                .map(|i| tailnet::TailnetPeer {
+                    ips: vec![format!("100.64.0.{i}").parse().unwrap()],
+                    online: true,
+                    tags: vec!["tag:xmsg".into()],
+                })
+                .collect(),
+            listed_raw: 96,
+            version: None,
+        };
+        let reconcile = |table: &mut CandidateTable, now| {
+            let status = table.reconcile_tailnet_snapshot(
+                config,
+                snapshot.clone(),
+                now,
+                Duration::from_secs(60),
+            );
+            assert_eq!(
+                (
+                    status.listed,
+                    status.out_of_scope,
+                    status.kept,
+                    status.dropped
+                ),
+                (96, 0, 64, 32),
+                "tailnet truncation counters diverged"
+            );
+            let mut rows = table
+                .snapshot(now)
+                .into_iter()
+                .map(|row| (row.addr, row.insertion_gen))
+                .collect::<Vec<_>>();
+            rows.sort_unstable();
+            rows
+        };
+        assert_eq!(
+            reconcile(&mut table, start),
+            reconcile(&mut table, start + Duration::from_secs(1)),
+            "identical snapshot churned rows or stamps"
+        );
     }
 
     #[test]

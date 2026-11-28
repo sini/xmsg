@@ -236,6 +236,14 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		owner: 'sini',
 		evidence: [{ path: 'src/discovery/mod.rs', anchor: 'pub struct CandidateTable' }],
 	},
+	'xmsg.discovery-tailnet': {
+		id: 'xmsg.discovery-tailnet',
+		title: 'Tailnet discovery address hints',
+		owner: 'sini',
+		evidence: [],
+		plannedSince: '2026-11-28',
+		note: 'Optional read-only local socket source with no authentication or identity role.',
+	},
 	'xmsg.discovery-pin': {
 		id: 'xmsg.discovery-pin',
 		title: 'Address-less discovery for exact-SPKI pinned entries',

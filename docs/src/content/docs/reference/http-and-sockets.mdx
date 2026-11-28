@@ -105,6 +105,23 @@ On `http.sock`, `GET /healthz` also includes the detector state and announce pos
 
 Like `build_revision`, `discovery` is omitted from the optional TCP health response.
 
+### Planned tailnet discovery health
+
+On `http.sock`, `GET /healthz` includes `discovery.tailnet` with the source
+state and aggregate counts. This data is omitted from optional TCP health.
+
+| Field | Counts |
+| --- | --- |
+| `listed` | Raw non-self peer entries in the status snapshot |
+| `out_of_scope` | Peers dropped by online status, tag matching, or the allowed address ranges |
+| `kept` | In-scope address and port combinations retained after the table bounds |
+| `dropped` | In-scope address and port combinations lost to truncation or eviction |
+
+The states are `disabled`, `starting`, `empty_ok`, `active`,
+`unavailable`, `denied`, and `malformed_or_oversized`. The source reports
+no peer names, tags, or IP addresses in ordinary health or status.
+See [planned tailnet diagnostics](/operations/troubleshooting/#planned-tailnet-diagnostics).
+
 ### Pairing authority health
 
 <Status id="xmsg.pairing-authority" />

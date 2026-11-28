@@ -1136,6 +1136,7 @@ impl<B: Backend> Engine<B> {
             for (addr, via) in fresh {
                 let accepted = table.upsert(
                     Candidate {
+                        insertion_gen: 0,
                         addr,
                         source: Source::Mdns,
                         hint: hint.clone(),

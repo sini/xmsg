@@ -169,6 +169,26 @@ jobs:
       - name: Run command state source mutants
         run: python3 scripts/mission-control-state-mutants.py --shard "${{ matrix.shard }}/4"
 
+  tailnet-discovery-mutants:
+    if: ${{ !inputs.client_build_probe && github.event_name != 'schedule' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      CARGO_BUILD_JOBS: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install Rust toolchain and fetch dependencies
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup default 1.95.0
+          cargo fetch --locked
+      - name: Run tailnet discovery source mutants
+        run: python3 scripts/tailnet-discovery-mutants.py --shard "${{ matrix.shard }}"
+
   msrv:
     runs-on: ubuntu-latest
     timeout-minutes: 15

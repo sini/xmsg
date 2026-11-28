@@ -250,6 +250,31 @@ choosing that downgrade. See [relay configuration](/operations/fleet-observer/#c
 
 A configured source that is not compiled into the build stays off and cannot permit a source-dependent missing address. Keep a static address or an existing supported hub route until the source integration is available. A failed static address never falls through to a discovered candidate. Unknown-node and ambiguity results describe routing knowledge, not a grant of trust from an announcement. The standalone collector does not use daemon discovery.
 
+## Planned tailnet diagnostics
+
+`xmsg doctor` reports `discovery.tailnet` from the local daemon health
+response. `disabled` means the source is off. `empty_ok` means a poll
+succeeded and found no in-scope candidates. `starting` warns if the first
+poll has not made progress after 15 seconds, and `active` warns when
+candidate retention dropped entries. A daemon-reported version may appear
+as information for diagnosis.
+
+- `unavailable`: verify the local socket path, daemon, and platform variant.
+  This also covers a poll that times out after two seconds.
+- `denied`: check the xmsg service account's socket permissions and the
+  daemon's local API read permission. xmsg cannot switch to a CLI or use
+  elevated privileges.
+- `malformed_or_oversized`: verify the local status endpoint returns a
+  complete response within 4 MiB and at most 1,024 non-self peer entries.
+- Candidates dropped by the table bounds: narrow the literal tag list,
+  allowed prefixes, or explicit ports. Normal diagnostics report counts
+  rather than peer inventory.
+
+A configured source with a poll failure warns without disabling other
+sources or extending the expiry of prior hints. See
+[planned tailnet discovery](/concepts/discovery/#planned-tailnet-discovery)
+and the [health fields](/reference/http-and-sockets/#planned-tailnet-discovery-health).
+
 ## LAN discovery on macOS: Local Network permission
 
 <Status id="xmsg.discovery" />

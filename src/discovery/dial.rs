@@ -168,6 +168,19 @@ async fn discovered(
         .acquire()
         .await
         .map_err(|_| AppError::Internal("discovery probes closed".into()))?;
+    let current = fs.with_discovery_policy(policy, || {
+        let table = fs
+            .discovery
+            .candidates
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        table.is_current(&candidate, Instant::now())
+    });
+    if current != Some(true) {
+        return Err(AppError::PeerRejected(
+            "discovery candidate expired or policy changed".into(),
+        ));
+    }
     let tls = tokio::time::timeout(
         Duration::from_secs(2),
         connect(fs, peer, policy.clone(), &candidate.addr.to_string()),
@@ -187,10 +200,28 @@ async fn discovered(
         not_after,
     };
     tls.authority.check()?;
+    #[cfg(test)]
+    let result = tests::pause_after_proof(fs).await;
     let recorded = fs.with_discovery_policy(policy, || {
-        fs.discovery
-            .record_verified(row, policy, now, crate::storage::now_epoch_secs())
+        let now = Instant::now();
+        let wall_now = crate::storage::now_epoch_secs();
+        if row.candidate.source == super::Source::Mdns {
+            return fs.discovery.record_verified(row, policy, now, wall_now);
+        }
+        let table = fs
+            .discovery
+            .candidates
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        table.is_current(&row.candidate, now)
+            && fs
+                .discovery
+                .record_verified_in(&table, row, policy, now, wall_now)
     });
+    #[cfg(test)]
+    if let Some(result) = result {
+        let _ = result.send(recorded == Some(true));
+    }
     if recorded != Some(true) {
         return Err(AppError::PeerRejected(
             "discovery proof expired or policy changed".into(),
@@ -397,6 +428,7 @@ mod ordering_tests {
                 Candidate {
                     addr: address.parse().unwrap(),
                     source: Source::Mdns,
+                    insertion_gen: 0,
                     hint: hint.map(str::to_owned),
                     root_fp: root,
                     seen_at: now,
@@ -437,7 +469,7 @@ pub fn spawn_sweep(fs: &Arc<FedState>) -> tokio::task::JoinHandle<()> {
                 .unwrap_or_else(|e| e.into_inner())
                 .expire(Instant::now());
             let policy = fs.current_peers();
-            if !policy.discovery.source_enabled(super::Source::Mdns) {
+            if !policy.discovery.any_source_enabled() {
                 continue;
             }
             let mut peers = policy

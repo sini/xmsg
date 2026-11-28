@@ -1668,7 +1668,7 @@ impl PeersMap {
                             && identities
                                 .as_deref()
                                 .is_some_and(|ids| matches!(ids, [uri] if !uri.contains('*')))),
-                    discovery.source_enabled(crate::discovery::Source::Mdns),
+                    discovery.any_source_enabled(),
                 )
             {
                 return Err(format!("peer '{name}' missing required field 'address'"));
@@ -8381,7 +8381,29 @@ impl CredentialReloader {
         *self.peers.lock().unwrap_or_else(|e| e.into_inner()) = dyn_tls.peers.clone();
         let token = dyn_tls.peers.generation_token.clone();
         let rev = dyn_tls.peers.authority_revision;
-        *self.dynamic_tls.write().unwrap_or_else(|e| e.into_inner()) = Some(dyn_tls);
+        {
+            // Lock order: publication → dynamic_tls → candidates → discovery tables.
+            let mut current = self.dynamic_tls.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(fs) = &self.fed_state {
+                let previous = current
+                    .as_ref()
+                    .map_or_else(|| fs.dial_initial_peers(), |tls| tls.peers.clone());
+                let mut candidates = fs
+                    .discovery
+                    .candidates
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                candidates.reconcile_tailnet_policy(&previous.discovery, &dyn_tls.peers.discovery);
+                let changed = previous.discovery.tailnet != dyn_tls.peers.discovery.tailnet;
+                *current = Some(dyn_tls);
+                drop(candidates);
+                if changed {
+                    fs.discovery.reset_tailnet_status();
+                }
+            } else {
+                *current = Some(dyn_tls);
+            }
+        }
         if let Some(ref fs) = self.fed_state {
             fs.clear_initial_peers();
             let revocations = crate::pairing::store::revocations_for_db(&fs.db);

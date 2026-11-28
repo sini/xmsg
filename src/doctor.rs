@@ -282,6 +282,9 @@ async fn health(report: &mut Report, path: &Path) {
             if let Some(mdns) = value["discovery"]["mdns"].as_object() {
                 discovery(report, mdns);
             }
+            if let Some(tailnet) = value["discovery"]["tailnet"].as_object() {
+                discovery_tailnet(report, tailnet);
+            }
             if value["pairing"].is_object() {
                 pairing_authority(report, &value["pairing"]);
             }
@@ -388,6 +391,41 @@ fn discovery(report: &mut Report, mdns: &serde_json::Map<String, Value>) {
         );
     }
 }
+fn discovery_tailnet(report: &mut Report, tailnet: &serde_json::Map<String, Value>) {
+    let state = tailnet
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let count = |name| tailnet.get(name).and_then(Value::as_u64).unwrap_or(0);
+    let dropped = count("dropped");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let stuck = state == "starting"
+        && tailnet
+            .get("since")
+            .and_then(Value::as_u64)
+            .is_some_and(|since| now.saturating_sub(since) > 15);
+    let status = match state {
+        "disabled" | "empty_ok" => Status::Pass,
+        "active" if dropped == 0 => Status::Pass,
+        "starting" if !stuck => Status::Pass,
+        _ => Status::Warn,
+    };
+    let version = tailnet
+        .get("version")
+        .and_then(Value::as_str)
+        .map_or_else(String::new, |version| {
+            format!(" Daemon version {version:?}.")
+        });
+    report.add(
+        "discovery.tailnet",
+        status,
+        format!("Tailnet discovery {state}, {} listed, {} out of scope, {} kept, {dropped} dropped.{version}", count("listed"), count("out_of_scope"), count("kept")),
+        None,
+    );
+}
+
 async fn sessions(report: &mut Report, path: &Path) {
     let snapshot = read_json(
         path,

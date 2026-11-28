@@ -44,3 +44,13 @@ Every renderer runs `lib.fleet.check` first and throws if any check fails:
 - `lib.fleet.peersJsonFor { fleet; self; }`: `builtins.toJSON` of `peersRenderedFor`.
 - `lib.fleet.collectorSourcesFor { fleet; self; }`: sorted `{ node; address; identity; ca; }` list for a collector.
 - `lib.fleet.reachableFor { fleet; self; }`: `{ direct; relayed; }` reachability summary for a node or leaf.
+
+## Planned tailnet discovery per node
+
+Tailnet discovery is a per-node setting in the rendered `peers.json`
+`discovery` wrapper. Mesh and grant declarations still describe who may
+communicate. Enable the optional source only on nodes that can read their
+local tailnet daemon's socket, and choose explicit federation ports and
+exact tags. Keep an explicit address for peers that should always use a
+particular route. An address-less static entry requires an exact identity.
+See the [planned peers-file example](/concepts/discovery/#planned-tailnet-discovery).

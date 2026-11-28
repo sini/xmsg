@@ -1,7 +1,7 @@
 {
   "baseline": {
-    "linux": "Baseline 7bbff021273726ce2d3068b3b63a79364dec35bc plus 53 platform-independent Mission Control command tests",
-    "darwin": "Baseline 7bbff021273726ce2d3068b3b63a79364dec35bc plus 53 platform-independent Mission Control command tests"
+    "linux": "Baseline 7bbff021273726ce2d3068b3b63a79364dec35bc plus 53 platform-independent Mission Control command tests and 23 platform-independent tailnet discovery tests",
+    "darwin": "Baseline 7bbff021273726ce2d3068b3b63a79364dec35bc plus 53 platform-independent Mission Control command tests and 23 platform-independent tailnet discovery tests"
   },
   "integration_targets": [
     "tests/agent_sock.rs",
@@ -131,13 +131,13 @@
   ],
   "platforms": {
     "linux": {
-      "passed": 1955,
+      "passed": 1978,
       "failed": 0,
       "ignored": 13,
       "summaries": 127
     },
     "darwin": {
-      "passed": 1940,
+      "passed": 1963,
       "failed": 0,
       "ignored": 13,
       "summaries": 127

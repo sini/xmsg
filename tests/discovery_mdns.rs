@@ -264,6 +264,7 @@ fn m3_eligibility_by_root() {
     let now = Instant::now();
     let mut table = CandidateTable::new();
     let at = |addr: &str, root_fp| Candidate {
+        insertion_gen: 0,
         addr: addr.parse().unwrap(),
         source: Source::Mdns,
         hint: None,
@@ -1725,6 +1726,7 @@ mod mdns_tests {
                 .write()
                 .unwrap()
                 .inject_for_test(xmsg::discovery::Candidate {
+                    insertion_gen: 0,
                     addr: peer_addr,
                     source: xmsg::discovery::Source::Mdns,
                     hint: Some("abcdef0123456789abcdef0123456789".into()),

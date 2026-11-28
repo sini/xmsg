@@ -120,6 +120,17 @@ Persistent state defaults to `~/.local/state/xmsg/xmsg.db`, or
 [backup procedure](/operations/docker/#upgrades-and-backups); the runtime socket directory is
 not persistent state.
 
+## Planned tailnet discovery on macOS
+
+The provisional socket for a CLI or Homebrew `tailscaled` daemon is
+`/var/run/tailscaled.socket`. Use the optional `tailscale.socket` setting
+for a different local path. The xmsg service account must be able to
+read the socket. The App Store and standalone GUI variants have no
+verified unprivileged socket path for this feature. Without a readable
+socket, the source reports unavailable and xmsg continues serving.
+See [planned tailnet discovery](/concepts/discovery/#planned-tailnet-discovery).
+This socket is separate from the Local Network permission for LAN mDNS.
+
 ## Connect Claude Code
 
 Use the absolute installed executable in your Claude Code MCP configuration:

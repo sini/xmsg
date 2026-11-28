@@ -43,6 +43,8 @@ pub struct State {
     pub changed: Arc<Notify>,
     pub probes: Arc<Semaphore>,
     pub mdns_status: SharedStatus,
+    pub(super) tailnet_status: Mutex<super::TailnetStatus>,
+    pub(super) tailnet_reload: Notify,
     pub mdns_trigger: Arc<AtomicBool>,
     pub mdns_close_trigger: Arc<AtomicBool>,
     tables: Mutex<Tables>,
@@ -55,6 +57,8 @@ impl Default for State {
             changed: Arc::new(Notify::new()),
             probes: Arc::new(Semaphore::new(4)),
             mdns_status: SharedStatus::default(),
+            tailnet_status: Mutex::default(),
+            tailnet_reload: Notify::new(),
             mdns_trigger: Arc::new(AtomicBool::new(false)),
             mdns_close_trigger: Arc::new(AtomicBool::new(false)),
             tables: Mutex::new(Tables::default()),
@@ -63,18 +67,30 @@ impl Default for State {
 }
 
 impl State {
+    pub(crate) fn reset_tailnet_status(&self) {
+        *self
+            .tailnet_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = super::TailnetStatus::starting();
+        self.tailnet_reload.notify_one();
+    }
+
     pub(crate) fn identity_uris(
         &self,
         policy: &Arc<PeersMap>,
         now: Instant,
         wall_now: i64,
     ) -> Vec<String> {
-        let active = self.active_addresses(now);
+        let candidates = self
+            .candidates
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let active = address_set(&candidates, now);
         let mut tables = self
             .tables
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        prune(&mut tables, policy, &active, now, wall_now);
+        prune(&mut tables, policy, &active, &candidates, now, wall_now);
         tables.presence.keys().cloned().collect()
     }
 
@@ -130,18 +146,31 @@ impl State {
     }
 
     fn active_addresses(&self, now: Instant) -> HashSet<SocketAddr> {
-        self.candidates
+        let candidates = self
+            .candidates
             .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .snapshot(now)
-            .into_iter()
-            .map(|candidate| candidate.addr)
-            .collect()
+            .unwrap_or_else(|error| error.into_inner());
+        address_set(&candidates, now)
     }
 
     // Only a completed, exact-rule TLS proof may supply this record.
     pub(crate) fn record_verified(
         &self,
+        presence: Presence,
+        current_policy: &Arc<PeersMap>,
+        now: Instant,
+        wall_now: i64,
+    ) -> bool {
+        let candidates = self
+            .candidates
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        self.record_verified_in(&candidates, presence, current_policy, now, wall_now)
+    }
+
+    pub(crate) fn record_verified_in(
+        &self,
+        candidates: &CandidateTable,
         mut presence: Presence,
         current_policy: &Arc<PeersMap>,
         now: Instant,
@@ -175,7 +204,7 @@ impl State {
             .min(presence.candidate.expires_at)
             .min(proof_expiry)
             .min(certificate_expiry);
-        let active = self.active_addresses(now);
+        let active = address_set(candidates, now);
         if presence.expires_at <= now || !active.contains(&presence.candidate.addr) {
             return false;
         }
@@ -183,7 +212,14 @@ impl State {
             .tables
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        prune(&mut tables, current_policy, &active, now, wall_now);
+        prune(
+            &mut tables,
+            current_policy,
+            &active,
+            candidates,
+            now,
+            wall_now,
+        );
         if tables.presence.len() >= MDNS_CAP && !tables.presence.contains_key(&presence.uri) {
             let oldest = tables
                 .presence
@@ -206,12 +242,16 @@ impl State {
         now: Instant,
         wall_now: i64,
     ) -> Option<Presence> {
-        let active = self.active_addresses(now);
+        let candidates = self
+            .candidates
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let active = address_set(&candidates, now);
         let mut tables = self
             .tables
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        prune(&mut tables, policy, &active, now, wall_now);
+        prune(&mut tables, policy, &active, &candidates, now, wall_now);
         tables
             .presence
             .get(uri)
@@ -289,6 +329,13 @@ impl State {
     }
 }
 
+fn address_set(candidates: &CandidateTable, now: Instant) -> HashSet<SocketAddr> {
+    candidates
+        .live(now)
+        .map(|candidate| candidate.addr)
+        .collect()
+}
+
 fn configured_exact_rule(policy: &PeersMap, rule: &str) -> bool {
     policy
         .get(rule)
@@ -307,6 +354,7 @@ fn prune(
     tables: &mut Tables,
     policy: &Arc<PeersMap>,
     active: &HashSet<SocketAddr>,
+    candidates: &CandidateTable,
     now: Instant,
     wall_now: i64,
 ) {
@@ -315,6 +363,7 @@ fn prune(
         row.expires_at > now
             && row.not_after > wall_now
             && active.contains(&row.candidate.addr)
+            && candidates.is_current(&row.candidate, now)
             && Arc::ptr_eq(&row.policy, policy)
     });
     tables.negative.retain(|(addr, _), row| {
@@ -329,6 +378,7 @@ mod tests {
 
     fn candidate(state: &State, now: Instant, ttl: u64) -> Candidate {
         let candidate = Candidate {
+            insertion_gen: 0,
             addr: "192.0.2.1:7788".parse().unwrap(),
             source: Source::Mdns,
             hint: Some("untrusted hint".into()),
@@ -369,6 +419,23 @@ mod tests {
                 .unwrap();
         }
         Arc::new(policy)
+    }
+
+    #[test]
+    fn record_with_held_candidates_never_reacquires_the_lock() {
+        // A recursive read can appear to work until a writer is waiting.
+        let source = include_str!("state.rs");
+        let body = source
+            .split_once(concat!("fn record_", "verified_in("))
+            .unwrap()
+            .1
+            .split_once("pub(crate) fn lookup(")
+            .unwrap()
+            .0;
+        assert!(
+            !body.contains("self.active_addresses(") && !body.contains("self.candidates"),
+            "verified record re-locks the held candidate table"
+        );
     }
 
     #[test]
