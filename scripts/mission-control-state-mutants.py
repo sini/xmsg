@@ -708,6 +708,31 @@ CASES.update({
         'matching consumed replay must remain available at work saturation',
         (edit(COMMAND, '            let frozen = decode(&row.request_json)?;\n            self.command_entitled(&state, &record.record_id, &frozen)?;\n            if !binding.consumed', '            let frozen = decode(&row.request_json)?;\n            self.command_entitled(&state, &record.record_id, &frozen)?;\n            let _replay_slot = self.commands.work_slot(&record.record_id, &self.config)?;\n            if !binding.consumed'),),
     ),
+    "m-gr1-prepare-ignores-grant": (
+        f'{TRANSPORT_TEST}grant_rate_cell2_and_cell3_separate_prepare_and_commit_ceilings',
+        '4th fresh prepare under rate=3',
+        (edit(COMMAND, '            Grants::Delegated { grant } => ceiling.min(grant.rate as usize),', '            Grants::Delegated { grant } => if matches!(action, Charge::Prepare) { ceiling } else { ceiling.min(grant.rate as usize) },'),),
+    ),
+    "m-gr2-combined-pool": (
+        f'{TRANSPORT_TEST}grant_rate_cell2_and_cell3_separate_prepare_and_commit_ceilings',
+        'budget_exceeded',
+        (edit(COMMAND, '        let (events, ceiling) = match action {\n            Charge::Prepare => (&mut budget.prepares, PREPARES_PER_MINUTE),\n            Charge::Commit => (&mut budget.commits, COMMITS_PER_MINUTE),\n        };\n        let ceiling = match &record.grants {\n            Grants::Delegated { grant } => ceiling.min(grant.rate as usize),\n            _ => ceiling,\n        };\n        if events.len() >= ceiling {', '        let combined = budget.prepares.len() + budget.commits.len();\n        let (events, ceiling) = match action {\n            Charge::Prepare => (&mut budget.prepares, PREPARES_PER_MINUTE),\n            Charge::Commit => (&mut budget.commits, COMMITS_PER_MINUTE),\n        };\n        let ceiling = match &record.grants {\n            Grants::Delegated { grant } => ceiling.min(grant.rate as usize),\n            _ => ceiling,\n        };\n        let used = if matches!(record.grants, Grants::Delegated { .. }) { combined } else { events.len() };\n        if used >= ceiling {'),),
+    ),
+    "m-gr3-commit-ignores-grant": (
+        f'{TRANSPORT_TEST}grant_rate_cell2_and_cell3_separate_prepare_and_commit_ceilings',
+        'assertion `left == right` failed',
+        (edit(COMMAND, '            Grants::Delegated { grant } => ceiling.min(grant.rate as usize),', '            Grants::Delegated { grant } => if matches!(action, Charge::Commit) { ceiling } else { ceiling.min(grant.rate as usize) },'),),
+    ),
+    "m-gr4-mint-accepts-6": (
+        f'{TRANSPORT_TEST}grant_rate_cell1_mint_bound_enforces_one_to_five',
+        'mint_delegated must refuse rate=6',
+        (edit(AUTHORITY, '            || !(1..=5).contains(&grant.rate)', '            || !(1..=6).contains(&grant.rate)'),),
+    ),
+    "m-gr5-window-le": (
+        f'{TRANSPORT_TEST}grant_rate_cell4_boundaries_one_five_and_exact_half_open_window',
+        'StatusCode::OK | StatusCode::NOT_FOUND',
+        (edit(COMMAND, '        let live = |time: &i64| at.saturating_sub(*time) < RATE_WINDOW_MS;', '        let live = |time: &i64| at.saturating_sub(*time) <= RATE_WINDOW_MS;'),),
+    ),
 })
 
 
