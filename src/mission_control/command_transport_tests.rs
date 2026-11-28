@@ -5,6 +5,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -21,7 +22,8 @@ use super::authority::{
 };
 use super::command::{CommandDouble, DoubleOutcome, ExactCommandAuthorityFixture};
 use super::tests::{
-    command_double_transport_fixture, exact_command_transport_fixture, transport_owner_records,
+    command_double_transport_fixture, command_double_transport_fixture_with_ttl,
+    command_rows_for_test, exact_command_transport_fixture, transport_owner_records,
 };
 use super::Issuer;
 
@@ -1428,4 +1430,398 @@ async fn command_budget_refusals_use_the_real_http_and_websocket_envelopes() {
             }
         }
     }
+}
+
+async fn delegated_double_carrier(
+    rate: u32,
+    intent_ttl_ms: u64,
+) -> (
+    Oidc,
+    tempfile::TempDir,
+    Arc<Issuer>,
+    Arc<ExactCommandAuthorityFixture>,
+    Arc<CommandDouble>,
+    Carrier,
+    Value,
+) {
+    let oidc = Oidc::new_at(now_epoch_secs()).await;
+    let store = tempfile::tempdir().unwrap();
+    let (issuer, fixture, double) =
+        command_double_transport_fixture_with_ttl(&oidc, &store, intent_ttl_ms).await;
+    *double.outcome.lock().unwrap() = Some(DoubleOutcome::Admitted);
+    let (browser, _, _) = transport_owner_records(&issuer, &oidc.issuer());
+    let target = target();
+    let mut bounds = grant("rate-test", &[&target]);
+    bounds.rate = rate;
+    let actor = delegated(&issuer, &browser.record.principal, bounds);
+    fixture.grant(&actor.record.principal, target.clone());
+    let carrier = Carrier::with_issued(issuer.clone(), actor).await;
+    (oidc, store, issuer, fixture, double, carrier, target)
+}
+
+async fn commit_and_settle_admitted(
+    transport: &mut CommandTransport,
+    double: &CommandDouble,
+    correlation: u32,
+    intent: &Value,
+) -> Value {
+    let initial = transport.commit(correlation, intent).await;
+    assert_eq!(initial["outcome"], "effect_unknown", "{initial}");
+    release_admitted(double);
+    if let Some(socket) = &mut transport.socket {
+        let pushed = ws_next(socket).await;
+        assert_eq!(pushed["outcome"], "admitted", "{pushed}");
+        assert_eq!(pushed["request_id"], intent["request_id"], "{pushed}");
+        return pushed;
+    }
+    let request_id = intent["request_id"].as_str().unwrap().to_owned();
+    timeout(RESPONSE_TIMEOUT, async {
+        loop {
+            let observed = transport.carrier.lookup(&request_id).await;
+            match observed["outcome"].as_str() {
+                Some("admitted") => return observed,
+                Some("effect_unknown") => tokio::task::yield_now().await,
+                other => panic!("unexpected settled HTTP outcome {other:?}: {observed}"),
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+fn intent_is_consumed(issuer: &Issuer, intent_token: &str) -> bool {
+    let hash: [u8; 32] = Sha256::digest(intent_token.as_bytes()).into();
+    let state = issuer.authority.locked().unwrap();
+    super::command_store::intent(&state.conn, &hash)
+        .unwrap()
+        .unwrap()
+        .consumed
+}
+
+#[tokio::test]
+async fn grant_rate_cell1_mint_bound_enforces_one_to_five() {
+    let oidc = Oidc::new_at(now_epoch_secs()).await;
+    let store = tempfile::tempdir().unwrap();
+    let (issuer, _, _) = command_double_transport_fixture(&oidc, &store).await;
+    let (browser, _, _) = transport_owner_records(&issuer, &oidc.issuer());
+    let owner = browser.record.principal;
+    let target = target();
+
+    for bad_rate in [0, 6] {
+        let mut bounds = grant("bad-rate", &[&target]);
+        bounds.rate = bad_rate;
+        assert!(
+            matches!(
+                issuer.authority.mint_delegated(&owner, bounds),
+                Err(AuthorityError::Invalid)
+            ),
+            "mint_delegated must refuse rate={bad_rate}"
+        );
+    }
+    for ok_rate in [1, 5] {
+        let mut bounds = grant(&format!("ok-rate-{ok_rate}"), &[&target]);
+        bounds.rate = ok_rate;
+        assert!(
+            issuer.authority.mint_delegated(&owner, bounds).is_ok(),
+            "mint_delegated must accept rate={ok_rate}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn grant_rate_cell2_and_cell3_separate_prepare_and_commit_ceilings() {
+    let (_oidc, _store, issuer, fixture, double, carrier, target) =
+        delegated_double_carrier(3, 120_000).await;
+    let mut transport = CommandTransport {
+        carrier,
+        socket: None,
+    };
+    let req = |id: u32, now: i64| prepare(&format!("{id:032x}"), now, &target);
+    let base = now_epoch_secs() * 1000;
+
+    // Seed I1 outside the 60 s prepare window so 4 live intents exist for commits.
+    fixture.freeze_clock(base);
+    let i1 = transport.prepare(1, req(1, base)).await;
+    assert_eq!(i1["type"], "prepared");
+
+    let mut intents = vec![i1];
+    for idx in 2..=4u32 {
+        let t = base + 60_000 + i64::from(idx - 1);
+        fixture.freeze_clock(t);
+        let prepared = transport.prepare(idx, req(idx, t)).await;
+        assert_eq!(prepared["type"], "prepared");
+        intents.push(prepared);
+    }
+
+    // Commit I1 (outstanding drops to 2 < 4, principal prepares < 10), then verify cell 3:
+    // a 4th fresh prepare in the same 60 s window is refused by grant.rate (catches M-GR1).
+    fixture.freeze_clock(base + 60_004);
+    let r1 = commit_and_settle_admitted(&mut transport, &double, 5, &intents[0]).await;
+    assert_eq!(r1["outcome"], "admitted", "{r1}");
+    assert_prepare_rate_refusal(
+        &mut transport,
+        6,
+        req(5, base + 60_004),
+        "4th fresh prepare under rate=3",
+    )
+    .await;
+
+    // Commits I2 and I3 succeed (catches M-GR2 combined pool).
+    for (offset, intent) in [(60_005, &intents[1]), (60_006, &intents[2])] {
+        fixture.freeze_clock(base + offset);
+        let receipt = commit_and_settle_admitted(&mut transport, &double, 7, intent).await;
+        assert_eq!(receipt["outcome"], "admitted", "{receipt}");
+    }
+
+    // 4th commit I4 is refused budget_exceeded and leaves I4 unconsumed (catches M-GR3).
+    fixture.freeze_clock(base + 60_007);
+    let r4 = transport.commit(8, &intents[3]).await;
+    assert_eq!(r4["outcome"], "refused", "{r4}");
+    assert_eq!(r4["code"], "budget_exceeded", "{r4}");
+    assert!(!intent_is_consumed(
+        &issuer,
+        intents[3]["intent"].as_str().unwrap()
+    ));
+
+    // Clean-commit retry at base + 120_006 (< base + 180_003): proves I4 was not expired or invalid.
+    fixture.freeze_clock(base + 120_006);
+    let r4_retry = commit_and_settle_admitted(&mut transport, &double, 9, &intents[3]).await;
+    assert_eq!(r4_retry["outcome"], "admitted", "{r4_retry}");
+    assert!(intent_is_consumed(
+        &issuer,
+        intents[3]["intent"].as_str().unwrap()
+    ));
+}
+
+#[tokio::test]
+async fn grant_rate_cell4_boundaries_one_five_and_exact_half_open_window() {
+    // Arm A: rate = 1 with staggered commit
+    {
+        let (_oidc, _store, issuer, fixture, double, carrier, target) =
+            delegated_double_carrier(1, 120_000).await;
+        let mut transport = CommandTransport {
+            carrier,
+            socket: None,
+        };
+        let req = |id: u32, now: i64| prepare(&format!("{id:032x}"), now, &target);
+        let base = now_epoch_secs() * 1000;
+
+        fixture.freeze_clock(base);
+        let i1 = transport.prepare(1, req(1, base)).await;
+        assert_eq!(i1["type"], "prepared");
+
+        fixture.freeze_clock(base + 60_001);
+        let i2 = transport.prepare(2, req(2, base + 60_001)).await;
+        assert_eq!(i2["type"], "prepared");
+
+        fixture.freeze_clock(base + 60_002);
+        assert_prepare_rate_refusal(&mut transport, 3, req(3, base + 60_002), "rate=1 prepare 2")
+            .await;
+
+        fixture.freeze_clock(base + 60_003);
+        let r1 = commit_and_settle_admitted(&mut transport, &double, 4, &i1).await;
+        assert_eq!(r1["outcome"], "admitted", "{r1}");
+
+        fixture.freeze_clock(base + 60_004);
+        let r2 = transport.commit(5, &i2).await;
+        assert_eq!(r2["outcome"], "refused", "{r2}");
+        assert_eq!(r2["code"], "budget_exceeded", "{r2}");
+        assert!(!intent_is_consumed(&issuer, i2["intent"].as_str().unwrap()));
+    }
+
+    // Arm B: rate = 5 interleaved to stay below 4-outstanding cap
+    {
+        let (_oidc, _store, _issuer, fixture, double, carrier, target) =
+            delegated_double_carrier(5, 60_000).await;
+        let mut transport = CommandTransport {
+            carrier,
+            socket: None,
+        };
+        let req = |id: u32, now: i64| prepare(&format!("{id:032x}"), now, &target);
+        let base = now_epoch_secs() * 1000;
+
+        for k in 0..5u32 {
+            let t = base + i64::from(k);
+            fixture.freeze_clock(t);
+            let p = transport.prepare(k + 1, req(k + 1, t)).await;
+            assert_eq!(p["type"], "prepared");
+            let c = commit_and_settle_admitted(&mut transport, &double, k + 10, &p).await;
+            assert_eq!(c["outcome"], "admitted", "{c}");
+        }
+        fixture.freeze_clock(base + 5);
+        assert_prepare_rate_refusal(&mut transport, 20, req(6, base + 5), "rate=5 prepare 6").await;
+    }
+
+    // Arm C: exact half-open 60,000 ms prepare boundary (catches M-GR5 at 60,000)
+    {
+        let (_oidc, _store, _issuer, fixture, double, carrier, target) =
+            delegated_double_carrier(1, 120_000).await;
+        let mut transport = CommandTransport {
+            carrier,
+            socket: None,
+        };
+        let req = |id: u32, now: i64| prepare(&format!("{id:032x}"), now, &target);
+        let base = now_epoch_secs() * 1000;
+
+        fixture.freeze_clock(base);
+        let i1 = transport.prepare(1, req(1, base)).await;
+        assert_eq!(i1["type"], "prepared");
+        let c1 = commit_and_settle_admitted(&mut transport, &double, 2, &i1).await;
+        assert_eq!(c1["outcome"], "admitted", "{c1}");
+
+        fixture.freeze_clock(base + 59_999);
+        assert_prepare_rate_refusal(
+            &mut transport,
+            3,
+            req(2, base + 59_999),
+            "1 ms before 60,000 prepare boundary",
+        )
+        .await;
+
+        fixture.freeze_clock(base + 60_000);
+        let i2 = transport.prepare(4, req(2, base + 60_000)).await;
+        assert_eq!(i2["type"], "prepared", "at exact 60,000 ms boundary: {i2}");
+    }
+
+    // Arm D: exact half-open 60,000 ms commit boundary
+    {
+        let (_oidc, _store, issuer, fixture, double, carrier, target) =
+            delegated_double_carrier(1, 120_000).await;
+        let mut transport = CommandTransport {
+            carrier,
+            socket: None,
+        };
+        let req = |id: u32, now: i64| prepare(&format!("{id:032x}"), now, &target);
+        let base = now_epoch_secs() * 1000;
+
+        fixture.freeze_clock(base);
+        let i1 = transport.prepare(1, req(1, base)).await;
+        assert_eq!(i1["type"], "prepared");
+
+        fixture.freeze_clock(base + 1_000);
+        let c1 = commit_and_settle_admitted(&mut transport, &double, 2, &i1).await;
+        assert_eq!(c1["outcome"], "admitted", "{c1}");
+
+        fixture.freeze_clock(base + 60_000);
+        let i2 = transport.prepare(3, req(2, base + 60_000)).await;
+        assert_eq!(i2["type"], "prepared");
+
+        fixture.freeze_clock(base + 60_999);
+        let c2_early = transport.commit(4, &i2).await;
+        assert_eq!(c2_early["outcome"], "refused", "{c2_early}");
+        assert_eq!(c2_early["code"], "budget_exceeded", "{c2_early}");
+        assert!(!intent_is_consumed(&issuer, i2["intent"].as_str().unwrap()));
+
+        fixture.freeze_clock(base + 61_000);
+        let c2_ok = commit_and_settle_admitted(&mut transport, &double, 5, &i2).await;
+        assert_eq!(c2_ok["outcome"], "admitted", "{c2_ok}");
+    }
+}
+
+#[tokio::test]
+async fn grant_rate_cell5_replays_are_uncharged_under_saturated_counters() {
+    for websocket in [false, true] {
+        let (_oidc, _store, issuer, fixture, double, carrier, target) =
+            delegated_double_carrier(3, 120_000).await;
+        let socket = if websocket {
+            Some(carrier.ws().await)
+        } else {
+            None
+        };
+        let mut transport = CommandTransport { carrier, socket };
+        let req = |id: u32, now: i64| prepare(&format!("{id:032x}"), now, &target);
+        let base = now_epoch_secs() * 1000;
+
+        fixture.freeze_clock(base);
+        let i1 = transport.prepare(1, req(1, base)).await;
+        assert_eq!(i1["type"], "prepared");
+
+        let mut intents = vec![i1];
+        for idx in 2..=4u32 {
+            let t = base + 60_000 + i64::from(idx - 1);
+            fixture.freeze_clock(t);
+            let p = transport.prepare(idx, req(idx, t)).await;
+            assert_eq!(p["type"], "prepared");
+            intents.push(p);
+        }
+
+        let mut last_receipt = Value::Null;
+        for (idx, offset) in [(0usize, 60_004), (1, 60_005), (2, 60_006)] {
+            fixture.freeze_clock(base + offset);
+            let c =
+                commit_and_settle_admitted(&mut transport, &double, 10 + idx as u32, &intents[idx])
+                    .await;
+            assert_eq!(c["outcome"], "admitted", "{c}");
+            last_receipt = c;
+        }
+        let expected_receipt_id = last_receipt["receipt_id"].as_str().unwrap().to_owned();
+        let before_counts = counters(&issuer);
+        let before_rows = command_rows_for_test(&issuer);
+        let before_submitted = double.submitted.available_permits();
+
+        // t = 60,008: replay I3's accepted prepare (same requested_at = base + 60_002) -> stored receipt with lookup: true
+        fixture.freeze_clock(base + 60_008);
+        let replay_p = transport.prepare(20, req(3, base + 60_002)).await;
+        assert_eq!(replay_p["lookup"], true, "{replay_p}");
+        assert_eq!(replay_p["receipt_id"], expected_receipt_id, "{replay_p}");
+        assert_eq!(counters(&issuer), before_counts);
+        assert_eq!(command_rows_for_test(&issuer), before_rows);
+        assert_eq!(double.submitted.available_permits(), before_submitted);
+
+        // t = 60,009: replay I3's accepted commit -> stored receipt with lookup: true
+        fixture.freeze_clock(base + 60_009);
+        let replay_c = transport.commit(21, &intents[2]).await;
+        assert_eq!(replay_c["lookup"], true, "{replay_c}");
+        assert_eq!(replay_c["receipt_id"], expected_receipt_id, "{replay_c}");
+        assert_eq!(counters(&issuer), before_counts);
+        assert_eq!(command_rows_for_test(&issuer), before_rows);
+        assert_eq!(double.submitted.available_permits(), before_submitted);
+
+        // t = 60,010: eligible fresh prepare I5 is still rate_limited
+        fixture.freeze_clock(base + 60_010);
+        assert_prepare_rate_refusal(
+            &mut transport,
+            22,
+            req(5, base + 60_010),
+            "fresh prepare after replays",
+        )
+        .await;
+
+        // t = 60,011: eligible fresh commit I4 is still budget_exceeded and unconsumed
+        fixture.freeze_clock(base + 60_011);
+        let c4 = transport.commit(23, &intents[3]).await;
+        assert_eq!(c4["outcome"], "refused", "{c4}");
+        assert_eq!(c4["code"], "budget_exceeded", "{c4}");
+        assert!(!intent_is_consumed(
+            &issuer,
+            intents[3]["intent"].as_str().unwrap()
+        ));
+    }
+}
+
+#[tokio::test]
+async fn grant_rate_cell6_respects_principal_four_outstanding_cap() {
+    let (_oidc, _store, _issuer, fixture, _double, carrier, target) =
+        delegated_double_carrier(5, 60_000).await;
+    let mut transport = CommandTransport {
+        carrier,
+        socket: None,
+    };
+    let req = |id: u32, now: i64| prepare(&format!("{id:032x}"), now, &target);
+    let base = now_epoch_secs() * 1000;
+
+    for k in 0..4u32 {
+        let t = base + i64::from(k);
+        fixture.freeze_clock(t);
+        let p = transport.prepare(k + 1, req(k + 1, t)).await;
+        assert_eq!(p["type"], "prepared");
+    }
+    fixture.freeze_clock(base + 4);
+    assert_prepare_rate_refusal(
+        &mut transport,
+        5,
+        req(5, base + 4),
+        "5th prepare hits 4-outstanding cap while grant has 1 prepare left",
+    )
+    .await;
 }
