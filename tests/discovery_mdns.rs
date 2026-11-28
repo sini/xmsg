@@ -239,14 +239,20 @@ fn check_peers_validates_the_key() {
         json!({"mdns": {}, "announce": "browse_only"}),
         json!({"mdns": {}, "announce": "always"}),
         json!({"mdns": {"browse": true, "announce": false}, "ttl_secs": 300}),
+        json!({"tailnet": {
+            "enabled": true, "provider": "tailscale", "ports": [7788],
+            "tailscale": {"tags": ["tag:xmsg"]}
+        }}),
     ] {
         let ok = check_peers(good.clone());
         assert!(ok.status.success(), "{good}: {ok:?}");
     }
-    let tailnet = check_peers(json!({"tailnet": {"ports": [7788]}}));
-    assert!(!tailnet.status.success());
-    assert!(String::from_utf8_lossy(&tailnet.stderr).contains("not supported by this build"));
     for bad in [
+        json!({"tailnet": {"ports": [7788]}}),
+        json!({"tailnet": {
+            "enabled": true, "provider": "tailscale", "ports": [7788],
+            "tailscale": {"tags": []}
+        }}),
         json!({"mdns": {"brwse": true}}),
         json!({"mdns": {}, "announce": "forever"}),
         json!({"ttl_secs": 601}),
