@@ -1751,18 +1751,19 @@ fn set_wall_budget(f: &Fixture, millis: u64) {
         )
         .unwrap();
 }
-fn budget_probe_backend(f: &Fixture, probe: &Path, startup_gate: Option<&Path>) -> PathBuf {
+fn budget_probe_backend(
+    f: &Fixture,
+    probe: &Path,
+    startup_gate: &Path,
+    stall_initialize: bool,
+) -> PathBuf {
     let original = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake_acp_process.py");
     let script = f.dir.path().join("budget_backend.py");
-    let body = if let Some(gate) = startup_gate {
-        format!(
-            "gate=socket.socket(socket.AF_UNIX)\ngate.connect({})\ngate.sendall(b'R')\nassert gate.recv(1)==b'G'\ngate.close()",
-            serde_json::to_string(&gate.to_string_lossy()).unwrap()
-        )
-    } else {
-        String::new()
-    };
-    let continuation = if startup_gate.is_some() {
+    let body = format!(
+        "gate=socket.socket(socket.AF_UNIX)\ngate.connect({})\ngate.sendall(b'R')\nassert gate.recv(1)==b'G'\ngate.close()",
+        serde_json::to_string(&startup_gate.to_string_lossy()).unwrap()
+    );
+    let continuation = if stall_initialize {
         "s.recv(1)".into()
     } else {
         format!(
@@ -1844,7 +1845,7 @@ fn broker_death_during_initialize_cannot_bypass_supervisor_wall_budget() {
     let listener = UnixListener::bind(&probe).unwrap();
     let gate = f.dir.path().join("cold-start.sock");
     let gate_listener = UnixListener::bind(&gate).unwrap();
-    let backend = budget_probe_backend(&f, &probe, Some(&gate));
+    let backend = budget_probe_backend(&f, &probe, &gate, true);
     let (mut broker, _barrier) = spawn_broker(&f, "after_spawn", Some(backend));
     let mut gate = accept_fixture(&gate_listener, "cold-start barrier").unwrap();
     gate.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -1906,41 +1907,118 @@ fn broker_death_during_initialize_cannot_bypass_supervisor_wall_budget() {
 }
 #[test]
 fn stalled_accepted_client_cannot_postpone_execution_wall_budget() {
+    use std::time::Instant;
+
     let f = fixture();
-    set_wall_budget(&f, 500);
+    let wall_budget = Duration::from_secs(1);
+    let tolerance = Duration::from_millis(250);
+    set_wall_budget(&f, wall_budget.as_millis() as u64);
     admit(&f);
     let backend_probe = f.dir.path().join("client-budget-backend.sock");
     let backend_listener = UnixListener::bind(&backend_probe).unwrap();
+    let startup_gate = f.dir.path().join("client-budget-startup.sock");
+    let startup_listener = UnixListener::bind(&startup_gate).unwrap();
     let accepted = f.dir.path().join("accepted.sock");
     let accepted_listener = UnixListener::bind(&accepted).unwrap();
-    let mut cfg = fake_runtime(&f);
-    cfg.fixture.as_mut().unwrap().backend = budget_probe_backend(&f, &backend_probe, None);
-    cfg.fixture.as_mut().unwrap().accept_probe = Some(accepted);
-    let controller = SupervisorController::new(cfg);
-    let running = controller.start_admitted(&f.service, 1, 100).unwrap();
-    let mut backend = accept_fixture(&backend_listener, "wall-budget backend").unwrap();
-    backend
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    let mut byte = [0];
-    backend.read_exact(&mut byte).unwrap();
     let socket = f
         .runtime
         .root
         .join(component("session-1", 1))
         .join("supervisor.sock");
-    let mut client = UnixStream::connect(socket).unwrap();
-    client.write_all(b"{").unwrap();
-    let accepted_signal = accept_fixture(&accepted_listener, "client accepted").unwrap();
-    let accepted_text: String = read_frame(&accepted_signal).unwrap();
-    assert_eq!(accepted_text, "accepted");
-    let ended = backend.read(&mut byte);
-    assert!(
-        matches!(ended, Ok(0)),
-        "accepted client extended supervisor wall budget: {ended:?}"
-    );
-    assert_eq!(running.state, ExecutionState::Running);
+    let (mut spawn_gate, spawn_gate_child) = UnixStream::pair().unwrap();
+    let mut cfg = fake_runtime(&f);
+    cfg.barrier = Some(FixtureBarrier {
+        point: "before_spawn".into(),
+        fd: spawn_gate_child.as_raw_fd(),
+    });
+    cfg.fixture.as_mut().unwrap().backend =
+        budget_probe_backend(&f, &backend_probe, &startup_gate, false);
+    cfg.fixture.as_mut().unwrap().accept_probe = Some(accepted);
+    let controller = SupervisorController::new(cfg);
+
+    std::thread::scope(|scope| {
+        let startup = scope.spawn(|| controller.start_admitted(&f.service, 1, 100));
+        let pause: serde_json::Value =
+            read_frame_until(&spawn_gate, Instant::now() + Duration::from_secs(3)).unwrap();
+        assert_eq!(pause["point"], "before_spawn");
+        let start_not_before = Instant::now();
+        spawn_gate.write_all(b"G").unwrap();
+        drop(spawn_gate);
+
+        let mut gate = accept_fixture(&startup_listener, "bound supervisor listener").unwrap();
+        gate.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut byte = [0];
+        gate.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'R']);
+        let start_not_after = Instant::now();
+
+        // The backend can signal only after bind and cannot initialize before release.
+        let mut client = UnixStream::connect(&socket).unwrap();
+        client.write_all(b"{").unwrap();
+        gate.write_all(b"G").unwrap();
+
+        let mut backend = accept_fixture(&backend_listener, "wall-budget backend").unwrap();
+        backend
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        backend.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'R']);
+        let earliest = start_not_before + wall_budget - tolerance;
+        let latest = start_not_after + wall_budget + tolerance;
+        let accepted_signal = accept_fixture(&accepted_listener, "client accepted").unwrap();
+        let accepted_text: String = read_frame_until(&accepted_signal, latest).unwrap();
+        assert_eq!(accepted_text, "accepted");
+        let remaining = latest.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "no wall budget remained after accepting the stalled client"
+        );
+        backend.set_read_timeout(Some(remaining)).unwrap();
+        let ended = backend.read(&mut byte);
+        let eof = Instant::now();
+        assert!(
+            matches!(ended, Ok(0)),
+            "accepted client extended supervisor wall budget: {ended:?}"
+        );
+        assert!(
+            (earliest..=latest).contains(&eof),
+            "backend EOF at {:?} after spawn release, expected {:?}..={:?}",
+            eof.saturating_duration_since(start_not_before),
+            earliest.duration_since(start_not_before),
+            latest.duration_since(start_not_before),
+        );
+        assert_eq!(
+            startup.join().unwrap().unwrap().state,
+            ExecutionState::Running
+        );
+        drop(client);
+
+        // Force the old late-connect ordering after the listener has closed.
+        let release_deadline = latest + Duration::from_secs(1);
+        loop {
+            match ExecutionLock::acquire(&f.runtime.root, "session-1", 1) {
+                Ok(_) => break,
+                Err(SupervisorError::Busy) if Instant::now() < release_deadline => {
+                    std::thread::yield_now();
+                }
+                Err(error) => {
+                    panic!("supervisor retained the execution lock after expiry: {error}")
+                }
+            }
+        }
+        assert_eq!(
+            UnixStream::connect(&socket).unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionRefused,
+            "the old post-startup connect must fail when scheduled after expiry",
+        );
+        eprintln!(
+            "accepted-stall control: start bracket {:?}, wall-budget EOF {:?} after spawn release",
+            start_not_after.duration_since(start_not_before),
+            eof.duration_since(start_not_before),
+        );
+    });
 }
+
 #[test]
 fn held_backend_exit_is_observed_before_attach_can_publish_running() {
     let f = fixture();
