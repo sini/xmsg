@@ -2543,3 +2543,123 @@ fn discovery_health_holds_policy_during_tailnet_status_sample() {
     );
     assert_eq!(health["tailnet"]["state"], "starting");
 }
+
+#[test]
+fn tailnet_preconnect_finishes_with_a_policy_writer_queued() {
+    use std::sync::mpsc;
+    use std::sync::TryLockError;
+
+    let ca = Ca::new();
+    let fixture = Fixture::with_discovery(&ca, &[(N, None)], &[], tailnet_only(7788));
+    let fs = fixture.fs.clone();
+    let policy = fs.current_peers();
+    let peer = fixture.peer(N);
+    let now = Instant::now();
+    // An absent candidate isolates the pre-connect fence from network activity.
+    let candidate = Candidate {
+        addr: "100.64.0.1:7788".parse().unwrap(),
+        source: Source::Tailnet,
+        insertion_gen: 0,
+        hint: None,
+        root_fp: None,
+        seen_at: now,
+        expires_at: now + Duration::from_secs(60),
+    };
+    let candidates = fs.discovery.candidates.write().unwrap();
+    let (done, result) = mpsc::channel();
+    let probe = {
+        let fs = fs.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let result = runtime.block_on(discovered(&fs, &peer, &policy, candidate));
+            let _ = done.send(matches!(result, Err(AppError::PeerRejected(ref detail))
+                if detail.contains("discovery candidate expired or policy changed")));
+        })
+    };
+    assert!(
+        wait_for_discovery_lock(|| matches!(
+            fs.dynamic_tls.try_write(),
+            Err(TryLockError::WouldBlock)
+        )),
+        "pre-connect did not hold the policy read while waiting for candidates"
+    );
+    let (entering, entered) = mpsc::channel();
+    let writer = {
+        let fs = fs.clone();
+        std::thread::spawn(move || {
+            entering.send(()).unwrap();
+            drop(fs.dynamic_tls.write().unwrap());
+        })
+    };
+    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    #[cfg(target_os = "linux")]
+    assert!(
+        wait_for_discovery_lock(|| matches!(
+            fs.dynamic_tls.try_read(),
+            Err(TryLockError::WouldBlock)
+        )),
+        "a queued Linux policy writer did not block new policy readers"
+    );
+    drop(candidates);
+
+    // Join only after the fence returns, since an inverted read can deadlock both threads.
+    let rejected = result
+        .recv_timeout(Duration::from_secs(2))
+        .expect("pre-connect re-entered policy read behind a queued writer");
+    probe.join().unwrap();
+    writer.join().unwrap();
+    assert!(
+        rejected,
+        "the absent candidate unexpectedly reached connect"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sweep_releases_expired_candidates_before_loading_policy() {
+    let ca = Ca::new();
+    let fixture = Fixture::with_discovery(&ca, &[(N, None)], &[], tailnet_only(7788));
+    let seen = Instant::now() - Duration::from_secs(2);
+    let addr = "100.64.0.1:7788".parse().unwrap();
+    assert!(fixture.fs.discovery.candidates.write().unwrap().upsert(
+        Candidate {
+            addr,
+            source: Source::Tailnet,
+            insertion_gen: 0,
+            hint: None,
+            root_fp: None,
+            seen_at: seen,
+            expires_at: seen + Duration::from_secs(1),
+        },
+        seen,
+    ));
+    assert!(fixture
+        .fs
+        .discovery
+        .candidates
+        .read()
+        .unwrap()
+        .addresses()
+        .contains(&addr));
+    let released = {
+        let policy = fixture.fs.dynamic_tls.write().unwrap();
+        let sweep = spawn_sweep(&fixture.fs);
+        let released = wait_for_discovery_lock(|| {
+            fixture
+                .fs
+                .discovery
+                .candidates
+                .try_read()
+                .is_ok_and(|table| !table.addresses().contains(&addr))
+        });
+        drop(policy);
+        sweep.abort();
+        released
+    };
+    assert!(
+        released,
+        "sweep held the candidate write while waiting for policy"
+    );
+}

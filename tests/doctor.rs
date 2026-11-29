@@ -1253,3 +1253,23 @@ fn tailnet_doctor_warns_when_starting_is_stuck() {
         "tailnet starting beyond 15 seconds did not warn"
     );
 }
+
+#[test]
+fn tailnet_doctor_passes_when_starting_recently() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let fixture = Fixture::new(json!({
+        "status":"ok", "sessions_dir":"ok",
+        "discovery":{"tailnet":{"state":"starting","since":now}}
+    }));
+    let (_, report) = fixture.report();
+    assert_eq!(
+        check(&report, "discovery.tailnet")["status"],
+        "pass",
+        "recent tailnet startup did not pass"
+    );
+}

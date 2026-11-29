@@ -194,6 +194,33 @@ CASES = {
         "verified record re-locks the held candidate table",
         [("state", "let active = address_set(candidates, now);", "let active = State::active_addresses(self, now);")],
     ),
+    "x15b-preconnect-relocks-policy": (
+        DIAL + "tailnet_preconnect_finishes_with_a_policy_writer_queued",
+        "pre-connect re-entered policy read behind a queued writer",
+        [("dial", "        table.is_current(&candidate, Instant::now())",
+          "        let _ = fs.current_peers();\n        table.is_current(&candidate, Instant::now())")],
+    ),
+    "x15d-sweep-holds-candidates-across-policy": (
+        DIAL + "sweep_releases_expired_candidates_before_loading_policy",
+        "sweep held the candidate write while waiting for policy",
+        [("dial", """            fs.discovery
+                .candidates
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .expire(Instant::now());
+            let policy = fs.current_peers();""",
+          """            let policy = {
+                let mut held = fs.discovery.candidates.write().unwrap_or_else(|e| e.into_inner());
+                held.expire(Instant::now());
+                fs.current_peers()
+            };""")],
+    ),
+    "x22b-warn-on-every-startup": (
+        "tailnet_doctor_passes_when_starting_recently",
+        "recent tailnet startup did not pass",
+        [("doctor", "now.saturating_sub(since) > 15);\n    let status",
+          "now.saturating_sub(since) >= 0);\n    let status")],
+    ),
 }
 
 
