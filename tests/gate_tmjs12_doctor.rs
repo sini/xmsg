@@ -649,3 +649,232 @@ fn mnau_missing_or_empty_db_option_never_falls_back_to_default() {
     assert_eq!(report.competing_managers.len(), 1);
     assert_eq!(report.service_owner, ServiceOwner::SystemdUser);
 }
+
+#[test]
+fn launchd_home_manager_wrapped_plist_detected_in_competing_managers() {
+    let tmp = TempDir::new().unwrap();
+    let uid = unsafe { libc::geteuid() };
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let run = tmp.path().join("run");
+    let agents = home.join("Library/LaunchAgents");
+    for d in [&home, &state, &run, &agents] {
+        make_private_dir(d);
+    }
+    let db = state.join("xmsg.db");
+    let http = run.join("http.sock");
+    let agent = run.join("agent.sock");
+    let register = run.join("register.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&http).unwrap();
+    let meta = fs::symlink_metadata(&http).unwrap();
+
+    fs::write(
+        agents.join("org.nix-community.home.xmsg.plist"),
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>org.nix-community.home.xmsg</string>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>RunAtLoad</key><true/>
+  <key>ProgramArguments</key><array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>/bin/wait4path /nix/store &amp;&amp; exec /Users/example/.local/share/xmsg/serve/xmsg serve --db-path '{}' --fed-listen 0.0.0.0:7788</string>
+  </array>
+</dict></plist>"#,
+            db.display()
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        agents.join("org.nix-community.home.xmsg-observe-collector.plist"),
+        format!(
+            r#"<plist><dict><key>ProgramArguments</key><array>
+  <string>/bin/sh</string><string>-c</string>
+  <string>/bin/wait4path /nix/store &amp;&amp; exec /nix/store/abc-xmsg/bin/xmsg observe-collector --state-dir '{}/observe-collector'</string>
+</array></dict></plist>"#,
+            state.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        agents.join("org.nix-community.home.xmsg-other-db.plist"),
+        format!(
+            r#"<plist><dict><key>ProgramArguments</key><array>
+  <string>/bin/sh</string><string>-c</string>
+  <string>/bin/wait4path /nix/store &amp;&amp; exec /nix/store/abc-xmsg/bin/xmsg serve --db-path '{}.other'</string>
+</array></dict></plist>"#,
+            db.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        agents.join("org.nix-community.home.xmsg-shell-expansion.plist"),
+        r#"<plist><dict><key>ProgramArguments</key><array>
+  <string>/bin/sh</string><string>-c</string>
+  <string>/bin/wait4path /nix/store &amp;&amp; exec /nix/store/abc-xmsg/bin/xmsg serve --db-path $HOME/xmsg.db</string>
+</array></dict></plist>"#,
+    )
+    .unwrap();
+    fs::write(
+        agents.join("org.nix-community.home.xmsg-trailing-shell.plist"),
+        format!(
+            r#"<plist><dict><key>ProgramArguments</key><array>
+  <string>/bin/sh</string><string>-c</string>
+  <string>/bin/wait4path /nix/store &amp;&amp; exec /nix/store/abc-xmsg/bin/xmsg serve --db-path '{}' ; echo extra</string>
+</array></dict></plist>"#,
+            db.display()
+        ),
+    )
+    .unwrap();
+
+    let mut owner = xmsg::runtime_lock::OwnerRecord::new(uid, None);
+    owner.endpoints.insert(
+        "http".into(),
+        xmsg::runtime_lock::BoundEndpointRecord {
+            path: http.clone(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            uid,
+            kind: xmsg::install_paths::BindingKind::Manual,
+        },
+    );
+    owner.save(&state).unwrap();
+
+    let lookup = FixtureHomeLookup(Some(home));
+    let env = ResolveEnv {
+        home: None,
+        xdg_config_home: None,
+        xdg_state_home: None,
+        xdg_runtime_dir: None,
+        darwin_user_temp_dir: None,
+        system_tmp: PathBuf::from("/tmp"),
+        platform: Platform::MacOs,
+        euid: uid,
+        home_lookup: &lookup,
+    };
+    let req = ResolveRequest {
+        db_path: Some(db.clone()),
+        http_sock: Some(http),
+        agent_sock: Some(agent),
+        register_sock: Some(register),
+        ..ResolveRequest::default()
+    };
+    let roots = ManagerScanRoots {
+        launch_agents_dir: Some(agents.clone()),
+        systemd_user_dir: None,
+    };
+
+    let before = snapshot_excluding_atime(tmp.path());
+    let report = inspect_install(&req, &env, &roots);
+    assert_eq!(before, snapshot_excluding_atime(tmp.path()));
+    assert_eq!(
+        report.competing_managers.len(),
+        1,
+        "HM wrapped plist must be detected in competing_managers: {:?}",
+        report.competing_managers
+    );
+    assert_eq!(report.competing_managers[0].kind, "launchagent");
+    assert_eq!(
+        report.competing_managers[0].id,
+        "org.nix-community.home.xmsg"
+    );
+    assert_eq!(report.service_owner, ServiceOwner::LaunchAgent);
+    assert!(report
+        .checks
+        .iter()
+        .any(|c| c.id == "install.service_owner" && c.status == "pass"));
+
+    fs::write(
+        agents.join("homebrew.mxcl.xmsg.plist"),
+        format!(
+            r#"<plist><dict><key>KeepAlive</key><true/><key>ProgramArguments</key><array>
+  <string>/opt/homebrew/bin/xmsg</string><string>serve</string>
+  <string>--db-path</string><string>{}</string>
+</array></dict></plist>"#,
+            db.display()
+        ),
+    )
+    .unwrap();
+    let dual = inspect_install(&req, &env, &roots);
+    assert_eq!(dual.competing_managers.len(), 2);
+    assert_eq!(dual.service_owner, ServiceOwner::Ambiguous);
+    assert!(!dual.endpoints_usable);
+}
+
+#[test]
+fn launchd_xpc_service_name_classifies_launch_agent_and_keeps_homebrew_distinct() {
+    let cases = [
+        ("org.nix-community.home.xmsg", "launch_agent"),
+        ("dev.json64.xmsg", "launch_agent"),
+        ("homebrew.mxcl.xmsg", "homebrew_launchagent"),
+        ("0", "foreground"),
+        ("", "foreground"),
+        ("com.apple.Terminal.12345", "foreground"),
+    ];
+
+    for (xpc, expected_owner) in cases {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        let run = tmp.path().join("run");
+        let clean_xdg = tmp.path().join("clean-xdg");
+        for d in [&state, &run, &clean_xdg] {
+            make_private_dir(d);
+        }
+        let db_path = state.join("xmsg.db");
+        let http_sock = run.join("http.sock");
+        let agent_sock = run.join("agent.sock");
+        let reg_sock = run.join("register.sock");
+
+        let mut serve = ChildGuard(
+            spawn::command(BIN)
+                .scrub_agy_env()
+                .env_remove("INVOCATION_ID")
+                .env("XPC_SERVICE_NAME", xpc)
+                .env("HOME", tmp.path())
+                .env("XDG_RUNTIME_DIR", &clean_xdg)
+                .args([
+                    "serve",
+                    "--db-path",
+                    db_path.to_str().unwrap(),
+                    "--http-sock",
+                    http_sock.to_str().unwrap(),
+                    "--agent-sock",
+                    agent_sock.to_str().unwrap(),
+                    "--register-sock",
+                    reg_sock.to_str().unwrap(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn daemon with XPC_SERVICE_NAME"),
+        );
+        wait_for_socket(&http_sock, &mut serve.0, Duration::from_secs(10));
+
+        let out = spawn::command(BIN)
+            .scrub_agy_env()
+            .env("HOME", tmp.path())
+            .env("XDG_RUNTIME_DIR", &clean_xdg)
+            .args([
+                "doctor",
+                "--json",
+                "--db-path",
+                db_path.to_str().unwrap(),
+                "--http-sock",
+                http_sock.to_str().unwrap(),
+                "--agent-sock",
+                agent_sock.to_str().unwrap(),
+                "--register-sock",
+                reg_sock.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(
+            json["install"]["service_owner"], expected_owner,
+            "XPC_SERVICE_NAME={xpc:?}: unexpected service_owner in {json}"
+        );
+    }
+}

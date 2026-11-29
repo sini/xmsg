@@ -14,12 +14,31 @@ use std::path::{Path, PathBuf};
 #[serde(rename_all = "snake_case")]
 pub enum ServiceOwner {
     HomebrewLaunchagent,
+    LaunchAgent,
     SystemdUser,
     Foreground,
     Stopped,
     Unmanaged,
     Ambiguous,
     Unknown,
+}
+
+pub fn classify_process_manager_hint(
+    invocation_id: Option<&str>,
+    xpc_service_name: Option<&str>,
+) -> &'static str {
+    if invocation_id.is_some() {
+        return "systemd_user";
+    }
+    if let Some(xpc) = xpc_service_name.map(str::trim) {
+        if !xpc.is_empty() && xpc != "0" && !xpc.starts_with("com.apple.") {
+            if xpc.contains("homebrew.mxcl.xmsg") {
+                return "homebrew_launchagent";
+            }
+            return "launch_agent";
+        }
+    }
+    "foreground"
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -356,6 +375,7 @@ pub fn inspect_install_with_http_probe(
     } else {
         let status = match service_owner {
             ServiceOwner::HomebrewLaunchagent
+            | ServiceOwner::LaunchAgent
             | ServiceOwner::SystemdUser
             | ServiceOwner::Foreground => "pass",
             ServiceOwner::Stopped => "warn",
@@ -526,12 +546,14 @@ fn classify_service_owner(
 
     match rec.manager_hint.as_deref() {
         Some("homebrew_launchagent") => ServiceOwner::HomebrewLaunchagent,
+        Some("launch_agent") | Some("launchagent") => ServiceOwner::LaunchAgent,
         Some("systemd_user") => ServiceOwner::SystemdUser,
         Some("foreground") => ServiceOwner::Foreground,
         _ => {
             if let Some(single) = competing.first() {
                 match single.kind.as_str() {
                     "homebrew_launchagent" => ServiceOwner::HomebrewLaunchagent,
+                    "launchagent" => ServiceOwner::LaunchAgent,
                     "systemd_user" => ServiceOwner::SystemdUser,
                     _ => ServiceOwner::Unknown,
                 }
@@ -583,7 +605,12 @@ fn scan_service_managers(
                     id,
                     restarts,
                     targets_same_install: plist_command(&text).is_some_and(|(argv, db)| {
-                        command_targets_install(&argv, db.as_deref(), resolved)
+                        let unwrapped = unwrap_launchagent_shell_wrapper(&argv);
+                        command_targets_install(
+                            unwrapped.as_deref().unwrap_or(&argv),
+                            db.as_deref(),
+                            resolved,
+                        )
                     }),
                 });
             }
@@ -825,4 +852,123 @@ fn extract_plist_string_key(xml: &str, key: &str) -> Option<String> {
 fn extract_plist_env_string(xml: &str, env_key: &str) -> Option<String> {
     let env_pos = xml.find("<key>EnvironmentVariables</key>")?;
     extract_plist_string_key(&xml[env_pos..], env_key)
+}
+
+// Home Manager wraps Darwin LaunchAgent commands referencing `/nix/store` in
+// `/bin/sh -c '/bin/wait4path /nix/store && exec <path>/xmsg serve ...'`.
+fn unwrap_launchagent_shell_wrapper(argv: &[String]) -> Option<Vec<String>> {
+    if argv.len() != 3
+        || Path::new(&argv[0]).file_name().is_none_or(|n| n != "sh")
+        || argv[1] != "-c"
+    {
+        return None;
+    }
+    let tail = last_and_segment(&argv[2])?.trim();
+    let after_exec = tail
+        .strip_prefix("exec")
+        .filter(|rest| rest.starts_with(char::is_whitespace))?
+        .trim_start();
+    shell_exec_words(after_exec)
+}
+
+fn last_and_segment(script: &str) -> Option<&str> {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut last_start = 0;
+    let mut iter = script.char_indices().peekable();
+    while let Some((_, c)) = iter.next() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                }
+            }
+            Some('"') => match c {
+                '\\' => escaped = true,
+                '"' => quote = None,
+                _ => {}
+            },
+            None => match c {
+                '\\' => escaped = true,
+                '\'' | '"' => quote = Some(c),
+                '&' if iter.peek().is_some_and(|&(_, next)| next == '&') => {
+                    let (next_idx, _) = iter.next().unwrap();
+                    last_start = next_idx + 1;
+                }
+                _ => {}
+            },
+            Some(_) => unreachable!(),
+        }
+    }
+    if quote.is_some() || escaped {
+        return None;
+    }
+    Some(&script[last_start..])
+}
+
+fn shell_exec_words(input: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut started = false;
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    word.push(c);
+                }
+            }
+            Some('"') => match c {
+                '"' => quote = None,
+                '$' | '`' => return None,
+                '\\' => {
+                    let next = chars.next()?;
+                    if !matches!(next, '\\' | '"' | '$' | '`') {
+                        word.push('\\');
+                    }
+                    word.push(next);
+                }
+                _ => word.push(c),
+            },
+            None => match c {
+                '$' | '`' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '\n' | '\r' => return None,
+                '\\' => {
+                    word.push(chars.next()?);
+                    started = true;
+                }
+                '\'' | '"' => {
+                    quote = Some(c);
+                    started = true;
+                }
+                c if c.is_whitespace() => {
+                    if started {
+                        words.push(std::mem::take(&mut word));
+                        started = false;
+                    }
+                }
+                _ => {
+                    word.push(c);
+                    started = true;
+                }
+            },
+            Some(_) => unreachable!(),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if started {
+        words.push(word);
+    }
+    if words.is_empty() {
+        return None;
+    }
+    Some(words)
 }

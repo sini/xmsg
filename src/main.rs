@@ -2643,15 +2643,12 @@ async fn test_hold(point: &str) {
 async fn test_hold(_point: &str) {}
 
 fn detect_process_manager_hint() -> Option<String> {
-    if std::env::var_os("INVOCATION_ID").is_some() {
-        return Some("systemd_user".to_string());
-    }
-    if let Ok(xpc) = std::env::var("XPC_SERVICE_NAME") {
-        if xpc.contains("homebrew.mxcl.xmsg") {
-            return Some("homebrew_launchagent".to_string());
-        }
-    }
-    Some("foreground".to_string())
+    let invocation_id = std::env::var_os("INVOCATION_ID").map(|_| "");
+    let xpc = std::env::var("XPC_SERVICE_NAME").ok();
+    Some(
+        xmsg::doctor_install::classify_process_manager_hint(invocation_id, xpc.as_deref())
+            .to_string(),
+    )
 }
 
 async fn run_shutdown_drain(
