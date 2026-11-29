@@ -470,7 +470,10 @@ mod tests {
                             .is_some());
                     }
                     "identities" => {
-                        assert_eq!(state.identity_uris(&policy, now, 100), [row.uri.clone()])
+                        assert_eq!(
+                            state.identity_uris(&policy, now, 100).as_slice(),
+                            std::slice::from_ref(&row.uri)
+                        );
                     }
                     _ => unreachable!(),
                 });
