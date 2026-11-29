@@ -808,6 +808,7 @@ fn launchd_xpc_service_name_classifies_launch_agent_and_keeps_homebrew_distinct(
     let cases = [
         ("org.nix-community.home.xmsg", "launch_agent"),
         ("dev.json64.xmsg", "launch_agent"),
+        ("sh.brew.xmsg", "homebrew_launchagent"),
         ("homebrew.mxcl.xmsg", "homebrew_launchagent"),
         ("0", "foreground"),
         ("", "foreground"),
@@ -875,6 +876,94 @@ fn launchd_xpc_service_name_classifies_launch_agent_and_keeps_homebrew_distinct(
         assert_eq!(
             json["install"]["service_owner"], expected_owner,
             "XPC_SERVICE_NAME={xpc:?}: unexpected service_owner in {json}"
+        );
+    }
+}
+
+#[test]
+fn launchd_sh_brew_and_legacy_mxcl_plists_classify_as_homebrew_launchagent() {
+    for label in ["sh.brew.xmsg", "homebrew.mxcl.xmsg"] {
+        let tmp = TempDir::new().unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let home = tmp.path().join("home");
+        let state = tmp.path().join("state");
+        let run = tmp.path().join("run");
+        let agents = home.join("Library/LaunchAgents");
+        for d in [&home, &state, &run, &agents] {
+            make_private_dir(d);
+        }
+        let db = state.join("xmsg.db");
+        let http = run.join("http.sock");
+        let agent = run.join("agent.sock");
+        let register = run.join("register.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&http).unwrap();
+        let meta = fs::symlink_metadata(&http).unwrap();
+
+        fs::write(
+            agents.join(format!("{label}.plist")),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>{label}</string>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ProgramArguments</key><array>
+    <string>/opt/homebrew/opt/xmsg/bin/xmsg</string>
+    <string>serve</string>
+    <string>--db-path</string><string>{}</string>
+  </array>
+</dict></plist>"#,
+                db.display()
+            ),
+        )
+        .unwrap();
+
+        let mut owner = xmsg::runtime_lock::OwnerRecord::new(uid, None);
+        owner.endpoints.insert(
+            "http".into(),
+            xmsg::runtime_lock::BoundEndpointRecord {
+                path: http.clone(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                uid,
+                kind: xmsg::install_paths::BindingKind::Manual,
+            },
+        );
+        owner.save(&state).unwrap();
+
+        let lookup = FixtureHomeLookup(Some(home));
+        let env = ResolveEnv {
+            home: None,
+            xdg_config_home: None,
+            xdg_state_home: None,
+            xdg_runtime_dir: None,
+            darwin_user_temp_dir: None,
+            system_tmp: PathBuf::from("/tmp"),
+            platform: Platform::MacOs,
+            euid: uid,
+            home_lookup: &lookup,
+        };
+        let req = ResolveRequest {
+            db_path: Some(db),
+            http_sock: Some(http),
+            agent_sock: Some(agent),
+            register_sock: Some(register),
+            ..ResolveRequest::default()
+        };
+        let roots = ManagerScanRoots {
+            launch_agents_dir: Some(agents),
+            systemd_user_dir: None,
+        };
+        let report = inspect_install(&req, &env, &roots);
+        assert_eq!(report.competing_managers.len(), 1, "label={label}");
+        assert_eq!(
+            report.competing_managers[0].kind, "homebrew_launchagent",
+            "label={label}"
+        );
+        assert_eq!(report.competing_managers[0].id, label);
+        assert_eq!(
+            report.service_owner,
+            ServiceOwner::HomebrewLaunchagent,
+            "label={label}"
         );
     }
 }

@@ -23,6 +23,10 @@ pub enum ServiceOwner {
     Unknown,
 }
 
+fn is_homebrew_launchagent_label(label: &str) -> bool {
+    label.contains("sh.brew.xmsg") || label.contains("homebrew.mxcl.xmsg")
+}
+
 pub fn classify_process_manager_hint(
     invocation_id: Option<&str>,
     xpc_service_name: Option<&str>,
@@ -32,7 +36,7 @@ pub fn classify_process_manager_hint(
     }
     if let Some(xpc) = xpc_service_name.map(str::trim) {
         if !xpc.is_empty() && xpc != "0" && !xpc.starts_with("com.apple.") {
-            if xpc.contains("homebrew.mxcl.xmsg") {
+            if is_homebrew_launchagent_label(xpc) {
                 return "homebrew_launchagent";
             }
             return "launch_agent";
@@ -588,7 +592,7 @@ fn scan_service_managers(
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "launchagent".into());
-                let kind = if id.contains("homebrew.mxcl.xmsg") {
+                let kind = if is_homebrew_launchagent_label(&id) {
                     "homebrew_launchagent"
                 } else {
                     "launchagent"

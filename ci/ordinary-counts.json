@@ -1,7 +1,7 @@
 {
   "baseline": {
-    "linux": "Baseline 7bbff021273726ce2d3068b3b63a79364dec35bc plus 53 platform-independent Mission Control command tests and 24 platform-independent tailnet discovery tests and 18 platform-independent tailnet review tests and 12 standalone adapter tests and 11 standalone extension adapter tests and 2 doctor LaunchAgent tests",
-    "darwin": "Baseline 7bbff021273726ce2d3068b3b63a79364dec35bc plus 53 platform-independent Mission Control command tests and 24 platform-independent tailnet discovery tests and 18 platform-independent tailnet review tests and 12 standalone adapter tests and 11 standalone extension adapter tests and 2 doctor LaunchAgent tests"
+    "linux": "Baseline 7bbff021273726ce2d3068b3b63a79364dec35bc plus 53 platform-independent Mission Control command tests and 24 platform-independent tailnet discovery tests and 18 platform-independent tailnet review tests and 12 standalone adapter tests and 11 standalone extension adapter tests and 3 doctor LaunchAgent tests",
+    "darwin": "Baseline 7bbff021273726ce2d3068b3b63a79364dec35bc plus 53 platform-independent Mission Control command tests and 24 platform-independent tailnet discovery tests and 18 platform-independent tailnet review tests and 12 standalone adapter tests and 11 standalone extension adapter tests and 3 doctor LaunchAgent tests"
   },
   "integration_targets": [
     "tests/agent_sock.rs",
@@ -131,13 +131,13 @@
   ],
   "platforms": {
     "linux": {
-      "passed": 2022,
+      "passed": 2023,
       "failed": 0,
       "ignored": 13,
       "summaries": 127
     },
     "darwin": {
-      "passed": 2033,
+      "passed": 2034,
       "failed": 0,
       "ignored": 13,
       "summaries": 127
