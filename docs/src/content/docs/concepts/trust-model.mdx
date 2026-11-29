@@ -8,9 +8,9 @@ import Status from '../../../components/Status.astro';
 
 ## Same-UID trust boundary
 
-All local IPC in `xmsg` uses Unix domain sockets in `$XDG_RUNTIME_DIR/xmsg/`. On macOS, when
-`XDG_RUNTIME_DIR` is not set, xmsg uses the per-user Darwin temporary directory from
-`getconf DARWIN_USER_TEMP_DIR`:
+All local IPC in `xmsg` uses Unix domain sockets in a `0700` owner-private runtime directory:
+`$XDG_RUNTIME_DIR/xmsg/` on Linux (when set, or `/tmp/xmsg-<uid>-<12hex>/` when managed) and
+`/private/tmp/xmsg-<uid>-<12hex>/` on macOS:
 
 - xmsg creates the runtime directory with mode `0700` and checks it. The running user's UID owns
   it. xmsg binds `http.sock`, `agent.sock` and `register.sock` with mode `0600`.
@@ -18,7 +18,7 @@ All local IPC in `xmsg` uses Unix domain sockets in `$XDG_RUNTIME_DIR/xmsg/`. On
   it binds.
 - Each connection on `http.sock`, `agent.sock` and `register.sock` checks the peer credentials
   that the kernel attests. On Linux, xmsg uses `SO_PEERCRED`. On macOS, it uses `getpeereid` and
-  `LOCAL_PEEREPID`. xmsg drops a connection when its UID is not the server's UID. It does this
+  `LOCAL_PEERPID`. xmsg drops a connection when its UID is not the server's UID. It does this
   before it reads any protocol frame.
 
 ### Attribution vs. isolation within one UID

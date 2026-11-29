@@ -598,7 +598,8 @@ sign-in. It does not distribute the machine's private key.
 
 `enroll` accepts `--flow loopback|paste|device` (default `loopback`), `--provider NAME`,
 `--host NAME` and `--state-dir DIR`. The default state directory is
-`$XDG_STATE_HOME/xmsg/enroll`, falling back to `~/.local/state/xmsg/enroll`.
+`$XDG_STATE_HOME/xmsg/enroll`, falling back to `~/Library/Application Support/xmsg/state/enroll`
+on macOS and `~/.local/state/xmsg/enroll` on Linux.
 `--provider` is optional only with one configured provider. Device enrollment is
 planned, disabled by default, and requires independent local CA approval. Fresh enrollment does not overwrite `fed.key`; choose a new state directory
 for a new key/login. `enroll-ca` accepts `--db-path FILE` to select the serving
