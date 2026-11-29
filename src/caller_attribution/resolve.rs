@@ -466,7 +466,7 @@ pub fn resolve(
     Err(FailureReason::Limit)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 #[path = "resolve_tests.rs"]
 mod tests;
 

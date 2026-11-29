@@ -8271,7 +8271,6 @@ impl Drop for Va41Child {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn va41_cli_starts_production_retry_scheduler_without_new_message() {
     const ROOT: &str = "019a0000-0000-7000-8000-000000000493";
