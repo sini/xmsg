@@ -866,7 +866,9 @@ def run_s5_and_s9_real_homebrew(
         assert v1_ver in ver_v1_out, f"expected Homebrew installed version {v1_ver}, got: {ver_v1_out}"
 
         opt_prefix = brew_prefix / "opt" / "xmsg"
-        service_plist = plistlib.loads((opt_prefix / "homebrew.mxcl.xmsg.plist").read_bytes())
+        service_plists = sorted(opt_prefix.glob("*.plist"))
+        assert len(service_plists) == 1, f"expected one generated service plist in {opt_prefix}: {service_plists}"
+        service_plist = plistlib.loads(service_plists[0].read_bytes())
         expected_logs = pathlib.Path(benv["HOME"]) / "Library/Logs/xmsg"
         for key, filename in (("StandardOutPath", "stdout.log"), ("StandardErrorPath", "stderr.log")):
             log_path = pathlib.Path(service_plist[key])
