@@ -134,6 +134,8 @@ export default defineConfig({
 					items: [
 						{ label: 'CLI & MCP Server', slug: 'reference/cli-and-mcp' },
 						{ label: 'Claude Adapter Installation', slug: 'reference/claude-install' },
+						{ label: 'Codex Adapter Installation', slug: 'reference/codex-install' },
+						{ label: 'Agy Adapter Installation', slug: 'reference/agy-install' },
 						{ label: 'HTTP API & Unix Sockets', slug: 'reference/http-and-sockets' },
 						{ label: 'Daemon Protocol & Rust Client', slug: 'reference/service-client' },
 						{ label: 'Executor Contracts (planned)', slug: 'reference/executor-contracts' },

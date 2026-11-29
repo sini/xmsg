@@ -1,0 +1,57 @@
+---
+title: Codex adapter installation
+description: Preview and apply reversible user-scope Codex CLI configuration.
+---
+
+The standalone Codex adapter is planned for Linux and macOS.
+
+`xmsg install codex` adds the user-scope `mcp_servers.xmsg` entry to
+`config.toml`, seven xmsg registration groups to `hooks.json`, and the xmsg
+skill under `skills/xmsg/SKILL.md`. The adapter uses the resolved
+`CODEX_HOME` or `~/.codex`. It configures an already installed xmsg
+executable. The Codex CLI and the daemon are separate installations.
+
+```bash
+xmsg install codex
+xmsg install codex --dry-run --json
+xmsg install codex --apply
+```
+
+Preview is the default. It reads the inputs without creating directories,
+taking a write lock, or running Codex. `--apply` explicitly writes the
+changes. `--json` selects the allowlisted machine-readable output.
+
+The MCP entry uses the installed xmsg executable's absolute path, passes
+`XDG_RUNTIME_DIR` through to it, and sets the xmsg server's tool approval mode
+to `approve`, matching Home Manager. Set `--agent-sock` and `--http-sock` when
+the daemon uses explicit endpoint pins. The registration hooks receive the
+agent socket pin. The daemon still needs the correct `--codex-exe` and
+`--codex-home` values. See [Codex attestation](/harnesses/codex/).
+
+Review the new xmsg hooks in Codex if it prompts for trust. The installer
+preserves the existing hook trust settings and adds no trust entry. The seven
+events are `SessionStart`, `UserPromptSubmit`, `PreModelRequest`,
+`SubagentStart`, `SubagentStop`, `Stop`, and `SessionEnd`.
+
+Stop Codex and other configuration writers before apply or recovery. The
+installer preserves unrelated TOML, comments and the order of existing hook
+groups. An existing unowned xmsg entry or skill, a symlink, or an incompatible
+configuration layout causes the operation to refuse. For Home Manager-managed
+files, use the [Home Manager module](/operations/nixos-and-home-manager/).
+
+Apply records private backups and writes ownership only after the target
+updates. A repeated, unchanged apply keeps the original backup and leaves its
+targets unchanged. An interrupted transaction can be recovered by an explicit
+apply once the reported conflict, if any, is resolved.
+
+```bash
+xmsg uninstall codex
+xmsg uninstall codex --apply
+```
+
+Uninstall restores the original bytes and modes and removes targets that did
+not exist before installation. A later edit to an installed target causes the
+whole uninstall to refuse, preserving the current files and the backup.
+
+When installing with `--db-path` or `XMSG_DB_PATH`, also supply `--agent-sock` and `--http-sock`
+for that daemon. The generated harness configuration uses the socket pins.

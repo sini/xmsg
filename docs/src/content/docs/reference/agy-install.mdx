@@ -1,0 +1,51 @@
+---
+title: Install xmsg for Antigravity
+description: Preview, apply, and reverse xmsg's native Antigravity configuration.
+---
+
+The planned standalone installer configures an existing Antigravity
+(`agy`) installation for the current user. Start and configure the
+xmsg daemon separately. See the [Antigravity integration guide](/harnesses/antigravity/)
+for daemon options, including executable selection, and how the
+registration hooks work.
+
+```sh
+xmsg install agy
+xmsg install agy --apply
+xmsg uninstall agy
+xmsg uninstall agy --apply
+```
+
+Without `--apply`, these commands preview the changes. `--dry-run`
+requests a preview explicitly, and `--json` produces a machine-readable
+report. A preview reads the configuration without writing files or
+starting a harness.
+
+| Native target under the account home | Managed entry |
+| --- | --- |
+| `~/.gemini/config/mcp_config.json` | `mcpServers.xmsg`, running the installed xmsg executable as an MCP stdio server |
+| `~/.gemini/config/hooks.json` | The `xmsg-register` group with `PreInvocation`, `PreToolUse` and `Stop` |
+| `~/.gemini/antigravity-cli/skills/xmsg/SKILL.md` | The packaged xmsg skill |
+
+The installer preserves other named MCP servers and hook groups. It
+refuses JSONC, duplicate keys, malformed configuration, an unmanaged
+xmsg entry or conflicting skill, and symlinked targets such as Home
+Manager links. The native writer does not migrate an alternate MCP
+configuration at `~/.gemini/antigravity-cli/mcp_config.json`.
+
+Existing xmsg socket overrides are reflected in the generated commands.
+The installer leaves daemon startup, executable attribution policy,
+and existing trust settings to the operator. Review the new commands
+before accepting any trust prompt that Antigravity presents.
+
+A second identical apply makes no changes. Uninstall restores the
+original contents and modes, or removes a file that install created.
+Stop Antigravity and other configuration writers before applying, recovering,
+or uninstalling.
+If the harness or another writer has changed a managed file, uninstall
+refuses the whole set so the operator's changes stay intact. Resolve
+an interrupted operation with the installer's recovery path before
+editing a target.
+
+When installing with `--db-path` or `XMSG_DB_PATH`, also supply `--agent-sock`, `--http-sock`, and `--register-sock`
+for that daemon. The generated harness configuration uses the socket pins.

@@ -1,8 +1,11 @@
 //! Explicit, reversible per-user harness configuration.
 
+mod agy;
 mod claude;
 pub mod claude_observe;
+mod codex;
 mod json_edit;
+mod standalone;
 mod transaction;
 
 use serde::{Deserialize, Serialize};
@@ -107,6 +110,8 @@ impl Report {
 #[derive(clap::Subcommand, Debug)]
 pub enum Adapter {
     Claude(Args),
+    Codex(Args),
+    Agy(Args),
 }
 #[derive(clap::Args, Debug)]
 pub struct Args {
@@ -184,9 +189,11 @@ pub fn run_with_environment(
 }
 
 pub fn run_cli(adapter: Adapter, action: Action) -> bool {
-    let Adapter::Claude(args) = adapter;
     let lookup = crate::install_paths::SystemHomeLookup;
     let env = crate::install_paths::ResolveEnv::from_process(&lookup);
+    let Adapter::Claude(args) = adapter else {
+        return run_standalone_cli(adapter, action, &env);
+    };
     let request = std::env::current_exe()
         .and_then(std::fs::canonicalize)
         .map_err(|_| Error::Unsafe)
@@ -199,6 +206,104 @@ pub fn run_cli(adapter: Adapter, action: Action) -> bool {
             )
         });
     run_cli_request(&args, action, request)
+}
+
+#[doc(hidden)]
+pub fn run_standalone_cli(
+    adapter: Adapter,
+    action: Action,
+    env: &crate::install_paths::ResolveEnv<'_>,
+) -> bool {
+    let (name, args) = match adapter {
+        Adapter::Codex(args) => ("codex", args),
+        Adapter::Agy(args) => ("agy", args),
+        Adapter::Claude(_) => return false,
+    };
+    let result = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map_err(|_| Error::Unsafe)
+        .and_then(|executable| request_from_environment(&args, env, executable, None))
+        .and_then(|request| {
+            run_standalone_request(
+                name,
+                action,
+                &request,
+                args.apply,
+                std::env::var_os("CODEX_HOME").map(PathBuf::from),
+            )
+        });
+    match result {
+        Ok(report) => {
+            if args.json {
+                println!("{report}");
+            } else {
+                println!(
+                    "{name}: {}",
+                    report["status"].as_str().expect("standalone status")
+                );
+                if let Some(changes) = report["changes"].as_array() {
+                    for change in changes {
+                        println!("{change}");
+                    }
+                }
+            }
+            report["status"] != "conflict" && report["status"] != "recovery_pending"
+        }
+        Err(error) => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({"action":action,"status":"refused","reason":error.to_string()})
+                );
+            } else {
+                println!("{name}: refused {error}");
+            }
+            false
+        }
+    }
+}
+
+fn run_standalone_request(
+    name: &str,
+    action: Action,
+    request: &Request,
+    apply: bool,
+    codex_home: Option<PathBuf>,
+) -> Result<serde_json::Value, Error> {
+    if action == Action::Install
+        && request.resolution.input.db_path.is_some()
+        && (request.agent_socket.is_none()
+            || request.http_socket.is_none()
+            || (name == "agy" && request.register_socket.is_none()))
+    {
+        return Err(Error::Unsupported);
+    }
+    let targets = match name {
+        "codex" => {
+            let home = transaction::canonical(
+                &codex_home.unwrap_or_else(|| request.account_home.join(".codex")),
+            )?;
+            if home == request.account_home
+                || !home.starts_with(&request.account_home)
+                || home.starts_with(request.account_home.join(".claude"))
+                || home.starts_with(request.account_home.join(".gemini"))
+                || home.starts_with(request.account_home.join(".local/state/xmsg"))
+            {
+                return Err(Error::Unsupported);
+            }
+            codex::targets(request, &home)?
+        }
+        "agy" => agy::targets(request, request.register_socket.as_deref())?,
+        _ => unreachable!("adapter name comes from the CLI enum"),
+    };
+    standalone::run(
+        name,
+        &request.account_home,
+        request.uid,
+        targets,
+        action,
+        apply,
+    )
 }
 
 #[doc(hidden)]
@@ -232,6 +337,7 @@ pub struct Request {
     config_dir: Option<PathBuf>,
     agent_socket: Option<PathBuf>,
     http_socket: Option<PathBuf>,
+    register_socket: Option<PathBuf>,
     command_environment: BTreeMap<&'static str, String>,
     uid: u32,
     resolution: Resolution,
@@ -298,6 +404,7 @@ impl Request {
             config_dir,
             agent_socket: roots.agent_sock,
             http_socket: roots.http_sock,
+            register_socket: roots.register_sock,
             command_environment,
             uid: env.euid,
             resolution: Resolution {
@@ -524,6 +631,48 @@ mod tests {
             ..Default::default()
         };
         Request::resolve(&input, &env, "/verified/bin/xmsg".into(), None).unwrap()
+    }
+
+    #[test]
+    fn standalone_renderers_match_pinned_home_manager() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/home-manager.json")).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        for variant in ["default", "pinned"] {
+            let mut request = request_for_home(home.path());
+            request.executable = "/fixture/bin/xmsg".into();
+            if variant == "pinned" {
+                request.agent_socket = Some("/tmp/adapter-sockets/agent.sock".into());
+                request.http_socket = Some("/tmp/adapter-sockets/http.sock".into());
+                request.register_socket = Some("/tmp/adapter-sockets/register.sock".into());
+            }
+            let codex = codex::targets(&request, &request.account_home.join(".codex")).unwrap();
+            let agy = agy::targets(&request, request.register_socket.as_deref()).unwrap();
+            let render = |targets: &[standalone::Target], basename: &str| {
+                let target = targets
+                    .iter()
+                    .find(|item| item.path.ends_with(basename))
+                    .unwrap();
+                (target.render)(None).unwrap()
+            };
+            let toml: toml::Value =
+                toml::from_str(std::str::from_utf8(&render(&codex, "config.toml")).unwrap())
+                    .unwrap();
+            let mcp = serde_json::to_value(&toml["mcp_servers"]["xmsg"]).unwrap();
+            assert_eq!(mcp, fixture[variant]["codex_mcp"], "{variant}");
+            for (targets, basename, expected) in [
+                (&codex, "hooks.json", "codex_hooks"),
+                (&agy, "hooks.json", "agy_hooks"),
+                (&agy, "mcp_config.json", "agy_mcp"),
+            ] {
+                let actual: serde_json::Value =
+                    serde_json::from_slice(&render(targets, basename)).unwrap();
+                assert_eq!(actual, fixture[variant][expected], "{variant} {expected}");
+            }
+            for targets in [&codex, &agy] {
+                assert_eq!(render(targets, "SKILL.md"), claude::SKILL);
+            }
+        }
     }
     #[test]
     fn fresh_claude_preview_has_no_filesystem_effects() {

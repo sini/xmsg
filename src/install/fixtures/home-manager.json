@@ -1,0 +1,276 @@
+{
+  "default": {
+    "agy_hooks": {
+      "xmsg-register": {
+        "PreInvocation": [
+          {
+            "command": "/fixture/bin/xmsg register agy --hook --event pre-invocation",
+            "type": "command"
+          }
+        ],
+        "PreToolUse": [
+          {
+            "hooks": [
+              {
+                "command": "/fixture/bin/xmsg register agy --hook --event pre-tool-use",
+                "timeout": 5,
+                "type": "command"
+              }
+            ],
+            "matcher": "call_mcp_tool|mcp_xmsg_.*"
+          }
+        ],
+        "Stop": [
+          {
+            "command": "/fixture/bin/xmsg register agy --hook --event stop",
+            "timeout": 5,
+            "type": "command"
+          }
+        ]
+      }
+    },
+    "agy_mcp": {
+      "mcpServers": {
+        "xmsg": {
+          "args": [
+            "mcp"
+          ],
+          "command": "/fixture/bin/xmsg"
+        }
+      }
+    },
+    "codex_hooks": {
+      "hooks": {
+        "PreModelRequest": [
+          {
+            "hooks": [
+              {
+                "command": "/fixture/bin/xmsg register codex --hook --event PreModelRequest",
+                "timeout": 5,
+                "type": "command"
+              }
+            ]
+          }
+        ],
+        "SessionEnd": [
+          {
+            "hooks": [
+              {
+                "command": "/fixture/bin/xmsg register codex --hook --event SessionEnd",
+                "timeout": 1,
+                "type": "command"
+              }
+            ]
+          }
+        ],
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "command": "/fixture/bin/xmsg register codex --hook --event SessionStart",
+                "timeout": 5,
+                "type": "command"
+              }
+            ]
+          }
+        ],
+        "Stop": [
+          {
+            "hooks": [
+              {
+                "command": "/fixture/bin/xmsg register codex --hook --event Stop",
+                "timeout": 5,
+                "type": "command"
+              }
+            ]
+          }
+        ],
+        "SubagentStart": [
+          {
+            "hooks": [
+              {
+                "command": "/fixture/bin/xmsg register codex --hook --event SubagentStart",
+                "timeout": 5,
+                "type": "command"
+              }
+            ]
+          }
+        ],
+        "SubagentStop": [
+          {
+            "hooks": [
+              {
+                "command": "/fixture/bin/xmsg register codex --hook --event SubagentStop",
+                "timeout": 5,
+                "type": "command"
+              }
+            ]
+          }
+        ],
+        "UserPromptSubmit": [
+          {
+            "hooks": [
+              {
+                "command": "/fixture/bin/xmsg register codex --hook --event UserPromptSubmit",
+                "timeout": 5,
+                "type": "command"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "codex_mcp": {
+      "args": [
+        "mcp"
+      ],
+      "command": "/fixture/bin/xmsg",
+      "default_tools_approval_mode": "approve",
+      "env_vars": [
+        "XDG_RUNTIME_DIR"
+      ]
+    }
+  },
+  "home_manager": "fae6e9e42c3b762ab47635cddcfaf6f52374a61b",
+  "pinned": {
+    "agy_hooks": {
+      "xmsg-register": {
+        "PreInvocation": [
+          {
+            "command": "/fixture/bin/xmsg register agy --hook --event pre-invocation --sock /tmp/adapter-sockets/register.sock --agent-sock /tmp/adapter-sockets/agent.sock",
+            "type": "command"
+          }
+        ],
+        "PreToolUse": [
+          {
+            "hooks": [
+              {
+                "command": "/fixture/bin/xmsg register agy --hook --event pre-tool-use --sock /tmp/adapter-sockets/register.sock --agent-sock /tmp/adapter-sockets/agent.sock",
+                "timeout": 5,
+                "type": "command"
+              }
+            ],
+            "matcher": "call_mcp_tool|mcp_xmsg_.*"
+          }
+        ],
+        "Stop": [
+          {
+            "command": "/fixture/bin/xmsg register agy --hook --event stop --sock /tmp/adapter-sockets/register.sock --agent-sock /tmp/adapter-sockets/agent.sock",
+            "timeout": 5,
+            "type": "command"
+          }
+        ]
+      }
+    },
+    "agy_mcp": {
+      "mcpServers": {
+        "xmsg": {
+          "args": [
+            "mcp",
+            "--agent-sock",
+            "/tmp/adapter-sockets/agent.sock",
+            "--http-sock",
+            "/tmp/adapter-sockets/http.sock"
+          ],
+          "command": "/fixture/bin/xmsg"
+        }
+      }
+    },
+    "codex_hooks": {
+      "hooks": {
+        "PreModelRequest": [
+          {
+            "hooks": [
+              {
+                "command": "/fixture/bin/xmsg register codex --hook --event PreModelRequest --sock /tmp/adapter-sockets/agent.sock",
+                "timeout": 5,
+                "type": "command"
+              }
+            ]
+          }
+        ],
+        "SessionEnd": [
+          {
+            "hooks": [
+              {
+                "command": "/fixture/bin/xmsg register codex --hook --event SessionEnd --sock /tmp/adapter-sockets/agent.sock",
+                "timeout": 1,
+                "type": "command"
+              }
+            ]
+          }
+        ],
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "command": "/fixture/bin/xmsg register codex --hook --event SessionStart --sock /tmp/adapter-sockets/agent.sock",
+                "timeout": 5,
+                "type": "command"
+              }
+            ]
+          }
+        ],
+        "Stop": [
+          {
+            "hooks": [
+              {
+                "command": "/fixture/bin/xmsg register codex --hook --event Stop --sock /tmp/adapter-sockets/agent.sock",
+                "timeout": 5,
+                "type": "command"
+              }
+            ]
+          }
+        ],
+        "SubagentStart": [
+          {
+            "hooks": [
+              {
+                "command": "/fixture/bin/xmsg register codex --hook --event SubagentStart --sock /tmp/adapter-sockets/agent.sock",
+                "timeout": 5,
+                "type": "command"
+              }
+            ]
+          }
+        ],
+        "SubagentStop": [
+          {
+            "hooks": [
+              {
+                "command": "/fixture/bin/xmsg register codex --hook --event SubagentStop --sock /tmp/adapter-sockets/agent.sock",
+                "timeout": 5,
+                "type": "command"
+              }
+            ]
+          }
+        ],
+        "UserPromptSubmit": [
+          {
+            "hooks": [
+              {
+                "command": "/fixture/bin/xmsg register codex --hook --event UserPromptSubmit --sock /tmp/adapter-sockets/agent.sock",
+                "timeout": 5,
+                "type": "command"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "codex_mcp": {
+      "args": [
+        "mcp",
+        "--agent-sock",
+        "/tmp/adapter-sockets/agent.sock",
+        "--http-sock",
+        "/tmp/adapter-sockets/http.sock"
+      ],
+      "command": "/fixture/bin/xmsg",
+      "default_tools_approval_mode": "approve",
+      "env_vars": [
+        "XDG_RUNTIME_DIR"
+      ]
+    }
+  },
+  "source": "c2a1d1d78fd00525b3ef8c0787ca2899a660427b"
+}

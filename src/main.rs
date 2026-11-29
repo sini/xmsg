@@ -561,9 +561,11 @@ async fn enrollment_operator(
 fn run_install_adapter(adapter: xmsg::install::Adapter, action: xmsg::install::Action) -> bool {
     #[cfg(test)]
     if let Some(context) = claude_install_cli_tests::context() {
-        let xmsg::install::Adapter::Claude(args) = adapter;
         let lookup = xmsg::install_paths::FixtureHomeLookup(Some(context.account_home));
         let env = xmsg::install_paths::ResolveEnv::from_process(&lookup);
+        let xmsg::install::Adapter::Claude(args) = adapter else {
+            return xmsg::install::run_standalone_cli(adapter, action, &env);
+        };
         let request = std::env::current_exe()
             .and_then(std::fs::canonicalize)
             .map_err(|_| xmsg::install::Error::Unsafe)
@@ -596,6 +598,11 @@ fn main_from_args(
     let adapter_command = arguments
         .get(1)
         .is_some_and(|command| command == "install" || command == "uninstall");
+    let adapter_name = match arguments.get(2).and_then(|arg| arg.to_str()) {
+        Some("codex") => "codex",
+        Some("agy") => "agy",
+        _ => "claude",
+    };
     let cli = match Cli::try_parse_from(arguments) {
         Ok(cli) => cli,
         Err(error) => {
@@ -605,7 +612,7 @@ fn main_from_args(
                     clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
                 )
             {
-                eprintln!("claude: refused invalid_arguments");
+                eprintln!("{adapter_name}: refused invalid_arguments");
                 std::process::exit(2);
             }
             error.exit()
@@ -3112,10 +3119,171 @@ mod claude_install_cli_tests {
                 policy_roots: vec![policy],
             })
         });
-        main_from_args(
-            ["xmsg", "install", "claude", "--apply", "--json"].map(std::ffi::OsString::from),
-        )
-        .unwrap();
+        let arguments: Vec<String> = std::env::var("XMSG_INSTALL_TEST_COMMAND")
+            .ok()
+            .map(|value| serde_json::from_str(&value).unwrap())
+            .unwrap_or_else(|| {
+                ["xmsg", "install", "claude", "--apply", "--json"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            });
+        main_from_args(arguments.into_iter().map(std::ffi::OsString::from)).unwrap();
+    }
+
+    fn standalone_child(home: &Path, verb: &str, adapter: &str, apply: bool) -> Output {
+        let mut arguments = vec!["xmsg", verb, adapter, "--json"];
+        if apply {
+            arguments.push("--apply");
+        }
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "claude_install_cli_tests::cli_process_fixture",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("HOME", home)
+            .env("XMSG_CLAUDE_FIXTURE_ACCOUNT_HOME", home)
+            .env(
+                "XMSG_CLAUDE_FIXTURE_POLICY_ROOT",
+                home.join("unused-policy"),
+            )
+            .env(
+                "XMSG_INSTALL_TEST_COMMAND",
+                serde_json::to_string(&arguments).unwrap(),
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(marker) = std::env::var_os("NIX_BUILD_TOP") {
+            command.env("NIX_BUILD_TOP", marker);
+        }
+        let mut child = OwnedProcess(Some(command.spawn().unwrap()));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while child.0.as_mut().unwrap().try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "standalone CLI fixture stalled");
+            std::thread::yield_now();
+        }
+        child.0.take().unwrap().wait_with_output().unwrap()
+    }
+
+    fn check_standalone_round_trip(
+        adapter: &str,
+        original_files: &[(&str, &str)],
+        skill_path: &str,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp.path()).unwrap();
+        for (file, original) in original_files {
+            let file = home.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, original).unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let before = fingerprint(&home);
+        let preview = standalone_child(&home, "install", adapter, false);
+        assert!(
+            preview.status.success(),
+            "{adapter} preview failed: {preview:?}"
+        );
+        assert_eq!(
+            before,
+            fingerprint(&home),
+            "{adapter} preview mutated the home"
+        );
+        let first = standalone_child(&home, "install", adapter, true);
+        assert!(first.status.success(), "{adapter} apply failed: {first:?}");
+        assert!(home.join(skill_path).is_file());
+        for (file, original) in original_files {
+            let installed = fs::read_to_string(home.join(file)).unwrap();
+            assert_ne!(
+                installed, *original,
+                "{adapter} apply did not change {file}"
+            );
+            assert!(installed.contains("keep"), "{adapter} removed unowned data");
+        }
+        let restore = standalone_child(&home, "uninstall", adapter, true);
+        assert!(
+            restore.status.success(),
+            "{adapter} restore did not recover original files: {restore:?}"
+        );
+        for (file, original) in original_files {
+            let file = home.join(file);
+            assert!(
+                fs::read(&file).is_ok_and(|bytes| bytes == original.as_bytes()),
+                "{adapter} restore did not recover original files"
+            );
+            assert_eq!(fs::metadata(file).unwrap().mode() & 0o777, 0o640);
+        }
+        assert!(!home.join(skill_path).exists());
+
+        let install = standalone_child(&home, "install", adapter, true);
+        assert!(
+            install.status.success(),
+            "{adapter} reinstall failed: {install:?}"
+        );
+        let installed = fingerprint(&home);
+        let again = standalone_child(&home, "install", adapter, true);
+        assert!(
+            again.status.success(),
+            "{adapter} repeat apply failed: {again:?}"
+        );
+        assert_eq!(report(&again)["status"], "no_op");
+        assert_eq!(
+            installed,
+            fingerprint(&home),
+            "{adapter} repeat apply changed files"
+        );
+
+        let edited = home.join(original_files[0].0);
+        fs::write(&edited, "operator edit").unwrap();
+        let before_refusal = fingerprint(&home);
+        let refused = standalone_child(&home, "uninstall", adapter, true);
+        assert_eq!(
+            refused.status.code(),
+            Some(2),
+            "{adapter} accepted uninstall drift"
+        );
+        assert_eq!(
+            before_refusal,
+            fingerprint(&home),
+            "{adapter} changed files on refusal"
+        );
+    }
+
+    #[test]
+    fn codex_cli_restores_original_bytes() {
+        check_standalone_round_trip(
+            "codex",
+            &[
+                (
+                    ".codex/config.toml",
+                    "# keep formatting\n[mcp_servers.other]\ncommand = 'keep'\n",
+                ),
+                (
+                    ".codex/hooks.json",
+                    r#"{ "hooks": { "SessionStart": [{"hooks":[{"type":"command","command":"keep"}]}] } }"#,
+                ),
+            ],
+            ".codex/skills/xmsg/SKILL.md",
+        );
+    }
+
+    #[test]
+    fn agy_cli_restores_original_bytes() {
+        check_standalone_round_trip(
+            "agy",
+            &[
+                (
+                    ".gemini/config/mcp_config.json",
+                    r#"{ "mcpServers" : { "other": {"command":"keep"} } }"#,
+                ),
+                (".gemini/config/hooks.json", r#"{ "keep": {} }"#),
+            ],
+            ".gemini/antigravity-cli/skills/xmsg/SKILL.md",
+        );
     }
 
     #[test]
