@@ -8,6 +8,10 @@ on:
       - 'Cargo.lock'
       - 'src/**'
       - 'assets/**'
+      - 'extensions/pi/index.ts'
+      - 'extensions/opencode/xmsg.ts'
+      - 'extensions/hermes/__init__.py'
+      - 'extensions/hermes/plugin.yaml'
       - 'packaging/homebrew/**'
       - '.github/workflows/macos-staging.yml'
   pull_request:
@@ -17,6 +21,10 @@ on:
       - 'Cargo.lock'
       - 'src/**'
       - 'assets/**'
+      - 'extensions/pi/index.ts'
+      - 'extensions/opencode/xmsg.ts'
+      - 'extensions/hermes/__init__.py'
+      - 'extensions/hermes/plugin.yaml'
       - 'packaging/homebrew/**'
       - '.github/workflows/macos-staging.yml'
   workflow_dispatch:

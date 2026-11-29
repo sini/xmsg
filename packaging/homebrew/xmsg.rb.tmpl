@@ -11,12 +11,15 @@ class Xmsg < Formula
   def install
     bin.install "bin/xmsg"
     pkgshare.install "share/xmsg/claude"
+    pkgshare.install "share/xmsg/extensions" if File.directory?("share/xmsg/extensions")
   end
 
   service do
     run [opt_bin/"xmsg", "serve"]
     keep_alive crashed: true
     process_type :background
+    log_path "~/Library/Logs/xmsg/stdout.log"
+    error_log_path "~/Library/Logs/xmsg/stderr.log"
   end
 
   test do
