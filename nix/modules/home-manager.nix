@@ -413,16 +413,23 @@ let
   # Darwin: launchd opens these as the agent starts but does not create their directory.
   logDir = "${config.home.homeDirectory}/Library/Logs/xmsg";
 
-  # The plist no longer changes across upgrades, so setupLaunchAgents leaves the agent running.
+  # The plist no longer changes across upgrades, so setupLaunchAgents leaves the agents running.
   restartStableExe =
     let
-      agent = config.launchd.agents.xmsg;
-      target = "${agent.domain}/$UID/${agent.config.Label}";
+      kick =
+        agent:
+        let
+          target = "${agent.domain}/$UID/${agent.config.Label}";
+        in
+        ''
+          run /bin/launchctl kickstart -k "${target}" \
+            || warnEcho "xmsg: could not restart ${target} (not loaded yet?); it runs the new binary when it starts"
+        '';
     in
     ''
       if [ -n "$xmsgStableReplaced" ]; then
-        run /bin/launchctl kickstart -k "${target}" \
-          || warnEcho "xmsg: could not restart ${target} (not loaded yet?); it runs the new binary when it starts"
+        ${lib.optionalString srv.enable (kick config.launchd.agents.xmsg)}
+        ${lib.optionalString oc.enable (kick config.launchd.agents.xmsg-observe-collector)}
       fi
     '';
 
@@ -688,12 +695,12 @@ in
         default = "${config.xdg.dataHome}/xmsg/serve/xmsg";
         defaultText = lib.literalExpression ''"''${config.xdg.dataHome}/xmsg/serve/xmsg"'';
         description = ''
-          Darwin only. The launchd agent runs `xmsg serve` from this file, a copy of the
-          package's binary that activation replaces (a new file renamed over it, never a
-          symlink) when the package changes, then restarts the agent. macOS keys the Local
-          Network permission to the executable's real path, so running from the Nix store
-          would re-prompt on every upgrade. Null runs the store path directly. It must not
-          be the Codex harness's `''${config.xdg.dataHome}/xmsg/bin/xmsg` link.
+          Darwin only. The launchd agents (`xmsg serve` and `xmsg observe-collector`) run from
+          this file, a copy of the package's binary that activation replaces (a new file renamed
+          over it, never a symlink) when the package changes, then restarts the enabled agents.
+          macOS keys the Local Network permission to the executable's real path, so running from
+          the Nix store would re-prompt on every upgrade. Null runs the store path directly. It
+          must not be the Codex harness's `''${config.xdg.dataHome}/xmsg/bin/xmsg` link.
         '';
       };
       federation = {
@@ -1172,7 +1179,7 @@ in
         enable = true;
         config = {
           ProgramArguments = [
-            exe
+            (if srv.stableExecutable != null then srv.stableExecutable else exe)
             "observe-collector"
           ]
           ++ collectorArgs;
@@ -1208,18 +1215,21 @@ in
       };
     })
 
-    (mkIf (srv.enable && pkgs.stdenv.hostPlatform.isDarwin && srv.stableExecutable != null) {
-      home.activation.xmsgInstallStableExe =
-        lib.hm.dag.entryBetween
-          [ "setupLaunchAgents" ]
-          [
-            "writeBoundary"
-          ]
-          installStableExe;
-      home.activation.xmsgRestartStableExe = lib.hm.dag.entryAfter [
-        "setupLaunchAgents"
-      ] restartStableExe;
-    })
+    (mkIf
+      ((srv.enable || oc.enable) && pkgs.stdenv.hostPlatform.isDarwin && srv.stableExecutable != null)
+      {
+        home.activation.xmsgInstallStableExe =
+          lib.hm.dag.entryBetween
+            [ "setupLaunchAgents" ]
+            [
+              "writeBoundary"
+            ]
+            installStableExe;
+        home.activation.xmsgRestartStableExe = lib.hm.dag.entryAfter [
+          "setupLaunchAgents"
+        ] restartStableExe;
+      }
+    )
 
     (mkIf cfg.harnesses.claude.enable {
       programs.claude-code = {

@@ -1382,6 +1382,33 @@ in
           darwin = {
             enable = darwinOc.launchd.agents.xmsg-observe-collector.enable;
             args = darwinOc.launchd.agents.xmsg-observe-collector.config.ProgramArguments;
+            nullArgs =
+              lib.take 2
+                (hmEval "aarch64-darwin" {
+                  programs.xmsg.server.stableExecutable = null;
+                  programs.xmsg.observeCollector = {
+                    enable = true;
+                    config = ocCfg;
+                  };
+                }).launchd.agents.xmsg-observe-collector.config.ProgramArguments;
+            kicksCollector = lib.hasInfix "kickstart -k \"gui/$UID/org.nix-community.home.xmsg-observe-collector\"" darwinOc.home.activation.xmsgRestartStableExe.data;
+            standaloneCollector =
+              let
+                standalone = hmEval "aarch64-darwin" {
+                  programs.xmsg.server.enable = false;
+                  programs.xmsg.observeCollector = {
+                    enable = true;
+                    config = ocCfg;
+                  };
+                };
+                restartData = standalone.home.activation.xmsgRestartStableExe.data;
+              in
+              {
+                hasInstall = standalone.home.activation ? xmsgInstallStableExe;
+                hasRestart = standalone.home.activation ? xmsgRestartStableExe;
+                kicksCollector = lib.hasInfix "kickstart -k \"gui/$UID/org.nix-community.home.xmsg-observe-collector\"" restartData;
+                kicksServer = lib.hasInfix "kickstart -k \"gui/$UID/org.nix-community.home.xmsg\"" restartData;
+              };
             stdout = darwinOc.launchd.agents.xmsg-observe-collector.config.StandardOutPath;
             stderr = darwinOc.launchd.agents.xmsg-observe-collector.config.StandardErrorPath;
             umask = darwinOc.launchd.agents.xmsg-observe-collector.config.Umask;
@@ -1424,13 +1451,24 @@ in
           darwin = {
             enable = true;
             args = [
-              darwinExe
+              "/Users/alice/.local/share/xmsg/serve/xmsg"
               "observe-collector"
               "--config"
               "${darwinConfigFile}"
               "--state-dir"
               "/Users/alice/.local/state/xmsg/observe-collector"
             ];
+            nullArgs = [
+              darwinExe
+              "observe-collector"
+            ];
+            kicksCollector = true;
+            standaloneCollector = {
+              hasInstall = true;
+              hasRestart = true;
+              kicksCollector = true;
+              kicksServer = false;
+            };
             stdout = "/Users/alice/Library/Logs/xmsg/observe-collector-stdout.log";
             stderr = "/Users/alice/Library/Logs/xmsg/observe-collector-stderr.log";
             umask = 63;
