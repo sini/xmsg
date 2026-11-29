@@ -187,7 +187,35 @@ jobs:
           rustup default 1.95.0
           cargo fetch --locked
       - name: Run tailnet discovery source mutants
-        run: python3 scripts/tailnet-discovery-mutants.py --shard "${{ matrix.shard }}"
+        run: |
+          python3 scripts/tailnet-discovery-mutants.py --shard "${{ matrix.shard }}" \
+            --manifest-out tailnet-mutants-completion.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tailnet-mutants-${{ matrix.shard }}
+          path: tailnet-mutants-completion.json
+          if-no-files-found: error
+          overwrite: true
+
+  tailnet-discovery-mutants-completion:
+    if: ${{ always() && !inputs.client_build_probe && github.event_name != 'schedule' }}
+    needs: [tailnet-discovery-mutants]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Require successful tailnet mutant shards
+        env:
+          SHARDS_RESULT: ${{ needs.tailnet-discovery-mutants.result }}
+        run: test "$SHARDS_RESULT" = success
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: tailnet-mutants-*
+          path: tailnet-mutants-results
+      - name: Require complete tailnet mutant coverage
+        run: |
+          python3 scripts/tailnet-discovery-mutants.py --verify-shards \
+            tailnet-mutants-results/tailnet-mutants-*/tailnet-mutants-completion.json
 
   msrv:
     runs-on: ubuntu-latest

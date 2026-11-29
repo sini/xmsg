@@ -1221,4 +1221,110 @@ mod tests {
         assert!(on.configured(Source::Mdns));
         assert!(!on.source_enabled(Source::Mdns));
     }
+    const PRIVATE_TAILNET_IP: &str = "100.64.97.83";
+    const PRIVATE_TAILNET_TAG: &str = "tag:private-tailnet-observation";
+    const REPORTED_TAILNET_VERSION: &str = "1.98.0-fixture";
+
+    fn reconcile_privacy_fixture() -> TailnetStatus {
+        let config = Config::parse(serde_json::json!({"tailnet":{
+            "enabled":true,"provider":"tailscale","ports":[7788],
+            "tailscale":{"tags":[PRIVATE_TAILNET_TAG]}
+        }}))
+        .unwrap();
+        let mut table = CandidateTable::new();
+        table.reconcile_tailnet_snapshot(
+            config.tailnet.as_ref().unwrap(),
+            tailnet::TailnetSnapshot {
+                peers: vec![tailnet::TailnetPeer {
+                    ips: vec![PRIVATE_TAILNET_IP.parse().unwrap()],
+                    online: true,
+                    tags: vec![PRIVATE_TAILNET_TAG.into()],
+                }],
+                listed_raw: 1,
+                version: Some(REPORTED_TAILNET_VERSION.into()),
+            },
+            Instant::now(),
+            Duration::from_secs(60),
+        )
+    }
+
+    #[test]
+    fn tailnet_snapshot_reconciler_does_not_log_peer_inventory() {
+        const CHILD: &str = "XMSG_TAILNET_PRIVACY_TEST_CHILD";
+        const STDERR_CONTROL: &str = "tailnet privacy stderr capture control";
+        const TRACE_CONTROL: &str = "tailnet privacy tracing capture control";
+        if std::env::var_os(CHILD).is_some() {
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(std::io::stderr)
+                .without_time()
+                .try_init()
+                .unwrap();
+            assert_eq!(reconcile_privacy_fixture().kept, 1);
+            eprintln!("{STDERR_CONTROL}");
+            tracing::trace!("{TRACE_CONTROL}");
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "discovery::tests::tailnet_snapshot_reconciler_does_not_log_peer_inventory",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && stdout.contains("1 passed"));
+        assert!(
+            stderr.contains(STDERR_CONTROL) && stderr.contains(TRACE_CONTROL),
+            "stderr capture did not observe both instrumentation controls"
+        );
+        assert!(
+            [stdout, stderr].iter().all(|text| {
+                !text.contains(PRIVATE_TAILNET_IP) && !text.contains(PRIVATE_TAILNET_TAG)
+            }),
+            "tailnet reconciliation logged private peer inventory"
+        );
+    }
+
+    #[test]
+    fn tailnet_snapshot_reclaims_its_share_from_a_full_mdns_table() {
+        let now = Instant::now();
+        let mut table = CandidateTable::new();
+        for row in 1..=64 {
+            assert!(table.upsert(cand(&format!("192.0.2.{row}:7788"), None, now, 60), now));
+        }
+        let config = tailnet_config();
+        let status = table.reconcile_tailnet_snapshot(
+            config.tailnet.as_ref().unwrap(),
+            tailnet::TailnetSnapshot {
+                peers: (1..=64)
+                    .map(|row| tailnet::TailnetPeer {
+                        ips: vec![format!("100.64.19.{row}").parse().unwrap()],
+                        online: true,
+                        tags: vec!["tag:xmsg".into()],
+                    })
+                    .collect(),
+                listed_raw: 64,
+                version: None,
+            },
+            now + Duration::from_secs(1),
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            (status.kept, status.dropped, table.len()),
+            (32, 32, 64),
+            "tailnet snapshot failed to reclaim its protected share"
+        );
+        assert_eq!(
+            table
+                .snapshot(now)
+                .into_iter()
+                .filter(|row| row.source == Source::Mdns)
+                .count(),
+            32
+        );
+    }
 }

@@ -1980,3 +1980,566 @@ async fn tailnet_and_mdns_share_probe_slots_and_resolution_budget() {
         assert_eq!(row.candidate.source, source);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn tailnet_poll_loop_uses_seconds_between_real_socket_queries() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("tailscaled.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut discovery = tailnet_only(7788);
+    discovery["tailnet"]["tailscale"]["socket"] = json!(socket);
+    discovery["tailnet"]["poll_interval_secs"] = json!(5);
+    let ca = Ca::new();
+    let fixture = Fixture::with_discovery(&ca, &[(N, None)], &[], discovery);
+    let poller = tokio::spawn(super::super::poll_tailnet(fixture.fs.clone()));
+    let (mut first, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .expect("the initial tailnet poll did not start")
+        .unwrap();
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        assert!(request.len() < 1024);
+        request.push(first.read_u8().await.unwrap());
+    }
+    assert!(request.starts_with(b"GET /localapi/v0/status HTTP/1.1\r\n"));
+    let response = b"{\"Peer\":{}}";
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        response.len()
+    );
+    first.write_all(header.as_bytes()).await.unwrap();
+    first.write_all(response).await.unwrap();
+    drop(first);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.fs.discovery.changed.notified(),
+    )
+    .await
+    .expect("the first socket snapshot was not reconciled");
+    assert_eq!(
+        super::super::health(Some(&fixture.fs))["tailnet"]["state"],
+        "empty_ok"
+    );
+
+    assert!(
+        tokio::time::timeout(Duration::from_secs(4), listener.accept())
+            .await
+            .is_err(),
+        "tailnet polled before four of the configured five seconds elapsed"
+    );
+    let _second = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .expect("tailnet did not resume polling after five seconds")
+        .unwrap();
+    poller.abort();
+}
+
+struct TailnetFileReload {
+    reloader: crate::fed::CredentialReloader,
+    peers_path: std::path::PathBuf,
+    pin: String,
+}
+
+impl TailnetFileReload {
+    fn write_policy(path: &std::path::Path, pin: &str, discovery: Value) {
+        let document = json!({
+            "discovery": discovery,
+            "peers": {"peer":{"address":"127.0.0.1:9","pin":pin,"allow":["send"]}}
+        });
+        std::fs::write(path, document.to_string()).unwrap();
+    }
+
+    fn start(fixture: &Fixture, initial: Value) -> Self {
+        let cert_path = fixture._root.path().join("reloader.pem");
+        let key_path = fixture._root.path().join("reloader.key");
+        let peers_path = fixture._root.path().join("reloader.json");
+        let (cert, key, _) =
+            crate::fed::generate_self_signed_ed25519_pem("fixture-client").unwrap();
+        std::fs::write(&cert_path, cert).unwrap();
+        std::fs::write(&key_path, key).unwrap();
+        let (_, _, pin) = crate::fed::generate_self_signed_ed25519("tailnet-reload-peer").unwrap();
+        Self::write_policy(&peers_path, &pin, initial);
+        let reloader = crate::fed::CredentialReloader::new_full(
+            cert_path,
+            key_path,
+            Some(peers_path.clone()),
+            None,
+            fixture.fs.current_peers(),
+            Some(fixture.fs.clone()),
+            Default::default(),
+        )
+        .unwrap();
+        Self {
+            reloader,
+            peers_path,
+            pin,
+        }
+    }
+
+    fn reload(&self, discovery: Value) {
+        Self::write_policy(&self.peers_path, &self.pin, discovery);
+        assert!(self.reloader.check_and_reload().unwrap());
+    }
+
+    fn reload_with_candidates_contended(&self, fs: &FedState, discovery: Value) {
+        Self::write_policy(&self.peers_path, &self.pin, discovery);
+        let table = fs.discovery.candidates.write().unwrap();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| self.reloader.check_and_reload());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut tls_blocked = false;
+            while Instant::now() < deadline {
+                if matches!(
+                    fs.dynamic_tls.try_read(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ) {
+                    tls_blocked = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(table);
+            assert!(worker.join().unwrap().unwrap());
+            assert!(
+                tls_blocked,
+                "policy reload did not acquire dynamic_tls before waiting on candidates"
+            );
+        });
+    }
+}
+
+#[tokio::test]
+async fn tailnet_disabled_health_hides_stale_poll_diagnostics() {
+    use super::super::{commit_tailnet_poll, health};
+
+    let ca = Ca::new();
+    let initial = tailnet_only(7788);
+    let fixture = Fixture::with_discovery(&ca, &[], &[], initial.clone());
+    let files = TailnetFileReload::start(&fixture, initial);
+    let old = fixture.fs.current_peers();
+    let mut snapshot = tailnet_snapshot(&["100.64.0.1"]);
+    snapshot.version = Some("provider-before-disable".into());
+    commit_tailnet_poll(
+        &fixture.fs,
+        &old,
+        old.discovery.tailnet.as_ref().unwrap(),
+        Ok(snapshot),
+        Instant::now(),
+    );
+    let active = health(Some(&fixture.fs));
+    assert_eq!(active["tailnet"]["state"], "active");
+    assert_eq!(active["tailnet"]["version"], "provider-before-disable");
+
+    files.reload(Value::Null);
+    assert!(fixture.fs.current_peers().discovery.tailnet.is_none());
+    let disabled = &health(Some(&fixture.fs))["tailnet"];
+    assert_eq!(
+        disabled["state"], "disabled",
+        "disabled health exposed stale tailnet state"
+    );
+    assert_eq!(disabled["kept"], 0);
+    assert!(disabled.get("version").is_none());
+}
+
+#[tokio::test]
+async fn real_tailnet_policy_reload_resets_enabled_status_and_wakes_poller() {
+    use super::super::health;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("tailscaled.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let ca = Ca::new();
+    let fixture = Fixture::with_discovery(&ca, &[], &[], Value::Null);
+    let files = TailnetFileReload::start(&fixture, Value::Null);
+    let discovery_at = |port| {
+        let mut discovery = tailnet_only(port);
+        discovery["tailnet"]["tailscale"]["socket"] = json!(socket);
+        discovery
+    };
+
+    let poller = tokio::spawn(super::super::poll_tailnet(fixture.fs.clone()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err()
+    );
+    assert_eq!(health(Some(&fixture.fs))["tailnet"]["state"], "disabled");
+    files.reload(discovery_at(7788));
+    let (mut first, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+        .await
+        .expect("enabled tailnet policy reload did not reset poll status or wake the parked poller")
+        .unwrap();
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        assert!(request.len() < 1024);
+        request.push(first.read_u8().await.unwrap());
+    }
+    assert!(request.starts_with(b"GET /localapi/v0/status HTTP/1.1\r\n"));
+    let response = br#"{"Version":"provider-before-reload","Peer":{"entry":{"Online":true,"Tags":["tag:xmsg"],"TailscaleIPs":["100.64.0.1"]}}}"#;
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        response.len()
+    );
+    first.write_all(header.as_bytes()).await.unwrap();
+    first.write_all(response).await.unwrap();
+    drop(first);
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        fixture.fs.discovery.changed.notified(),
+    )
+    .await
+    .expect("first enabled poll did not reconcile");
+    let active = health(Some(&fixture.fs));
+    assert_eq!(active["tailnet"]["state"], "active");
+    assert_eq!(active["tailnet"]["version"], "provider-before-reload");
+
+    files.reload_with_candidates_contended(&fixture.fs, discovery_at(7789));
+    let changed = &health(Some(&fixture.fs))["tailnet"];
+    assert_eq!(
+        changed["state"], "starting",
+        "enabled tailnet policy reload did not reset poll status"
+    );
+    assert!(changed.get("version").is_none());
+    assert_eq!(changed["kept"], 0);
+    let _second = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+        .await
+        .expect("changed tailnet policy did not wake sleeping poller")
+        .unwrap();
+    poller.abort();
+}
+
+#[test]
+fn candidate_selection_uses_supplied_policy_without_relocking_tls() {
+    let ca = Ca::new();
+    let fixture = Fixture::with_discovery(&ca, &[(N, None)], &[], tailnet_only(7788));
+    let policy = fixture.fs.current_peers();
+    let peer = fixture.peer(N);
+    let now = Instant::now();
+    let addr = "100.64.0.1:7788".parse().unwrap();
+    assert!(fixture.fs.discovery.candidates.write().unwrap().upsert(
+        Candidate {
+            addr,
+            source: Source::Tailnet,
+            insertion_gen: 0,
+            hint: None,
+            root_fp: None,
+            seen_at: now,
+            expires_at: now + Duration::from_secs(60),
+        },
+        now,
+    ));
+
+    let selected = std::thread::scope(|scope| {
+        let current = fixture.fs.dynamic_tls.write().unwrap();
+        let (started, ready) = std::sync::mpsc::channel();
+        let (result, done) = std::sync::mpsc::channel();
+        let (fs, peer, policy) = (&fixture.fs, &peer, &policy);
+        scope.spawn(move || {
+            started.send(()).unwrap();
+            let _ = result.send(candidates(fs, peer, policy, now));
+        });
+        let selected = ready
+            .recv_timeout(Duration::from_secs(2))
+            .and_then(|()| done.recv_timeout(Duration::from_secs(2)));
+        drop(current);
+        selected
+    });
+    let selected =
+        selected.expect("dial candidate selection acquired dynamic TLS under a candidate read");
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].addr, addr);
+}
+
+#[test]
+fn tailnet_poll_commit_takes_policy_before_candidate_table() {
+    use super::super::commit_tailnet_poll;
+    use super::super::tailnet::TailnetError;
+
+    let ca = Ca::new();
+    let fixture = Fixture::with_discovery(&ca, &[(N, None)], &[], tailnet_only(7788));
+    let policy = fixture.fs.current_peers();
+    let config = policy.discovery.tailnet.as_ref().unwrap();
+    for answer in [
+        Ok(tailnet_snapshot(&["100.64.0.1"])),
+        Err(TailnetError::Unavailable),
+    ] {
+        let ordered = std::thread::scope(|scope| {
+            let held = fixture.fs.discovery.candidates.write().unwrap();
+            let fs = &fixture.fs;
+            let policy = &policy;
+            let worker = scope
+                .spawn(move || commit_tailnet_poll(fs, policy, config, answer, Instant::now()));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let ordered = loop {
+                if matches!(
+                    fs.dynamic_tls.try_write(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ) {
+                    break true;
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            drop(held);
+            worker.join().unwrap();
+            ordered
+        });
+        assert!(
+            ordered,
+            "tailnet poll commit waited for candidates before fencing the policy"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tailnet_ca_presence_expires_with_the_authenticated_certificate() {
+    let ca = Ca::new();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+    let wall_now = crate::storage::now_epoch_secs();
+    let not_after = wall_now + 30;
+    let mut params = rcgen::CertificateParams::default();
+    params.subject_alt_names = vec![rcgen::SanType::URI(uri(N).try_into().unwrap())];
+    params.not_before = time::OffsetDateTime::from_unix_timestamp(wall_now - 5).unwrap();
+    params.not_after = time::OffsetDateTime::from_unix_timestamp(not_after).unwrap();
+    params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let cert = params
+        .signed_by(&key, &rcgen::Issuer::from_params(&ca.params, &ca.key))
+        .unwrap();
+
+    let fixture = Fixture::with_discovery(&ca, &[(N, None)], &[], tailnet_only(7788));
+    let identity = Identity {
+        cert: cert.der().to_vec(),
+        key: key.serialize_der(),
+    };
+    let server = Server::start(identity, &fixture.client_pin).await;
+    let candidate = fixture.inject_source(&server, "opaque", Source::Tailnet);
+    let dial = resolve_dial(&fixture.fs, &fixture.peer(N)).await.unwrap();
+    assert!(
+        dial.into_direct().is_ok(),
+        "short-lived CA leaf did not authenticate"
+    );
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
+    let policy = fixture.fs.current_peers();
+    let now = Instant::now();
+    let identity = uri(N);
+    let row = fixture
+        .fs
+        .discovery
+        .lookup(&identity, N, &policy, now, crate::storage::now_epoch_secs())
+        .expect("successful CA handshake did not publish presence");
+    assert_eq!(row.candidate.source, Source::Tailnet);
+    assert_eq!(
+        row.not_after, not_after,
+        "tailnet presence lost the authenticated CA certificate expiry"
+    );
+    assert!(row.expires_at < candidate.expires_at);
+    assert!(
+        fixture
+            .fs
+            .discovery
+            .lookup(&identity, N, &policy, now, not_after - 1)
+            .is_some(),
+        "tailnet presence vanished before the authenticated CA certificate expiry"
+    );
+    assert!(
+        fixture
+            .fs
+            .discovery
+            .lookup(&identity, N, &policy, now, not_after)
+            .is_none(),
+        "tailnet presence outlived the authenticated CA certificate"
+    );
+    assert_eq!(server.requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn tailnet_health_reports_only_the_provider_version_and_counts() {
+    use super::super::{commit_tailnet_poll, health};
+
+    const IP: &str = "100.64.97.83";
+    const TAG: &str = "tag:private-tailnet-observation";
+    const VERSION: &str = "1.98.0-fixture";
+    let ca = Ca::new();
+    let fixture = Fixture::with_discovery(&ca, &[(N, None)], &[], tailnet_only(7788));
+    let policy = fixture.fs.current_peers();
+    let mut snapshot = tailnet_snapshot(&[IP]);
+    snapshot.peers[0].tags.push(TAG.into());
+    snapshot.version = Some(VERSION.into());
+    commit_tailnet_poll(
+        &fixture.fs,
+        &policy,
+        policy.discovery.tailnet.as_ref().unwrap(),
+        Ok(snapshot),
+        Instant::now(),
+    );
+    let actual = health(Some(&fixture.fs));
+    assert_eq!(actual["tailnet"]["state"], "active");
+    assert_eq!(actual["tailnet"]["kept"], 1);
+    assert_eq!(
+        actual["tailnet"]["version"], VERSION,
+        "tailnet version diagnostic did not preserve the reported version"
+    );
+    let wire = actual.to_string();
+    assert!(!wire.contains(IP));
+    assert!(!wire.contains(TAG));
+}
+
+fn wait_for_discovery_lock(mut observed: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !observed() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tailnet_dial_fences_take_policy_before_candidates() {
+    let ca = Ca::new();
+    for after_proof in [false, true] {
+        let fixture = Fixture::with_discovery(&ca, &[(N, None)], &[], tailnet_only(7788));
+        let policy = fixture.fs.current_peers();
+        let peer = fixture.peer(N);
+        let server = Server::start(ca.issue(N), &fixture.client_pin).await;
+        let candidate = fixture.inject_source(&server, "opaque", Source::Tailnet);
+        let launch = || {
+            let (fs, policy, peer, candidate) = (
+                fixture.fs.clone(),
+                policy.clone(),
+                peer.clone(),
+                candidate.clone(),
+            );
+            tokio::spawn(async move { discovered(&fs, &peer, &policy, candidate).await })
+        };
+        let holds_policy = || {
+            matches!(
+                fixture.fs.dynamic_tls.try_write(),
+                Err(std::sync::TryLockError::WouldBlock)
+            )
+        };
+        let (task, ordered) = if after_proof {
+            let (proved, witnessed) = tokio::sync::oneshot::channel();
+            let (release, resume) = tokio::sync::oneshot::channel();
+            let (result, _completed) = tokio::sync::oneshot::channel();
+            let key = Arc::as_ptr(&fixture.fs) as usize;
+            assert!(PAUSED_PROBES
+                .lock()
+                .unwrap()
+                .insert(
+                    key,
+                    ProbePause {
+                        proved,
+                        resume,
+                        result
+                    }
+                )
+                .is_none());
+            let task = launch();
+            let witness = tokio::time::timeout(Duration::from_secs(2), witnessed).await;
+            PAUSED_PROBES.lock().unwrap().remove(&key);
+            witness
+                .expect("dial did not reach the authenticated proof checkpoint")
+                .unwrap();
+
+            let held = fixture.fs.discovery.candidates.write().unwrap();
+            release.send(()).unwrap();
+            let ordered = wait_for_discovery_lock(holds_policy);
+            drop(held);
+            (task, ordered)
+        } else {
+            let held = fixture.fs.discovery.candidates.write().unwrap();
+            let task = launch();
+            let ordered = wait_for_discovery_lock(holds_policy);
+            drop(held);
+            (task, ordered)
+        };
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        let phase = if after_proof {
+            "pre-record"
+        } else {
+            "pre-connect"
+        };
+        assert!(
+            ordered,
+            "{phase} waited for candidates before fencing the policy"
+        );
+        assert!(
+            result.is_ok(),
+            "{phase} no longer completed after lock release"
+        );
+    }
+}
+
+#[test]
+fn discovery_health_releases_mdns_candidates_before_reading_policy() {
+    let ca = Ca::new();
+    let fixture = Fixture::with_discovery(&ca, &[(N, None)], &[], tailnet_only(7788));
+    let (mdns_waited, snapshot_finished, candidates_released, health) =
+        std::thread::scope(|scope| {
+            let policy = fixture.fs.dynamic_tls.write().unwrap();
+            let held = fixture.fs.discovery.candidates.write().unwrap();
+            let worker = scope.spawn(|| super::super::health(Some(&fixture.fs)));
+            let mdns_waited = wait_for_discovery_lock(|| {
+                matches!(
+                    fixture.fs.discovery.mdns_status.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                )
+            });
+            drop(held);
+            let snapshot_finished =
+                wait_for_discovery_lock(|| fixture.fs.discovery.mdns_status.try_lock().is_ok());
+            let candidates_released = fixture.fs.discovery.candidates.try_write().is_ok();
+            drop(policy);
+            (
+                mdns_waited,
+                snapshot_finished,
+                candidates_released,
+                worker.join().unwrap(),
+            )
+        });
+    assert!(
+        mdns_waited,
+        "health did not reach its mDNS candidate snapshot"
+    );
+    assert!(
+        snapshot_finished && candidates_released,
+        "health retained the mDNS candidate read while waiting for policy"
+    );
+    assert_eq!(health["tailnet"]["state"], "starting");
+}
+
+#[test]
+fn discovery_health_holds_policy_during_tailnet_status_sample() {
+    let ca = Ca::new();
+    let fixture = Fixture::with_discovery(&ca, &[(N, None)], &[], tailnet_only(7788));
+    let (ordered, health) = std::thread::scope(|scope| {
+        let status = fixture.fs.discovery.tailnet_status.lock().unwrap();
+        let worker = scope.spawn(|| super::super::health(Some(&fixture.fs)));
+        let ordered = wait_for_discovery_lock(|| {
+            matches!(
+                fixture.fs.dynamic_tls.try_write(),
+                Err(std::sync::TryLockError::WouldBlock)
+            )
+        });
+        drop(status);
+        (ordered, worker.join().unwrap())
+    });
+    assert!(
+        ordered,
+        "health tried to sample tailnet status without fencing the policy"
+    );
+    assert_eq!(health["tailnet"]["state"], "starting");
+}

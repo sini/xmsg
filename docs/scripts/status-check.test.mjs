@@ -285,3 +285,11 @@ test('S12: sibling allowlist entry renders verified-in-repo instead of planned',
 	assert.equal(res.status.inFleetPin, false);
 	assert.equal(res.status.released, false);
 });
+
+test('macOS tailnet socket guidance marks the default provisional', () => {
+	const guide = fs.readFileSync(
+		path.resolve(__dirname, '../src/content/docs/getting-started/macos.mdx'),
+		'utf8',
+	);
+	assert.match(guide, /provisional socket[^.]*\x60\/var\/run\/tailscaled\.socket\x60/i);
+});

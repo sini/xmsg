@@ -723,8 +723,11 @@ per-node `discovery.tailnet` settings. `xmsg doctor` and `xmsg doctor --json`
 report the `discovery.tailnet` check from local health. Any reported
 daemon version is informational. Configured source failures and
 candidate truncation warn while the rest of the daemon keeps serving.
-See the [planned settings](/concepts/discovery/#planned-tailnet-discovery)
-and [diagnostic states](/operations/troubleshooting/#planned-tailnet-diagnostics).
+Without an explicit `--address`, `xmsg pair start` tries eligible discovery
+candidates, including scoped tailnet hints when enabled. Pairing still
+verifies the exact device SPKI. See the
+[planned settings](/concepts/discovery/#planned-tailnet-discovery) and
+[diagnostic states](/operations/troubleshooting/#planned-tailnet-diagnostics).
 
 ## Locating a session
 

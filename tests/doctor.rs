@@ -1233,3 +1233,23 @@ fn tailnet_doctor_distinguishes_provider_errors_from_empty_and_disabled() {
         );
     }
 }
+
+#[test]
+fn tailnet_doctor_warns_when_starting_is_stuck() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let fixture = Fixture::new(json!({
+        "status":"ok", "sessions_dir":"ok",
+        "discovery":{"tailnet":{"state":"starting","since":now - 30}}
+    }));
+    let (_, report) = fixture.report();
+    assert_eq!(
+        check(&report, "discovery.tailnet")["status"],
+        "warn",
+        "tailnet starting beyond 15 seconds did not warn"
+    );
+}

@@ -423,19 +423,79 @@ mod tests {
 
     #[test]
     fn record_with_held_candidates_never_reacquires_the_lock() {
-        // A recursive read can appear to work until a writer is waiting.
-        let source = include_str!("state.rs");
-        let body = source
-            .split_once(concat!("fn record_", "verified_in("))
-            .unwrap()
-            .1
-            .split_once("pub(crate) fn lookup(")
-            .unwrap()
-            .0;
-        assert!(
-            !body.contains("self.active_addresses(") && !body.contains("self.candidates"),
+        let state = State::default();
+        let now = Instant::now();
+        let policy = Arc::new(PeersMap::empty());
+        let candidate = candidate(&state, now, 60);
+        let row = presence(candidate.clone(), &policy, now);
+        let mut supplied = CandidateTable::new();
+        assert!(supplied.upsert(candidate, now));
+
+        let recorded = std::thread::scope(|scope| {
+            let held = state.candidates.write().unwrap();
+            let (started, ready) = std::sync::mpsc::channel();
+            let (result, done) = std::sync::mpsc::channel();
+            let (state, supplied, policy) = (&state, &supplied, &policy);
+            scope.spawn(move || {
+                started.send(()).unwrap();
+                let _ = result.send(state.record_verified_in(supplied, row, policy, now, 100));
+            });
+            let recorded = ready
+                .recv_timeout(Duration::from_secs(2))
+                .and_then(|()| done.recv_timeout(Duration::from_secs(1)));
+            drop(held);
+            recorded
+        });
+        assert_eq!(
+            recorded,
+            Ok(true),
             "verified record re-locks the held candidate table"
         );
+    }
+
+    #[test]
+    fn presence_operations_take_candidates_before_tables() {
+        let state = State::default();
+        let now = Instant::now();
+        let policy = Arc::new(PeersMap::empty());
+        let row = presence(candidate(&state, now, 60), &policy, now);
+        for operation in ["record", "lookup", "identities"] {
+            let ordered = std::thread::scope(|scope| {
+                let tables = state.tables.lock().unwrap();
+                let worker = scope.spawn(|| match operation {
+                    "record" => assert!(state.record_verified(row.clone(), &policy, now, 100)),
+                    "lookup" => {
+                        assert!(state
+                            .lookup(&row.uri, &row.rule, &policy, now, 100)
+                            .is_some());
+                    }
+                    "identities" => {
+                        assert_eq!(state.identity_uris(&policy, now, 100), [row.uri.clone()])
+                    }
+                    _ => unreachable!(),
+                });
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let ordered = loop {
+                    if matches!(
+                        state.candidates.try_write(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ) {
+                        break true;
+                    }
+                    if Instant::now() >= deadline {
+                        break false;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                drop(tables);
+                worker.join().unwrap();
+                ordered
+            });
+            assert!(
+                ordered,
+                "{operation} acquired discovery tables before the candidate table"
+            );
+        }
     }
 
     #[test]

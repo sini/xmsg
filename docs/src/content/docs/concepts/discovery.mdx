@@ -276,7 +276,9 @@ direct resolution budget before an operation's hub fallback.
 Use an exact configured identity for a static peer without an address.
 An active manual grant can use discovery if it has no cached address.
 A manual grant with a cached address continues to dial that address.
-Tailnet tags and addresses supply hints only. The authenticated
+Without an explicit `--address`, `xmsg pair start` also tries scoped tailnet
+candidates when this source is enabled. The pairing handshake still pins
+the exact device SPKI. Tailnet tags and addresses supply hints only. The authenticated
 [federation trust checks](/concepts/trust-model/#discovery-addresses)
 still decide authority. See [tailnet diagnostics](/operations/troubleshooting/#planned-tailnet-diagnostics)
 for failures and truncation.

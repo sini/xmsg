@@ -24,6 +24,30 @@ fn config_value(socket: &Path) -> Value {
     })
 }
 
+#[test]
+fn provisional_socket_default_matches_compile_target() {
+    let mut settings = config_value(Path::new("/tmp/unused-test.sock"));
+    settings["tailscale"]
+        .as_object_mut()
+        .unwrap()
+        .remove("socket");
+    let configured: TailnetConfig = serde_json::from_value(settings).unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        configured.tailscale.socket,
+        Path::new("/var/run/tailscale/tailscaled.sock")
+    );
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        configured.tailscale.socket,
+        Path::new("/var/run/tailscaled.socket")
+    );
+    assert_ne!(
+        configured.tailscale.socket,
+        Path::new("/tmp/unused-test.sock")
+    );
+}
+
 fn config(socket: &Path) -> TailnetConfig {
     let config: TailnetConfig = serde_json::from_value(config_value(socket)).unwrap();
     config.validate(600).unwrap();

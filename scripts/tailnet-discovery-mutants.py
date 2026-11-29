@@ -2,6 +2,7 @@
 """Verify tailnet source faults against exact tests in an isolated checkout."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -16,6 +17,7 @@ FILES = {
     "dial": "src/discovery/dial.rs",
     "state": "src/discovery/state.rs",
     "doctor": "src/doctor.rs",
+    "fed": "src/fed.rs",
 }
 CONFIG = "discovery::tailnet::tests::t1_requires_explicit_ports_scope_provider_and_bounded_interval"
 FILTER = "discovery::tailnet::tests::t3_socket_snapshot_filters_exact_tags_and_provider_prefixes_and_caps_each_family"
@@ -131,6 +133,67 @@ CASES = {
             ("source", "_ = &mut connection => {}", "result = &mut connection => { result.map_err(malformed)?; }"),
         ],
     ),
+    "m22-stuck-threshold-in-milliseconds": (
+        "tailnet_doctor_warns_when_starting_is_stuck",
+        "tailnet starting beyond 15 seconds did not warn",
+        [("doctor", "now.saturating_sub(since) > 15);\n    let status", "now.saturating_sub(since) > 15_000);\n    let status")],
+    ),
+    "m01-ignore-certificate-expiry": (
+        DIAL + "tailnet_ca_presence_expires_with_the_authenticated_certificate",
+        "tailnet presence lost the authenticated CA certificate expiry",
+        [("dial", "verified_at: now,\n        not_after,",
+          "verified_at: now,\n        not_after: if candidate_source == super::Source::Tailnet { not_after.saturating_add(600) } else { not_after },"),
+         ("dial", "    let row = Presence {\n        uri: verified_uri,",
+          "    let candidate_source = candidate.source;\n    let row = Presence {\n        uri: verified_uri,")],
+    ),
+    "m15-relock-policy-during-selection": (
+        DIAL + "candidate_selection_uses_supplied_policy_without_relocking_tls",
+        "dial candidate selection acquired dynamic TLS under a candidate read",
+        [("dial", "    if peer.pin.is_some() {\n        // A pin names no CA root",
+          "    let _ = fs.current_peers();\n    if peer.pin.is_some() {\n        // A pin names no CA root")],
+    ),
+    "m19-status-leaks-peer-addresses": (
+        DIAL + "tailnet_health_reports_only_the_provider_version_and_counts",
+        "tailnet version diagnostic did not preserve the reported version",
+        [("table", "version: snapshot.version,", 'version: Some(format!("{retained:?}")),')],
+    ),
+    "m24-poll-interval-in-milliseconds": (
+        DIAL + "tailnet_poll_loop_uses_seconds_between_real_socket_queries",
+        "tailnet polled before four of the configured five seconds elapsed",
+        [("table", "sleep(Duration::from_secs(config.poll_interval_secs))",
+          "sleep(Duration::from_millis(config.poll_interval_secs))")],
+    ),
+    "m20-log-peer-inventory": (
+        TABLE + "tailnet_snapshot_reconciler_does_not_log_peer_inventory",
+        "tailnet reconciliation logged private peer inventory",
+        [("table", "let (addresses, out_of_scope) = tailnet::expand_snapshot(&snapshot, config);",
+          'let (addresses, out_of_scope) = tailnet::expand_snapshot(&snapshot, config);\n'
+          '        eprintln!("tailnet peers {addresses:?} tags {:?}", snapshot.peers.iter().map(|p| &p.tags).collect::<Vec<_>>());')],
+    ),
+    "m25-no-reclaim-on-snapshot": (
+        TABLE + "tailnet_snapshot_reclaims_its_share_from_a_full_mdns_table",
+        "tailnet snapshot failed to reclaim its protected share",
+        [("table", "GLOBAL_CANDIDATE_CAP - occupied.min(GLOBAL_CANDIDATE_CAP / 2)",
+          "GLOBAL_CANDIDATE_CAP - occupied")],
+    ),
+    "m26-show-disabled-source-state": (
+        DIAL + "tailnet_disabled_health_hides_stale_poll_diagnostics",
+        "disabled health exposed stale tailnet state",
+        [("table", '                if !policy.discovery.source_enabled(Source::Tailnet) {\n'
+                   '                    return TailnetStatus::default();\n'
+                   '                }\n', "")],
+    ),
+    "m28-disabled-poller-not-woken": (
+        DIAL + "real_tailnet_policy_reload_resets_enabled_status_and_wakes_poller",
+        "enabled tailnet policy reload did not reset poll status",
+        [("fed", "if changed {\n                    fs.discovery.reset_tailnet_status();",
+          "if false {\n                    fs.discovery.reset_tailnet_status();")],
+    ),
+    "n1-relock-through-ufcs": (
+        "discovery::state::tests::record_with_held_candidates_never_reacquires_the_lock",
+        "verified record re-locks the held candidate table",
+        [("state", "let active = address_set(candidates, now);", "let active = State::active_addresses(self, now);")],
+    ),
 }
 
 
@@ -158,13 +221,34 @@ def run(tree, logs, name, test, reason=None):
         print(f"{name}: RED {reason}", flush=True)
 
 
+def verify_shards(manifests):
+    expected = {shard: list(CASES)[shard::4] for shard in range(4)}
+    if len(manifests) != len(expected):
+        raise ValueError("expected completion from every tailnet mutant shard")
+    for receipt in manifests:
+        manifest = json.loads(receipt.read_text())
+        shard = manifest["shard"]
+        if type(shard) is not int or shard not in expected:
+            raise ValueError(f"unexpected or duplicate tailnet mutant shard: {shard}")
+        if manifest["cases"] != expected.pop(shard):
+            raise ValueError(f"incomplete tailnet mutant cases in shard {shard}")
+    print(f"tailnet-discovery-mutants: {len(CASES)}/{len(CASES)} verified across four shards")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     select = parser.add_mutually_exclusive_group()
     select.add_argument("--case", choices=tuple(CASES), action="append")
     select.add_argument("--shard", type=int, choices=range(4))
+    select.add_argument("--verify-shards", type=Path, nargs="+")
     parser.add_argument("--preflight", action="store_true")
+    parser.add_argument("--manifest-out", type=Path)
     args = parser.parse_args()
+    if args.verify_shards is not None:
+        verify_shards(args.verify_shards)
+        return
+    if args.manifest_out is not None and (args.shard is None or args.preflight):
+        parser.error("--manifest-out requires an executed --shard")
     names = args.case or tuple(CASES)
     if args.shard is not None:
         names = names[args.shard::4]
@@ -200,6 +284,9 @@ def main():
                     path.write_text(original)
             if not args.preflight:
                 run(tree, logs, f"{name}-restored", test)
+    if args.manifest_out is not None:
+        manifest = {"shard": args.shard, "cases": list(names)}
+        args.manifest_out.write_text(json.dumps(manifest) + "\n")
     print(f"tailnet-discovery-mutants: {len(names)}/{len(CASES)} {'anchors' if args.preflight else 'verified'}")
 
 
