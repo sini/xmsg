@@ -12,6 +12,7 @@ use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde::de::{self, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 
 use super::acceptable_ip;
@@ -225,8 +226,14 @@ fn socket_error(error: std::io::Error) -> TailnetError {
 }
 
 async fn poll_socket(socket: &Path) -> Result<TailnetSnapshot, TailnetError> {
-    let malformed = |_| TailnetError::MalformedOrOversized;
     let stream = UnixStream::connect(socket).await.map_err(socket_error)?;
+    poll_http(stream).await
+}
+
+async fn poll_http(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+) -> Result<TailnetSnapshot, TailnetError> {
+    let malformed = |_| TailnetError::MalformedOrOversized;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(malformed)?;
@@ -252,15 +259,18 @@ async fn poll_socket(socket: &Path) -> Result<TailnetSnapshot, TailnetError> {
         parse_snapshot(&body)
     };
     tokio::pin!(reply);
-    tokio::pin!(connection);
-    tokio::select! {
-        biased;
-        result = &mut reply => result,
-        result = &mut connection => {
-            result.map_err(malformed)?;
-            reply.await
+    {
+        // A complete reply can be ready when the peer closes the one-shot connection.
+        let connection = connection.without_shutdown();
+        tokio::pin!(connection);
+        tokio::select! {
+            biased;
+            result = &mut reply => return result,
+            _ = &mut connection => {}
         }
     }
+    // Dropping the driver closes the socket and fails any incomplete response channel.
+    reply.await
 }
 
 #[derive(Deserialize)]

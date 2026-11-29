@@ -123,6 +123,14 @@ CASES = {
         "oversized valid body was accepted",
         [("source", "const BODY_CAP: usize = 4 * 1024 * 1024;", "const BODY_CAP: usize = 8 * 1024 * 1024;")],
     ),
+    "l-shutdown-masks-complete-reply": (
+        "discovery::tailnet::tests::t5_close_preserves_complete_replies_and_rejects_partial_frames",
+        "fixture frame was misclassified at close",
+        [
+            ("source", "        let connection = connection.without_shutdown();\n", ""),
+            ("source", "_ = &mut connection => {}", "result = &mut connection => { result.map_err(malformed)?; }"),
+        ],
+    ),
 }
 
 

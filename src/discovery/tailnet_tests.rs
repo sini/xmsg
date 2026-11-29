@@ -1,13 +1,15 @@
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::pin::Pin;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Instant;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::net::UnixListener;
 
 use super::*;
@@ -408,6 +410,73 @@ async fn t5_valid_oversized_body_and_peer_count_fail_separately() {
     assert_eq!(poll_json(status).await.unwrap().listed_raw, 1024);
 }
 
+struct ShutdownFails {
+    stream: UnixStream,
+    attempts: usize,
+}
+
+impl AsyncRead for ShutdownFails {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ShutdownFails {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.attempts += 1;
+        Poll::Ready(Err(io::ErrorKind::NotConnected.into()))
+    }
+}
+
+#[tokio::test]
+async fn t5_close_preserves_complete_replies_and_rejects_partial_frames() {
+    let body = b"{\"Peer\":{}}";
+    for (status, payload, declared, expected) in [
+        ("200 OK", body.as_slice(), body.len(), Ok(())),
+        ("403 Forbidden", &[][..], 0, Err(TailnetError::Denied)),
+        (
+            "200 OK",
+            body.as_slice(),
+            body.len() + 1,
+            Err(TailnetError::MalformedOrOversized),
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("local.sock");
+        let server = serve_reply(&socket, status, payload.to_vec(), declared);
+        let mut io = ShutdownFails {
+            stream: UnixStream::connect(&socket).await.unwrap(),
+            attempts: 0,
+        };
+        let result = tokio::time::timeout(DEADLINE, poll_http(&mut io))
+            .await
+            .unwrap()
+            .map(|_| ());
+        server.await.unwrap();
+        assert_eq!(result, expected, "fixture frame was misclassified at close");
+        assert_eq!(
+            io.attempts, 0,
+            "one-shot status poll attempted explicit shutdown"
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn t5_slow_drip_cannot_extend_whole_request_timeout_and_socket_is_closed() {
     let directory = tempfile::tempdir().unwrap();
@@ -443,13 +512,26 @@ async fn t5_slow_drip_cannot_extend_whole_request_timeout_and_socket_is_closed()
                     }
                 }
             }
+            let mut next = accept(&listener).await;
+            next.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"Peer\":{}}",
+            )
+            .await
+            .unwrap();
         }
     });
-    let poll = tokio::spawn(async move { source(&socket).poll_peers().await });
+    let poll = tokio::spawn(async move {
+        let source = source(&socket);
+        let first = source.poll_peers().await;
+        let second = source.poll_peers().await;
+        (first, second)
+    });
     tokio::time::timeout(Duration::from_secs(3), started.notified())
         .await
         .unwrap();
-    assert_eq!(poll.await.unwrap(), Err(TailnetError::Unavailable));
+    let (first, second) = poll.await.unwrap();
+    assert_eq!(first, Err(TailnetError::Unavailable));
+    assert_eq!(second.unwrap().listed_raw, 0);
     task.await.unwrap();
     assert!(writes.load(Ordering::SeqCst) > 1);
 }
