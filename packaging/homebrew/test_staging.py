@@ -193,18 +193,6 @@ def check_archive_extensions(tmp: pathlib.Path, binary: pathlib.Path, skill: pat
             assert member is not None and member.read() == (REPO_ROOT / rel).read_bytes(), rel
 
 
-def check_formula_service_logs(tmp: pathlib.Path) -> None:
-    formula = verify_staging.render_formula_from_template(
-        TEMPLATE_PATH,
-        stage_version="0.1.0.1",
-        archive_path=tmp / "layout.tar.gz",
-        archive_sha256="0" * 64,
-        source_sha="0" * 40,
-    )
-    assert 'log_path "~/Library/Logs/xmsg/stdout.log"' in formula, "formula stdout log path missing"
-    assert 'error_log_path "~/Library/Logs/xmsg/stderr.log"' in formula, "formula stderr log path missing"
-
-
 def make_wrong_revision_binary(src_binary: pathlib.Path, dst_binary: pathlib.Path, old_sha: str, new_sha: str) -> None:
     """Create a valid ad-hoc signed arm64 Mach-O binary carrying a different embedded revision."""
     data = src_binary.read_bytes()
@@ -877,8 +865,18 @@ def run_s5_and_s9_real_homebrew(
         ver_v1_out = run_cmd(["brew", "list", "--versions", formula_ref], env=benv).stdout.strip()
         assert v1_ver in ver_v1_out, f"expected Homebrew installed version {v1_ver}, got: {ver_v1_out}"
 
-        opt_bin = brew_prefix / "opt" / "xmsg" / "bin" / "xmsg"
-        opt_share = brew_prefix / "opt" / "xmsg" / "share" / "xmsg"
+        opt_prefix = brew_prefix / "opt" / "xmsg"
+        service_plist = plistlib.loads((opt_prefix / "homebrew.mxcl.xmsg.plist").read_bytes())
+        expected_logs = pathlib.Path(benv["HOME"]) / "Library/Logs/xmsg"
+        for key, filename in (("StandardOutPath", "stdout.log"), ("StandardErrorPath", "stderr.log")):
+            log_path = pathlib.Path(service_plist[key])
+            assert log_path.is_absolute() and log_path == expected_logs / filename, (
+                f"installed Homebrew service {key} is {log_path}, expected {expected_logs / filename}"
+            )
+            print(f"  [ok] installed Homebrew service {key}={log_path}")
+
+        opt_bin = opt_prefix / "bin" / "xmsg"
+        opt_share = opt_prefix / "share" / "xmsg"
         opt_skill = opt_share / "claude" / "xmsg" / "SKILL.md"
         assert opt_bin.is_file(), f"installed opt binary missing: {opt_bin}"
         assert opt_skill.is_file(), f"installed version-matched skill missing: {opt_skill}"
@@ -1109,7 +1107,6 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="xmsg-s5-s9-") as td:
         tmp = pathlib.Path(td)
         check_archive_extensions(tmp, binary, skill)
-        check_formula_service_logs(tmp)
         run_brew_outdated_parser_self_checks()
         run_s9_negative_controls(tmp, binary=binary, skill=skill, source_sha=args.source_sha)
         if not args.skip_brew:
