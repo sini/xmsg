@@ -1078,7 +1078,7 @@ async fn inspect(args: &DoctorArgs) -> Report {
             "runtime.directory",
             Status::Fail,
             "Cannot determine the default runtime directory.",
-            Some("Set a valid XDG_RUNTIME_DIR or pass the node's socket paths."),
+            Some("Pass the node's socket paths or ensure the managed runtime directory (or $XDG_RUNTIME_DIR on Linux) is available."),
         );
     }
     for (id, path) in [

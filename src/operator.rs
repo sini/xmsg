@@ -37,7 +37,7 @@ pub struct ListArgs {
 
 #[derive(Args, Debug)]
 pub struct TagArgs {
-    /// Agent socket path (defaults to $XDG_RUNTIME_DIR/xmsg/agent.sock)
+    /// Agent socket path (defaults to XMSG_AGENT_SOCK or the managed runtime directory's agent.sock)
     #[arg(long, global = true, env = "XMSG_AGENT_SOCK")]
     agent_sock: Option<PathBuf>,
     /// Print the server's JSON response on one line

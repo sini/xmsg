@@ -323,7 +323,7 @@ pub struct ServeArgs {
     #[arg(long, env = "XMSG_LEAF_PRINCIPAL")]
     pub leaf_principal: Option<String>,
 
-    /// Path to unix domain socket for HTTP server (defaults to $XDG_RUNTIME_DIR/xmsg/http.sock; on macOS without it, the Darwin user temp dir)
+    /// Path to unix domain socket for HTTP server (defaults to the managed runtime directory: $XDG_RUNTIME_DIR/xmsg/http.sock or /tmp/xmsg-<uid>-<12hex>/http.sock on Linux, /private/tmp/xmsg-<uid>-<12hex>/http.sock on macOS)
     #[arg(long, env = "XMSG_HTTP_SOCK")]
     pub http_sock: Option<PathBuf>,
 
@@ -383,15 +383,15 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = storage::DEFAULT_ADMITTED_MAILBOX_MAX_BYTES, value_parser=clap::value_parser!(u64).range(..=i64::MAX as u64))]
     pub admitted_mailbox_max_bytes: u64,
 
-    /// Registration socket path (defaults to $XDG_RUNTIME_DIR/xmsg/register.sock; on macOS without it, the Darwin user temp dir)
+    /// Registration socket path (defaults to the managed runtime directory: $XDG_RUNTIME_DIR/xmsg/register.sock or /tmp/xmsg-<uid>-<12hex>/register.sock on Linux, /private/tmp/xmsg-<uid>-<12hex>/register.sock on macOS)
     #[arg(long, env = "XMSG_REGISTER_SOCK")]
     pub register_sock: Option<PathBuf>,
 
-    /// Agent socket path (defaults to $XDG_RUNTIME_DIR/xmsg/agent.sock; on macOS without it, the Darwin user temp dir)
+    /// Agent socket path (defaults to the managed runtime directory: $XDG_RUNTIME_DIR/xmsg/agent.sock or /tmp/xmsg-<uid>-<12hex>/agent.sock on Linux, /private/tmp/xmsg-<uid>-<12hex>/agent.sock on macOS)
     #[arg(long, env = "XMSG_AGENT_SOCK")]
     pub agent_sock: Option<PathBuf>,
 
-    /// Leaf register socket path (defaults to $XDG_RUNTIME_DIR/xmsg/register.sock)
+    /// Leaf register socket path (defaults to the managed runtime directory's register.sock)
     #[arg(long, env = "XMSG_LEAF_REGISTER_SOCK")]
     pub leaf_register_sock: Option<PathBuf>,
 
@@ -2713,7 +2713,7 @@ async fn run_shutdown_drain(
 
 #[derive(clap::Args, Debug)]
 struct PairArgs {
-    /// Unix HTTP socket path (defaults to XMSG_HTTP_SOCK or XMSG_DATA_DIR/http.sock)
+    /// Unix HTTP socket path (defaults to XMSG_HTTP_SOCK or the managed runtime directory's http.sock)
     #[arg(long, env = "XMSG_HTTP_SOCK")]
     http_sock: Option<PathBuf>,
 
