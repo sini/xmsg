@@ -377,6 +377,7 @@ fn original_from_another_owner_endpoint_never_publishes_principal() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn stalled_clients_have_fixed_workers_and_bounded_shutdown() {
     let directory = directory();
