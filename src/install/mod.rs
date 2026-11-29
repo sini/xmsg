@@ -4,6 +4,9 @@ mod agy;
 mod claude;
 pub mod claude_observe;
 mod codex;
+mod extension_assets;
+mod extensions;
+mod hermes;
 mod json_edit;
 mod standalone;
 mod transaction;
@@ -112,6 +115,18 @@ pub enum Adapter {
     Claude(Args),
     Codex(Args),
     Agy(Args),
+    Pi(Args),
+    Opencode(Args),
+    Hermes(HermesArgs),
+}
+
+#[derive(clap::Args, Debug)]
+pub struct HermesArgs {
+    #[command(flatten)]
+    pub common: Args,
+    /// Explicitly write resolved socket pins to the Hermes environment file
+    #[arg(long)]
+    pub pin_env: bool,
 }
 #[derive(clap::Args, Debug)]
 pub struct Args {
@@ -214,9 +229,12 @@ pub fn run_standalone_cli(
     action: Action,
     env: &crate::install_paths::ResolveEnv<'_>,
 ) -> bool {
-    let (name, args) = match adapter {
-        Adapter::Codex(args) => ("codex", args),
-        Adapter::Agy(args) => ("agy", args),
+    let (name, args, pin_env) = match adapter {
+        Adapter::Codex(args) => ("codex", args, false),
+        Adapter::Agy(args) => ("agy", args, false),
+        Adapter::Pi(args) => ("pi", args, false),
+        Adapter::Opencode(args) => ("opencode", args, false),
+        Adapter::Hermes(args) => ("hermes", args.common, args.pin_env),
         Adapter::Claude(_) => return false,
     };
     let result = std::env::current_exe()
@@ -224,6 +242,9 @@ pub fn run_standalone_cli(
         .map_err(|_| Error::Unsafe)
         .and_then(|executable| request_from_environment(&args, env, executable, None))
         .and_then(|request| {
+            if matches!(name, "pi" | "opencode" | "hermes") {
+                return run_extension_request(name, action, &request, args.apply, pin_env);
+            }
             run_standalone_request(
                 name,
                 action,
@@ -246,6 +267,11 @@ pub fn run_standalone_cli(
                         println!("{change}");
                     }
                 }
+                if let Some(keys) = report["would_set"].as_array() {
+                    for key in keys.iter().filter_map(serde_json::Value::as_str) {
+                        println!("would set {key}");
+                    }
+                }
             }
             report["status"] != "conflict" && report["status"] != "recovery_pending"
         }
@@ -261,6 +287,98 @@ pub fn run_standalone_cli(
             false
         }
     }
+}
+
+fn run_extension_request(
+    name: &str,
+    action: Action,
+    request: &Request,
+    apply: bool,
+    pin_env: bool,
+) -> Result<serde_json::Value, Error> {
+    let account = &request.account_home;
+    let resolve_home = |override_home: Option<PathBuf>, default: PathBuf| {
+        let home = transaction::canonical(&override_home.unwrap_or(default))?;
+        if &home == account || !home.starts_with(account) {
+            return Err(Error::Unsupported);
+        }
+        Ok(home)
+    };
+    let nonempty_env = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let home = match name {
+        "pi" => {
+            let home = account.join(".pi/agent");
+            if nonempty_env("PI_CODING_AGENT_DIR").is_some_and(|value| value != home.as_os_str()) {
+                return Err(Error::Unsupported);
+            }
+            resolve_home(None, home)?
+        }
+        "opencode" => {
+            if nonempty_env("OPENCODE_CONFIG_DIR").is_some() {
+                return Err(Error::Unsupported);
+            }
+            let xdg = request
+                .resolution
+                .xdg_config_home
+                .as_ref()
+                .filter(|value| !value.is_empty())
+                .map(|value| PathBuf::from(value).join("opencode"));
+            resolve_home(xdg, account.join(".config/opencode"))?
+        }
+        "hermes" => resolve_home(
+            nonempty_env("HERMES_HOME").map(PathBuf::from),
+            account.join(".hermes"),
+        )?,
+        _ => unreachable!("extension adapter name comes from the CLI enum"),
+    };
+    let mut pins = BTreeMap::new();
+    if action == Action::Install && (name != "hermes" || pin_env) {
+        for (key, socket) in [
+            ("XMSG_AGENT_SOCK", request.agent_socket.as_ref()),
+            ("XMSG_HTTP_SOCK", request.http_socket.as_ref()),
+            ("XMSG_REGISTER_SOCK", request.register_socket.as_ref()),
+        ] {
+            if let Some(socket) = socket {
+                pins.insert(key, socket.to_str().ok_or(Error::Unsupported)?.to_owned());
+            }
+        }
+    }
+    if action == Action::Install
+        && ((pin_env && pins.is_empty())
+            || (request.resolution.input.db_path.is_some() && pins.len() != 3))
+    {
+        return Err(Error::Unsupported);
+    }
+    let targets = if name == "hermes" {
+        let unpinned = hermes::targets(request, &home, &pins, false)?;
+        let pinned = hermes::targets(request, &home, &pins, true)?;
+        let owns_unpinned = standalone::owns_hermes_targets(account, request.uid, &unpinned)?;
+        let owns_pinned = standalone::owns_hermes_targets(account, request.uid, &pinned)?;
+        if owns_pinned && owns_unpinned {
+            return Err(Error::Conflict);
+        }
+        let use_pins = match action {
+            Action::Uninstall => owns_pinned,
+            Action::Install => {
+                if (owns_pinned && !pin_env) || (owns_unpinned && pin_env) {
+                    return Err(Error::Conflict);
+                }
+                pin_env
+            }
+        };
+        if use_pins {
+            pinned
+        } else {
+            unpinned
+        }
+    } else {
+        extensions::targets(name, request, &home, &pins)?
+    };
+    let mut report = standalone::run(name, account, request.uid, targets, action, apply)?;
+    if name == "hermes" && action == Action::Install && pin_env && report["status"] == "preview" {
+        report["would_set"] = serde_json::json!(pins.keys().copied().collect::<Vec<_>>());
+    }
+    Ok(report)
 }
 
 fn run_standalone_request(

@@ -1,0 +1,78 @@
+---
+title: Install xmsg for Hermes
+description: Preview, apply, and reverse xmsg's native Hermes plugin, skill, and optional endpoint pins.
+---
+
+Install into an existing Hermes configuration. Configure and start the
+xmsg daemon separately. The [Hermes integration guide](/harnesses/hermes/)
+explains registration, endpoint lookup, and gateway injection.
+
+## Preview and apply
+
+```sh
+xmsg install hermes
+xmsg install hermes --apply
+xmsg uninstall hermes
+xmsg uninstall hermes --apply
+```
+
+Without `--apply`, both commands preview the target set without changing
+files. `--dry-run` explicitly requests a preview, and `--json` produces a
+machine-readable report.
+
+Install reads `share/xmsg/extensions/hermes/__init__.py` and
+`share/xmsg/extensions/hermes/plugin.yaml`
+from the installed xmsg executable's package prefix. If the distribution
+omits these files, install refuses preview and apply before changing the
+harness.
+
+The installer resolves `HERMES_HOME`, which defaults to `~/.hermes`.
+
+| Target below the resolved Hermes home | Managed content |
+| --- | --- |
+| `plugins/xmsg/__init__.py` and `plugins/xmsg/plugin.yaml` | The packaged plugin, with identity `xmsg` |
+| `skills/xmsg/SKILL.md` | The shared xmsg skill |
+| `config.yaml` | Add `xmsg` to `plugins.enabled` and set only `plugins.entries.xmsg.allow_gateway_injection` to `true` |
+| `.env` | Optional socket pin keys, selected by `--pin-env` |
+
+The installer edits existing YAML when it can preserve other plugin names
+and settings. Ambiguous or unsupported YAML, including duplicate keys and
+aliases or merges in the managed structure, causes a whole-install refusal.
+The installer also refuses duplicate plugin identities, unmanaged xmsg
+targets, symlinked paths, and ambiguous homes.
+
+## Socket pins
+
+The `.env` file is optional. To manage it, pass `--pin-env` with the
+requested socket pins.
+
+```sh
+xmsg install hermes --pin-env --agent-sock /absolute/path/to/agent.sock \
+  --http-sock /absolute/path/to/http.sock \
+  --register-sock /absolute/path/to/register.sock
+```
+
+The example previews the pin changes. Add `--apply` to write the file.
+The flag can add `XMSG_AGENT_SOCK`, `XMSG_HTTP_SOCK`, and
+`XMSG_REGISTER_SOCK`. Preview names the requested keys and omits their
+values and other dotenv contents.
+Existing unrelated lines are preserved when the syntax can be edited safely.
+A conflicting socket key or ambiguous dotenv syntax refuses the install.
+Keep the same optional target set when reapplying an active install.
+
+## Recovery and uninstall
+
+Stop Hermes and other configuration writers before applying,
+recovering, or uninstalling. A second identical apply makes no changes.
+The installer records the first successful installation's original bytes,
+modes, and absent files. Uninstall uses that record to restore the original
+files or remove targets created by install. The extension package payload
+and the original socket flags are unnecessary for uninstall.
+
+If a managed file has changed since installation, uninstall refuses the
+whole set before writing. If an operation was interrupted, stop other
+writers and let the installer recover its recorded transaction before
+editing a target.
+
+When installing with `--db-path` or `XMSG_DB_PATH`, supply all three socket pins
+for the selected daemon and opt in with `--pin-env`.

@@ -1,0 +1,63 @@
+---
+title: Install xmsg for OpenCode
+description: Preview, apply, and reverse xmsg's native OpenCode plugin and skill.
+---
+
+Install into an existing OpenCode configuration. Configure and start the
+xmsg daemon separately. The [OpenCode integration guide](/harnesses/opencode/)
+explains the plugin's registration and endpoint lookup.
+
+## Preview and apply
+
+```sh
+xmsg install opencode
+xmsg install opencode --apply
+xmsg uninstall opencode
+xmsg uninstall opencode --apply
+```
+
+Without `--apply`, both commands preview the target set without changing
+files. `--dry-run` explicitly requests a preview, and `--json` produces a
+machine-readable report.
+
+Install reads `share/xmsg/extensions/opencode/xmsg.ts`
+from the installed xmsg executable's package prefix. If the distribution
+omits these files, install refuses preview and apply before changing the
+harness.
+
+The installer uses the resolved `XDG_CONFIG_HOME`, which defaults to
+`~/.config`.
+
+| Target below the resolved config home | Managed content |
+| --- | --- |
+| `opencode/plugin/xmsg.ts` | The packaged OpenCode plugin |
+| `opencode/skills/xmsg/SKILL.md` | The shared xmsg skill |
+
+Other plugins and settings remain intact. The installer refuses an
+unmanaged xmsg target, an unmanaged alternate xmsg plugin path, a legacy
+skill symlink, or a configuration path that resolves outside its ownership
+scope.
+
+## Socket pins
+
+With no socket pins, the plugin's bytes are copied unchanged. Explicit
+`--agent-sock`, `--http-sock`, and `--register-sock` values become defaults
+for the corresponding `XMSG_*_SOCK` variables. Variables already present
+in OpenCode's environment take precedence.
+
+## Recovery and uninstall
+
+Stop OpenCode and other configuration writers before applying,
+recovering, or uninstalling. A second identical apply makes no changes.
+The installer records the first successful installation's original bytes,
+modes, and absent files. Uninstall uses that record to restore the original
+files or remove targets created by install. The extension package payload
+and the original socket flags are unnecessary for uninstall.
+
+If a managed file has changed since installation, uninstall refuses the
+whole set before writing. If an operation was interrupted, stop other
+writers and let the installer recover its recorded transaction before
+editing a target.
+
+When installing with `--db-path` or `XMSG_DB_PATH`, supply all three socket pins
+for the selected daemon.

@@ -869,6 +869,40 @@ fn begin(
     finish(home, area, uid, paths, intent)
 }
 
+fn set_area(home: &Path, adapter: &str, paths: &[PathBuf]) -> Result<PathBuf, Error> {
+    let key = hash(&serde_json::to_vec(paths).map_err(|_| Error::Unsafe)?);
+    Ok(home
+        .join(COORDINATOR)
+        .join("sets")
+        .join(format!("{adapter}-{key}")))
+}
+
+pub(super) fn owns_hermes_targets(
+    home: &Path,
+    uid: u32,
+    targets: &[Target],
+) -> Result<bool, Error> {
+    let home = transaction::canonical(home)?;
+    let mut paths = targets
+        .iter()
+        .map(|target| target.path.clone())
+        .collect::<Vec<_>>();
+    paths.sort();
+    let area = set_area(&home, "hermes", &paths)?;
+    let owner = load::<Ownership>(&home, &area, OWNER, uid)?;
+    let intent = load::<Intent>(&home, &area, INTENT, uid)?;
+    if owner
+        .as_ref()
+        .is_some_and(|(record, _)| record.version != 1 || record.paths != paths)
+        || intent
+            .as_ref()
+            .is_some_and(|(record, _)| record.version != 1 || record.paths != paths)
+    {
+        return Err(Error::Recovery);
+    }
+    Ok(owner.is_some() || intent.is_some())
+}
+
 pub(super) fn run(
     adapter: &str,
     home: &Path,
@@ -877,7 +911,7 @@ pub(super) fn run(
     action: Action,
     apply: bool,
 ) -> Result<Value, Error> {
-    if !matches!(adapter, "codex" | "agy") {
+    if !matches!(adapter, "codex" | "agy" | "pi" | "opencode" | "hermes") {
         return Err(Error::Arguments);
     }
     let home = transaction::canonical(home)?;
@@ -893,8 +927,7 @@ pub(super) fn run(
     let coordinator = home.join(COORDINATOR);
     private_dir(&home, &coordinator, uid, false)?;
     let sets = coordinator.join("sets");
-    let key = hash(&serde_json::to_vec(&paths).map_err(|_| Error::Unsafe)?);
-    let area = sets.join(format!("{adapter}-{key}"));
+    let area = set_area(&home, adapter, &paths)?;
     prevent_overlap(&home, &sets, &area, &paths, uid)?;
     let pending = load::<Intent>(&home, &area, INTENT, uid)?.is_some();
     let report = |status, operations: &[Operation]| {

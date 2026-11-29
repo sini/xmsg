@@ -79,6 +79,8 @@ its environment.
 
 ## Home Manager switch
 
+For a standalone installation, see the [Hermes adapter reference](/reference/hermes-install/).
+
 Set `programs.xmsg.harnesses.hermes.enable = true`. This needs `services.hermes-agent`. The
 switch links the plugin into `services.hermes-agent.extraPlugins`, adds `"xmsg"` to
 `settings.plugins.enabled`, enables `allow_gateway_injection` and installs the `xmsg` skill. See

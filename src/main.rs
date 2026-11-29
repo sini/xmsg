@@ -601,6 +601,9 @@ fn main_from_args(
     let adapter_name = match arguments.get(2).and_then(|arg| arg.to_str()) {
         Some("codex") => "codex",
         Some("agy") => "agy",
+        Some("pi") => "pi",
+        Some("opencode") => "opencode",
+        Some("hermes") => "hermes",
         _ => "claude",
     };
     let cli = match Cli::try_parse_from(arguments) {
@@ -3132,11 +3135,30 @@ mod claude_install_cli_tests {
     }
 
     fn standalone_child(home: &Path, verb: &str, adapter: &str, apply: bool) -> Output {
+        standalone_child_at(
+            &std::env::current_exe().unwrap(),
+            home,
+            verb,
+            adapter,
+            apply,
+            &[],
+        )
+    }
+
+    fn standalone_child_at(
+        executable: &Path,
+        home: &Path,
+        verb: &str,
+        adapter: &str,
+        apply: bool,
+        flags: &[&str],
+    ) -> Output {
         let mut arguments = vec!["xmsg", verb, adapter, "--json"];
         if apply {
             arguments.push("--apply");
         }
-        let mut command = Command::new(std::env::current_exe().unwrap());
+        arguments.extend_from_slice(flags);
+        let mut command = Command::new(executable);
         command
             .args([
                 "--exact",
@@ -3284,6 +3306,219 @@ mod claude_install_cli_tests {
             ],
             ".gemini/antigravity-cli/skills/xmsg/SKILL.md",
         );
+    }
+
+    const EXTENSION_PAYLOADS: &[(&str, &[u8])] = &[
+        ("pi/index.ts", include_bytes!("../extensions/pi/index.ts")),
+        (
+            "opencode/xmsg.ts",
+            include_bytes!("../extensions/opencode/xmsg.ts"),
+        ),
+        (
+            "hermes/__init__.py",
+            include_bytes!("../extensions/hermes/__init__.py"),
+        ),
+        (
+            "hermes/plugin.yaml",
+            include_bytes!("../extensions/hermes/plugin.yaml"),
+        ),
+    ];
+
+    fn package_fixture(root: &Path) -> PathBuf {
+        let executable = root.join("bin/xmsg");
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        for (asset, bytes) in EXTENSION_PAYLOADS {
+            let file = root.join("share/xmsg/extensions").join(asset);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, bytes).unwrap();
+        }
+        executable
+    }
+
+    fn extension_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let home = root.join("home");
+        fs::create_dir(&home).unwrap();
+        let executable = package_fixture(&root.join("package"));
+        (temp, home, executable)
+    }
+
+    fn assert_cli_success(output: &Output) {
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    fn check_drop_in_restore(adapter: &str, asset: &str, plugin: &str, skill: &str, user: &str) {
+        let (_temp, home, executable) = extension_fixture();
+        let user = home.join(user);
+        fs::create_dir_all(user.parent().unwrap()).unwrap();
+        let user_bytes = b"{ \"user_owned\" : true }\n";
+        fs::write(&user, user_bytes).unwrap();
+        let plugin = home.join(plugin);
+        let skill = home.join(skill);
+        let payload = executable
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("share/xmsg/extensions")
+            .join(asset);
+        let original_payload = fs::read(&payload).unwrap();
+        let invoke =
+            |verb, apply| standalone_child_at(&executable, &home, verb, adapter, apply, &[]);
+        let original = fingerprint(&home);
+        assert_cli_success(&invoke("install", false));
+        assert_eq!(fingerprint(&home), original);
+        fs::remove_file(&payload).unwrap();
+        assert_eq!(invoke("install", true).status.code(), Some(2));
+        assert_eq!(fingerprint(&home), original);
+        fs::write(&payload, &original_payload).unwrap();
+
+        assert_cli_success(&invoke("install", true));
+        assert_eq!(fs::read(&plugin).unwrap(), original_payload);
+        assert!(skill.is_file());
+        fs::remove_file(&payload).unwrap();
+        let uninstall = invoke("uninstall", true);
+        assert!(
+            uninstall.status.success() && !plugin.exists() && !skill.exists(),
+            "{adapter} restore did not recover original absence: {uninstall:?}"
+        );
+        assert_eq!(fs::read(user).unwrap(), user_bytes);
+
+        fs::write(&payload, &original_payload).unwrap();
+        assert_cli_success(&invoke("install", true));
+        let installed = fingerprint(&home);
+        let repeat = invoke("install", true);
+        assert_cli_success(&repeat);
+        assert_eq!(report(&repeat)["status"], "no_op");
+        assert_eq!(fingerprint(&home), installed);
+        assert_cli_success(&invoke("uninstall", true));
+        fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+        fs::write(&plugin, b"unowned").unwrap();
+        let collision = fingerprint(&home);
+        assert_eq!(invoke("install", true).status.code(), Some(2));
+        assert_eq!(fingerprint(&home), collision);
+    }
+
+    #[test]
+    fn pi_cli_restores_original_absence() {
+        check_drop_in_restore(
+            "pi",
+            "pi/index.ts",
+            ".pi/agent/extensions/xmsg-pi.ts",
+            ".pi/agent/skills/xmsg/SKILL.md",
+            ".pi/agent/settings.json",
+        );
+    }
+
+    #[test]
+    fn opencode_cli_restores_original_absence() {
+        check_drop_in_restore(
+            "opencode",
+            "opencode/xmsg.ts",
+            ".config/opencode/plugin/xmsg.ts",
+            ".config/opencode/skills/xmsg/SKILL.md",
+            ".config/opencode/opencode.json",
+        );
+    }
+
+    #[test]
+    fn hermes_cli_restores_original_yaml_and_env() {
+        let (_temp, home, executable) = extension_fixture();
+        let hermes = home.join(".hermes");
+        fs::create_dir(&hermes).unwrap();
+        let config = hermes.join("config.yaml");
+        let env = hermes.join(".env");
+        let yaml = b"# keep\nplugins:\n  enabled:\n    - other-plugin\n";
+        let before_env = b"# keep\nOTHER_TOKEN=fixture-private-value\n";
+        fs::write(&config, yaml).unwrap();
+        fs::write(&env, before_env).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::set_permissions(&env, fs::Permissions::from_mode(0o600)).unwrap();
+        let flags = ["--pin-env", "--agent-sock", "/tmp/ext-fixture-agent.sock"];
+        let invoke = |verb, apply, flags| {
+            standalone_child_at(&executable, &home, verb, "hermes", apply, flags)
+        };
+        let original = fingerprint(&home);
+        let preview = invoke("install", false, &flags);
+        assert_cli_success(&preview);
+        assert_eq!(
+            report(&preview)["would_set"],
+            serde_json::json!(["XMSG_AGENT_SOCK"])
+        );
+        let output = String::from_utf8_lossy(&preview.stdout);
+        assert!(!output.contains("fixture-private-value"));
+        assert!(!output.contains("/tmp/ext-fixture-agent.sock"));
+        assert_eq!(fingerprint(&home), original);
+        assert_cli_success(&invoke("install", true, &flags));
+        let installed_yaml = fs::read_to_string(&config).unwrap();
+        assert!(installed_yaml.contains("other-plugin"));
+        assert!(installed_yaml.contains("allow_gateway_injection: true"));
+        let installed_env = fs::read_to_string(&env).unwrap();
+        assert!(installed_env.contains("OTHER_TOKEN=fixture-private-value"));
+        assert!(installed_env.contains("XMSG_AGENT_SOCK="));
+        let package_plugin = executable
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("share/xmsg/extensions/hermes/__init__.py");
+        fs::remove_file(&package_plugin).unwrap();
+        let uninstall = invoke("uninstall", true, &[]);
+        assert!(
+            uninstall.status.success()
+                && fs::read(&config).is_ok_and(|bytes| bytes == yaml)
+                && fs::read(&env).is_ok_and(|bytes| bytes == before_env),
+            "hermes restore did not recover original YAML and .env: {uninstall:?}"
+        );
+        assert_eq!(fs::metadata(&config).unwrap().mode() & 0o777, 0o640);
+        assert_eq!(fs::metadata(&env).unwrap().mode() & 0o777, 0o600);
+        assert!(!hermes.join("plugins/xmsg/__init__.py").exists());
+        assert!(!hermes.join("skills/xmsg/SKILL.md").exists());
+        fs::write(
+            package_plugin,
+            include_bytes!("../extensions/hermes/__init__.py"),
+        )
+        .unwrap();
+        assert_cli_success(&invoke("install", true, &flags));
+        let installed = fingerprint(&home);
+        let repeat = invoke("install", true, &flags);
+        assert_cli_success(&repeat);
+        assert_eq!(report(&repeat)["status"], "no_op");
+        assert_eq!(fingerprint(&home), installed);
+        let rejected = invoke("install", true, &[]);
+        assert_eq!(rejected.status.code(), Some(2));
+        assert_eq!(fingerprint(&home), installed);
+    }
+
+    #[test]
+    fn hermes_without_opt_in_leaves_dotenv_untouched() {
+        let (_temp, home, executable) = extension_fixture();
+        let hermes = home.join(".hermes");
+        fs::create_dir(&hermes).unwrap();
+        let env = hermes.join(".env");
+        fs::write(&env, b"OTHER_TOKEN=keep\n").unwrap();
+        let before = fingerprint(&home).remove(Path::new(".hermes/.env"));
+        let installed = standalone_child_at(
+            &executable,
+            &home,
+            "install",
+            "hermes",
+            true,
+            &["--agent-sock", "/tmp/ext-fixture-agent.sock"],
+        );
+        assert_cli_success(&installed);
+        assert_eq!(fingerprint(&home).remove(Path::new(".hermes/.env")), before);
+        assert_cli_success(&standalone_child_at(
+            &executable,
+            &home,
+            "uninstall",
+            "hermes",
+            true,
+            &[],
+        ));
+        assert_eq!(fingerprint(&home).remove(Path::new(".hermes/.env")), before);
     }
 
     #[test]
