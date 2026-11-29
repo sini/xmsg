@@ -24,6 +24,12 @@ import zipfile
 DEFAULT_SKILL_ASSET = "assets/claude/xmsg/SKILL.md"
 PACKED_BINARY_REL = "bin/xmsg"
 PACKED_SKILL_REL = "share/xmsg/claude/xmsg/SKILL.md"
+EXTENSION_FILES = (
+    "extensions/pi/index.ts",
+    "extensions/opencode/xmsg.ts",
+    "extensions/hermes/__init__.py",
+    "extensions/hermes/plugin.yaml",
+)
 REVISION_PREFIX = b"XMSG-REV-V1:"
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 CARGO_VERSION_RE = re.compile(r'^\s*version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"\s*$', re.MULTILINE)
@@ -118,11 +124,14 @@ def write_deterministic_tarball(
     output_tar_gz: pathlib.Path,
     binary: pathlib.Path,
     skill: pathlib.Path,
+    *,
+    repo_root: pathlib.Path,
 ) -> dict[str, str]:
     entries = [
         (PACKED_BINARY_REL, binary.read_bytes(), 0o755),
         (PACKED_SKILL_REL, skill.read_bytes(), 0o644),
     ]
+    entries.extend((f"share/xmsg/{rel}", (repo_root / rel).read_bytes(), 0o644) for rel in EXTENSION_FILES)
     asset_hashes: dict[str, str] = {}
     with output_tar_gz.open("wb") as raw_fh:
         # Use gzip with mtime=0 for byte-deterministic archives.
@@ -225,11 +234,11 @@ def main(argv: list[str] | None = None) -> int:
     os.chmod(args.output_dir, 0o700)
     archive_name = f"xmsg-{stage_version}-arm64-macos.tar.gz"
     archive_path = args.output_dir / archive_name
-    asset_hashes = write_deterministic_tarball(archive_path, binary, skill)
+    asset_hashes = write_deterministic_tarball(archive_path, binary, skill, repo_root=repo_root)
     archive_sha256 = sha256_file(archive_path)
 
     manifest = {
-        "schema_version": 1,
+        "schema_version": 2,
         "stage_version": stage_version,
         "cargo_version": cargo_version,
         "workflow_run_number": args.run_number,

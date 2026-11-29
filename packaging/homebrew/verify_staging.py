@@ -29,7 +29,13 @@ HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 STAGE_VERSION_RE = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)\.([1-9][0-9]*)$")
 ARCHIVE_NAME_RE = re.compile(r"^xmsg-[0-9]+\.[0-9]+\.[0-9]+\.[1-9][0-9]*-arm64-macos\.tar\.gz$")
-EXPECTED_INNER_ENTRIES = frozenset({"bin/xmsg", "share/xmsg/claude/xmsg/SKILL.md"})
+LEGACY_INNER_ENTRIES = frozenset({"bin/xmsg", "share/xmsg/claude/xmsg/SKILL.md"})
+EXPECTED_INNER_ENTRIES = LEGACY_INNER_ENTRIES | {
+    "share/xmsg/extensions/pi/index.ts",
+    "share/xmsg/extensions/opencode/xmsg.ts",
+    "share/xmsg/extensions/hermes/__init__.py",
+    "share/xmsg/extensions/hermes/plugin.yaml",
+}
 FORMULA_URL_RE = re.compile(r'^\s*url\s+"([^"]+)"\s*$', re.MULTILINE)
 FORMULA_SHA_RE = re.compile(r'^\s*sha256\s+"([0-9a-f]{64})"\s*$', re.MULTILINE)
 FORMULA_VER_RE = re.compile(r'^\s*version\s+"([^"]+)"\s*$', re.MULTILINE)
@@ -321,7 +327,7 @@ def safe_extract_inner_tarball(archive_path: pathlib.Path, extract_dir: pathlib.
                     raise PreflightError("archive_entry_rejected", f"unexpected entry in inner tarball: {m.name!r}")
                 seen.add(m.name)
 
-            if seen != EXPECTED_INNER_ENTRIES:
+            if seen not in (LEGACY_INNER_ENTRIES, EXPECTED_INNER_ENTRIES):
                 raise PreflightError(
                     "archive_entry_rejected",
                     f"inner tarball entry set mismatch: got {sorted(seen)}, expected {sorted(EXPECTED_INNER_ENTRIES)}",
@@ -364,7 +370,8 @@ def verify_manifest_and_digests(
     except Exception as exc:
         raise PreflightError("manifest_mismatch", f"invalid manifest.json: {exc}") from exc
 
-    if manifest.get("schema_version") != 1:
+    schema_version = manifest.get("schema_version")
+    if schema_version not in (1, 2):
         raise PreflightError("manifest_mismatch", f"unsupported manifest schema_version: {manifest.get('schema_version')!r}")
     stage_version = manifest.get("stage_version")
     if not isinstance(stage_version, str) or not STAGE_VERSION_RE.match(stage_version):
@@ -402,8 +409,13 @@ def verify_manifest_and_digests(
             f"inner archive sha256 mismatch: manifest={manifest.get('archive_sha256')!r} actual={actual_archive_sha!r}",
         )
 
+    expected_entries = LEGACY_INNER_ENTRIES if schema_version == 1 else EXPECTED_INNER_ENTRIES
     assets = manifest.get("assets")
-    if not isinstance(assets, dict) or set(assets.keys()) != EXPECTED_INNER_ENTRIES:
+    if (
+        not isinstance(assets, dict)
+        or set(assets) != expected_entries
+        or set(extracted) != expected_entries
+    ):
         raise PreflightError("manifest_mismatch", f"manifest assets keys mismatch: {assets!r}")
     for rel, expected_asset_sha in assets.items():
         actual_asset_sha = sha256_file(extracted[rel])

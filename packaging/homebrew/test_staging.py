@@ -175,6 +175,36 @@ def build_staged_zip(
     return outer_zip, json.loads(proc.stdout)
 
 
+def check_archive_extensions(tmp: pathlib.Path, binary: pathlib.Path, skill: pathlib.Path) -> None:
+    archive = tmp / "layout.tar.gz"
+    package_staging.write_deterministic_tarball(archive, binary, skill, repo_root=REPO_ROOT)
+    expected = (
+        "extensions/pi/index.ts",
+        "extensions/opencode/xmsg.ts",
+        "extensions/hermes/__init__.py",
+        "extensions/hermes/plugin.yaml",
+    )
+    with tarfile.open(archive, "r:gz") as tar:
+        names = set(tar.getnames())
+        missing = {f"share/xmsg/{rel}" for rel in expected} - names
+        assert not missing, f"staging archive missing extension files: {sorted(missing)}"
+        for rel in expected:
+            member = tar.extractfile(f"share/xmsg/{rel}")
+            assert member is not None and member.read() == (REPO_ROOT / rel).read_bytes(), rel
+
+
+def check_formula_service_logs(tmp: pathlib.Path) -> None:
+    formula = verify_staging.render_formula_from_template(
+        TEMPLATE_PATH,
+        stage_version="0.1.0.1",
+        archive_path=tmp / "layout.tar.gz",
+        archive_sha256="0" * 64,
+        source_sha="0" * 40,
+    )
+    assert 'log_path "~/Library/Logs/xmsg/stdout.log"' in formula, "formula stdout log path missing"
+    assert 'error_log_path "~/Library/Logs/xmsg/stderr.log"' in formula, "formula stderr log path missing"
+
+
 def make_wrong_revision_binary(src_binary: pathlib.Path, dst_binary: pathlib.Path, old_sha: str, new_sha: str) -> None:
     """Create a valid ad-hoc signed arm64 Mach-O binary carrying a different embedded revision."""
     data = src_binary.read_bytes()
@@ -298,10 +328,10 @@ def run_s9_negative_controls(
     make_wrong_revision_binary(binary, wrong_bin, source_sha, other_sha)
 
     tar_path = wrong_rev_dir / "xmsg-0.1.0.701-arm64-macos.tar.gz"
-    asset_hashes = package_staging.write_deterministic_tarball(tar_path, wrong_bin, skill)
+    asset_hashes = package_staging.write_deterministic_tarball(tar_path, wrong_bin, skill, repo_root=REPO_ROOT)
     tar_sha = package_staging.sha256_file(tar_path)
     lying_manifest = {
-        "schema_version": 1,
+        "schema_version": 2,
         "stage_version": "0.1.0.701",
         "cargo_version": "0.1.0",
         "workflow_run_number": 701,
@@ -848,7 +878,8 @@ def run_s5_and_s9_real_homebrew(
         assert v1_ver in ver_v1_out, f"expected Homebrew installed version {v1_ver}, got: {ver_v1_out}"
 
         opt_bin = brew_prefix / "opt" / "xmsg" / "bin" / "xmsg"
-        opt_skill = brew_prefix / "opt" / "xmsg" / "share" / "xmsg" / "claude" / "xmsg" / "SKILL.md"
+        opt_share = brew_prefix / "opt" / "xmsg" / "share" / "xmsg"
+        opt_skill = opt_share / "claude" / "xmsg" / "SKILL.md"
         assert opt_bin.is_file(), f"installed opt binary missing: {opt_bin}"
         assert opt_skill.is_file(), f"installed version-matched skill missing: {opt_skill}"
         assert verify_staging.sha256_file(opt_skill) == verify_staging.sha256_file(skill), (
@@ -857,7 +888,10 @@ def run_s5_and_s9_real_homebrew(
         verify_staging.verify_macho_arm64(opt_bin)
         verify_staging.verify_embedded_revision(opt_bin, source_sha)
         verify_staging.verify_codesign(opt_bin)
-        print(f"  [ok] disposable local tap installed {ver_v1_out} and verified opt binary + skill")
+        for rel in package_staging.EXTENSION_FILES:
+            installed_extension = opt_share / rel
+            assert installed_extension.read_bytes() == (REPO_ROOT / rel).read_bytes(), rel
+        print(f"  [ok] disposable local tap installed {ver_v1_out} and verified opt binary, skill and extensions")
 
         # 2. Run per-user prepare_staging.py against the installed opt binary & isolated state root.
         state_root = make_private_dir(tmp / "durable-state")
@@ -1074,6 +1108,8 @@ def main(argv: list[str] | None = None) -> int:
 
     with tempfile.TemporaryDirectory(prefix="xmsg-s5-s9-") as td:
         tmp = pathlib.Path(td)
+        check_archive_extensions(tmp, binary, skill)
+        check_formula_service_logs(tmp)
         run_brew_outdated_parser_self_checks()
         run_s9_negative_controls(tmp, binary=binary, skill=skill, source_sha=args.source_sha)
         if not args.skip_brew:

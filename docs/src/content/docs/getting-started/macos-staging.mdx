@@ -20,6 +20,16 @@ For an existing install, review the [layout upgrade runbook](/operations/runtime
 first. Artifact verification does not migrate state or update hard-coded client
 socket paths.
 
+The staging archive contains the xmsg executable, the Claude skill, and the Pi,
+OpenCode and Hermes integrations. After installation, the integration paths
+below are relative to `$(brew --prefix xmsg)/share/xmsg/`.
+
+| Harness | Packaged source | How the harness loads it |
+| --- | --- | --- |
+| Pi | `extensions/pi/index.ts` | Pass the file to `pi --extension` or link it as `~/.pi/agent/extensions/xmsg-pi.ts`. |
+| OpenCode | `extensions/opencode/xmsg.ts` | Link the file as `$XDG_CONFIG_HOME/opencode/plugin/xmsg.ts` (`~/.config/opencode/plugin/xmsg.ts` by default). |
+| Hermes | `extensions/hermes/` | Link the directory as `$HERMES_HOME/plugins/xmsg` and enable `xmsg` in `plugins.enabled`. |
+
 ## Supported staging cell and trust anchor
 
 - **Target:** native macOS arm64 (`aarch64-apple-darwin`) with Apple Command Line Tools and

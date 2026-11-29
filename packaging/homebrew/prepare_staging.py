@@ -212,7 +212,10 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     cached_formula.write_text(cached_formula_text, encoding="utf-8")
     os.chmod(cached_formula, 0o600)
 
-    logs_dir = ensure_private_dir(args.logs_dir if args.logs_dir is not None else state_root / "logs")
+    logs_dir = args.logs_dir
+    if logs_dir is None:
+        logs_dir = pathlib.Path.home() / "Library/Logs/xmsg" if sys.platform == "darwin" else state_root / "logs"
+    logs_dir = ensure_private_dir(logs_dir)
     stdout_log = logs_dir / "stdout.log"
     stderr_log = logs_dir / "stderr.log"
     create_private_file_if_missing(stdout_log)
