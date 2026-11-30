@@ -1162,6 +1162,62 @@ fn fixture_metadata_busy(journal: &Journal, deadline: Instant) -> Result<bool, S
 }
 
 #[cfg(test)]
+mod metadata_tests {
+    use super::*;
+
+    #[test]
+    fn short_metadata_busy_retries_after_writer_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.db");
+        let mut journal = Journal {
+            db: rusqlite::Connection::open(&path).unwrap(),
+            runtime_policy: None,
+        };
+        journal
+            .db
+            .execute_batch(
+                "PRAGMA journal_mode=DELETE;
+                 CREATE TABLE runtime_control(singleton INTEGER PRIMARY KEY, disabled INTEGER NOT NULL);
+                 INSERT INTO runtime_control VALUES(1,1);",
+            )
+            .unwrap();
+        journal.db.busy_timeout(Duration::ZERO).unwrap();
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let identity = crate::execution::ExecutionIdentity {
+            session_id: "fixture".into(),
+            generation: 1,
+            launch_nonce: "fixture".into(),
+            policy_revision: 1,
+            protocol_version: crate::execution::SUPERVISOR_PROTOCOL_VERSION,
+            build_version: "fixture".into(),
+        };
+        let mut attempts = 0;
+        let result = retry_metadata(
+            &mut journal,
+            Instant::now() + Duration::from_secs(5),
+            |journal| {
+                attempts += 1;
+                let read = journal.administrative_stop_needed(&identity);
+                if attempts == 1 {
+                    assert!(
+                        matches!(read, Err(ErrorCode::JournalBusy)),
+                        "fixture did not observe JournalBusy on the administrative metadata read: {read:?}"
+                    );
+                    writer.execute_batch("ROLLBACK").unwrap();
+                }
+                read
+            },
+        );
+        assert!(
+            matches!(result, Ok(true)),
+            "released SQLite writer did not allow retry to read committed runtime control: {result:?}"
+        );
+        assert_eq!(attempts, 2);
+    }
+}
+
+#[cfg(test)]
 mod descriptor_tests {
     use super::*;
     use std::io::Write;

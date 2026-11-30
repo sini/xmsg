@@ -324,10 +324,10 @@
     "file": "extensions/executor/src/runtime_process.rs",
     "needle": "if Instant::now() >= deadline {",
     "replacement": "if true || Instant::now() >= deadline {",
-    "test": "short_journal_writer_preserves_owned_runtime_and_reconnect",
-    "test_module": "supervisor::tests",
-    "test_file": "extensions/executor/src/supervisor_tests.rs",
-    "assertion": "short metadata contention lost the same owned runtime"
+    "test": "short_metadata_busy_retries_after_writer_release",
+    "test_module": "runtime_process::metadata_tests",
+    "test_file": "extensions/executor/src/runtime_process.rs",
+    "assertion": "released SQLite writer did not allow retry to read committed runtime control"
   },
   {
     "id": "runtime-emergency-disable-ignored",

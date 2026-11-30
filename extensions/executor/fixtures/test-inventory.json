@@ -244,6 +244,7 @@
   "runtime_process::descriptor_tests::native_descriptor_unavailable_inventory_is_a_named_refusal",
   "runtime_process::descriptor_tests::native_descriptor_unsupported_limit_is_a_named_refusal",
   "runtime_process::descriptor_tests::native_exec_excludes_a_high_inheritable_unowned_socket",
+  "runtime_process::metadata_tests::short_metadata_busy_retries_after_writer_release",
   "safe_human_only_is_the_default_not_an_ambient_overseer",
   "status_freshness_background_and_normalized_result_are_explicit",
   "strict_steer_and_interrupt_require_generation_and_turn",
