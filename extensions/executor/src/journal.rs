@@ -376,10 +376,39 @@ impl Journal {
             ),
             None => (None, None),
         };
+        let turn_budget_refusal = if denial.is_none()
+            && matches!(request.action, Action::Status(_) | Action::Result(_))
+        {
+            match receipt.target.as_ref() {
+                Some(
+                    Target::Execution {
+                        session_id,
+                        generation,
+                    }
+                    | Target::Turn {
+                        session_id,
+                        generation,
+                        ..
+                    },
+                ) => {
+                    let raw: Option<String> = tx.query_row(
+                        "SELECT command FROM native_operations WHERE session_id=?1 AND generation=?2 AND state='turn_budget_refused'
+                         UNION ALL SELECT command FROM native_content WHERE session_id=?1 AND generation=?2 AND state='turn_budget_refused' LIMIT 1",
+                         params![session_id, sql_u64(*generation)?], |row| row.get(0),
+                    ).optional().map_err(storage)?;
+                    raw.map(|raw| serde_json::from_str(&raw).map_err(storage))
+                        .transpose()?
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         let reply = ControlReply {
             request_id: request.request_id.clone(),
             replayed: false,
             historical: false,
+            turn_budget_refusal,
             receipt,
             dispatch,
             decision: None,
@@ -705,6 +734,7 @@ impl Journal {
             status: None,
             result: None,
             reconnect: None,
+            turn_budget_refusal: None,
             receipt: OperationReceipt {
                 request_id: request.request_id.clone(),
                 target: request.target.clone(),
@@ -863,6 +893,14 @@ fn replay(
             let reconnect:Option<String>=tx.query_row("SELECT n.command FROM admissions a JOIN native_operations n ON n.admission_id=a.id WHERE a.principal=?1 AND a.request_id=?2 AND a.verb='\"resume\"' AND n.state IN('reconnected','reconnect_unknown')",params![principal,id],|r|r.get(0)).optional().map_err(storage)?;
             if let Some(raw) = reconnect {
                 reply.reconnect = Some(serde_json::from_str(&raw).map_err(storage)?);
+            }
+            let refusal: Option<String> = tx.query_row(
+                "SELECT n.command FROM admissions a JOIN native_operations n ON a.id=n.admission_id
+                 WHERE a.principal=?1 AND a.request_id=?2 AND n.state='turn_budget_refused'",
+                params![principal, id], |row| row.get(0),
+            ).optional().map_err(storage)?;
+            if let Some(raw) = refusal {
+                reply.turn_budget_refusal = Some(serde_json::from_str(&raw).map_err(storage)?);
             }
             if let Some(dispatch) = &reply.dispatch {
                 reply.pre_launch_failure =

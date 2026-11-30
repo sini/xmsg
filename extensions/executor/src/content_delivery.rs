@@ -120,9 +120,14 @@ impl Journal {
         }
         let Some(sequence) = crate::lifecycle::reserve_prompt_turn(&tx, native, true)? else {
             drop(tx);
-            self.refuse_prompt(native, crate::lifecycle::PromptOrigin::Content {
-                message_id: &message_id, admission_id: origin,
-            }, clock()?)?;
+            self.refuse_prompt(
+                native,
+                crate::lifecycle::PromptOrigin::Content {
+                    message_id: &message_id,
+                    admission_id: origin,
+                },
+                clock()?,
+            )?;
             return Ok(false);
         };
         let turn_id = format!("content-{}-{sequence}", native.identity.generation);

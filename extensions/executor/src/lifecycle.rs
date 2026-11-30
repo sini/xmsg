@@ -811,7 +811,10 @@ impl Journal {
 
 pub(crate) enum PromptOrigin<'a> {
     Lifecycle(i64),
-    Content { message_id: &'a str, admission_id: i64 },
+    Content {
+        message_id: &'a str,
+        admission_id: i64,
+    },
 }
 
 fn prompt_budget(
@@ -823,10 +826,14 @@ fn prompt_budget(
          FROM native_bindings n JOIN executions e USING (session_id,generation)
          JOIN admissions a ON a.id=e.admission_id
          WHERE n.session_id=?1 AND n.generation=?2 AND e.identity=?3",
-        params![native.identity.session_id, integer(native.identity.generation)?,
-            serde_json::to_string(&native.identity).map_err(storage)?],
+        params![
+            native.identity.session_id,
+            integer(native.identity.generation)?,
+            serde_json::to_string(&native.identity).map_err(storage)?
+        ],
         |row| Ok((row.get(0)?, row.get(1)?)),
-    ).map_err(storage)
+    )
+    .map_err(storage)
 }
 
 pub(crate) fn reserve_prompt_turn(
@@ -886,15 +893,22 @@ impl Journal {
         origin: PromptOrigin<'_>,
         now: i64,
     ) -> Result<(), ErrorCode> {
-        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(storage)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
         if turn_budget_fenced(&tx, native)? {
             return Err(ErrorCode::ResourceLimit);
         }
         let (used, cap) = prompt_budget(&tx, native)?;
         let generation = integer(native.identity.generation)?;
-        let evidence = serde_json::json!({
-            "error":"resource_limit", "max_prompt_turns":cap, "used":used, "generation":generation
-        }).to_string();
+        let evidence = serde_json::to_string(&crate::control::TurnBudgetRefusal {
+            error: ErrorCode::ResourceLimit,
+            max_prompt_turns: cap,
+            used,
+            generation,
+        })
+        .map_err(storage)?;
         let (changed, admission_id) = match origin {
             PromptOrigin::Lifecycle(id) => (tx.execute(
                 "UPDATE native_operations SET state='turn_budget_refused',command=?1 WHERE admission_id=?2 AND state='queued'",

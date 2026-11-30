@@ -139,12 +139,14 @@ pub struct ResourceBudget {
 }
 impl ResourceBudget {
     pub(crate) fn valid_turn_cap(&self) -> bool {
-        self.max_prompt_turns.is_none_or(|cap| (1..=16).contains(&cap))
+        self.max_prompt_turns
+            .is_none_or(|cap| (1..=16).contains(&cap))
     }
 
     pub(crate) fn exceeds_turn_cap(&self, approved: &Self) -> bool {
         approved.max_prompt_turns.is_some_and(|cap| {
-            self.max_prompt_turns.is_none_or(|requested| requested > cap)
+            self.max_prompt_turns
+                .is_none_or(|requested| requested > cap)
         })
     }
 }
@@ -345,7 +347,11 @@ impl ControlRequest {
                     }
                 }
                 if let Some(b) = &a.requested.budget {
-                    if b.worker_slots == 0 || b.max_wall_ms == 0 || b.max_content_bytes == 0 || !b.valid_turn_cap() {
+                    if b.worker_slots == 0
+                        || b.max_wall_ms == 0
+                        || b.max_content_bytes == 0
+                        || !b.valid_turn_cap()
+                    {
                         return Err(ContractError::Invalid("budget"));
                     }
                 }

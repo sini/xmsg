@@ -202,6 +202,17 @@ pub struct ControlReply {
     pub result: Option<crate::protocol::NormalizedResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconnect: Option<crate::protocol::ReconnectReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_budget_refusal: Option<TurnBudgetRefusal>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TurnBudgetRefusal {
+    pub error: ErrorCode,
+    pub max_prompt_turns: Option<i64>,
+    pub used: i64,
+    pub generation: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
