@@ -262,6 +262,8 @@ struct Shared {
     maintenance_runs: AtomicU64,
     #[cfg(test)]
     before_wait: Mutex<Option<BeforeWait>>,
+    #[cfg(test)]
+    before_persist_notify: Mutex<Option<BeforeWait>>,
     #[cfg(any(test, feature = "test-hooks"))]
     exited: AtomicBool,
 }
@@ -274,12 +276,13 @@ struct BeforeWait {
 }
 
 #[cfg(test)]
-fn before_wait(shared: &Shared) {
+fn wait_on_barrier(slot: &Mutex<Option<BeforeWait>>, reached_ticket: u64) {
     let barrier = {
-        let mut slot = shared.before_wait.lock().unwrap();
-        if slot.as_ref().is_some_and(|barrier| {
-            shared.persisted_ticket.load(Ordering::Acquire) >= barrier.ticket
-        }) {
+        let mut slot = slot.lock().unwrap();
+        if slot
+            .as_ref()
+            .is_some_and(|barrier| reached_ticket >= barrier.ticket)
+        {
             slot.take()
         } else {
             None
@@ -288,6 +291,21 @@ fn before_wait(shared: &Shared) {
     if let Some(barrier) = barrier {
         let _ = barrier.entered.send(());
         let _ = barrier.resume.recv_timeout(Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+fn before_wait(shared: &Shared) {
+    wait_on_barrier(
+        &shared.before_wait,
+        shared.persisted_ticket.load(Ordering::Acquire),
+    );
+}
+
+#[cfg(test)]
+fn before_persist_notify(shared: &Shared, batch_ticket: Option<u64>) {
+    if let Some(ticket) = batch_ticket {
+        wait_on_barrier(&shared.before_persist_notify, ticket);
     }
 }
 
@@ -389,6 +407,8 @@ impl Observer {
             maintenance_runs: AtomicU64::new(0),
             #[cfg(test)]
             before_wait: Mutex::new(None),
+            #[cfg(test)]
+            before_persist_notify: Mutex::new(None),
             #[cfg(any(test, feature = "test-hooks"))]
             exited: AtomicBool::new(false),
         });
@@ -851,6 +871,8 @@ fn writer(shared: Arc<Shared>, path: PathBuf, node: String, config: Config) {
                 backoff = (backoff * 2).min(Duration::from_secs(30));
                 continue;
             }
+            #[cfg(test)]
+            before_persist_notify(&shared, batch.last().map(|item| item.ticket));
             if let Some(last) = batch.last() {
                 shared
                     .persisted_ticket
@@ -1108,6 +1130,22 @@ impl Observer {
     }
 
     fn wait_flushed_for_test_within(&self, ceiling: Duration) -> bool {
+        self.wait_flushed_for_test_inner(
+            ceiling,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn wait_flushed_for_test_inner(
+        &self,
+        ceiling: Duration,
+        #[cfg(test)] mut before_wait: Option<(
+            std::sync::mpsc::SyncSender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    ) -> bool {
+        const SLICE: Duration = Duration::from_millis(10);
         let mut queue = self.shared.queue.lock().unwrap();
         let target = queue.next_ticket;
         let deadline = Instant::now() + ceiling;
@@ -1129,20 +1167,17 @@ impl Observer {
                     "observer worker did not complete flush within {ceiling:?}: possible deadlock"
                 );
             }
-            let (next_queue, wait_result) = self.shared.wake.wait_timeout(queue, remaining).unwrap();
-            queue = next_queue;
-            if wait_result.timed_out()
-                && !(self.shared.available.load(Ordering::Acquire)
-                    && self.shared.persisted_ticket.load(Ordering::Acquire) >= target
-                    && self.shared.persisted_drop.load(Ordering::Acquire)
-                        == self.shared.dropped.load(Ordering::Acquire))
-                && !self.shared.exited.load(Ordering::Acquire)
-                && Instant::now() >= deadline
-            {
-                panic!(
-                    "observer worker did not complete flush within {ceiling:?}: possible deadlock"
-                );
+            #[cfg(test)]
+            if let Some((entered, resume)) = before_wait.take() {
+                let _ = entered.send(());
+                let _ = resume.recv();
             }
+            let (next_queue, _) = self
+                .shared
+                .wake
+                .wait_timeout(queue, remaining.min(SLICE))
+                .unwrap();
+            queue = next_queue;
         }
     }
 
@@ -1894,5 +1929,46 @@ mod tests {
         assert!(observer.set_paused_for_test(true));
         observer.publish(vec![value(201)]);
         observer.wait_flushed_for_test_within(Duration::from_millis(50));
+    }
+
+    #[test]
+    fn wait_flushed_recovers_from_lost_notify() {
+        let (_directory, _primary, observer) = fixture(Config::default());
+        let target = observer.shared.queue.lock().unwrap().next_ticket + 1;
+        let (writer_entered_tx, writer_entered_rx) = std::sync::mpsc::sync_channel(0);
+        let (writer_resume_tx, writer_resume_rx) = std::sync::mpsc::sync_channel(0);
+        *observer.shared.before_persist_notify.lock().unwrap() = Some(BeforeWait {
+            ticket: target,
+            entered: writer_entered_tx,
+            resume: writer_resume_rx,
+        });
+
+        observer.publish(vec![value(301)]);
+        writer_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (waiter_entered_tx, waiter_entered_rx) = std::sync::mpsc::sync_channel(0);
+        let (waiter_resume_tx, waiter_resume_rx) = std::sync::mpsc::sync_channel(0);
+        let waiter_observer = observer.clone();
+        let started = Instant::now();
+        let waiter = std::thread::spawn(move || {
+            waiter_observer.wait_flushed_for_test_inner(
+                Duration::from_secs(2),
+                Some((waiter_entered_tx, waiter_resume_rx)),
+            )
+        });
+
+        waiter_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        writer_resume_tx.send(()).unwrap();
+        assert!(wait_for(|| {
+            observer.shared.persisted_ticket.load(Ordering::Acquire) >= target
+        }));
+        waiter_resume_tx.send(()).unwrap();
+
+        assert!(waiter.join().unwrap());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "lost notify should recover within one recheck slice, took {:?}",
+            started.elapsed()
+        );
     }
 }
