@@ -508,6 +508,7 @@ async fn t5_slow_drip_cannot_extend_whole_request_timeout_and_socket_is_closed()
     let listener = UnixListener::bind(&socket).unwrap();
     let started = Arc::new(tokio::sync::Notify::new());
     let writes = Arc::new(AtomicUsize::new(0));
+    let (first_closed, wait_first_closed) = tokio::sync::oneshot::channel();
     let task = tokio::spawn({
         let started = started.clone();
         let writes = writes.clone();
@@ -536,6 +537,8 @@ async fn t5_slow_drip_cannot_extend_whole_request_timeout_and_socket_is_closed()
                     }
                 }
             }
+            drop(stream);
+            first_closed.send(()).unwrap();
             let mut next = accept(&listener).await;
             next.write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"Peer\":{}}",
@@ -546,16 +549,19 @@ async fn t5_slow_drip_cannot_extend_whole_request_timeout_and_socket_is_closed()
     });
     let poll = tokio::spawn(async move {
         let source = source(&socket);
-        let first = source.poll_peers().await;
-        let second = source.poll_peers().await;
-        (first, second)
+        assert_eq!(source.poll_peers().await, Err(TailnetError::Unavailable));
+        // The follow-up uses real socket readiness, which can lag paused time.
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(3), wait_first_closed)
+            .await
+            .expect("fixture did not observe first socket closure")
+            .expect("fixture stopped without reporting first socket closure");
+        source.poll_peers().await
     });
     tokio::time::timeout(Duration::from_secs(3), started.notified())
         .await
         .unwrap();
-    let (first, second) = poll.await.unwrap();
-    assert_eq!(first, Err(TailnetError::Unavailable));
-    assert_eq!(second.unwrap().listed_raw, 0);
+    assert_eq!(poll.await.unwrap().unwrap().listed_raw, 0);
     task.await.unwrap();
     assert!(writes.load(Ordering::SeqCst) > 1);
 }
