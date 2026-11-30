@@ -144,3 +144,6 @@ mod observe_collector_unknown_tests;
 
 #[cfg(feature = "daemon")]
 pub mod ca_health;
+
+#[cfg(all(test, feature = "daemon"))]
+mod scheduled_send_candidate;
