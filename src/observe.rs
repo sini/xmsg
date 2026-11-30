@@ -1104,8 +1104,13 @@ impl Observer {
     }
 
     pub fn wait_flushed_for_test(&self) -> bool {
+        self.wait_flushed_for_test_within(Duration::from_secs(60))
+    }
+
+    fn wait_flushed_for_test_within(&self, ceiling: Duration) -> bool {
         let mut queue = self.shared.queue.lock().unwrap();
         let target = queue.next_ticket;
+        let deadline = Instant::now() + ceiling;
         self.shared.wake.notify_all();
         loop {
             if self.shared.available.load(Ordering::Acquire)
@@ -1118,7 +1123,26 @@ impl Observer {
             if self.shared.exited.load(Ordering::Acquire) {
                 return false;
             }
-            queue = self.shared.wake.wait(queue).unwrap();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                panic!(
+                    "observer worker did not complete flush within {ceiling:?}: possible deadlock"
+                );
+            }
+            let (next_queue, wait_result) = self.shared.wake.wait_timeout(queue, remaining).unwrap();
+            queue = next_queue;
+            if wait_result.timed_out()
+                && !(self.shared.available.load(Ordering::Acquire)
+                    && self.shared.persisted_ticket.load(Ordering::Acquire) >= target
+                    && self.shared.persisted_drop.load(Ordering::Acquire)
+                        == self.shared.dropped.load(Ordering::Acquire))
+                && !self.shared.exited.load(Ordering::Acquire)
+                && Instant::now() >= deadline
+            {
+                panic!(
+                    "observer worker did not complete flush within {ceiling:?}: possible deadlock"
+                );
+            }
         }
     }
 
@@ -1861,5 +1885,14 @@ mod tests {
         );
         release.join().unwrap();
         assert_eq!(all(&observer).events.len(), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "possible deadlock")]
+    fn wait_flushed_deadlock_guard_panics_when_worker_never_persists() {
+        let (_directory, _primary, observer) = fixture(Config::default());
+        assert!(observer.set_paused_for_test(true));
+        observer.publish(vec![value(201)]);
+        observer.wait_flushed_for_test_within(Duration::from_millis(50));
     }
 }
