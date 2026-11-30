@@ -501,6 +501,42 @@ async fn t5_close_preserves_complete_replies_and_rejects_partial_frames() {
     }
 }
 
+fn read_reports_closed(result: io::Result<u8>) -> bool {
+    result.is_err_and(|error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+        )
+    })
+}
+
+async fn check_closed_read_kinds() {
+    use tokio::net::{TcpListener, TcpStream};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    for expected in [io::ErrorKind::UnexpectedEof, io::ErrorKind::ConnectionReset] {
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        if expected == io::ErrorKind::UnexpectedEof {
+            let pending = tokio::time::timeout(Duration::from_millis(25), client.read_u8()).await;
+            assert!(pending.is_err(), "read completed while the peer was open");
+            assert!(!read_reports_closed(Err(io::ErrorKind::TimedOut.into())));
+            server.shutdown().await.unwrap();
+        } else {
+            // Use TCP so zero linger produces an abortive close on both kernels.
+            server.set_zero_linger().unwrap();
+        }
+        drop(server);
+        let error = tokio::time::timeout(Duration::from_secs(3), client.read_u8())
+            .await
+            .expect("peer closure was not observed")
+            .unwrap_err();
+        assert_eq!(error.kind(), expected);
+        assert!(read_reports_closed(Err(error)));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn t5_slow_drip_cannot_extend_whole_request_timeout_and_socket_is_closed() {
     let directory = tempfile::tempdir().unwrap();
@@ -522,7 +558,7 @@ async fn t5_slow_drip_cannot_extend_whole_request_timeout_and_socket_is_closed()
             loop {
                 tokio::select! {
                     read = stream.read_u8() => {
-                        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+                        assert!(read_reports_closed(read), "slow-drip socket did not close");
                         break;
                     }
                     _ = tokio::time::sleep(Duration::from_millis(200)) => {
@@ -549,7 +585,12 @@ async fn t5_slow_drip_cannot_extend_whole_request_timeout_and_socket_is_closed()
     });
     let poll = tokio::spawn(async move {
         let source = source(&socket);
-        assert_eq!(source.poll_peers().await, Err(TailnetError::Unavailable));
+        assert_eq!(
+            tokio::time::timeout(DEADLINE + Duration::from_millis(200), source.poll_peers())
+                .await
+                .expect("slow drip extended the whole-request timeout"),
+            Err(TailnetError::Unavailable)
+        );
         // The follow-up uses real socket readiness, which can lag paused time.
         tokio::time::resume();
         tokio::time::timeout(Duration::from_secs(3), wait_first_closed)
@@ -564,6 +605,7 @@ async fn t5_slow_drip_cannot_extend_whole_request_timeout_and_socket_is_closed()
     assert_eq!(poll.await.unwrap().unwrap().listed_raw, 0);
     task.await.unwrap();
     assert!(writes.load(Ordering::SeqCst) > 1);
+    check_closed_read_kinds().await;
 }
 
 #[test]
