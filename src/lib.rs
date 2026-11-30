@@ -144,3 +144,6 @@ mod observe_collector_unknown_tests;
 
 #[cfg(feature = "daemon")]
 pub mod ca_health;
+
+#[cfg(feature = "daemon")]
+pub(crate) mod usage;
