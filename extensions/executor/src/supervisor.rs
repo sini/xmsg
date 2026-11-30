@@ -818,7 +818,7 @@ impl SupervisorController {
         #[cfg(test)]
         let startup_wait = std::time::Instant::now();
         #[cfg(test)]
-        let startup = if self
+        let startup: Result<SupervisorHello, _> = if self
             .config
             .fixture
             .as_ref()
@@ -830,7 +830,7 @@ impl SupervisorController {
             read_frame(&group.startup)
         };
         #[cfg(not(test))]
-        let startup = read_frame(&group.startup);
+        let startup = read_frame::<SupervisorHello>(&group.startup);
         let hello: SupervisorHello = match startup {
             Ok(hello)
                 if hello.identity == lease.identity
