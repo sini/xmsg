@@ -500,6 +500,7 @@ async fn cli_fixture(ca_mode: bool) {
             )
             .unwrap();
             let browser = Command::new(python)
+                .env("DEBUG", "pw:browser")
                 .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dtxj_collector_browser.py"))
                 .arg("--fixture-dir")
                 .arg(&output)
