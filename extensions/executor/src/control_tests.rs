@@ -946,6 +946,7 @@ fn template() -> DispatchTemplate {
                 reviewer_slots: 1,
                 max_wall_ms: 1000,
                 max_content_bytes: 1024,
+                max_prompt_turns: Some(16),
             },
         },
     }
@@ -1209,6 +1210,7 @@ fn tighter_caller_budget_survives_reopen_and_limits_admission() {
         reviewer_slots: 0,
         max_wall_ms: 100,
         max_content_bytes: 128,
+        max_prompt_turns: Some(16),
     };
     let f = fixture(c.clone());
     let mut request = ControlRequest::dispatch("bounded-dispatch".into(), "fixture".into());

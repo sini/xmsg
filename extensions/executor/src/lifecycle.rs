@@ -367,6 +367,9 @@ impl Journal {
             if !submitting {
                 return Err(ErrorCode::RequestConflict);
             }
+            if matches!(submission.command, Command::Prompt { .. }) {
+                check_owned_prompt_write(&tx, &submission.binding)?;
+            }
             crate::framing::write_frame(writer, &frame).map_err(|_| ErrorCode::Storage)?;
             let rpc = match &frame {
                 crate::framing::Frame::Request(r) => {
@@ -696,6 +699,14 @@ impl Journal {
         if state == "cancelling" && !matches!(request.action, Action::Interrupt(_)) {
             return Err(ErrorCode::StaleTurn);
         }
+        if active.is_some()
+            && matches!(&request.action, Action::Send(args) if args.prefer_live.is_none())
+            && reserve_prompt_turn(&tx, &native, false)?.is_none()
+        {
+            drop(tx);
+            self.refuse_prompt(&native, PromptOrigin::Lifecycle(id), now)?;
+            return Ok(None);
+        }
         if active.as_deref() != driver.active_turn_id() {
             return Err(ErrorCode::StaleTurn);
         }
@@ -777,12 +788,16 @@ impl Journal {
             _ => return Err(ErrorCode::NotSupported),
         };
         if let Command::Prompt { turn_id, .. } = &command {
+            if reserve_prompt_turn(&tx, &native, true)?.is_none() {
+                drop(tx);
+                self.refuse_prompt(&native, PromptOrigin::Lifecycle(id), now)?;
+                return Ok(None);
+            }
             tx.execute(
                 "UPDATE sessions SET active_turn=?1,state='working' WHERE id=?2 AND generation=?3",
                 params![turn_id, session, integer(generation)?],
             )
             .map_err(storage)?;
-            tx.execute("UPDATE native_bindings SET turn_sequence=turn_sequence+1 WHERE session_id=?1 AND generation=?2",params![session,integer(generation)?]).map_err(storage)?;
         }
         tx.execute("UPDATE native_operations SET state='submitting',command=?1 WHERE admission_id=?2 AND state='queued'",params![serde_json::to_string(&command).map_err(storage)?,id]).map_err(storage)?;
         tx.commit().map_err(storage)?;
@@ -791,6 +806,114 @@ impl Journal {
             binding: native,
             command,
         }))
+    }
+}
+
+pub(crate) enum PromptOrigin<'a> {
+    Lifecycle(i64),
+    Content { message_id: &'a str, admission_id: i64 },
+}
+
+fn prompt_budget(
+    db: &rusqlite::Connection,
+    native: &NativeBinding,
+) -> Result<(i64, Option<i64>), ErrorCode> {
+    db.query_row(
+        "SELECT n.turn_sequence, json_extract(a.resolved,'$.budget.max_prompt_turns')
+         FROM native_bindings n JOIN executions e USING (session_id,generation)
+         JOIN admissions a ON a.id=e.admission_id
+         WHERE n.session_id=?1 AND n.generation=?2 AND e.identity=?3",
+        params![native.identity.session_id, integer(native.identity.generation)?,
+            serde_json::to_string(&native.identity).map_err(storage)?],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(storage)
+}
+
+pub(crate) fn reserve_prompt_turn(
+    tx: &rusqlite::Transaction<'_>,
+    native: &NativeBinding,
+    reserve: bool,
+) -> Result<Option<i64>, ErrorCode> {
+    let (used, cap) = prompt_budget(tx, native)?;
+    if turn_budget_fenced(tx, native)?
+        || !cap.is_some_and(|cap| (1..=16).contains(&cap) && (0..cap).contains(&used))
+    {
+        return Ok(None);
+    }
+    if reserve {
+        tx.execute(
+            "UPDATE native_bindings SET turn_sequence=turn_sequence+1 WHERE session_id=?1 AND generation=?2",
+            params![native.identity.session_id, integer(native.identity.generation)?],
+        ).map_err(storage)?;
+    }
+    Ok(Some(used + i64::from(reserve)))
+}
+
+pub(crate) fn turn_budget_fenced(
+    db: &rusqlite::Connection,
+    native: &NativeBinding,
+) -> Result<bool, ErrorCode> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_operations WHERE session_id=?1 AND generation=?2 AND state='turn_budget_refused'
+         UNION ALL SELECT 1 FROM native_content WHERE session_id=?1 AND generation=?2 AND state='turn_budget_refused')",
+        params![native.identity.session_id, integer(native.identity.generation)?],
+        |row| row.get(0),
+    ).map_err(storage)
+}
+
+pub(crate) fn check_owned_prompt_write(
+    db: &rusqlite::Transaction<'_>,
+    native: &NativeBinding,
+) -> Result<(), ErrorCode> {
+    let running: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM executions e JOIN sessions s ON s.id=e.session_id AND s.generation=e.generation
+         WHERE e.session_id=?1 AND e.generation=?2 AND e.identity=?3 AND e.state='running'
+         AND s.state NOT IN('cancelling','unknown','ended','failed'))",
+        params![native.identity.session_id, integer(native.identity.generation)?,
+            serde_json::to_string(&native.identity).map_err(storage)?],
+        |row| row.get(0),
+    ).map_err(storage)?;
+    if !running || turn_budget_fenced(db, native)? {
+        return Err(ErrorCode::StaleTurn);
+    }
+    Ok(())
+}
+
+impl Journal {
+    pub(crate) fn refuse_prompt(
+        &mut self,
+        native: &NativeBinding,
+        origin: PromptOrigin<'_>,
+        now: i64,
+    ) -> Result<(), ErrorCode> {
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(storage)?;
+        if turn_budget_fenced(&tx, native)? {
+            return Err(ErrorCode::ResourceLimit);
+        }
+        let (used, cap) = prompt_budget(&tx, native)?;
+        let generation = integer(native.identity.generation)?;
+        let evidence = serde_json::json!({
+            "error":"resource_limit", "max_prompt_turns":cap, "used":used, "generation":generation
+        }).to_string();
+        let (changed, admission_id) = match origin {
+            PromptOrigin::Lifecycle(id) => (tx.execute(
+                "UPDATE native_operations SET state='turn_budget_refused',command=?1 WHERE admission_id=?2 AND state='queued'",
+                params![evidence,id],
+            ).map_err(storage)?, id),
+            PromptOrigin::Content { message_id, admission_id } => (tx.execute(
+                "INSERT OR IGNORE INTO native_content VALUES(?1,?2,?3,?4,?5,'turn_budget_refused',?6,NULL)",
+                params![message_id,native.identity.session_id,generation,native.transport_epoch,admission_id,evidence],
+            ).map_err(storage)?, admission_id),
+        };
+        if changed != 1 {
+            return Err(ErrorCode::RequestConflict);
+        }
+        tx.execute("UPDATE sessions SET state='cancelling' WHERE id=?1 AND generation=?2 AND state NOT IN('unknown','ended','failed')",
+            params![native.identity.session_id,generation]).map_err(storage)?;
+        tx.execute("INSERT INTO audit(principal,request_id,event,at) SELECT principal,request_id,?2,?3 FROM admissions WHERE id=?1",
+            params![admission_id,evidence,now]).map_err(storage)?;
+        tx.commit().map_err(storage)?;
+        Err(ErrorCode::ResourceLimit)
     }
 }
 

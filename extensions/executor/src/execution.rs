@@ -304,6 +304,7 @@ fn authorize(tx: &Transaction<'_>, record: &DispatchRecord, now: i64) -> Result<
         || record.resolved.budget.reviewer_slots > current.resolved.budget.reviewer_slots
         || record.resolved.budget.max_wall_ms > current.resolved.budget.max_wall_ms
         || record.resolved.budget.max_content_bytes > current.resolved.budget.max_content_bytes
+        || record.resolved.budget.exceeds_turn_cap(&current.resolved.budget)
     {
         return Err(ErrorCode::ProfileDenied);
     }

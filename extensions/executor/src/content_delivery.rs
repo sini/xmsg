@@ -118,14 +118,13 @@ impl Journal {
         if content.message_id != message_id {
             return Err(ErrorCode::RequestConflict);
         }
-        let sequence: i64 = tx
-            .query_row(
-                "SELECT turn_sequence FROM native_bindings WHERE session_id=?1 AND generation=?2",
-                params![native.identity.session_id, generation(native)?],
-                |r| r.get(0),
-            )
-            .map_err(storage)?;
-        let sequence = sequence.checked_add(1).ok_or(ErrorCode::ResourceLimit)?;
+        let Some(sequence) = crate::lifecycle::reserve_prompt_turn(&tx, native, true)? else {
+            drop(tx);
+            self.refuse_prompt(native, crate::lifecycle::PromptOrigin::Content {
+                message_id: &message_id, admission_id: origin,
+            }, clock()?)?;
+            return Ok(false);
+        };
         let turn_id = format!("content-{}-{sequence}", native.identity.generation);
         let command = Command::Prompt {
             native_session_id: native.native_session_id.clone(),
@@ -143,11 +142,6 @@ impl Journal {
                 origin,
                 encoded
             ],
-        )
-        .map_err(storage)?;
-        tx.execute(
-            "UPDATE native_bindings SET turn_sequence=?1 WHERE session_id=?2 AND generation=?3",
-            params![sequence, native.identity.session_id, generation(native)?],
         )
         .map_err(storage)?;
         tx.execute(
@@ -175,6 +169,7 @@ impl Journal {
                 return Err(ErrorCode::RequestConflict);
             }
             writer.limit_to(std::time::Instant::now() + std::time::Duration::from_secs(2));
+            crate::lifecycle::check_owned_prompt_write(&tx, native)?;
             crate::framing::write_frame(writer, &frame).map_err(storage)?;
             let crate::framing::Frame::Request(request) = &frame else {
                 return Err(ErrorCode::RequestConflict);

@@ -306,6 +306,7 @@ fn fixture() -> Fixture {
             reviewer_slots: 1,
             max_wall_ms: 60000,
             max_content_bytes: 65536,
+            max_prompt_turns: Some(16),
         },
     };
     let config = OwnerConfig {

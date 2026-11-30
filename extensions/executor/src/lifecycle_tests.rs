@@ -174,6 +174,7 @@ fn fixture_with_options(auto_input: bool, caller_expiry: i64) -> Fixture {
             reviewer_slots: 0,
             max_wall_ms: 60000,
             max_content_bytes: 65536,
+            max_prompt_turns: Some(16),
         },
     };
     let control = OwnerConfig {

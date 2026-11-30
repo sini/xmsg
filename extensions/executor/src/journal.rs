@@ -994,6 +994,7 @@ pub(crate) fn admit_new(
                 || b.reviewer_slots > d.resolved.budget.reviewer_slots
                 || b.max_wall_ms > d.resolved.budget.max_wall_ms
                 || b.max_content_bytes > d.resolved.budget.max_content_bytes
+                || b.exceeds_turn_cap(&d.resolved.budget)
         }) {
             return Err(ErrorCode::ResourceLimit);
         }

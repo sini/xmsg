@@ -387,6 +387,9 @@ pub(crate) fn run_until(manifest: ChildManifest, expires: Instant) -> Result<(),
             {
                 match session.control(stream, authority_deadline) {
                     Ok(true) => return Err(SupervisorError::Unknown),
+                    Err(SupervisorError::Journal(ErrorCode::ResourceLimit)) => {
+                        session.stop_for_prompt_limit()?;
+                    }
                     Err(SupervisorError::Journal(ErrorCode::JournalBusy)) => {
                         return Err(ErrorCode::JournalBusy.into())
                     }
@@ -849,6 +852,16 @@ impl Session {
         )?;
         Ok(())
     }
+    fn stop_for_prompt_limit(&mut self) -> Result<(), SupervisorError> {
+        if !crate::lifecycle::turn_budget_fenced(&self.journal.db, &self.binding)? {
+            return Ok(());
+        }
+        let stopped = crate::supervisor::terminate_owned_backend_group(&mut self.backend);
+        self.driver.transport_lost();
+        self.journal.native_transport_unknown(&self.binding)?;
+        stopped?;
+        Err(ErrorCode::ResourceLimit.into())
+    }
     fn schedule(&mut self, deadline: Instant) -> Result<(), SupervisorError> {
         #[cfg(test)]
         self.refresh_fixture_callers(deadline)?;
@@ -876,7 +889,9 @@ impl Session {
             journal.db.query_row("SELECT n.admission_id FROM native_operations n JOIN admissions a ON a.id=n.admission_id WHERE n.session_id=?1 AND n.generation=?2 AND n.transport_epoch=?3 AND n.state='queued' ORDER BY CASE a.verb WHEN '\"interrupt\"' THEN 0 WHEN '\"steer\"' THEN 1 ELSE 2 END,n.admission_id LIMIT 1",rusqlite::params![identity.session_id,i64::try_from(identity.generation).map_err(|_|ErrorCode::Storage)?,epoch],|r|r.get(0)).optional().map_err(crate::journal::metadata_error)
         })?;
         if let Some(id) = queued {
-            let _ = self.submit(id);
+            if let Err(SupervisorError::Journal(ErrorCode::ResourceLimit)) = self.submit(id) {
+                self.stop_for_prompt_limit()?;
+            }
         }
         if self
             .content
@@ -887,12 +902,14 @@ impl Session {
                 &mut self.input,
                 self.expires.min(Instant::now() + Duration::from_secs(2)),
             )?;
-            let _ = self.journal.submit_content(
+            if let Err(ErrorCode::ResourceLimit) = self.journal.submit_content(
                 &self.binding,
                 &mut self.driver,
                 &unix_now,
                 &mut writer,
-            );
+            ) {
+                self.stop_for_prompt_limit()?;
+            }
         }
         Ok(())
     }

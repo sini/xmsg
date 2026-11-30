@@ -149,6 +149,7 @@ impl OwnerConfig {
                 || p.mode != d.resolved.profile.mode
                 || d.resolved.profile.validate_metadata().is_err()
                 || d.resolved.budget.worker_slots == 0
+                || !d.resolved.budget.valid_turn_cap()
             {
                 return Err(ErrorCode::InvalidConfiguration);
             }
