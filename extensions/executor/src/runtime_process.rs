@@ -902,12 +902,14 @@ impl Session {
                 &mut self.input,
                 self.expires.min(Instant::now() + Duration::from_secs(2)),
             )?;
-            if let Err(ErrorCode::ResourceLimit) = self.journal.submit_content(
+            let submitted = self.journal.submit_content(
                 &self.binding,
                 &mut self.driver,
                 &unix_now,
                 &mut writer,
-            ) {
+            );
+            drop(writer);
+            if let Err(ErrorCode::ResourceLimit) = submitted {
                 self.stop_for_prompt_limit()?;
             }
         }
