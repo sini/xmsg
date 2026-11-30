@@ -262,7 +262,7 @@ struct Shared {
     maintenance_runs: AtomicU64,
     #[cfg(test)]
     before_wait: Mutex<Option<BeforeWait>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     exited: AtomicBool,
 }
 
@@ -389,7 +389,7 @@ impl Observer {
             maintenance_runs: AtomicU64::new(0),
             #[cfg(test)]
             before_wait: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             exited: AtomicBool::new(false),
         });
         let observer = Arc::new(Self {
@@ -886,8 +886,11 @@ fn writer(shared: Arc<Shared>, path: PathBuf, node: String, config: Config) {
             .wait_timeout(queue, maintenance.saturating_duration_since(Instant::now()));
     }
     shared.available.store(false, Ordering::Release);
-    #[cfg(test)]
-    shared.exited.store(true, Ordering::Release);
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        shared.exited.store(true, Ordering::Release);
+        shared.wake.notify_all();
+    }
 }
 
 fn controls_ready(shared: &Shared) -> bool {
@@ -1100,6 +1103,25 @@ impl Observer {
         false
     }
 
+    pub fn wait_flushed_for_test(&self) -> bool {
+        let mut queue = self.shared.queue.lock().unwrap();
+        let target = queue.next_ticket;
+        self.shared.wake.notify_all();
+        loop {
+            if self.shared.available.load(Ordering::Acquire)
+                && self.shared.persisted_ticket.load(Ordering::Acquire) >= target
+                && self.shared.persisted_drop.load(Ordering::Acquire)
+                    == self.shared.dropped.load(Ordering::Acquire)
+            {
+                return true;
+            }
+            if self.shared.exited.load(Ordering::Acquire) {
+                return false;
+            }
+            queue = self.shared.wake.wait(queue).unwrap();
+        }
+    }
+
     pub fn set_paused_for_test(&self, paused: bool) -> bool {
         self.shared
             .update_control(|| self.shared.paused.store(paused, Ordering::Release));
@@ -1157,7 +1179,7 @@ mod tests {
             "test.node",
             config,
         );
-        assert!(observer.flush_for_test(Duration::from_secs(3)));
+        assert!(observer.wait_flushed_for_test());
         (directory, primary, observer)
     }
 
@@ -1341,7 +1363,7 @@ mod tests {
     fn restart_preserves_epoch_and_sequence_and_explicitly_resets_stale_cursors() {
         let (directory, primary, observer) = fixture(Config::default());
         observer.publish(vec![value(1)]);
-        assert!(observer.flush_for_test(Duration::from_secs(3)));
+        assert!(observer.wait_flushed_for_test());
         let first = all(&observer);
         drop(observer);
         std::thread::sleep(Duration::from_millis(50));
@@ -1351,7 +1373,7 @@ mod tests {
             "test.node",
             Config::default(),
         );
-        assert!(next.flush_for_test(Duration::from_secs(3)));
+        assert!(next.wait_flushed_for_test());
         let restarted = all(&next);
         assert_eq!(first.epoch, restarted.epoch);
         assert!(restarted.head > first.head);
@@ -1806,5 +1828,38 @@ mod tests {
                 .unwrap(),
             "committed"
         );
+    }
+
+    #[test]
+    fn flush_waits_for_positive_completion_when_worker_is_delayed() {
+        let (_directory, _primary, observer) = fixture(Config::default());
+
+        assert!(observer.set_paused_for_test(true));
+        observer.publish(vec![value(101)]);
+        let unpauser = observer.clone();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(unpauser.set_paused_for_test(false));
+        });
+        assert!(
+            !observer.flush_for_test(Duration::from_millis(50)),
+            "timed polling wait must fail when worker completion exceeds timeout"
+        );
+        release.join().unwrap();
+        assert!(observer.wait_flushed_for_test());
+
+        assert!(observer.set_paused_for_test(true));
+        observer.publish(vec![value(102)]);
+        let unpauser = observer.clone();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(unpauser.set_paused_for_test(false));
+        });
+        assert!(
+            observer.wait_flushed_for_test(),
+            "positive completion wait must succeed once delayed worker finishes"
+        );
+        release.join().unwrap();
+        assert_eq!(all(&observer).events.len(), 3);
     }
 }

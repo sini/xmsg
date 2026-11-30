@@ -2,7 +2,6 @@ use crate::observe::{Config, Observer};
 use crate::observe_export::{project_page, ExportQuery, Reason, Scope};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 struct Fixture {
     observer: Arc<Observer>,
@@ -21,7 +20,7 @@ impl Fixture {
             "test.node",
             Config::default(),
         );
-        assert!(observer.flush_for_test(Duration::from_secs(3)));
+        assert!(observer.wait_flushed_for_test());
         Self {
             observer,
             _primary: primary,
@@ -49,7 +48,7 @@ impl Fixture {
 fn real_queue_loss_crosses_projection_without_exporting_raw_counters() {
     let fixture = Fixture::new();
     fixture.observer.lost(17);
-    assert!(fixture.observer.flush_for_test(Duration::from_secs(3)));
+    assert!(fixture.observer.wait_flushed_for_test());
     let scope = fixture.scope();
     let query = fixture.query(&scope, None);
     let source = fixture
