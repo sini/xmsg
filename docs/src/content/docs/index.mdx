@@ -9,6 +9,7 @@ import { LinkCard, CardGrid } from '@astrojs/starlight/components';
 import Exchange from '../../components/Exchange.astro';
 import UseCases from '../../components/UseCases.astro';
 import MeshGraph from '../../components/MeshGraph.astro';
+import Status from '../../components/Status.astro';
 import '../../styles/landing.css';
 
 <div class="xm-intro not-content">
@@ -109,6 +110,7 @@ inbox, so the conversation carries on without you in the middle.
   <LinkCard title="Connect machines or pods" href="/concepts/hubs-and-leaves/" description="Direct peers, forwarding hubs, pod sidecars and outbound links." />
 </CardGrid>
 
-[File attachments](/concepts/attachments/) are on main, not yet in a release.
-[agent-quota](/extensions/agent-quota/) is a separate usage command today; a bus service for it is
-planned.
+[File attachments](/concepts/attachments/) <Status id="xmsg.attachments-inline-text" />.
+[agent-quota](/extensions/agent-quota/) is an example bus service from the
+[reference deployment](https://github.com/sini/nix-config/tree/main/pkgs/by-name/agent-quota),
+runnable via `xmsg service exec`.

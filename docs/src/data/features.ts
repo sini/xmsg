@@ -42,6 +42,61 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-11-21',
 		note: 'Standard user-scope layout; native fresh-Mac discovery and service staging remain separate gates.',
 	},
+	'xmsg.codex-install': {
+		id: 'xmsg.codex-install',
+		title: 'Reversible standalone Codex CLI adapter',
+		owner: 'sini',
+		evidence: [
+			{ path: 'src/install/codex.rs', anchor: 'pub(super) fn targets(' },
+			{ path: 'src/install/mod.rs', anchor: 'Codex(Args),' },
+		],
+		plannedSince: '2026-11-29',
+		note: 'Landed in #338 (aa26b0e2f09970dd568b45871af5297893559594); user-scope mcp_servers.xmsg, hooks.json, and skill.',
+	},
+	'xmsg.agy-install': {
+		id: 'xmsg.agy-install',
+		title: 'Reversible standalone Antigravity adapter',
+		owner: 'sini',
+		evidence: [
+			{ path: 'src/install/agy.rs', anchor: 'pub(super) fn targets(' },
+			{ path: 'src/install/mod.rs', anchor: 'Agy(Args),' },
+		],
+		plannedSince: '2026-11-29',
+		note: 'Landed in #338 (aa26b0e2f09970dd568b45871af5297893559594); user-scope mcp_config.json, hooks, and skill.',
+	},
+	'xmsg.pi-install': {
+		id: 'xmsg.pi-install',
+		title: 'Reversible standalone Pi adapter',
+		owner: 'sini',
+		evidence: [
+			{ path: 'src/install/extensions.rs', anchor: '"pi/index.ts"' },
+			{ path: 'src/install/mod.rs', anchor: 'Pi(Args),' },
+		],
+		plannedSince: '2026-11-29',
+		note: 'Landed in #342 (39e662e17aa63b8203512f973286dd564abb5025); user-scope Pi extension and skill.',
+	},
+	'xmsg.opencode-install': {
+		id: 'xmsg.opencode-install',
+		title: 'Reversible standalone OpenCode adapter',
+		owner: 'sini',
+		evidence: [
+			{ path: 'src/install/extensions.rs', anchor: '"opencode/xmsg.ts"' },
+			{ path: 'src/install/mod.rs', anchor: 'Opencode(Args),' },
+		],
+		plannedSince: '2026-11-29',
+		note: 'Landed in #342 (39e662e17aa63b8203512f973286dd564abb5025); user-scope OpenCode plugin and skill.',
+	},
+	'xmsg.hermes-install': {
+		id: 'xmsg.hermes-install',
+		title: 'Reversible standalone Hermes adapter',
+		owner: 'sini',
+		evidence: [
+			{ path: 'src/install/hermes.rs', anchor: 'pub(super) fn targets(' },
+			{ path: 'src/install/mod.rs', anchor: 'Hermes(HermesArgs),' },
+		],
+		plannedSince: '2026-11-29',
+		note: 'Landed in #342 (39e662e17aa63b8203512f973286dd564abb5025); user-scope Hermes plugin, skill, and optional endpoint pins.',
+	},
 	'teams.supervisor': {
 		id: 'teams.supervisor',
 		title: 'Default-off executor supervisor and workspace mechanism',

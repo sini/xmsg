@@ -3,6 +3,8 @@ title: Fleet Topology
 description: Pure Nix fleet topology library (lib.fleet) for checking and rendering per-node peer maps, collector sources, and relay reachability.
 ---
 
+import Status from '../../../components/Status.astro';
+
 `lib.fleet` (`xmsg.lib.fleet`) is a pure Nix library that models a fleet's public federation topology once and derives each node's peer map, collector source list, and relay reachability from that single source of truth.
 
 :::note
@@ -45,7 +47,9 @@ Every renderer runs `lib.fleet.check` first and throws if any check fails:
 - `lib.fleet.collectorSourcesFor { fleet; self; }`: sorted `{ node; address; identity; ca; }` list for a collector.
 - `lib.fleet.reachableFor { fleet; self; }`: `{ direct; relayed; }` reachability summary for a node or leaf.
 
-## Planned tailnet discovery per node
+## Tailnet discovery per node
+
+<Status id="xmsg.discovery-tailnet" />
 
 Tailnet discovery is a per-node setting in the rendered `peers.json`
 `discovery` wrapper. Mesh and grant declarations still describe who may
