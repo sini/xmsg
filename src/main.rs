@@ -3182,7 +3182,18 @@ mod claude_install_cli_tests {
         if let Some(marker) = std::env::var_os("NIX_BUILD_TOP") {
             command.env("NIX_BUILD_TOP", marker);
         }
-        let mut child = OwnedProcess(Some(command.spawn().unwrap()));
+        let mut retries = 0;
+        let process = loop {
+            match command.spawn() {
+                Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) && retries < 5 => {
+                    retries += 1;
+                    eprintln!("retrying standalone CLI fixture spawn after ETXTBSY ({retries}/5)");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                result => break result.unwrap(),
+            }
+        };
+        let mut child = OwnedProcess(Some(process));
         let deadline = Instant::now() + Duration::from_secs(15);
         while child.0.as_mut().unwrap().try_wait().unwrap().is_none() {
             assert!(Instant::now() < deadline, "standalone CLI fixture stalled");
@@ -3327,7 +3338,16 @@ mod claude_install_cli_tests {
     fn package_fixture(root: &Path) -> PathBuf {
         let executable = root.join("bin/xmsg");
         fs::create_dir_all(executable.parent().unwrap()).unwrap();
-        fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        let mut source = fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let mut staged = tempfile::NamedTempFile::new_in(executable.parent().unwrap()).unwrap();
+        std::io::copy(&mut source, &mut staged).unwrap();
+        staged
+            .as_file()
+            .set_permissions(source.metadata().unwrap().permissions())
+            .unwrap();
+        staged.as_file().sync_all().unwrap();
+        // A sibling fork can retain the closed write fd until exec.
+        staged.into_temp_path().persist(&executable).unwrap();
         for (asset, bytes) in EXTENSION_PAYLOADS {
             let file = root.join("share/xmsg/extensions").join(asset);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
