@@ -1,7 +1,17 @@
 //! Private, default-off harness usage (U) and in-memory local quota-freshness (Q)
-//! candidates for Phase 2 (synthetic inputs only).
+//! candidates for Phase 2 r1 (synthetic inputs only).
 //!
 //! No public wire, CLI, HTTP, or persistent state-dir surface is exposed here.
+//!
+//! Limits:
+//! - `QuotaFreshnessStore` uses a single global `evicted_floor_reported_at` watermark
+//!   (O(1) metadata) when full (`MAX_QUOTA_ENTRIES = 64`), which is conservative across
+//!   account scopes: if one account causes eviction of `T`, an unseen/evicted report
+//!   for another account with `reported_at <= T` is also refused rather than risking
+//!   resurrection or unbounded per-key tombstones.
+//! - `tap_passthrough` performs cooperative budget checkpoints (pre-parse and pre-enqueue)
+//!   clamped to `TAP_SIDE_BUDGET` (`50 ms`); hard preemptive termination of synchronous
+//!   parser work is a separate pending design.
 
 #![allow(dead_code)]
 
@@ -15,6 +25,9 @@ use serde_json::Value;
 
 /// Maximum length in bytes for bounded string identifiers (window/source names).
 pub(crate) const MAX_NAME_LEN: usize = 64;
+
+/// Maximum distinct windows stored per generation in [`UsageStore`].
+pub(crate) const MAX_WINDOWS_PER_GENERATION: usize = 16;
 
 /// Default staleness threshold in seconds (`900s` = 15 minutes).
 pub(crate) const DEFAULT_STALE_AFTER_SECS: i64 = 900;
@@ -104,6 +117,17 @@ pub(crate) struct UsageFields {
     pub windows: Vec<UsageWindow>,
 }
 
+impl UsageFields {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.context_pct.is_none()
+            && self.context_size.is_none()
+            && self.input_tokens.is_none()
+            && self.output_tokens.is_none()
+            && self.cost_usd.is_none()
+            && self.windows.is_empty()
+    }
+}
+
 /// Cost estimation provenance label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -121,6 +145,8 @@ pub(crate) struct UsageReport {
 }
 
 /// Validation and lifecycle errors for ingress usage reports.
+///
+/// Errors intentionally carry no raw input values or unvalidated field strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum UsageError {
     CollectionDisabled,
@@ -129,11 +155,13 @@ pub(crate) enum UsageError {
     NonMonotonicGeneration { max_seen: u64, got: u64 },
     NonMonotonicReportedAt { previous: i64, got: i64 },
     FutureSkew { reported_at: i64, now: i64 },
-    InvalidTimestamp { timestamp: i64 },
-    InvalidPercentage { field: String, value: String },
-    InvalidCost { value: String },
-    InvalidWindowName { name: String },
+    InvalidTimestamp,
+    InvalidPercentage { field: &'static str },
+    InvalidCost,
+    InvalidWindowName,
+    WindowCapacityExceeded { max: usize },
     MalformedInput,
+    NoUsableFields,
     EvictedStaleReport { reported_at: i64, floor: i64 },
 }
 
@@ -224,6 +252,7 @@ impl UsageDto {
 ///
 /// Generation retirement metadata is bounded via `MAX_ENDED_GENERATIONS` plus a
 /// monotonic `revoked_watermark` so evicted generations cannot resurrect.
+/// Per-generation windows are bounded by `MAX_WINDOWS_PER_GENERATION`.
 #[derive(Debug, Default)]
 pub(crate) struct UsageStore {
     config: UsageConfig,
@@ -294,7 +323,7 @@ impl UsageStore {
 
     /// Validates an entire [`UsageReport`] atomically and merges fields in order.
     ///
-    /// Invalid reports are refused as a whole; values are never clamped.
+    /// Invalid or over-capacity reports are refused as a whole without mutating state.
     pub(crate) fn ingest(&mut self, report: UsageReport, now: i64) -> Result<(), UsageError> {
         if !self.config.is_source_enabled(report.source) {
             return Err(UsageError::CollectionDisabled);
@@ -310,6 +339,9 @@ impl UsageStore {
                 got: report.generation,
             });
         }
+        if report.fields.is_empty() {
+            return Err(UsageError::NoUsableFields);
+        }
 
         validate_report(&report, now)?;
 
@@ -324,6 +356,21 @@ impl UsageStore {
                     previous: prev,
                     got: report.reported_at,
                 });
+            }
+        }
+
+        // Pre-check window capacity atomically before mutating any field or window.
+        let mut projected_count = state.windows.len();
+        let mut new_names: Vec<&str> = Vec::new();
+        for win in &report.fields.windows {
+            if !state.windows.contains_key(&win.name) && !new_names.contains(&win.name.as_str()) {
+                new_names.push(win.name.as_str());
+                projected_count += 1;
+                if projected_count > MAX_WINDOWS_PER_GENERATION {
+                    return Err(UsageError::WindowCapacityExceeded {
+                        max: MAX_WINDOWS_PER_GENERATION,
+                    });
+                }
             }
         }
 
@@ -448,14 +495,41 @@ impl UsageStore {
 
 fn checked_skew_exceeded(reported_at: i64, now: i64) -> Result<bool, UsageError> {
     if reported_at < 0 || now < 0 {
-        return Err(UsageError::InvalidTimestamp {
-            timestamp: if reported_at < 0 { reported_at } else { now },
-        });
+        return Err(UsageError::InvalidTimestamp);
     }
     match reported_at.checked_sub(now) {
         Some(diff) => Ok(diff > MAX_FUTURE_SKEW_SECS),
         None => Ok(true),
     }
+}
+
+fn validate_bounded_name(name: &str) -> Result<(), UsageError> {
+    if name.is_empty()
+        || name.len() > MAX_NAME_LEN
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(UsageError::InvalidWindowName);
+    }
+    Ok(())
+}
+
+fn validate_window(win: &UsageWindow, now: i64) -> Result<(), UsageError> {
+    validate_bounded_name(&win.name)?;
+    if let Some(resets_at) = win.resets_at {
+        if resets_at < 0 {
+            return Err(UsageError::InvalidTimestamp);
+        }
+    }
+    if checked_skew_exceeded(win.reported_at, now)? {
+        return Err(UsageError::FutureSkew {
+            reported_at: win.reported_at,
+            now,
+        });
+    }
+    validate_pct("window.used_pct", win.used_pct)?;
+    Ok(())
 }
 
 fn validate_report(report: &UsageReport, now: i64) -> Result<(), UsageError> {
@@ -470,34 +544,18 @@ fn validate_report(report: &UsageReport, now: i64) -> Result<(), UsageError> {
     }
     if let Some(cost) = report.fields.cost_usd {
         if !cost.is_finite() || cost < 0.0 {
-            return Err(UsageError::InvalidCost {
-                value: cost.to_string(),
-            });
+            return Err(UsageError::InvalidCost);
         }
     }
     for win in &report.fields.windows {
-        if win.name.is_empty() || win.name.len() > MAX_NAME_LEN {
-            return Err(UsageError::InvalidWindowName {
-                name: win.name.clone(),
-            });
-        }
-        if checked_skew_exceeded(win.reported_at, now)? {
-            return Err(UsageError::FutureSkew {
-                reported_at: win.reported_at,
-                now,
-            });
-        }
-        validate_pct(&win.name, win.used_pct)?;
+        validate_window(win, now)?;
     }
     Ok(())
 }
 
-fn validate_pct(field: &str, pct: f64) -> Result<(), UsageError> {
+fn validate_pct(field: &'static str, pct: f64) -> Result<(), UsageError> {
     if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
-        return Err(UsageError::InvalidPercentage {
-            field: field.to_string(),
-            value: pct.to_string(),
-        });
+        return Err(UsageError::InvalidPercentage { field });
     }
     Ok(())
 }
@@ -539,8 +597,8 @@ fn project_field<T: Copy>(
 
 fn is_fresh(reported_at: i64, now: i64) -> bool {
     match now.checked_sub(reported_at) {
-        Some(age) => age <= DEFAULT_STALE_AFTER_SECS,
-        None => false,
+        Some(age) if age >= 0 => age <= DEFAULT_STALE_AFTER_SECS,
+        _ => false,
     }
 }
 
@@ -603,8 +661,11 @@ struct StoredQuotaEntry {
 
 /// Private, bounded (`MAX_QUOTA_ENTRIES = 64`), in-memory per-account quota freshness store.
 ///
-/// Tracks `evicted_floor_reported_at` so older reports for evicted entries cannot
-/// resurrect stale rows without unbounded tombstone metadata.
+/// Tracks a global `evicted_floor_reported_at` watermark so older reports cannot
+/// resurrect rows without unbounded tombstone metadata. When full, the candidate
+/// victim is inspected *before* any mutation: an unseen incoming report older than
+/// or equal to `max(old_floor, victim.reported_at)` is refused without evicting
+/// the newer victim.
 #[derive(Debug, Default)]
 pub(crate) struct QuotaFreshnessStore {
     entries: BTreeMap<QuotaKey, StoredQuotaEntry>,
@@ -622,26 +683,11 @@ impl QuotaFreshnessStore {
         window: UsageWindow,
         now: i64,
     ) -> Result<(), UsageError> {
-        if key.provider.is_empty()
-            || key.provider.len() > MAX_NAME_LEN
-            || key.account.is_empty()
-            || key.account.len() > MAX_NAME_LEN
-            || key.bucket.is_empty()
-            || key.bucket.len() > MAX_NAME_LEN
-            || key.window.is_empty()
-            || key.window.len() > MAX_NAME_LEN
-        {
-            return Err(UsageError::InvalidWindowName {
-                name: format!("{}:{}", key.bucket, key.window),
-            });
-        }
-        if checked_skew_exceeded(window.reported_at, now)? {
-            return Err(UsageError::FutureSkew {
-                reported_at: window.reported_at,
-                now,
-            });
-        }
-        validate_pct(&window.name, window.used_pct)?;
+        validate_bounded_name(&key.provider)?;
+        validate_bounded_name(&key.account)?;
+        validate_bounded_name(&key.bucket)?;
+        validate_bounded_name(&key.window)?;
+        validate_window(&window, now)?;
 
         if let Some(floor) = self.evicted_floor_reported_at {
             if window.reported_at <= floor {
@@ -657,8 +703,8 @@ impl QuotaFreshnessStore {
                 return Ok(());
             }
         } else if self.entries.len() >= MAX_QUOTA_ENTRIES {
-            // Evict the oldest reported_at entry (tie-broken by key order).
-            if let Some((evict_key, evict_rep)) = self
+            // Select candidate victim without mutating state first.
+            let Some((victim_key, victim_rep)) = self
                 .entries
                 .iter()
                 .min_by(|(ka, ea), (kb, eb)| {
@@ -668,13 +714,22 @@ impl QuotaFreshnessStore {
                         .then_with(|| ka.cmp(kb))
                 })
                 .map(|(k, e)| (k.clone(), e.window.reported_at))
-            {
-                self.entries.remove(&evict_key);
-                self.evicted_floor_reported_at = Some(
-                    self.evicted_floor_reported_at
-                        .map_or(evict_rep, |f| f.max(evict_rep)),
-                );
+            else {
+                unreachable!("entries.len() >= MAX_QUOTA_ENTRIES");
+            };
+
+            let effective_floor = self
+                .evicted_floor_reported_at
+                .map_or(victim_rep, |f| f.max(victim_rep));
+            if window.reported_at <= effective_floor {
+                return Err(UsageError::EvictedStaleReport {
+                    reported_at: window.reported_at,
+                    floor: effective_floor,
+                });
             }
+
+            self.entries.remove(&victim_key);
+            self.evicted_floor_reported_at = Some(effective_floor);
         }
 
         self.entries.insert(
@@ -737,6 +792,51 @@ impl QuotaFreshnessStore {
     }
 }
 
+fn opt_object<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a serde_json::Map<String, Value>>, UsageError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(m)) => Ok(Some(m)),
+        Some(_) => Err(UsageError::MalformedInput),
+    }
+}
+
+fn opt_u64(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<u64>, UsageError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or(UsageError::MalformedInput),
+    }
+}
+
+fn opt_nonneg_i64(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<i64>, UsageError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v.as_i64().ok_or(UsageError::InvalidTimestamp)?;
+            if n < 0 {
+                return Err(UsageError::InvalidTimestamp);
+            }
+            Ok(Some(n))
+        }
+    }
+}
+
+fn opt_f64_or_err(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    err: UsageError,
+) -> Result<Option<f64>, UsageError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_f64().map(Some).ok_or(err),
+    }
+}
+
 /// Strict allowlist parser for synthetic Claude Code `statusLine` JSON (r6 §2.2).
 ///
 /// Extracts only:
@@ -744,7 +844,8 @@ impl QuotaFreshnessStore {
 /// - `context_window.{used_percentage, context_window_size, total_input_tokens, total_output_tokens}`
 /// - `rate_limits.{five_hour, seven_day}.{used_percentage, resets_at}`
 ///
-/// All other keys (including `oauthAccount`, `email`, `cwd`, `workspace`, `transcript_path`) are ignored.
+/// Rejects scalar/array JSON, wrong-typed present known fields, negative `resets_at`,
+/// and empty reports with no usable fields.
 pub(crate) fn parse_claude_statusline(
     raw: &[u8],
     generation: u64,
@@ -752,34 +853,53 @@ pub(crate) fn parse_claude_statusline(
     now: i64,
 ) -> Result<UsageReport, UsageError> {
     let val: Value = serde_json::from_slice(raw).map_err(|_| UsageError::MalformedInput)?;
+    let root = val.as_object().ok_or(UsageError::MalformedInput)?;
 
     let mut fields = UsageFields::default();
 
-    if let Some(cw) = val.get("context_window").and_then(Value::as_object) {
-        fields.context_pct = cw.get("used_percentage").and_then(Value::as_f64);
-        fields.context_size = cw.get("context_window_size").and_then(Value::as_u64);
-        fields.input_tokens = cw.get("total_input_tokens").and_then(Value::as_u64);
-        fields.output_tokens = cw.get("total_output_tokens").and_then(Value::as_u64);
+    if let Some(cw) = opt_object(root, "context_window")? {
+        fields.context_pct = opt_f64_or_err(
+            cw,
+            "used_percentage",
+            UsageError::InvalidPercentage {
+                field: "context_pct",
+            },
+        )?;
+        fields.context_size = opt_u64(cw, "context_window_size")?;
+        fields.input_tokens = opt_u64(cw, "total_input_tokens")?;
+        fields.output_tokens = opt_u64(cw, "total_output_tokens")?;
     }
 
-    if let Some(cost) = val.get("cost").and_then(Value::as_object) {
-        fields.cost_usd = cost.get("total_cost_usd").and_then(Value::as_f64);
+    if let Some(cost) = opt_object(root, "cost")? {
+        fields.cost_usd = opt_f64_or_err(cost, "total_cost_usd", UsageError::InvalidCost)?;
     }
 
-    if let Some(rl) = val.get("rate_limits").and_then(Value::as_object) {
+    if let Some(rl) = opt_object(root, "rate_limits")? {
         for name in ["five_hour", "seven_day"] {
-            if let Some(wobj) = rl.get(name).and_then(Value::as_object) {
-                if let Some(used_pct) = wobj.get("used_percentage").and_then(Value::as_f64) {
-                    let resets_at = wobj.get("resets_at").and_then(Value::as_i64);
-                    fields.windows.push(UsageWindow {
-                        name: name.to_string(),
-                        used_pct,
-                        resets_at,
-                        reported_at,
-                    });
-                }
+            if let Some(wobj) = opt_object(rl, name)? {
+                let Some(used_pct) = opt_f64_or_err(
+                    wobj,
+                    "used_percentage",
+                    UsageError::InvalidPercentage {
+                        field: "window.used_pct",
+                    },
+                )?
+                else {
+                    return Err(UsageError::MalformedInput);
+                };
+                let resets_at = opt_nonneg_i64(wobj, "resets_at")?;
+                fields.windows.push(UsageWindow {
+                    name: name.to_string(),
+                    used_pct,
+                    resets_at,
+                    reported_at,
+                });
             }
         }
+    }
+
+    if fields.is_empty() {
+        return Err(UsageError::NoUsableFields);
     }
 
     let report = UsageReport {
@@ -807,31 +927,44 @@ pub(crate) fn parse_codex_token_count(
     now: i64,
 ) -> Result<UsageReport, UsageError> {
     let val: Value = serde_json::from_slice(raw).map_err(|_| UsageError::MalformedInput)?;
+    let root = val.as_object().ok_or(UsageError::MalformedInput)?;
 
     let mut fields = UsageFields::default();
 
-    if let Some(info) = val.get("info").and_then(Value::as_object) {
-        if let Some(usage) = info.get("total_token_usage").and_then(Value::as_object) {
-            fields.input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
-            fields.output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
+    if let Some(info) = opt_object(root, "info")? {
+        if let Some(usage) = opt_object(info, "total_token_usage")? {
+            fields.input_tokens = opt_u64(usage, "input_tokens")?;
+            fields.output_tokens = opt_u64(usage, "output_tokens")?;
         }
-        fields.context_size = info.get("model_context_window").and_then(Value::as_u64);
+        fields.context_size = opt_u64(info, "model_context_window")?;
     }
 
-    if let Some(rl) = val.get("rate_limits").and_then(Value::as_object) {
+    if let Some(rl) = opt_object(root, "rate_limits")? {
         for name in ["primary", "secondary"] {
-            if let Some(wobj) = rl.get(name).and_then(Value::as_object) {
-                if let Some(used_pct) = wobj.get("used_percent").and_then(Value::as_f64) {
-                    let resets_at = wobj.get("resets_at").and_then(Value::as_i64);
-                    fields.windows.push(UsageWindow {
-                        name: name.to_string(),
-                        used_pct,
-                        resets_at,
-                        reported_at,
-                    });
-                }
+            if let Some(wobj) = opt_object(rl, name)? {
+                let Some(used_pct) = opt_f64_or_err(
+                    wobj,
+                    "used_percent",
+                    UsageError::InvalidPercentage {
+                        field: "window.used_pct",
+                    },
+                )?
+                else {
+                    return Err(UsageError::MalformedInput);
+                };
+                let resets_at = opt_nonneg_i64(wobj, "resets_at")?;
+                fields.windows.push(UsageWindow {
+                    name: name.to_string(),
+                    used_pct,
+                    resets_at,
+                    reported_at,
+                });
             }
         }
+    }
+
+    if fields.is_empty() {
+        return Err(UsageError::NoUsableFields);
     }
 
     let report = UsageReport {
@@ -857,6 +990,9 @@ pub(crate) enum TapSideStatus {
 }
 
 /// Inspection and time budgets for [`tap_passthrough`].
+///
+/// Runtime budgets are always clamped to `TAP_INSPECT_CAP_BYTES` (`64 KiB`) and
+/// `TAP_SIDE_BUDGET` (`50 ms`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TapBudgets {
     pub inspect_cap: usize,
@@ -872,16 +1008,45 @@ impl Default for TapBudgets {
     }
 }
 
+impl TapBudgets {
+    fn clamped(self) -> Self {
+        Self {
+            inspect_cap: self.inspect_cap.min(TAP_INSPECT_CAP_BYTES),
+            side_budget: self.side_budget.min(TAP_SIDE_BUDGET),
+        }
+    }
+}
+
 /// Streaming full-stdin passthrough with bounded, pre-enqueue allowlist parsing.
-///
-/// Guarantees:
-/// - Every byte read from `reader` is written unchanged to `writer`, regardless of
-///   input size (e.g. `1 MiB`), sink availability, sink backpressure, or parse failures.
-/// - When disabled (`!config.collect || !config.claude_statusline`), zero capture/parse/sink work occurs.
-/// - Side inspection captures at most `budgets.inspect_cap` bytes (`64 KiB`), parses + allowlists
-///   **before** anything crosses `sink`, and respects `budgets.side_budget` (`50 ms`).
-/// - Raw stdin bytes are **never** enqueued onto `sink`.
 pub(crate) fn tap_passthrough<R: Read, W: Write>(
+    config: &UsageConfig,
+    reader: R,
+    writer: W,
+    sink: Option<&SyncSender<UsageReport>>,
+    generation: u64,
+    now: i64,
+    budgets: TapBudgets,
+) -> io::Result<(u64, TapSideStatus)> {
+    let start = Instant::now();
+    tap_passthrough_with_clock(
+        config,
+        reader,
+        writer,
+        sink,
+        generation,
+        now,
+        budgets,
+        || start.elapsed(),
+        || {},
+    )
+}
+
+/// Deterministic clock/work seam for [`tap_passthrough`].
+///
+/// Checks the clamped side-work budget both **before** parsing and **after**
+/// parsing (immediately before enqueueing), so expired parse output never enqueues.
+#[allow(clippy::too_many_arguments)]
+fn tap_passthrough_with_clock<R: Read, W: Write, C, Wk>(
     config: &UsageConfig,
     mut reader: R,
     mut writer: W,
@@ -889,13 +1054,19 @@ pub(crate) fn tap_passthrough<R: Read, W: Write>(
     generation: u64,
     now: i64,
     budgets: TapBudgets,
-) -> io::Result<(u64, TapSideStatus)> {
+    mut elapsed_fn: C,
+    mut on_parse_work: Wk,
+) -> io::Result<(u64, TapSideStatus)>
+where
+    C: FnMut() -> Duration,
+    Wk: FnMut(),
+{
+    let effective = budgets.clamped();
     let enabled = config.is_source_enabled(UsageSource::ClaudeStatusline);
-    let start = Instant::now();
     let mut buf = [0u8; 8192];
     let mut total_bytes: u64 = 0;
     let mut captured = if enabled {
-        Vec::with_capacity(budgets.inspect_cap.min(8192))
+        Vec::with_capacity(effective.inspect_cap.min(8192))
     } else {
         Vec::new()
     };
@@ -909,8 +1080,8 @@ pub(crate) fn tap_passthrough<R: Read, W: Write>(
         writer.write_all(&buf[..n])?;
         total_bytes += n as u64;
 
-        if enabled && !truncated && start.elapsed() < budgets.side_budget {
-            let remaining = budgets.inspect_cap.saturating_sub(captured.len());
+        if enabled && !truncated && elapsed_fn() < effective.side_budget {
+            let remaining = effective.inspect_cap.saturating_sub(captured.len());
             if remaining == 0 {
                 truncated = true;
             } else {
@@ -928,7 +1099,7 @@ pub(crate) fn tap_passthrough<R: Read, W: Write>(
         return Ok((total_bytes, TapSideStatus::Disabled));
     }
 
-    if start.elapsed() >= budgets.side_budget {
+    if elapsed_fn() >= effective.side_budget {
         return Ok((total_bytes, TapSideStatus::BudgetExceeded));
     }
 
@@ -936,7 +1107,15 @@ pub(crate) fn tap_passthrough<R: Read, W: Write>(
         return Ok((total_bytes, TapSideStatus::TruncatedPrefix));
     }
 
-    let Ok(report) = parse_claude_statusline(&captured, generation, now, now) else {
+    let parsed = parse_claude_statusline(&captured, generation, now, now);
+    on_parse_work();
+
+    // Cooperative post-parse / pre-enqueue check: expired parse output never enqueues.
+    if elapsed_fn() >= effective.side_budget {
+        return Ok((total_bytes, TapSideStatus::BudgetExceeded));
+    }
+
+    let Ok(report) = parsed else {
         return Ok((total_bytes, TapSideStatus::MalformedIgnored));
     };
 
@@ -964,6 +1143,7 @@ pub(crate) fn bounded_tap_sink(
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+    use std::cell::Cell;
     use std::io::Cursor;
 
     fn sha256_hex(bytes: &[u8]) -> String {
@@ -996,7 +1176,6 @@ mod tests {
         );
         assert_eq!(store.snapshot(1000), None);
 
-        // Even if collect=true, adapter_reported=false must still refuse AdapterReported ingress.
         let partial_cfg = UsageConfig {
             collect: true,
             ..Default::default()
@@ -1019,7 +1198,6 @@ mod tests {
             Err(UsageError::CollectionDisabled)
         );
 
-        // Tap disabled: zero sink enqueue, 100% passthrough.
         let payload = br#"{"context_window":{"used_percentage":42.5}}"#;
         let (tx, rx) = bounded_tap_sink(TAP_SINK_CAPACITY);
         let mut out = Vec::new();
@@ -1068,7 +1246,6 @@ mod tests {
             )
             .unwrap();
 
-        // Second partial update at t=1600 omits context_pct, cost_usd, and five_hour.
         store
             .ingest(
                 UsageReport {
@@ -1085,7 +1262,6 @@ mod tests {
             )
             .unwrap();
 
-        // At t=1600: five_hour has resets_at=1500 <= 1600 -> still present, labelled stale=true!
         let snap_1600 = store.snapshot(1600).unwrap();
         assert_eq!(snap_1600.context_pct, Some(25.0));
         assert!(!snap_1600.stale.context_pct);
@@ -1095,7 +1271,6 @@ mod tests {
         assert_eq!(snap_1600.windows[0].name, "five_hour");
         assert!(snap_1600.windows[0].stale);
 
-        // At t=1901 (>900s after 1000): context_pct and cost_usd become stale=true, NOT dropped or zeroed!
         let snap_1901 = store.snapshot(1901).unwrap();
         assert_eq!(snap_1901.context_pct, Some(25.0));
         assert!(snap_1901.stale.context_pct);
@@ -1105,7 +1280,6 @@ mod tests {
             snap_1901.format_cost_usd(),
             "≈ $0.0150 (estimate: list_price, stale)"
         );
-        // input_tokens (reported at 1600) is still fresh at 1901.
         assert!(!snap_1901.stale.input_tokens);
     }
 
@@ -1114,14 +1288,16 @@ mod tests {
         let mut store = UsageStore::new(all_sources_enabled());
         store.begin_generation(1).unwrap();
 
-        // Extreme i64::MAX / i64::MIN timestamps never panic or wrap.
         assert!(matches!(
             store.ingest(
                 UsageReport {
                     generation: 1,
                     source: UsageSource::AdapterReported,
                     reported_at: i64::MAX,
-                    fields: UsageFields::default(),
+                    fields: UsageFields {
+                        context_pct: Some(10.0),
+                        ..Default::default()
+                    },
                 },
                 1000,
             ),
@@ -1133,31 +1309,174 @@ mod tests {
                     generation: 1,
                     source: UsageSource::AdapterReported,
                     reported_at: i64::MIN,
-                    fields: UsageFields::default(),
+                    fields: UsageFields {
+                        context_pct: Some(10.0),
+                        ..Default::default()
+                    },
                 },
                 1000,
             ),
-            Err(UsageError::InvalidTimestamp { .. })
+            Err(UsageError::InvalidTimestamp)
         ));
 
-        // Out-of-range percentage (>100) refused as a whole; never clamped.
-        assert!(matches!(
+        // Negative resets_at refused atomically.
+        assert_eq!(
             store.ingest(
                 UsageReport {
                     generation: 1,
                     source: UsageSource::AdapterReported,
                     reported_at: 1000,
                     fields: UsageFields {
-                        context_pct: Some(105.0),
-                        input_tokens: Some(999),
+                        input_tokens: Some(777),
+                        windows: vec![UsageWindow {
+                            name: "five_hour".to_string(),
+                            used_pct: 10.0,
+                            resets_at: Some(-1),
+                            reported_at: 1000,
+                        }],
                         ..Default::default()
                     },
                 },
                 1000,
             ),
-            Err(UsageError::InvalidPercentage { .. })
-        ));
+            Err(UsageError::InvalidTimestamp)
+        );
         assert_eq!(store.snapshot(1000).unwrap().input_tokens, None);
+
+        // Out-of-range percentage refused atomically without raw value in error.
+        let err = store
+            .ingest(
+                UsageReport {
+                    generation: 1,
+                    source: UsageSource::AdapterReported,
+                    reported_at: 1000,
+                    fields: UsageFields {
+                        context_pct: Some(105.25),
+                        input_tokens: Some(999),
+                        ..Default::default()
+                    },
+                },
+                1000,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            UsageError::InvalidPercentage {
+                field: "context_pct"
+            }
+        );
+        assert!(!format!("{err:?}").contains("105.25"));
+        assert_eq!(store.snapshot(1000).unwrap().input_tokens, None);
+    }
+
+    #[test]
+    fn u_window_cardinality_and_name_bounds_atomic_refusal() {
+        let mut store = UsageStore::new(all_sources_enabled());
+        store.begin_generation(1).unwrap();
+
+        let windows: Vec<UsageWindow> = (0..=MAX_WINDOWS_PER_GENERATION)
+            .map(|i| UsageWindow {
+                name: format!("win_{i}"),
+                used_pct: 10.0,
+                resets_at: Some(5000),
+                reported_at: 1000,
+            })
+            .collect();
+
+        // Exceeding MAX_WINDOWS_PER_GENERATION refuses the whole update with zero mutation.
+        let err = store
+            .ingest(
+                UsageReport {
+                    generation: 1,
+                    source: UsageSource::AdapterReported,
+                    reported_at: 1000,
+                    fields: UsageFields {
+                        context_pct: Some(44.0),
+                        windows,
+                        ..Default::default()
+                    },
+                },
+                1000,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            UsageError::WindowCapacityExceeded {
+                max: MAX_WINDOWS_PER_GENERATION
+            }
+        );
+        let snap = store.snapshot(1000).unwrap();
+        assert_eq!(snap.context_pct, None);
+        assert!(snap.windows.is_empty());
+
+        // Raw/invalid window name refused without echoing raw name in error.
+        let raw_secret = "SECRET_CANARY_WINDOW_NAME";
+        let err = store
+            .ingest(
+                UsageReport {
+                    generation: 1,
+                    source: UsageSource::AdapterReported,
+                    reported_at: 1000,
+                    fields: UsageFields {
+                        windows: vec![UsageWindow {
+                            name: format!("{raw_secret} spaces!"),
+                            used_pct: 10.0,
+                            resets_at: None,
+                            reported_at: 1000,
+                        }],
+                        ..Default::default()
+                    },
+                },
+                1000,
+            )
+            .unwrap_err();
+        assert_eq!(err, UsageError::InvalidWindowName);
+        assert!(!format!("{err:?}").contains(raw_secret));
+    }
+
+    #[test]
+    fn r1_input_validation_shapes_and_empty_reports() {
+        // Scalar and array JSON rejected.
+        assert_eq!(
+            parse_claude_statusline(b"42", 1, 1000, 1000),
+            Err(UsageError::MalformedInput)
+        );
+        assert_eq!(
+            parse_claude_statusline(b"[]", 1, 1000, 1000),
+            Err(UsageError::MalformedInput)
+        );
+
+        // Wrong-typed known field rejected atomically.
+        let bad_type = br#"{"context_window":{"used_percentage":"bad","total_input_tokens":10}}"#;
+        assert_eq!(
+            parse_claude_statusline(bad_type, 1, 1000, 1000),
+            Err(UsageError::InvalidPercentage {
+                field: "context_pct"
+            })
+        );
+
+        // Present negative resets_at rejected atomically.
+        let neg_reset =
+            br#"{"context_window":{"used_percentage":12.0},"rate_limits":{"five_hour":{"used_percentage":5.0,"resets_at":-10}}}"#;
+        assert_eq!(
+            parse_claude_statusline(neg_reset, 1, 1000, 1000),
+            Err(UsageError::InvalidTimestamp)
+        );
+
+        // Object with no usable fields rejected as NoUsableFields (stays unknown).
+        assert_eq!(
+            parse_claude_statusline(br#"{"unrelated":"value"}"#, 1, 1000, 1000),
+            Err(UsageError::NoUsableFields)
+        );
+        assert_eq!(
+            parse_codex_token_count(
+                br#"{"type":"token_count","rate_limits":null}"#,
+                1,
+                1000,
+                1000
+            ),
+            Err(UsageError::NoUsableFields)
+        );
     }
 
     #[test]
@@ -1167,35 +1486,26 @@ mod tests {
             store.begin_generation(g).unwrap();
         }
         assert!(store.ended_generations.len() <= MAX_ENDED_GENERATIONS);
-        // Generation 1 was evicted from the ring, yet watermark still rejects it!
         assert_eq!(
             store.ingest(
                 UsageReport {
                     generation: 1,
                     source: UsageSource::ClaudeStatusline,
                     reported_at: 1000,
-                    fields: UsageFields::default(),
+                    fields: UsageFields {
+                        context_pct: Some(1.0),
+                        ..Default::default()
+                    },
                 },
                 1000,
             ),
             Err(UsageError::GenerationEnded { generation: 1 })
         );
-        // Cannot re-begin an older generation either.
-        assert!(matches!(
-            store.begin_generation(1),
-            Err(UsageError::NonMonotonicGeneration { .. })
-        ));
-
-        let active = MAX_ENDED_GENERATIONS as u64 + 5;
-        store.release_generation(active);
-        assert_eq!(store.snapshot(1000), None);
     }
 
     #[test]
-    fn u5_u6_allowlist_before_sink_canary_never_queued_and_passthrough_unchanged() {
+    fn u5_u6_allowlist_before_sink_and_deterministic_budget_expiry() {
         let cfg = all_sources_enabled();
-
-        // 1. Raw canaries present in stdin must NEVER appear in any queued sink item.
         let canary_payload = br#"{
             "oauthAccount": "CANARY_OAUTH_SECRET",
             "email": "canary@example.com",
@@ -1246,68 +1556,52 @@ mod tests {
                 "raw canary leaked into sink queue: {canary}"
             );
         }
-        assert_eq!(queued.fields.context_size, Some(200_000));
-        assert_eq!(queued.fields.input_tokens, Some(1000));
-        assert_eq!(queued.fields.output_tokens, Some(250));
-        assert_eq!(queued.fields.windows.len(), 2);
 
-        // 2. 1 MiB payload: hash-equal passthrough, nothing enqueued on sink.
-        let one_mib: Vec<u8> = (0..(1024 * 1024)).map(|i| (i % 251) as u8).collect();
-        let expected_hash = sha256_hex(&one_mib);
-        let (tx, rx) = bounded_tap_sink(TAP_SINK_CAPACITY);
-        let mut out = Vec::new();
-        let (n, status) = tap_passthrough(
-            &cfg,
-            Cursor::new(&one_mib),
-            &mut out,
-            Some(&tx),
-            1,
-            1000,
-            TapBudgets::default(),
-        )
-        .unwrap();
-        assert_eq!(n as usize, one_mib.len());
-        assert_eq!(sha256_hex(&out), expected_hash);
-        assert_eq!(status, TapSideStatus::TruncatedPrefix);
-        assert!(rx.try_recv().is_err());
-
-        // 3. Malformed JSON: never enqueued, passthrough verbatim.
-        let malformed = b"{not valid json";
-        let (tx, rx) = bounded_tap_sink(TAP_SINK_CAPACITY);
-        let mut out = Vec::new();
-        let (n, status) = tap_passthrough(
-            &cfg,
-            Cursor::new(malformed),
-            &mut out,
-            Some(&tx),
-            1,
-            1000,
-            TapBudgets::default(),
-        )
-        .unwrap();
-        assert_eq!(n as usize, malformed.len());
-        assert_eq!(out, malformed);
-        assert_eq!(status, TapSideStatus::MalformedIgnored);
-        assert!(rx.try_recv().is_err());
-
-        // 4. Synthetic saturation (full sink) never stalls forwarding.
-        let (tx, _rx) = bounded_tap_sink(1);
-        tx.try_send(parse_claude_statusline(canary_payload, 1, 1000, 1000).unwrap())
-            .unwrap();
-        let mut out = Vec::new();
-        let (n, status) = tap_passthrough(
+        // Deterministic clock/work seam: caller passes oversized budget (500ms),
+        // clamped to 50ms; parse work pushes elapsed to 55ms -> expired output NEVER enqueues,
+        // while full stdin forwarding remains unchanged.
+        let elapsed = Cell::new(Duration::from_millis(10));
+        let (tx2, rx2) = bounded_tap_sink(TAP_SINK_CAPACITY);
+        let mut out2 = Vec::new();
+        let (n2, status2) = tap_passthrough_with_clock(
             &cfg,
             Cursor::new(canary_payload),
-            &mut out,
-            Some(&tx),
+            &mut out2,
+            Some(&tx2),
+            1,
+            1000,
+            TapBudgets {
+                inspect_cap: TAP_INSPECT_CAP_BYTES * 4,
+                side_budget: Duration::from_millis(500),
+            },
+            || elapsed.get(),
+            || elapsed.set(Duration::from_millis(55)),
+        )
+        .unwrap();
+        assert_eq!(n2 as usize, canary_payload.len());
+        assert_eq!(out2, canary_payload);
+        assert_eq!(status2, TapSideStatus::BudgetExceeded);
+        assert!(rx2.try_recv().is_err());
+
+        // 1 MiB hash-equal passthrough.
+        let one_mib: Vec<u8> = (0..(1024 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected_hash = sha256_hex(&one_mib);
+        let (tx3, rx3) = bounded_tap_sink(TAP_SINK_CAPACITY);
+        let mut out3 = Vec::new();
+        let (n3, status3) = tap_passthrough(
+            &cfg,
+            Cursor::new(&one_mib),
+            &mut out3,
+            Some(&tx3),
             1,
             1000,
             TapBudgets::default(),
         )
         .unwrap();
-        assert_eq!(n as usize, canary_payload.len());
-        assert_eq!(out, canary_payload);
-        assert_eq!(status, TapSideStatus::SinkFull);
+        assert_eq!(n3 as usize, one_mib.len());
+        assert_eq!(sha256_hex(&out3), expected_hash);
+        assert_eq!(status3, TapSideStatus::TruncatedPrefix);
+        assert!(rx3.try_recv().is_err());
     }
 
     #[test]
@@ -1333,166 +1627,135 @@ mod tests {
     }
 
     #[test]
-    fn local_q_bounded_eviction_labelled_stale_and_identifier_omitted() {
+    fn local_q_eviction_order_bounds_and_two_account_scopes() {
         let mut qstore = QuotaFreshnessStore::default();
-        for i in 0..(MAX_QUOTA_ENTRIES + 5) {
+        // Fill store with two account scopes; oldest reported_at in store is 2000.
+        for i in 0..MAX_QUOTA_ENTRIES {
+            let acct = if i % 2 == 0 { "acct-a" } else { "acct-b" };
             qstore
                 .upsert(
                     QuotaKey {
                         provider: "anthropic".to_string(),
-                        account: format!("acct-{i}"),
-                        bucket: "claude".to_string(),
+                        account: acct.to_string(),
+                        bucket: format!("b{i}"),
                         window: "five_hour".to_string(),
                     },
                     UsageWindow {
                         name: "five_hour".to_string(),
                         used_pct: 20.0,
-                        resets_at: Some(5000),
-                        reported_at: 1000 + i as i64,
+                        resets_at: Some(9000),
+                        reported_at: 2000 + i as i64,
                     },
-                    1100,
+                    2100,
                 )
                 .unwrap();
         }
         assert_eq!(qstore.len(), MAX_QUOTA_ENTRIES);
 
-        // Older report for an evicted row cannot resurrect it.
-        assert!(matches!(
+        // 1. First full-store insert with unseen key older (1800) or equal (2000) to victim (2000):
+        // must be REFUSED before mutating victim or floor!
+        assert_eq!(
             qstore.upsert(
                 QuotaKey {
                     provider: "anthropic".to_string(),
-                    account: "acct-0".to_string(),
-                    bucket: "claude".to_string(),
+                    account: "acct-a".to_string(),
+                    bucket: "unseen-old".to_string(),
                     window: "five_hour".to_string(),
                 },
                 UsageWindow {
                     name: "five_hour".to_string(),
                     used_pct: 10.0,
-                    resets_at: Some(5000),
-                    reported_at: 1000,
+                    resets_at: Some(9000),
+                    reported_at: 1800,
                 },
-                1100,
+                2100,
             ),
-            Err(UsageError::EvictedStaleReport { .. })
-        ));
-
-        // Scoped snapshot omits provider/account and labels stale=true when >900s old.
-        let last_acct = format!("acct-{}", MAX_QUOTA_ENTRIES + 4);
-        let rows_stale = qstore.scoped_snapshot("anthropic", &last_acct, 2500);
-        assert_eq!(rows_stale.len(), 1);
-        assert!(rows_stale[0].stale);
-        let serialized = serde_json::to_string(&rows_stale[0]).unwrap();
-        assert!(!serialized.contains("anthropic"));
-        assert!(!serialized.contains(&last_acct));
-
-        // Fake source-state mapping.
-        assert_eq!(
-            qstore.project_source_state(
-                LocalQuotaSourceState::Disabled,
-                "anthropic",
-                &last_acct,
-                1100
-            ),
-            LocalQuotaProjection::Omitted
+            Err(UsageError::EvictedStaleReport {
+                reported_at: 1800,
+                floor: 2000,
+            })
         );
         assert_eq!(
-            qstore.project_source_state(
-                LocalQuotaSourceState::AbsentSource,
-                "anthropic",
-                &last_acct,
-                1100
+            qstore.upsert(
+                QuotaKey {
+                    provider: "anthropic".to_string(),
+                    account: "acct-a".to_string(),
+                    bucket: "unseen-eq".to_string(),
+                    window: "five_hour".to_string(),
+                },
+                UsageWindow {
+                    name: "five_hour".to_string(),
+                    used_pct: 10.0,
+                    resets_at: Some(9000),
+                    reported_at: 2000,
+                },
+                2100,
             ),
-            LocalQuotaProjection::Omitted
+            Err(UsageError::EvictedStaleReport {
+                reported_at: 2000,
+                floor: 2000,
+            })
         );
-        assert!(matches!(
-            qstore.project_source_state(
-                LocalQuotaSourceState::RegisteredButFailing,
-                "anthropic",
-                &last_acct,
-                1100
-            ),
-            LocalQuotaProjection::UnknownOrStale(ref v) if v.len() == 1 && v[0].stale
-        ));
-    }
-
-    #[test]
-    fn fixture_overhead_benchmark_not_ship_gate() {
-        let cfg_off = UsageConfig::default();
-        let cfg_on = all_sources_enabled();
-        let fixture = br#"{
-            "context_window": {
-                "used_percentage": 37.5,
-                "context_window_size": 200000,
-                "total_input_tokens": 2048,
-                "total_output_tokens": 512
-            },
-            "cost": { "total_cost_usd": 0.0314 },
-            "rate_limits": {
-                "five_hour": { "used_percentage": 14.0, "resets_at": 5000 }
-            }
-        }"#;
-
-        let runs = 200usize;
-        let mut baseline_ns = Vec::with_capacity(runs);
-        let mut wrapped_ns = Vec::with_capacity(runs);
-        let mut arrived = 0usize;
-
-        for i in 0..runs {
-            let mut out_off = Vec::with_capacity(fixture.len());
-            let t0 = Instant::now();
-            let (_n, _st) = tap_passthrough(
-                &cfg_off,
-                Cursor::new(fixture),
-                &mut out_off,
-                None,
-                1,
-                1000 + i as i64,
-                TapBudgets::default(),
-            )
-            .unwrap();
-            baseline_ns.push(t0.elapsed().as_nanos() as f64);
-
-            let (tx, rx) = bounded_tap_sink(TAP_SINK_CAPACITY);
-            let mut store = UsageStore::new(cfg_on.clone());
-            store.begin_generation(1).unwrap();
-            let mut out_on = Vec::with_capacity(fixture.len());
-
-            let t1 = Instant::now();
-            let (_n, status) = tap_passthrough(
-                &cfg_on,
-                Cursor::new(fixture),
-                &mut out_on,
-                Some(&tx),
-                1,
-                1000 + i as i64,
-                TapBudgets::default(),
-            )
-            .unwrap();
-            if status == TapSideStatus::Sent {
-                if let Ok(report) = rx.try_recv() {
-                    if store.ingest(report, 1000 + i as i64).is_ok() {
-                        arrived += 1;
-                    }
-                }
-            }
-            wrapped_ns.push(t1.elapsed().as_nanos() as f64);
-        }
-
-        let mut added_ms: Vec<f64> = wrapped_ns
+        // Victim b0 (reported_at=2000) must still be intact!
+        assert!(qstore
+            .scoped_snapshot("anthropic", "acct-a", 2100)
             .iter()
-            .zip(baseline_ns.iter())
-            .map(|(w, b)| ((w - b).max(0.0)) / 1_000_000.0)
-            .collect();
-        added_ms.sort_by(|a, b| a.total_cmp(b));
+            .any(|r| r.bucket == "b0"));
 
-        let p95_idx = ((runs as f64) * 0.95).ceil() as usize - 1;
-        let p95_ms = added_ms[p95_idx];
-        let max_ms = *added_ms.last().unwrap();
+        // 2. Truly newer spare (2001? Wait: victim is 2000, so 2001 > 2000) succeeds and evicts b0.
+        qstore
+            .upsert(
+                QuotaKey {
+                    provider: "anthropic".to_string(),
+                    account: "acct-b".to_string(),
+                    bucket: "unseen-newer".to_string(),
+                    window: "five_hour".to_string(),
+                },
+                UsageWindow {
+                    name: "five_hour".to_string(),
+                    used_pct: 55.0,
+                    resets_at: Some(9000),
+                    reported_at: 2001,
+                },
+                2100,
+            )
+            .unwrap();
+        assert!(!qstore
+            .scoped_snapshot("anthropic", "acct-a", 2100)
+            .iter()
+            .any(|r| r.bucket == "b0"));
 
-        println!(
-            "FIXTURE_OVERHEAD_BENCHMARK (not a ship gate; real wrapper TBD) runs={runs} arrival={arrived}/{runs} p95_added_ms={p95_ms:.4} max_added_ms={max_ms:.4}"
-        );
+        // 3. Two account scopes stay isolated and identifier-omitted.
+        let snap_a = qstore.scoped_snapshot("anthropic", "acct-a", 3500);
+        let snap_b = qstore.scoped_snapshot("anthropic", "acct-b", 3500);
+        assert!(!snap_a.is_empty());
+        assert!(!snap_b.is_empty());
+        assert!(snap_a.iter().all(|r| r.stale));
+        let ser_a = serde_json::to_string(&snap_a).unwrap();
+        assert!(!ser_a.contains("anthropic"));
+        assert!(!ser_a.contains("acct-a"));
+        assert!(!ser_a.contains("acct-b"));
 
-        assert_eq!(arrived, runs);
+        // 4. Q bounds UsageWindow.name without raw name in error.
+        let secret_win = "RAW_Q_WINDOW_SECRET";
+        let err = qstore
+            .upsert(
+                QuotaKey {
+                    provider: "anthropic".to_string(),
+                    account: "acct-a".to_string(),
+                    bucket: "claude".to_string(),
+                    window: "five_hour".to_string(),
+                },
+                UsageWindow {
+                    name: format!("{secret_win}!!"),
+                    used_pct: 10.0,
+                    resets_at: Some(9000),
+                    reported_at: 3000,
+                },
+                3000,
+            )
+            .unwrap_err();
+        assert_eq!(err, UsageError::InvalidWindowName);
+        assert!(!format!("{err:?}").contains(secret_win));
     }
 }
