@@ -817,7 +817,21 @@ impl SupervisorController {
         }
         #[cfg(test)]
         let startup_wait = std::time::Instant::now();
-        let hello: SupervisorHello = match read_frame::<SupervisorHello>(&group.startup) {
+        #[cfg(test)]
+        let startup = if self
+            .config
+            .fixture
+            .as_ref()
+            .is_some_and(|fixture| fixture.acp_configuration.is_some())
+        {
+            // Fake ACP bootstrap must reach the verified hello before a fault oracle can run.
+            read_frame_until(&group.startup, startup_wait + Duration::from_secs(15))
+        } else {
+            read_frame(&group.startup)
+        };
+        #[cfg(not(test))]
+        let startup = read_frame(&group.startup);
+        let hello: SupervisorHello = match startup {
             Ok(hello)
                 if hello.identity == lease.identity
                     && hello.diagnostic_pid == group.child.id()
