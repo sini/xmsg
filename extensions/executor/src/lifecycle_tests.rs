@@ -2561,3 +2561,173 @@ fn revoking_only_dispatcher_refuses_a_second_current_callers_queued_send() {
     );
     assert_eq!(state(&f, id), "queued");
 }
+
+#[test]
+fn crash_after_nth_frame_keeps_charge() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::fd::{AsRawFd, RawFd};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::{Duration, Instant};
+
+    const CHILD_SOCKET: &str = "XMSG_SYNTHETIC_TURN_CRASH_SOCKET";
+    if let Some(socket) = std::env::var_os(CHILD_SOCKET) {
+        struct CrashSink {
+            socket: UnixStream,
+            armed: bool,
+        }
+        impl AsRawFd for CrashSink {
+            fn as_raw_fd(&self) -> RawFd {
+                self.socket.as_raw_fd()
+            }
+        }
+        impl Write for CrashSink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let written = self.socket.write(bytes)?;
+                if self.armed && bytes[..written].contains(&b'\n') {
+                    loop {
+                        std::thread::park();
+                    }
+                }
+                Ok(written)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.socket.flush()
+            }
+        }
+        let socket = std::path::PathBuf::from(socket);
+        let parent = socket.parent().unwrap();
+        let mut f = fixture_with_turn_budget_in(false, i64::MAX, Some(2), Some(parent));
+        let mut sink = CrashSink {
+            socket: UnixStream::connect(&socket).unwrap(),
+            armed: false,
+        };
+        let journal_path = f.configuration.paths.journal.clone();
+        writeln!(sink.socket, "{}", journal_path.display()).unwrap();
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .queue_native(1, &|| Ok(101))
+            .unwrap();
+
+        // Decode only the driver request ID locally. The independent sink
+        // receives the actual serialized frame directly from the writer.
+        let open_until = Instant::now() + Duration::from_secs(2);
+        let mut journal = f.service.journal.lock().unwrap();
+        let mut writer = crate::supervisor::DeadlineIo::new(&mut sink, open_until).unwrap();
+        assert!(journal
+            .submit_native(1, &mut f.driver, EPOCH, &|| Ok(102), &mut writer)
+            .unwrap());
+        drop(writer);
+        let rpc: String = journal
+            .db
+            .query_row(
+                "SELECT rpc_id FROM native_operations WHERE admission_id=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(journal);
+        finish_prompt(&mut f, serde_json::from_str(&rpc).unwrap());
+
+        let later = queue(&f);
+        sink.armed = true;
+        let mut writer =
+            crate::supervisor::DeadlineIo::new(&mut sink, Instant::now() + Duration::from_secs(2))
+                .unwrap();
+        let _ = f.service.journal.lock().unwrap().submit_native(
+            later,
+            &mut f.driver,
+            EPOCH,
+            &|| Ok(102),
+            &mut writer,
+        );
+        panic!("crash barrier did not hold after the Nth physical write");
+    }
+
+    struct OwnedFixtureChild(std::process::Child);
+    impl Drop for OwnedFixtureChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let parent = tempfile::tempdir().unwrap();
+    let socket = parent.path().join("sink");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut child = OwnedFixtureChild(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "lifecycle::tests::crash_after_nth_frame_keeps_charge",
+            ])
+            .env(CHILD_SOCKET, &socket)
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                assert!(child.0.try_wait().unwrap().is_none());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => panic!("fake sink accept: {err}"),
+        }
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut path = String::new();
+    assert!(reader.read_line(&mut path).unwrap() > 0);
+    let journal_path = std::path::Path::new(path.trim_end());
+    assert!(journal_path.starts_with(parent.path()));
+    for number in 1..=2 {
+        let mut line = String::new();
+        assert!(
+            reader.read_line(&mut line).unwrap() > 0,
+            "missing physical frame {number}"
+        );
+        let Frame::Request(frame) = serde_json::from_str::<Frame>(&line).unwrap() else {
+            panic!("expected prompt")
+        };
+        assert_eq!(frame.method, "session/prompt");
+    }
+    child.0.kill().unwrap();
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(child.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+    let mut trailing = String::new();
+    assert_eq!(reader.read_line(&mut trailing).unwrap(), 0);
+    let mut reopened = Journal::open_existing(journal_path).unwrap();
+    let native = binding(&reopened.db, "session-1", 1).unwrap();
+    let counter = |db: &rusqlite::Connection| -> (i64, String) {
+        db.query_row(
+            "SELECT n.turn_sequence,o.state FROM native_bindings n JOIN native_operations o
+             USING (session_id,generation) WHERE n.session_id='session-1' AND n.generation=1 AND o.admission_id=2",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap()
+    };
+    assert_eq!(
+        counter(&reopened.db),
+        (2, "submitting".into()),
+        "N's frame did not retain its durable charge"
+    );
+    // Row-level observation-path check. It does not claim that the killed
+    // runtime can reattach, and no driver is reconstructed or sent a frame.
+    let cursor = reopened.execution("session-1", 1).unwrap().unwrap().cursor;
+    reopened
+        .mark_running(&native.identity, child.0.id(), cursor, 103)
+        .unwrap();
+    assert_eq!(
+        counter(&reopened.db),
+        (2, "submitting".into()),
+        "observation reset the charged sequence"
+    );
+}
