@@ -7,9 +7,11 @@ import Status from '../../../components/Status.astro';
 
 <Status id="teams.local-parity" />
 
-Teams is an optional, default-off executor extension for a Claude parent with
-independent Codex and Antigravity teammates on one host. Ordinary xmsg recipients
-work without an executor or a prescribed workflow.
+Teams is an optional, default-off executor extension where the parent may be any
+harness or model qualified as a caller (with its executor adapter). The first
+pilot qualifies a Claude parent with independent Codex and Antigravity teammates
+on one host; other parent harnesses are planned until qualified. Ordinary xmsg
+recipients work without an executor or a prescribed workflow.
 
 The [executor mechanism](/reference/executor-contracts/) now includes an optional
 broker/supervisor entrypoint, ACP mappings, journal-backed lifecycle controls and
