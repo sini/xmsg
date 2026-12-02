@@ -306,6 +306,8 @@ jobs:
         run: |
           sw_vers
           uname -a
+      - name: Prebuild native library tests
+        run: cargo test --locked --lib --no-run
       - name: Darwin attribution source controls
         run: |
           python3 - <<'PYTHON'
