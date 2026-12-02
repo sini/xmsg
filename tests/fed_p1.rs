@@ -4436,8 +4436,25 @@ struct RoutedTrio {
     leaf: TestNode,
     origin_node: String,
     leaf_node: String,
+    /// A leaf of the hub that is not routed.
+    other_node: String,
     pull: tokio::task::JoinHandle<()>,
 }
+
+/// Each side's grant: the leaf's and the origin's entry for the hub, and their routes.
+struct TrioGrants<'a> {
+    leaf_hub_allow: &'a [&'a str],
+    leaf_principals: &'a [&'a str],
+    origin_hub_allow: &'a [&'a str],
+    origin_route_allow: &'a [&'a str],
+}
+
+const TRIO: TrioGrants<'static> = TrioGrants {
+    leaf_hub_allow: &["send", "reply"],
+    leaf_principals: &[],
+    origin_hub_allow: &["send", "reply"],
+    origin_route_allow: &["send", "reply"],
+};
 
 impl Drop for RoutedTrio {
     fn drop(&mut self) {
@@ -4479,9 +4496,17 @@ fn route_to(via: &str, members: &[&str]) -> Route {
 /// `route-origin` (a node) and `route-leaf` (a leaf that pulls from its hub) are routed
 /// members of `route-hub`. Neither is the other's peer; the hub grants neither `forward`,
 /// and neither grants the hub `relayed` unless `leaf_hub_allow` says so.
-async fn routed_trio(leaf_hub_allow: &[&str], leaf_principals: &[&str]) -> RoutedTrio {
+async fn routed_trio(grants: TrioGrants<'_>) -> RoutedTrio {
+    let TrioGrants {
+        leaf_hub_allow,
+        leaf_principals,
+        origin_hub_allow,
+        origin_route_allow,
+    } = grants;
     let (origin_cert, origin_key, origin_pin) =
         generate_self_signed_ed25519("route-origin").unwrap();
+    let (_, _, other_pin) = generate_self_signed_ed25519("route-other").unwrap();
+    let other_node = xmsg::node::node_name_from_pin(&other_pin).unwrap();
     let (hub_cert, hub_key, hub_pin) = generate_self_signed_ed25519("route-hub").unwrap();
     let (leaf_cert, leaf_key, leaf_pin) = generate_self_signed_ed25519("route-leaf").unwrap();
     let origin_node = xmsg::node::node_name_from_pin(&origin_pin).unwrap();
@@ -4493,9 +4518,12 @@ async fn routed_trio(leaf_hub_allow: &[&str], leaf_principals: &[&str]) -> Route
 
     let mut leaf_entry = route_peer("route-leaf", &leaf_pin, String::new(), &["send", "reply"]);
     leaf_entry.leaf = true;
+    let mut other_entry = route_peer("route-other", &other_pin, String::new(), &["send"]);
+    other_entry.leaf = true;
     let mut hub_map = route_map(vec![
         route_peer("route-origin", &origin_pin, origin_addr, &["send", "reply"]),
         leaf_entry,
+        other_entry,
     ]);
     hub_map.routed = ["route-origin", "route-leaf"].map(String::from).into();
     // The hub stamps its own name as forwarder; recipients compare it with the name they
@@ -4515,9 +4543,11 @@ async fn routed_trio(leaf_hub_allow: &[&str], leaf_principals: &[&str]) -> Route
         "route-hub",
         &hub_pin,
         hub_addr.clone(),
-        &["send", "reply"],
+        origin_hub_allow,
     )]);
-    origin_map.route = Some(route_to("route-hub", &[&leaf_node, "ghostnode"]));
+    let mut origin_route = route_to("route-hub", &[&leaf_node, "ghostnode", &other_node]);
+    origin_route.allow = origin_route_allow.iter().map(|op| op.to_string()).collect();
+    origin_map.route = Some(origin_route);
     let origin = create_test_node_with_map(
         "route-origin",
         ROUTE_ORIGIN_SESSION,
@@ -4553,6 +4583,7 @@ async fn routed_trio(leaf_hub_allow: &[&str], leaf_principals: &[&str]) -> Route
         leaf,
         origin_node,
         leaf_node,
+        other_node,
         pull,
     }
 }
@@ -4592,7 +4623,7 @@ fn mailbox_rows(node: &TestNode, peer: &str) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_routed_node_to_leaf_reply_and_leaf_to_node() {
-    let trio = routed_trio(&["send", "reply"], &[]).await;
+    let trio = routed_trio(TRIO).await;
 
     // Node -> hub -> leaf: the hub queues for the leaf and the sender sees `queued`.
     let sent = agent_request(
@@ -4709,7 +4740,12 @@ async fn test_routed_node_to_leaf_reply_and_leaf_to_node() {
 async fn test_routed_sender_outside_grant_denied_even_with_relayed() {
     // The leaf grants its hub the legacy `relayed` right, but its route admits only
     // another principal: the original sender is refused, and told so.
-    let trio = routed_trio(&["send", "reply", "relayed"], &["someone-else"]).await;
+    let trio = routed_trio(TrioGrants {
+        leaf_hub_allow: &["send", "reply", "relayed"],
+        leaf_principals: &["someone-else"],
+        ..TRIO
+    })
+    .await;
     let sent = agent_request(
         &trio.origin,
         serde_json::json!({
@@ -4739,7 +4775,7 @@ async fn test_routed_sender_outside_grant_denied_even_with_relayed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_routed_unknown_nodes() {
-    let trio = routed_trio(&["send", "reply"], &[]).await;
+    let trio = routed_trio(TRIO).await;
     // Not a route member: unknown here, nothing leaves this node.
     let local = agent_request(
         &trio.origin,
@@ -4760,4 +4796,105 @@ async fn test_routed_unknown_nodes() {
     assert_ne!(remote["status"], "ok", "{remote}");
     assert!(remote.to_string().contains("ghostnode"), "{remote}");
     assert_eq!(mailbox_rows(&trio.hub, "route-leaf"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_routed_reply_needs_route_reply_grant_not_hubs() {
+    // The origin's route admits sends only; its hub entry grants `reply`. The leaf's reply
+    // to a routed send is refused: the relay's own grant never admits routed traffic.
+    let trio = routed_trio(TrioGrants {
+        origin_route_allow: &["send"],
+        ..TRIO
+    })
+    .await;
+    let sent = agent_request(
+        &trio.origin,
+        serde_json::json!({
+            "action": "send",
+            "to": format!("{ROUTE_LEAF_SESSION}@{}", trio.leaf_node),
+            "text": "routed question",
+        }),
+    )
+    .await;
+    assert_eq!(sent["outcome"], "queued", "{sent}");
+    let id = sent["message_id"].as_str().unwrap().to_string();
+    inbox_with(&trio.leaf, "routed question")
+        .await
+        .expect("routed message delivered on the leaf");
+    // The hub relays the reply synchronously, so the origin has decided once this returns.
+    let _ = agent_request(
+        &trio.leaf,
+        serde_json::json!({"action": "reply", "message_id": id, "text": "routed answer"}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !trio
+            .origin
+            .inbox_rx
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.contains("routed answer")),
+        "a routed reply the route does not allow must not be pushed"
+    );
+    let record: Value = reqwest::get(format!("http://{}/v1/messages/{id}", trio.origin.http_addr))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(record["replies"], serde_json::json!([]), "{record}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_routed_push_refused_by_node_route_even_with_relayed() {
+    // The node grants its hub `relayed`, but its route admits no routed send: the leaf's
+    // routed message pushed to it is refused and nothing is delivered.
+    let trio = routed_trio(TrioGrants {
+        origin_hub_allow: &["send", "reply", "relayed"],
+        origin_route_allow: &["reply"],
+        ..TRIO
+    })
+    .await;
+    let sent = agent_request(
+        &trio.leaf,
+        serde_json::json!({
+            "action": "send",
+            "to": format!("{ROUTE_ORIGIN_SESSION}@{}", trio.origin_node),
+            "text": "routed push secret",
+        }),
+    )
+    .await;
+    assert_ne!(sent["status"], "ok", "{sent}");
+    assert!(sent.to_string().contains("not allowed"), "{sent}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !trio
+            .origin
+            .inbox_rx
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.contains("routed push secret")),
+        "a routed push the node's route refuses must not be delivered"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_routed_sender_cannot_reach_non_routed_peer() {
+    // `route-other` is a leaf of the hub but not routed, and the origin has no `forward`:
+    // the hub refuses, and nothing is queued for it.
+    let trio = routed_trio(TRIO).await;
+    let sent = agent_request(
+        &trio.origin,
+        serde_json::json!({
+            "action": "send",
+            "to": format!("x@{}", trio.other_node),
+            "text": "not routed",
+        }),
+    )
+    .await;
+    assert_ne!(sent["status"], "ok", "{sent}");
+    assert_eq!(mailbox_rows(&trio.hub, "route-other"), 0, "{sent}");
 }

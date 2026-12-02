@@ -4506,12 +4506,51 @@ async fn fed_reply_handler(
         body_bytes: reply.text.len() as u64,
         attachment_bytes: reply.attachments.iter().map(|a| a.size as u64).sum(),
     };
-    fed_state.authorize_peer_op(
-        &peers,
-        &peer,
-        crate::pairing::auth::Operation::Reply,
-        &reply_res,
-    )?;
+
+    // 2. Authorization: in_reply_to MUST exist in outbound table (normal reply)
+    // OR in messages table with return_host == peer.name (sender follow-up, XU1 Gate 3).
+    let (outbound, orig_msg) = {
+        let db = fed_state
+            .db
+            .lock()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let out = storage::get_outbound(&db, &reply.in_reply_to)
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let msg = storage::get_message(&db, &reply.in_reply_to)
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        (out, msg)
+    };
+
+    // A reply our designated hub relays for a routed send comes from that send's
+    // destination, which the hub authenticated; it is attested and shown as that node.
+    let routed_node = outbound
+        .as_ref()
+        .filter(|o| o.peer == peer.name)
+        .and_then(|o| split_peer_ref(&o.target_ref))
+        .map(|(_, node)| node.to_string())
+        .filter(|node| peers.route_for(node) == Some(peer.name.as_str()));
+    // A routed reply is admitted by the route's grant for its original sender, never by
+    // the relaying hub's own `reply` grant.
+    match &routed_node {
+        Some(node) => {
+            let cfg = peers
+                .routed_policy(&peer.name, node)
+                .ok_or_else(|| AppError::OpDenied("routed reply not allowed".to_string()))?;
+            fed_state.authorize_peer_config_op(
+                &peers,
+                &peer.name,
+                &cfg,
+                crate::pairing::auth::Operation::Reply,
+                &reply_res,
+            )?;
+        }
+        None => fed_state.authorize_peer_op(
+            &peers,
+            &peer,
+            crate::pairing::auth::Operation::Reply,
+            &reply_res,
+        )?,
+    }
 
     check_received_refs(&fed_state, &reply.id, &reply.attachments)?;
 
@@ -4552,28 +4591,6 @@ async fn fed_reply_handler(
         }
     }
 
-    // 2. Authorization: in_reply_to MUST exist in outbound table (normal reply)
-    // OR in messages table with return_host == peer.name (sender follow-up, XU1 Gate 3).
-    let (outbound, orig_msg) = {
-        let db = fed_state
-            .db
-            .lock()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        let out = storage::get_outbound(&db, &reply.in_reply_to)
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        let msg = storage::get_message(&db, &reply.in_reply_to)
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        (out, msg)
-    };
-
-    // A reply our designated hub relays for a routed send comes from that send's
-    // destination, which the hub authenticated; it is attested and shown as that node.
-    let routed_node = outbound
-        .as_ref()
-        .filter(|o| o.peer == peer.name)
-        .and_then(|o| split_peer_ref(&o.target_ref))
-        .map(|(_, node)| node.to_string())
-        .filter(|node| peers.route_for(node) == Some(peer.name.as_str()));
     let replier = match &routed_node {
         Some(node) => storage::Origin {
             node: node.clone(),

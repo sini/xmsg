@@ -351,14 +351,28 @@ declaration renders both sides for every member.
   healthy: the sender's `send` right and revocation, the body size limit, the per-peer and
   per-sender rate limit, the destination mailbox's row and byte limits, a single hop (an
   already-forwarded message is never forwarded again), and that the destination is a known
-  `routed` entry. An unknown destination is refused as an unknown node.
+  `routed` entry. An unknown destination is refused as an unknown node. The hub's own `targets`
+  for the destination entry also apply; that filters the address (the typed target), never the
+  content.
 - **The recipient authorizes the original sender.** A routed message is admitted only when its
   hub is the entry carrying `route`, and its attested origin node is one of `route.members`.
-  `route.allow`, `route.principals` and `route.targets` then apply to the original sender, exactly
-  as an entry's `allow`, `principals` and `targets` apply to a direct one. Members are canonical
-  names derived from enrolled identities and match exactly; there is no prefix match. Neither
-  the hub's own grant nor `relayed` admits a member's routed message. A leaf that refuses one ACKs
-  it and returns a `denied` reply, which the hub relays to the sender.
+  `route.allow`, `route.principals` and `route.targets` then apply to the original sender, as an
+  entry's `allow`, `principals` and `targets` apply to a direct one: `send` admits routed
+  messages and `reply` admits routed replies. Members are canonical names derived from enrolled
+  identities and match exactly; there is no prefix match. Neither the hub's own grant nor
+  `relayed` admits a member's routed message or reply. A leaf that refuses one ACKs it and
+  returns a `denied` reply, which the hub relays to the sender.
+- **`targets` on push and pull.** A node (pushed to) checks `route.targets` against the session or
+  service the target resolves to, and against the typed target when it does not resolve. A leaf
+  (pulling) checks only the typed target, exactly, before it resolves it. A target that resolves
+  to an allowed one but is typed differently is thus refused on a leaf; the difference fails
+  closed.
+- **What the recipient trusts.** The recipient authenticates the hub over mTLS and trusts the
+  hub's attestation of the original sender's node, which the hub took from that sender's mTLS
+  identity. There is no end-to-end origin signature: the recipient has no proof of its own that
+  the sender is who the hub says. A `deny` entry naming the original sender's certificate or URI
+  is not evaluated for routed traffic, because the recipient never sees that certificate; deny
+  it at the hub, or drop it from `route.members`.
 - **Outcomes and retries.** A send to a leaf returns `queued` once the hub's mailbox holds it, and
   a send to a node returns the node's outcome. A retry with the same message ID is answered from
   the hub's record of that sender's send and is not queued again. The same ID from a different
@@ -366,6 +380,13 @@ declaration renders both sides for every member.
 - **Replies** follow the existing forwarded-message records back through the hub to the original
   sender. On the sender's node, a reply to a routed send is attributed to the destination node.
 - **Not routed:** `list` and observation still reach direct peers only.
+
+<Aside type="caution" title="Rollout order">
+A binary without routing refuses a peers file that carries `route` or `routed` as an unknown
+field: at startup it fails, and on reload it keeps the previous policy. Before you declare
+`routes`, deploy the binary on the hub and on every member. To roll back, remove `routes` and
+redeploy the configuration before you revert to a binary that rejects `route` and `routed`.
+</Aside>
 
 <Aside type="caution" title="What a relay sees">
 Routing is protected hop by hop with mTLS. The hub terminates TLS, so today it can read the

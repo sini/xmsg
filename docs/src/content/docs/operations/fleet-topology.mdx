@@ -60,6 +60,10 @@ fleet route; narrow it by member list (node), `principals` (service or instance)
 [transparent routing](/concepts/federation/#transparent-routing-through-a-hub) for what the hub
 checks, what each recipient checks, and what a relay can read.
 
+Before you declare `routes`, deploy the routing-capable binary on the hub and on every member:
+an older binary refuses a peers file carrying `route` or `routed`. To roll back, remove `routes`
+and redeploy before you revert to such a binary.
+
 ## Renderers
 
 Every renderer runs `lib.fleet.check` first and throws if any check fails:
