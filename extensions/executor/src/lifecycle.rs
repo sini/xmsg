@@ -335,6 +335,22 @@ impl Journal {
                 return Err(ErrorCode::NotSupported);
             }
         };
+        let res = self.write_reserved_native(&submission, frame, clock, writer);
+        if res.is_err() {
+            driver.transport_lost();
+        }
+        res
+    }
+
+    pub(crate) fn write_reserved_native(
+        &mut self,
+        submission: &NativeSubmission,
+        frame: crate::framing::Frame,
+        clock: &dyn Fn() -> Result<i64, ErrorCode>,
+        writer: &mut crate::supervisor::DeadlineIo<'_, impl std::io::Write + std::os::fd::AsRawFd>,
+    ) -> Result<bool, ErrorCode> {
+        let id = submission.admission_id;
+        let epoch = &submission.binding.transport_epoch;
         let policy = self.runtime_policy.clone();
         let result = (|| {
             let tx = self
@@ -356,7 +372,7 @@ impl Journal {
                 &submission.binding.identity.session_id,
                 submission.binding.identity.generation,
             )?;
-            if current != submission.binding || current.transport_epoch != epoch {
+            if current != submission.binding || current.transport_epoch != *epoch {
                 return Err(ErrorCode::PendingMismatch);
             }
             let now = clock()?;
@@ -381,8 +397,7 @@ impl Journal {
             tx.commit().map_err(storage)
         })();
         if let Err(error) = result {
-            driver.transport_lost();
-            self.native_write_unknown(&submission)?;
+            self.native_write_unknown(submission)?;
             return Err(error);
         }
         Ok(true)

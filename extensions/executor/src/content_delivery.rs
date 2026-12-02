@@ -100,6 +100,29 @@ impl Journal {
         if driver.active_turn_id().is_some() || !driver.human_mode_observed() {
             return Ok(false);
         }
+        let Some((message_id, turn_id, command)) = self.reserve_content(native, clock)? else {
+            return Ok(false);
+        };
+        let frame = match driver.begin(command) {
+            Ok(frame) => frame,
+            Err(_) => {
+                self.db.execute("UPDATE native_content SET state='not_supported' WHERE session_id=?1 AND generation=?2 AND message_id=?3",params![native.identity.session_id,generation(native)?,message_id]).map_err(storage)?;
+                self.db.execute("UPDATE sessions SET active_turn=NULL,state='background' WHERE id=?1 AND generation=?2 AND active_turn=?3",params![native.identity.session_id,generation(native)?,turn_id]).map_err(storage)?;
+                return Err(ErrorCode::NotSupported);
+            }
+        };
+        let res = self.write_reserved_content(native, &message_id, &turn_id, frame, clock, writer);
+        if res.is_err() {
+            driver.transport_lost();
+        }
+        res
+    }
+
+    pub(crate) fn reserve_content(
+        &mut self,
+        native: &NativeBinding,
+        clock: &dyn Fn() -> Result<i64, ErrorCode>,
+    ) -> Result<Option<(String, String, Command)>, ErrorCode> {
         let policy = self.runtime_policy.clone();
         let tx = self
             .db
@@ -108,11 +131,11 @@ impl Journal {
         let (origin, _) = require_content(&tx, native, policy.as_deref(), None, clock)?;
         let brief_ended:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM native_operations WHERE admission_id=?1 AND state='turn_ended')",[origin],|r|r.get(0)).map_err(storage)?;
         if !brief_ended {
-            return Ok(false);
+            return Ok(None);
         }
         let next:Option<(String,String)>=tx.query_row("SELECT c.message_id,c.record FROM execution_content c WHERE c.session_id=?1 AND c.generation=?2 AND NOT EXISTS(SELECT 1 FROM native_content n WHERE n.session_id=c.session_id AND n.generation=c.generation AND n.message_id=c.message_id) ORDER BY c.rowid LIMIT 1",params![native.identity.session_id,generation(native)?],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(storage)?;
         let Some((message_id, raw)) = next else {
-            return Ok(false);
+            return Ok(None);
         };
         let content: ContentRecord = serde_json::from_str(&raw).map_err(storage)?;
         if content.message_id != message_id {
@@ -128,7 +151,7 @@ impl Journal {
                 },
                 clock()?,
             )?;
-            return Ok(false);
+            return Ok(None);
         };
         let turn_id = format!("content-{}-{sequence}", native.identity.generation);
         let command = Command::Prompt {
@@ -155,20 +178,25 @@ impl Journal {
         )
         .map_err(storage)?;
         tx.commit().map_err(storage)?;
-        let frame = match driver.begin(command) {
-            Ok(frame) => frame,
-            Err(_) => {
-                self.db.execute("UPDATE native_content SET state='not_supported' WHERE session_id=?1 AND generation=?2 AND message_id=?3",params![native.identity.session_id,generation(native)?,message_id]).map_err(storage)?;
-                self.db.execute("UPDATE sessions SET active_turn=NULL,state='background' WHERE id=?1 AND generation=?2 AND active_turn=?3",params![native.identity.session_id,generation(native)?,turn_id]).map_err(storage)?;
-                return Err(ErrorCode::NotSupported);
-            }
-        };
+        Ok(Some((message_id, turn_id, command)))
+    }
+
+    pub(crate) fn write_reserved_content(
+        &mut self,
+        native: &NativeBinding,
+        message_id: &str,
+        turn_id: &str,
+        frame: crate::framing::Frame,
+        clock: &dyn Fn() -> Result<i64, ErrorCode>,
+        writer: &mut crate::supervisor::DeadlineIo<'_, impl std::io::Write + std::os::fd::AsRawFd>,
+    ) -> Result<bool, ErrorCode> {
+        let policy = self.runtime_policy.clone();
         let result = (|| {
             let tx = self
                 .db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(storage)?;
-            require_content(&tx, native, policy.as_deref(), Some(&turn_id), clock)?;
+            require_content(&tx, native, policy.as_deref(), Some(turn_id), clock)?;
             let still_submitting:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM native_content WHERE session_id=?1 AND generation=?2 AND message_id=?3 AND transport_epoch=?4 AND state='submitting')",params![native.identity.session_id,generation(native)?,message_id,native.transport_epoch],|r|r.get(0)).map_err(storage)?;
             if !still_submitting {
                 return Err(ErrorCode::RequestConflict);
@@ -183,7 +211,6 @@ impl Journal {
             tx.commit().map_err(storage)
         })();
         if let Err(error) = result {
-            driver.transport_lost();
             self.db.execute("UPDATE native_content SET state='unknown' WHERE session_id=?1 AND generation=?2 AND message_id=?3",params![native.identity.session_id,generation(native)?,message_id]).map_err(storage)?;
             self.native_transport_unknown(native)?;
             return Err(error);
