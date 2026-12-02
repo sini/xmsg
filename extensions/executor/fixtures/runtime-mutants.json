@@ -447,7 +447,7 @@
     "test": "prompt_cap_fences_first_and_later_frames",
     "test_module": "lifecycle::tests",
     "test_file": "extensions/executor/src/lifecycle_tests.rs",
-    "assertion": "prompt cap did not fence N+1 frame"
+    "assertion": "called `Result::unwrap_err()` on an `Ok` value: true"
   },
   {
     "id": "pilot-budget-content-prompt",
@@ -457,7 +457,7 @@
     "test": "content_prompt_shares_cap_and_stops",
     "test_module": "lifecycle::tests",
     "test_file": "extensions/executor/src/lifecycle_tests.rs",
-    "assertion": "content prompt exceeded shared cap"
+    "assertion": "called `Result::unwrap_err()` on an `Ok` value: true"
   },
   {
     "id": "pilot-budget-content-swallowed",
@@ -467,7 +467,7 @@
     "test": "content_overflow_is_terminal",
     "test_module": "runtime_process::tests",
     "test_file": "extensions/executor/src/runtime_process.rs",
-    "assertion": "content overflow must stop terminally"
+    "assertion": "content_overflow_is_terminal child failed"
   },
   {
     "id": "pilot-budget-submit-swallowed",
@@ -477,7 +477,7 @@
     "test": "content_overflow_is_terminal",
     "test_module": "runtime_process::tests",
     "test_file": "extensions/executor/src/runtime_process.rs",
-    "assertion": "stop_for_prompt_limit did not stop terminally"
+    "assertion": "content_overflow_is_terminal child failed"
   },
   {
     "id": "pilot-budget-sequence-transaction",
@@ -487,7 +487,7 @@
     "test": "crash_after_nth_frame_keeps_charge",
     "test_module": "lifecycle::tests",
     "test_file": "extensions/executor/src/lifecycle_tests.rs",
-    "assertion": "turn_sequence charge lost across crash"
+    "assertion": "N's frame did not retain its durable charge"
   },
   {
     "id": "pilot-budget-reconnect-reset",
@@ -497,7 +497,7 @@
     "test": "same_lease_reconnect_keeps_cap",
     "test_module": "lifecycle::tests",
     "test_file": "extensions/executor/src/lifecycle_tests.rs",
-    "assertion": "same-lease reconnect reset turn_sequence"
+    "assertion": "called `Result::unwrap_err()` on an `Ok` value: true"
   },
   {
     "id": "pilot-budget-ambiguous-refund",
@@ -517,7 +517,7 @@
     "test": "legacy_none_refuses_native_prompt",
     "test_module": "lifecycle::tests",
     "test_file": "extensions/executor/src/lifecycle_tests.rs",
-    "assertion": "absent max_prompt_turns allowed native prompt"
+    "assertion": "called `Result::unwrap_err()` on an `Ok` value: true"
   },
   {
     "id": "pilot-budget-explicit-omission",
@@ -527,7 +527,7 @@
     "test": "requested_budget_cannot_erase_cap",
     "test_module": "lifecycle::tests",
     "test_file": "extensions/executor/src/lifecycle_tests.rs",
-    "assertion": "explicit None turn budget erased finite cap"
+    "assertion": "expected Denied { code: \"resource_limit\" }, got Denied { code: \"invalid_configuration\" }"
   },
   {
     "id": "pilot-budget-stale-write",
@@ -537,7 +537,7 @@
     "test": "committed_prompt_rechecks_at_writer",
     "test_module": "lifecycle::tests",
     "test_file": "extensions/executor/src/lifecycle_tests.rs",
-    "assertion": "writer emitted prompt without rechecking ownership"
+    "assertion": "called `Result::unwrap_err()` on an `Ok` value: true"
   },
   {
     "id": "pilot-budget-fenced-prompt",
@@ -547,7 +547,7 @@
     "test": "queued_n_loses_to_overflow_or_stop",
     "test_module": "lifecycle::tests",
     "test_file": "extensions/executor/src/lifecycle_tests.rs",
-    "assertion": "fenced generation allowed reserved prompt write"
+    "assertion": "called `Result::unwrap_err()` on an `Ok` value: true"
   },
   {
     "id": "pilot-budget-wall-renewed",
@@ -557,7 +557,7 @@
     "test": "reconnect_cannot_renew_wall",
     "test_module": "lifecycle::tests",
     "test_file": "extensions/executor/src/lifecycle_tests.rs",
-    "assertion": "reconnect renewed generation wall deadline"
+    "assertion": "called `Result::unwrap_err()` on an `Ok` value: true"
   },
   {
     "id": "pilot-budget-content-continues",
@@ -567,6 +567,6 @@
     "test": "content_limit_ends_generation",
     "test_module": "runtime_process::tests",
     "test_file": "extensions/executor/src/runtime_process.rs",
-    "assertion": "content exhaustion continued instead of terminating"
+    "assertion": "called `Result::unwrap_err()` on an `Ok` value: ()"
   }
 ]

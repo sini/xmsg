@@ -1381,6 +1381,24 @@ mod tests {
 
     #[test]
     fn content_overflow_is_terminal() {
+        if std::env::var_os("XMSG_EXECUTOR_CHILD_OVERFLOW_TEST").is_none() {
+            let output = ProcessCommand::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runtime_process::tests::content_overflow_is_terminal",
+                    "--nocapture",
+                ])
+                .env("XMSG_EXECUTOR_CHILD_OVERFLOW_TEST", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "content_overflow_is_terminal child failed:\n{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let now = unix_now().unwrap();
         // Arm 1: content arm of Session::schedule (kills Mutant A and Mutant A2).
         {

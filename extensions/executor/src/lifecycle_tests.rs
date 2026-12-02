@@ -2726,6 +2726,7 @@ fn crash_after_nth_frame_keeps_charge() {
             Err(err) => panic!("fake sink accept: {err}"),
         }
     };
+    stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -3178,8 +3179,8 @@ fn queued_n_loses_to_overflow_or_stop() {
         assert_eq!(unknown_state, "unknown");
     }
 
-    // Arm 2 & 3: hold N reserved, drive REAL owned stop (Action::Interrupt) AND race overflow + stop ->
-    // exactly one stop, zero post-fence frames.
+    // Arm 2 & 3: hold N reserved, drive REAL owned stop (Action::Stop) AND race overflow + stop ->
+    // exactly one stop, one turn_budget_refused, and zero post-fence frames.
     {
         let mut f = fixture_with_turn_budget_in(false, i64::MAX, Some(2), None);
         f.service
@@ -3257,32 +3258,83 @@ fn queued_n_loses_to_overflow_or_stop() {
             crate::protocol::Authorization::Allowed { .. }
         ));
         let stop_id: i64 = {
+            let j = f.service.journal.lock().unwrap();
+            j.db.query_row(
+                "SELECT id FROM admissions WHERE request_id='owned-stop-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        // Race cap-overflow Send between stop admission and mark_stopped.
+        let _race_overflow = f
+            .service
+            .lifecycle(
+                peer(),
+                ControlRequest {
+                    version: 1,
+                    request_id: "race-overflow".into(),
+                    target: Some(Target::Execution {
+                        session_id: "session-1".into(),
+                        generation: 1,
+                    }),
+                    action: Action::Send(SendArgs {
+                        text: "race overflow".into(),
+                        prefer_live: None,
+                    }),
+                    deadline: Some(170),
+                },
+                103,
+            )
+            .unwrap();
+        let race_overflow_id: i64 = {
             let mut j = f.service.journal.lock().unwrap();
             let id: i64 =
                 j.db.query_row(
-                    "SELECT id FROM admissions WHERE request_id='owned-stop-1'",
+                    "SELECT id FROM admissions WHERE request_id='race-overflow'",
                     [],
                     |r| r.get(0),
                 )
                 .unwrap();
-            let exec_id = j.authorize_stop(id, 103).unwrap();
-            let cursor = j.execution("session-1", 1).unwrap().unwrap().cursor;
-            j.mark_stopped(&exec_id, cursor).unwrap();
+            j.queue_native(id, &|| Ok(103)).unwrap();
             id
         };
-        let stop_count: i64 = f
-            .service
-            .journal
-            .lock()
-            .unwrap()
-            .db
-            .query_row(
-                "SELECT COUNT(*) FROM execution_effects WHERE admission_id=?1 AND operation='stop'",
-                [stop_id],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let race_overflow_res = f.service.journal.lock().unwrap().reserve_native(
+            race_overflow_id,
+            &f.driver,
+            EPOCH,
+            &|| Ok(103),
+        );
+        assert_eq!(race_overflow_res.unwrap_err(), ErrorCode::ResourceLimit);
+
+        {
+            let mut j = f.service.journal.lock().unwrap();
+            let exec_id = j.authorize_stop(stop_id, 103).unwrap();
+            let cursor = j.execution("session-1", 1).unwrap().unwrap().cursor;
+            j.mark_stopped(&exec_id, cursor).unwrap();
+        }
+        let (stop_count, refused_count): (i64, i64) = {
+            let j = f.service.journal.lock().unwrap();
+            let stops: i64 = j
+                .db
+                .query_row(
+                    "SELECT COUNT(*) FROM execution_effects WHERE admission_id=?1 AND operation='stop'",
+                    [stop_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let refused: i64 = j
+                .db
+                .query_row(
+                    "SELECT COUNT(*) FROM native_operations WHERE session_id='session-1' AND generation=1 AND state='turn_budget_refused'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (stops, refused)
+        };
         assert_eq!(stop_count, 1, "expected exactly one owned stop transition");
+        assert_eq!(refused_count, 1, "expected exactly one turn_budget_refused");
 
         let (mut w_end, r_end) = std::os::unix::net::UnixStream::pair().unwrap();
         let write_res = {
@@ -3592,6 +3644,13 @@ fn pilot_ledger_contract_bounds_and_provider_normalization() {
     ledger.mark_uncertain();
     ledger.reserve_launch().unwrap();
     assert_eq!(ledger.reserve_launch(), Err("live_slot_cap"));
+
+    let mut full_launches = PilotLedger::new();
+    for _ in 0..20 {
+        full_launches.live_slots = 0;
+        full_launches.reserve_launch().unwrap();
+    }
+    assert_eq!(full_launches.reserve_launch(), Err("launch_cap"));
 
     for _ in 0..4 {
         ledger.reserve_parent_request(10_000, 500_000).unwrap();
