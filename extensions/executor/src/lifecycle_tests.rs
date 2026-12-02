@@ -2759,7 +2759,7 @@ fn committed_prompt_rechecks_at_writer() {
             .journal
             .lock()
             .unwrap()
-            .reserve_native(1, &mut f.driver, EPOCH, &|| Ok(102))
+            .reserve_native(1, &f.driver, EPOCH, &|| Ok(102))
             .unwrap()
             .unwrap();
         let frame = f.driver.begin(submission.command.clone()).unwrap();
@@ -2982,7 +2982,7 @@ fn queued_n_loses_to_overflow_or_stop() {
             .journal
             .lock()
             .unwrap()
-            .reserve_native(n_id, &mut f.driver, EPOCH, &|| Ok(102))
+            .reserve_native(n_id, &f.driver, EPOCH, &|| Ok(102))
             .unwrap()
             .unwrap();
         let frame_n = f.driver.begin(sub_n.command.clone()).unwrap();
@@ -3021,7 +3021,7 @@ fn queued_n_loses_to_overflow_or_stop() {
         };
         let overflow_res = f.service.journal.lock().unwrap().reserve_native(
             overflow_id,
-            &mut f.driver,
+            &f.driver,
             EPOCH,
             &|| Ok(103),
         );
@@ -3075,7 +3075,7 @@ fn queued_n_loses_to_overflow_or_stop() {
             .journal
             .lock()
             .unwrap()
-            .reserve_native(1, &mut f.driver, EPOCH, &|| Ok(102))
+            .reserve_native(1, &f.driver, EPOCH, &|| Ok(102))
             .unwrap()
             .unwrap();
         let frame_n = f.driver.begin(sub_n.command.clone()).unwrap();
