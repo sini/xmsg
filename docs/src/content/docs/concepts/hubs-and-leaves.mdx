@@ -161,6 +161,14 @@ Client surfaces (`send` over HTTP, `agent.sock`, MCP and plugins) accept at most
 `bad_request`. Only nodes use the `/fed/v2` hop envelope.
 </Aside>
 
+<Aside type="tip" title="Transparent routing">
+Forwarding needs `forward` on the hub and `relayed` on each recipient, and a leaf can send but
+not be reached this way. [Transparent routing](/concepts/federation/#transparent-routing-through-a-hub)
+(on the main branch, not yet released) routes every member node, leaves included, through one
+designated hub in both directions, and each recipient admits the original sender by its own
+route policy rather than by `relayed`.
+</Aside>
+
 ### Complete three-node forwarding example
 
 In this example, A, H and B have CA-signed certificates with the single URI SANs below. Each
@@ -371,3 +379,5 @@ relay rights (`forward` on the hub, `relayed` on each recipient, and `default_ro
 on the leaf) are derived from pairwise consent: `relays.<leaf> = { via = <hub>; to = [ ... ]; }`
 together with `acceptRelayed = [ <hub> ]` on every recipient node (`F7`). Explicitly
 writing `forward`, `relayed`, or `relay` in fleet grants or meshes is refused (`F8`).
+`routes.<hub> = { members = [ ... ]; }` declares [transparent routing](/operations/fleet-topology/#transparent-routing-routes)
+instead: no `forward` or `relayed` right, and a leaf may be a destination (`F11`).

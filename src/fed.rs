@@ -554,6 +554,11 @@ pub struct PeersMap {
     hub_bundles: HashMap<PathBuf, Vec<rustls::pki_types::TrustAnchor<'static>>>,
     pub admitted_clients: Arc<std::sync::RwLock<HashMap<String, AdmittedClient>>>,
     pub default_route_peer: Option<String>,
+    /// Transparent routing as a member: the designated hub and the policy routed senders
+    /// are admitted by (`route` on the hub's entry).
+    pub route: Option<Route>,
+    /// Transparent routing as a hub: the entries this node relays between (`routed`).
+    pub routed: std::collections::HashSet<String>,
     pub reverse_observe: crate::observe_relay::Config,
     pub discovery: crate::discovery::Config,
     /// The pairing store revision this generation's authority was merged from.
@@ -568,6 +573,23 @@ pub struct PeersMap {
     pub manual_blocked: std::collections::HashSet<crate::pairing::auth::DeviceId>,
     /// Shared generation token for §5.4 mark retirement.
     pub generation_token: Arc<crate::pairing::store::GenerationToken>,
+}
+
+/// Transparent routing (a member's view): every member node is reached through the hub
+/// entry `via`, and a message that hub relays from a member is admitted by this policy for
+/// its original sender, never by the hub's own grant.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Route {
+    /// The designated hub's entry key.
+    pub via: String,
+    /// The canonical node names routed through the hub.
+    pub members: Vec<String>,
+    /// `send` and/or `reply`; empty denies every routed message.
+    pub allow: Vec<String>,
+    /// Sender filters, as an entry's `principals`; empty admits every sender of a member.
+    pub principals: Vec<String>,
+    /// Local targets a routed sender may reach, as an entry's `targets`.
+    pub targets: Option<Vec<String>>,
 }
 
 /// This node's own identity, for the peers loader's namespace checks.
@@ -587,6 +609,72 @@ fn derive_canonical(peer: &PeerConfig) -> String {
         _ => None,
     };
     derived.unwrap_or_else(|| peer.name.clone())
+}
+
+/// A hub entry's `route`: `members` (canonical node names), `allow` (`send`, `reply`),
+/// and the optional `principals` and `targets` filters.
+fn parse_route(peer: &str, value: &Value) -> Result<Route, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| format!("peer '{peer}': 'route' must be an object"))?;
+    let strings = |field: &str| -> Result<Option<Vec<String>>, String> {
+        let Some(v) = obj.get(field) else {
+            return Ok(None);
+        };
+        let arr = v
+            .as_array()
+            .ok_or_else(|| format!("peer '{peer}': 'route.{field}' must be an array"))?;
+        arr.iter()
+            .map(|v| {
+                v.as_str().map(str::to_string).ok_or_else(|| {
+                    format!("peer '{peer}': 'route.{field}' elements must be strings")
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    };
+    for k in obj.keys() {
+        if !matches!(k.as_str(), "members" | "allow" | "principals" | "targets") {
+            return Err(format!("peer '{peer}': unknown field 'route.{k}'"));
+        }
+    }
+    let members = strings("members")?.unwrap_or_default();
+    if members.is_empty() {
+        return Err(format!(
+            "peer '{peer}': 'route.members' must name at least one node"
+        ));
+    }
+    for m in &members {
+        if m.is_empty() || m.contains(['*', '@']) || m.contains(char::is_whitespace) {
+            return Err(format!(
+                "peer '{peer}': 'route.members' entry '{m}' is not a node name"
+            ));
+        }
+    }
+    let allow = strings("allow")?.unwrap_or_default();
+    if let Some(op) = allow
+        .iter()
+        .find(|op| !matches!(op.as_str(), "send" | "reply"))
+    {
+        return Err(format!(
+            "peer '{peer}': 'route.allow' entry '{op}' is not 'send' or 'reply'"
+        ));
+    }
+    let principals = strings("principals")?.unwrap_or_default();
+    for p in &principals {
+        check_filter_entry(peer, "route.principals", p)?;
+    }
+    let targets = strings("targets")?;
+    for t in targets.iter().flatten() {
+        check_filter_entry(peer, "route.targets", t)?;
+    }
+    Ok(Route {
+        via: peer.to_string(),
+        members,
+        allow,
+        principals,
+        targets,
+    })
 }
 
 /// Collects a JSON object's members in order, keeping duplicate keys, which
@@ -689,6 +777,37 @@ impl PeersMap {
 
     pub fn default_route_link(&self) -> Option<&PeerConfig> {
         self.default_route_peer.as_deref().and_then(|p| self.get(p))
+    }
+
+    /// The hub entry a send to the member node `node` is routed through.
+    pub fn route_for(&self, node: &str) -> Option<&str> {
+        let route = self.route.as_ref()?;
+        (route.members.iter().any(|m| m == node) && self.get(&route.via).is_some())
+            .then_some(route.via.as_str())
+    }
+
+    /// The grant a message relayed by the hub entry `hub` from the member node `origin_node`
+    /// is admitted by: the hub's entry with the route's rights and filters. `None` when the
+    /// message is not routed traffic of this node's route.
+    pub fn routed_policy(&self, hub: &str, origin_node: &str) -> Option<PeerConfig> {
+        let route = self.route.as_ref()?;
+        if route.via != hub
+            || self.own_name.as_deref() == Some(origin_node)
+            || !route.members.iter().any(|m| m == origin_node)
+        {
+            return None;
+        }
+        Some(PeerConfig {
+            allow: route.allow.clone(),
+            principals: route.principals.clone(),
+            targets: route.targets.clone(),
+            ..self.get(hub)?.clone()
+        })
+    }
+
+    /// As a hub: does this node relay from the entry `from` to the entry `to`?
+    pub fn relays_between(&self, from: &str, to: &str) -> bool {
+        from != to && self.routed.contains(from) && self.routed.contains(to)
     }
 
     /// A peer by its entry key, or by its canonical node name.
@@ -1442,6 +1561,8 @@ impl PeersMap {
             String,
         )> = Vec::new();
         let mut default_routes: Vec<String> = Vec::new();
+        let mut route: Option<Route> = None;
+        let mut routed = std::collections::HashSet::new();
         let has_default_route = owned_entries.iter().any(|(_, obj)| {
             obj.get("default_route")
                 .and_then(|v| v.as_bool())
@@ -1476,7 +1597,7 @@ impl PeersMap {
                 match k.as_str() {
                     "name" | "address" | "pin" | "ca" | "identities" | "allow" | "from"
                     | "leaf" | "principals" | "targets" | "dial" | "default_route"
-                    | "observe_labels" => {}
+                    | "observe_labels" | "route" | "routed" => {}
                     other => {
                         return Err(format!(
                             "unknown field '{other}' in peer config for '{name}'"
@@ -1749,6 +1870,27 @@ impl PeersMap {
                 false
             };
 
+            match obj.get("routed") {
+                None => {}
+                Some(serde_json::Value::Bool(flag)) => {
+                    if *flag {
+                        routed.insert(name.clone());
+                    }
+                }
+                Some(_) => return Err(format!("peer '{name}': 'routed' must be a boolean")),
+            }
+            if let Some(value) = obj.get("route") {
+                if leaf {
+                    return Err(format!("peer '{name}': a leaf cannot be a route's hub"));
+                }
+                if route.is_some() {
+                    return Err(format!(
+                        "at most one peer may carry 'route': found another on '{name}'"
+                    ));
+                }
+                route = Some(parse_route(&name, value)?);
+            }
+
             let peer_config = PeerConfig {
                 observe_labels,
                 name: name.clone(),
@@ -1809,6 +1951,8 @@ impl PeersMap {
             }
         }
         map.default_route_peer = default_routes.into_iter().next();
+        map.route = route;
+        map.routed = routed;
         map.reverse_observe = reverse_observe;
         map.deny = deny;
         map.discovery = discovery;
@@ -3022,6 +3166,30 @@ fn authorize_pulled_relay(
     let hub_node = peers
         .canonical_name(&peer.name)
         .ok_or_else(|| AppError::UnknownPeer(peer_name.to_owned()))?;
+    // Transparent routing: a member's message is admitted by the route's grant for its
+    // original sender, not by the hub's `relayed` right.
+    if msg.origin.node != hub_node {
+        if let Some(cfg) = peers.routed_policy(&peer.name, &msg.origin.node) {
+            let (op, label) = match msg.in_reply_to {
+                Some(_) => (crate::pairing::auth::Operation::Reply, "reply"),
+                None => (crate::pairing::auth::Operation::Send, "send"),
+            };
+            let principal = origin_filter_key(&msg.origin);
+            let resource = crate::pairing::auth::Resource {
+                target: msg.to.as_deref(),
+                principal: Some(&principal),
+                body_bytes: msg.body.len() as u64,
+                attachment_bytes: msg.attachments.iter().map(|a| a.size as u64).sum(),
+            };
+            if !crate::pairing::auth::LegacyPredicates::from_peer(&cfg).allows(op, &resource) {
+                return Err(AppError::OpDenied(format!(
+                    "routed {label} from '{}' not allowed",
+                    msg.origin.node
+                )));
+            }
+            return Ok(());
+        }
+    }
     if msg.origin.node != hub_node
         && !peer
             .allow
@@ -3418,7 +3586,14 @@ impl FedState {
         } else {
             Some(peers.get_authenticated_peer_config(peer)?)
         };
-        self.authorize_peer_op_inner(peers, &peer.name, &peer.pin, peer_cfg.as_ref(), op, resource)
+        self.authorize_peer_op_inner(
+            peers,
+            &peer.name,
+            &peer.pin,
+            peer_cfg.as_ref(),
+            op,
+            resource,
+        )
     }
 
     pub fn authorize_peer_config_op(
@@ -3682,9 +3857,29 @@ async fn fed_send_message_handler(
         Some((r, _)) => (r, None),
         None => (envelope.to.r#ref.as_str(), None),
     };
-    let send_op = if envelope.forwarded.is_some() {
+    // Transparent routing in: a message our designated hub relays from a member is admitted
+    // by the route's grant for its original sender, never by the hub's own grant.
+    let routed_cfg = envelope.forwarded.as_ref().and_then(|fwd| {
+        let hub_node = init_peers.canonical_name(&peer.name).unwrap_or(&peer.name);
+        (fwd.forwarder == hub_node)
+            .then(|| init_peers.routed_policy(&peer.name, &envelope.origin.node))
+            .flatten()
+    });
+    let routed_in = routed_cfg.is_some();
+    let peer_cfg = routed_cfg.unwrap_or(peer_cfg);
+    // Transparent routing out: as the hub, relay between two routed entries. The relay
+    // transports; the recipient decides acceptance.
+    // A routed sender's unknown destination is refused as unknown below.
+    let routed_out = envelope.forwarded.is_none()
+        && init_peers.routed.contains(&peer.name)
+        && dest_host_early.is_some_and(|d| {
+            init_peers
+                .key_for(d)
+                .is_none_or(|d| init_peers.relays_between(&peer.name, d))
+        });
+    let send_op = if envelope.forwarded.is_some() && !routed_in {
         crate::pairing::auth::Operation::Relayed
-    } else if dest_host_early.is_some() {
+    } else if dest_host_early.is_some() && !routed_out {
         crate::pairing::auth::Operation::Forward
     } else {
         crate::pairing::auth::Operation::Send
@@ -3713,7 +3908,17 @@ async fn fed_send_message_handler(
         body_bytes: envelope.body.len() as u64,
         attachment_bytes,
     };
-    fed_state.authorize_peer_op(&init_peers, &peer, send_op, &send_res)?;
+    if routed_in {
+        fed_state.authorize_peer_config_op(
+            &init_peers,
+            &peer.name,
+            &peer_cfg,
+            send_op,
+            &send_res,
+        )?;
+    } else {
+        fed_state.authorize_peer_op(&init_peers, &peer, send_op, &send_res)?;
+    }
 
     check_received_refs(&fed_state, &envelope.id, &envelope.attachments)?;
 
@@ -3740,8 +3945,8 @@ async fn fed_send_message_handler(
             ));
         }
 
-        // Sender peer must have "forward" in allow
-        if !peer_cfg.allow.iter().any(|op| op == "forward") {
+        // Sender peer must have "forward" in allow, or be routed to a routed destination
+        if !routed_out && !peer_cfg.allow.iter().any(|op| op == "forward") {
             return Err(AppError::NoForward(
                 "Forwarding cross-host is not permitted".to_string(),
             ));
@@ -3783,6 +3988,13 @@ async fn fed_send_message_handler(
             if let Some(existing) = storage::get_message(&db, &envelope.id)
                 .map_err(|e| AppError::Internal(e.to_string()))?
             {
+                // A routed retry is answered only from its own sender's record.
+                if routed_out && existing.return_host.as_deref() != Some(peer.name.as_str()) {
+                    return Err(AppError::Conflict(format!(
+                        "message id '{}' is already in use",
+                        envelope.id
+                    )));
+                }
                 return match existing.outcome.as_str() {
                     "delivered" | "queued" | "accepted" => Ok((
                         StatusCode::ACCEPTED,
@@ -4354,9 +4566,32 @@ async fn fed_reply_handler(
         (out, msg)
     };
 
-    let is_outbound_reply = outbound
+    // A reply our designated hub relays for a routed send comes from that send's
+    // destination, which the hub authenticated; it is attested and shown as that node.
+    let routed_node = outbound
         .as_ref()
-        .is_some_and(|o| o.peer == peer.name && replier_is_recipient(o, &replier, &reply.text));
+        .filter(|o| o.peer == peer.name)
+        .and_then(|o| split_peer_ref(&o.target_ref))
+        .map(|(_, node)| node.to_string())
+        .filter(|node| peers.route_for(node) == Some(peer.name.as_str()));
+    let replier = match &routed_node {
+        Some(node) => storage::Origin {
+            node: node.clone(),
+            ..replier
+        },
+        None => replier,
+    };
+    let shown_node = routed_node.as_deref().unwrap_or(&peer.name);
+
+    let is_outbound_reply = outbound.as_ref().is_some_and(|o| {
+        o.peer == peer.name
+            && (replier_is_recipient(o, &replier, &reply.text)
+                // The destination leaf's typed rejection of a routed send the hub queued.
+                || (routed_node.is_some()
+                    && o.outcome == "queued"
+                    && replier.service.is_some()
+                    && is_mailbox_rejection(&reply.text)))
+    });
 
     let is_sender_followup = !is_outbound_reply
         && orig_msg.as_ref().is_some_and(|m| {
@@ -4622,7 +4857,7 @@ async fn fed_reply_handler(
     };
 
     if let Some((ret_harness, ret_session_id)) = target {
-        let replier_badge = replier.render(&peer.name);
+        let replier_badge = replier.render(shown_node);
         let replier_id = replier.key().map(str::to_string);
 
         // The pushed reply is a message its receiver may answer, back across federation

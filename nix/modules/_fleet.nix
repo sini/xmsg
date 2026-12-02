@@ -225,6 +225,38 @@ let
     };
   };
 
+  # Transparent routing (keyed by hub): every member reaches every other member through
+  # the hub, and each recipient admits a routed message by this one policy for its original
+  # sender. The hub only relays.
+  routeType = types.submodule {
+    options = {
+      members = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+      };
+      allow = mkOption {
+        type = types.listOf (
+          types.enum [
+            "send"
+            "reply"
+          ]
+        );
+        default = [
+          "send"
+          "reply"
+        ];
+      };
+      principals = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+      };
+      targets = mkOption {
+        type = types.nullOr (types.listOf types.str);
+        default = null;
+      };
+    };
+  };
+
   fleetType = types.submodule {
     options = {
       trustDomain = mkOption {
@@ -248,6 +280,10 @@ let
       };
       relays = mkOption {
         type = types.attrsOf relayType;
+        default = { };
+      };
+      routes = mkOption {
+        type = types.attrsOf routeType;
         default = { };
       };
     };
@@ -359,6 +395,15 @@ let
               h: lib.optional (!isDeclared h) "F1: undeclared acceptRelayed '${h}' on '${name}'"
             ) n.acceptRelayed
           ) nodes
+        )
+        ++ lib.concatLists (
+          lib.mapAttrsToList (
+            h: r:
+            lib.optional (!isDeclared h) "F1: undeclared route hub '${h}'"
+            ++ lib.concatMap (
+              m: lib.optional (!isDeclared m) "F1: undeclared route '${h}' member '${m}'"
+            ) r.members
+          ) fleet.routes
         );
 
       # F2: node name equals identity's derived name; no node named <u>.collector.
@@ -702,6 +747,60 @@ let
         ) sameUserNodePairs
       );
 
+      # F11: routes. The hub is a node; members are its owner's nodes or its leaves, linked
+      # to it both ways, each in one route; the policy is well formed.
+      routeMemberships = lib.concatLists (
+        lib.mapAttrsToList (h: r: map (m: { inherit h m; }) r.members) fleet.routes
+      );
+      f11Msgs =
+        lib.concatLists (
+          lib.mapAttrsToList (
+            h: r:
+            lib.optional (isDeclared h && nodes.${h}.kind != "node") "F11: route hub '${h}' must be a node"
+            ++ lib.optional (
+              builtins.length (lib.unique r.members) < 2
+            ) "F11: route '${h}' must have at least 2 members"
+            ++ lib.optional (lib.unique r.members != r.members) "F11: route '${h}' lists a member twice"
+            ++ lib.optional (builtins.any (
+              m: builtins.hasAttr m fleet.routes
+            ) r.members) "F11: route '${h}' member is itself a route hub"
+            ++ lib.concatMap (
+              m:
+              let
+                gHM = if isDeclared h && isDeclared m then effectiveGrant fleet h m else null;
+                gMH = if isDeclared h && isDeclared m then effectiveGrant fleet m h else null;
+              in
+              lib.optional (m == h) "F11: route '${h}' lists its hub as a member"
+              ++ lib.optional (
+                isDeclared m && nodes.${m}.kind == "collector"
+              ) "F11: route '${h}' member '${m}' is a collector"
+              ++ lib.optional (
+                isDeclared m && isDeclared h && nodes.${m}.kind == "node" && userOf m != userOf h
+              ) "F11: route '${h}' member '${m}' belongs to another owner"
+              ++ lib.optional (
+                isDeclared m
+                && isDeclared h
+                && m != h
+                && (
+                  gHM == null || gMH == null || !(builtins.elem "send" gHM.allow) || !(builtins.elem "send" gMH.allow)
+                )
+              ) "F11: route '${h}' member '${m}' needs G(${h}, ${m}) and G(${m}, ${h}) to include send"
+            ) r.members
+            ++ checkPolicyF8 "route '${h}'" (
+              r
+              // {
+                allow = [ ];
+                observeLabels = false;
+              }
+            )
+          ) fleet.routes
+        )
+        ++ lib.concatLists (
+          lib.mapAttrsToList (
+            m: xs: lib.optional (builtins.length xs > 1) "F11: '${m}' is a member of more than one route"
+          ) (builtins.groupBy (x: x.m) routeMemberships)
+        );
+
       allFailures =
         f1Undeclared
         ++ f2Msgs
@@ -714,7 +813,8 @@ let
         ++ f8Msgs
         ++ f9MeshMsgs
         ++ f9ExplicitMsgs
-        ++ f10Msgs;
+        ++ f10Msgs
+        ++ f11Msgs;
     in
     if allFailures == [ ] then
       [ ]
@@ -778,6 +878,7 @@ let
           gIn = effectiveGrant f self nName;
           gOut = effectiveGrant f nName self;
           isDefaultRoute = viewer.kind == "leaf" && (f.relays.${self}.via or null) == nName;
+          ownRoute = f.routes.${nName} or { members = [ ]; };
         in
         if gIn == null && gOut == null then
           null
@@ -801,6 +902,16 @@ let
             from = n.from;
             leaf = n.kind == "leaf";
             defaultRoute = isDefaultRoute;
+            # This node's designated hub carries the route; a hub marks the entries it relays.
+            route =
+              if builtins.elem self ownRoute.members then
+                {
+                  members = lib.sort builtins.lessThan (lib.filter (m: m != self) ownRoute.members);
+                  inherit (ownRoute) allow principals targets;
+                }
+              else
+                null;
+            routed = builtins.elem nName (f.routes.${self}.members or [ ]);
             pin = null;
             pinFromCert = null;
             dial = null;
@@ -940,11 +1051,14 @@ let
         "dial"
         "default_route"
         "observe_labels"
+        "route"
+        "routed"
       ];
       boolKeys = [
         "leaf"
         "observe_labels"
         "default_route"
+        "routed"
       ];
       strKeys = [
         "name"
@@ -967,6 +1081,8 @@ let
           builtins.isString v
         else if k == "dial" then
           builtins.isString v && v == "outbound"
+        else if k == "route" then
+          builtins.isAttrs v
         else if builtins.elem k listStrKeys then
           builtins.isList v && lib.all builtins.isString v
         else
@@ -1114,6 +1230,16 @@ let
         ) strippedMembers
       );
 
+      # V8: route and routed only as the fleet derives them.
+      v8Failures = lib.concatLists (
+        lib.mapAttrsToList (
+          n: e:
+          lib.optional (
+            (builtins.hasAttr "route" e || builtins.hasAttr "routed" e) && !(builtins.hasAttr n derived)
+          ) "checkFinal V8: entry '${n}' must not carry route or routed unless the fleet derives them."
+        ) strippedMembers
+      );
+
       allMessages =
         sTopFailures
         ++ sMemberFailures
@@ -1124,7 +1250,8 @@ let
         ++ v3Failures
         ++ v4Failures
         ++ v6Failures
-        ++ v7Failures;
+        ++ v7Failures
+        ++ v8Failures;
     in
     (map (message: {
       assertion = false;

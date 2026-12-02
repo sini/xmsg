@@ -3,6 +3,7 @@ title: Federation
 description: Cross-host mTLS federation over /fed/v2, self-authenticating node names, pinned and CA-signed trust models, and peer policy configuration.
 ---
 
+import { Aside } from '@astrojs/starlight/components';
 import Status from '../../../components/Status.astro';
 
 [Federation](/glossary/#federation) connects xmsg nodes on different hosts, virtual machines
@@ -202,6 +203,8 @@ HTTPS client are separate. See the [offboarding runbook](/operations/enrollment-
 | `principals` | `list[string]` (optional) | Inbound sender filter: service name, instance ID or `anon:<from>`. **Absent or `[]` permits every principal.** A list with entries permits only those senders. |
 | `targets` | `list[string]` (optional) | Local recipient filter for messages and `list`: service name or instance ID, never an instance label. **Absent permits all; `[]` permits none.** |
 | `default_route` | `bool` (optional) | Use this peer for an explicit `ref@node` destination that is not a direct peer. At most one entry may set it to `true`; direct routes take precedence. See [hub forwarding](/concepts/hubs-and-leaves/#forwarding-through-a-hub). |
+| `route` | `object` (optional) | This peer is the node's designated hub for [transparent routing](#transparent-routing-through-a-hub): `members` (canonical node names reached through it), `allow` (`"send"`, `"reply"`; absent or `[]` denies every routed message), and optional `principals` and `targets`, read as on an entry. At most one entry; not on a `leaf: true` entry. |
+| `routed` | `bool` (optional) | On a hub: relay this peer's sends to every other `routed` peer, and theirs to it. Needs no `forward`. |
 
 ### Mailbox retention
 
@@ -314,6 +317,64 @@ alias pattern and colliding forms without full URI witnesses. Doctor's federatio
 Reserve affected pods with concrete CA leaf entries, or partition the patterns, before upgrading.
 A concrete entry reserves its exact name and identity while the pod is offline and keeps the
 existing node spelling. See the [pod reservation example](/concepts/hubs-and-leaves/#planned-reserve-pod-names-before-upgrading).
+
+## Transparent routing through a hub
+
+Routing is on the main branch and not yet in a release. It is off unless configured.
+
+With routing, every member node reaches every other member through one designated hub, and the
+recipient's replies come back the same way. A sender writes `ref@node` as for a direct peer; it
+does not need to know the topology. A member may be a node or a leaf, so a node can now send to a
+leaf such as a gateway pod, and the leaf back to the node.
+
+```json
+{
+  "peers": {
+    "alice.hub": {
+      "address": "hub.example.net:7788",
+      "ca": "/etc/xmsg/ca.pem",
+      "identities": ["spiffe://example.org/host/hub/user/alice"],
+      "allow": ["send", "reply", "list"],
+      "route": { "members": ["gateway.mcp"], "allow": ["send", "reply"] }
+    }
+  }
+}
+```
+
+The hub's own file marks each member entry `"routed": true`. With
+[`lib.fleet`](/operations/fleet-topology/#transparent-routing-routes), one `routes.<hub>`
+declaration renders both sides for every member.
+
+- **The relay transports; the recipient decides.** The hub relays a send from one `routed` entry to
+  another without a `forward` right. It attests the sender's node from that sender's mTLS identity
+  and keeps the original origin (node and service or instance). It checks what keeps transport
+  healthy: the sender's `send` right and revocation, the body size limit, the per-peer and
+  per-sender rate limit, the destination mailbox's row and byte limits, a single hop (an
+  already-forwarded message is never forwarded again), and that the destination is a known
+  `routed` entry. An unknown destination is refused as an unknown node.
+- **The recipient authorizes the original sender.** A routed message is admitted only when its
+  hub is the entry carrying `route`, and its attested origin node is one of `route.members`.
+  `route.allow`, `route.principals` and `route.targets` then apply to the original sender, exactly
+  as an entry's `allow`, `principals` and `targets` apply to a direct one. Members are canonical
+  names derived from enrolled identities and match exactly; there is no prefix match. Neither
+  the hub's own grant nor `relayed` admits a member's routed message. A leaf that refuses one ACKs
+  it and returns a `denied` reply, which the hub relays to the sender.
+- **Outcomes and retries.** A send to a leaf returns `queued` once the hub's mailbox holds it, and
+  a send to a node returns the node's outcome. A retry with the same message ID is answered from
+  the hub's record of that sender's send and is not queued again. The same ID from a different
+  sender is refused with `conflict`. The recipient also deduplicates by ID.
+- **Replies** follow the existing forwarded-message records back through the hub to the original
+  sender. On the sender's node, a reply to a routed send is attributed to the destination node.
+- **Not routed:** `list` and observation still reach direct peers only.
+
+<Aside type="caution" title="What a relay sees">
+Routing is protected hop by hop with mTLS. The hub terminates TLS, so today it can read the
+message body and attachments in cleartext. End-to-end encryption between the original sender
+and the recipient is a separate, future change. Even with it, a relay necessarily sees the
+routing metadata: the origin node and sender, the destination node and target, the message ID,
+the reply correlation (`in_reply_to`), the size, the timestamps, and the attachment count and
+sizes.
+</Aside>
 
 ## Mesh `list` across peers
 

@@ -1328,6 +1328,136 @@ let
     })
   ];
 
+  # Transparent routing: alice.laptop and the gateway.mcp leaf reach each other through
+  # alice.hub, each admitting the other by the route's policy.
+  routesFleet = baseFleet // {
+    routes."alice.hub".members = [
+      "alice.laptop"
+      "gateway.mcp"
+    ];
+  };
+  withRoute = r: baseFleet // { routes."alice.hub" = r; };
+  routeGolden = self: {
+    name = "golden routes ${self}";
+    ok =
+      fleet.peersJsonFor {
+        fleet = routesFleet;
+        inherit self;
+      } == builtins.readFile ../../../tests/vectors/fleet/routes.${self}.json;
+  };
+  routeChecks = [
+    (routeGolden "alice.hub")
+    (routeGolden "alice.laptop")
+    (routeGolden "gateway.mcp")
+    {
+      name = "routes fleet clean";
+      ok = fleet.check routesFleet == [ ];
+    }
+    {
+      name = "routes: bob.desk, outside the route, is unchanged";
+      ok =
+        fleet.peersJsonFor {
+          fleet = routesFleet;
+          self = "bob.desk";
+        } == builtins.readFile ../../../tests/vectors/fleet/bob.desk.json;
+    }
+    {
+      name = "routes: checkFinal accepts the derived rendering";
+      ok =
+        fleet.checkFinal {
+          value = routesFleet;
+          self = "alice.laptop";
+          file = fleet.peersRenderedFor {
+            fleet = routesFleet;
+            self = "alice.laptop";
+          };
+        } == [ ];
+    }
+    {
+      name = "routes: checkFinal V8 refuses a hostOwned route";
+      ok = lib.any (c: lib.hasPrefix "checkFinal V8:" c.message) (
+        fleet.checkFinal {
+          value = routesFleet;
+          self = "alice.laptop";
+          hostOwned = [ "extra" ];
+          file =
+            fleet.peersRenderedFor {
+              fleet = routesFleet;
+              self = "alice.laptop";
+            }
+            // {
+              extra = {
+                address = "extra.example.net:7788";
+                ca = "/etc/xmsg/ca/root.crt";
+                identities = [ "spiffe://example.org/host/extra/user/carol" ];
+                routed = true;
+              };
+            };
+        }
+      );
+    }
+    (expectFault "F1 undeclared route member" "F1: undeclared route" (withRoute {
+      members = [
+        "alice.laptop"
+        "ghost.box"
+      ];
+    }))
+    (expectFault "F11 hub must be a node" "F11: route hub" (
+      baseFleet
+      // {
+        routes."gateway.mcp".members = [
+          "alice.hub"
+          "alice.laptop"
+        ];
+      }
+    ))
+    (expectFault "F11 cross-owner member"
+      "F11: route 'alice.hub' member 'bob.desk' belongs to another owner"
+      (withRoute {
+        members = [
+          "alice.laptop"
+          "bob.desk"
+        ];
+      })
+    )
+    (expectFault "F11 collector member" "F11: route 'alice.hub' member 'alice.collector' is a collector"
+      (withRoute {
+        members = [
+          "alice.laptop"
+          "alice.collector"
+        ];
+      })
+    )
+    (expectFault "F11 hub as member" "F11: route 'alice.hub' lists its hub" (withRoute {
+      members = [
+        "alice.hub"
+        "alice.laptop"
+      ];
+    }))
+    (expectFault "F11 one member" "F11: route 'alice.hub' must have at least 2 members" (withRoute {
+      members = [ "alice.laptop" ];
+    }))
+    (expectFault "F11 unlinked member" "F11: route 'alice.hub' member 'alice.spare' needs" (
+      routesFleet
+      // {
+        nodes = routesFleet.nodes // {
+          "alice.spare".address = "spare.example.net:7788";
+        };
+        routes."alice.hub".members = [
+          "alice.laptop"
+          "alice.spare"
+        ];
+      }
+    ))
+    (expectFault "F11 retired principal" "F8: route 'alice.hub'" (withRoute {
+      members = [
+        "alice.laptop"
+        "gateway.mcp"
+      ];
+      principals = [ "svc:x" ];
+    }))
+  ];
+
   # No-bypass throw checks (tryEval + deepSeq)
   badFleet = baseFleet // {
     grants = baseFleet.grants // {
@@ -1382,7 +1512,7 @@ let
       ;
   };
 
-  allChecks = libChecks ++ goldenChecks ++ faults ++ noBypassChecks ++ u2Checks;
+  allChecks = libChecks ++ goldenChecks ++ faults ++ routeChecks ++ noBypassChecks ++ u2Checks;
   failures = lib.filter (c: !c.ok) allChecks;
 in
 if failures == [ ] then

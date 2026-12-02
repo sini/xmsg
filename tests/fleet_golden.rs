@@ -119,5 +119,84 @@ fn fleet_goldens_load_through_production_peer_map_loader() {
     );
     let err = load_golden(&bad_identity, "bob.desk", ca)
         .expect_err("key/identity mismatch must be refused by production loader");
-    assert!(err.contains("keyed by its node name"), "unexpected error: {err}");
+    assert!(
+        err.contains("keyed by its node name"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn fleet_route_goldens_load_routing_through_production_loader() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca_file = dir.path().join("ca.crt");
+    let mut params = rcgen::CertificateParams::new(vec!["fleet-ca.invalid".to_owned()]).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let key = rcgen::KeyPair::generate().unwrap();
+    std::fs::write(&ca_file, params.self_signed(&key).unwrap().pem()).unwrap();
+    let ca = ca_file.to_str().unwrap();
+
+    // The hub relays between its routed entries and is no member's route itself.
+    let hub = load_golden(
+        include_str!("vectors/fleet/routes.alice.hub.json"),
+        "alice.hub",
+        ca,
+    )
+    .expect("routes.alice.hub.json must load");
+    assert_eq!(hub.route, None);
+    assert!(hub.relays_between("alice.laptop", "gateway.mcp"));
+    assert!(hub.relays_between("gateway.mcp", "alice.laptop"));
+    assert!(!hub.relays_between("bob.desk", "gateway.mcp"));
+    assert!(!hub.relays_between("alice.laptop", "alice.laptop"));
+
+    // A node member reaches the leaf through its hub, and admits the leaf's routed sends
+    // by the route's grant, never by the hub's `relayed`.
+    let laptop = load_golden(
+        include_str!("vectors/fleet/routes.alice.laptop.json"),
+        "alice.laptop",
+        ca,
+    )
+    .expect("routes.alice.laptop.json must load");
+    assert_eq!(laptop.route_for("gateway.mcp"), Some("alice.hub"));
+    assert_eq!(laptop.route_for("bob.desk"), None);
+    assert_eq!(laptop.default_route_peer(), None);
+    let admitted = laptop
+        .routed_policy("alice.hub", "gateway.mcp")
+        .expect("the leaf is a routed member");
+    assert_eq!(admitted.allow, vec!["send", "reply"]);
+    assert!(laptop.routed_policy("alice.hub", "bob.desk").is_none());
+    assert!(laptop.routed_policy("bob.desk", "gateway.mcp").is_none());
+
+    // The leaf: its legacy default route is unchanged, and the node is routed.
+    let gw = load_golden(
+        include_str!("vectors/fleet/routes.gateway.mcp.json"),
+        "gateway.mcp",
+        ca,
+    )
+    .expect("routes.gateway.mcp.json must load");
+    assert_eq!(gw.default_route_peer(), Some("alice.hub"));
+    assert_eq!(gw.route_for("alice.laptop"), Some("alice.hub"));
+    assert!(gw.routed_policy("alice.hub", "alice.laptop").is_some());
+
+    // Loader refusals: a route on a leaf entry, two routes, a bad right.
+    let refused = |raw: String, needle: &str| {
+        let err = load_golden(&raw, "gateway.mcp", ca).expect_err(needle);
+        assert!(err.contains(needle), "unexpected error: {err}");
+    };
+    let raw = include_str!("vectors/fleet/routes.gateway.mcp.json");
+    refused(
+        raw.replace("\"default_route\":true", "\"leaf\":true"),
+        "a leaf cannot be a route's hub",
+    );
+    refused(
+        raw.replace("\"allow\":[\"send\",\"reply\"]", "\"allow\":[\"forward\"]"),
+        "is not 'send' or 'reply'",
+    );
+    refused(
+        raw.replace("\"members\":[\"alice.laptop\"]", "\"members\":[]"),
+        "must name at least one node",
+    );
+    refused(
+        raw.replace("\"route\":{", "\"route\":{\"via\":1,"),
+        "unknown field 'route.via'",
+    );
 }

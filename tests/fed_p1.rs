@@ -26,7 +26,7 @@ use xmsg::agy::{flush_agy_queue, new_agy_store, AgyConfig, AgyCredentials, AgySe
 use xmsg::fed::{
     generate_self_signed_ed25519, generate_self_signed_ed25519_pem, make_tls_connector,
     run_fed_listener, send_federated_message, send_federated_reply, FedEnvelope, FedReplyEnvelope,
-    FedState, FedTarget, PeerConfig, PeersMap, RateLimiter,
+    FedState, FedTarget, PeerConfig, PeersMap, RateLimiter, Route,
 };
 use xmsg::http::{build_router, AppState};
 use xmsg::pi::new_pi_store;
@@ -151,6 +151,29 @@ async fn create_test_node_full_inner(
     creds_opt: Option<(Vec<u8>, Vec<u8>, String)>,
     agy_bin_opt: Option<String>,
 ) -> TestNode {
+    let mut peers_map = HashMap::new();
+    for p in peers {
+        peers_map.insert(p.name.clone(), p);
+    }
+    create_test_node_with_map(
+        name,
+        target_session_name,
+        PeersMap::new(peers_map),
+        listener_opt,
+        creds_opt,
+        agy_bin_opt,
+    )
+    .await
+}
+
+async fn create_test_node_with_map(
+    name: &str,
+    target_session_name: &str,
+    peers_map: PeersMap,
+    listener_opt: Option<TcpListener>,
+    creds_opt: Option<(Vec<u8>, Vec<u8>, String)>,
+    agy_bin_opt: Option<String>,
+) -> TestNode {
     let tmp = TempDir::new().unwrap();
     let sessions_dir = tmp.path().join("sessions");
     fs::create_dir_all(&sessions_dir).unwrap();
@@ -206,11 +229,7 @@ async fn create_test_node_full_inner(
         None => generate_self_signed_ed25519(name).unwrap(),
     };
 
-    let mut peers_map = HashMap::new();
-    for p in peers {
-        peers_map.insert(p.name.clone(), p);
-    }
-    let peers_arc = Arc::new(PeersMap::new(peers_map));
+    let peers_arc = Arc::new(peers_map);
 
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     storage::init_db(&conn).unwrap();
@@ -4400,4 +4419,345 @@ async fn test_n7_f6_cert_key_required() {
         stderr.contains("requires both --fed-cert and --fed-key"),
         "Stderr must state cert/key requirement, got: {stderr}"
     );
+}
+
+// =============================================================================
+// Transparent routing: a node and a leaf reach each other through their hub. The hub
+// relays; each recipient admits the original sender by its route's grant.
+// =============================================================================
+
+const ROUTE_ORIGIN_SESSION: &str = "0199cecf-00a1-7000-8000-0000000000a1";
+const ROUTE_HUB_SESSION: &str = "0199cecf-00a2-7000-8000-0000000000a2";
+const ROUTE_LEAF_SESSION: &str = "0199cecf-00a3-7000-8000-0000000000a3";
+
+struct RoutedTrio {
+    origin: TestNode,
+    hub: TestNode,
+    leaf: TestNode,
+    origin_node: String,
+    leaf_node: String,
+    pull: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RoutedTrio {
+    fn drop(&mut self) {
+        self.pull.abort();
+    }
+}
+
+fn route_peer(name: &str, pin: &str, address: String, allow: &[&str]) -> PeerConfig {
+    PeerConfig {
+        observe_labels: false,
+        name: name.to_string(),
+        address,
+        pin: Some(pin.to_string()),
+        ca: None,
+        identities: None,
+        allow: allow.iter().map(|op| op.to_string()).collect(),
+        from: None,
+        leaf: false,
+        principals: Vec::new(),
+        targets: None,
+        dial: None,
+    }
+}
+
+fn route_map(peers: Vec<PeerConfig>) -> PeersMap {
+    PeersMap::new(peers.into_iter().map(|p| (p.name.clone(), p)).collect())
+}
+
+fn route_to(via: &str, members: &[&str]) -> Route {
+    Route {
+        via: via.to_string(),
+        members: members.iter().map(|m| m.to_string()).collect(),
+        allow: vec!["send".into(), "reply".into()],
+        principals: Vec::new(),
+        targets: None,
+    }
+}
+
+/// `route-origin` (a node) and `route-leaf` (a leaf that pulls from its hub) are routed
+/// members of `route-hub`. Neither is the other's peer; the hub grants neither `forward`,
+/// and neither grants the hub `relayed` unless `leaf_hub_allow` says so.
+async fn routed_trio(leaf_hub_allow: &[&str], leaf_principals: &[&str]) -> RoutedTrio {
+    let (origin_cert, origin_key, origin_pin) =
+        generate_self_signed_ed25519("route-origin").unwrap();
+    let (hub_cert, hub_key, hub_pin) = generate_self_signed_ed25519("route-hub").unwrap();
+    let (leaf_cert, leaf_key, leaf_pin) = generate_self_signed_ed25519("route-leaf").unwrap();
+    let origin_node = xmsg::node::node_name_from_pin(&origin_pin).unwrap();
+    let leaf_node = xmsg::node::node_name_from_pin(&leaf_pin).unwrap();
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap().to_string();
+    let hub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = hub_listener.local_addr().unwrap().to_string();
+
+    let mut leaf_entry = route_peer("route-leaf", &leaf_pin, String::new(), &["send", "reply"]);
+    leaf_entry.leaf = true;
+    let mut hub_map = route_map(vec![
+        route_peer("route-origin", &origin_pin, origin_addr, &["send", "reply"]),
+        leaf_entry,
+    ]);
+    hub_map.routed = ["route-origin", "route-leaf"].map(String::from).into();
+    // The hub stamps its own name as forwarder; recipients compare it with the name they
+    // derive from its key, as in a deployment.
+    let hub_node = xmsg::node::node_name_from_pin(&hub_pin).unwrap();
+    let hub = create_test_node_with_map(
+        &hub_node,
+        ROUTE_HUB_SESSION,
+        hub_map,
+        Some(hub_listener),
+        Some((hub_cert, hub_key, hub_pin.clone())),
+        None,
+    )
+    .await;
+
+    let mut origin_map = route_map(vec![route_peer(
+        "route-hub",
+        &hub_pin,
+        hub_addr.clone(),
+        &["send", "reply"],
+    )]);
+    origin_map.route = Some(route_to("route-hub", &[&leaf_node, "ghostnode"]));
+    let origin = create_test_node_with_map(
+        "route-origin",
+        ROUTE_ORIGIN_SESSION,
+        origin_map,
+        Some(origin_listener),
+        Some((origin_cert, origin_key, origin_pin)),
+        None,
+    )
+    .await;
+
+    let mut hub_entry = route_peer("route-hub", &hub_pin, hub_addr, leaf_hub_allow);
+    hub_entry.dial = Some("outbound".into());
+    let mut leaf_map = route_map(vec![hub_entry]);
+    let mut leaf_route = route_to("route-hub", &[&origin_node]);
+    leaf_route.principals = leaf_principals.iter().map(|p| p.to_string()).collect();
+    leaf_map.route = Some(leaf_route);
+    let leaf = create_test_node_with_map(
+        "route-leaf",
+        ROUTE_LEAF_SESSION,
+        leaf_map,
+        None,
+        Some((leaf_cert, leaf_key, leaf_pin)),
+        None,
+    )
+    .await;
+    let pull = tokio::spawn(xmsg::fed::run_outbound_peer_pull_loop(
+        leaf.fed_state.clone(),
+        "route-hub".to_string(),
+    ));
+    RoutedTrio {
+        origin,
+        hub,
+        leaf,
+        origin_node,
+        leaf_node,
+        pull,
+    }
+}
+
+async fn agent_request(node: &TestNode, req: Value) -> Value {
+    let stream = UnixStream::connect(&node.agent_sock_path).await.unwrap();
+    let (reader, mut writer) = stream.into_split();
+    writer
+        .write_all(format!("{req}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(reader).read_line(&mut line).await.unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+/// The first inbox message on `node` containing `needle`, waited for up to 10s.
+async fn inbox_with(node: &TestNode, needle: &str) -> Option<String> {
+    for _ in 0..500 {
+        if let Some(m) = node
+            .inbox_rx
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| m.contains(needle))
+        {
+            return Some(m.clone());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    None
+}
+
+fn mailbox_rows(node: &TestNode, peer: &str) -> usize {
+    storage::count_peer_mailbox_messages(&node.db.lock().unwrap(), peer).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_routed_node_to_leaf_reply_and_leaf_to_node() {
+    let trio = routed_trio(&["send", "reply"], &[]).await;
+
+    // Node -> hub -> leaf: the hub queues for the leaf and the sender sees `queued`.
+    let sent = agent_request(
+        &trio.origin,
+        serde_json::json!({
+            "action": "send",
+            "to": format!("{ROUTE_LEAF_SESSION}@{}", trio.leaf_node),
+            "text": "routed hello",
+        }),
+    )
+    .await;
+    assert_eq!(sent["status"], "ok", "{sent}");
+    assert_eq!(sent["outcome"], "queued", "{sent}");
+    let id = sent["message_id"].as_str().unwrap().to_string();
+
+    // The leaf delivers it, attributed to the original sender's node, not the hub.
+    let delivered = inbox_with(&trio.leaf, "routed hello")
+        .await
+        .expect("routed message delivered on the leaf");
+    assert!(delivered.contains(&trio.origin_node), "{delivered}");
+    for _ in 0..250 {
+        if mailbox_rows(&trio.hub, "route-leaf") == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        mailbox_rows(&trio.hub, "route-leaf"),
+        0,
+        "leaf ACK settles custody"
+    );
+
+    // The leaf's reply goes back through the hub to the original sender.
+    let replied = agent_request(
+        &trio.leaf,
+        serde_json::json!({"action": "reply", "message_id": id, "text": "routed answer"}),
+    )
+    .await;
+    assert_eq!(replied["status"], "ok", "{replied}");
+    let reply = inbox_with(&trio.origin, "routed answer")
+        .await
+        .expect("reply pushed back to the origin");
+    assert!(
+        reply.contains(&trio.leaf_node),
+        "reply shown from the leaf: {reply}"
+    );
+    let record: Value = reqwest::get(format!("http://{}/v1/messages/{id}", trio.origin.http_addr))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(record["replies"][0]["text"], "routed answer", "{record}");
+
+    // Leaf -> hub -> node: pushed to the node, which admits it by its route, not `relayed`.
+    let back = agent_request(
+        &trio.leaf,
+        serde_json::json!({
+            "action": "send",
+            "to": format!("{ROUTE_ORIGIN_SESSION}@{}", trio.origin_node),
+            "text": "routed from the leaf",
+        }),
+    )
+    .await;
+    assert_eq!(back["status"], "ok", "{back}");
+    assert_eq!(back["outcome"], "delivered", "{back}");
+    let got = inbox_with(&trio.origin, "routed from the leaf")
+        .await
+        .expect("leaf message delivered on the node");
+    assert!(got.contains(&trio.leaf_node), "{got}");
+
+    // A retry of the same id is answered from the hub's record: one effect.
+    let n_before = trio.leaf.inbox_rx.lock().unwrap().len();
+    let envelope = FedEnvelope {
+        v: xmsg::fed::WIRE_VERSION,
+        id: id.clone(),
+        origin: storage::Origin::instance(ROUTE_ORIGIN_SESSION, "route-origin", None),
+        to: FedTarget {
+            r#ref: format!("{ROUTE_LEAF_SESSION}@{}", trio.leaf_node),
+        },
+        body: "routed hello".into(),
+        attachments: vec![],
+        thread_id: id.clone(),
+        created_at: storage::now_epoch_secs(),
+        forwarded: None,
+    };
+    let retry = send_federated_message(&trio.origin.fed_state, "route-hub", &envelope)
+        .await
+        .unwrap();
+    assert_eq!(retry.message_id, id);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        mailbox_rows(&trio.hub, "route-leaf"),
+        0,
+        "retry not re-queued"
+    );
+    assert_eq!(trio.leaf.inbox_rx.lock().unwrap().len(), n_before);
+
+    // Another sender reusing that id is refused, never answered from the first's record.
+    let reused = FedEnvelope {
+        to: FedTarget {
+            r#ref: format!("{ROUTE_ORIGIN_SESSION}@{}", trio.origin_node),
+        },
+        origin: storage::Origin::instance(ROUTE_LEAF_SESSION, "route-leaf", None),
+        ..envelope
+    };
+    let err = send_federated_message(&trio.leaf.fed_state, "route-hub", &reused)
+        .await
+        .expect_err("a reused id from another sender must be refused");
+    assert!(err.to_string().contains("already in use"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_routed_sender_outside_grant_denied_even_with_relayed() {
+    // The leaf grants its hub the legacy `relayed` right, but its route admits only
+    // another principal: the original sender is refused, and told so.
+    let trio = routed_trio(&["send", "reply", "relayed"], &["someone-else"]).await;
+    let sent = agent_request(
+        &trio.origin,
+        serde_json::json!({
+            "action": "send",
+            "to": format!("{ROUTE_LEAF_SESSION}@{}", trio.leaf_node),
+            "text": "routed secret",
+        }),
+    )
+    .await;
+    assert_eq!(sent["status"], "ok", "{sent}");
+    assert_eq!(sent["outcome"], "queued", "{sent}");
+    let notice = inbox_with(&trio.origin, "denied")
+        .await
+        .expect("the sender receives the leaf's denial");
+    assert!(notice.contains("not allowed"), "{notice}");
+    assert!(
+        !trio
+            .leaf
+            .inbox_rx
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.contains("routed secret")),
+        "denied routed message must not be delivered"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_routed_unknown_nodes() {
+    let trio = routed_trio(&["send", "reply"], &[]).await;
+    // Not a route member: unknown here, nothing leaves this node.
+    let local = agent_request(
+        &trio.origin,
+        serde_json::json!({"action": "send", "to": "x@strangernode", "text": "lost"}),
+    )
+    .await;
+    assert_ne!(local["status"], "ok", "{local}");
+    assert!(
+        local.to_string().contains("unknown node 'strangernode'"),
+        "{local}"
+    );
+    // A member the hub does not know: refused by the hub as unknown, never queued.
+    let remote = agent_request(
+        &trio.origin,
+        serde_json::json!({"action": "send", "to": "x@ghostnode", "text": "lost"}),
+    )
+    .await;
+    assert_ne!(remote["status"], "ok", "{remote}");
+    assert!(remote.to_string().contains("ghostnode"), "{remote}");
+    assert_eq!(mailbox_rows(&trio.hub, "route-leaf"), 0);
 }

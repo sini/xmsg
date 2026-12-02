@@ -80,6 +80,45 @@ let
         default = false;
         description = "Route outbound sends for unknown nodes through this peer (the leaf's one hub, src/fed.rs).";
       };
+      route = mkOption {
+        type = types.nullOr (
+          types.submodule {
+            options = {
+              members = mkOption {
+                type = types.listOf types.str;
+                description = "Canonical node names reached through this peer, the designated hub.";
+              };
+              allow = mkOption {
+                type = types.listOf (
+                  types.enum [
+                    "send"
+                    "reply"
+                  ]
+                );
+                default = [ ];
+                description = "What a member may send here through the hub; empty denies.";
+              };
+              principals = mkOption {
+                type = types.listOf types.str;
+                default = [ ];
+                description = "Sender filters for routed messages, as `principals`.";
+              };
+              targets = mkOption {
+                type = types.nullOr (types.listOf types.str);
+                default = null;
+                description = "Local targets a routed sender may reach, as `targets`.";
+              };
+            };
+          }
+        );
+        default = null;
+        description = "Transparent routing: this peer is the designated hub, and a message it relays from a member is admitted by this policy for its original sender (at most one entry).";
+      };
+      routed = mkOption {
+        type = types.bool;
+        default = false;
+        description = "On a hub: relay this peer's sends to other routed peers, and theirs to it.";
+      };
     };
   };
 
@@ -100,6 +139,14 @@ let
     // lib.optionalAttrs p.leaf { leaf = true; }
     // lib.optionalAttrs p.observeLabels { observe_labels = true; }
     // lib.optionalAttrs p.defaultRoute { default_route = true; }
+    // lib.optionalAttrs (p.route or null != null) {
+      route = {
+        inherit (p.route) members allow;
+      }
+      // lib.optionalAttrs (p.route.principals != [ ]) { inherit (p.route) principals; }
+      // lib.optionalAttrs (p.route.targets != null) { inherit (p.route) targets; };
+    }
+    // lib.optionalAttrs (p.routed or false) { routed = true; }
     // lib.optionalAttrs (p.principals != [ ]) { inherit (p) principals; };
 
   mkPeersFile =

@@ -21,12 +21,13 @@ A fleet value holds public topology data only (never private keys):
 - `meshes`: list of symmetric node meshes (`members`, `allow`, `targets`, `principals`, `observeLabels`, `mailbox`).
 - `grants.<granter>.<grantee>`: directional grants (`allow`, `targets`, `principals`, `observeLabels`, `mailbox`, `replace`).
 - `relays.<leaf>`: pairwise relay routes (`via` hub, `to` recipient nodes).
+- `routes.<hub>`: transparent routing through `<hub>` (`members`, `allow`, `principals`, `targets`). Off unless declared.
 
 ## Admission checks (`lib.fleet.check`)
 
-`lib.fleet.check fleet` returns a list of `{ assertion; message; }` records enforcing `F1`–`F10`:
+`lib.fleet.check fleet` returns a list of `{ assertion; message; }` records enforcing `F1`–`F11`:
 
-- **F1**: every name referenced in `meshes`, `grants`, `relays`, and `acceptRelayed` is declared; no self-grants.
+- **F1**: every name referenced in `meshes`, `grants`, `relays`, `acceptRelayed`, and `routes` is declared; no self-grants.
 - **F2**: every node's name matches the name derived from its SPIFFE identity; no `node` is named `<u>.collector`.
 - **F3**: node identities are unique and contain no `*` wildcard.
 - **F4**: leaves link only `node`s (at least one); every `node` has a valid `host:port` (or `[ipv6]:port`) address; leaf-to-hub grants or relays require `mailbox = true` on the hub's grant to the leaf; `mailbox = true` appears only on grants to leaves.
@@ -36,13 +37,35 @@ A fleet value holds public topology data only (never private keys):
 - **F8**: explicit grants and meshes do not set `forward`, `relayed`, or `relay`; `observeLabels` requires `observe`; `targets`/`principals` contain no empty strings or retired prefixes (`svc:`, `session:`, `claude:`, `agy:`, `pi:`, `http:`).
 - **F9**: overlapping meshes must agree after normalisation; explicit grants on mesh-covered pairs require `replace = true`, and `replace = true` is forbidden without a covering mesh.
 - **F10**: same-user `node` pairs must be granted in both directions or neither.
+- **F11**: a route's hub is a `node`; it has at least two members, none listed twice, none the hub, a collector, or a route hub; a `node` member belongs to the hub's user (a leaf member is linked to the hub); `G(hub, m)` and `G(m, hub)` include `send` for every member; each node is a member of at most one route; the route's `principals` and `targets` pass the `F8` string rules.
+
+## Transparent routing (`routes`)
+
+On the main branch, not yet released.
+
+```nix
+routes."alice.hub" = {
+  members = [ "alice.laptop" "gateway.mcp" ];
+  # allow = [ "send" "reply" ];  # the default
+  # principals = [ ];            # any sender of a member
+  # targets = null;              # any local target
+};
+```
+
+Every member reaches every other member through `alice.hub`, in both directions. The hub's
+entries for the members render `routed = true`; each member's entry for the hub renders
+`route = { members; allow; ... }`, listing the other members. One policy covers the whole
+fleet route; narrow it by member list (node), `principals` (service or instance) and
+`targets`. Existing grants, meshes and relays render unchanged. See
+[transparent routing](/concepts/federation/#transparent-routing-through-a-hub) for what the hub
+checks, what each recipient checks, and what a relay can read.
 
 ## Renderers
 
 Every renderer runs `lib.fleet.check` first and throws if any check fails:
 
 - `lib.fleet.peersFor { fleet; self; }`: Nix attrset matching `peerType`.
-- `lib.fleet.peersRenderedFor { fleet; self; }`: JSON-ready attrset using loader field names (`default_route`, `observe_labels`).
+- `lib.fleet.peersRenderedFor { fleet; self; }`: JSON-ready attrset using loader field names (`default_route`, `observe_labels`, `route`, `routed`).
 - `lib.fleet.peersJsonFor { fleet; self; }`: `builtins.toJSON` of `peersRenderedFor`.
 - `lib.fleet.collectorSourcesFor { fleet; self; }`: sorted `{ node; address; identity; ca; }` list for a collector.
 - `lib.fleet.reachableFor { fleet; self; }`: `{ direct; relayed; }` reachability summary for a node or leaf.

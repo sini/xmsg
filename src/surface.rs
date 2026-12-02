@@ -2761,6 +2761,14 @@ async fn deliver_send(
                     cached: false,
                     id: false,
                 }
+            } else if let Some(hub) = peers.route_for(n) {
+                // Transparent routing: a member node is reached through the designated hub.
+                Dest::Peer {
+                    node: hub.to_string(),
+                    key: format!("{target_ref}@{n}"),
+                    cached: false,
+                    id: false,
+                }
             } else if let Some(hub_peer) = peers.default_route_link() {
                 let wire_node = peers
                     .key_for(n)
