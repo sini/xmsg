@@ -2664,6 +2664,8 @@ fn crash_after_nth_frame_keeps_charge() {
                 "lifecycle::tests::crash_after_nth_frame_keeps_charge",
             ])
             .env(CHILD_SOCKET, &socket)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap(),
     );
