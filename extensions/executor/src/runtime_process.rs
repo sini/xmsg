@@ -1357,3 +1357,259 @@ sys.exit(23 if inherited else 0)",
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lifecycle::tests::{
+        finish_prompt, fixture_with_turn_budget_at, fixture_with_turn_budget_in, peer, submit,
+        submit_at, EPOCH,
+    };
+    use std::process::{Command as ProcessCommand, Stdio};
+
+    fn spawn_sink_child() -> (Child, ChildStdin) {
+        let mut child = ProcessCommand::new("sh")
+            .args(["-c", "cat >/dev/null"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        (child, stdin)
+    }
+
+    #[test]
+    fn content_overflow_is_terminal() {
+        let now = unix_now().unwrap();
+        // Arm 1: content arm of Session::schedule (kills Mutant A and Mutant A2).
+        {
+            let mut f = fixture_with_turn_budget_at(true, i64::MAX, Some(1), None, Some(now));
+            f.service
+                .journal
+                .lock()
+                .unwrap()
+                .queue_native(1, &|| Ok(now))
+                .unwrap();
+            let (res, _) = submit_at(&mut f, 1, EPOCH, now);
+            assert!(res.unwrap());
+            let rpc: String = f
+                .service
+                .journal
+                .lock()
+                .unwrap()
+                .db
+                .query_row(
+                    "SELECT rpc_id FROM native_operations WHERE admission_id=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            finish_prompt(&mut f, serde_json::from_str(&rpc).unwrap());
+
+            let content_rec = serde_json::to_string(&crate::membership::ContentRecord {
+                message_id: "msg-overflow-1".into(),
+                from_name: "worker".into(),
+                text: "auto".into(),
+                envelope: "auto".into(),
+                origin: xmsg::client::Origin {
+                    node: "node".into(),
+                    id: None,
+                    service: Some("worker".into()),
+                    label: None,
+                },
+                attachments: vec![],
+                in_reply_to: None,
+            })
+            .unwrap();
+            let policy = f.service.journal.lock().unwrap().runtime_policy.clone();
+            let native = {
+                let j = f.service.journal.lock().unwrap();
+                j.db.execute(
+                    "INSERT INTO execution_content VALUES('session-1',1,'msg-overflow-1',?1,?2)",
+                    rusqlite::params![&content_rec, content_rec.len() as i64],
+                )
+                .unwrap();
+                crate::lifecycle::binding(&j.db, "session-1", 1).unwrap()
+            };
+
+            let mut journal = Journal::open_existing(&f.configuration.paths.journal).unwrap();
+            journal.runtime_policy = policy;
+            if unsafe { libc::getpgrp() } != std::process::id() as i32 {
+                assert_eq!(unsafe { libc::setpgid(0, 0) }, 0);
+            }
+            let (backend, input) = spawn_sink_child();
+            let mut session = Session {
+                journal,
+                driver: f.driver,
+                backend,
+                input,
+                binding: native,
+                expires: Instant::now() + Duration::from_secs(5),
+                content: Some(RuntimeContent {
+                    config: f.configuration.bus.clone().unwrap(),
+                    listener: None,
+                    service: None,
+                    journal: f.configuration.paths.journal.clone(),
+                    descriptor: serde_json::Value::Null,
+                }),
+                refresh_caller_fixtures: false,
+            };
+            assert!(session.driver.human_mode_observed());
+            let err = session
+                .schedule(Instant::now() + Duration::from_secs(2))
+                .unwrap_err();
+            unsafe {
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            }
+            assert!(
+                matches!(err, SupervisorError::Journal(ErrorCode::ResourceLimit)),
+                "content overflow must stop terminally, got {err:?}"
+            );
+            assert!(
+                session.backend.try_wait().unwrap().is_some(),
+                "content overflow left backend alive"
+            );
+        }
+
+        // Arm 2: lifecycle arm of Session::schedule (kills Mutant A2).
+        {
+            let mut f = fixture_with_turn_budget_at(false, i64::MAX, Some(1), None, Some(now));
+            f.service
+                .journal
+                .lock()
+                .unwrap()
+                .queue_native(1, &|| Ok(now))
+                .unwrap();
+            let (res, _) = submit_at(&mut f, 1, EPOCH, now);
+            assert!(res.unwrap());
+            let rpc: String = f
+                .service
+                .journal
+                .lock()
+                .unwrap()
+                .db
+                .query_row(
+                    "SELECT rpc_id FROM native_operations WHERE admission_id=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            finish_prompt(&mut f, serde_json::from_str(&rpc).unwrap());
+            f.service
+                .lifecycle(
+                    peer(),
+                    crate::protocol::ControlRequest {
+                        version: 1,
+                        request_id: "send".into(),
+                        target: Some(crate::protocol::Target::Execution {
+                            session_id: "session-1".into(),
+                            generation: 1,
+                        }),
+                        action: crate::protocol::Action::Send(crate::protocol::SendArgs {
+                            text: "queued content".into(),
+                            prefer_live: None,
+                        }),
+                        deadline: Some(now + 60),
+                    },
+                    now,
+                )
+                .unwrap();
+
+            let policy = f.service.journal.lock().unwrap().runtime_policy.clone();
+            let native = {
+                let j = f.service.journal.lock().unwrap();
+                crate::lifecycle::binding(&j.db, "session-1", 1).unwrap()
+            };
+            let mut journal = Journal::open_existing(&f.configuration.paths.journal).unwrap();
+            journal.runtime_policy = policy;
+            if unsafe { libc::getpgrp() } != std::process::id() as i32 {
+                assert_eq!(unsafe { libc::setpgid(0, 0) }, 0);
+            }
+            let (backend, input) = spawn_sink_child();
+            let mut session = Session {
+                journal,
+                driver: f.driver,
+                backend,
+                input,
+                binding: native,
+                expires: Instant::now() + Duration::from_secs(5),
+                content: None,
+                refresh_caller_fixtures: false,
+            };
+            let err = session
+                .schedule(Instant::now() + Duration::from_secs(2))
+                .unwrap_err();
+            unsafe {
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            }
+            assert!(
+                matches!(err, SupervisorError::Journal(ErrorCode::ResourceLimit)),
+                "lifecycle overflow must stop terminally, got {err:?}"
+            );
+            assert!(
+                session.backend.try_wait().unwrap().is_some(),
+                "lifecycle overflow left backend alive"
+            );
+        }
+    }
+
+    #[test]
+    fn content_limit_ends_generation() {
+        let mut f = fixture_with_turn_budget_in(false, i64::MAX, Some(4), None);
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .queue_native(1, &|| Ok(101))
+            .unwrap();
+        let (res, _) = submit(&mut f, 1, EPOCH);
+        assert!(res.unwrap());
+
+        let (native, policy) = {
+            let j = f.service.journal.lock().unwrap();
+            // Lower max_content_bytes in resolved admission to 8 so the next event exhausts content budget
+            // while turns remain (1 of 4 used).
+            j.db.execute(
+                "UPDATE admissions SET resolved = json_set(resolved, '$.budget.max_content_bytes', 8) WHERE id=1",
+                [],
+            )
+            .unwrap();
+            (
+                crate::lifecycle::binding(&j.db, "session-1", 1).unwrap(),
+                j.runtime_policy.clone(),
+            )
+        };
+        let mut journal = Journal::open_existing(&f.configuration.paths.journal).unwrap();
+        journal.runtime_policy = policy;
+        let (backend, input) = spawn_sink_child();
+        let mut session = Session {
+            journal,
+            driver: f.driver,
+            backend,
+            input,
+            binding: native,
+            expires: Instant::now() + Duration::from_secs(5),
+            content: None,
+            refresh_caller_fixtures: false,
+        };
+        let big_note = Frame::Notification(crate::framing::Notification {
+            jsonrpc: "2.0".into(),
+            method: "session/update".into(),
+            params: Some(serde_json::json!({
+                "sessionId": "fake-native-session",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "x".repeat(64) }
+                }
+            })),
+        });
+        let err = session.observe(big_note).unwrap_err();
+        let _ = session.backend.kill();
+        let _ = session.backend.wait();
+        assert!(
+            matches!(err, SupervisorError::Journal(ErrorCode::ResourceLimit)),
+            "content exhaustion must end generation, got {err:?}"
+        );
+    }
+}

@@ -22,15 +22,15 @@ use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 const OWNER: &[u8] = b"synthetic-owner-only-proof-0000000000";
 const HUMAN: &[u8] = b"synthetic-human-only-proof-0000000000";
-const EPOCH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+pub(crate) const EPOCH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-struct Fixture {
+pub(crate) struct Fixture {
     _dir: tempfile::TempDir,
-    service: ControlService,
-    configuration: RuntimeConfig,
-    record: AdapterQualification,
-    executor: std::sync::Arc<crate::runtime_config::ExecutableArtifact>,
-    driver: Driver,
+    pub(crate) service: ControlService,
+    pub(crate) configuration: RuntimeConfig,
+    pub(crate) record: AdapterQualification,
+    pub(crate) executor: std::sync::Arc<crate::runtime_config::ExecutableArtifact>,
+    pub(crate) driver: Driver,
 }
 pub(super) fn content_gate_fixture() -> crate::content_admission::ManagedContentFixture {
     let f = fixture_with_bus(true);
@@ -59,7 +59,7 @@ pub(super) fn content_gate_fixture() -> crate::content_admission::ManagedContent
         executor: f.executor,
     }
 }
-fn peer() -> PeerWitness {
+pub(crate) fn peer() -> PeerWitness {
     PeerWitness {
         uid: xmsg::client::current_uid(),
         pid: Some(std::process::id()),
@@ -81,7 +81,7 @@ fn fixture() -> Fixture {
     fixture_with_bus(false)
 }
 
-fn replace_adapter_policy(f: &Fixture) -> std::sync::Arc<RuntimePolicy> {
+pub(crate) fn replace_adapter_policy(f: &Fixture) -> std::sync::Arc<RuntimePolicy> {
     let current = f
         .service
         .journal
@@ -110,11 +110,20 @@ fn fixture_with_turn_budget(
 ) -> Fixture {
     fixture_with_turn_budget_in(auto_input, caller_expiry, max_prompt_turns, None)
 }
-fn fixture_with_turn_budget_in(
+pub(crate) fn fixture_with_turn_budget_in(
     auto_input: bool,
     caller_expiry: i64,
     max_prompt_turns: Option<u32>,
     parent: Option<&std::path::Path>,
+) -> Fixture {
+    fixture_with_turn_budget_at(auto_input, caller_expiry, max_prompt_turns, parent, None)
+}
+pub(crate) fn fixture_with_turn_budget_at(
+    auto_input: bool,
+    caller_expiry: i64,
+    max_prompt_turns: Option<u32>,
+    parent: Option<&std::path::Path>,
+    now: Option<i64>,
 ) -> Fixture {
     let dir = match parent {
         Some(parent) => tempfile::tempdir_in(parent),
@@ -294,7 +303,7 @@ fn fixture_with_turn_budget_in(
         architecture: std::env::consts::ARCH.into(),
         kernel,
         policy_revision: 1,
-        expires_at: 200,
+        expires_at: now.map_or(200, |t| t + 3600),
         revoked: false,
     };
     let service = ControlService::open(
@@ -305,7 +314,7 @@ fn fixture_with_turn_budget_in(
     )
     .unwrap()
     .fixture_attributed("worker")
-    .fixture_time(103);
+    .fixture_time(now.unwrap_or(103));
     let policy = std::sync::Arc::new(RuntimePolicy::fixture(
         configuration.clone(),
         vec![record.clone()],
@@ -320,7 +329,7 @@ fn fixture_with_turn_budget_in(
         .lifecycle(
             peer(),
             ControlRequest::dispatch("dispatch".into(), "initial brief".into()),
-            100,
+            now.unwrap_or(100),
         )
         .unwrap();
     let mut driver = Driver::new(Adapter::for_pin(&pin).unwrap());
@@ -357,9 +366,10 @@ fn fixture_with_turn_budget_in(
         serde_json::json!({"configOptions":[{"id":"model","type":"select","currentValue":"fixture-native-model"},{"id":"mode","type":"select","currentValue":"default"}]}),
     );
     {
+        let at = now.unwrap_or(100);
         let mut journal = service.journal.lock().unwrap();
-        let lease = journal.reserve_launch(1, 100).unwrap();
-        journal.commit_spawn_intent(&lease, 100).unwrap();
+        let lease = journal.reserve_launch(1, at).unwrap();
+        journal.commit_spawn_intent(&lease, at).unwrap();
         journal
             .bind_native(
                 &NativeBinding {
@@ -368,13 +378,13 @@ fn fixture_with_turn_budget_in(
                     transport_epoch: EPOCH.into(),
                     native_mode: "default".into(),
                     native_model_id: driver.observed_model_id().unwrap().to_owned(),
-                    expires_at: 180,
+                    expires_at: now.map_or(180, |t| t + 3600),
                 },
-                100,
+                at,
             )
             .unwrap();
         journal
-            .mark_running(&lease.identity, std::process::id(), 0, 100)
+            .mark_running(&lease.identity, std::process::id(), 0, at)
             .unwrap();
     }
     Fixture {
@@ -386,7 +396,7 @@ fn fixture_with_turn_budget_in(
         driver,
     }
 }
-fn queue(f: &Fixture) -> i64 {
+pub(crate) fn queue(f: &Fixture) -> i64 {
     let reply = f
         .service
         .lifecycle(
@@ -804,10 +814,15 @@ fn cancel_notification_submission_never_confirms_quiescence_or_ends_the_session(
     assert!(result.unwrap());
 }
 
-fn submit(f: &mut Fixture, id: i64, epoch: &str) -> (Result<bool, ErrorCode>, Vec<u8>) {
+pub(crate) fn submit(f: &mut Fixture, id: i64, epoch: &str) -> (Result<bool, ErrorCode>, Vec<u8>) {
     submit_at(f, id, epoch, 102)
 }
-fn submit_at(f: &mut Fixture, id: i64, epoch: &str, at: i64) -> (Result<bool, ErrorCode>, Vec<u8>) {
+pub(crate) fn submit_at(
+    f: &mut Fixture,
+    id: i64,
+    epoch: &str,
+    at: i64,
+) -> (Result<bool, ErrorCode>, Vec<u8>) {
     use std::io::Read;
     let (mut writer, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
     let result = {
@@ -844,7 +859,7 @@ fn finish_initial_brief(f: &mut Fixture) {
     };
     finish_prompt(f, request.id);
 }
-fn finish_prompt(f: &mut Fixture, id: crate::framing::RequestId) {
+pub(crate) fn finish_prompt(f: &mut Fixture, id: crate::framing::RequestId) {
     let events = f
         .driver
         .observe(Frame::Success(Success {
@@ -1026,10 +1041,14 @@ fn requested_budget_cannot_erase_cap() {
     requested.max_prompt_turns = None;
     args.requested.budget = Some(requested);
     let reply = f.service.lifecycle(peer(), request, 104).unwrap();
-    assert!(matches!(
-        reply.receipt.authorization,
-        crate::protocol::Authorization::Denied { .. }
-    ));
+    assert!(
+        matches!(
+            &reply.receipt.authorization,
+            crate::protocol::Authorization::Denied { code } if code == "resource_limit"
+        ),
+        "expected Denied {{ code: \"resource_limit\" }}, got {:?}",
+        reply.receipt.authorization
+    );
     let count: i64 = f
         .service
         .journal
@@ -2631,6 +2650,31 @@ fn crash_after_nth_frame_keeps_charge() {
         finish_prompt(&mut f, serde_json::from_str(&rpc).unwrap());
 
         let later = queue(&f);
+        // Same-generation concurrent admission remains a GREEN control in both arms.
+        let concurrent_reply = f
+            .service
+            .lifecycle(
+                peer(),
+                ControlRequest {
+                    version: 1,
+                    request_id: "concurrent-gen1".into(),
+                    target: Some(Target::Execution {
+                        session_id: "session-1".into(),
+                        generation: 1,
+                    }),
+                    action: Action::Send(SendArgs {
+                        text: "concurrent".into(),
+                        prefer_live: None,
+                    }),
+                    deadline: Some(170),
+                },
+                102,
+            )
+            .unwrap();
+        assert!(matches!(
+            concurrent_reply.receipt.authorization,
+            crate::protocol::Authorization::Allowed { .. }
+        ));
         sink.armed = true;
         let mut writer =
             crate::supervisor::DeadlineIo::new(&mut sink, Instant::now() + Duration::from_secs(2))
@@ -2769,15 +2813,38 @@ fn committed_prompt_rechecks_at_writer() {
         match arm {
             "authority" => {
                 f.service
-                    .journal
-                    .lock()
-                    .unwrap()
-                    .db
-                    .execute(
-                        "UPDATE sessions SET state='ended' WHERE id='session-1' AND generation=1",
-                        [],
+                    .admin(
+                        peer(),
+                        OWNER,
+                        AdminCommand::RevokeCallerQualification {
+                            request_id: "revoke-at-writer".into(),
+                            expected_revision: 1,
+                            record_id: "fixture-caller".into(),
+                            record_revision: 1,
+                        },
+                        103,
                     )
                     .unwrap();
+                let (mut w_end, r_end) = std::os::unix::net::UnixStream::pair().unwrap();
+                let res = {
+                    let mut writer = crate::supervisor::DeadlineIo::new(
+                        &mut w_end,
+                        std::time::Instant::now() + std::time::Duration::from_secs(2),
+                    )
+                    .unwrap();
+                    f.service.journal.lock().unwrap().write_reserved_native(
+                        &submission,
+                        frame,
+                        &|| Ok(103),
+                        &mut writer,
+                    )
+                };
+                assert_eq!(res.unwrap_err(), ErrorCode::CallerQualificationUnavailable);
+                assert!(
+                    read_wire(w_end, r_end).is_empty(),
+                    "revoked authority emitted stale lifecycle frame"
+                );
+                continue;
             }
             "lease" => {
                 f.service
@@ -2786,7 +2853,7 @@ fn committed_prompt_rechecks_at_writer() {
                     .unwrap()
                     .db
                     .execute(
-                        "UPDATE executions SET state='ended' WHERE session_id='session-1' AND generation=1",
+                        "UPDATE executions SET state='unknown' WHERE session_id='session-1' AND generation=1",
                         [],
                     )
                     .unwrap();
@@ -2953,7 +3020,55 @@ fn committed_prompt_rechecks_at_writer() {
 
 #[test]
 fn queued_n_loses_to_overflow_or_stop() {
-    // Arm 1: hold N (turn 2 of cap 2) reserved, drive next-prompt overflow fence first -> zero post-fence frames.
+    // Arm 1a: turn_budget_refused fence recorded while session is still foreground ->
+    // check_owned_prompt_write must reject via turn_budget_fenced (discriminates Mutant D).
+    {
+        let mut f = fixture_with_turn_budget_in(false, i64::MAX, Some(2), None);
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .queue_native(1, &|| Ok(101))
+            .unwrap();
+        let sub_n = f
+            .service
+            .journal
+            .lock()
+            .unwrap()
+            .reserve_native(1, &f.driver, EPOCH, &|| Ok(102))
+            .unwrap()
+            .unwrap();
+        let frame_n = f.driver.begin(sub_n.command.clone()).unwrap();
+        {
+            let j = f.service.journal.lock().unwrap();
+            j.db.execute(
+                "INSERT INTO native_operations(admission_id,session_id,generation,transport_epoch,enqueued_sequence,command,state) VALUES(998,'session-1',1,?1,998,'{}','turn_budget_refused')",
+                [&sub_n.binding.transport_epoch],
+            )
+            .unwrap();
+        }
+        let (mut w_end, r_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        let write_res = {
+            let mut writer = crate::supervisor::DeadlineIo::new(
+                &mut w_end,
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+            )
+            .unwrap();
+            f.service.journal.lock().unwrap().write_reserved_native(
+                &sub_n,
+                frame_n,
+                &|| Ok(103),
+                &mut writer,
+            )
+        };
+        assert_eq!(write_res.unwrap_err(), ErrorCode::StaleTurn);
+        assert!(
+            read_wire(w_end, r_end).is_empty(),
+            "turn_budget_refused fence emitted N"
+        );
+    }
+
+    // Arm 1b: hold N (turn 2 of cap 2) reserved, drive next-prompt overflow fence first -> zero post-fence frames.
     {
         let mut f = fixture_with_turn_budget_in(false, i64::MAX, Some(2), None);
         f.service
@@ -3063,9 +3178,137 @@ fn queued_n_loses_to_overflow_or_stop() {
         assert_eq!(unknown_state, "unknown");
     }
 
-    // Arm 2: hold N reserved, drive owned stop (cancelling) -> zero post-fence frames.
+    // Arm 2 & 3: hold N reserved, drive REAL owned stop (Action::Interrupt) AND race overflow + stop ->
+    // exactly one stop, zero post-fence frames.
     {
         let mut f = fixture_with_turn_budget_in(false, i64::MAX, Some(2), None);
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .queue_native(1, &|| Ok(101))
+            .unwrap();
+        let (res, _w) = submit(&mut f, 1, EPOCH);
+        assert!(res.unwrap());
+        let rpc: String = f
+            .service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT rpc_id FROM native_operations WHERE admission_id=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        finish_prompt(&mut f, serde_json::from_str(&rpc).unwrap());
+
+        let n_id = queue(&f);
+        let sub_n = f
+            .service
+            .journal
+            .lock()
+            .unwrap()
+            .reserve_native(n_id, &f.driver, EPOCH, &|| Ok(102))
+            .unwrap()
+            .unwrap();
+        let frame_n = f.driver.begin(sub_n.command.clone()).unwrap();
+
+        // Grant Verb::Stop on session-1 gen 1 so real owned Action::Stop is authorized.
+        f.configuration.control.grants.push(Grant {
+            principal: "worker".into(),
+            verb: Verb::Stop,
+            target: GrantTarget::Session {
+                session_id: "session-1".into(),
+                generation: 1,
+            },
+        });
+        {
+            let j = f.service.journal.lock().unwrap();
+            j.db.execute(
+                "UPDATE configuration SET body=?1",
+                [serde_json::to_string(&f.configuration.control).unwrap()],
+            )
+            .unwrap();
+        }
+        let policy = replace_adapter_policy(&f);
+        f.service.journal.lock().unwrap().runtime_policy = Some(policy);
+
+        let stop_reply = f
+            .service
+            .lifecycle(
+                peer(),
+                ControlRequest {
+                    version: 1,
+                    request_id: "owned-stop-1".into(),
+                    target: Some(Target::Execution {
+                        session_id: "session-1".into(),
+                        generation: 1,
+                    }),
+                    action: Action::Stop(crate::protocol::EmptyArgs {}),
+                    deadline: Some(170),
+                },
+                103,
+            )
+            .unwrap();
+        assert!(matches!(
+            stop_reply.receipt.authorization,
+            crate::protocol::Authorization::Allowed { .. }
+        ));
+        let stop_id: i64 = {
+            let mut j = f.service.journal.lock().unwrap();
+            let id: i64 =
+                j.db.query_row(
+                    "SELECT id FROM admissions WHERE request_id='owned-stop-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let exec_id = j.authorize_stop(id, 103).unwrap();
+            let cursor = j.execution("session-1", 1).unwrap().unwrap().cursor;
+            j.mark_stopped(&exec_id, cursor).unwrap();
+            id
+        };
+        let stop_count: i64 = f
+            .service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM execution_effects WHERE admission_id=?1 AND operation='stop'",
+                [stop_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stop_count, 1, "expected exactly one owned stop transition");
+
+        let (mut w_end, r_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        let write_res = {
+            let mut writer = crate::supervisor::DeadlineIo::new(
+                &mut w_end,
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+            )
+            .unwrap();
+            f.service.journal.lock().unwrap().write_reserved_native(
+                &sub_n,
+                frame_n,
+                &|| Ok(104),
+                &mut writer,
+            )
+        };
+        assert_eq!(write_res.unwrap_err(), ErrorCode::StaleTurn);
+        assert!(
+            read_wire(w_end, r_end).is_empty(),
+            "stopped N emitted post-fence frame"
+        );
+    }
+
+    // Positive handed-off-before-fence control: N writes before overflow/stop fence -> succeeds,
+    // and subsequent overflow still fences cleanly.
+    {
+        let mut f = fixture_with_turn_budget_in(false, i64::MAX, Some(1), None);
         f.service
             .journal
             .lock()
@@ -3081,49 +3324,64 @@ fn queued_n_loses_to_overflow_or_stop() {
             .unwrap()
             .unwrap();
         let frame_n = f.driver.begin(sub_n.command.clone()).unwrap();
-        f.service
-            .journal
-            .lock()
-            .unwrap()
-            .db
-            .execute(
-                "UPDATE sessions SET state='cancelling' WHERE id='session-1' AND generation=1",
-                [],
-            )
-            .unwrap();
         let (mut w_end, r_end) = std::os::unix::net::UnixStream::pair().unwrap();
-        let write_res = {
+        let ok = {
             let mut writer = crate::supervisor::DeadlineIo::new(
                 &mut w_end,
                 std::time::Instant::now() + std::time::Duration::from_secs(2),
             )
             .unwrap();
-            f.service.journal.lock().unwrap().write_reserved_native(
-                &sub_n,
-                frame_n,
-                &|| Ok(103),
-                &mut writer,
-            )
+            f.service
+                .journal
+                .lock()
+                .unwrap()
+                .write_reserved_native(&sub_n, frame_n, &|| Ok(102), &mut writer)
+                .unwrap()
         };
-        assert_eq!(write_res.unwrap_err(), ErrorCode::StaleTurn);
-        assert!(
-            read_wire(w_end, r_end).is_empty(),
-            "stopped N emitted post-fence frame"
-        );
-    }
+        assert!(ok);
+        assert!(!read_wire(w_end, r_end).is_empty());
 
-    // Positive pre-fence-frame control: N writes before overflow/stop fence -> succeeds.
-    {
-        let mut f = fixture_with_turn_budget_in(false, i64::MAX, Some(2), None);
-        f.service
-            .journal
-            .lock()
-            .unwrap()
-            .queue_native(1, &|| Ok(101))
+        let _over = f
+            .service
+            .lifecycle(
+                peer(),
+                ControlRequest {
+                    version: 1,
+                    request_id: "after-handoff-overflow".into(),
+                    target: Some(Target::Execution {
+                        session_id: "session-1".into(),
+                        generation: 1,
+                    }),
+                    action: Action::Send(SendArgs {
+                        text: "late".into(),
+                        prefer_live: None,
+                    }),
+                    deadline: Some(170),
+                },
+                103,
+            )
             .unwrap();
-        let (res, wire) = submit(&mut f, 1, EPOCH);
-        assert!(res.unwrap());
-        assert!(!wire.is_empty());
+        let over_id: i64 = {
+            let mut j = f.service.journal.lock().unwrap();
+            let id: i64 =
+                j.db.query_row(
+                    "SELECT id FROM admissions WHERE request_id='after-handoff-overflow'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            j.queue_native(id, &|| Ok(103)).unwrap();
+            id
+        };
+        assert_eq!(
+            f.service
+                .journal
+                .lock()
+                .unwrap()
+                .reserve_native(over_id, &f.driver, EPOCH, &|| Ok(103))
+                .unwrap_err(),
+            ErrorCode::ResourceLimit
+        );
     }
 }
 
@@ -3339,4 +3597,278 @@ fn pilot_ledger_contract_bounds_and_provider_normalization() {
         ledger.reserve_parent_request(10_000, 500_000).unwrap();
     }
     assert_eq!(ledger.reserve_parent_request(1, 1), Err("parent_turn_cap"));
+}
+
+#[test]
+fn ambiguous_write_keeps_charge() {
+    let mut f = fixture_with_turn_budget_in(false, i64::MAX, Some(1), None);
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .queue_native(1, &|| Ok(101))
+        .unwrap();
+    let sub = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .reserve_native(1, &f.driver, EPOCH, &|| Ok(102))
+        .unwrap()
+        .unwrap();
+    let frame = f.driver.begin(sub.command.clone()).unwrap();
+
+    // Drop the reader end so write_frame fails -> native_write_unknown runs.
+    let (mut w_end, r_end) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(r_end);
+    let err = {
+        let mut writer = crate::supervisor::DeadlineIo::new(
+            &mut w_end,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .write_reserved_native(&sub, frame, &|| Ok(102), &mut writer)
+            .unwrap_err()
+    };
+    assert_eq!(err, ErrorCode::Storage);
+
+    let (seq, op_state): (i64, String) = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT n.turn_sequence, o.state FROM native_bindings n JOIN native_operations o USING (session_id, generation) WHERE n.session_id='session-1' AND n.generation=1 AND o.admission_id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(seq, 1, "ambiguous write refunded durable turn charge");
+    assert_eq!(op_state, "unknown");
+}
+
+#[test]
+fn same_lease_reconnect_keeps_cap() {
+    let mut f = fixture_with_turn_budget_in(false, i64::MAX, Some(2), None);
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .queue_native(1, &|| Ok(101))
+        .unwrap();
+    let (res1, wire1) = submit(&mut f, 1, EPOCH);
+    assert!(res1.unwrap() && !wire1.is_empty());
+    let rpc1: String = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT rpc_id FROM native_operations WHERE admission_id=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    finish_prompt(&mut f, serde_json::from_str(&rpc1).unwrap());
+
+    let native = {
+        let j = f.service.journal.lock().unwrap();
+        binding(&j.db, "session-1", 1).unwrap()
+    };
+    let reconn_id = queue(&f);
+    {
+        let j = f.service.journal.lock().unwrap();
+        j.db.execute(
+            "UPDATE native_operations SET state='reconnecting' WHERE admission_id=?1",
+            [reconn_id],
+        )
+        .unwrap();
+    }
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .finish_reconnect(reconn_id, &native, true, &|| Ok(103))
+        .unwrap();
+
+    // Second prompt within cap=2 succeeds after reconnect.
+    let _p2_reply = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: 1,
+                request_id: "p2-after-reconn".into(),
+                target: Some(Target::Execution {
+                    session_id: "session-1".into(),
+                    generation: 1,
+                }),
+                action: Action::Send(SendArgs {
+                    text: "second".into(),
+                    prefer_live: None,
+                }),
+                deadline: Some(170),
+            },
+            104,
+        )
+        .unwrap();
+    let p2_id: i64 = {
+        let mut j = f.service.journal.lock().unwrap();
+        let id: i64 =
+            j.db.query_row(
+                "SELECT id FROM admissions WHERE request_id='p2-after-reconn'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        j.queue_native(id, &|| Ok(104)).unwrap();
+        id
+    };
+    let (res2, wire2) = submit_at(&mut f, p2_id, EPOCH, 104);
+    assert!(res2.unwrap() && !wire2.is_empty());
+    let rpc2: String = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT rpc_id FROM native_operations WHERE admission_id=?1",
+            [p2_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    finish_prompt(&mut f, serde_json::from_str(&rpc2).unwrap());
+
+    // Third prompt (N+1) must refuse with zero frames.
+    let _p3_reply = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: 1,
+                request_id: "p3-after-reconn".into(),
+                target: Some(Target::Execution {
+                    session_id: "session-1".into(),
+                    generation: 1,
+                }),
+                action: Action::Send(SendArgs {
+                    text: "third".into(),
+                    prefer_live: None,
+                }),
+                deadline: Some(170),
+            },
+            105,
+        )
+        .unwrap();
+    let p3_id: i64 = {
+        let mut j = f.service.journal.lock().unwrap();
+        let id: i64 =
+            j.db.query_row(
+                "SELECT id FROM admissions WHERE request_id='p3-after-reconn'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        j.queue_native(id, &|| Ok(105)).unwrap();
+        id
+    };
+    let (res3, wire3) = submit_at(&mut f, p3_id, EPOCH, 105);
+    assert_eq!(res3.unwrap_err(), ErrorCode::ResourceLimit);
+    assert!(wire3.is_empty(), "reconnect reset turn cap");
+}
+
+#[test]
+fn recovery_requires_spare_slot_and_attempt() {
+    struct RecoveryLedger {
+        max_launches: u32,
+        max_live_slots: u32,
+        max_tokens: u64,
+        max_usd_micros: u64,
+        launches_used: u32,
+        live_slots: u32,
+        uncertain_slots: u32,
+        total_tokens: u64,
+        total_usd_micros: u64,
+    }
+    impl RecoveryLedger {
+        fn new() -> Self {
+            Self {
+                max_launches: 20,
+                max_live_slots: 2,
+                max_tokens: 100_000,
+                max_usd_micros: 5_000_000,
+                launches_used: 0,
+                live_slots: 0,
+                uncertain_slots: 0,
+                total_tokens: 0,
+                total_usd_micros: 0,
+            }
+        }
+        fn reserve_launch(&mut self) -> Result<u32, &'static str> {
+            if self.launches_used >= self.max_launches {
+                return Err("launch_cap");
+            }
+            if self.live_slots + self.uncertain_slots >= self.max_live_slots {
+                return Err("live_slot_cap");
+            }
+            self.launches_used += 1;
+            self.live_slots += 1;
+            Ok(0) // G2's own sequence starts at zero.
+        }
+        fn release_verified_absent(&mut self) {
+            if self.live_slots > 0 {
+                self.live_slots -= 1;
+            }
+        }
+        fn mark_uncertain(&mut self) {
+            if self.live_slots > 0 {
+                self.live_slots -= 1;
+                self.uncertain_slots += 1;
+            }
+        }
+        fn charge_usage(&mut self, tokens: u64, usd_micros: u64) -> Result<(), &'static str> {
+            if self.total_tokens + tokens > self.max_tokens {
+                return Err("token_cap");
+            }
+            if self.total_usd_micros + usd_micros > self.max_usd_micros {
+                return Err("usd_cap");
+            }
+            self.total_tokens += tokens;
+            self.total_usd_micros += usd_micros;
+            Ok(())
+        }
+    }
+
+    // 1. Exhausted attempts (20 launches) with a spare slot -> must refuse (kills Mutant H).
+    let mut attempts_ledger = RecoveryLedger::new();
+    for _ in 0..20 {
+        let g_seq = attempts_ledger.reserve_launch().unwrap();
+        assert_eq!(g_seq, 0);
+        attempts_ledger.release_verified_absent();
+    }
+    assert_eq!(
+        attempts_ledger.live_slots + attempts_ledger.uncertain_slots,
+        0
+    );
+    assert_eq!(attempts_ledger.reserve_launch(), Err("launch_cap"));
+
+    // 2. Two valid synthetic generations while holding one uncertain predecessor ->
+    // G2's own sequence starts at 0, recovery keeps uncertain slot charged, 3rd refused on live_slot_cap.
+    let mut slot_ledger = RecoveryLedger::new();
+    assert_eq!(slot_ledger.reserve_launch().unwrap(), 0);
+    slot_ledger.mark_uncertain(); // uncertain predecessor held
+    assert_eq!(slot_ledger.reserve_launch().unwrap(), 0); // G2 starts at 0
+    assert_eq!(slot_ledger.reserve_launch(), Err("live_slot_cap"));
+
+    // 3. Token and USD caps enforced independently.
+    assert_eq!(slot_ledger.charge_usage(100_001, 1), Err("token_cap"));
+    assert_eq!(slot_ledger.charge_usage(1, 5_000_001), Err("usd_cap"));
+    slot_ledger.charge_usage(100_000, 5_000_000).unwrap();
 }

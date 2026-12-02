@@ -35,7 +35,7 @@ pub(crate) fn require_action_capability(
 
 #[cfg(test)]
 #[path = "lifecycle_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 pub(crate) fn fixture_content_gate() -> crate::content_admission::ManagedContentFixture {
     tests::content_gate_fixture()

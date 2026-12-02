@@ -438,5 +438,135 @@
     "test_module": "lifecycle::tests",
     "test_file": "extensions/executor/src/lifecycle_tests.rs",
     "assertion": "thirty-third queued native operation accepted"
+  },
+  {
+    "id": "pilot-budget-pre-frame",
+    "file": "extensions/executor/src/lifecycle.rs",
+    "needle": "        if let Command::Prompt { turn_id, .. } = &command {\n            if reserve_prompt_turn(&tx, &native, true)?.is_none() {\n                drop(tx);\n                self.refuse_prompt(&native, PromptOrigin::Lifecycle(id), now)?;\n                return Ok(None);\n            }",
+    "replacement": "        if let Command::Prompt { turn_id, .. } = &command {",
+    "test": "prompt_cap_fences_first_and_later_frames",
+    "test_module": "lifecycle::tests",
+    "test_file": "extensions/executor/src/lifecycle_tests.rs",
+    "assertion": "prompt cap did not fence N+1 frame"
+  },
+  {
+    "id": "pilot-budget-content-prompt",
+    "file": "extensions/executor/src/content_delivery.rs",
+    "needle": "        let Some(sequence) = crate::lifecycle::reserve_prompt_turn(&tx, native, true)? else {\n            drop(tx);\n            self.refuse_prompt(\n                native,\n                crate::lifecycle::PromptOrigin::Content {\n                    message_id: &message_id,\n                    admission_id: origin,\n                },\n                clock()?,\n            )?;\n            return Ok(None);\n        };",
+    "replacement": "        let sequence = 1i64;",
+    "test": "content_prompt_shares_cap_and_stops",
+    "test_module": "lifecycle::tests",
+    "test_file": "extensions/executor/src/lifecycle_tests.rs",
+    "assertion": "content prompt exceeded shared cap"
+  },
+  {
+    "id": "pilot-budget-content-swallowed",
+    "file": "extensions/executor/src/runtime_process.rs",
+    "needle": "            if let Err(ErrorCode::ResourceLimit) = submitted {\n                self.stop_for_prompt_limit()?;\n            }",
+    "replacement": "            let _ = submitted;",
+    "test": "content_overflow_is_terminal",
+    "test_module": "runtime_process::tests",
+    "test_file": "extensions/executor/src/runtime_process.rs",
+    "assertion": "content overflow must stop terminally"
+  },
+  {
+    "id": "pilot-budget-submit-swallowed",
+    "file": "extensions/executor/src/runtime_process.rs",
+    "needle": "        if !crate::lifecycle::turn_budget_fenced(&self.journal.db, &self.binding)? {\n            return Ok(());\n        }",
+    "replacement": "        if true {\n            return Ok(());\n        }",
+    "test": "content_overflow_is_terminal",
+    "test_module": "runtime_process::tests",
+    "test_file": "extensions/executor/src/runtime_process.rs",
+    "assertion": "stop_for_prompt_limit did not stop terminally"
+  },
+  {
+    "id": "pilot-budget-sequence-transaction",
+    "file": "extensions/executor/src/lifecycle.rs",
+    "needle": "    if reserve {\n        tx.execute(\n            \"UPDATE native_bindings SET turn_sequence=turn_sequence+1 WHERE session_id=?1 AND generation=?2\",\n            params![native.identity.session_id, integer(native.identity.generation)?],\n        ).map_err(storage)?;\n    }",
+    "replacement": "    let _ = reserve;",
+    "test": "crash_after_nth_frame_keeps_charge",
+    "test_module": "lifecycle::tests",
+    "test_file": "extensions/executor/src/lifecycle_tests.rs",
+    "assertion": "turn_sequence charge lost across crash"
+  },
+  {
+    "id": "pilot-budget-reconnect-reset",
+    "file": "extensions/executor/src/resume.rs",
+    "needle": "        if changed != 1 {\n            return Err(ErrorCode::RequestConflict);\n        }",
+    "replacement": "        if changed != 1 {\n            return Err(ErrorCode::RequestConflict);\n        }\n        tx.execute(\"UPDATE native_bindings SET turn_sequence=0 WHERE session_id=?1 AND generation=?2\", params![native.identity.session_id, i64::try_from(native.identity.generation).map_err(storage)?]).map_err(storage)?;",
+    "test": "same_lease_reconnect_keeps_cap",
+    "test_module": "lifecycle::tests",
+    "test_file": "extensions/executor/src/lifecycle_tests.rs",
+    "assertion": "same-lease reconnect reset turn_sequence"
+  },
+  {
+    "id": "pilot-budget-ambiguous-refund",
+    "file": "extensions/executor/src/lifecycle.rs",
+    "needle": "    fn native_write_unknown(&self, submission: &NativeSubmission) -> Result<(), ErrorCode> {\n        self.db",
+    "replacement": "    fn native_write_unknown(&self, submission: &NativeSubmission) -> Result<(), ErrorCode> {\n        self.db.execute(\"UPDATE native_bindings SET turn_sequence=MAX(0,turn_sequence-1) WHERE session_id=?1 AND generation=?2\", params![submission.binding.identity.session_id, integer(submission.binding.identity.generation)?]).map_err(storage)?;\n        self.db",
+    "test": "ambiguous_write_keeps_charge",
+    "test_module": "lifecycle::tests",
+    "test_file": "extensions/executor/src/lifecycle_tests.rs",
+    "assertion": "ambiguous write refunded durable turn charge"
+  },
+  {
+    "id": "pilot-budget-legacy-unbounded",
+    "file": "extensions/executor/src/lifecycle.rs",
+    "needle": "    if turn_budget_fenced(tx, native)?\n        || !cap.is_some_and(|cap| (1..=16).contains(&cap) && (0..cap).contains(&used))\n    {\n        return Ok(None);\n    }",
+    "replacement": "    if turn_budget_fenced(tx, native)?\n        || cap.is_some_and(|cap| !(1..=16).contains(&cap) || !(0..cap).contains(&used))\n    {\n        return Ok(None);\n    }",
+    "test": "legacy_none_refuses_native_prompt",
+    "test_module": "lifecycle::tests",
+    "test_file": "extensions/executor/src/lifecycle_tests.rs",
+    "assertion": "absent max_prompt_turns allowed native prompt"
+  },
+  {
+    "id": "pilot-budget-explicit-omission",
+    "file": "extensions/executor/src/protocol.rs",
+    "needle": "    pub(crate) fn exceeds_turn_cap(&self, approved: &Self) -> bool {\n        approved.max_prompt_turns.is_some_and(|cap| {\n            self.max_prompt_turns\n                .is_none_or(|requested| requested > cap)\n        })\n    }",
+    "replacement": "    pub(crate) fn exceeds_turn_cap(&self, approved: &Self) -> bool {\n        approved.max_prompt_turns.is_some_and(|cap| {\n            self.max_prompt_turns\n                .is_some_and(|requested| requested > cap)\n        })\n    }",
+    "test": "requested_budget_cannot_erase_cap",
+    "test_module": "lifecycle::tests",
+    "test_file": "extensions/executor/src/lifecycle_tests.rs",
+    "assertion": "explicit None turn budget erased finite cap"
+  },
+  {
+    "id": "pilot-budget-stale-write",
+    "file": "extensions/executor/src/lifecycle.rs",
+    "needle": "            if matches!(submission.command, Command::Prompt { .. }) {\n                check_owned_prompt_write(&tx, &submission.binding)?;\n            }",
+    "replacement": "            if matches!(submission.command, Command::Prompt { .. }) {\n                let _ = &tx;\n            }",
+    "test": "committed_prompt_rechecks_at_writer",
+    "test_module": "lifecycle::tests",
+    "test_file": "extensions/executor/src/lifecycle_tests.rs",
+    "assertion": "writer emitted prompt without rechecking ownership"
+  },
+  {
+    "id": "pilot-budget-fenced-prompt",
+    "file": "extensions/executor/src/lifecycle.rs",
+    "needle": "    if !running || turn_budget_fenced(db, native)? {\n        return Err(ErrorCode::StaleTurn);\n    }",
+    "replacement": "    if !running {\n        return Err(ErrorCode::StaleTurn);\n    }",
+    "test": "queued_n_loses_to_overflow_or_stop",
+    "test_module": "lifecycle::tests",
+    "test_file": "extensions/executor/src/lifecycle_tests.rs",
+    "assertion": "fenced generation allowed reserved prompt write"
+  },
+  {
+    "id": "pilot-budget-wall-renewed",
+    "file": "extensions/executor/src/resume.rs",
+    "needle": "        tx.execute(\"INSERT INTO audit(principal,request_id,event,at) SELECT principal,request_id,?2,?3 FROM admissions WHERE id=?1\",params![id,if confirmed {\"same_lease_reconnected\"} else {\"reconnect_unknown\"},report.observed_at]).map_err(storage)?;",
+    "replacement": "        tx.execute(\"UPDATE native_bindings SET binding=json_set(binding,'$.expires_at',?3) WHERE session_id=?1 AND generation=?2\",params![native.identity.session_id,i64::try_from(native.identity.generation).map_err(storage)?,clock()?+60_000]).map_err(storage)?;\n        tx.execute(\"INSERT INTO audit(principal,request_id,event,at) SELECT principal,request_id,?2,?3 FROM admissions WHERE id=?1\",params![id,if confirmed {\"same_lease_reconnected\"} else {\"reconnect_unknown\"},report.observed_at]).map_err(storage)?;",
+    "test": "reconnect_cannot_renew_wall",
+    "test_module": "lifecycle::tests",
+    "test_file": "extensions/executor/src/lifecycle_tests.rs",
+    "assertion": "reconnect renewed generation wall deadline"
+  },
+  {
+    "id": "pilot-budget-content-continues",
+    "file": "extensions/executor/src/runtime_process.rs",
+    "needle": "                } else {\n                    return Err(error.into());\n                }\n            }\n        }\n        Ok(())\n    }\n    fn submit(&mut self, id: i64)",
+    "replacement": "                } else if error != ErrorCode::ResourceLimit {\n                    return Err(error.into());\n                }\n            }\n        }\n        Ok(())\n    }\n    fn submit(&mut self, id: i64)",
+    "test": "content_limit_ends_generation",
+    "test_module": "runtime_process::tests",
+    "test_file": "extensions/executor/src/runtime_process.rs",
+    "assertion": "content exhaustion continued instead of terminating"
   }
 ]

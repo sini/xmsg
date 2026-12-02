@@ -229,9 +229,11 @@ usable by a caller requiring that capability. agy mappings remain unproved.
 
 SAFE/human-only is the baseline. The future reviewer/overseer and UNSAFE
 administration stages are not enabled here. Budgeting has two layers: an
-owner-provisioned hard provider account/project cap and executor wall-clock/
-content-byte limits. Byte limits are not token limits; no estimator fills that
-gap. Adapter-native token enforcement is proved or unsupported per pin.
+owner-provisioned hard provider account/project cap and executor wall-clock,
+content-byte, and per-generation prompt-turn (`max_prompt_turns`, planned; real
+execution remains unavailable) limits. Byte and turn limits are not token
+limits; no estimator fills that gap. Adapter-native token enforcement is proved
+or unsupported per pin.
 
 From a source checkout, developer checks need no real adapter/account:
 
