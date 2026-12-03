@@ -459,8 +459,8 @@ impl Driver {
                 self.session = Some(session.clone());
                 self.requested_mode = None;
                 self.mode_observed = false;
-                self.requested_model = None;
-                self.observed_model = None;
+                self.requested_model = self.adapter.declared_model().map(str::to_owned);
+                self.observed_model = self.requested_model.clone();
                 Event::SessionReady {
                     native_session_id: session,
                     current_mode,

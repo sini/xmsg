@@ -19,6 +19,8 @@ mod lifecycle;
 mod lifecycle_client;
 pub mod operator;
 #[cfg(test)]
+mod owner_trust_tests;
+#[cfg(test)]
 mod proof_processes;
 pub mod protocol;
 #[allow(dead_code)]

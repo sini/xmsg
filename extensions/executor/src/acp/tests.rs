@@ -46,7 +46,10 @@ fn reply(id: RequestId, result: Value) -> Frame {
     })
 }
 fn initialized(harness: Harness) -> Driver {
-    let mut driver = Driver::new(Adapter::for_pin(&pin(harness)).unwrap());
+    initialized_with(Adapter::for_pin(&pin(harness)).unwrap())
+}
+fn initialized_with(adapter: Adapter) -> Driver {
+    let mut driver = Driver::new(adapter);
     let init = request(
         driver
             .begin(Command::Initialize {
@@ -1223,4 +1226,112 @@ fn unsupported_framing_version_cannot_reach_a_pending_request() {
         driver.observe(Frame::Request(frame)).unwrap_err(),
         Error::Protocol
     );
+}
+
+fn owner_session(adapter: Adapter) -> (Driver, Value) {
+    let mut driver = initialized_with(adapter);
+    let new = request(
+        driver
+            .begin(Command::NewSession {
+                cwd: "/fixture".into(),
+                mcp_servers: vec![],
+            })
+            .unwrap(),
+    );
+    driver
+        .observe(reply(new.id, json!({"sessionId":"native"})))
+        .unwrap();
+    (driver, new.params.unwrap())
+}
+fn skips_permissions(params: &Value) -> Option<bool> {
+    params
+        .pointer("/_meta/claudeCode/options/allowDangerouslySkipPermissions")
+        .and_then(Value::as_bool)
+}
+fn set_mode(driver: &mut Driver, mode: &str) -> Result<(), Error> {
+    let frame = driver.begin(Command::SetMode {
+        native_session_id: "native".into(),
+        mode_id: mode.into(),
+    })?;
+    driver.observe(reply(request(frame).id, json!({})))?;
+    driver.observe(mode_update(mode))?;
+    Ok(())
+}
+
+#[test]
+fn owner_trust_unsafe_profile_passes_configured_native_mode_and_skips_claude_prompts() {
+    let claude = Adapter::for_pin(&pin(Harness::Claude))
+        .unwrap()
+        .owner_trust(Some("bypassPermissions".into()), "fixture-model");
+    let (mut driver, params) = owner_session(claude);
+    assert_eq!(skips_permissions(&params), Some(true));
+    set_mode(&mut driver, "bypassPermissions").unwrap();
+    assert!(driver.human_mode_observed());
+    select_model(&mut driver, "fixture-model", "bypassPermissions");
+    prompt(&mut driver, "t");
+    let codex = Adapter::for_pin(&pin(Harness::Codex))
+        .unwrap()
+        .owner_trust(Some("agent-full-access".into()), "fixture-model");
+    let (mut driver, params) = owner_session(codex);
+    assert_eq!(skips_permissions(&params), None);
+    set_mode(&mut driver, "agent-full-access").unwrap();
+    assert!(driver.human_mode_observed());
+}
+
+#[test]
+fn without_owner_trust_or_unsafe_profile_native_modes_stay_human() {
+    for adapter in [
+        Adapter::for_pin(&pin(Harness::Claude)).unwrap(),
+        Adapter::for_pin(&pin(Harness::Claude))
+            .unwrap()
+            .owner_trust(None, "fixture-model"),
+    ] {
+        let (mut driver, params) = owner_session(adapter);
+        assert_eq!(skips_permissions(&params), Some(false));
+        assert_eq!(
+            set_mode(&mut driver, "bypassPermissions").unwrap_err(),
+            Error::Mode
+        );
+    }
+    // Owner trust passes only the configured mode, never another unsafe one.
+    let claude = Adapter::for_pin(&pin(Harness::Claude))
+        .unwrap()
+        .owner_trust(Some("bypassPermissions".into()), "fixture-model");
+    let (mut driver, _) = owner_session(claude);
+    assert_eq!(set_mode(&mut driver, "auto").unwrap_err(), Error::Mode);
+}
+
+#[test]
+fn owner_trust_agy_launches_on_its_configured_mode_and_model_without_set_model() {
+    let agy = Adapter::for_pin(&pin(Harness::Agy))
+        .unwrap()
+        .owner_trust(Some("agent".into()), "agy-model");
+    let (mut driver, _) = owner_session(agy);
+    assert_eq!(driver.observed_model_id(), Some("agy-model"));
+    set_mode(&mut driver, "agent").unwrap();
+    assert!(driver.human_mode_observed());
+    assert_eq!(
+        driver
+            .begin(Command::SetModel {
+                native_session_id: "native".into(),
+                model_id: "agy-model".into(),
+            })
+            .unwrap_err(),
+        Error::Unsupported
+    );
+    prompt(&mut driver, "t");
+}
+
+#[test]
+fn without_owner_trust_agy_has_no_mode_or_model_and_cannot_prompt() {
+    let (mut driver, _) = owner_session(Adapter::for_pin(&pin(Harness::Agy)).unwrap());
+    assert_eq!(driver.observed_model_id(), None);
+    assert_eq!(set_mode(&mut driver, "agent").unwrap_err(), Error::Mode);
+    assert!(driver
+        .begin(Command::Prompt {
+            native_session_id: "native".into(),
+            turn_id: "t".into(),
+            text: "fixture".into(),
+        })
+        .is_err());
 }

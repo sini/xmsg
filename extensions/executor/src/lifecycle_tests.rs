@@ -240,6 +240,7 @@ pub(crate) fn fixture_with_turn_budget_at(
     };
     let program_model = control.defaults[0].resolved.model.clone();
     let mut configuration = RuntimeConfig {
+        owner_trust: false,
         bus: auto_input.then(|| crate::content::BusConfig {
             node: "fixture".into(),
             register_socket: path("register"),

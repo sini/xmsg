@@ -39,6 +39,13 @@ impl RuntimePolicy {
             .ok()
             .and_then(|p| ExecutableArtifact::observe(&p).ok())
             .map(Arc::new);
+        let (eligibility, callers) = match (&executor, configuration.owner_trust) {
+            (Some(executor), true) => owner_trust(&configuration, executor)?,
+            _ => (
+                eligibility,
+                crate::caller_admission::CallerAuthority::reviewed(),
+            ),
+        };
         let programs = if eligibility.is_empty() {
             vec![]
         } else {
@@ -49,7 +56,7 @@ impl RuntimePolicy {
             eligibility,
             executor,
             programs,
-            callers: Arc::new(crate::caller_admission::CallerAuthority::reviewed()),
+            callers: Arc::new(callers),
         })
     }
 
@@ -87,8 +94,10 @@ impl RuntimePolicy {
             return Err(ErrorCode::NotSupported);
         }
         let program = self.configuration.program_for(resolved)?;
-        if self.configuration.effective_digest(resolved)?
-            != resolved.qualification.effective_config_digest
+        let digest = self.configuration.effective_digest(resolved)?;
+        // Under owner trust the records come from this same configuration, so the digest binds nothing.
+        if !self.configuration.owner_trust
+            && digest != resolved.qualification.effective_config_digest
         {
             return Err(ErrorCode::InvalidConfiguration);
         }
@@ -170,6 +179,49 @@ impl RuntimePolicy {
         policy.callers = self.callers.clone();
         policy
     }
+}
+
+/// Owner trust qualifies each configured dispatch template on this host from the owner's own
+/// configuration. The sha256 pins still bind the programs, and a policy revision bump or an
+/// owner-disable still refuses every record.
+fn owner_trust(
+    configuration: &RuntimeConfig,
+    executor: &ExecutableArtifact,
+) -> Result<(Eligibility, crate::caller_admission::CallerAuthority), ErrorCode> {
+    use sha2::{Digest, Sha256};
+    let (host, kernel) = runtime_envelope()?;
+    let records = configuration
+        .control
+        .defaults
+        .iter()
+        .map(|template| {
+            let program = configuration.program_for(&template.resolved)?;
+            Ok(crate::eligibility::AdapterQualification {
+                key: template.resolved.qualification.clone(),
+                adapter_sha256: program.adapter.sha256.clone(),
+                native_sha256: program.native.sha256.clone(),
+                executor_sha256: executor.sha256.clone(),
+                capabilities: vec![],
+                host: host.clone(),
+                uid: xmsg::client::current_uid(),
+                operating_system: std::env::consts::OS.into(),
+                architecture: std::env::consts::ARCH.into(),
+                kernel: kernel.clone(),
+                policy_revision: configuration.control.revision,
+                expires_at: i64::MAX,
+                revoked: false,
+            })
+        })
+        .collect::<Result<Vec<_>, ErrorCode>>()?;
+    let control =
+        serde_json::to_vec(&configuration.control).map_err(|_| ErrorCode::InvalidConfiguration)?;
+    Ok((
+        Eligibility::owner_trust(records),
+        crate::caller_admission::CallerAuthority::owner_trust(
+            &executor.sha256,
+            &hex::encode(Sha256::digest(control)),
+        ),
+    ))
 }
 
 pub(crate) fn runtime_envelope() -> Result<(String, String), ErrorCode> {

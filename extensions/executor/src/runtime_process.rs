@@ -183,7 +183,9 @@ pub(crate) fn run_until(manifest: ChildManifest, expires: Instant) -> Result<(),
         .find(|p| p.pin.id == selected.qualification.pin_id)
         .ok_or(ErrorCode::NotSupported)?
         .pin;
-    let mut driver = Driver::new(Adapter::for_pin(&pin).map_err(|_| ErrorCode::NotSupported)?);
+    let adapter = launch_adapter(&pin, configuration, &selected, program)?;
+    let model_declared = adapter.declared_model().is_some();
+    let mut driver = Driver::new(adapter);
     let id = initialize_command(
         &mut journal,
         &manifest,
@@ -234,6 +236,9 @@ pub(crate) fn run_until(manifest: ChildManifest, expires: Instant) -> Result<(),
             model_id: program.native_model_id.clone(),
         },
     ] {
+        if model_declared && matches!(operation, crate::acp::Command::SetModel { .. }) {
+            continue;
+        }
         let id = initialize_command(
             &mut journal,
             &manifest,
@@ -1356,6 +1361,21 @@ sys.exit(23 if inherited else 0)",
             "native exec inherited the deliberately unowned socket: {status}"
         );
     }
+}
+
+pub(crate) fn launch_adapter(
+    pin: &crate::capability::HarnessPin,
+    configuration: &crate::runtime_config::RuntimeConfig,
+    selected: &crate::capability::ResolvedDispatch,
+    program: &crate::runtime_config::ProgramConfig,
+) -> Result<Adapter, ErrorCode> {
+    let adapter = Adapter::for_pin(pin).map_err(|_| ErrorCode::NotSupported)?;
+    if !configuration.owner_trust {
+        return Ok(adapter);
+    }
+    let unsafe_mode = (selected.profile.mode == crate::capability::TrustProfile::Unsafe)
+        .then(|| program.native_mode.clone());
+    Ok(adapter.owner_trust(unsafe_mode, &program.native_model_id))
 }
 
 #[cfg(test)]

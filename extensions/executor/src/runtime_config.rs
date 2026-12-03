@@ -69,6 +69,10 @@ pub struct RuntimeConfig {
     pub launch_environment: crate::launch_environment::LaunchEnvironment,
     #[serde(default)]
     pub bus: Option<crate::content::BusConfig>,
+    /// Trusts every same-UID caller as the owner and qualifies the configured programs from
+    /// this file, the way Claude Code trusts its own subagents. Off unless set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_trust: bool,
 }
 
 impl PinnedExecutable {
@@ -453,6 +457,7 @@ mod tests {
             programs: vec![program.clone()],
             workspaces: vec![],
             launch_environment: Default::default(),
+            owner_trust: false,
         };
         assert_eq!(config.validate(), Ok(()));
         let mut old = serde_json::to_value(&config).unwrap();

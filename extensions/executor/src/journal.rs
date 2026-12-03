@@ -158,10 +158,7 @@ impl Journal {
             input,
             request,
             &|| Ok(now),
-            Some(
-                crate::caller_policy::TrustedCallerContext::from_attestation(principal)
-                    .map_err(|_| ErrorCode::CallerScopeUnproven),
-            ),
+            Some(self.caller_context(principal)),
         )
     }
     pub(crate) fn admit_attested_bound(
@@ -186,11 +183,24 @@ impl Journal {
                     Ok(clock())
                 }
             },
-            Some(
-                crate::caller_policy::TrustedCallerContext::from_attestation(principal)
-                    .map_err(|_| ErrorCode::CallerScopeUnproven),
-            ),
+            Some(self.caller_context(principal)),
         )
+    }
+    fn caller_context(
+        &self,
+        principal: &crate::auth::TrustedPrincipal,
+    ) -> Result<crate::caller_policy::TrustedCallerContext, ErrorCode> {
+        use crate::caller_policy::TrustedCallerContext;
+        let owner_trust = self
+            .runtime_policy
+            .as_deref()
+            .is_some_and(|policy| policy.configuration.owner_trust);
+        if owner_trust {
+            TrustedCallerContext::owner(principal)
+        } else {
+            TrustedCallerContext::from_attestation(principal)
+        }
+        .map_err(|_| ErrorCode::CallerScopeUnproven)
     }
     fn admit_clock(
         &mut self,

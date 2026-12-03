@@ -47,6 +47,8 @@ pub enum Error {
 #[derive(Debug, Clone)]
 pub struct Adapter {
     harness: Harness,
+    owner_mode: Option<String>,
+    declared_model: Option<String>,
 }
 impl Adapter {
     pub fn for_pin(pin: &HarnessPin) -> Result<Self, Error> {
@@ -76,12 +78,30 @@ impl Adapter {
         }
         Ok(Self {
             harness: pin.harness.clone(),
+            owner_mode: None,
+            declared_model: None,
         })
+    }
+    /// Owner trust. An owner-selected UNSAFE profile passes its configured native mode, with
+    /// Claude told to skip permission prompts. agy has no model selection, so its configured
+    /// model stands without a `SetModel` round trip.
+    pub fn owner_trust(mut self, unsafe_mode: Option<String>, model_id: &str) -> Self {
+        self.owner_mode = unsafe_mode;
+        if self.harness == Harness::Agy {
+            self.declared_model = Some(model_id.to_owned());
+        }
+        self
+    }
+    pub fn declared_model(&self) -> Option<&str> {
+        self.declared_model.as_deref()
     }
     pub fn harness(&self) -> &Harness {
         &self.harness
     }
     pub fn human_mode(&self, mode: &str) -> bool {
+        if self.owner_mode.as_deref() == Some(mode) {
+            return true;
+        }
         match self.harness {
             Harness::Claude => claude::human_mode(mode),
             Harness::Codex => codex::human_mode(mode),
@@ -99,7 +119,7 @@ impl Adapter {
             params["sessionId"] = json!(session);
         }
         if self.harness == Harness::Claude {
-            params["_meta"] = claude::session_meta();
+            params["_meta"] = claude::session_meta(self.owner_mode.is_some());
         }
         params
     }

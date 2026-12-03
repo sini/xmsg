@@ -199,7 +199,8 @@ source-built executor with an existing private owner configuration:
 xmsg-executor check-config --config /srv/team/executor.json
 ```
 
-Success means only `configuration valid; runtime activation unavailable`. It
+Success means only `configuration valid; runtime activation unavailable` (or
+`configuration valid; owner trust enabled` when the owner set `owner_trust`). It
 neither starts a harness nor qualifies the owner configuration. Do not invent
 qualification records or put credentials in the request.
 

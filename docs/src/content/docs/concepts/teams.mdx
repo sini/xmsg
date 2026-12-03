@@ -15,10 +15,46 @@ recipients work without an executor or a prescribed workflow.
 
 The [executor mechanism](/reference/executor-contracts/) now includes an optional
 broker/supervisor entrypoint, ACP mappings, journal-backed lifecycle controls and
-CLI commands. **Real execution remains unavailable:** caller and adapter
-qualification are empty/default-deny, and no configuration switch enables them.
-No real harness capability or parity pilot is qualified by fake tests. Installing
-xmsg does not install adapters, start an executor or provision credentials.
+CLI commands. **Real execution is off by default:** caller and adapter
+qualification are empty/default-deny unless the owner turns on
+[owner trust](#owner-trust). No real harness capability or parity pilot is
+qualified by fake tests. Installing xmsg does not install adapters, start an
+executor or provision credentials.
+
+## Owner trust
+
+<Status id="teams.owner-trust" />
+
+Owner trust lets the owner's own sessions launch Claude, Codex and Antigravity
+teammates the way Claude Code launches its subagents. It is off by default. The
+owner turns it on with `"owner_trust": true` in the private executor
+configuration; without it the executor behaves exactly as described below.
+
+With owner trust on, the executor:
+
+- treats every lifecycle caller whose socket peer runs as the executor's own UID
+  as the principal `owner`. This is the trust Claude Code gives its own
+  subagents. A caller with a different UID is still refused with `peer_uid`, and
+  no daemon attribution bridge is involved.
+- qualifies each configured dispatch template on this host from the owner's own
+  configuration. The SHA256 pins of the adapter and native executables still
+  bind every launch, so a changed or replaced program is refused.
+- for an owner-selected UNSAFE profile, passes the program's configured native
+  mode and lets Claude skip its permission prompts. A SAFE profile keeps the
+  human-only native modes.
+- runs Antigravity on its configured model without a model-selection request,
+  which agy does not support.
+
+Grants, profiles and lifecycle verbs still apply, so the configuration grants
+the `owner` principal its verbs and targets. `owner-disable` and a policy
+revision change still refuse new work. Owner trust adds no capability records,
+so `steer` and reconnect `resume` stay `not_supported`. Like Claude subagents,
+the owner's sessions and their teammates all run as the same user, and owner
+trust does not isolate them from one another.
+
+A hardened activation profile is planned as an opt-in layer: per-caller
+attestation with custody, turn budgets and a qualified pilot. It is not part of
+owner trust and is not built yet.
 
 ## Messages and control
 
@@ -112,7 +148,7 @@ still needs the owner's exact configured principal, verb and target grant.
 
 The bridge currently ships with no enabled OS/runtime qualification. Its
 endpoint can be configured for integration, but production lifecycle calls
-remain unavailable. Darwin qualification includes native descriptor
+through the bridge remain unavailable. Owner trust does not use the bridge. Darwin qualification includes native descriptor
 ownership and child inheritance checks. The bridge installs no team runtime,
 adapter or model. The
 [bridge reference](/reference/executor-contracts/#daemon-caller-attribution-bridge)
@@ -125,7 +161,8 @@ Caller qualification and adapter effects are independent. Core attests the
 principal and per-call binding; the optional executor owns caller policy and
 must not describe it as daemon-attested qualification. A private same-UID store
 is not automatically protected from its caller. Missing scope, protected-store
-or artifact evidence therefore leaves effects disabled.
+or artifact evidence therefore leaves effects disabled, unless the owner has
+turned on [owner trust](#owner-trust) for same-UID callers.
 
 Every new native effect, queued input, human response and reconnect rechecks
 current eligibility and its exact record revision, grant, generation/turn,

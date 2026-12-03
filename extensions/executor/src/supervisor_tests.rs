@@ -588,6 +588,7 @@ fn real_acp_fixture(scenario: AcpScenario) {
     let workspace = resolved.workspace.clone();
     let root = f.dir.path();
     let mut configuration = RuntimeConfig {
+        owner_trust: false,
         bus: None,
         version: 1,
         control: config,

@@ -11,9 +11,9 @@ import Status from '../../../components/Status.astro';
 an optional broker/supervisor entrypoint, ACP session mappings, a control journal
 and operator commands. The default xmsg package does not install or start it.
 
-**Runtime activation is unavailable.** Both caller and adapter qualification
-remain empty/default-deny. There is no configuration flag, record loader or
-sample record that enables a real harness. Fake subprocess and scratch-bus tests
+**Runtime activation is off by default.** Caller and adapter qualification
+remain empty/default-deny unless the owner sets [`owner_trust`](#owner-trust).
+There is no record loader or sample record that enables a real harness. Fake subprocess and scratch-bus tests
 exercise the mechanism; they do not qualify a model, platform or native effect.
 See [teams](/concepts/teams/) for the boundary between the mechanism and a real pilot.
 
@@ -24,8 +24,8 @@ and socket arguments below must be absolute paths.
 
 | Command | Meaning and limit |
 | --- | --- |
-| `check-config --config <file>` | Validate the bounded private owner configuration. Success prints `configuration valid; runtime activation unavailable`; it is not a qualification or launch check. |
-| `serve --config <file>` | Bind the configured lifecycle, owner and human sockets and run the journal-backed broker. Missing qualification still refuses real lifecycle effects. |
+| `check-config --config <file>` | Validate the bounded private owner configuration. Success prints `configuration valid; runtime activation unavailable`, or `configuration valid; owner trust enabled` when `owner_trust` is set; it is not a qualification or launch check. |
+| `serve --config <file>` | Bind the configured lifecycle, owner and human sockets and run the journal-backed broker. Without `owner_trust`, missing qualification still refuses real lifecycle effects; with it, `serve` attests same-UID callers itself instead of asking the daemon bridge. |
 | `call --config <file>` | Read one bounded strict `LifecycleCall` JSON object from stdin and send it on a fresh lifecycle connection. It sends no owner/human credential prefix or claimed principal. |
 | `human --config <file> --session <id> --generation <N>` | Query genuine outstanding native requests through the human credential channel, then require explicit per-request confirmation on the controlling terminal. |
 | `owner-disable --config <file> --expected-revision <N>` | Use the owner credential channel to persist an emergency-disable fence. Success does not confirm that native processes have stopped. There is no restore/enable command. |
@@ -63,6 +63,8 @@ refused. See the [non-activating example](/use-cases/#inspect-the-optional-execu
   executable overrides come from the pinned paths.
 - `bus`: optional explicit node and agent/registration endpoints; absent by
   default. `auto_input: true` separately authorizes automatic content input.
+- `owner_trust`: optional, `false` by default. `true` turns on
+  [owner trust](#owner-trust).
 
 The launch-settings digest is not proof of the native tool/hook/account settings.
 Caller qualification and managed-adapter effects use separate records. The daemon
@@ -72,10 +74,43 @@ artifact, mode, host or policy revision confers nothing on another.
 
 Missing caller scope, caller artifact evidence or protected-policy-store evidence
 keeps effects disabled. Private mode bits and the same UID are not an isolation
-guarantee. No request, adapter record or configuration field can supply the
-missing trust property. A diagnostic receipt cannot restore an opaque caller
+guarantee. No request or adapter record can supply the missing trust property;
+only the owner's `owner_trust` switch replaces it, and only for same-UID callers. A diagnostic receipt cannot restore an opaque caller
 reference after restart. There is no old-PID re-query or silent replacement with
 a newer record.
+
+### Owner trust
+
+<Status id="teams.owner-trust" />
+
+`owner_trust: true` gives the owner's own sessions the trust Claude Code gives
+its subagents. It is off by default, and with it off every refusal above is
+unchanged. With it on:
+
+- `serve` attests each lifecycle connection whose kernel peer has the executor's
+  UID as the fixed principal `owner`. A different UID is refused with `peer_uid`.
+  The daemon attribution bridge is not consulted.
+- Caller qualification accepts that `owner` caller from the configuration
+  itself. Its journal receipt records `"source": "owner"`, and the runtime child
+  re-derives the same decision from the receipt and the configuration, without
+  the broker's memory. The owner's `RevokeCallerQualification` of record `owner`
+  revision 1 refuses every owner admission.
+- Adapter qualification is derived from each `control.defaults` template, the
+  `programs` SHA256 pins, the executor's own hash and this host. The pins are
+  still checked before every effect, so a changed program is refused with
+  `invalid_configuration`. The launch-settings digest is not compared, because
+  both sides come from the same file. The records carry no capabilities, so
+  `steer` and reconnect `resume` remain `not_supported`.
+- For an owner-selected UNSAFE profile, the configured `native_mode` is accepted
+  as the session mode and Claude is started with
+  `allowDangerouslySkipPermissions: true`. A SAFE profile keeps the human-only
+  modes. agy runs on its configured `native_model_id` without a `SetModel`
+  request.
+
+Grants must name the principal `owner`. `owner-disable` and a policy revision
+change refuse every derived record. The hardened activation profile (per-caller
+attestation with custody, turn budgets and a qualified pilot) is planned as a
+separate opt-in layer.
 
 ## Lifecycle, receipts and recovery
 
@@ -228,7 +263,8 @@ as unsupported for the narrow human-only row; it is never passed/retained or
 usable by a caller requiring that capability. agy mappings remain unproved.
 
 SAFE/human-only is the baseline. The future reviewer/overseer and UNSAFE
-administration stages are not enabled here. Budgeting has two layers: an
+administration stages are not enabled here; owner trust's UNSAFE native posture
+is the only UNSAFE path. Budgeting has two layers: an
 owner-provisioned hard provider account/project cap and executor wall-clock,
 content-byte, and per-generation prompt-turn (`max_prompt_turns`, planned; real
 execution remains unavailable) limits. Byte and turn limits are not token

@@ -46,6 +46,29 @@ impl CallerAuthority {
             }),
         }
     }
+    /// Owner trust: the caller is `xmsg-executor call` (this executable) run by the owner's UID.
+    pub(crate) fn owner_trust(executor_sha256: &str, configuration_sha256: &str) -> Self {
+        Self {
+            state: Mutex::new(State {
+                provider: CallerEligibility::owner_trust(),
+                facts: Some(CallerRuntimeFacts {
+                    host: String::new(),
+                    uid: xmsg::client::current_uid(),
+                    operating_system: String::new(),
+                    architecture: String::new(),
+                    kernel: String::new(),
+                    executor_sha256: executor_sha256.into(),
+                    caller_artifact_sha256: executor_sha256.into(),
+                    caller_configuration_sha256: configuration_sha256.into(),
+                    caller_pin_id: "owner".into(),
+                    caller_runtime_version: env!("CARGO_PKG_VERSION").into(),
+                    caller_mode: "owner-trust".into(),
+                    caller_protocol: "xmsg-executor-call-v1".into(),
+                }),
+                references: HashMap::new(),
+            }),
+        }
+    }
     pub(crate) fn qualify(
         &self,
         db: &rusqlite::Connection,
@@ -96,15 +119,19 @@ impl CallerAuthority {
                 .as_ref()
                 .ok_or(ErrorCode::CallerArtifactUnproven)?,
         )?;
+        if state.provider.is_owner_trust() {
+            let (principal, receipt, digest) = admission_receipt(db, id)?;
+            state
+                .provider
+                .owner_receipt(&receipt, &principal, &digest, &facts, revision)
+                .map_err(error)?;
+            return require_record_not_revoked(db, crate::caller_policy::OWNER_RECORD, 1);
+        }
         let reference = state
             .references
             .get(&id)
             .ok_or(ErrorCode::CallerReferenceUnavailable)?;
-        let (principal,payload,receipt):(String,String,String)=db.query_row("SELECT a.principal,a.payload,c.receipt FROM admissions a JOIN caller_receipts c ON c.admission_id=a.id WHERE a.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(storage)?.ok_or(ErrorCode::CallerReferenceUnavailable)?;
-        let receipt: serde_json::Value = serde_json::from_str(&receipt).map_err(storage)?;
-        let request: crate::protocol::ControlRequest =
-            serde_json::from_str(&payload).map_err(storage)?;
-        let digest = crate::journal::input_digest(&request)?;
+        let (principal, receipt, digest) = admission_receipt(db, id)?;
         if principal != reference.context.principal()
             || receipt != reference.receipt()
             || receipt["context"]["binding"]["input_digest"] != digest
@@ -275,11 +302,30 @@ impl CallerAuthority {
     }
 }
 
+fn admission_receipt(
+    db: &rusqlite::Connection,
+    id: i64,
+) -> Result<(String, serde_json::Value, String), ErrorCode> {
+    let (principal,payload,receipt):(String,String,String)=db.query_row("SELECT a.principal,a.payload,c.receipt FROM admissions a JOIN caller_receipts c ON c.admission_id=a.id WHERE a.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(storage)?.ok_or(ErrorCode::CallerReferenceUnavailable)?;
+    let receipt: serde_json::Value = serde_json::from_str(&receipt).map_err(storage)?;
+    let request: crate::protocol::ControlRequest =
+        serde_json::from_str(&payload).map_err(storage)?;
+    let digest = crate::journal::input_digest(&request)?;
+    Ok((principal, receipt, digest))
+}
+
 fn require_not_revoked(
     db: &rusqlite::Connection,
     reference: &CallerRecordReference,
 ) -> Result<(), ErrorCode> {
-    let revoked:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM caller_revocations WHERE record_id=?1 AND record_revision=?2)",rusqlite::params![reference.id(),i64::try_from(reference.revision()).map_err(storage)?],|r|r.get(0)).map_err(storage)?;
+    require_record_not_revoked(db, reference.id(), reference.revision())
+}
+fn require_record_not_revoked(
+    db: &rusqlite::Connection,
+    record_id: &str,
+    record_revision: u64,
+) -> Result<(), ErrorCode> {
+    let revoked:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM caller_revocations WHERE record_id=?1 AND record_revision=?2)",rusqlite::params![record_id,i64::try_from(record_revision).map_err(storage)?],|r|r.get(0)).map_err(storage)?;
     if revoked {
         Err(ErrorCode::CallerQualificationUnavailable)
     } else {

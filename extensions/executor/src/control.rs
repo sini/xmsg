@@ -247,6 +247,7 @@ pub struct ControlService {
     attestor: Box<dyn HostAttestor>,
     next_call: AtomicU64,
     bridge: Option<DaemonAttributionConfig>,
+    owner_trust: bool,
     runtime_epoch: String,
     clock: Box<dyn WallClock>,
     #[cfg(test)]
@@ -325,6 +326,7 @@ impl ControlService {
             attestor: Box::new(auth::Unavailable),
             next_call: AtomicU64::new(1),
             bridge: None,
+            owner_trust: false,
             runtime_epoch: hex::encode(epoch),
             clock: Box::new(SystemClock),
             #[cfg(test)]
@@ -341,6 +343,18 @@ impl ControlService {
         bridge.validate(uid)?;
         let mut service = Self::open(path, uid, configuration, credentials)?;
         service.bridge = Some(bridge);
+        Ok(service)
+    }
+    /// Attests every same-UID lifecycle caller as the owner; no daemon bridge is consulted.
+    pub fn open_owner_trust(
+        path: &Path,
+        uid: u32,
+        configuration: OwnerConfig,
+        credentials: ProvisionedCredentials,
+    ) -> Result<Self, ErrorCode> {
+        let mut service = Self::open(path, uid, configuration, credentials)?;
+        service.attestor = Box::new(auth::OwnerUid);
+        service.owner_trust = true;
         Ok(service)
     }
     pub(crate) fn bridge_configured(&self) -> bool {
@@ -369,10 +383,10 @@ impl ControlService {
         call.request
             .validate()
             .map_err(|_| ErrorCode::MalformedFrame)?;
-        let bridge = self
-            .bridge
-            .clone()
-            .ok_or(ErrorCode::AttestationUnavailable)?;
+        let bridge = self.bridge.clone();
+        if bridge.is_none() && !self.owner_trust {
+            return Err(ErrorCode::AttestationUnavailable);
+        }
         let peer = crate::unix::peer(stream)?;
         let input = crate::journal::input_digest(&call.request)?;
         let binding = auth::CallBinding {
@@ -381,17 +395,23 @@ impl ControlService {
             input_digest: input.clone(),
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let duplicate =
-            xmsg::client::caller_attribution::with_fd_inheritance_gate(|| stream.try_clone())
+        let principal = match bridge {
+            Some(bridge) => {
+                let duplicate = xmsg::client::caller_attribution::with_fd_inheritance_gate(|| {
+                    stream.try_clone()
+                })
                 .map_err(|_| ErrorCode::Storage)?;
-        let attestor = auth::daemon::ScopedDaemonAttestor::new(
-            bridge,
-            duplicate.into(),
-            self.runtime_epoch.clone(),
-            call.caller_context,
-            deadline,
-        )?;
-        let principal = auth::principal(&attestor, &binding, self.uid)?;
+                let attestor = auth::daemon::ScopedDaemonAttestor::new(
+                    bridge,
+                    duplicate.into(),
+                    self.runtime_epoch.clone(),
+                    call.caller_context,
+                    deadline,
+                )?;
+                auth::principal(&attestor, &binding, self.uid)?
+            }
+            None => auth::principal(self.attestor.as_ref(), &binding, self.uid)?,
+        };
         #[cfg(test)]
         if let Some(barrier) = self
             .after_attestation

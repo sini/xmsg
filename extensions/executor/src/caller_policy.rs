@@ -16,6 +16,7 @@ enum ScopeKind {
         root_generation: u64,
         child_generation: Option<u64>,
     },
+    Owner,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CallerScope {
@@ -55,6 +56,32 @@ impl TrustedCallerContext {
             peer_uid: binding.peer.uid,
             binding: binding.clone(),
             scope,
+        })
+    }
+    /// An owner-trust caller: a stamp-free owner principal whose peer is this process's UID.
+    pub(crate) fn owner(principal: &TrustedPrincipal) -> Result<Self, MissingTrustProperty> {
+        let binding = principal.binding();
+        if principal.id() != crate::auth::OWNER_PRINCIPAL
+            || principal.authority_stamp().is_some()
+            || principal.attestor_epoch().is_some()
+            || principal.context_digest().is_some()
+            || binding.peer.uid != xmsg::client::current_uid()
+        {
+            return Err(MissingTrustProperty::ScopedCallerEvidence);
+        }
+        checked_binding(principal.id(), binding)?;
+        Ok(Self {
+            principal: principal.id().to_owned(),
+            peer_uid: binding.peer.uid,
+            binding: binding.clone(),
+            scope: CallerScope {
+                kind: ScopeKind::Owner,
+                matched_pid: binding.peer.pid.unwrap_or(0),
+                matched_start: String::new(),
+                registration_digest: String::new(),
+                attestor_epoch: String::new(),
+                context_digest: String::new(),
+            },
         })
     }
     pub(crate) fn principal(&self) -> &str {
@@ -200,9 +227,20 @@ impl CallerRecordReference {
                 root_generation,
                 child_generation,
             } => ("codex", Some(root_generation), child_generation),
+            ScopeKind::Owner => ("owner", None, None),
         };
         let scope = &self.context.scope;
         let binding = &self.context.binding;
+        if self.context.scope.kind == ScopeKind::Owner {
+            return serde_json::json!({
+                "record_id":self.record.id,"record_revision":self.record.revision,
+                "policy_revision":self.record.policy_revision,"expires_at":self.record.expires_at,
+                "runtime":self.record.runtime,
+                "context":{"principal":self.context.principal,"peer_uid":self.context.peer_uid,
+                    "binding":{"peer_uid":binding.peer.uid,"peer_pid":binding.peer.pid,"call_nonce":binding.call_nonce,"input_digest":binding.input_digest},
+                    "scope":{"source":source}}
+            });
+        }
         serde_json::json!({
             "record_id":self.record.id,"record_revision":self.record.revision,
             "policy_revision":self.record.policy_revision,"expires_at":self.record.expires_at,
@@ -218,6 +256,8 @@ impl CallerRecordReference {
 
 enum PolicyStoreEvidence {
     Unavailable,
+    /// The owner's private configuration is the policy store; callers are same-UID only.
+    OwnerTrust,
     #[cfg(test)]
     TrustedFixture,
 }
@@ -234,12 +274,23 @@ impl CallerEligibility {
             records: vec![],
         }
     }
+    pub(crate) fn owner_trust() -> Self {
+        Self {
+            provider: Arc::new(()),
+            store: PolicyStoreEvidence::OwnerTrust,
+            records: vec![],
+        }
+    }
+    pub(crate) fn is_owner_trust(&self) -> bool {
+        matches!(self.store, PolicyStoreEvidence::OwnerTrust)
+    }
     pub(crate) fn require_protected_store(&self) -> Result<(), MissingTrustProperty> {
         self.protected()
     }
     fn protected(&self) -> Result<(), MissingTrustProperty> {
         match self.store {
             PolicyStoreEvidence::Unavailable => Err(MissingTrustProperty::ProtectedPolicyStore),
+            PolicyStoreEvidence::OwnerTrust => Ok(()),
             #[cfg(test)]
             PolicyStoreEvidence::TrustedFixture => Ok(()),
         }
@@ -265,6 +316,28 @@ impl CallerEligibility {
         now: i64,
     ) -> Result<CallerRecordReference, MissingTrustProperty> {
         self.facts(context, runtime, policy_revision, now)?;
+        if self.is_owner_trust() {
+            if context.scope.kind != ScopeKind::Owner
+                || context.peer_uid != xmsg::client::current_uid()
+            {
+                return Err(MissingTrustProperty::ScopedCallerEvidence);
+            }
+            return Ok(CallerRecordReference {
+                provider: self.provider.clone(),
+                context: context.clone(),
+                record: CallerQualification {
+                    incarnation: Arc::new(()),
+                    id: OWNER_RECORD.into(),
+                    revision: 1,
+                    principal: context.principal.clone(),
+                    scope: context.scope.clone(),
+                    runtime: runtime.clone(),
+                    policy_revision,
+                    expires_at: i64::MAX,
+                    revoked: false,
+                },
+            });
+        }
         let mut matching = self
             .records
             .iter()
@@ -287,6 +360,39 @@ impl CallerEligibility {
             context: context.clone(),
             record: record.clone(),
         })
+    }
+    /// Re-derives an owner-trust admission from its journal receipt alone, so a separate
+    /// runtime process reaches the same decision without the admitting process's memory.
+    pub(crate) fn owner_receipt(
+        &self,
+        receipt: &serde_json::Value,
+        principal: &str,
+        input_digest: &str,
+        runtime: &CallerRuntimeFacts,
+        policy_revision: u64,
+    ) -> Result<(), MissingTrustProperty> {
+        self.protected()?;
+        let uid = xmsg::client::current_uid();
+        let context = &receipt["context"];
+        let runtime = serde_json::to_value(runtime)
+            .map_err(|_| MissingTrustProperty::ExactCallerQualification)?;
+        if !self.is_owner_trust() {
+            return Err(MissingTrustProperty::ProtectedPolicyStore);
+        }
+        if principal != crate::auth::OWNER_PRINCIPAL
+            || context["principal"] != crate::auth::OWNER_PRINCIPAL
+            || context["peer_uid"] != uid
+            || context["binding"]["peer_uid"] != uid
+            || context["binding"]["input_digest"] != input_digest
+            || context["scope"]["source"] != "owner"
+            || receipt["record_id"] != OWNER_RECORD
+            || receipt["record_revision"] != 1
+            || receipt["policy_revision"] != policy_revision
+            || receipt["runtime"] != runtime
+        {
+            return Err(MissingTrustProperty::ExactCallerQualification);
+        }
+        Ok(())
     }
     pub(crate) fn revalidate(
         &self,
@@ -553,6 +659,7 @@ impl CallerEligibility {
             .expect("fixture record exists")
     }
 }
+pub(crate) const OWNER_RECORD: &str = "owner";
 fn bounded_text(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
 }

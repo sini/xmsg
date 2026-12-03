@@ -48,6 +48,10 @@ impl Eligibility {
         }
     }
 
+    pub(crate) fn owner_trust(records: Vec<AdapterQualification>) -> Self {
+        Self { records }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.records.is_empty()
     }

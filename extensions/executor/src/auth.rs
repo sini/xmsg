@@ -102,6 +102,26 @@ impl HostAttestor for Unavailable {
     }
 }
 
+/// The one principal every same-UID caller becomes under owner trust.
+pub(crate) const OWNER_PRINCIPAL: &str = "owner";
+/// Owner trust: the peer UID is the whole proof, as it is for a Claude Code subagent.
+pub(crate) struct OwnerUid;
+impl sealed::Sealed for OwnerUid {}
+impl HostAttestor for OwnerUid {
+    fn attest(&self, binding: &CallBinding) -> Result<TrustedPrincipal, crate::control::ErrorCode> {
+        if binding.peer.uid != xmsg::client::current_uid() {
+            return Err(crate::control::ErrorCode::PeerUid);
+        }
+        Ok(TrustedPrincipal {
+            id: OWNER_PRINCIPAL.into(),
+            binding: binding.clone(),
+            authority_stamp: None,
+            attestor_epoch: None,
+            context_digest: None,
+        })
+    }
+}
+
 pub(crate) fn principal(
     attestor: &dyn HostAttestor,
     binding: &CallBinding,

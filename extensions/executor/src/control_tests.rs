@@ -1963,6 +1963,7 @@ fn configured_runtime_with_empty_registry_has_zero_dispatch_effects() {
     let model = configuration.defaults[0].resolved.model.clone();
     let runtime = RuntimeConfig {
         bus: None,
+        owner_trust: false,
         launch_environment: Default::default(),
         version: 1,
         control: configuration,

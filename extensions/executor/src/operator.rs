@@ -139,8 +139,11 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> Result<(), ErrorCod
             Ok(())
         }
         Invocation::Check(file) => {
-            RuntimeConfig::read(&file)?;
-            println!("configuration valid; runtime activation unavailable");
+            if RuntimeConfig::read(&file)?.owner_trust {
+                println!("configuration valid; owner trust enabled");
+            } else {
+                println!("configuration valid; runtime activation unavailable");
+            }
             Ok(())
         }
         Invocation::ContentMcp(socket) => {
@@ -213,20 +216,29 @@ impl Drop for Listener {
 
 fn serve(configuration: RuntimeConfig) -> Result<(), ErrorCode> {
     let uid = xmsg::client::current_uid();
-    let service = ControlService::open_with_daemon_attribution(
-        &configuration.paths.journal,
-        uid,
-        configuration.control.clone(),
-        configuration.credentials()?,
-        DaemonAttributionConfig {
-            query_socket: configuration.paths.attribution_socket.clone(),
-            lifecycle_socket: crate::unix::private_parent(
-                &configuration.paths.lifecycle_socket,
-                uid,
-            )?,
-            expected_uid: uid,
-        },
-    )?
+    let service = if configuration.owner_trust {
+        ControlService::open_owner_trust(
+            &configuration.paths.journal,
+            uid,
+            configuration.control.clone(),
+            configuration.credentials()?,
+        )?
+    } else {
+        ControlService::open_with_daemon_attribution(
+            &configuration.paths.journal,
+            uid,
+            configuration.control.clone(),
+            configuration.credentials()?,
+            DaemonAttributionConfig {
+                query_socket: configuration.paths.attribution_socket.clone(),
+                lifecycle_socket: crate::unix::private_parent(
+                    &configuration.paths.lifecycle_socket,
+                    uid,
+                )?,
+                expected_uid: uid,
+            },
+        )?
+    }
     .with_runtime_configuration(configuration.clone())?;
     let listeners = [
         Listener::bind(&configuration.paths.lifecycle_socket)?,

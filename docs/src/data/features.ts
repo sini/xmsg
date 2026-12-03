@@ -181,7 +181,15 @@ export const FEATURES: Record<string, FeatureEntry> = {
 			{ path: 'extensions/executor/src/runtime_config.rs', anchor: 'pub struct RuntimeConfig' },
 		],
 		plannedSince: '2026-11-20',
-		note: 'Default-off optional mechanism; no configuration flag enables qualification or a real pilot.',
+		note: 'Default-off optional mechanism; only the owner-trust switch enables real launches, and no real tuple is qualified.',
+	},
+	'teams.owner-trust': {
+		id: 'teams.owner-trust',
+		title: 'Default-off owner trust for same-UID teammate launches',
+		owner: 'sini',
+		evidence: [{ path: 'extensions/executor/src/runtime_config.rs', anchor: 'pub owner_trust: bool' }],
+		plannedSince: '2026-12-02',
+		note: 'Same-UID owner callers and config-derived adapter records; the hardened activation profile is planned.',
 	},
 	'teams.local-parity': {
 		id: 'teams.local-parity',
