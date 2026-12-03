@@ -476,12 +476,18 @@ impl crate::journal::Journal {
         native: &NativeBinding,
         now: i64,
     ) -> Result<Vec<NativePending>, ErrorCode> {
+        let generation =
+            i64::try_from(native.identity.generation).map_err(|_| ErrorCode::Storage)?;
+        // Runs every loop pass: only a read unless something has expired, so it never
+        // competes for the journal's write lock.
+        let due: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM native_pending p JOIN approvals a ON a.id=p.approval_id WHERE p.session_id=?1 AND p.generation=?2 AND p.transport_epoch=?3 AND p.state IN('pending','decision_recorded') AND a.expires_at<=?4)",params![native.identity.session_id,generation,native.transport_epoch,now],|r|r.get(0)).map_err(|_|ErrorCode::Storage)?;
+        if !due {
+            return Ok(Vec::new());
+        }
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| ErrorCode::Storage)?;
-        let generation =
-            i64::try_from(native.identity.generation).map_err(|_| ErrorCode::Storage)?;
         let records = {
             let mut statement=tx.prepare("SELECT record FROM native_pending WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('pending','decision_recorded')").map_err(|_|ErrorCode::Storage)?;
             let records = statement
