@@ -93,10 +93,11 @@ let
                   types.enum [
                     "send"
                     "reply"
+                    "list"
                   ]
                 );
                 default = [ ];
-                description = "What a member may send here through the hub; empty denies.";
+                description = "What a member may do here through the hub (send, reply, list); empty denies.";
               };
               principals = mkOption {
                 type = types.listOf types.str;

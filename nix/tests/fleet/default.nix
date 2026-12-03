@@ -130,6 +130,18 @@ let
   renderedRoute = xmsgLib.renderPeer "h" (evalPeer {
     defaultRoute = true;
   });
+  # The per-peer option the HM, NixOS and darwin modules type-check must accept every
+  # route.allow value lib.fleet renders, including "list" (routed discovery).
+  routedListPeer = xmsgLib.renderPeer "h" (evalPeer {
+    route = {
+      members = [ "alice.laptop" ];
+      allow = [
+        "send"
+        "reply"
+        "list"
+      ];
+    };
+  });
   libChecks = [
     {
       name = "renderPeer omits default_route when false";
@@ -138,6 +150,12 @@ let
     {
       name = "renderPeer emits default_route=true when true";
       ok = (renderedRoute.default_route or null) == true;
+    }
+    {
+      name = "peerType accepts route.allow list and renders it";
+      ok = builtins.deepSeq routedListPeer (
+        builtins.elem "list" ((routedListPeer.route or { }).allow or [ ])
+      );
     }
   ];
 
