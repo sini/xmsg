@@ -104,8 +104,10 @@ unchanged. With it on:
   `invalid_configuration`. The launch-settings digest is not compared, because
   both sides come from the same file; edits to `paths`, `launch_environment`,
   `bus` or `workspaces` without a revision bump therefore apply to work already
-  queued. The records carry no capabilities, so `steer`, `send` with
-  `prefer_live` and reconnect `resume` remain `not_supported`.
+  queued. The records carry only the `pending_approval` capability, so a SAFE
+  profile's native permission request is recorded and parks the session in
+  `needs_human` for the human channel. `steer`, `send` with `prefer_live` and
+  reconnect `resume` remain `not_supported`.
 - For an owner-selected UNSAFE profile, the configured `native_mode` is accepted
   as the session mode and Claude is started with
   `allowDangerouslySkipPermissions: true`. A SAFE profile keeps the human-only
@@ -255,6 +257,28 @@ the native response effect. The actor rechecks all fences before responding.
 This is a trusted operator-channel contract, not physical-human detection or
 isolation from arbitrary same-UID code. Credentials never belong in prompts,
 arguments, audit records or evidence.
+
+A native permission request that cannot become an ask (for example because the
+adapter record lacks `pending_approval`, the turn is being cancelled or its
+state is unknown, or the session's limits are reached) is answered with Cancel
+and recorded: the generation's refusal count goes up and the latest refusal is
+kept with its turn, tool call, reason and time. If that record cannot be
+written, the supervisor stops serving the session rather than drop it.
+
+### Status attention
+
+A `status` reply's `StatusReport` carries `attention`, derived from the journal:
+
+| Field | Meaning |
+|---|---|
+| `state` | `awaiting_approval` (session `needs_human`), `turn_ended`, `context_exhausted` (stop reason `max_tokens`), `working` (starting or in a turn), `ended` (stopped, ended or failed before launch) or `unknown` (no evidence, including a `cancelled` stop or an ended turn with no journaled stop reason) |
+| `stop_reason` | The ACP `stopReason` of the session's last ended turn, for `turn_ended` and `context_exhausted`; otherwise `null` |
+| `not_supported` | Always `["awaiting_answer", "scheduled_wake"]`: ACP has no structured question frame and the executor schedules no wakes, so neither is inferred |
+| `refused_permissions` | How many native permission requests this generation answered with Cancel instead of parking |
+| `last_refused_permission` | The latest of those: `turn_id`, `tool_call_id`, `reason` (the executor error code, or `turn_not_live`) and `observed_at`; otherwise `null` |
+
+`turn_ended` is not a verified completed task, and no attention state is ever
+derived from message text.
 
 ## Managed content tools
 

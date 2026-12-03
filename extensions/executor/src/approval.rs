@@ -71,7 +71,22 @@ pub(crate) struct NativePending {
 }
 
 pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS native_pending(approval_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,generation INTEGER NOT NULL,transport_epoch TEXT NOT NULL,turn_id TEXT NOT NULL,native_request_id TEXT NOT NULL,tool_call_id TEXT NOT NULL,record TEXT NOT NULL,state TEXT NOT NULL,UNIQUE(session_id,generation,transport_epoch,turn_id,native_request_id,tool_call_id));").map_err(|_|ErrorCode::Storage)
+    db.execute_batch("CREATE TABLE IF NOT EXISTS native_pending(approval_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,generation INTEGER NOT NULL,transport_epoch TEXT NOT NULL,turn_id TEXT NOT NULL,native_request_id TEXT NOT NULL,tool_call_id TEXT NOT NULL,record TEXT NOT NULL,state TEXT NOT NULL,UNIQUE(session_id,generation,transport_epoch,turn_id,native_request_id,tool_call_id));
+      CREATE TABLE IF NOT EXISTS permission_refusals(session_id TEXT NOT NULL,generation INTEGER NOT NULL,count INTEGER NOT NULL,last TEXT NOT NULL,PRIMARY KEY(session_id,generation));").map_err(|_|ErrorCode::Storage)
+}
+
+/// Counts every native permission request the executor answered with Cancel and keeps the
+/// latest, so Status shows a refusal instead of the agent being denied silently. One row per
+/// generation keeps the record bounded however often an agent asks.
+pub(crate) fn record_permission_refusal(
+    db: &rusqlite::Connection,
+    native: &NativeBinding,
+    refusal: &crate::protocol::RefusedPermission,
+) -> Result<(), ErrorCode> {
+    let last = serde_json::to_string(refusal).map_err(|_| ErrorCode::Storage)?;
+    let generation = i64::try_from(native.identity.generation).map_err(|_| ErrorCode::Storage)?;
+    db.execute("INSERT INTO permission_refusals VALUES(?1,?2,1,?3) ON CONFLICT(session_id,generation) DO UPDATE SET count=count+1,last=excluded.last",params![native.identity.session_id,generation,last]).map_err(|_|ErrorCode::Storage)?;
+    Ok(())
 }
 
 pub(crate) fn cancel_turn(

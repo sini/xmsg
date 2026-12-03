@@ -185,6 +185,7 @@ pub(crate) fn journal_reports(
             "reconcile the owned execution without replacement launch",
         ),
     };
+    let attention = attention(db, session, generation, &state)?;
     let resolved: Option<String> = db
         .query_row(
             "SELECT resolved FROM admissions WHERE session_id=?1 AND verb='\"dispatch\"'",
@@ -208,6 +209,7 @@ pub(crate) fn journal_reports(
             state: status,
             observed_at: now,
             source: ObservationSource::Journal,
+            attention,
         },
         NormalizedResult {
             session_id: session.clone(),
@@ -223,6 +225,58 @@ pub(crate) fn journal_reports(
             provenance: "journal".into(),
         },
     ))
+}
+/// Classifies the journal state and the stop reason of the last ended turn. ACP carries no
+/// question frame and the executor schedules no wake, so those two are declared unsupported
+/// rather than guessed from text.
+fn attention(
+    db: &rusqlite::Connection,
+    session: &str,
+    generation: u64,
+    state: &str,
+) -> Result<crate::protocol::Attention, ErrorCode> {
+    use crate::protocol::{Attention, AttentionSignal, AttentionState};
+    let generation = integer(generation)?;
+    let stop_reason: Option<String> = if state == "background" {
+        db.query_row("SELECT json_extract(event,'$.native_event.stop_reason') FROM execution_events WHERE session_id=?1 AND generation=?2 AND json_extract(event,'$.native_event.event')='prompt_finished' ORDER BY cursor DESC LIMIT 1",params![session,generation],|r|r.get(0)).optional().map_err(storage)?.flatten()
+    } else {
+        None
+    };
+    let attention_state = match (state, stop_reason.as_deref()) {
+        ("needs_human", _) => AttentionState::AwaitingApproval,
+        ("admitted" | "reserved" | "spawn_intent" | "foreground" | "working", _) => {
+            AttentionState::Working
+        }
+        ("background", Some("max_tokens")) => AttentionState::ContextExhausted,
+        ("background", Some(_)) => AttentionState::TurnEnded,
+        ("failed" | "ended" | "stopped", _) => AttentionState::Ended,
+        _ => AttentionState::Unknown,
+    };
+    let refusals: Option<(i64, String)> = db
+        .query_row(
+            "SELECT count,last FROM permission_refusals WHERE session_id=?1 AND generation=?2",
+            params![session, generation],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(storage)?;
+    let (refused_permissions, last_refused_permission) = match refusals {
+        Some((count, last)) => (
+            u64::try_from(count).map_err(storage)?,
+            Some(serde_json::from_str(&last).map_err(storage)?),
+        ),
+        None => (0, None),
+    };
+    Ok(Attention {
+        state: attention_state,
+        stop_reason,
+        not_supported: vec![
+            AttentionSignal::AwaitingAnswer,
+            AttentionSignal::ScheduledWake,
+        ],
+        refused_permissions,
+        last_refused_permission,
+    })
 }
 struct DispatchRecord {
     admission_id: i64,

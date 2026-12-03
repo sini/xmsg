@@ -560,11 +560,25 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
         state: SessionState::Background,
         observed_at: 100,
         source: ObservationSource::NativeFrame,
+        attention: Attention {
+            state: AttentionState::TurnEnded,
+            stop_reason: Some("end_turn".into()),
+            not_supported: vec![
+                AttentionSignal::AwaitingAnswer,
+                AttentionSignal::ScheduledWake,
+            ],
+            refused_permissions: 0,
+            last_refused_permission: None,
+        },
     };
     let value = serde_json::to_value(status).unwrap();
     assert_eq!(value["state"], "background");
     assert_eq!(value["source"], "native_frame");
     assert_eq!(value["observed_at"], 100);
+    assert_eq!(
+        value["attention"],
+        json!({"state":"turn_ended","stop_reason":"end_turn","not_supported":["awaiting_answer","scheduled_wake"],"refused_permissions":0,"last_refused_permission":null})
+    );
     let result = NormalizedResult {
         session_id: "s".into(),
         generation: 1,

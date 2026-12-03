@@ -41,7 +41,10 @@ With owner trust on, the executor:
   bind every launch, so a changed or replaced program is refused.
 - for an owner-selected UNSAFE profile, passes the program's configured native
   mode and lets Claude skip its permission prompts. A SAFE profile keeps the
-  human-only native modes.
+  human-only native modes: when the harness asks for permission, the request is
+  recorded and the teammate parks in `needs_human` until a person decides it on
+  the [human channel](/reference/executor-contracts/#human-only-native-requests).
+  Nothing approves it automatically.
 - runs Antigravity only under an owner-selected UNSAFE profile, because agy has
   no human-only mode. Its configured model is declared, not observed: agy does
   not support a model-selection request, so none is sent.
@@ -49,8 +52,9 @@ With owner trust on, the executor:
 Grants, profiles and lifecycle verbs still apply, so the configuration grants
 the `owner` principal its verbs and targets. `owner-disable` still refuses new
 work, and a policy revision change refuses work admitted under the previous
-revision. Owner trust adds no capability records, so `steer`, `send` with
-`prefer_live` and reconnect `resume` stay `not_supported`. Like Claude subagents,
+revision. Owner trust's records carry one capability, pending approval, which
+lets a SAFE request park for a person as above. They carry no other, so `steer`,
+`send` with `prefer_live` and reconnect `resume` stay `not_supported`. Like Claude subagents,
 the owner's sessions and their teammates all run as the same user, and owner
 trust does not isolate them from one another.
 
@@ -110,6 +114,28 @@ owner's UNSAFE path, and must never be presented as retained. Revocation stops
 the runtime. Full trust is not containment and cannot roll back side effects.
 These owner controls do not isolate arbitrary code already running under the
 same UID.
+
+## Why a teammate is waiting
+
+`status` reports an `attention` block that says why a teammate is or is not
+waiting, from the journal alone:
+
+- `awaiting_approval`: a native permission request is parked for a person.
+- `turn_ended`: the harness ended its turn (`stop_reason` says how, for example
+  `end_turn`). This is not a verified finished task, and it is not a question:
+  ACP has no structured question frame.
+- `context_exhausted`: the turn ended with `max_tokens`, so the context is
+  spent and the lane needs a deliberate replacement.
+- `working`, `ended` and `unknown`: a turn is running, the execution is over,
+  or there is no evidence either way (a cancelled turn, for example).
+
+`awaiting_answer` and `scheduled_wake` are always listed as `not_supported`:
+no executor adapter can tell a question from a finished turn, and the executor
+schedules no wakes. Status never guesses them from the text of a message.
+
+A permission request the executor cannot park is still answered with Cancel,
+but never silently: Status counts it in `refused_permissions` and shows the
+latest with its reason.
 
 ## Capability evidence
 

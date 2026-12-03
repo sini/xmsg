@@ -3932,3 +3932,186 @@ fn recovery_requires_spare_slot_and_attempt() {
     assert_eq!(slot_ledger.charge_usage(1, 5_000_001), Err("usd_cap"));
     slot_ledger.charge_usage(100_000, 5_000_000).unwrap();
 }
+
+fn attention_status(f: &Fixture) -> crate::protocol::StatusReport {
+    crate::execution::journal_reports(
+        &f.service.journal.lock().unwrap().db,
+        &Target::Session {
+            session_id: "session-1".into(),
+        },
+        105,
+    )
+    .unwrap()
+    .0
+}
+/// Finishes the queued prompt with `stop` as its ACP stopReason, through the journal.
+fn finish_queued_with(f: &mut Fixture, stop: &str) {
+    let id = queue(f);
+    let (_, wire) = submit(f, id, EPOCH);
+    let Frame::Request(request) = serde_json::from_slice::<Frame>(&wire).unwrap() else {
+        panic!("expected prompt");
+    };
+    let events = f
+        .driver
+        .observe(Frame::Success(Success {
+            jsonrpc: "2.0".into(),
+            id: request.id.clone(),
+            result: serde_json::json!({ "stopReason": stop }),
+        }))
+        .unwrap();
+    let native = binding(&f.service.journal.lock().unwrap().db, "session-1", 1).unwrap();
+    for event in events {
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .observe_native(&native, &f.driver, &event, Some(&request.id), &|| Ok(103))
+            .unwrap();
+    }
+}
+
+#[test]
+fn owner_trust_safe_permission_request_parks_for_a_human_and_status_says_awaiting_approval() {
+    let mut f = fixture();
+    let mut owner = f.configuration.clone();
+    owner.owner_trust = true;
+    let records = RuntimePolicy::reviewed(owner).unwrap().fixture_records();
+    {
+        let mut journal = f.service.journal.lock().unwrap();
+        let current = journal.runtime_policy.clone().unwrap();
+        journal.runtime_policy = Some(std::sync::Arc::new(current.fixture_with_adapter_records(
+            f.configuration.clone(),
+            records,
+            f.executor.clone(),
+        )));
+    }
+    let id = queue(&f);
+    let (result, _) = submit(&mut f, id, EPOCH);
+    assert!(result.unwrap());
+    let events=f.driver.observe(Frame::Request(crate::framing::Request {jsonrpc:"2.0".into(),id:crate::framing::RequestId::Number(77),method:"session/request_permission".into(),params:Some(serde_json::json!({"sessionId":"native","toolCall":{"toolCallId":"tool","title":"write outside the sandbox"},"options":[{"optionId":"once","name":"Once","kind":"allow_once"},{"optionId":"no","name":"No","kind":"reject_once"}]}))})).unwrap();
+    let native = binding(&f.service.journal.lock().unwrap().db, "session-1", 1).unwrap();
+    let parked = f.service.journal.lock().unwrap().observe_native(
+        &native,
+        &f.driver,
+        &events[0],
+        None,
+        &|| Ok(103),
+    );
+    assert!(
+        matches!(parked, Ok(Some(_))),
+        "owner-trust SAFE permission request was refused instead of parked: {parked:?}"
+    );
+    let (pending, audit): (i64, i64) = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM native_pending WHERE state='pending' AND turn_id='turn-2'),(SELECT COUNT(*) FROM audit WHERE event='native_pending_created')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((pending, audit), (1, 1));
+    let status = attention_status(&f);
+    assert_eq!(status.state, crate::protocol::SessionState::NeedsHuman);
+    assert_eq!(
+        status.attention.state,
+        crate::protocol::AttentionState::AwaitingApproval
+    );
+}
+
+#[test]
+fn status_attention_follows_the_persisted_stop_reason() {
+    use crate::protocol::AttentionState;
+    for (stop, expected) in [
+        ("end_turn", AttentionState::TurnEnded),
+        ("max_tokens", AttentionState::ContextExhausted),
+        ("refusal", AttentionState::TurnEnded),
+    ] {
+        let mut f = fixture();
+        finish_queued_with(&mut f, stop);
+        let status = attention_status(&f);
+        assert_eq!(status.state, crate::protocol::SessionState::Background);
+        assert_eq!(status.attention.state, expected, "{stop}");
+        assert_eq!(status.attention.stop_reason.as_deref(), Some(stop));
+        assert_eq!(
+            status.attention.not_supported,
+            vec![
+                crate::protocol::AttentionSignal::AwaitingAnswer,
+                crate::protocol::AttentionSignal::ScheduledWake
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_finished_turn_is_never_reported_as_awaiting_anything() {
+    let mut f = fixture();
+    finish_queued_with(&mut f, "end_turn");
+    let attention = attention_status(&f).attention;
+    assert_eq!(attention.state, crate::protocol::AttentionState::TurnEnded);
+    assert_eq!(attention.refused_permissions, 0);
+    assert!(attention.last_refused_permission.is_none());
+}
+
+#[test]
+fn status_attention_without_stop_evidence_is_unknown() {
+    // A cancelled stop proves nothing, and an ended turn with no journaled stop reason is no evidence.
+    let mut f = fixture();
+    finish_queued_with(&mut f, "cancelled");
+    let status = attention_status(&f);
+    assert_eq!(status.state, crate::protocol::SessionState::Unknown);
+    assert_eq!(
+        status.attention.state,
+        crate::protocol::AttentionState::Unknown
+    );
+    let f = fixture();
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE sessions SET state='background',active_turn=NULL WHERE id='session-1'",
+            [],
+        )
+        .unwrap();
+    let status = attention_status(&f);
+    assert_eq!(
+        status.attention.state,
+        crate::protocol::AttentionState::Unknown
+    );
+    assert!(status.attention.stop_reason.is_none());
+}
+
+#[test]
+fn a_refused_permission_is_counted_and_shown_in_status() {
+    let f = fixture();
+    let native = binding(&f.service.journal.lock().unwrap().db, "session-1", 1).unwrap();
+    for (tool, at) in [("first", 103), ("second", 104)] {
+        crate::approval::record_permission_refusal(
+            &f.service.journal.lock().unwrap().db,
+            &native,
+            &crate::protocol::RefusedPermission {
+                turn_id: Some("turn-2".into()),
+                tool_call_id: Some(tool.into()),
+                reason: "not_supported".into(),
+                observed_at: at,
+            },
+        )
+        .unwrap();
+    }
+    let attention = attention_status(&f).attention;
+    assert_eq!(attention.refused_permissions, 2);
+    let last = attention.last_refused_permission.unwrap();
+    assert_eq!(
+        (
+            last.tool_call_id.as_deref(),
+            last.reason.as_str(),
+            last.observed_at
+        ),
+        (Some("second"), "not_supported", 104)
+    );
+}

@@ -201,7 +201,9 @@ fn owner_trust(
                 adapter_sha256: program.adapter.sha256.clone(),
                 native_sha256: program.native.sha256.clone(),
                 executor_sha256: executor.sha256.clone(),
-                capabilities: vec![],
+                // Lets a SAFE profile park a native permission request for the human channel;
+                // deciding it still needs that channel's credential and confirmation.
+                capabilities: vec![crate::capability::Capability::PendingApproval],
                 host: host.clone(),
                 uid: xmsg::client::current_uid(),
                 operating_system: std::env::consts::OS.into(),

@@ -438,10 +438,15 @@ enum AcpScenario {
     WriterShort,
     WriterHeld,
     UnsupportedRequest,
+    RefusedPermission,
 }
 #[test]
 fn unsupported_native_request_gets_bounded_failure_without_human_or_terminal_execution() {
     real_acp_fixture(AcpScenario::UnsupportedRequest);
+}
+#[test]
+fn a_permission_request_the_executor_cannot_park_is_cancelled_recorded_and_shown_in_status() {
+    real_acp_fixture(AcpScenario::RefusedPermission);
 }
 #[test]
 fn short_journal_writer_preserves_owned_runtime_and_reconnect() {
@@ -524,6 +529,7 @@ fn real_acp_fixture(scenario: AcpScenario) {
     let short_writer = matches!(scenario, AcpScenario::WriterShort);
     let scenario_started = std::time::Instant::now();
     let unsupported = matches!(scenario, AcpScenario::UnsupportedRequest);
+    let refused_permission = matches!(scenario, AcpScenario::RefusedPermission);
     let stop_scenario = matches!(scenario, AcpScenario::Stop);
     use crate::runtime_config::{
         PinnedExecutable, ProgramConfig, RuntimeConfig, ServicePaths, WorkspaceConfig,
@@ -666,6 +672,12 @@ fn real_acp_fixture(scenario: AcpScenario) {
     if unsupported {
         configuration.programs[0].arguments.extend([
             "unsupported".into(),
+            buffer_path.to_string_lossy().into_owned(),
+        ]);
+    }
+    if refused_permission {
+        configuration.programs[0].arguments.extend([
+            "permission".into(),
             buffer_path.to_string_lossy().into_owned(),
         ]);
     }
@@ -1413,6 +1425,57 @@ fn real_acp_fixture(scenario: AcpScenario) {
             .unwrap();
         assert_eq!(response["error"]["code"], -32601);
         assert!(response.get("result").is_none());
+    }
+    if refused_permission {
+        let mut denied = accept_fixture(&buffer_barrier, "native permission answer").unwrap();
+        let mut notice = [0];
+        denied.read_exact(&mut notice).unwrap();
+        assert_eq!(notice, [b'D']);
+        let response: serde_json::Value = fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|frame| frame["id"] == 901)
+            .unwrap();
+        assert_eq!(response["result"]["outcome"]["outcome"], "cancelled");
+        // The child answers Cancel before it records the refusal, so wait for the record.
+        let session = Target::Session {
+            session_id: started.identity.session_id.clone(),
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            let status = crate::execution::journal_reports(
+                &service.journal.lock().unwrap().db,
+                &session,
+                now,
+            )
+            .unwrap()
+            .0;
+            if status.attention.refused_permissions > 0 || std::time::Instant::now() > deadline {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(
+            status.attention.refused_permissions, 1,
+            "a cancelled native permission request left no record in Status"
+        );
+        let last = status.attention.last_refused_permission.unwrap();
+        assert_eq!(last.tool_call_id.as_deref(), Some("refused-tool"));
+        assert_eq!(last.reason, "not_supported");
+        assert!(last.turn_id.is_some());
+        assert_ne!(
+            status.attention.state,
+            crate::protocol::AttentionState::AwaitingApproval
+        );
+        let pending: i64 = service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row("SELECT COUNT(*) FROM native_pending", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pending, 0);
     }
     if fairness {
         let mut buffered = accept_fixture(&buffer_barrier, "buffered native fairness").unwrap();

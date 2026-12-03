@@ -667,6 +667,45 @@ pub struct StatusReport {
     pub state: SessionState,
     pub observed_at: i64,
     pub source: ObservationSource,
+    pub attention: Attention,
+}
+
+/// Why a teammate is or is not waiting, derived from the journal only.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Attention {
+    pub state: AttentionState,
+    /// The ACP `stopReason` of the turn that ended, when the state rests on one.
+    pub stop_reason: Option<String>,
+    /// Signals the executor's adapters cannot observe, so they are never reported.
+    pub not_supported: Vec<AttentionSignal>,
+    pub refused_permissions: u64,
+    pub last_refused_permission: Option<RefusedPermission>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionState {
+    Working,
+    AwaitingApproval,
+    TurnEnded,
+    ContextExhausted,
+    Ended,
+    Unknown,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionSignal {
+    AwaitingAnswer,
+    ScheduledWake,
+}
+/// A native permission request the executor answered with Cancel instead of parking it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RefusedPermission {
+    pub turn_id: Option<String>,
+    pub tool_call_id: Option<String>,
+    pub reason: String,
+    pub observed_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

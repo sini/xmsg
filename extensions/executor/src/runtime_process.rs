@@ -751,6 +751,25 @@ impl Session {
             events: vec![],
         })
     }
+    /// A refusal that cannot be recorded ends the session loop rather than vanish.
+    fn refuse_permission(
+        &mut self,
+        turn_id: Option<&String>,
+        tool_call_id: Option<&String>,
+        reason: &str,
+    ) -> Result<(), SupervisorError> {
+        crate::approval::record_permission_refusal(
+            &self.journal.db,
+            &self.binding,
+            &crate::protocol::RefusedPermission {
+                turn_id: turn_id.cloned(),
+                tool_call_id: tool_call_id.cloned(),
+                reason: reason.into(),
+                observed_at: unix_now()?,
+            },
+        )?;
+        Ok(())
+    }
     fn observe(&mut self, frame: Frame) -> Result<(), SupervisorError> {
         let rpc = match &frame {
             Frame::Success(reply) => Some(reply.id.clone()),
@@ -768,6 +787,9 @@ impl Session {
         for event in events {
             if let Some(response) = negative_native_reply(&event) {
                 write_native(&mut self.input, &response, self.expires)?;
+                if matches!(event, Event::PermissionAutoCancelled { .. }) {
+                    self.refuse_permission(None, None, "turn_not_live")?;
+                }
                 continue;
             }
             let pending = matches!(event, Event::PendingPermission { .. });
@@ -780,13 +802,24 @@ impl Session {
             );
             if let Err(error) = result {
                 if pending {
-                    if let Event::PendingPermission { request_id, .. } = &event {
+                    if let Event::PendingPermission {
+                        request_id,
+                        turn_id,
+                        tool_call_id,
+                        ..
+                    } = &event
+                    {
                         if let Ok(frame) = self.driver.answer_permission(
                             request_id.clone(),
                             crate::acp::PermissionDecision::Cancel,
                         ) {
                             write_native(&mut self.input, &frame, self.expires)?;
                         }
+                        let reason = serde_json::to_value(error)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .unwrap_or_else(|| "unknown".into());
+                        self.refuse_permission(Some(turn_id), Some(tool_call_id), &reason)?;
                     }
                 } else {
                     return Err(error.into());
