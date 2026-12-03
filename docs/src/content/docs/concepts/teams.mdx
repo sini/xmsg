@@ -42,13 +42,15 @@ With owner trust on, the executor:
 - for an owner-selected UNSAFE profile, passes the program's configured native
   mode and lets Claude skip its permission prompts. A SAFE profile keeps the
   human-only native modes.
-- runs Antigravity on its configured model without a model-selection request,
-  which agy does not support.
+- runs Antigravity only under an owner-selected UNSAFE profile, because agy has
+  no human-only mode. Its configured model is declared, not observed: agy does
+  not support a model-selection request, so none is sent.
 
 Grants, profiles and lifecycle verbs still apply, so the configuration grants
-the `owner` principal its verbs and targets. `owner-disable` and a policy
-revision change still refuse new work. Owner trust adds no capability records,
-so `steer` and reconnect `resume` stay `not_supported`. Like Claude subagents,
+the `owner` principal its verbs and targets. `owner-disable` still refuses new
+work, and a policy revision change refuses work admitted under the previous
+revision. Owner trust adds no capability records, so `steer`, `send` with
+`prefer_live` and reconnect `resume` stay `not_supported`. Like Claude subagents,
 the owner's sessions and their teammates all run as the same user, and owner
 trust does not isolate them from one another.
 

@@ -357,6 +357,9 @@ impl ControlService {
         service.owner_trust = true;
         Ok(service)
     }
+    pub(crate) fn owner_trust_enabled(&self) -> bool {
+        self.owner_trust
+    }
     pub(crate) fn bridge_configured(&self) -> bool {
         self.bridge.is_some()
     }

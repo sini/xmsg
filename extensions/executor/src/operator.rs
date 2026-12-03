@@ -214,9 +214,10 @@ impl Drop for Listener {
     }
 }
 
-fn serve(configuration: RuntimeConfig) -> Result<(), ErrorCode> {
+/// Owner trust attests same-UID callers itself; otherwise lifecycle calls go through the daemon bridge.
+pub(crate) fn open_service(configuration: &RuntimeConfig) -> Result<ControlService, ErrorCode> {
     let uid = xmsg::client::current_uid();
-    let service = if configuration.owner_trust {
+    if configuration.owner_trust {
         ControlService::open_owner_trust(
             &configuration.paths.journal,
             uid,
@@ -239,7 +240,11 @@ fn serve(configuration: RuntimeConfig) -> Result<(), ErrorCode> {
             },
         )?
     }
-    .with_runtime_configuration(configuration.clone())?;
+    .with_runtime_configuration(configuration.clone())
+}
+
+fn serve(configuration: RuntimeConfig) -> Result<(), ErrorCode> {
+    let service = open_service(&configuration)?;
     let listeners = [
         Listener::bind(&configuration.paths.lifecycle_socket)?,
         Listener::bind(&configuration.paths.owner_socket)?,

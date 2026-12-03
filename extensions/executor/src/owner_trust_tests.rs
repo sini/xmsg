@@ -72,7 +72,28 @@ fn owner_principal() -> auth::TrustedPrincipal {
     .unwrap()
 }
 fn journal_db(c: &RuntimeConfig) -> crate::journal::Journal {
-    crate::journal::Journal::open(&c.paths.journal, &c.control).unwrap()
+    // Resolve the private parent as ControlService::open does; macOS tempdirs sit behind a symlink.
+    let resolved =
+        crate::unix::private_parent(&c.paths.journal, xmsg::client::current_uid()).unwrap();
+    crate::journal::Journal::open(&resolved, &c.control).unwrap()
+}
+/// Sends the `xmsg-executor call` body shape through the production lifecycle handler.
+fn call_through_handler(service: &ControlService, id: &str) -> serde_json::Value {
+    use std::io::{BufRead, Write};
+    let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut body = serde_json::to_vec(&LifecycleCall {
+        request: ControlRequest::dispatch(id.into(), "brief".into()),
+        caller_context: None,
+    })
+    .unwrap();
+    body.push(b'\n');
+    theirs.write_all(&body).unwrap();
+    service.handle_lifecycle_connection(ours).unwrap();
+    let mut reply = String::new();
+    std::io::BufReader::new(theirs)
+        .read_line(&mut reply)
+        .unwrap();
+    serde_json::from_str(&reply).unwrap()
 }
 
 // G1: caller attestation.
@@ -95,6 +116,25 @@ fn owner_trust_attests_a_same_uid_lifecycle_stream_without_a_daemon() {
         "{:?}",
         reply.receipt.authorization
     );
+}
+#[test]
+fn owner_trust_admits_the_cli_call_shape_through_the_lifecycle_handler() {
+    let f = base();
+    let service = service(&configuration(&f, true));
+    let reply = call_through_handler(&service, "cli");
+    assert_eq!(reply["status"], "ok", "{reply}");
+    assert_eq!(
+        reply["result"]["receipt"]["authorization"]["state"], "allowed",
+        "{reply}"
+    );
+}
+#[test]
+fn without_owner_trust_the_cli_call_shape_is_refused_by_the_lifecycle_handler() {
+    let f = base();
+    let service = service(&configuration(&f, false));
+    let reply = call_through_handler(&service, "cli");
+    assert_eq!(reply["status"], "error", "{reply}");
+    assert_eq!(reply["code"], "malformed_frame", "{reply}");
 }
 #[test]
 fn without_owner_trust_a_lifecycle_stream_without_a_daemon_is_unattested() {
@@ -424,4 +464,49 @@ fn revoking_the_owner_record_refuses_owner_trust_admission_and_recheck() {
         child.callers.require(&journal.db, 1, 1, NOW),
         Err(ErrorCode::CallerQualificationUnavailable)
     );
+}
+
+// serve selects its attestation from the configuration.
+#[test]
+fn serve_opens_owner_trust_only_when_the_configuration_sets_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = base();
+    for (owner_trust, expect_bridge) in [(true, false), (false, true)] {
+        let mut c = configuration(&f, owner_trust);
+        c.paths.journal = c
+            .paths
+            .journal
+            .with_file_name(format!("serve-journal-{owner_trust}"));
+        for (file, proof) in [
+            (&c.paths.owner_credential_file, OWNER_PROOF),
+            (&c.paths.human_credential_file, HUMAN_PROOF),
+        ] {
+            std::fs::write(file, proof).unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let service = crate::operator::open_service(&c).unwrap();
+        assert_eq!(service.bridge_configured(), expect_bridge, "{owner_trust}");
+        assert_eq!(service.owner_trust_enabled(), owner_trust);
+    }
+}
+
+// The derived records follow the configured policy revision, not a fixed one.
+#[test]
+fn owner_trust_admits_and_rechecks_at_a_later_policy_revision() {
+    let f = base();
+    let mut c = configuration(&f, true);
+    c.control.revision = 3;
+    let policy = RuntimePolicy::reviewed(c.clone()).unwrap();
+    assert_eq!(
+        policy.require(&c.control.defaults[0].resolved, 3, NOW, false),
+        Ok(())
+    );
+    let service = service(&c);
+    assert!(matches!(
+        dispatch(&service, "revision-3"),
+        Authorization::Allowed { .. }
+    ));
+    let journal = service.journal.lock().unwrap();
+    let child = RuntimePolicy::reviewed(c.clone()).unwrap();
+    assert_eq!(child.callers.require(&journal.db, 1, 3, NOW), Ok(()));
 }

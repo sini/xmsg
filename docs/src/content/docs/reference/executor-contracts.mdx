@@ -99,16 +99,20 @@ unchanged. With it on:
   `programs` SHA256 pins, the executor's own hash and this host. The pins are
   still checked before every effect, so a changed program is refused with
   `invalid_configuration`. The launch-settings digest is not compared, because
-  both sides come from the same file. The records carry no capabilities, so
-  `steer` and reconnect `resume` remain `not_supported`.
+  both sides come from the same file; edits to `paths`, `launch_environment`,
+  `bus` or `workspaces` without a revision bump therefore apply to work already
+  queued. The records carry no capabilities, so `steer`, `send` with
+  `prefer_live` and reconnect `resume` remain `not_supported`.
 - For an owner-selected UNSAFE profile, the configured `native_mode` is accepted
   as the session mode and Claude is started with
   `allowDangerouslySkipPermissions: true`. A SAFE profile keeps the human-only
-  modes. agy runs on its configured `native_model_id` without a `SetModel`
-  request.
+  modes. agy has no human-only mode, so it launches only under an UNSAFE
+  profile. Its configured `native_model_id` is declared, not observed: no
+  `SetModel` request is sent.
 
-Grants must name the principal `owner`. `owner-disable` and a policy revision
-change refuse every derived record. The hardened activation profile (per-caller
+Grants must name the principal `owner`. `owner-disable` refuses every derived
+record, and a policy revision change refuses work admitted under the previous
+revision. The hardened activation profile (per-caller
 attestation with custody, turn budgets and a qualified pilot) is planned as a
 separate opt-in layer.
 
