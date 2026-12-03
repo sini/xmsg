@@ -314,11 +314,28 @@ fn stop_once(
         id,
         crate::runtime_process::unix_now()?,
     );
-    if result.is_err() {
+    if result.as_ref().is_err_and(stop_definitively_refused) {
         // A stop refused before its effect was recorded would otherwise be selected on every pass.
         service.journal.lock().map_err(|_| ErrorCode::Storage)?.db.execute("INSERT OR IGNORE INTO execution_effects(admission_id,operation,identity) VALUES(?1,'stop_refused','')",[id]).map_err(|_|ErrorCode::Storage)?;
     }
     result.map(|_| ())
+}
+
+/// True only for refusals that a later pass would repeat: the target is gone or ended, the grant,
+/// profile or deadline no longer allow it, or its effect is already recorded. Storage, I/O and
+/// other transient failures leave the stop unrecorded so the next pass retries it.
+fn stop_definitively_refused(error: &crate::supervisor::SupervisorError) -> bool {
+    matches!(
+        error,
+        crate::supervisor::SupervisorError::Journal(
+            ErrorCode::UnknownTarget
+                | ErrorCode::StaleGeneration
+                | ErrorCode::GrantDenied
+                | ErrorCode::ProfileDenied
+                | ErrorCode::DeadlineExpired
+                | ErrorCode::RequestConflict
+        )
+    )
 }
 
 fn dispatch_once(service: &ControlService, configuration: &RuntimeConfig) {
@@ -390,6 +407,33 @@ mod tests {
     use super::*;
     fn args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
+    }
+    #[test]
+    fn transient_stop_failure_is_retried_not_refused() {
+        use crate::supervisor::SupervisorError;
+        for transient in [
+            SupervisorError::Journal(ErrorCode::Storage),
+            SupervisorError::Journal(ErrorCode::JournalBusy),
+            SupervisorError::Io(std::io::Error::other("transient")),
+            SupervisorError::Unknown,
+        ] {
+            assert!(
+                !stop_definitively_refused(&transient),
+                "transient {transient:?} would permanently drop an admitted stop"
+            );
+        }
+        for refused in [
+            ErrorCode::UnknownTarget,
+            ErrorCode::StaleGeneration,
+            ErrorCode::GrantDenied,
+            ErrorCode::ProfileDenied,
+            ErrorCode::DeadlineExpired,
+            ErrorCode::RequestConflict,
+        ] {
+            assert!(stop_definitively_refused(&SupervisorError::Journal(
+                refused
+            )));
+        }
     }
     #[test]
     fn prelaunch_failure_is_diagnostic_and_cannot_claim_submission() {

@@ -246,6 +246,7 @@
   "newline_frame_round_trip_keeps_request_correlation",
   "operator::tests::entrypoints_refuse_activation_flags_and_unowned_standard_descriptors",
   "operator::tests::prelaunch_failure_is_diagnostic_and_cannot_claim_submission",
+  "operator::tests::transient_stop_failure_is_retried_not_refused",
   "oversized_and_truncated_frames_are_rejected_without_unbounded_reading",
   "owner_trust_tests::owner_disable_still_refuses_owner_trust_dispatch",
   "owner_trust_tests::owner_trust_admits_and_rechecks_at_a_later_policy_revision",

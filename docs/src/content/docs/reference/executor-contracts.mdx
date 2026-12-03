@@ -180,7 +180,8 @@ acknowledged the stop and no member of that process group remains. If the
 supervisor cannot be reached or the group is not observed gone within a few
 seconds, the execution stays `unknown`. A stop that no longer applies, for
 example because the execution already ended, is recorded as refused and is not
-retried.
+retried. A transient failure, such as a busy journal, records nothing, so the
+next pass retries the stop.
 
 Before effects, current caller and adapter qualification, grant/profile,
 generation/turn, policy, expiry, epoch and disable state are rechecked. Losing
