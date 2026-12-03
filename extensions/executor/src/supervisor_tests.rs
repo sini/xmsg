@@ -424,7 +424,12 @@ fn prelaunch_failed_request_is_terminal_and_does_not_block_one_slot_after_restar
 fn qualified_reconnect_attaches_same_live_owned_lease_without_native_session_or_launch() {
     real_acp_fixture(AcpScenario::Reconnect);
 }
+#[test]
+fn admitted_stop_is_executed_by_the_serve_pass_and_reports_stopped() {
+    real_acp_fixture(AcpScenario::Stop);
+}
 enum AcpScenario {
+    Stop,
     Bootstrap,
     CodexEnvironment,
     Fairness,
@@ -519,6 +524,7 @@ fn real_acp_fixture(scenario: AcpScenario) {
     let short_writer = matches!(scenario, AcpScenario::WriterShort);
     let scenario_started = std::time::Instant::now();
     let unsupported = matches!(scenario, AcpScenario::UnsupportedRequest);
+    let stop_scenario = matches!(scenario, AcpScenario::Stop);
     use crate::runtime_config::{
         PinnedExecutable, ProgramConfig, RuntimeConfig, ServicePaths, WorkspaceConfig,
     };
@@ -559,6 +565,18 @@ fn real_acp_fixture(scenario: AcpScenario) {
                 generation: 1,
             },
         });
+    }
+    if stop_scenario {
+        for verb in [Verb::Stop, Verb::Status] {
+            config.grants.push(Grant {
+                principal: "worker".into(),
+                verb,
+                target: GrantTarget::Session {
+                    session_id: "session-1".into(),
+                    generation: 1,
+                },
+            });
+        }
     }
     if fairness {
         config.grants.push(Grant {
@@ -1029,6 +1047,88 @@ fn real_acp_fixture(scenario: AcpScenario) {
     let mut reached = [0];
     prompt.read_exact(&mut reached).unwrap();
     assert_eq!(reached, [b'P']);
+    if stop_scenario {
+        let target = Some(Target::Execution {
+            session_id: started.identity.session_id.clone(),
+            generation: 1,
+        });
+        let admitted = service
+            .lifecycle(
+                peer(),
+                ControlRequest {
+                    version: 1,
+                    request_id: "stop-live".into(),
+                    target: target.clone(),
+                    action: Action::Stop(EmptyArgs::default()),
+                    deadline: None,
+                },
+                now,
+            )
+            .unwrap();
+        assert!(matches!(
+            admitted.receipt.authorization,
+            crate::protocol::Authorization::Allowed { .. }
+        ));
+        crate::operator::serve_pass(&service, &configuration);
+        let group = -i32::try_from(started.diagnostic_pid.unwrap()).unwrap();
+        assert_ne!(
+            unsafe { libc::kill(group, 0) },
+            0,
+            "admitted stop left the teammate's process group running"
+        );
+        assert_eq!(acp_lease_state(&runtime.root, &started.identity), "free");
+        let status = service
+            .lifecycle(
+                peer(),
+                ControlRequest {
+                    version: 1,
+                    request_id: "stop-status".into(),
+                    target,
+                    action: Action::Status(crate::protocol::ReadArgs {
+                        max_events: 1,
+                        max_text_bytes: 1024,
+                    }),
+                    deadline: None,
+                },
+                now,
+            )
+            .unwrap()
+            .status
+            .unwrap();
+        assert_eq!(status.state, crate::protocol::SessionState::Stopped);
+        service
+            .lifecycle(
+                peer(),
+                ControlRequest {
+                    version: 1,
+                    request_id: "stop-again".into(),
+                    target: Some(Target::Execution {
+                        session_id: started.identity.session_id.clone(),
+                        generation: 1,
+                    }),
+                    action: Action::Stop(EmptyArgs::default()),
+                    deadline: None,
+                },
+                now,
+            )
+            .unwrap();
+        crate::operator::serve_pass(&service, &configuration);
+        let effects: Vec<String> = {
+            let journal = service.journal.lock().unwrap();
+            let mut query = journal
+                .db
+                .prepare("SELECT operation FROM execution_effects ORDER BY admission_id")
+                .unwrap();
+            let rows = query.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        assert_eq!(
+            effects,
+            ["stop", "stop_refused"],
+            "a stop of an already stopped execution was not recorded as refused"
+        );
+        return;
+    }
     if writer_probe {
         let before = acp_failure_snapshot(
             &service,

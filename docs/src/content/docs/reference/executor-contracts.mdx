@@ -10,6 +10,9 @@ import Status from '../../../components/Status.astro';
 `xmsg-executor` is a separate package in `extensions/executor/`. It now contains
 an optional broker/supervisor entrypoint, ACP session mappings, a control journal
 and operator commands. The default xmsg package does not install or start it.
+The flake builds it as its own package, `packages.<system>.xmsg-executor`
+(`nix build github:sini/xmsg#xmsg-executor`), which installs the `xmsg-executor`
+binary. Installing it starts nothing and enables no runtime.
 
 **Runtime activation is off by default.** Caller and adapter qualification
 remain empty/default-deny unless the owner sets [`owner_trust`](#owner-trust).
@@ -169,6 +172,15 @@ proceed without automatically retrying it. Post-spawn uncertainty remains
 `unknown` and consumes its slot; a saved PID is not proof of ownership or death.
 Stop preserves dirty/unowned workspaces and does not claim full descendant
 absence merely because a direct child was reaped.
+
+`serve` executes each admitted stop in order. It rechecks the stop grant, asks
+the execution's supervisor to terminate its owned process group, and records the
+execution `stopped` (status then reports `stopped`) only once the supervisor
+acknowledged the stop and no member of that process group remains. If the
+supervisor cannot be reached or the group is not observed gone within a few
+seconds, the execution stays `unknown`. A stop that no longer applies, for
+example because the execution already ended, is recorded as refused and is not
+retried.
 
 Before effects, current caller and adapter qualification, grant/profile,
 generation/turn, policy, expiry, epoch and disable state are rechecked. Losing

@@ -80,6 +80,8 @@ The meanings are precise:
   a stored conversation. Reconnect never initializes or launches a replacement.
   Stored loading remains unsupported without safe prior-retirement proof.
 - **stop** concerns the owned runtime. It is separately authorized from interrupt.
+  The broker terminates the execution's owned process group and reports `stopped`
+  only once that group is observed gone; otherwise the execution stays `unknown`.
 
 Dispatch keeps harness and model separate. Its descriptor names an executor,
 workspace identity and immutable base, environment/profile and resource budget.

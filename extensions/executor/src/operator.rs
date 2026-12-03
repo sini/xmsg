@@ -254,12 +254,7 @@ fn serve(configuration: RuntimeConfig) -> Result<(), ErrorCode> {
     let workers = Arc::new(AtomicUsize::new(0));
     let dispatch_service = service.clone();
     std::thread::spawn(move || loop {
-        dispatch_once(&dispatch_service, &configuration);
-        let _ = crate::resume::process_one(
-            &dispatch_service,
-            &configuration,
-            &crate::runtime_process::unix_now,
-        );
+        serve_pass(&dispatch_service, &configuration);
         std::thread::sleep(Duration::from_millis(25));
     });
     loop {
@@ -295,6 +290,35 @@ fn serve(configuration: RuntimeConfig) -> Result<(), ErrorCode> {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+pub(crate) fn serve_pass(service: &ControlService, configuration: &RuntimeConfig) {
+    dispatch_once(service, configuration);
+    let _ = crate::resume::process_one(service, configuration, &crate::runtime_process::unix_now);
+    let _ = stop_once(service, configuration);
+}
+
+/// Executes the oldest admitted Stop that has no recorded effect yet.
+fn stop_once(
+    service: &ControlService,
+    configuration: &RuntimeConfig,
+) -> Result<(), crate::supervisor::SupervisorError> {
+    use rusqlite::OptionalExtension;
+    let selected: Option<i64> = service.journal.lock().map_err(|_| ErrorCode::Storage)?.db.query_row("SELECT a.id FROM admissions a WHERE a.verb='\"stop\"' AND NOT EXISTS(SELECT 1 FROM execution_effects e WHERE e.admission_id=a.id) ORDER BY a.id LIMIT 1",[],|r|r.get(0)).optional().map_err(|_|ErrorCode::Storage)?;
+    let Some(id) = selected else {
+        return Ok(());
+    };
+    let result = crate::supervisor::stop_admitted(
+        &configuration.paths.runtime_root,
+        service,
+        id,
+        crate::runtime_process::unix_now()?,
+    );
+    if result.is_err() {
+        // A stop refused before its effect was recorded would otherwise be selected on every pass.
+        service.journal.lock().map_err(|_| ErrorCode::Storage)?.db.execute("INSERT OR IGNORE INTO execution_effects(admission_id,operation,identity) VALUES(?1,'stop_refused','')",[id]).map_err(|_|ErrorCode::Storage)?;
+    }
+    result.map(|_| ())
 }
 
 fn dispatch_once(service: &ControlService, configuration: &RuntimeConfig) {

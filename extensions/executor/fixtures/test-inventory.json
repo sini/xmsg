@@ -287,6 +287,7 @@
   "safe_human_only_is_the_default_not_an_ambient_overseer",
   "status_freshness_background_and_normalized_result_are_explicit",
   "strict_steer_and_interrupt_require_generation_and_turn",
+  "supervisor::tests::admitted_stop_is_executed_by_the_serve_pass_and_reports_stopped",
   "supervisor::tests::authenticated_event_cursor_reconnect_is_bounded_and_monotonic",
   "supervisor::tests::broker_crash_after_spawn_reconciles_live_supervisor_without_relaunch",
   "supervisor::tests::broker_crash_before_spawn_recovers_reserved_lease_without_double_creation",

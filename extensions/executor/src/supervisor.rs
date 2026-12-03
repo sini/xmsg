@@ -1026,42 +1026,7 @@ impl SupervisorController {
         admission_id: i64,
         now: i64,
     ) -> Result<ExecutionObservation, SupervisorError> {
-        let identity = service
-            .journal
-            .lock()
-            .map_err(|_| ErrorCode::Storage)?
-            .authorize_stop(admission_id, now)?;
-        let socket = self
-            .config
-            .root
-            .join(component(&identity.session_id, identity.generation))
-            .join("supervisor.sock");
-        match call(&socket, &identity, true) {
-            Ok(hello) => {
-                let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
-                journal.mark_execution(&identity, false)?;
-                journal.db.execute("UPDATE executions SET cursor=MAX(cursor,?1) WHERE session_id=?2 AND generation=?3 AND identity=?4",rusqlite::params![i64::try_from(hello.event_cursor).map_err(|_|ErrorCode::InvalidConfiguration)?,identity.session_id,i64::try_from(identity.generation).map_err(|_|ErrorCode::InvalidConfiguration)?,serde_json::to_string(&identity).map_err(|_|SupervisorError::Protocol)?]).map_err(|_|ErrorCode::Storage)?;
-                Ok(ExecutionObservation {
-                    identity,
-                    state: ExecutionState::Unknown,
-                    cursor: hello.event_cursor,
-                    diagnostic_pid: Some(hello.diagnostic_pid),
-                })
-            }
-            Err(_) => {
-                service
-                    .journal
-                    .lock()
-                    .map_err(|_| ErrorCode::Storage)?
-                    .mark_execution(&identity, false)?;
-                Ok(ExecutionObservation {
-                    identity,
-                    state: ExecutionState::Unknown,
-                    cursor: 0,
-                    diagnostic_pid: None,
-                })
-            }
-        }
+        stop_owned_at(&self.config.root, service, admission_id, now)
     }
     #[cfg(test)]
     fn fixture_pause(&self, point: &str, pid: u32) -> Result<(), SupervisorError> {
@@ -1112,6 +1077,98 @@ impl SupervisorController {
         )?
         .cleanup()?;
         Ok(())
+    }
+}
+
+fn stop_owned_at(
+    root: &Path,
+    service: &ControlService,
+    admission_id: i64,
+    now: i64,
+) -> Result<ExecutionObservation, SupervisorError> {
+    let identity = service
+        .journal
+        .lock()
+        .map_err(|_| ErrorCode::Storage)?
+        .authorize_stop(admission_id, now)?;
+    let socket = root
+        .join(component(&identity.session_id, identity.generation))
+        .join("supervisor.sock");
+    match call(&socket, &identity, true) {
+        Ok(hello) => {
+            let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+            journal.mark_execution(&identity, false)?;
+            journal.db.execute("UPDATE executions SET cursor=MAX(cursor,?1) WHERE session_id=?2 AND generation=?3 AND identity=?4",rusqlite::params![i64::try_from(hello.event_cursor).map_err(|_|ErrorCode::InvalidConfiguration)?,identity.session_id,i64::try_from(identity.generation).map_err(|_|ErrorCode::InvalidConfiguration)?,serde_json::to_string(&identity).map_err(|_|SupervisorError::Protocol)?]).map_err(|_|ErrorCode::Storage)?;
+            Ok(ExecutionObservation {
+                identity,
+                state: ExecutionState::Unknown,
+                cursor: hello.event_cursor,
+                diagnostic_pid: Some(hello.diagnostic_pid),
+            })
+        }
+        Err(_) => {
+            service
+                .journal
+                .lock()
+                .map_err(|_| ErrorCode::Storage)?
+                .mark_execution(&identity, false)?;
+            Ok(ExecutionObservation {
+                identity,
+                state: ExecutionState::Unknown,
+                cursor: 0,
+                diagnostic_pid: None,
+            })
+        }
+    }
+}
+
+/// Executes an admitted Stop. The execution is recorded `stopped` only once the supervisor
+/// acknowledged the stop and its whole process group is observed gone; otherwise it stays `unknown`.
+pub(crate) fn stop_admitted(
+    root: &Path,
+    service: &ControlService,
+    admission_id: i64,
+    now: i64,
+) -> Result<ExecutionObservation, SupervisorError> {
+    let observation = stop_owned_at(root, service, admission_id, now)?;
+    let Some(pid) = observation.diagnostic_pid else {
+        return Ok(observation);
+    };
+    if !owned_group_gone(pid, Duration::from_secs(3))? {
+        return Ok(observation);
+    }
+    let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+    let cursor = journal
+        .execution(
+            &observation.identity.session_id,
+            observation.identity.generation,
+        )?
+        .map_or(observation.cursor, |current| current.cursor);
+    journal.mark_stopped(&observation.identity, cursor)?;
+    Ok(ExecutionObservation {
+        state: ExecutionState::Stopped,
+        cursor,
+        ..observation
+    })
+}
+
+/// The supervisor leads its own process group; reap it when this process spawned it, then wait
+/// for the group to have no member left.
+fn owned_group_gone(pid: u32, wait: Duration) -> Result<bool, SupervisorError> {
+    let leader = i32::try_from(pid).map_err(|_| SupervisorError::Unknown)?;
+    let group = negative_owned_group(leader)?;
+    let expires = std::time::Instant::now() + wait;
+    loop {
+        unsafe { libc::waitpid(leader, std::ptr::null_mut(), libc::WNOHANG) };
+        if unsafe { libc::kill(group, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return Ok(true);
+        }
+        if std::time::Instant::now() >= expires {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

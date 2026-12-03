@@ -59,9 +59,63 @@
             __darwinAllowLocalNetworking = true;
           };
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+          # The executor is its own package with its own lock; it needs only the xmsg client
+          # library beside it.
+          executorArgs = {
+            pname = "xmsg-executor";
+            version = "0.1.0";
+            src = nixpkgs.lib.cleanSourceWith {
+              src = ./.;
+              filter =
+                path: type:
+                let
+                  relative = nixpkgs.lib.removePrefix ((toString ./.) + "/") (toString path);
+                in
+                relative == "Cargo.toml"
+                || relative == "src"
+                || nixpkgs.lib.hasPrefix "src/" relative
+                || relative == "extensions"
+                || relative == "extensions/executor"
+                || (
+                  nixpkgs.lib.hasPrefix "extensions/executor/" relative
+                  && baseNameOf path != "target"
+                  && baseNameOf path != ".artifacts"
+                );
+            };
+            strictDeps = true;
+            CARGO_PROFILE = "release";
+            cargoExtraArgs = "--manifest-path extensions/executor/Cargo.toml --locked";
+            cargoVendorDir = craneLib.vendorCargoDeps { cargoLock = ./extensions/executor/Cargo.lock; };
+          };
         in
         {
           inherit cargoArtifacts;
+
+          xmsg-executor = craneLib.buildPackage (
+            executorArgs
+            // {
+              cargoArtifacts = craneLib.buildDepsOnly (
+                executorArgs
+                // {
+                  preConfigure = "cp ${./extensions/executor/Cargo.lock} extensions/executor/Cargo.lock";
+                }
+              );
+              # The suite needs a scratch xmsg daemon; it runs as the executor-contracts check.
+              doCheck = false;
+              # The install hook reads cargo metadata, which must resolve the executor's own lock,
+              # so it runs from the executor's directory instead of the source root.
+              doNotPostBuildInstallCargoBinaries = true;
+              installPhaseCommand = ''
+                log="$(realpath "$cargoBuildLog")"
+                (cd extensions/executor && installFromCargoBuildLog "$out" "$log")
+              '';
+              meta = {
+                description = "Optional executor that runs supervised agent teammates for xmsg";
+                mainProgram = "xmsg-executor";
+                license = nixpkgs.lib.licenses.mit;
+              };
+            }
+          );
 
           default = craneLib.buildPackage (
             commonArgs

@@ -29,6 +29,11 @@ The `github:sini/xmsg` flake provides two declarative modules:
 To install the CLI and the harness integrations without a local `xmsg serve` daemon, set
 `programs.xmsg.server.enable = false`.
 
+The optional [executor](/reference/executor-contracts/) is a separate package,
+`packages.<system>.xmsg-executor`; neither module installs it. Add it yourself, for example
+`home.packages = [ inputs.xmsg.packages.${pkgs.stdenv.hostPlatform.system}.xmsg-executor ];`.
+It installs the `xmsg-executor` binary and starts nothing.
+
 | Option | CLI Flag | Default |
 |---|---|---|
 | `programs.xmsg.package` | — | `inputs.xmsg.packages.${system}.default` |
