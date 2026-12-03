@@ -132,6 +132,11 @@ conversation. Launch claims come from the durable control journal and are
 rechecked before use. Reconnecting observes the same execution; an uncertain
 owner remains unknown and holds its slot instead of triggering another spawn.
 
+Supervisors outlive a `serve` restart. When `serve` starts again, it re-adopts
+each supervisor that still answers. It records an execution `stopped` once its
+process group is observed gone, and `unknown` when neither can be shown. A launch
+that a restart interrupted is never started a second time.
+
 Workspaces are prepared from an immutable base under owner-approved roots and
 revalidated before use. Stopping does not discard changed work. Bus membership
 uses ordinary service recipients: incoming messages become durable content,

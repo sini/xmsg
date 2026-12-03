@@ -28,7 +28,7 @@ and socket arguments below must be absolute paths.
 | Command | Meaning and limit |
 | --- | --- |
 | `check-config --config <file>` | Validate the bounded private owner configuration. Success prints `configuration valid; runtime activation unavailable`, or `configuration valid; owner trust enabled` when `owner_trust` is set; it is not a qualification or launch check. |
-| `serve --config <file>` | Bind the configured lifecycle, owner and human sockets and run the journal-backed broker. Without `owner_trust`, missing qualification still refuses real lifecycle effects; with it, `serve` attests same-UID callers itself instead of asking the daemon bridge. |
+| `serve --config <file>` | Bind the configured lifecycle, owner and human sockets and run the journal-backed broker. Without `owner_trust`, missing qualification still refuses real lifecycle effects; with it, `serve` attests same-UID callers itself instead of asking the daemon bridge. Before it dispatches anything, `serve` reconciles the executions a previous `serve` left in flight (see below). |
 | `call --config <file>` | Read one bounded strict `LifecycleCall` JSON object from stdin and send it on a fresh lifecycle connection. It sends no owner/human credential prefix or claimed principal. |
 | `human --config <file> --session <id> --generation <N>` | Query genuine outstanding native requests through the human credential channel, then require explicit per-request confirmation on the controlling terminal. |
 | `owner-disable --config <file> --expected-revision <N>` | Use the owner credential channel to persist an emergency-disable fence. Success does not confirm that native processes have stopped. There is no restore/enable command. |
@@ -182,6 +182,23 @@ seconds, the execution stays `unknown`. A stop that no longer applies, for
 example because the execution already ended, is recorded as refused and is not
 retried. A transient failure, such as a busy journal, records nothing, so the
 next pass retries the stop.
+
+When `serve` starts, before its dispatch loop, it reconciles every execution
+the journal still holds as reserved, spawn intent or running. It never
+relaunches one:
+
+- A launch interrupted at `reserved` never spawned a process (the spawn intent
+  is recorded first). It is recorded `unknown` and is not retried; a new launch
+  needs a new request.
+- A supervisor that answers on its socket with the same execution identity is
+  re-adopted as `running`, so status and stop keep working against it, and
+  reconnect too where the runtime supports it.
+- A supervisor that does not answer is recorded `stopped` only when no member of
+  its process group remains. Otherwise it is recorded `unknown`.
+
+Each `unknown` and `stopped` outcome writes an audit event (`reconciled_unknown:`
+with a reason, or `reconciled_stopped`). If the journal cannot be read,
+`serve` refuses to start.
 
 Before effects, current caller and adapter qualification, grant/profile,
 generation/turn, policy, expiry, epoch and disable state are rechecked. Losing

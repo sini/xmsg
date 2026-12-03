@@ -250,6 +250,13 @@ fn serve(configuration: RuntimeConfig) -> Result<(), ErrorCode> {
         Listener::bind(&configuration.paths.owner_socket)?,
         Listener::bind(&configuration.paths.human_socket)?,
     ];
+    // Settle launches a previous serve left in flight before any new one starts.
+    crate::supervisor::reconcile_on_start(
+        &configuration.paths.runtime_root,
+        &service,
+        crate::runtime_process::unix_now()?,
+    )
+    .map_err(|_| ErrorCode::Storage)?;
     let service = Arc::new(service);
     let workers = Arc::new(AtomicUsize::new(0));
     let dispatch_service = service.clone();

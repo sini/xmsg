@@ -1893,6 +1893,166 @@ fn broker_crash_after_spawn_reconciles_live_supervisor_without_relaunch() {
     ));
     assert_eq!(stop(&f, &controller).state, ExecutionState::Unknown);
 }
+/// A fresh service over the same journal: what `serve` holds after a restart.
+fn restarted_serve(f: &Fixture) -> ControlService {
+    ControlService::open(
+        &f.dir.path().join("journal.db"),
+        xmsg::client::current_uid(),
+        f.config.clone(),
+        ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+    )
+    .unwrap()
+    .fixture_attributed("worker")
+}
+fn journal_status(service: &ControlService) -> crate::protocol::SessionState {
+    let journal = service.journal.lock().unwrap();
+    crate::execution::journal_reports(
+        &journal.db,
+        &Target::Session {
+            session_id: "session-1".into(),
+        },
+        101,
+    )
+    .unwrap()
+    .0
+    .state
+}
+fn execution_state(service: &ControlService) -> ExecutionObservation {
+    service
+        .journal
+        .lock()
+        .unwrap()
+        .execution("session-1", 1)
+        .unwrap()
+        .unwrap()
+}
+fn supervisor_starts(f: &Fixture) -> Vec<u32> {
+    let log = f
+        .runtime
+        .root
+        .join(component("session-1", 1))
+        .join("supervisor-starts.log");
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect()
+}
+/// Runs a broker (the launching serve) to completion: it records `running` and exits, leaving
+/// the supervisor alive in its own process group.
+fn launched_then_serve_exited(f: &Fixture) -> u32 {
+    admit(f);
+    let (mut broker, _parent) = spawn_broker(f, "never", None);
+    assert!(broker.wait().unwrap().success(), "broker launch failed");
+    let launched = execution_state(&restarted_serve(f));
+    assert_eq!(launched.state, ExecutionState::Running);
+    let pid = launched.diagnostic_pid.unwrap();
+    assert_eq!(supervisor_starts(f), [pid]);
+    pid
+}
+#[test]
+fn serve_restart_records_launch_interrupted_at_reserved_unknown_without_relaunch() {
+    let f = fixture();
+    admit(&f);
+    let (mut broker, _barrier, event) = broker_at_barrier(&f, "before_spawn");
+    assert_eq!(event["point"], "before_spawn");
+    broker.kill().unwrap();
+    broker.wait().unwrap();
+    let service = restarted_serve(&f);
+    assert_eq!(execution_state(&service).state, ExecutionState::Reserved);
+    crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
+    assert_eq!(
+        journal_status(&service),
+        crate::protocol::SessionState::Unknown,
+        "a launch interrupted at reserved still reads as starting after serve restarted"
+    );
+    assert_eq!(execution_state(&service).state, ExecutionState::Unknown);
+    let reason: String = service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT event FROM audit WHERE event LIKE 'reconciled_unknown:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(reason.contains("before spawn"), "{reason}");
+    assert!(SupervisorController::new(fake_runtime(&f))
+        .start_admitted(&service, 1, 101)
+        .is_err());
+    assert_eq!(
+        supervisor_starts(&f),
+        Vec::<u32>::new(),
+        "reconciled launch was spawned again"
+    );
+}
+#[test]
+fn serve_restart_readopts_running_supervisor_and_stop_still_works() {
+    let f = fixture();
+    let pid = launched_then_serve_exited(&f);
+    let service = restarted_serve(&f);
+    let observed = crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
+    assert_eq!(observed.len(), 1, "serve start reconciled nothing");
+    assert_eq!(observed[0].state, ExecutionState::Running);
+    assert_eq!(observed[0].diagnostic_pid, Some(pid));
+    let readopted = execution_state(&service);
+    assert_eq!(
+        (readopted.state, readopted.diagnostic_pid),
+        (ExecutionState::Running, Some(pid)),
+        "a live supervisor was not re-adopted after serve restarted"
+    );
+    service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: 1,
+                request_id: "stop-after-restart".into(),
+                target: Some(Target::Execution {
+                    session_id: "session-1".into(),
+                    generation: 1,
+                }),
+                action: Action::Stop(EmptyArgs::default()),
+                deadline: None,
+            },
+            101,
+        )
+        .unwrap();
+    let stopped = stop_admitted(&f.runtime.root, &service, 2, 101).unwrap();
+    assert_eq!(stopped.state, ExecutionState::Stopped);
+    assert_ne!(unsafe { libc::kill(-i32::try_from(pid).unwrap(), 0) }, 0);
+    assert_eq!(
+        supervisor_starts(&f),
+        [pid],
+        "restart spawned a second supervisor"
+    );
+}
+#[test]
+fn serve_restart_records_supervisor_gone_while_down_stopped() {
+    let f = fixture();
+    let pid = launched_then_serve_exited(&f);
+    let group = -i32::try_from(pid).unwrap();
+    assert_eq!(unsafe { libc::kill(group, libc::SIGKILL) }, 0);
+    let expires = std::time::Instant::now() + Duration::from_secs(5);
+    while unsafe { libc::kill(group, 0) } == 0 {
+        assert!(std::time::Instant::now() < expires, "killed group lingered");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let service = restarted_serve(&f);
+    crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
+    assert_eq!(
+        journal_status(&service),
+        crate::protocol::SessionState::Stopped,
+        "a supervisor gone while serve was down was not recorded stopped"
+    );
+    assert_eq!(execution_state(&service).state, ExecutionState::Stopped);
+    assert_eq!(
+        supervisor_starts(&f),
+        [pid],
+        "restart spawned a second supervisor"
+    );
+}
 #[test]
 fn owner_profile_revocation_stops_authenticated_owned_runtime() {
     let f = fixture();

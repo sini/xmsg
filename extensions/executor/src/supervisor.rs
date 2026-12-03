@@ -948,77 +948,7 @@ impl SupervisorController {
         generation: u64,
         now: i64,
     ) -> Result<ExecutionObservation, SupervisorError> {
-        let old = service
-            .journal
-            .lock()
-            .map_err(|_| ErrorCode::Storage)?
-            .execution(session, generation)?
-            .ok_or(ErrorCode::UnknownTarget)?;
-        if matches!(
-            old.state,
-            ExecutionState::Stopped | ExecutionState::Reserved
-        ) {
-            return Ok(old);
-        }
-        let socket = self
-            .config
-            .root
-            .join(component(session, generation))
-            .join("supervisor.sock");
-        let administrative_stop = service
-            .journal
-            .lock()
-            .map_err(|_| ErrorCode::Storage)?
-            .administrative_stop_needed(&old.identity)?;
-        if administrative_stop {
-            let _ = call(&socket, &old.identity, true);
-            service
-                .journal
-                .lock()
-                .map_err(|_| ErrorCode::Storage)?
-                .mark_execution(&old.identity, false)?;
-            return Ok(ExecutionObservation {
-                state: ExecutionState::Unknown,
-                ..old
-            });
-        }
-        match call(&socket, &old.identity, false) {
-            Ok(hello) => {
-                if !hello.running {
-                    service
-                        .journal
-                        .lock()
-                        .map_err(|_| ErrorCode::Storage)?
-                        .mark_execution(&old.identity, false)?;
-                    return Ok(ExecutionObservation {
-                        state: ExecutionState::Unknown,
-                        ..old
-                    });
-                }
-                service
-                    .journal
-                    .lock()
-                    .map_err(|_| ErrorCode::Storage)?
-                    .mark_running(&old.identity, hello.diagnostic_pid, hello.event_cursor, now)?;
-                Ok(ExecutionObservation {
-                    identity: old.identity,
-                    state: ExecutionState::Running,
-                    cursor: hello.event_cursor,
-                    diagnostic_pid: Some(hello.diagnostic_pid),
-                })
-            }
-            Err(_) => {
-                service
-                    .journal
-                    .lock()
-                    .map_err(|_| ErrorCode::Storage)?
-                    .mark_execution(&old.identity, false)?;
-                Ok(ExecutionObservation {
-                    state: ExecutionState::Unknown,
-                    ..old
-                })
-            }
-        }
+        reconcile_at(&self.config.root, service, session, generation, now)
     }
     pub(crate) fn stop_owned(
         &self,
@@ -1077,6 +1007,185 @@ impl SupervisorController {
         )?
         .cleanup()?;
         Ok(())
+    }
+}
+
+/// Runs once when `serve` starts, before its dispatch loop. Every execution the journal holds as
+/// reserved, spawn intent or running is settled against the process table: a supervisor that
+/// answers is re-adopted, one whose process group is observed gone is recorded `stopped`, and
+/// anything else is recorded `unknown` with an audited reason. Nothing is relaunched.
+pub(crate) fn reconcile_on_start(
+    root: &Path,
+    service: &ControlService,
+    now: i64,
+) -> Result<Vec<ExecutionObservation>, SupervisorError> {
+    let pending: Vec<(String, i64)> = {
+        let journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+        let mut query = journal
+            .db
+            .prepare("SELECT session_id,generation FROM executions WHERE state IN('reserved','spawn_intent','running') ORDER BY admission_id")
+            .map_err(|_| ErrorCode::Storage)?;
+        let rows = query
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|_| ErrorCode::Storage)?;
+        rows.collect::<Result<_, _>>()
+            .map_err(|_| ErrorCode::Storage)?
+    };
+    pending
+        .into_iter()
+        .map(|(session, generation)| {
+            let generation = u64::try_from(generation).map_err(|_| ErrorCode::Storage)?;
+            reconcile_after_restart(root, service, &session, generation, now)
+        })
+        .collect()
+}
+
+fn reconcile_after_restart(
+    root: &Path,
+    service: &ControlService,
+    session: &str,
+    generation: u64,
+    now: i64,
+) -> Result<ExecutionObservation, SupervisorError> {
+    let old = service
+        .journal
+        .lock()
+        .map_err(|_| ErrorCode::Storage)?
+        .execution(session, generation)?
+        .ok_or(ErrorCode::UnknownTarget)?;
+    if old.state == ExecutionState::Reserved {
+        // Spawn intent is committed before any spawn, so this launch never started a process.
+        return record_unknown(service, old, "launch interrupted before spawn", now);
+    }
+    let observed = reconcile_at(root, service, session, generation, now)?;
+    if observed.state != ExecutionState::Unknown {
+        return Ok(observed);
+    }
+    let Some(pid) = observed.diagnostic_pid else {
+        return record_unknown(service, observed, "no supervisor process recorded", now);
+    };
+    if !owned_group_gone(pid, Duration::ZERO)? {
+        return record_unknown(
+            service,
+            observed,
+            "supervisor process group still present",
+            now,
+        );
+    }
+    let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+    journal.mark_stopped(&observed.identity, observed.cursor)?;
+    reconcile_audit(&journal, &observed.identity, "reconciled_stopped", now)?;
+    Ok(ExecutionObservation {
+        state: ExecutionState::Stopped,
+        ..observed
+    })
+}
+
+fn record_unknown(
+    service: &ControlService,
+    observed: ExecutionObservation,
+    reason: &str,
+    now: i64,
+) -> Result<ExecutionObservation, SupervisorError> {
+    let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+    journal.mark_execution(&observed.identity, false)?;
+    reconcile_audit(
+        &journal,
+        &observed.identity,
+        &format!("reconciled_unknown: {reason}"),
+        now,
+    )?;
+    Ok(ExecutionObservation {
+        state: ExecutionState::Unknown,
+        ..observed
+    })
+}
+
+fn reconcile_audit(
+    journal: &crate::journal::Journal,
+    identity: &ExecutionIdentity,
+    event: &str,
+    now: i64,
+) -> Result<(), SupervisorError> {
+    journal.db.execute("INSERT INTO audit(principal,request_id,event,at) SELECT a.principal,a.request_id,?3,?4 FROM executions e JOIN admissions a ON a.id=e.admission_id WHERE e.session_id=?1 AND e.generation=?2",rusqlite::params![identity.session_id,i64::try_from(identity.generation).map_err(|_|ErrorCode::InvalidConfiguration)?,event,now]).map_err(|_|ErrorCode::Storage)?;
+    Ok(())
+}
+
+fn reconcile_at(
+    root: &Path,
+    service: &ControlService,
+    session: &str,
+    generation: u64,
+    now: i64,
+) -> Result<ExecutionObservation, SupervisorError> {
+    let old = service
+        .journal
+        .lock()
+        .map_err(|_| ErrorCode::Storage)?
+        .execution(session, generation)?
+        .ok_or(ErrorCode::UnknownTarget)?;
+    if matches!(
+        old.state,
+        ExecutionState::Stopped | ExecutionState::Reserved
+    ) {
+        return Ok(old);
+    }
+    let socket = root
+        .join(component(session, generation))
+        .join("supervisor.sock");
+    let administrative_stop = service
+        .journal
+        .lock()
+        .map_err(|_| ErrorCode::Storage)?
+        .administrative_stop_needed(&old.identity)?;
+    if administrative_stop {
+        let _ = call(&socket, &old.identity, true);
+        service
+            .journal
+            .lock()
+            .map_err(|_| ErrorCode::Storage)?
+            .mark_execution(&old.identity, false)?;
+        return Ok(ExecutionObservation {
+            state: ExecutionState::Unknown,
+            ..old
+        });
+    }
+    match call(&socket, &old.identity, false) {
+        Ok(hello) => {
+            if !hello.running {
+                service
+                    .journal
+                    .lock()
+                    .map_err(|_| ErrorCode::Storage)?
+                    .mark_execution(&old.identity, false)?;
+                return Ok(ExecutionObservation {
+                    state: ExecutionState::Unknown,
+                    ..old
+                });
+            }
+            service
+                .journal
+                .lock()
+                .map_err(|_| ErrorCode::Storage)?
+                .mark_running(&old.identity, hello.diagnostic_pid, hello.event_cursor, now)?;
+            Ok(ExecutionObservation {
+                identity: old.identity,
+                state: ExecutionState::Running,
+                cursor: hello.event_cursor,
+                diagnostic_pid: Some(hello.diagnostic_pid),
+            })
+        }
+        Err(_) => {
+            service
+                .journal
+                .lock()
+                .map_err(|_| ErrorCode::Storage)?
+                .mark_execution(&old.identity, false)?;
+            Ok(ExecutionObservation {
+                state: ExecutionState::Unknown,
+                ..old
+            })
+        }
     }
 }
 
