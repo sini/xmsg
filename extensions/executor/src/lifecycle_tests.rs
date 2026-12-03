@@ -3947,6 +3947,9 @@ fn attention_status(f: &Fixture) -> crate::protocol::StatusReport {
 /// Finishes the queued prompt with `stop` as its ACP stopReason, through the journal.
 fn finish_queued_with(f: &mut Fixture, stop: &str) {
     let id = queue(f);
+    finish_admission_with(f, id, stop);
+}
+fn finish_admission_with(f: &mut Fixture, id: i64, stop: &str) {
     let (_, wire) = submit(f, id, EPOCH);
     let Frame::Request(request) = serde_json::from_slice::<Frame>(&wire).unwrap() else {
         panic!("expected prompt");
@@ -4029,6 +4032,7 @@ fn status_attention_follows_the_persisted_stop_reason() {
         ("end_turn", AttentionState::TurnEnded),
         ("max_tokens", AttentionState::ContextExhausted),
         ("refusal", AttentionState::TurnEnded),
+        ("max_turn_requests", AttentionState::TurnEnded),
     ] {
         let mut f = fixture();
         finish_queued_with(&mut f, stop);
@@ -4114,4 +4118,120 @@ fn a_refused_permission_is_counted_and_shown_in_status() {
         ),
         (Some("second"), "not_supported", 104)
     );
+}
+
+#[test]
+fn status_attention_reads_the_latest_stop_reason() {
+    let mut f = fixture();
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .queue_native(1, &|| Ok(101))
+        .unwrap();
+    finish_admission_with(&mut f, 1, "max_tokens");
+    assert_eq!(
+        attention_status(&f).attention.state,
+        crate::protocol::AttentionState::ContextExhausted
+    );
+    finish_queued_with(&mut f, "end_turn");
+    let attention = attention_status(&f).attention;
+    assert_eq!(
+        (attention.state, attention.stop_reason.as_deref()),
+        (crate::protocol::AttentionState::TurnEnded, Some("end_turn"))
+    );
+}
+
+#[test]
+fn refusals_of_an_earlier_generation_are_not_reported() {
+    let f = fixture();
+    let native = binding(&f.service.journal.lock().unwrap().db, "session-1", 1).unwrap();
+    crate::approval::record_permission_refusal(
+        &f.service.journal.lock().unwrap().db,
+        &native,
+        &crate::protocol::RefusedPermission {
+            turn_id: None,
+            tool_call_id: None,
+            reason: "turn_not_live".into(),
+            observed_at: 103,
+        },
+    )
+    .unwrap();
+    assert_eq!(attention_status(&f).attention.refused_permissions, 1);
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute("UPDATE sessions SET generation=2 WHERE id='session-1'", [])
+        .unwrap();
+    let attention = attention_status(&f).attention;
+    assert_eq!(attention.refused_permissions, 0);
+    assert!(attention.last_refused_permission.is_none());
+}
+
+#[test]
+fn a_decided_permission_request_is_not_reported_as_awaiting_approval() {
+    let mut f = fixture();
+    let call = pending_decision(&mut f);
+    assert_eq!(
+        attention_status(&f).attention.state,
+        crate::protocol::AttentionState::AwaitingApproval
+    );
+    f.service.native_human(peer(), HUMAN, call).unwrap();
+    let status = attention_status(&f);
+    assert_eq!(status.state, crate::protocol::SessionState::NeedsHuman);
+    assert_eq!(
+        status.attention.state,
+        crate::protocol::AttentionState::Working
+    );
+}
+
+#[test]
+fn an_expired_parked_request_is_not_reported_as_awaiting_approval() {
+    let mut f = fixture();
+    let _ = pending_decision(&mut f);
+    let at = |now| {
+        crate::execution::journal_reports(
+            &f.service.journal.lock().unwrap().db,
+            &Target::Session {
+                session_id: "session-1".into(),
+            },
+            now,
+        )
+        .unwrap()
+        .0
+        .attention
+        .state
+    };
+    // The request expires at the queued prompt's deadline, 170.
+    assert_eq!(at(169), crate::protocol::AttentionState::AwaitingApproval);
+    assert_eq!(at(170), crate::protocol::AttentionState::Unknown);
+}
+
+#[test]
+fn an_expired_parked_request_leaves_review_for_a_cancel() {
+    let mut f = fixture();
+    let _ = pending_decision(&mut f);
+    let native = binding(&f.service.journal.lock().unwrap().db, "session-1", 1).unwrap();
+    let mut journal = f.service.journal.lock().unwrap();
+    assert!(journal
+        .expire_native_pending(&native, 169)
+        .unwrap()
+        .is_empty());
+    let expired = journal.expire_native_pending(&native, 170).unwrap();
+    assert_eq!(expired.len(), 1);
+    assert!(journal
+        .expire_native_pending(&native, 171)
+        .unwrap()
+        .is_empty());
+    let (state, consumed): (String, i64) = journal
+        .db
+        .query_row(
+            "SELECT p.state,a.consumed FROM native_pending p JOIN approvals a ON a.id=p.approval_id",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((state.as_str(), consumed), ("expired", 1));
 }

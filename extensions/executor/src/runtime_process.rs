@@ -403,6 +403,7 @@ pub(crate) fn run_until(manifest: ChildManifest, expires: Instant) -> Result<(),
             }
         }
         session.schedule(authority_deadline)?;
+        session.expire_permissions()?;
         session.start_content(authority_deadline)?;
     }
 }
@@ -750,6 +751,26 @@ impl Session {
             stopped: false,
             events: vec![],
         })
+    }
+    /// An expired parked request is answered with Cancel and recorded, never left waiting.
+    fn expire_permissions(&mut self) -> Result<(), SupervisorError> {
+        for pending in self
+            .journal
+            .expire_native_pending(&self.binding, unix_now()?)?
+        {
+            if let Ok(frame) = self.driver.answer_permission(
+                pending.request_id.clone(),
+                crate::acp::PermissionDecision::Cancel,
+            ) {
+                write_native(&mut self.input, &frame, self.expires)?;
+            }
+            self.refuse_permission(
+                Some(&pending.turn_id),
+                Some(&pending.tool_call_id),
+                "expired",
+            )?;
+        }
+        Ok(())
     }
     /// A refusal that cannot be recorded ends the session loop rather than vanish.
     fn refuse_permission(

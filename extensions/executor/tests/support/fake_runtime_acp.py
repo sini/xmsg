@@ -37,6 +37,7 @@ mode = "default"
 fairness = len(sys.argv) > 3 and sys.argv[3] == "fairness"
 unsupported = len(sys.argv) > 3 and sys.argv[3] == "unsupported"
 permission = len(sys.argv) > 3 and sys.argv[3] == "permission"
+autocancel = len(sys.argv) > 3 and sys.argv[3] == "autocancel"
 prompt_id = None
 
 def configuration():
@@ -63,6 +64,11 @@ for raw in sys.stdin:
             receipt.sendall(b"D")
         print(json.dumps({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}}), flush=True)
         continue
+    if autocancel and frame.get("id") == 902 and "result" in frame:
+        with socket.socket(socket.AF_UNIX) as receipt:
+            receipt.connect(sys.argv[4])
+            receipt.sendall(b"D")
+        continue
     if method == "initialize":
         result = {"protocolVersion": 1, "agentCapabilities": {}, "_meta": {"steering": {"supported": True}}}
     elif method == "session/new":
@@ -88,6 +94,13 @@ for raw in sys.stdin:
             print(json.dumps({"jsonrpc": "2.0", "id": 900, "method": "_session/tool_error", "params": {
                 "sessionId": session, "toolCall": {"toolCallId": "failed-tool", "status": "failed", "title": "denied"},
                 "options": [{"optionId": "once", "name": "untrusted retry", "kind": "allow_once"}]}}), flush=True)
+            continue
+        if autocancel:
+            # A cancelled stop leaves the turn unknown, so a late request is auto-cancelled.
+            print(json.dumps({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "cancelled"}}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "id": 902, "method": "session/request_permission", "params": {
+                "sessionId": session, "toolCall": {"toolCallId": "late-tool", "title": "late request"},
+                "options": [{"optionId": "once", "name": "Once", "kind": "allow_once"}]}}), flush=True)
             continue
         if permission:
             print(json.dumps({"jsonrpc": "2.0", "id": 901, "method": "session/request_permission", "params": {

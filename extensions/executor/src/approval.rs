@@ -469,6 +469,53 @@ impl crate::journal::Journal {
             Ok(None)
         }
     }
+    /// Takes this transport's parked requests whose expiry has passed out of review, so the
+    /// caller can answer each with Cancel instead of leaving the harness waiting on it.
+    pub(crate) fn expire_native_pending(
+        &mut self,
+        native: &NativeBinding,
+        now: i64,
+    ) -> Result<Vec<NativePending>, ErrorCode> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| ErrorCode::Storage)?;
+        let generation =
+            i64::try_from(native.identity.generation).map_err(|_| ErrorCode::Storage)?;
+        let records = {
+            let mut statement=tx.prepare("SELECT record FROM native_pending WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('pending','decision_recorded')").map_err(|_|ErrorCode::Storage)?;
+            let records = statement
+                .query_map(
+                    params![
+                        native.identity.session_id,
+                        generation,
+                        native.transport_epoch
+                    ],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(|_| ErrorCode::Storage)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| ErrorCode::Storage)?;
+            records
+        };
+        let mut expired = Vec::new();
+        for raw in records {
+            let pending: NativePending =
+                serde_json::from_str(&raw).map_err(|_| ErrorCode::Storage)?;
+            if pending.expires_at > now {
+                continue;
+            }
+            tx.execute("UPDATE native_pending SET state='expired' WHERE approval_id=?1 AND state IN('pending','decision_recorded')",[&pending.approval_id]).map_err(|_|ErrorCode::Storage)?;
+            tx.execute(
+                "UPDATE approvals SET consumed=1 WHERE id=?1",
+                [&pending.approval_id],
+            )
+            .map_err(|_| ErrorCode::Storage)?;
+            expired.push(pending);
+        }
+        tx.commit().map_err(|_| ErrorCode::Storage)?;
+        Ok(expired)
+    }
     pub(crate) fn record_native_pending(
         &mut self,
         native: &NativeBinding,

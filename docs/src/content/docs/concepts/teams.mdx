@@ -44,7 +44,8 @@ With owner trust on, the executor:
   human-only native modes: when the harness asks for permission, the request is
   recorded and the teammate parks in `needs_human` until a person decides it on
   the [human channel](/reference/executor-contracts/#human-only-native-requests).
-  Nothing approves it automatically.
+  Nothing approves it automatically. A request nobody decides before it expires
+  is answered with Cancel, so the teammate is not left waiting on it.
 - runs Antigravity only under an owner-selected UNSAFE profile, because agy has
   no human-only mode. Its configured model is declared, not observed: agy does
   not support a model-selection request, so none is sent.
@@ -120,7 +121,8 @@ same UID.
 `status` reports an `attention` block that says why a teammate is or is not
 waiting, from the journal alone:
 
-- `awaiting_approval`: a native permission request is parked for a person.
+- `awaiting_approval`: a native permission request is parked for a person and
+  has not expired. Once a person decides it, the teammate reads `working` again.
 - `turn_ended`: the harness ended its turn (`stop_reason` says how, for example
   `end_turn`). This is not a verified finished task, and it is not a question:
   ACP has no structured question frame.
@@ -133,9 +135,9 @@ waiting, from the journal alone:
 no executor adapter can tell a question from a finished turn, and the executor
 schedules no wakes. Status never guesses them from the text of a message.
 
-A permission request the executor cannot park is still answered with Cancel,
-but never silently: Status counts it in `refused_permissions` and shows the
-latest with its reason.
+A permission request the executor cannot park, or one that expires before a
+person decides it, is answered with Cancel, but never silently: Status counts
+it in `refused_permissions` and shows the latest with its reason.
 
 ## Capability evidence
 

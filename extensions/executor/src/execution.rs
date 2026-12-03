@@ -185,7 +185,7 @@ pub(crate) fn journal_reports(
             "reconcile the owned execution without replacement launch",
         ),
     };
-    let attention = attention(db, session, generation, &state)?;
+    let attention = attention(db, session, generation, &state, now)?;
     let resolved: Option<String> = db
         .query_row(
             "SELECT resolved FROM admissions WHERE session_id=?1 AND verb='\"dispatch\"'",
@@ -234,6 +234,7 @@ fn attention(
     session: &str,
     generation: u64,
     state: &str,
+    now: i64,
 ) -> Result<crate::protocol::Attention, ErrorCode> {
     use crate::protocol::{Attention, AttentionSignal, AttentionState};
     let generation = integer(generation)?;
@@ -243,7 +244,19 @@ fn attention(
         None
     };
     let attention_state = match (state, stop_reason.as_deref()) {
-        ("needs_human", _) => AttentionState::AwaitingApproval,
+        // needs_human is never cleared by a decision or at expiry, so ask the pending record.
+        ("needs_human", _) => {
+            let live: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM native_pending p JOIN approvals a ON a.id=p.approval_id WHERE p.session_id=?1 AND p.generation=?2 AND p.state='pending' AND a.expires_at>?3)",params![session,generation,now],|r|r.get(0)).map_err(storage)?;
+            let newest: Option<String> = db.query_row("SELECT state FROM native_pending WHERE session_id=?1 AND generation=?2 ORDER BY rowid DESC LIMIT 1",params![session,generation],|r|r.get(0)).optional().map_err(storage)?;
+            match (live, newest.as_deref()) {
+                (true, _) => AttentionState::AwaitingApproval,
+                (
+                    false,
+                    Some("decision_recorded" | "response_submitting" | "response_submitted"),
+                ) => AttentionState::Working,
+                _ => AttentionState::Unknown,
+            }
+        }
         ("admitted" | "reserved" | "spawn_intent" | "foreground" | "working", _) => {
             AttentionState::Working
         }
