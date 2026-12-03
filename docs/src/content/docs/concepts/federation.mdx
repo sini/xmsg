@@ -203,7 +203,7 @@ HTTPS client are separate. See the [offboarding runbook](/operations/enrollment-
 | `principals` | `list[string]` (optional) | Inbound sender filter: service name, instance ID or `anon:<from>`. **Absent or `[]` permits every principal.** A list with entries permits only those senders. |
 | `targets` | `list[string]` (optional) | Local recipient filter for messages and `list`: service name or instance ID, never an instance label. **Absent permits all; `[]` permits none.** |
 | `default_route` | `bool` (optional) | Use this peer for an explicit `ref@node` destination that is not a direct peer. At most one entry may set it to `true`; direct routes take precedence. See [hub forwarding](/concepts/hubs-and-leaves/#forwarding-through-a-hub). |
-| `route` | `object` (optional) | This peer is the node's designated hub for [transparent routing](#transparent-routing-through-a-hub): `members` (canonical node names reached through it), `allow` (`"send"`, `"reply"`; absent or `[]` denies every routed message), and optional `principals` and `targets`, read as on an entry. At most one entry; not on a `leaf: true` entry. |
+| `route` | `object` (optional) | This peer is the node's designated hub for [transparent routing](#transparent-routing-through-a-hub): `members` (canonical node names reached through it), `allow` (`"send"`, `"reply"`, `"list"`; absent or `[]` denies every routed message and listing), and optional `principals` and `targets`, read as on an entry. At most one entry; not on a `leaf: true` entry. |
 | `routed` | `bool` (optional) | On a hub: relay this peer's sends to every other `routed` peer, and theirs to it. Needs no `forward`. |
 
 ### Mailbox retention
@@ -379,13 +379,57 @@ declaration renders both sides for every member.
   sender is refused with `conflict`. The recipient also deduplicates by ID.
 - **Replies** follow the existing forwarded-message records back through the hub to the original
   sender. On the sender's node, a reply to a routed send is attributed to the destination node.
-- **Not routed:** `list` and observation still reach direct peers only.
+- **`list` is routed too** ([routed `list`](#routed-list)), when the destination's
+  route allows it. Observation still reaches direct peers only.
 
 <Aside type="caution" title="Rollout order">
 A binary without routing refuses a peers file that carries `route` or `routed` as an unknown
 field: at startup it fails, and on reload it keeps the previous policy. Before you declare
 `routes`, deploy the binary on the hub and on every member. To roll back, remove `routes` and
 redeploy the configuration before you revert to a binary that rejects `route` and `routed`.
+</Aside>
+
+### Routed `list`
+
+Routed `list` is on the main branch and not yet in a release. It is off unless a route's `allow`
+includes `"list"`.
+
+A member lists another member through the hub the way it lists a direct peer: `list` with
+`node` set to the member's canonical name, or with no `node` at all. Members appear in this
+node's view of known nodes, so an unknown name in a `node` filter reports them too.
+
+- **What a member sees.** The route's other members, each in `nodes` with the status the hub
+  reports for it, and their recipients (sessions and services) where the destination allows it.
+  A member this node also peers with directly is listed directly, as before. A member the hub does
+  not route to shows `status: "unreachable"` with the hub's detail; a name in no route is still an
+  unknown node.
+- **The destination decides.** The hub attests the asker's node from its mTLS identity and asks
+  the destination on its behalf: a node over `GET /fed/v2/routed/sessions`, a leaf through its
+  mailbox, since the hub never dials a leaf. The destination answers under its own route for the
+  asker: `"list"` must be in `route.allow`, and `route.targets` narrows what it lists, as an
+  entry's `targets` does. A route with `principals` grants no routed `list`, because a listing is
+  asked by a node, not by a principal it could match. Neither the hub's own grant nor `relayed`
+  admits it. A refusal shows as `status: "unreachable", detail: "withholds list: ..."`.
+- **Live, not cached.** Every routed `list` is asked at that moment, so there is no stale copy to
+  age: the hub gives the destination 4 seconds, inside the asker's 5-second bound, and a
+  destination that does not answer in time shows `timeout` (a node) or `unreachable` (a leaf)
+  with the hub's detail. A leaf offline for longer is reported unreachable, never listed from an
+  old answer.
+- **Users.** The hub drops each entry whose `user` is not the destination certificate's user, as
+  for a direct peer. The asker cannot see the destination's certificate, so it trusts the hub for
+  this check, as it trusts the hub's attestation of a routed sender.
+- **Tags.** `tag` filtering and `coverage` work as for a direct peer; a member whose answer
+  carries no tags is counted in `tag_incapable`.
+
+Older binaries: a hub without routed `list` answers `404`, which the asker shows as unreachable.
+A leaf without it is refused routed queries by the hub, since it would answer under its entry for
+the hub rather than its route; the asker sees `withholds list`. An older binary also refuses a
+peers file whose `route.allow` names `"list"`.
+
+<Aside type="caution" title="Rollout order for routed list">
+Deploy the binary with routed `list` on the hub and on every member before you add `"list"` to a
+route's `allow`. To roll back, remove `"list"` from `allow` and redeploy the configuration
+before you revert the binary.
 </Aside>
 
 <Aside type="caution" title="What a relay sees">
@@ -413,6 +457,8 @@ When a caller runs `list` without a `node` filter, `xmsg` asks this node and eac
 - A peer's `allow` list for the asker can omit `"list"`. Then the peer refuses with
   `403 Forbidden`. The asker shows that node in `nodes` as
   `status: "unreachable", detail: "withholds list"`.
+- A **route member** that is not a direct peer is asked through the route's hub; see
+  [routed `list`](#routed-list).
 - Host-internal details (`pid`, `cwd`, harness, local paths) never cross `/fed/v2`. The asker
   drops each entry whose reported `user` is not the peer certificate's user.
 

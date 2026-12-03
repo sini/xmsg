@@ -584,7 +584,7 @@ pub struct Route {
     pub via: String,
     /// The canonical node names routed through the hub.
     pub members: Vec<String>,
-    /// `send` and/or `reply`; empty denies every routed message.
+    /// `send`, `reply` and/or `list`; empty denies every routed message and listing.
     pub allow: Vec<String>,
     /// Sender filters, as an entry's `principals`; empty admits every sender of a member.
     pub principals: Vec<String>,
@@ -611,7 +611,7 @@ fn derive_canonical(peer: &PeerConfig) -> String {
     derived.unwrap_or_else(|| peer.name.clone())
 }
 
-/// A hub entry's `route`: `members` (canonical node names), `allow` (`send`, `reply`),
+/// A hub entry's `route`: `members` (canonical node names), `allow` (`send`, `reply`, `list`),
 /// and the optional `principals` and `targets` filters.
 fn parse_route(peer: &str, value: &Value) -> Result<Route, String> {
     let obj = value
@@ -654,10 +654,10 @@ fn parse_route(peer: &str, value: &Value) -> Result<Route, String> {
     let allow = strings("allow")?.unwrap_or_default();
     if let Some(op) = allow
         .iter()
-        .find(|op| !matches!(op.as_str(), "send" | "reply"))
+        .find(|op| !matches!(op.as_str(), "send" | "reply" | "list"))
     {
         return Err(format!(
-            "peer '{peer}': 'route.allow' entry '{op}' is not 'send' or 'reply'"
+            "peer '{peer}': 'route.allow' entry '{op}' is not 'send', 'reply' or 'list'"
         ));
     }
     let principals = strings("principals")?.unwrap_or_default();
@@ -784,6 +784,35 @@ impl PeersMap {
         let route = self.route.as_ref()?;
         (route.members.iter().any(|m| m == node) && self.get(&route.via).is_some())
             .then_some(route.via.as_str())
+    }
+
+    /// The route's member nodes this node lists through its hub: every member but itself and
+    /// those it peers with directly, which are listed directly.
+    pub fn routed_members(&self) -> Vec<String> {
+        let Some(route) = self.route.as_ref().filter(|r| self.get(&r.via).is_some()) else {
+            return Vec::new();
+        };
+        route
+            .members
+            .iter()
+            .filter(|m| self.own_name.as_deref() != Some(m.as_str()) && !self.contains_name(m))
+            .cloned()
+            .collect()
+    }
+
+    /// The route's grant for a `list` the hub entry `hub` relays from the member node
+    /// `origin_node`: `list` in the route's `allow`, and no `principals` filter, since a
+    /// listing is asked by a node, not by a principal it could match.
+    pub fn routed_list_policy(&self, hub: &str, origin_node: &str) -> Result<PeerConfig, AppError> {
+        let cfg = self.routed_policy(hub, origin_node).ok_or_else(|| {
+            AppError::OpDenied(format!("'{origin_node}' is not routed through this hub"))
+        })?;
+        if !cfg.allow.iter().any(|op| op == "list") || !cfg.principals.is_empty() {
+            return Err(AppError::OpDenied(format!(
+                "routed list from '{origin_node}' not allowed"
+            )));
+        }
+        Ok(cfg)
     }
 
     /// The grant a message relayed by the hub entry `hub` from the member node `origin_node`
@@ -3279,6 +3308,10 @@ pub enum FedInboxItem {
         v: Option<u32>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         read_only: bool,
+        /// A routed list: the member node the hub asks on behalf of, answered under the
+        /// client's route.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
     },
 }
 
@@ -3343,9 +3376,13 @@ pub enum FedListAnswer {
 /// `list` queries waiting in dial-out clients' mailboxes, and the askers awaiting them.
 #[derive(Default)]
 pub struct ListQueries {
-    pending: Mutex<HashMap<String, Vec<(String, bool)>>>,
+    pending: Mutex<HashMap<String, Vec<PendingList>>>,
     waiting: Mutex<HashMap<String, ListWaiter>>,
 }
+
+/// A queued `list` query: its ID, whether it is read-only, and, for a routed list, the
+/// member node the hub asks on behalf of.
+type PendingList = (String, bool, Option<String>);
 
 type ListWaiter = (
     String,
@@ -3357,6 +3394,7 @@ impl ListQueries {
         &self,
         peer: &str,
         read_only: bool,
+        origin: Option<&str>,
     ) -> (
         String,
         tokio::sync::oneshot::Receiver<(FedListAnswer, String)>,
@@ -3367,9 +3405,11 @@ impl ListQueries {
             w.insert(query.clone(), (peer.to_string(), tx));
         }
         if let Ok(mut p) = self.pending.lock() {
-            p.entry(peer.to_string())
-                .or_default()
-                .push((query.clone(), read_only));
+            p.entry(peer.to_string()).or_default().push((
+                query.clone(),
+                read_only,
+                origin.map(str::to_string),
+            ));
         }
         (query, rx)
     }
@@ -3380,12 +3420,12 @@ impl ListQueries {
         }
         if let Ok(mut p) = self.pending.lock() {
             for qs in p.values_mut() {
-                qs.retain(|(q, _)| q != query);
+                qs.retain(|(q, _, _)| q != query);
             }
         }
     }
 
-    fn next_for(&self, peer: &str) -> Option<(String, bool)> {
+    fn next_for(&self, peer: &str) -> Option<PendingList> {
         let mut p = self.pending.lock().ok()?;
         let qs = p.get_mut(peer)?;
         (!qs.is_empty()).then(|| qs.remove(0))
@@ -3825,6 +3865,7 @@ pub fn build_fed_router(fed_state: Arc<FedState>) -> Router {
         )
         .route("/fed/v2/sessions", get(fed_list_sessions_handler))
         .route("/fed/v2/list/{query}", post(fed_list_answer_handler))
+        .route(ROUTED_LIST_URI, get(fed_routed_list_handler))
         .route("/fed/v2/inbox", get(fed_get_inbox_handler))
         .route("/fed/v2/inbox/{id}/ack", post(fed_ack_inbox_handler))
         .route("/fed/v2/handoff", post(crate::handoff::handoff_handler))
@@ -5370,11 +5411,15 @@ async fn listing_for_peer(
 }
 
 /// P-3: a listing node may list only its own certificate user's recipients. An entry of
-/// any other user is dropped, which is all a receiver can enforce.
-pub(crate) fn admit_entries(entries: Vec<FedListEntry>, cert_user: &str) -> Vec<FedListEntry> {
+/// any other user is dropped, which is all a receiver can enforce. `None` admits every
+/// user: a routed listing the hub already admitted against the destination's certificate.
+pub(crate) fn admit_entries(
+    entries: Vec<FedListEntry>,
+    cert_user: Option<&str>,
+) -> Vec<FedListEntry> {
     entries
         .into_iter()
-        .filter(|e| e.user == cert_user)
+        .filter(|e| cert_user.is_none_or(|user| e.user == user))
         .map(|mut entry| {
             if entry
                 .context
@@ -5386,6 +5431,94 @@ pub(crate) fn admit_entries(entries: Vec<FedListEntry>, cert_user: &str) -> Vec<
             entry
         })
         .collect()
+}
+
+/// The endpoint of a routed `list` (transparent routing). An older node answers it 404.
+pub const ROUTED_LIST_URI: &str = "/fed/v2/routed/sessions";
+
+/// Transparent routing for `list`. As the hub, a routed member asks for another member's
+/// listing (`x-xmsg-routed-node`): the hub attests the asker as the origin and asks the
+/// destination, a leaf through its mailbox, reporting its view of that member. As the
+/// destination, its route's hub asks on behalf of a member (`x-xmsg-routed-origin`): the
+/// listing is answered under this node's route for that member, never the hub's grant.
+async fn fed_routed_list_handler(
+    State(fed_state): State<Arc<FedState>>,
+    Extension(peer): Extension<Arc<AuthenticatedPeer>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, AppError> {
+    let peers = fed_state.current_peers();
+    let peer_cfg = peers.get_authenticated_peer_config(&peer)?;
+    check_peer_source(&peer_cfg, &peer.remote_ip)?;
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .map(|v| {
+                v.to_str()
+                    .map_err(|_| AppError::BadRequest(format!("'{name}' is not a node name")))
+            })
+            .transpose()
+    };
+    match (header(ROUTED_NODE_HEADER)?, header(ROUTED_ORIGIN_HEADER)?) {
+        (None, Some(origin)) => {
+            let grant = peers.routed_list_policy(&peer.name, origin)?;
+            fed_state.authorize_peer_config_op(
+                &peers,
+                &peer.name,
+                &grant,
+                crate::pairing::auth::Operation::SessionList,
+                &crate::pairing::auth::Resource::default(),
+            )?;
+            if !fed_state
+                .rate_limiter
+                .check_and_consume(&peer.name, Some(&format!("list:{origin}")))
+            {
+                return Err(AppError::RateLimited("Rate limit exceeded".to_string()));
+            }
+            let entries = listing_for_peer(&fed_state, &grant, true, true, false).await?;
+            Ok((StatusCode::OK, Json(json!({ "v": 3, "entries": entries }))).into_response())
+        }
+        (Some(node), None) => {
+            let dest = peers
+                .key_for(node)
+                .filter(|dest| peers.relays_between(&peer.name, dest))
+                .ok_or_else(|| {
+                    AppError::NotFoundDetail(format!("this hub does not route to '{node}'"))
+                })?
+                .to_string();
+            let origin = peers
+                .canonical_name(&peer.name)
+                .unwrap_or(&peer.name)
+                .to_string();
+            if !fed_state
+                .rate_limiter
+                .check_and_consume(&peer.name, Some(&format!("list:{}", peer.name)))
+            {
+                return Err(AppError::RateLimited("Rate limit exceeded".to_string()));
+            }
+            let (entries, status, tag_capable) = list_peer_via(
+                &fed_state,
+                &dest,
+                false,
+                Routing::Origin(&origin),
+                ROUTED_LIST_HOP_TIMEOUT,
+            )
+            .await;
+            let detail = status.detail.unwrap_or_default();
+            match status.status.as_str() {
+                "ok" if tag_capable => Ok((
+                    StatusCode::OK,
+                    Json(json!({ "v": 3, "entries": entries })),
+                )
+                    .into_response()),
+                "ok" => Ok((StatusCode::OK, Json(entries)).into_response()),
+                _ if detail.starts_with(WITHHOLDS_LIST) => Err(AppError::OpDenied(detail)),
+                s => Err(AppError::Unavailable(format!("{s}: {detail}"))),
+            }
+        }
+        _ => Err(AppError::BadRequest(format!(
+            "a routed list names exactly one of '{ROUTED_NODE_HEADER}' and '{ROUTED_ORIGIN_HEADER}'"
+        ))),
+    }
 }
 
 /// A dial-out client answers a `list` query from its mailbox (POST, AM-1).
@@ -5412,6 +5545,8 @@ pub struct FedInboxQuery {
     pub wait: Option<u64>,
     pub control: Option<bool>,
     pub observe_relay: Option<u8>,
+    /// `1` when the client answers routed `list` queries under its route's policy.
+    pub routed_list: Option<u8>,
 }
 
 async fn fed_get_inbox_handler(
@@ -5470,13 +5605,25 @@ async fn fed_get_inbox_handler(
                         }
                     }
                     2 => {
-                        if let Some((query, read_only)) =
+                        while let Some((id, read_only, origin)) =
                             fed_state.list_queries.next_for(&peer.name)
                         {
+                            // A client that does not announce routed list would answer under
+                            // its entry for this hub, not its route: it is refused for it.
+                            if origin.is_some() && query.routed_list != Some(1) {
+                                fed_state.list_queries.answer(
+                                    &id,
+                                    &peer.name,
+                                    FedListAnswer::Denied,
+                                    String::new(),
+                                );
+                                continue;
+                            }
                             return Ok(Some(FedInboxItem::List {
-                                query,
+                                query: id,
                                 v: Some(if read_only { 2 } else { 3 }),
                                 read_only,
+                                origin,
                             }));
                         }
                     }
@@ -6652,7 +6799,7 @@ pub(crate) async fn get_federated_inbox_witnessed(
         } else {
             ""
         };
-        let uri = format!("/fed/v2/inbox?wait={wait_secs}{mode}{capability}");
+        let uri = format!("/fed/v2/inbox?wait={wait_secs}{mode}{capability}&routed_list=1");
         let req = hyper::Request::builder()
             .method("GET")
             .uri(uri)
@@ -7063,10 +7210,18 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                 query,
                 v,
                 read_only,
+                origin,
             })) => {
                 backoff_millis = 100;
-                answer_list_query_mode(&fed_state, &peer_name, &query, v.unwrap_or(1), read_only)
-                    .await;
+                answer_list_query_mode(
+                    &fed_state,
+                    &peer_name,
+                    &query,
+                    v.unwrap_or(1),
+                    read_only,
+                    origin.as_deref(),
+                )
+                .await;
             }
             Ok(Some(FedInboxItem::Message(msg))) => {
                 backoff_millis = 100;
@@ -7492,6 +7647,65 @@ async fn list_peer_mode(
     peer_key: &str,
     read_only: bool,
 ) -> (Vec<FedListEntry>, NodeStatus, bool) {
+    list_peer_via(fed_state, peer_key, read_only, Routing::None, LIST_TIMEOUT).await
+}
+
+/// How a `list` is asked of a peer: for itself, or, under transparent routing, for a
+/// member through its hub (`Member`), or by that hub for a member (`Origin`).
+#[derive(Clone, Copy)]
+enum Routing<'a> {
+    None,
+    /// As a member: ask the hub for this member node's listing.
+    Member(&'a str),
+    /// As the hub: ask the destination on behalf of this (attested) member node.
+    Origin(&'a str),
+}
+
+/// The bound on the hub's own hop of a routed `list`, inside the member's `LIST_TIMEOUT`,
+/// so the hub's view of the destination reaches the member before the member gives up.
+pub const ROUTED_LIST_HOP_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// The headers carrying a routed `list`'s member node (member to hub) and its attested
+/// origin (hub to destination) on `/fed/v2/routed/sessions`.
+pub const ROUTED_NODE_HEADER: &str = "x-xmsg-routed-node";
+pub const ROUTED_ORIGIN_HEADER: &str = "x-xmsg-routed-origin";
+
+/// A route member's `list`, asked through this node's hub for its route (transparent
+/// routing). The status is named for the member and reports the hub's view of it.
+pub(crate) async fn list_routed_member(
+    fed_state: &FedState,
+    member: &str,
+) -> (Vec<FedListEntry>, NodeStatus, bool) {
+    let Some(hub) = fed_state
+        .current_peers()
+        .route_for(member)
+        .map(str::to_string)
+    else {
+        return (
+            Vec::new(),
+            NodeStatus::failed(member, "unreachable", "not a route member".to_string()),
+            false,
+        );
+    };
+    let (entries, mut status, tag_capable) = list_peer_via(
+        fed_state,
+        &hub,
+        false,
+        Routing::Member(member),
+        LIST_TIMEOUT,
+    )
+    .await;
+    status.node = member.to_string();
+    (entries, status, tag_capable)
+}
+
+async fn list_peer_via(
+    fed_state: &FedState,
+    peer_key: &str,
+    read_only: bool,
+    routing: Routing<'_>,
+    timeout: Duration,
+) -> (Vec<FedListEntry>, NodeStatus, bool) {
     let Some(peer) = fed_state.current_peers().get_peer_config(peer_key) else {
         return (
             Vec::new(),
@@ -7501,13 +7715,17 @@ async fn list_peer_mode(
     };
     let asked = async {
         if peer.leaf {
-            list_dial_out_client(fed_state, &peer.name, read_only).await
+            let origin = match routing {
+                Routing::Origin(origin) => Some(origin),
+                _ => None,
+            };
+            list_dial_out_client(fed_state, &peer.name, read_only, origin).await
         } else {
-            list_direct_peer_mode(fed_state, &peer, read_only).await
+            list_direct_peer_routed(fed_state, &peer, read_only, routing).await
         }
     };
-    let Ok(res) = tokio::time::timeout(LIST_TIMEOUT, asked).await else {
-        let detail = format!("did not answer `list` within {}s", LIST_TIMEOUT.as_secs());
+    let Ok(res) = tokio::time::timeout(timeout, asked).await else {
+        let detail = format!("did not answer `list` within {}s", timeout.as_secs());
         let status = if peer.leaf { "unreachable" } else { "timeout" };
         return (
             Vec::new(),
@@ -7518,12 +7736,31 @@ async fn list_peer_mode(
     match res {
         Ok((answer, user)) => match answer {
             FedListAnswer::Ok { v, entries } => (
-                admit_entries(entries, &user),
+                admit_entries(
+                    entries,
+                    (!matches!(routing, Routing::Member(_))).then_some(user.as_str()),
+                ),
                 NodeStatus::ok(&peer.name),
                 v.is_some_and(|version| version >= 3),
             ),
             FedListAnswer::Denied => (Vec::new(), withholds_list(&peer.name), false),
         },
+        Err(AppError::OpDenied(d)) if d.starts_with(WITHHOLDS_LIST) => (
+            Vec::new(),
+            NodeStatus::failed(&peer.name, "unreachable", d),
+            false,
+        ),
+        Err(AppError::Unavailable(d)) if !matches!(routing, Routing::None) => {
+            let (status, detail) = match d.split_once(": ") {
+                Some((s @ ("timeout" | "unreachable"), detail)) => (s, detail.to_string()),
+                _ => ("unreachable", d),
+            };
+            (
+                Vec::new(),
+                NodeStatus::failed(&peer.name, status, detail),
+                false,
+            )
+        }
         Err(AppError::OpDenied(d)) => (
             Vec::new(),
             NodeStatus::failed(&peer.name, "unreachable", format!("{WITHHOLDS_LIST}: {d}")),
@@ -7550,8 +7787,9 @@ async fn list_dial_out_client(
     fed_state: &FedState,
     peer_key: &str,
     read_only: bool,
+    origin: Option<&str>,
 ) -> Result<(FedListAnswer, String), AppError> {
-    let (query, rx) = fed_state.list_queries.ask(peer_key, read_only);
+    let (query, rx) = fed_state.list_queries.ask(peer_key, read_only, origin);
     let _ = fed_state.notify_tx.send(peer_key.to_string());
     struct Forget<'a>(&'a ListQueries, String);
     impl Drop for Forget<'_> {
@@ -7571,6 +7809,14 @@ pub async fn list_direct_peer(
     list_direct_peer_mode(fed_state, peer, false).await
 }
 
+async fn list_direct_peer_mode(
+    fed_state: &FedState,
+    peer: &PeerConfig,
+    read_only: bool,
+) -> Result<(FedListAnswer, String), AppError> {
+    list_direct_peer_routed(fed_state, peer, read_only, Routing::None).await
+}
+
 fn list_request_uri(read_only: bool) -> &'static str {
     if read_only {
         "/fed/v2/sessions?v=2&read_only=true"
@@ -7579,10 +7825,11 @@ fn list_request_uri(read_only: bool) -> &'static str {
     }
 }
 
-async fn list_direct_peer_mode(
+async fn list_direct_peer_routed(
     fed_state: &FedState,
     peer: &PeerConfig,
     read_only: bool,
+    routing: Routing<'_>,
 ) -> Result<(FedListAnswer, String), AppError> {
     let peer_name = peer.name.as_str();
     let crate::discovery::dial::PreparedDirect {
@@ -7616,10 +7863,16 @@ async fn list_direct_peer_mode(
 
     let req = hyper::Request::builder()
         .method("GET")
-        .uri(list_request_uri(read_only))
-        .header("host", peer_name)
-        .body(http_body_util::Empty::<bytes::Bytes>::new())
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+        .header("host", peer_name);
+    let req = match routing {
+        Routing::None => req.uri(list_request_uri(read_only)),
+        Routing::Member(node) => req.uri(ROUTED_LIST_URI).header(ROUTED_NODE_HEADER, node),
+        Routing::Origin(origin) => req
+            .uri(ROUTED_LIST_URI)
+            .header(ROUTED_ORIGIN_HEADER, origin),
+    }
+    .body(http_body_util::Empty::<bytes::Bytes>::new())
+    .map_err(|e| AppError::Internal(e.to_string()))?;
     let resp = sender.send_request(req).await.map_err(|e| {
         AppError::PeerUnreachable(format!("Request to peer '{peer_name}' failed: {e}"))
     })?;
@@ -7657,6 +7910,12 @@ async fn list_direct_peer_mode(
             .map(|e| e.detail)
             .unwrap_or_else(|_| format!("peer '{peer_name}' returned status {status}"));
         Err(AppError::OpDenied(detail))
+    } else if let (false, Ok(e)) = (
+        matches!(routing, Routing::None),
+        serde_json::from_slice::<WireErrorResponse>(&body_bytes),
+    ) {
+        // A routed list reports the hub's view of the member, `<status>: <detail>`.
+        Err(AppError::Unavailable(e.detail))
     } else {
         Err(AppError::ServiceUnavailable(format!(
             "peer '{peer_name}' returned status {status}"
@@ -7665,9 +7924,18 @@ async fn list_direct_peer_mode(
 }
 
 /// A dial-out client answers a `list` query from `peer_key`'s mailbox, applying its own
-/// entry for that node (A-1, AM-1): `denied` unless it allows `list`.
+/// entry for that node (A-1, AM-1): `denied` unless it allows `list`. A routed query (one
+/// with `origin`) is answered under this node's route for that member instead.
 pub async fn answer_list_query(fed_state: &FedState, peer_key: &str, query: &str, v2: bool) {
-    answer_list_query_mode(fed_state, peer_key, query, if v2 { 2 } else { 1 }, false).await
+    answer_list_query_mode(
+        fed_state,
+        peer_key,
+        query,
+        if v2 { 2 } else { 1 },
+        false,
+        None,
+    )
+    .await
 }
 
 pub(crate) async fn answer_list_query_mode(
@@ -7676,13 +7944,23 @@ pub(crate) async fn answer_list_query_mode(
     query: &str,
     v: u32,
     read_only: bool,
+    origin: Option<&str>,
 ) {
-    let Some(peer) = fed_state.current_peers().get(peer_key).cloned() else {
+    let peers = fed_state.current_peers();
+    let Some(peer) = peers.get(peer_key).cloned() else {
         return;
     };
     let include_tags = !read_only && v >= 3;
-    let answer = if peer.allow.iter().any(|op| op == "list") {
-        match listing_for_peer(fed_state, &peer, v >= 2, include_tags, read_only).await {
+    let grant = match origin {
+        Some(origin) => peers.routed_list_policy(&peer.name, origin).ok(),
+        None => peer
+            .allow
+            .iter()
+            .any(|op| op == "list")
+            .then(|| peer.clone()),
+    };
+    let answer = if let Some(grant) = grant {
+        match listing_for_peer(fed_state, &grant, v >= 2, include_tags, read_only).await {
             Ok(entries) => FedListAnswer::Ok {
                 v: include_tags.then_some(3),
                 entries,
@@ -9534,9 +9812,18 @@ pub(crate) fn spawn_control_answer(fs: &Arc<FedState>, peer: &str, item: FedInbo
             query,
             v,
             read_only,
+            origin,
         } => {
             tokio::spawn(async move {
-                answer_list_query_mode(&fs, &peer, &query, v.unwrap_or(1), read_only).await;
+                answer_list_query_mode(
+                    &fs,
+                    &peer,
+                    &query,
+                    v.unwrap_or(1),
+                    read_only,
+                    origin.as_deref(),
+                )
+                .await;
             });
         }
         FedInboxItem::Observe { .. } | FedInboxItem::Message(_) => {}
@@ -9761,14 +10048,15 @@ mod locator_readonly_tests {
         );
         assert_eq!(list_request_uri(false), "/fed/v2/sessions?v=3");
         let queries = ListQueries::default();
-        let (id, _rx) = queries.ask("peer", true);
-        let (query, read_only) = queries.next_for("peer").unwrap();
+        let (id, _rx) = queries.ask("peer", true, None);
+        let (query, read_only, origin) = queries.next_for("peer").unwrap();
         assert_eq!(query, id);
         assert!(read_only, "mailbox locator lost read-only flag");
         let wire = serde_json::to_value(FedInboxItem::List {
             query,
             v: Some(2),
             read_only,
+            origin,
         })
         .unwrap();
         assert_eq!(wire["read_only"], true);
@@ -9804,7 +10092,7 @@ mod locator_readonly_tests {
             note=notified.recv()=>assert_eq!(note.unwrap(),expected_peer),
             completed=&mut locating=>panic!("known locator peer must dispatch its read-only list query: {:?}",completed),
         }
-        let (query_id, read_only) = federation
+        let (query_id, read_only, _) = federation
             .list_queries
             .next_for(&expected_peer)
             .expect("locator must ask the known leaf");

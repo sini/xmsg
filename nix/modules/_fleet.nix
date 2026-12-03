@@ -239,8 +239,11 @@ let
           types.enum [
             "send"
             "reply"
+            "list"
           ]
         );
+        # `list` (routed discovery) is opt-in: it exposes recipient names, and a binary
+        # older than routed list refuses it in a peers file.
         default = [
           "send"
           "reply"

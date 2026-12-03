@@ -1027,6 +1027,7 @@ pub async fn run_leaf_inbox_task(
                 query,
                 v,
                 read_only,
+                origin,
             })) => {
                 backoff_millis = 100;
                 crate::fed::answer_list_query_mode(
@@ -1035,6 +1036,7 @@ pub async fn run_leaf_inbox_task(
                     &query,
                     v.unwrap_or(1),
                     read_only,
+                    origin.as_deref(),
                 )
                 .await;
             }

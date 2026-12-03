@@ -46,7 +46,7 @@ On the main branch, not yet released.
 ```nix
 routes."alice.hub" = {
   members = [ "alice.laptop" "gateway.mcp" ];
-  # allow = [ "send" "reply" ];  # the default
+  # allow = [ "send" "reply" ];  # the default; add "list" for routed discovery
   # principals = [ ];            # any sender of a member
   # targets = null;              # any local target
 };
@@ -63,6 +63,11 @@ checks, what each recipient checks, and what a relay can read.
 Before you declare `routes`, deploy the routing-capable binary on the hub and on every member:
 an older binary refuses a peers file carrying `route` or `routed`. To roll back, remove `routes`
 and redeploy before you revert to such a binary.
+
+`"list"` in `allow` lets every member [list](/concepts/federation/#routed-list) the others'
+sessions and services through the hub. It is not in the default, because it exposes recipient
+names and a binary older than routed `list` refuses it: deploy that binary everywhere first, then
+add `"list"`.
 
 ## Renderers
 

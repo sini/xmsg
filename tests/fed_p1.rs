@@ -4429,6 +4429,7 @@ async fn test_n7_f6_cert_key_required() {
 const ROUTE_ORIGIN_SESSION: &str = "0199cecf-00a1-7000-8000-0000000000a1";
 const ROUTE_HUB_SESSION: &str = "0199cecf-00a2-7000-8000-0000000000a2";
 const ROUTE_LEAF_SESSION: &str = "0199cecf-00a3-7000-8000-0000000000a3";
+const ROUTE_SECOND_SESSION: &str = "0199cecf-00a4-7000-8000-0000000000a4";
 
 struct RoutedTrio {
     origin: TestNode,
@@ -4438,6 +4439,8 @@ struct RoutedTrio {
     leaf_node: String,
     /// A leaf of the hub that is not routed.
     other_node: String,
+    /// A second routed node, when `TrioGrants::second` asks for one.
+    second: Option<(TestNode, String)>,
     pull: tokio::task::JoinHandle<()>,
 }
 
@@ -4447,6 +4450,9 @@ struct TrioGrants<'a> {
     leaf_principals: &'a [&'a str],
     origin_hub_allow: &'a [&'a str],
     origin_route_allow: &'a [&'a str],
+    leaf_route_allow: &'a [&'a str],
+    /// Add a second routed node, whose route grants the origin `origin_route_allow`.
+    second: bool,
 }
 
 const TRIO: TrioGrants<'static> = TrioGrants {
@@ -4454,6 +4460,8 @@ const TRIO: TrioGrants<'static> = TrioGrants {
     leaf_principals: &[],
     origin_hub_allow: &["send", "reply"],
     origin_route_allow: &["send", "reply"],
+    leaf_route_allow: &["send", "reply"],
+    second: false,
 };
 
 impl Drop for RoutedTrio {
@@ -4502,6 +4510,8 @@ async fn routed_trio(grants: TrioGrants<'_>) -> RoutedTrio {
         leaf_principals,
         origin_hub_allow,
         origin_route_allow,
+        leaf_route_allow,
+        second,
     } = grants;
     let (origin_cert, origin_key, origin_pin) =
         generate_self_signed_ed25519("route-origin").unwrap();
@@ -4515,17 +4525,33 @@ async fn routed_trio(grants: TrioGrants<'_>) -> RoutedTrio {
     let origin_addr = origin_listener.local_addr().unwrap().to_string();
     let hub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let hub_addr = hub_listener.local_addr().unwrap().to_string();
+    let (second_cert, second_key, second_pin) =
+        generate_self_signed_ed25519("route-second").unwrap();
+    let second_node = xmsg::node::node_name_from_pin(&second_pin).unwrap();
+    let second_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second_addr = second_listener.local_addr().unwrap().to_string();
 
     let mut leaf_entry = route_peer("route-leaf", &leaf_pin, String::new(), &["send", "reply"]);
     leaf_entry.leaf = true;
     let mut other_entry = route_peer("route-other", &other_pin, String::new(), &["send"]);
     other_entry.leaf = true;
-    let mut hub_map = route_map(vec![
+    let mut hub_peers = vec![
         route_peer("route-origin", &origin_pin, origin_addr, &["send", "reply"]),
         leaf_entry,
         other_entry,
-    ]);
-    hub_map.routed = ["route-origin", "route-leaf"].map(String::from).into();
+    ];
+    if second {
+        hub_peers.push(route_peer(
+            "route-second",
+            &second_pin,
+            second_addr,
+            &["send", "reply"],
+        ));
+    }
+    let mut hub_map = route_map(hub_peers);
+    hub_map.routed = ["route-origin", "route-leaf", "route-second"]
+        .map(String::from)
+        .into();
     // The hub stamps its own name as forwarder; recipients compare it with the name they
     // derive from its key, as in a deployment.
     let hub_node = xmsg::node::node_name_from_pin(&hub_pin).unwrap();
@@ -4545,7 +4571,11 @@ async fn routed_trio(grants: TrioGrants<'_>) -> RoutedTrio {
         hub_addr.clone(),
         origin_hub_allow,
     )]);
-    let mut origin_route = route_to("route-hub", &[&leaf_node, "ghostnode", &other_node]);
+    let mut origin_members = vec![leaf_node.as_str(), "ghostnode", other_node.as_str()];
+    if second {
+        origin_members.push(&second_node);
+    }
+    let mut origin_route = route_to("route-hub", &origin_members);
     origin_route.allow = origin_route_allow.iter().map(|op| op.to_string()).collect();
     origin_map.route = Some(origin_route);
     let origin = create_test_node_with_map(
@@ -4558,11 +4588,12 @@ async fn routed_trio(grants: TrioGrants<'_>) -> RoutedTrio {
     )
     .await;
 
-    let mut hub_entry = route_peer("route-hub", &hub_pin, hub_addr, leaf_hub_allow);
+    let mut hub_entry = route_peer("route-hub", &hub_pin, hub_addr.clone(), leaf_hub_allow);
     hub_entry.dial = Some("outbound".into());
     let mut leaf_map = route_map(vec![hub_entry]);
     let mut leaf_route = route_to("route-hub", &[&origin_node]);
     leaf_route.principals = leaf_principals.iter().map(|p| p.to_string()).collect();
+    leaf_route.allow = leaf_route_allow.iter().map(|op| op.to_string()).collect();
     leaf_map.route = Some(leaf_route);
     let leaf = create_test_node_with_map(
         "route-leaf",
@@ -4577,6 +4608,29 @@ async fn routed_trio(grants: TrioGrants<'_>) -> RoutedTrio {
         leaf.fed_state.clone(),
         "route-hub".to_string(),
     ));
+    let second = if second {
+        let mut map = route_map(vec![route_peer(
+            "route-hub",
+            &hub_pin,
+            hub_addr.clone(),
+            &["send", "reply"],
+        )]);
+        let mut route = route_to("route-hub", &[&origin_node]);
+        route.allow = origin_route_allow.iter().map(|op| op.to_string()).collect();
+        map.route = Some(route);
+        let node = create_test_node_with_map(
+            "route-second",
+            ROUTE_SECOND_SESSION,
+            map,
+            Some(second_listener),
+            Some((second_cert, second_key, second_pin)),
+            None,
+        )
+        .await;
+        Some((node, second_node))
+    } else {
+        None
+    };
     RoutedTrio {
         origin,
         hub,
@@ -4584,6 +4638,7 @@ async fn routed_trio(grants: TrioGrants<'_>) -> RoutedTrio {
         origin_node,
         leaf_node,
         other_node,
+        second,
         pull,
     }
 }
@@ -4897,4 +4952,282 @@ async fn test_routed_sender_cannot_reach_non_routed_peer() {
     .await;
     assert_ne!(sent["status"], "ok", "{sent}");
     assert_eq!(mailbox_rows(&trio.hub, "route-other"), 0, "{sent}");
+}
+
+// Routed discovery: `list` reaches a route member through the hub, and the destination's
+// route decides for the original asker.
+
+const LISTING: &[&str] = &["send", "reply", "list"];
+
+async fn list_on(node: &TestNode, filter: Option<&str>) -> Value {
+    let mut req = serde_json::json!({"action": "list"});
+    if let Some(n) = filter {
+        req["node"] = serde_json::json!(n);
+    }
+    agent_request(node, req).await
+}
+
+fn node_status<'a>(list: &'a Value, node: &str) -> &'a Value {
+    list["nodes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no nodes: {list}"))
+        .iter()
+        .find(|n| n["node"] == node)
+        .unwrap_or_else(|| panic!("node '{node}' not in view: {list}"))
+}
+
+fn lists_address(list: &Value, address: &str) -> bool {
+    list["recipients"]
+        .as_array()
+        .is_some_and(|rs| rs.iter().any(|r| r["address"] == address))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_routed_list_node_to_leaf_and_leaf_to_node() {
+    let trio = routed_trio(TrioGrants {
+        origin_route_allow: LISTING,
+        leaf_route_allow: LISTING,
+        ..TRIO
+    })
+    .await;
+
+    // Node -> hub -> leaf: the hub asks the leaf through its mailbox for the origin.
+    let list = list_on(&trio.origin, Some(&trio.leaf_node)).await;
+    assert_eq!(list["status"], "ok", "{list}");
+    assert_eq!(
+        node_status(&list, &trio.leaf_node)["status"],
+        "ok",
+        "{list}"
+    );
+    let leaf_address = format!("{ROUTE_LEAF_SESSION}@{}", trio.leaf_node);
+    assert!(lists_address(&list, &leaf_address), "{list}");
+
+    // Leaf -> hub -> node.
+    let back = list_on(&trio.leaf, Some(&trio.origin_node)).await;
+    assert_eq!(
+        node_status(&back, &trio.origin_node)["status"],
+        "ok",
+        "{back}"
+    );
+    assert!(
+        lists_address(
+            &back,
+            &format!("{ROUTE_ORIGIN_SESSION}@{}", trio.origin_node)
+        ),
+        "{back}"
+    );
+
+    // An unfiltered list shows every route member with the hub's view of it.
+    let all = list_on(&trio.origin, None).await;
+    assert_eq!(node_status(&all, &trio.leaf_node)["status"], "ok", "{all}");
+    assert!(lists_address(&all, &leaf_address), "{all}");
+    let ghost = node_status(&all, "ghostnode");
+    assert_eq!(ghost["status"], "unreachable", "{all}");
+    assert!(
+        ghost["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("does not route")),
+        "{all}"
+    );
+    // A hub leaf that is not routed is not exposed through the route.
+    let other = node_status(&all, &trio.other_node);
+    assert_eq!(other["status"], "unreachable", "{all}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_routed_list_node_to_node() {
+    let trio = routed_trio(TrioGrants {
+        origin_route_allow: LISTING,
+        second: true,
+        ..TRIO
+    })
+    .await;
+    let (second, second_node) = trio.second.as_ref().unwrap();
+    let there = list_on(&trio.origin, Some(second_node)).await;
+    assert_eq!(node_status(&there, second_node)["status"], "ok", "{there}");
+    assert!(
+        lists_address(&there, &format!("{ROUTE_SECOND_SESSION}@{second_node}")),
+        "{there}"
+    );
+    let back = list_on(second, Some(&trio.origin_node)).await;
+    assert_eq!(
+        node_status(&back, &trio.origin_node)["status"],
+        "ok",
+        "{back}"
+    );
+    assert!(
+        lists_address(
+            &back,
+            &format!("{ROUTE_ORIGIN_SESSION}@{}", trio.origin_node)
+        ),
+        "{back}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_routed_list_needs_the_destinations_route_not_the_hubs_grant() {
+    // The leaf grants its hub `list` (and `relayed`), but its route does not allow `list`:
+    // the hub may list the leaf itself, the origin may not list it through the hub.
+    let trio = routed_trio(TrioGrants {
+        leaf_hub_allow: &["send", "reply", "list", "relayed"],
+        origin_hub_allow: &["send", "reply", "list", "relayed"],
+        ..TRIO
+    })
+    .await;
+    let leaf_address = format!("{ROUTE_LEAF_SESSION}@{}", trio.leaf_node);
+    let denied = list_on(&trio.origin, Some(&trio.leaf_node)).await;
+    assert_eq!(denied["status"], "ok", "{denied}");
+    let status = node_status(&denied, &trio.leaf_node);
+    assert_eq!(status["status"], "unreachable", "{denied}");
+    assert!(
+        status["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("withholds list")),
+        "{denied}"
+    );
+    assert!(!lists_address(&denied, &leaf_address), "{denied}");
+    // The other way: the origin's route does not allow `list` either.
+    let back = list_on(&trio.leaf, Some(&trio.origin_node)).await;
+    let status = node_status(&back, &trio.origin_node);
+    assert!(
+        status["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("routed list from")),
+        "{back}"
+    );
+    assert_eq!(back["recipients"], serde_json::json!([]), "{back}");
+
+    // The legacy listing by the leaf's own entry for its hub is unchanged.
+    let direct = list_on(&trio.hub, Some("route-leaf")).await;
+    assert_eq!(
+        node_status(&direct, "route-leaf")["status"],
+        "ok",
+        "{direct}"
+    );
+    assert!(
+        lists_address(&direct, &format!("{ROUTE_LEAF_SESSION}@route-leaf")),
+        "{direct}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_routed_list_refused_under_a_principals_filter() {
+    // A route that admits only certain principals grants no node-level listing.
+    let trio = routed_trio(TrioGrants {
+        leaf_principals: &["someone-else"],
+        leaf_route_allow: LISTING,
+        ..TRIO
+    })
+    .await;
+    let denied = list_on(&trio.origin, Some(&trio.leaf_node)).await;
+    let status = node_status(&denied, &trio.leaf_node);
+    assert!(
+        status["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("withholds list")),
+        "{denied}"
+    );
+    assert!(
+        !lists_address(&denied, &format!("{ROUTE_LEAF_SESSION}@{}", trio.leaf_node)),
+        "{denied}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_routed_list_unknown_nodes_and_older_leaf() {
+    let trio = routed_trio(TrioGrants {
+        origin_route_allow: LISTING,
+        leaf_route_allow: LISTING,
+        ..TRIO
+    })
+    .await;
+    // Not a route member: unknown here, as before.
+    let unknown = list_on(&trio.origin, Some("strangernode")).await;
+    assert_ne!(unknown["status"], "ok", "{unknown}");
+    assert!(
+        unknown.to_string().contains("unknown node 'strangernode'"),
+        "{unknown}"
+    );
+    // A member the hub does not route to: the hub's view.
+    let ghost = list_on(&trio.origin, Some("ghostnode")).await;
+    assert_eq!(ghost["status"], "ok", "{ghost}");
+    assert_eq!(node_status(&ghost, "ghostnode")["status"], "unreachable");
+
+    // A leaf that does not announce routed list (an older binary) would answer under its
+    // entry for the hub, so the hub refuses the routed query for it.
+    trio.pull.abort();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let poll = |capable: bool| {
+        let (cert, key, hub_pin, hub_addr) = (
+            trio.leaf.cert_der.clone(),
+            trio.leaf.key_der.clone(),
+            trio.hub.pin.clone(),
+            trio.hub.fed_addr,
+        );
+        async move {
+            let connector = make_tls_connector(&cert, &key, &hub_pin).unwrap();
+            let tcp = tokio::net::TcpStream::connect(hub_addr).await.unwrap();
+            let tls = connector
+                .connect(ServerName::try_from("route-hub".to_string()).unwrap(), tcp)
+                .await
+                .unwrap();
+            let (mut sender, conn) =
+                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
+                    .await
+                    .unwrap();
+            tokio::spawn(conn);
+            let capability = if capable { "&routed_list=1" } else { "" };
+            let req = hyper::Request::builder()
+                .uri(format!("/fed/v2/inbox?wait=3{capability}"))
+                .body(http_body_util::Empty::<bytes::Bytes>::new())
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            use http_body_util::BodyExt;
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null)
+        }
+    };
+    let origin = trio.origin.agent_sock_path.clone();
+    let leaf_node = trio.leaf_node.clone();
+    let asked = tokio::spawn(async move {
+        let stream = UnixStream::connect(&origin).await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let req = serde_json::json!({"action": "list", "node": leaf_node});
+        writer
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(reader).read_line(&mut line).await.unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ = poll(false).await;
+    let refused = asked.await.unwrap();
+    let status = node_status(&refused, &trio.leaf_node);
+    assert!(
+        status["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("withholds list")),
+        "{refused}"
+    );
+
+    // A capable leaf is handed the query with the attested origin.
+    let origin = trio.origin.agent_sock_path.clone();
+    let leaf_node = trio.leaf_node.clone();
+    let asked = tokio::spawn(async move {
+        let stream = UnixStream::connect(&origin).await.unwrap();
+        let (_reader, mut writer) = stream.into_split();
+        let req = serde_json::json!({"action": "list", "node": leaf_node});
+        writer
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let item = poll(true).await;
+    asked.abort();
+    assert_eq!(item["kind"], "list", "{item}");
+    assert_eq!(item["origin"], trio.origin_node.as_str(), "{item}");
 }

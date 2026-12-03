@@ -416,6 +416,7 @@ fn nodes_in_view(state: &AppState) -> Vec<String> {
             set.insert(k.clone());
         }
         set.extend(peers.admitted_names());
+        set.extend(peers.routed_members());
     }
     set.into_iter().collect()
 }
@@ -506,6 +507,12 @@ pub async fn list(state: &AppState, query: &ListQuery) -> Result<ListResult, App
 
     let node = state.node_name.as_str();
     let fed_state = state.fed_state.as_ref();
+    // Route members this node does not peer with are asked through its hub (transparent
+    // routing).
+    let routed_members = fed_state
+        .map(|fs| fs.current_peers().routed_members())
+        .unwrap_or_default();
+    let mut routed = Vec::new();
     let (local, peers): (bool, Vec<String>) = match (query.node.as_deref(), fed_state) {
         (Some(n), _) if n == node => (true, Vec::new()),
         (Some(n), Some(fs)) if fs.current_peers().contains_name(n) => {
@@ -521,26 +528,39 @@ pub async fn list(state: &AppState, query: &ListQuery) -> Result<ListResult, App
             };
             (false, peers)
         }
+        (Some(n), _) if routed_members.iter().any(|m| m == n) => {
+            routed.push(n.to_string());
+            (false, Vec::new())
+        }
         (Some(n), _) if !n.contains('.') => {
             let local_match = host_part(node) == Some(n);
             let peer_matches = fed_state
                 .map(|fs| peer_keys_for_host(&fs.current_peers(), n))
                 .unwrap_or_default();
-            if local_match || !peer_matches.is_empty() {
+            routed.extend(
+                routed_members
+                    .iter()
+                    .filter(|m| host_part(m) == Some(n))
+                    .cloned(),
+            );
+            if local_match || !peer_matches.is_empty() || !routed.is_empty() {
                 (local_match, peer_matches)
             } else {
                 return Err(unknown_node_in_view(state, n));
             }
         }
         (Some(n), _) => return Err(unknown_node_in_view(state, n)),
-        (None, Some(fs)) => (
-            true,
-            fs.current_peers()
-                .iter()
-                .filter(|(_, cfg)| !cfg.is_observe_only())
-                .map(|(k, _)| k.clone())
-                .collect(),
-        ),
+        (None, Some(fs)) => {
+            routed.clone_from(&routed_members);
+            (
+                true,
+                fs.current_peers()
+                    .iter()
+                    .filter(|(_, cfg)| !cfg.is_observe_only())
+                    .map(|(k, _)| k.clone())
+                    .collect(),
+            )
+        }
         (None, None) => (true, Vec::new()),
     };
 
@@ -571,6 +591,14 @@ pub async fn list(state: &AppState, query: &ListQuery) -> Result<ListResult, App
                 let (entries, status, tag_capable) =
                     crate::fed::list_peer_for_list(&fs, &key).await;
                 (key, entries, status, tag_capable)
+            });
+        }
+        for member in routed {
+            let fs = fs.clone();
+            asked.spawn(async move {
+                let (entries, status, tag_capable) =
+                    crate::fed::list_routed_member(&fs, &member).await;
+                (member, entries, status, tag_capable)
             });
         }
         let mut answers = Vec::new();

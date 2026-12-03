@@ -189,7 +189,7 @@ fn fleet_route_goldens_load_routing_through_production_loader() {
     );
     refused(
         raw.replace("\"allow\":[\"send\",\"reply\"]", "\"allow\":[\"forward\"]"),
-        "is not 'send' or 'reply'",
+        "is not 'send', 'reply' or 'list'",
     );
     refused(
         raw.replace("\"members\":[\"alice.laptop\"]", "\"members\":[]"),
