@@ -67,7 +67,7 @@ and redeploy before you revert to such a binary.
 `"list"` in `allow` lets every member [list](/concepts/federation/#routed-list) the others'
 sessions and services through the hub. It is not in the default, because it exposes recipient
 names and a binary older than routed `list` refuses it: deploy that binary everywhere first, then
-add `"list"`.
+add `"list"`. Until then a member asks no other member, so its `list` output is unchanged.
 
 ## Renderers
 

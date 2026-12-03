@@ -392,11 +392,13 @@ redeploy the configuration before you revert to a binary that rejects `route` an
 ### Routed `list`
 
 Routed `list` is on the main branch and not yet in a release. It is off unless a route's `allow`
-includes `"list"`.
+includes `"list"`. A member reads its own route's `allow` (one policy covers every member): without
+`"list"` it asks no member and shows none, so `list`, tag coverage and an unknown-node error are
+exactly as without routing, and an offline member adds no wait.
 
-A member lists another member through the hub the way it lists a direct peer: `list` with
-`node` set to the member's canonical name, or with no `node` at all. Members appear in this
-node's view of known nodes, so an unknown name in a `node` filter reports them too.
+With `"list"`, a member lists another member through the hub the way it lists a direct peer:
+`list` with `node` set to the member's canonical name, or with no `node` at all. Members appear in
+this node's view of known nodes, so an unknown name in a `node` filter reports them too.
 
 - **What a member sees.** The route's other members, each in `nodes` with the status the hub
   reports for it, and their recipients (sessions and services) where the destination allows it.
@@ -409,15 +411,21 @@ node's view of known nodes, so an unknown name in a `node` filter reports them t
   asker: `"list"` must be in `route.allow`, and `route.targets` narrows what it lists, as an
   entry's `targets` does. A route with `principals` grants no routed `list`, because a listing is
   asked by a node, not by a principal it could match. Neither the hub's own grant nor `relayed`
-  admits it. A refusal shows as `status: "unreachable", detail: "withholds list: ..."`.
+  admits it. A node also refuses it while the hub's device has a pending revocation; a leaf, as for
+  its legacy `list`, does not check revocation marks. A refusal shows as
+  `status: "unreachable", detail: "withholds list: ..."`.
 - **Live, not cached.** Every routed `list` is asked at that moment, so there is no stale copy to
   age: the hub gives the destination 4 seconds, inside the asker's 5-second bound, and a
   destination that does not answer in time shows `timeout` (a node) or `unreachable` (a leaf)
   with the hub's detail. A leaf offline for longer is reported unreachable, never listed from an
   old answer.
-- **Users.** The hub drops each entry whose `user` is not the destination certificate's user, as
-  for a direct peer. The asker cannot see the destination's certificate, so it trusts the hub for
-  this check, as it trusts the hub's attestation of a routed sender.
+- **What the asker trusts.** The asker authenticates the hub over mTLS and trusts it for the whole
+  listing, as a recipient trusts the hub's attestation of a routed sender. There is no end-to-end
+  signature over a member's directory: the hub can omit or fabricate entries, and the asker has no
+  proof of its own of what the member answered. The hub drops each entry whose `user` is not the
+  destination certificate's user, as for a direct peer; the asker cannot see that certificate, so
+  it does not repeat the check. It does attribute every entry to the member it asked, so neither
+  the hub nor a member can place entries under another node.
 - **Tags.** `tag` filtering and `coverage` work as for a direct peer; a member whose answer
   carries no tags is counted in `tag_incapable`.
 

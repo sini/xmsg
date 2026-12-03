@@ -787,9 +787,15 @@ impl PeersMap {
     }
 
     /// The route's member nodes this node lists through its hub: every member but itself and
-    /// those it peers with directly, which are listed directly.
+    /// those it peers with directly, which are listed directly. None unless this node's route
+    /// allows `list`: one route policy covers every member, so without it no member would
+    /// answer, and discovery stays as it was.
     pub fn routed_members(&self) -> Vec<String> {
-        let Some(route) = self.route.as_ref().filter(|r| self.get(&r.via).is_some()) else {
+        let Some(route) = self
+            .route
+            .as_ref()
+            .filter(|r| self.get(&r.via).is_some() && r.allow.iter().any(|op| op == "list"))
+        else {
             return Vec::new();
         };
         route
