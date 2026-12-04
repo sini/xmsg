@@ -1026,8 +1026,9 @@ impl SupervisorController {
 
 /// Runs once when `serve` starts, before its dispatch loop. Every execution the journal holds as
 /// reserved, spawn intent or running is settled against the process table: a supervisor that
-/// answers is re-adopted, one whose process group is observed gone is recorded `stopped`, and
-/// anything else is recorded `unknown` with an audited reason. Nothing is relaunched.
+/// answers is re-adopted without rewriting its session's recorded state, one whose process group
+/// is observed gone is recorded `stopped`, and anything else is recorded `unknown` with an
+/// audited reason. Nothing is relaunched.
 pub(crate) fn reconcile_on_start(
     root: &Path,
     service: &ControlService,
@@ -1181,7 +1182,7 @@ fn reconcile_at(
                 .journal
                 .lock()
                 .map_err(|_| ErrorCode::Storage)?
-                .mark_running(&old.identity, hello.diagnostic_pid, hello.event_cursor, now)?;
+                .readopt_running(&old.identity, hello.diagnostic_pid, hello.event_cursor, now)?;
             Ok(ExecutionObservation {
                 identity: old.identity,
                 state: ExecutionState::Running,

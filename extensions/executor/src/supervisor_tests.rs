@@ -2610,6 +2610,143 @@ fn serve_restart_records_supervisor_gone_while_down_stopped() {
         "restart spawned a second supervisor"
     );
 }
+/// Launches a supervisor, records `planted` as the session's state while serve is down, then
+/// restarts serve and re-adopts it. Returns the supervisor pid, the restarted serve and its Status.
+fn readopted_after_restart(
+    f: &Fixture,
+    planted: &str,
+) -> (u32, ControlService, crate::protocol::StatusReport) {
+    let pid = launched_then_serve_exited(f);
+    restarted_serve(f)
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute_batch(planted)
+        .unwrap();
+    let service = restarted_serve(f);
+    let observed = crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
+    assert_eq!(observed.len(), 1, "serve start reconciled nothing");
+    assert_eq!(
+        (observed[0].state.clone(), observed[0].diagnostic_pid),
+        (ExecutionState::Running, Some(pid)),
+        "a live supervisor was not re-adopted after serve restarted"
+    );
+    assert_eq!(observed[0].identity.generation, 1);
+    assert_eq!(
+        supervisor_starts(f),
+        [pid],
+        "restart spawned a second supervisor"
+    );
+    let status = crate::execution::journal_reports(
+        &service.journal.lock().unwrap().db,
+        &Target::Session {
+            session_id: "session-1".into(),
+        },
+        101,
+    )
+    .unwrap()
+    .0;
+    assert_eq!(
+        (status.session_id.as_str(), status.generation),
+        ("session-1", 1)
+    );
+    (pid, service, status)
+}
+const PARKED_APPROVAL: &str = "INSERT INTO approvals(id,session_id,generation,turn_id,operation_digest,policy_revision,expires_at,option_id,consumed) VALUES('approval-1','session-1',1,'turn-1','digest','revision',1000,'once',0);
+    INSERT INTO native_pending VALUES('approval-1','session-1',1,'epoch','turn-1','77','tool','{}','pending');
+    UPDATE sessions SET state='needs_human',active_turn='turn-1' WHERE id='session-1';";
+#[test]
+fn serve_restart_keeps_a_parked_approval_awaiting_a_human() {
+    let f = fixture();
+    let (_, service, status) = readopted_after_restart(&f, PARKED_APPROVAL);
+    assert_eq!(
+        (status.state, status.attention.state),
+        (
+            crate::protocol::SessionState::NeedsHuman,
+            crate::protocol::AttentionState::AwaitingApproval
+        ),
+        "re-adopting the supervisor rewrote a parked approval's session"
+    );
+    let pending: (String, i64, i64) = service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT p.state,a.expires_at,a.consumed FROM native_pending p JOIN approvals a ON a.id=p.approval_id",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(pending, ("pending".into(), 1000, 0));
+}
+#[test]
+fn serve_restart_keeps_an_ended_turn_in_the_background() {
+    let f = fixture();
+    let (_, _, status) = readopted_after_restart(
+        &f,
+        "INSERT INTO execution_events VALUES('session-1',1,1000,'{\"native_event\":{\"event\":\"prompt_finished\",\"stop_reason\":\"end_turn\"}}');
+        UPDATE sessions SET state='background',active_turn=NULL WHERE id='session-1';",
+    );
+    assert_eq!(
+        (status.state, status.attention.state),
+        (
+            crate::protocol::SessionState::Background,
+            crate::protocol::AttentionState::TurnEnded
+        ),
+        "re-adopting the supervisor made an ended turn read working"
+    );
+}
+#[test]
+fn serve_restart_keeps_a_working_session_working() {
+    let f = fixture();
+    let (_, _, status) = readopted_after_restart(
+        &f,
+        "UPDATE sessions SET state='working',active_turn='turn-1' WHERE id='session-1';",
+    );
+    assert_eq!(
+        (status.state, status.attention.state, status.turn_id),
+        (
+            crate::protocol::SessionState::Working,
+            crate::protocol::AttentionState::Working,
+            Some("turn-1".into())
+        )
+    );
+}
+#[test]
+fn serve_restart_does_not_resubmit_a_recorded_decision() {
+    let f = fixture();
+    let (_, service, status) = readopted_after_restart(
+        &f,
+        &PARKED_APPROVAL
+            .replace("1000,'once',0", "1000,'once',1")
+            .replace("'{}','pending'", "'{}','response_submitted'"),
+    );
+    assert_eq!(
+        (status.state, status.attention.state),
+        (
+            crate::protocol::SessionState::NeedsHuman,
+            crate::protocol::AttentionState::Working
+        )
+    );
+    let rows: (i64, String, i64) = service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT COUNT(*),MAX(p.state),MAX(a.consumed) FROM native_pending p JOIN approvals a ON a.id=p.approval_id",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        rows,
+        (1, "response_submitted".into(), 1),
+        "a decision recorded before the restart was reopened or submitted again"
+    );
+}
 #[test]
 fn owner_profile_revocation_stops_authenticated_owned_runtime() {
     let f = fixture();

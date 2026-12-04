@@ -621,6 +621,27 @@ impl Journal {
         cursor: u64,
         now: i64,
     ) -> Result<(), ErrorCode> {
+        self.record_running(id, pid, cursor, now, false)
+    }
+    /// Re-adopts a live supervisor's execution. The session keeps the state it recorded
+    /// (working, background, needs_human); only one still reading `unknown` becomes running.
+    pub(crate) fn readopt_running(
+        &mut self,
+        id: &ExecutionIdentity,
+        pid: u32,
+        cursor: u64,
+        now: i64,
+    ) -> Result<(), ErrorCode> {
+        self.record_running(id, pid, cursor, now, true)
+    }
+    fn record_running(
+        &mut self,
+        id: &ExecutionIdentity,
+        pid: u32,
+        cursor: u64,
+        now: i64,
+        readopt: bool,
+    ) -> Result<(), ErrorCode> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -636,7 +657,11 @@ impl Journal {
             return Err(ErrorCode::StaleGeneration);
         }
         tx.execute(
-            "UPDATE sessions SET state='running' WHERE id=?1 AND generation=?2",
+            if readopt {
+                "UPDATE sessions SET state='running' WHERE id=?1 AND generation=?2 AND state='unknown'"
+            } else {
+                "UPDATE sessions SET state='running' WHERE id=?1 AND generation=?2"
+            },
             params![id.session_id, integer(id.generation)?],
         )
         .map_err(storage)?;

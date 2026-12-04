@@ -195,7 +195,10 @@ relaunches one:
   needs a new request.
 - A supervisor that answers on its socket with the same execution identity is
   re-adopted as `running`, so status and stop keep working against it, and
-  reconnect too where the runtime supports it.
+  reconnect too where the runtime supports it. Re-adoption keeps the session's
+  id, generation and recorded state: a working, background or needs-human
+  session reads the same after the restart, and a parked approval stays pending
+  until it is decided or expires.
 - A supervisor that does not answer is recorded `stopped` only when no member of
   its process group remains. Otherwise it is recorded `unknown`.
 
