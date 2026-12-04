@@ -3318,6 +3318,9 @@ pub enum FedInboxItem {
         /// client's route.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin: Option<String>,
+        /// The asker's filter (v4); an older client ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<ListFilter>,
     },
 }
 
@@ -3375,9 +3378,63 @@ pub enum FedListAnswer {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         v: Option<u32>,
         entries: Vec<FedListEntry>,
+        /// The node cut its answer to the asker's `limit` or read cap (v4).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
     },
     Denied,
 }
+
+/// What a `list` asker wants from a peer (v4): the caller's `status`, `within`, `kind`,
+/// `name` and `limit`, and the most bytes of entries it reads (`max_bytes`). A node older
+/// than v4 ignores them and answers its full listing, which the asker filters itself.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListFilter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// An entry whose ID or label is this name (bare-reference resolution, handoff).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<usize>,
+}
+
+impl ListFilter {
+    /// The filter as query parameters, `&`-prefixed.
+    fn query(&self) -> String {
+        let mut q = openidconnect::url::form_urlencoded::Serializer::new(String::new());
+        let mut put = |k: &str, v: Option<String>| {
+            if let Some(v) = v {
+                q.append_pair(k, &v);
+            }
+        };
+        put("status", self.status.clone());
+        put("within", self.within.map(|n| n.to_string()));
+        put("kind", self.kind.clone());
+        put("name", self.name.clone());
+        put("limit", self.limit.map(|n| n.to_string()));
+        put("max_bytes", self.max_bytes.map(|n| n.to_string()));
+        let q = q.finish();
+        if q.is_empty() {
+            q
+        } else {
+            format!("&{q}")
+        }
+    }
+}
+
+/// The `detail` of an `ok` node whose `list` answer was cut to the asker's `limit` or read cap.
+pub const TRUNCATED_LIST: &str = "truncated";
+
+/// The `status` of a node that answered `list` but whose answer could not be read (over the
+/// read cap, or malformed). The node is reachable, so it is not `unreachable`.
+pub const LIST_ERROR: &str = "error";
 
 /// `list` queries waiting in dial-out clients' mailboxes, and the askers awaiting them.
 #[derive(Default)]
@@ -3386,9 +3443,9 @@ pub struct ListQueries {
     waiting: Mutex<HashMap<String, ListWaiter>>,
 }
 
-/// A queued `list` query: its ID, whether it is read-only, and, for a routed list, the
-/// member node the hub asks on behalf of.
-type PendingList = (String, bool, Option<String>);
+/// A queued `list` query: its ID, whether it is read-only, for a routed list the member
+/// node the hub asks on behalf of, and the asker's filter (v4).
+type PendingList = (String, bool, Option<String>, Option<ListFilter>);
 
 type ListWaiter = (
     String,
@@ -3401,6 +3458,7 @@ impl ListQueries {
         peer: &str,
         read_only: bool,
         origin: Option<&str>,
+        filter: Option<&ListFilter>,
     ) -> (
         String,
         tokio::sync::oneshot::Receiver<(FedListAnswer, String)>,
@@ -3415,6 +3473,7 @@ impl ListQueries {
                 query.clone(),
                 read_only,
                 origin.map(str::to_string),
+                filter.cloned(),
             ));
         }
         (query, rx)
@@ -3426,7 +3485,7 @@ impl ListQueries {
         }
         if let Ok(mut p) = self.pending.lock() {
             for qs in p.values_mut() {
-                qs.retain(|(q, _, _)| q != query);
+                qs.retain(|(q, ..)| q != query);
             }
         }
     }
@@ -5298,6 +5357,7 @@ async fn fed_list_sessions_handler(
     State(fed_state): State<Arc<FedState>>,
     Extension(peer): Extension<Arc<AuthenticatedPeer>>,
     Query(query): Query<FedListQuery>,
+    Query(filter): Query<ListFilter>,
 ) -> Result<Response, AppError> {
     let list_peers = fed_state.current_peers();
     let peer_cfg = list_peers.get_authenticated_peer_config(&peer)?;
@@ -5323,19 +5383,34 @@ async fn fed_list_sessions_handler(
 
     let version = query.v.unwrap_or(1);
     let include_tags = !query.read_only && version >= 3;
-    let entries = listing_for_peer(
+    let filter = (version >= 4).then_some(filter);
+    let (entries, truncated) = listing_for_peer(
         &fed_state,
         &peer_cfg,
         version >= 2,
         include_tags,
         query.read_only,
+        filter.as_ref(),
     )
     .await?;
     if include_tags {
-        Ok((StatusCode::OK, Json(json!({ "v": 3, "entries": entries }))).into_response())
+        Ok((
+            StatusCode::OK,
+            Json(list_wrapper(filter.is_some(), entries, truncated)),
+        )
+            .into_response())
     } else {
         Ok((StatusCode::OK, Json(entries)).into_response())
     }
+}
+
+/// A v3 or v4 `list` answer. `truncated` is sent only when set; a v3 reader ignores it.
+fn list_wrapper(v4: bool, entries: Vec<FedListEntry>, truncated: bool) -> Value {
+    let mut answer = json!({ "v": if v4 { 4 } else { 3 }, "entries": entries });
+    if truncated {
+        answer["truncated"] = json!(true);
+    }
+    answer
 }
 
 /// This node's user (A16): the user of the identity it presents to its peers.
@@ -5347,14 +5422,17 @@ pub fn own_user(fed_state: &FedState) -> String {
 /// What this node lists to `peer_cfg`'s node: its recipients, narrowed by that entry's
 /// `targets`, each carrying this node's user (A16). When `!v2` (a plain request from a
 /// pre-XL1 reader whose `FedListEntry` uses `#[serde(deny_unknown_fields)]`), the new
-/// fields (`registered_at`, `last_seen`, `harness`) are omitted.
+/// fields (`registered_at`, `last_seen`, `harness`) are omitted. A v4 `filter` selects the
+/// entries the asker's `list` shows, through the same live and inactive listings a local
+/// `list` uses. Every answer is cut to the asker's `limit` and read cap (`true` when cut).
 async fn listing_for_peer(
     fed_state: &FedState,
     peer_cfg: &PeerConfig,
     v2: bool,
     include_tags: bool,
     read_only: bool,
-) -> Result<Vec<FedListEntry>, AppError> {
+    filter: Option<&ListFilter>,
+) -> Result<(Vec<FedListEntry>, bool), AppError> {
     let mut entries = if read_only {
         crate::locator::local_entries(&fed_state.local(), &own_user(fed_state))?
             .into_iter()
@@ -5377,15 +5455,35 @@ async fn listing_for_peer(
             })
             .collect()
     } else {
-        crate::surface::listing(
-            &fed_state.local(),
-            fed_state.reply_ttl,
-            &own_user(fed_state),
-        )
-        .await?
+        let (local, user) = (fed_state.local(), own_user(fed_state));
+        match filter.and_then(|f| f.status.as_deref()) {
+            None => crate::surface::listing(&local, fed_state.reply_ttl, &user).await?,
+            Some("live") => {
+                crate::surface::listing_live(&local, fed_state.reply_ttl, &user).await?
+            }
+            Some("inactive") => {
+                let within = filter
+                    .and_then(|f| f.within)
+                    .unwrap_or(crate::surface::DEFAULT_INACTIVE_WITHIN_SECS);
+                crate::surface::listing_inactive(&local, fed_state.reply_ttl, within, &user).await?
+            }
+            Some(other) => {
+                return Err(AppError::BadRequest(format!(
+                    "status '{other}' is not 'live' or 'inactive'"
+                )))
+            }
+        }
     };
     if let Some(ref allowed_targets) = peer_cfg.targets {
         entries.retain(|e| allowed_targets.contains(&e.id));
+    }
+    if let Some(f) = filter {
+        entries.retain(|e| {
+            f.kind.as_deref().is_none_or(|k| e.kind == k)
+                && f.name
+                    .as_deref()
+                    .is_none_or(|n| e.id == n || e.label.as_deref() == Some(n))
+        });
     }
     let db = fed_state
         .db
@@ -5413,7 +5511,39 @@ async fn listing_for_peer(
             e.tags.clear();
         }
     }
-    Ok(entries)
+    let max_bytes = filter
+        .and_then(|f| f.max_bytes)
+        .unwrap_or(fed_state.max_body);
+    let truncated = cap_listing(&mut entries, filter.and_then(|f| f.limit), max_bytes);
+    Ok((entries, truncated))
+}
+
+/// Cuts `entries` to at most `limit` entries and `max_bytes` of serialized entries, keeping
+/// live entries first and then the newest, as a `list` shows them. Returns whether it cut.
+fn cap_listing(entries: &mut Vec<FedListEntry>, limit: Option<usize>, max_bytes: usize) -> bool {
+    let size = |e: &FedListEntry| serde_json::to_vec(e).map_or(0, |b| b.len()) + 1;
+    if limit.is_none_or(|l| entries.len() <= l)
+        && entries.iter().map(size).sum::<usize>() <= max_bytes
+    {
+        return false;
+    }
+    entries.sort_by_key(|e| {
+        (
+            e.status != "live",
+            std::cmp::Reverse(e.registered_at.or(e.last_seen)),
+        )
+    });
+    let (mut kept, mut bytes) = (0, 0);
+    for e in entries.iter() {
+        let n = size(e);
+        if limit.is_some_and(|l| kept >= l) || bytes + n > max_bytes {
+            break;
+        }
+        kept += 1;
+        bytes += n;
+    }
+    entries.truncate(kept);
+    true
 }
 
 /// P-3: a listing node may list only its own certificate user's recipients. An entry of
@@ -5450,8 +5580,11 @@ pub const ROUTED_LIST_URI: &str = "/fed/v2/routed/sessions";
 async fn fed_routed_list_handler(
     State(fed_state): State<Arc<FedState>>,
     Extension(peer): Extension<Arc<AuthenticatedPeer>>,
+    Query(query): Query<FedListQuery>,
+    Query(filter): Query<ListFilter>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, AppError> {
+    let filter = (query.v.unwrap_or(3) >= 4).then_some(filter);
     let peers = fed_state.current_peers();
     let peer_cfg = peers.get_authenticated_peer_config(&peer)?;
     check_peer_source(&peer_cfg, &peer.remote_ip)?;
@@ -5480,8 +5613,13 @@ async fn fed_routed_list_handler(
             {
                 return Err(AppError::RateLimited("Rate limit exceeded".to_string()));
             }
-            let entries = listing_for_peer(&fed_state, &grant, true, true, false).await?;
-            Ok((StatusCode::OK, Json(json!({ "v": 3, "entries": entries }))).into_response())
+            let (entries, truncated) =
+                listing_for_peer(&fed_state, &grant, true, true, false, filter.as_ref()).await?;
+            Ok((
+                StatusCode::OK,
+                Json(list_wrapper(filter.is_some(), entries, truncated)),
+            )
+                .into_response())
         }
         (Some(node), None) => {
             let dest = peers
@@ -5507,13 +5645,15 @@ async fn fed_routed_list_handler(
                 false,
                 Routing::Origin(&origin),
                 ROUTED_LIST_HOP_TIMEOUT,
+                filter.as_ref(),
             )
             .await;
+            let truncated = is_truncated(&status);
             let detail = status.detail.unwrap_or_default();
             match status.status.as_str() {
                 "ok" if tag_capable => Ok((
                     StatusCode::OK,
-                    Json(json!({ "v": 3, "entries": entries })),
+                    Json(list_wrapper(filter.is_some(), entries, truncated)),
                 )
                     .into_response()),
                 "ok" => Ok((StatusCode::OK, Json(entries)).into_response()),
@@ -5611,7 +5751,7 @@ async fn fed_get_inbox_handler(
                         }
                     }
                     2 => {
-                        while let Some((id, read_only, origin)) =
+                        while let Some((id, read_only, origin, filter)) =
                             fed_state.list_queries.next_for(&peer.name)
                         {
                             // A client that does not announce routed list would answer under
@@ -5627,9 +5767,14 @@ async fn fed_get_inbox_handler(
                             }
                             return Ok(Some(FedInboxItem::List {
                                 query: id,
-                                v: Some(if read_only { 2 } else { 3 }),
+                                v: Some(match (read_only, &filter) {
+                                    (true, _) => 2,
+                                    (false, Some(_)) => 4,
+                                    (false, None) => 3,
+                                }),
                                 read_only,
                                 origin,
+                                filter,
                             }));
                         }
                     }
@@ -7217,6 +7362,7 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                 v,
                 read_only,
                 origin,
+                filter,
             })) => {
                 backoff_millis = 100;
                 answer_list_query_mode(
@@ -7226,6 +7372,7 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                     v.unwrap_or(1),
                     read_only,
                     origin.as_deref(),
+                    filter.as_ref(),
                 )
                 .await;
             }
@@ -7619,32 +7766,54 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
 /// The bound on asking one node for its `list` (D14).
 pub const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How one node answered a `list` (A-12): `ok`, `unreachable` or `timeout`. A node that
-/// withholds `list` counts as one that could not be asked (gate v0 C4): `unreachable`, with
-/// the detail `withholds list`. So does a dial-out client that does not answer in time
-/// (A-1).
+/// How one node answered a `list` (A-12): `ok`, `unreachable`, `timeout` or `error`. A
+/// node that withholds `list` counts as one that could not be asked (gate v0 C4):
+/// `unreachable`, with the detail `withholds list`. So does a dial-out client that does not
+/// answer in time (A-1). A node whose answer could not be read (over the read cap, or
+/// malformed) is `error`; an `ok` node that cut its answer has the detail `truncated`.
 pub use crate::client::wire::NodeStatus;
+
+/// Whether `status` is an `ok` answer the node cut to the asker's limit or read cap.
+pub fn is_truncated(status: &NodeStatus) -> bool {
+    status.status == "ok" && status.detail.as_deref() == Some(TRUNCATED_LIST)
+}
 
 /// Asks the peer keyed `peer_key` for its `list` (A4, A-1), bounded by `LIST_TIMEOUT`: a
 /// direct peer over `/fed/v2/sessions`, a dial-out client through its mailbox. Returns the
 /// entries its certificate user may list (P-3) and its status.
 pub async fn list_peer(fed_state: &FedState, peer_key: &str) -> (Vec<FedListEntry>, NodeStatus) {
-    let (entries, status, _) = list_peer_mode(fed_state, peer_key, false).await;
+    let (entries, status, _) = list_peer_mode(fed_state, peer_key, false, None).await;
+    (entries, status)
+}
+
+/// `list_peer` for the entries whose ID or label is `name` (v4): what bare-reference
+/// resolution and handoff need, never the peer's whole listing.
+pub async fn list_peer_named(
+    fed_state: &FedState,
+    peer_key: &str,
+    name: &str,
+) -> (Vec<FedListEntry>, NodeStatus) {
+    let filter = ListFilter {
+        name: Some(name.to_string()),
+        ..ListFilter::default()
+    };
+    let (entries, status, _) = list_peer_mode(fed_state, peer_key, false, Some(&filter)).await;
     (entries, status)
 }
 
 pub(crate) async fn list_peer_for_list(
     fed_state: &FedState,
     peer_key: &str,
+    filter: &ListFilter,
 ) -> (Vec<FedListEntry>, NodeStatus, bool) {
-    list_peer_mode(fed_state, peer_key, false).await
+    list_peer_mode(fed_state, peer_key, false, Some(filter)).await
 }
 
 pub async fn list_peer_read_only(
     fed_state: &FedState,
     peer_key: &str,
 ) -> (Vec<FedListEntry>, NodeStatus) {
-    let (entries, status, _) = list_peer_mode(fed_state, peer_key, true).await;
+    let (entries, status, _) = list_peer_mode(fed_state, peer_key, true, None).await;
     (entries, status)
 }
 
@@ -7652,8 +7821,17 @@ async fn list_peer_mode(
     fed_state: &FedState,
     peer_key: &str,
     read_only: bool,
+    filter: Option<&ListFilter>,
 ) -> (Vec<FedListEntry>, NodeStatus, bool) {
-    list_peer_via(fed_state, peer_key, read_only, Routing::None, LIST_TIMEOUT).await
+    list_peer_via(
+        fed_state,
+        peer_key,
+        read_only,
+        Routing::None,
+        LIST_TIMEOUT,
+        filter,
+    )
+    .await
 }
 
 /// How a `list` is asked of a peer: for itself, or, under transparent routing, for a
@@ -7681,6 +7859,7 @@ pub const ROUTED_ORIGIN_HEADER: &str = "x-xmsg-routed-origin";
 pub(crate) async fn list_routed_member(
     fed_state: &FedState,
     member: &str,
+    filter: &ListFilter,
 ) -> (Vec<FedListEntry>, NodeStatus, bool) {
     let Some(hub) = fed_state
         .current_peers()
@@ -7699,6 +7878,7 @@ pub(crate) async fn list_routed_member(
         false,
         Routing::Member(member),
         LIST_TIMEOUT,
+        Some(filter),
     )
     .await;
     status.node = member.to_string();
@@ -7711,6 +7891,7 @@ async fn list_peer_via(
     read_only: bool,
     routing: Routing<'_>,
     timeout: Duration,
+    filter: Option<&ListFilter>,
 ) -> (Vec<FedListEntry>, NodeStatus, bool) {
     let Some(peer) = fed_state.current_peers().get_peer_config(peer_key) else {
         return (
@@ -7725,9 +7906,9 @@ async fn list_peer_via(
                 Routing::Origin(origin) => Some(origin),
                 _ => None,
             };
-            list_dial_out_client(fed_state, &peer.name, read_only, origin).await
+            list_dial_out_client(fed_state, &peer.name, read_only, origin, filter).await
         } else {
-            list_direct_peer_routed(fed_state, &peer, read_only, routing).await
+            list_direct_peer_routed(fed_state, &peer, read_only, routing, filter).await
         }
     };
     let Ok(res) = tokio::time::timeout(timeout, asked).await else {
@@ -7741,12 +7922,19 @@ async fn list_peer_via(
     };
     match res {
         Ok((answer, user)) => match answer {
-            FedListAnswer::Ok { v, entries } => (
+            FedListAnswer::Ok {
+                v,
+                entries,
+                truncated,
+            } => (
                 admit_entries(
                     entries,
                     (!matches!(routing, Routing::Member(_))).then_some(user.as_str()),
                 ),
-                NodeStatus::ok(&peer.name),
+                NodeStatus {
+                    detail: truncated.then(|| TRUNCATED_LIST.to_string()),
+                    ..NodeStatus::ok(&peer.name)
+                },
                 v.is_some_and(|version| version >= 3),
             ),
             FedListAnswer::Denied => (Vec::new(), withholds_list(&peer.name), false),
@@ -7758,7 +7946,9 @@ async fn list_peer_via(
         ),
         Err(AppError::Unavailable(d)) if !matches!(routing, Routing::None) => {
             let (status, detail) = match d.split_once(": ") {
-                Some((s @ ("timeout" | "unreachable"), detail)) => (s, detail.to_string()),
+                Some((s @ ("timeout" | "unreachable" | LIST_ERROR), detail)) => {
+                    (s, detail.to_string())
+                }
                 _ => ("unreachable", d),
             };
             (
@@ -7770,6 +7960,21 @@ async fn list_peer_via(
         Err(AppError::OpDenied(d)) => (
             Vec::new(),
             NodeStatus::failed(&peer.name, "unreachable", format!("{WITHHOLDS_LIST}: {d}")),
+            false,
+        ),
+        // The node answered; its answer could not be read. It is reachable.
+        Err(AppError::PayloadTooLarge { limit, .. }) => (
+            Vec::new(),
+            NodeStatus::failed(
+                &peer.name,
+                LIST_ERROR,
+                format!("list answer over the {limit}-byte read cap"),
+            ),
+            false,
+        ),
+        Err(AppError::ServiceUnavailable(d)) if d.starts_with(UNREADABLE_LIST) => (
+            Vec::new(),
+            NodeStatus::failed(&peer.name, LIST_ERROR, d),
             false,
         ),
         Err(e) => (
@@ -7794,8 +7999,15 @@ async fn list_dial_out_client(
     peer_key: &str,
     read_only: bool,
     origin: Option<&str>,
+    filter: Option<&ListFilter>,
 ) -> Result<(FedListAnswer, String), AppError> {
-    let (query, rx) = fed_state.list_queries.ask(peer_key, read_only, origin);
+    let filter = filter.map(|f| ListFilter {
+        max_bytes: Some(f.max_bytes.unwrap_or(usize::MAX).min(fed_state.max_body)),
+        ..f.clone()
+    });
+    let (query, rx) = fed_state
+        .list_queries
+        .ask(peer_key, read_only, origin, filter.as_ref());
     let _ = fed_state.notify_tx.send(peer_key.to_string());
     struct Forget<'a>(&'a ListQueries, String);
     impl Drop for Forget<'_> {
@@ -7820,7 +8032,7 @@ async fn list_direct_peer_mode(
     peer: &PeerConfig,
     read_only: bool,
 ) -> Result<(FedListAnswer, String), AppError> {
-    list_direct_peer_routed(fed_state, peer, read_only, Routing::None).await
+    list_direct_peer_routed(fed_state, peer, read_only, Routing::None, None).await
 }
 
 fn list_request_uri(read_only: bool) -> &'static str {
@@ -7831,13 +8043,27 @@ fn list_request_uri(read_only: bool) -> &'static str {
     }
 }
 
+/// The detail prefix of a `list` answer that is not a listing.
+const UNREADABLE_LIST: &str = "unreadable list";
+
 async fn list_direct_peer_routed(
     fed_state: &FedState,
     peer: &PeerConfig,
     read_only: bool,
     routing: Routing<'_>,
+    filter: Option<&ListFilter>,
 ) -> Result<(FedListAnswer, String), AppError> {
     let peer_name = peer.name.as_str();
+    // What this node reads of a `list` answer: entries, plus room for the wrapper.
+    let max_limit = fed_state.max_body + 4096 + 8 * 330;
+    // A v4 asker names its filter and read cap; an older node ignores both.
+    let v4 = filter.filter(|_| !read_only).map(|f| {
+        let f = ListFilter {
+            max_bytes: Some(f.max_bytes.unwrap_or(usize::MAX).min(fed_state.max_body)),
+            ..f.clone()
+        };
+        format!("v=4{}", f.query())
+    });
     let crate::discovery::dial::PreparedDirect {
         stream: tls_stream,
         authority,
@@ -7870,12 +8096,17 @@ async fn list_direct_peer_routed(
     let req = hyper::Request::builder()
         .method("GET")
         .header("host", peer_name);
+    let routed_uri = match &v4 {
+        Some(q) => format!("{ROUTED_LIST_URI}?{q}"),
+        None => ROUTED_LIST_URI.to_string(),
+    };
     let req = match routing {
-        Routing::None => req.uri(list_request_uri(read_only)),
-        Routing::Member(node) => req.uri(ROUTED_LIST_URI).header(ROUTED_NODE_HEADER, node),
-        Routing::Origin(origin) => req
-            .uri(ROUTED_LIST_URI)
-            .header(ROUTED_ORIGIN_HEADER, origin),
+        Routing::None => match &v4 {
+            Some(q) => req.uri(format!("/fed/v2/sessions?{q}")),
+            None => req.uri(list_request_uri(read_only)),
+        },
+        Routing::Member(node) => req.uri(routed_uri).header(ROUTED_NODE_HEADER, node),
+        Routing::Origin(origin) => req.uri(routed_uri).header(ROUTED_ORIGIN_HEADER, origin),
     }
     .body(http_body_util::Empty::<bytes::Bytes>::new())
     .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -7884,7 +8115,6 @@ async fn list_direct_peer_routed(
     })?;
 
     let status = resp.status();
-    let max_limit = fed_state.max_body + 4096 + 8 * 330;
     let limited = http_body_util::Limited::new(resp.into_body(), max_limit);
     use http_body_util::BodyExt;
     let body_bytes = limited
@@ -7900,17 +8130,33 @@ async fn list_direct_peer_routed(
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum DirectListResponse {
-            Wrapped { v: u32, entries: Vec<FedListEntry> },
+            Wrapped {
+                v: u32,
+                entries: Vec<FedListEntry>,
+                #[serde(default)]
+                truncated: bool,
+            },
             Bare(Vec<FedListEntry>),
         }
         let parsed: DirectListResponse = serde_json::from_slice(&body_bytes).map_err(|e| {
-            AppError::ServiceUnavailable(format!("unreadable list from peer '{peer_name}': {e}"))
+            AppError::ServiceUnavailable(format!("{UNREADABLE_LIST} from peer '{peer_name}': {e}"))
         })?;
-        let (v, entries) = match parsed {
-            DirectListResponse::Wrapped { v, entries } => (Some(v), entries),
-            DirectListResponse::Bare(entries) => (None, entries),
+        let (v, entries, truncated) = match parsed {
+            DirectListResponse::Wrapped {
+                v,
+                entries,
+                truncated,
+            } => (Some(v), entries, truncated),
+            DirectListResponse::Bare(entries) => (None, entries, false),
         };
-        Ok((FedListAnswer::Ok { v, entries }, user))
+        Ok((
+            FedListAnswer::Ok {
+                v,
+                entries,
+                truncated,
+            },
+            user,
+        ))
     } else if status == StatusCode::FORBIDDEN {
         let detail = serde_json::from_slice::<WireErrorResponse>(&body_bytes)
             .map(|e| e.detail)
@@ -7940,6 +8186,7 @@ pub async fn answer_list_query(fed_state: &FedState, peer_key: &str, query: &str
         if v2 { 2 } else { 1 },
         false,
         None,
+        None,
     )
     .await
 }
@@ -7951,8 +8198,10 @@ pub(crate) async fn answer_list_query_mode(
     v: u32,
     read_only: bool,
     origin: Option<&str>,
+    filter: Option<&ListFilter>,
 ) {
     let peers = fed_state.current_peers();
+    let filter = filter.filter(|_| v >= 4);
     let Some(peer) = peers.get(peer_key).cloned() else {
         return;
     };
@@ -7966,10 +8215,11 @@ pub(crate) async fn answer_list_query_mode(
             .then(|| peer.clone()),
     };
     let answer = if let Some(grant) = grant {
-        match listing_for_peer(fed_state, &grant, v >= 2, include_tags, read_only).await {
-            Ok(entries) => FedListAnswer::Ok {
-                v: include_tags.then_some(3),
+        match listing_for_peer(fed_state, &grant, v >= 2, include_tags, read_only, filter).await {
+            Ok((entries, truncated)) => FedListAnswer::Ok {
+                v: include_tags.then_some(if filter.is_some() { 4 } else { 3 }),
                 entries,
+                truncated,
             },
             Err(e) => {
                 tracing::warn!("list for '{peer_key}' failed: {e}");
@@ -9819,6 +10069,7 @@ pub(crate) fn spawn_control_answer(fs: &Arc<FedState>, peer: &str, item: FedInbo
             v,
             read_only,
             origin,
+            filter,
         } => {
             tokio::spawn(async move {
                 answer_list_query_mode(
@@ -9828,6 +10079,7 @@ pub(crate) fn spawn_control_answer(fs: &Arc<FedState>, peer: &str, item: FedInbo
                     v.unwrap_or(1),
                     read_only,
                     origin.as_deref(),
+                    filter.as_ref(),
                 )
                 .await;
             });
@@ -9973,6 +10225,35 @@ mod locator_readonly_tests {
         }
     }
     #[tokio::test]
+    async fn a_parked_instance_lists_only_its_subagents_within_the_reply_ttl() {
+        let (_dir, state) = crate::locator::tests::fixture();
+        let fs = fed(&state);
+        let now = crate::storage::now_epoch_secs();
+        let ttl = fs.reply_ttl.as_secs() as i64;
+        {
+            let db = fs.db.lock().unwrap();
+            crate::storage::mark_live(&db, "parked-parent", "claude", now - 60).unwrap();
+            for (agent, stopped) in [("recent", now - 120), ("stale", now - 2 * ttl)] {
+                db.execute(
+                    "INSERT INTO subagents (parent, agent_id, bound_at, last_active, stopped_at) \
+                     VALUES ('parked-parent', ?1, ?2, ?2, ?2)",
+                    rusqlite::params![agent, stopped],
+                )
+                .unwrap();
+            }
+        }
+        let (entries, truncated) =
+            listing_for_peer(&fs, &PeerConfig::default(), true, true, false, None)
+                .await
+                .unwrap();
+        assert!(!truncated);
+        let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        assert!(ids.contains(&"parked-parent"), "{ids:?}");
+        assert!(ids.contains(&"parked-parent/recent"), "{ids:?}");
+        assert!(!ids.contains(&"parked-parent/stale"), "{ids:?}");
+    }
+
+    #[tokio::test]
     async fn read_only_federated_list_does_not_reconcile_or_purge() {
         let (_dir, state) = crate::locator::tests::fixture();
         let fs = fed(&state);
@@ -10013,7 +10294,7 @@ mod locator_readonly_tests {
             .unwrap();
         }
         let before = fs.db.lock().unwrap().total_changes();
-        let entries = listing_for_peer(&fs, &PeerConfig::default(), true, false, true)
+        let (entries, _) = listing_for_peer(&fs, &PeerConfig::default(), true, false, true, None)
             .await
             .unwrap();
         assert!(
@@ -10046,6 +10327,50 @@ mod locator_readonly_tests {
         }
     }
     #[test]
+    fn a_listing_is_cut_live_first_then_newest_to_its_limit_and_bytes() {
+        let entry = |id: usize, live: bool| FedListEntry {
+            id: format!("e{id}"),
+            kind: "instance".into(),
+            harness: None,
+            label: None,
+            status: if live { "live" } else { "parked" }.into(),
+            user: "u".into(),
+            registered_at: live.then_some(id as i64),
+            last_seen: (!live).then_some(id as i64),
+            context: None,
+            tags: Vec::new(),
+        };
+        let all: Vec<FedListEntry> = (0..10).map(|i| entry(i, i < 2)).collect();
+        let ids = |es: &[FedListEntry]| es.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+
+        let mut es = all.clone();
+        assert!(!cap_listing(&mut es, Some(10), usize::MAX));
+        assert_eq!(ids(&es), ids(&all), "an answer within bounds is untouched");
+
+        let mut es = all.clone();
+        assert!(cap_listing(&mut es, Some(4), usize::MAX));
+        assert_eq!(ids(&es), ["e1", "e0", "e9", "e8"]);
+
+        let one = serde_json::to_vec(&all[0]).unwrap().len() + 1;
+        let mut es = all.clone();
+        assert!(cap_listing(&mut es, None, 3 * one + 2));
+        assert_eq!(ids(&es), ["e1", "e0", "e9"]);
+    }
+
+    #[test]
+    fn a_v4_filter_rides_the_query_string() {
+        let f = ListFilter {
+            status: Some("inactive".into()),
+            within: Some(60),
+            name: Some("a b&c".into()),
+            limit: Some(5),
+            ..ListFilter::default()
+        };
+        assert_eq!(f.query(), "&status=inactive&within=60&name=a+b%26c&limit=5");
+        assert_eq!(ListFilter::default().query(), "");
+    }
+
+    #[test]
     fn direct_and_mailbox_queries_carry_the_read_only_flag() {
         assert_eq!(
             list_request_uri(true),
@@ -10054,8 +10379,8 @@ mod locator_readonly_tests {
         );
         assert_eq!(list_request_uri(false), "/fed/v2/sessions?v=3");
         let queries = ListQueries::default();
-        let (id, _rx) = queries.ask("peer", true, None);
-        let (query, read_only, origin) = queries.next_for("peer").unwrap();
+        let (id, _rx) = queries.ask("peer", true, None, None);
+        let (query, read_only, origin, filter) = queries.next_for("peer").unwrap();
         assert_eq!(query, id);
         assert!(read_only, "mailbox locator lost read-only flag");
         let wire = serde_json::to_value(FedInboxItem::List {
@@ -10063,6 +10388,7 @@ mod locator_readonly_tests {
             v: Some(2),
             read_only,
             origin,
+            filter,
         })
         .unwrap();
         assert_eq!(wire["read_only"], true);
@@ -10098,7 +10424,7 @@ mod locator_readonly_tests {
             note=notified.recv()=>assert_eq!(note.unwrap(),expected_peer),
             completed=&mut locating=>panic!("known locator peer must dispatch its read-only list query: {:?}",completed),
         }
-        let (query_id, read_only, _) = federation
+        let (query_id, read_only, ..) = federation
             .list_queries
             .next_for(&expected_peer)
             .expect("locator must ask the known leaf");
@@ -10119,7 +10445,8 @@ mod locator_readonly_tests {
                     last_seen: None,
                     context: None,
                     tags: Vec::new(),
-                }]
+                }],
+                truncated: false,
             },
             "person".into()
         ));

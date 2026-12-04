@@ -470,6 +470,31 @@ When a caller runs `list` without a `node` filter, `xmsg` asks this node and eac
 - Host-internal details (`pid`, `cwd`, harness, local paths) never cross `/fed/v2`. The asker
   drops each entry whose reported `user` is not the peer certificate's user.
 
+### Bounded remote `list`
+
+Planned: on the main branch, not yet released.
+
+A peer answers only what the caller's `list` shows. The asker sends its query with the request
+(`GET /fed/v2/sessions?v=4&status=...&within=...&kind=...&name=...&limit=...&max_bytes=...`; the
+same parameters ride a routed `list` and a leaf's mailbox item), and the peer selects its entries
+the way a local `list` does. A default `list` fetches a peer's live entries only, however much
+parked history the peer holds; `status: "inactive"` fetches the parked and closed entries within
+`within`. Bare-reference resolution and handoff ask a peer only for the entries with the ID or
+name they resolve, never its whole listing.
+
+- **Every answer is bounded.** A peer cuts its answer to the asker's `limit` and to `max_bytes`,
+  the most the asker reads (by default the peer's own `--max-body`, 64 KiB). It keeps live
+  entries first, then the newest, and marks the answer `truncated`. The asker shows that node as
+  `status: "ok", detail: "truncated"` and sets the result's `truncated`.
+- **An unreadable answer is not an unreachable node.** An answer over the asker's read cap
+  (`--max-body` plus 6,736 bytes), or one that is not a listing, shows as `status: "error"` with
+  the cause in `detail`. `unreachable` stays for a node that could not be asked: no connection,
+  a TLS or HTTP failure, or a refusal.
+- **Older peers.** A peer without v4 ignores the parameters and answers its full listing (v3),
+  which the asker filters itself, as before. Such an answer can still exceed the read cap and
+  show `error`. A v4 peer answers an older asker's v3 request cut to its own `--max-body`, with
+  no `truncated` flag that asker can read.
+
 ### Policy defaults matter
 
 `principals: []` removes the sender filter. It does not refuse all senders. To stop an

@@ -459,9 +459,9 @@ pub async fn handoff_handler(
     }
     let mut asked = tokio::task::JoinSet::new();
     for key in keys {
-        let fs = fs.clone();
+        let (fs, id) = (fs.clone(), id.clone());
         asked.spawn(async move {
-            let (entries, st) = crate::fed::list_peer(&fs, &key).await;
+            let (entries, st) = crate::fed::list_peer_named(&fs, &key, &id).await;
             (key, entries, st)
         });
     }

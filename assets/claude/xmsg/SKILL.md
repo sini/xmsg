@@ -41,10 +41,11 @@ Without `node`, `list` covers this node and every node it can reach. With `node`
 
 Beside the entries, `nodes` gives each node asked and its status:
 
-- `ok`: it answered;
+- `ok`: it answered. With the detail `truncated`, it cut its answer to your `limit`; narrow the query;
 - `unreachable`: it could not be asked. A node that withholds `list` from yours is `unreachable`, with the
   detail `withholds list`;
-- `timeout`: it did not answer in time.
+- `timeout`: it did not answer in time;
+- `error`: it answered, but its answer could not be read (for example, over the size cap). The node is up.
 
 A node that is not `ok` lists nothing, so its recipients are missing from the list, not absent from the node.
 

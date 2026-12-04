@@ -195,7 +195,8 @@ pub(crate) async fn resolve(
     let mut rest = Vec::new();
     for (key, cfg) in peers.iter().filter(|(_, cfg)| !cfg.is_observe_only()) {
         let (fs, k) = (fs.clone(), key.clone());
-        let asked = tokio::spawn(async move { crate::fed::list_peer(&fs, &k).await });
+        let name = r.to_string();
+        let asked = tokio::spawn(async move { crate::fed::list_peer_named(&fs, &k, &name).await });
         let user = peer_user(cfg);
         if user.as_deref() == Some(me.as_str()) {
             own.push((key.clone(), user, asked));

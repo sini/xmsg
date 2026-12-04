@@ -583,21 +583,32 @@ pub async fn list(state: &AppState, query: &ListQuery) -> Result<ListResult, App
     }
     let mut unanswered = Vec::new();
     let mut tag_incapable = Vec::new();
+    let mut peer_truncated = false;
     if let Some(fs) = fed_state {
+        // A peer answers only what this `list` shows (v4). The limit holds per peer unless
+        // a tag filter, applied here, could drop the entries that peer kept.
+        let filter = Arc::new(crate::fed::ListFilter {
+            status: Some(if inactive_mode { "inactive" } else { "live" }.to_string()),
+            within: inactive_mode.then_some(within_secs),
+            kind: query.kind.clone(),
+            name: query.name.clone(),
+            limit: query.tag.is_none().then(|| query.limit.unwrap_or(50)),
+            max_bytes: None,
+        });
         let mut asked = tokio::task::JoinSet::new();
         for key in peers {
-            let fs = fs.clone();
+            let (fs, filter) = (fs.clone(), filter.clone());
             asked.spawn(async move {
                 let (entries, status, tag_capable) =
-                    crate::fed::list_peer_for_list(&fs, &key).await;
+                    crate::fed::list_peer_for_list(&fs, &key, &filter).await;
                 (key, entries, status, tag_capable)
             });
         }
         for member in routed {
-            let fs = fs.clone();
+            let (fs, filter) = (fs.clone(), filter.clone());
             asked.spawn(async move {
                 let (entries, status, tag_capable) =
-                    crate::fed::list_routed_member(&fs, &member).await;
+                    crate::fed::list_routed_member(&fs, &member, &filter).await;
                 (member, entries, status, tag_capable)
             });
         }
@@ -620,6 +631,7 @@ pub async fn list(state: &AppState, query: &ListQuery) -> Result<ListResult, App
                     recipients.push(recipient(e, &key));
                 }
             }
+            peer_truncated |= crate::fed::is_truncated(&status);
             if status.status != "ok" {
                 unanswered.push(status.node.clone());
             } else if !tag_capable {
@@ -675,7 +687,7 @@ pub async fn list(state: &AppState, query: &ListQuery) -> Result<ListResult, App
         }
     }
     let coverage = query.tag.as_ref().map(|_| crate::client::ListCoverage {
-        complete: unanswered.is_empty() && tag_incapable.is_empty(),
+        complete: unanswered.is_empty() && tag_incapable.is_empty() && !peer_truncated,
         unanswered,
         tag_incapable,
     });
@@ -683,7 +695,7 @@ pub async fn list(state: &AppState, query: &ListQuery) -> Result<ListResult, App
         recipients,
         nodes,
         total,
-        truncated: total > limit,
+        truncated: total > limit || peer_truncated,
         coverage,
     })
 }
@@ -1066,6 +1078,9 @@ pub(crate) async fn listing(
         if !out.iter().any(|e| e.id == id) {
             out.push(inactive_entry(&id, &harness, "parked", user, last_live));
             for sub in storage::list_subagents_for_parent(&db, &id).map_err(db_err)? {
+                if sub.last_seen() + ttl_secs <= now {
+                    continue;
+                }
                 let child_part = sub.name.as_deref().unwrap_or(&sub.agent_id);
                 let sub_id = format!("{}/{child_part}", sub.parent);
                 out.push(FedListEntry {

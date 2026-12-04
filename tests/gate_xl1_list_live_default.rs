@@ -17,6 +17,10 @@
 //!   - Mutant: no default window => RED.
 //! - 4b: `instance_seen` growth: a row older than the cap (`reply_ttl`) is pruned on sync.
 //! - 5: `send` to a parked instance by its ID still queues exactly as before.
+//! - 6: A peer with more parked history than a `list` answer can carry still lists `ok`:
+//!   live-only for a default `list`, cut and `truncated` for an inactive one, and a bare
+//!   name resolves on it. A v3-only peer still lists, an answer over the read cap reads
+//!   `error`, and a peer that cannot be dialled reads `unreachable`.
 
 mod agy_env;
 mod short_sock;
@@ -852,4 +856,149 @@ async fn test_oracle_4_and_4b_inactive_window_and_instance_seen_pruning() {
             );
         }
     }
+}
+
+// =============================================================================
+// Oracle 6: a peer with more parked history than a `list` answer can carry.
+// - 6a: the default (live) `list` asks the peer for its live entries only, so the peer
+//   reads `ok` with its live entry, never `unreachable`.
+// - 6b: an inactive `list` reads `ok`; the peer cuts its answer, and the result says
+//   `truncated` (the peer's node status too).
+// - 6c: a bare name resolves to the peer's live session despite that history.
+// - 6d: a v3-only peer still lists; an answer over the read cap reads `error`; a peer that
+//   cannot be dialled still reads `unreachable`.
+// =============================================================================
+const PARKED: usize = 900;
+
+/// Node `eve.b`, which lists `sini.a` to its peer `sini.a`, with one live session labelled
+/// `b-live` and `PARKED` parked instances: far more than one `list` answer can carry.
+async fn large_history_peer(ca: &Ca) -> (Node, Sleeper, Inbox) {
+    let pb = prepare(ca);
+    let peers_b = json!({
+        "sini.a": ca_entry(9, &pb.ca_file(), URI_A, &["send", "reply", "list"]),
+    });
+    let b = start_node(pb, &ca.issue(URI_B), peers_b).await;
+    let s_live = Sleeper::new();
+    let in_live = inbox();
+    write_claude_session(
+        &b.sessions_dir,
+        s_live.pid(),
+        ID_LIVE,
+        "b-live",
+        &in_live.sock,
+    );
+    {
+        let conn = rusqlite::Connection::open(&b.db_path).unwrap();
+        let now = storage::now_epoch_secs();
+        for i in 0..PARKED {
+            let id = format!("{i:08x}-0000-4000-8000-{i:012x}");
+            storage::mark_live(&conn, &id, "claude", now - 60 - i as i64).unwrap();
+        }
+    }
+    let (st, local) = b.http_get("/v1/recipients?status=inactive&limit=500").await;
+    assert_eq!(st, 200, "{local}");
+    assert_eq!(local["total"], PARKED, "seeded parked history: {local}");
+    (b, s_live, in_live)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_oracle_6_large_parked_history_bounded_remote_list() {
+    let ca = Ca::new();
+    let (ca_a, ca_old) = (ca.issue(URI_A), ca.issue(URI_OLD));
+    let pa = prepare(&ca);
+    let (b, _s_live, _in_live) = large_history_peer(&ca).await;
+
+    // A v3-only peer (it ignores v4's parameters) and one whose answer is over the read cap.
+    let v3_entries = json!({ "v": 3, "entries": [
+        { "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "kind": "instance", "label": "old-live",
+          "status": "live", "user": "eve", "registered_at": 1 }
+    ]});
+    let old_port = stub_older_peer(&ca_old, &ca_a.pin, v3_entries).await;
+    let big: Vec<Value> = (0..1000)
+        .map(|i| {
+            json!({ "id": format!("{i:08x}-1111-4111-8111-{i:012x}"), "kind": "instance",
+                    "label": format!("big-{i}"), "status": "live", "user": "eve" })
+        })
+        .collect();
+    let (uri_big, uri_gone) = (
+        "spiffe://xl1.test/host/big/user/eve",
+        "spiffe://xl1.test/host/gone/user/eve",
+    );
+    let big_port = stub_older_peer(&ca.issue(uri_big), &ca_a.pin, Value::Array(big)).await;
+
+    let peers_a = json!({
+        "eve.b": ca_entry(b.fed_port, &pa.ca_file(), URI_B, &["send", "reply", "list"]),
+        "eve.old": ca_entry(old_port, &pa.ca_file(), URI_OLD, &["send", "reply", "list"]),
+        "eve.big": ca_entry(big_port, &pa.ca_file(), uri_big, &["send", "reply", "list"]),
+        "eve.gone": ca_entry(9, &pa.ca_file(), uri_gone, &["send", "reply", "list"]),
+    });
+    let a = start_node(pa, &ca_a, peers_a).await;
+    let node = |res: &Value, name: &str| {
+        res["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["node"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no node {name}: {res}"))
+    };
+
+    // 6a + 6d.
+    let (st, live) = a.http_get("/v1/recipients").await;
+    assert_eq!(st, 200, "{live}");
+    assert_eq!(node(&live, "eve.b")["status"], "ok", "{live}");
+    let from_b: Vec<&Value> = live["recipients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["node"] == "eve.b")
+        .collect();
+    assert_eq!(from_b.len(), 1, "{live}");
+    assert_eq!(from_b[0]["address"], format!("{ID_LIVE}@eve.b"), "{live}");
+    assert_eq!(node(&live, "eve.old")["status"], "ok", "{live}");
+    assert!(
+        live["recipients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["address"] == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa@eve.old"),
+        "{live}"
+    );
+    let big_status = node(&live, "eve.big");
+    assert_eq!(big_status["status"], "error", "{live}");
+    assert!(
+        big_status["detail"].as_str().unwrap().contains("read cap"),
+        "{live}"
+    );
+    assert_eq!(node(&live, "eve.gone")["status"], "unreachable", "{live}");
+
+    // 6b.
+    let (st, inactive) = a
+        .http_get("/v1/recipients?status=inactive&node=eve.b&limit=500")
+        .await;
+    assert_eq!(st, 200, "{inactive}");
+    let b_status = node(&inactive, "eve.b");
+    assert_eq!(b_status["status"], "ok", "{inactive}");
+    assert_eq!(b_status["detail"], "truncated", "{inactive}");
+    assert_eq!(inactive["truncated"], true, "{inactive}");
+    let n = inactive["recipients"].as_array().unwrap().len();
+    assert!(n > 0 && n <= 500, "{n} entries: {inactive}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_oracle_6c_bare_name_resolves_on_a_peer_with_large_history() {
+    let ca = Ca::new();
+    let pa = prepare(&ca);
+    let (b, _s_live, _in_live) = large_history_peer(&ca).await;
+    let peers_a = json!({
+        "eve.b": ca_entry(b.fed_port, &pa.ca_file(), URI_B, &["send", "reply", "list"]),
+    });
+    let a = start_node(pa, &ca.issue(URI_A), peers_a).await;
+    let (st, sent) = a.http_send("b-live", "hello").await;
+    assert_eq!(
+        st, 202,
+        "bare name must resolve on a peer with a large history: {sent}"
+    );
+    assert_eq!(sent["address"], format!("{ID_LIVE}@eve.b"), "{sent}");
+    assert_eq!(sent["outcome"], "delivered", "{sent}");
 }
