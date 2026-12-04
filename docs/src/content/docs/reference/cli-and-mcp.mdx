@@ -509,7 +509,7 @@ Lists recipients the caller may see on this node and every reachable peer:
 - **`node`:** An exact canonical name or local nickname queries one node. A bare-host selector queries all matching nodes in the current view; see [node selectors](/concepts/addressing/#node-selectors). A [transparent routing](/concepts/federation/#routed-list) member is listed through the route's hub (planned: on the main branch, not yet released), with the hub's view of it in `nodes`.
 - **`tag` (<Status id="xmsg.session-tags" />):** Exact-match filter on live whole instances' session tags (applied before `total` and `truncated`). Refused (`bad_request`) when `status` is `"inactive"` or `read_only` is true.
 - **`limit` (<Status id="xmsg.recipient-snapshot" />):** Default `50`, maximum `500`; must be at least `1`. Applies once across all nodes after filters. Live entries sort by newest `registered_at`, inactive entries by newest `last_seen`; equal timestamps sort by address.
-- **Returns (<Status id="xmsg.recipient-snapshot" />):** `{ recipients: [{ address, kind, harness?, label?, status, node, user, registered_at | last_seen, tags? }], nodes: [{ node, status, detail? }], total, truncated, coverage? }`. `total` counts matching recipients before the cap. When `truncated` is true, narrow with `name`, `node`, `kind` or `tag`, or raise `limit`. When `tag` is set, `coverage` reports `{ complete, unanswered, tag_incapable }` (`complete` is true only when both lists are empty and no node cut its answer).
+- **Returns (<Status id="xmsg.recipient-snapshot" />):** `{ recipients: [{ address, kind, harness?, label?, status, node, user, registered_at | last_seen, tags? }], nodes: [{ node, status, detail? }], total, truncated, coverage? }`. `total` counts matching recipients before the cap. It counts what nodes answered, so when a peer cut its answer (its node has `detail: "truncated"`) `total` is a lower bound. When `truncated` is true, narrow with `name`, `node`, `kind` or `tag`, or raise `limit`. When `tag` is set, `coverage` reports `{ complete, unanswered, tag_incapable }` (`complete` is true only when both lists are empty and no node cut its answer).
 - **Node statuses:** each entry in `nodes` is `ok`, `unreachable` (the node could not be asked, or withholds `list`), `timeout` or `error`. `error` (planned: on the main branch, not yet released) means the node answered but its answer could not be read, for example one over the read cap; the node is reachable. An `ok` node whose answer was cut to the caller's `limit` or read cap has `detail: "truncated"`, and the result's `truncated` is true. See [bounded remote `list`](/concepts/federation/#bounded-remote-list).
 
 Planned CLI example: `xmsg list --node alice.laptop --limit 100 --json`. CLI and MCP default to 50. This response change requires updating daemon and clients together.
@@ -747,7 +747,10 @@ xmsg locate --label LABEL [--detail] [--locate-config FILE] [--json]
 
 The local locator reads registrations without delivering messages or
 reconciling claims. It returns every matching label, including matches beyond the normal
-`list` display limit, and reports unreachable nodes separately from no match.
+`list` display limit, and reports unreachable nodes separately from no match. A peer is asked
+only for the located ID or label (planned: on the main branch, not yet released), and its answer
+is never cut, so a peer with a large history still answers the entry whole: a match on a reachable
+peer is found, and a peer whose answer cannot be read shows `status: "error"` rather than no match.
 Only the CLI and local Unix HTTP API expose this feature; there is no locator
 MCP tool or collector action.
 

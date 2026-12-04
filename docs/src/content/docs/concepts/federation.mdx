@@ -478,18 +478,28 @@ A peer answers only what the caller's `list` shows. The asker sends its query wi
 (`GET /fed/v2/sessions?v=4&status=...&within=...&kind=...&name=...&limit=...&max_bytes=...`; the
 same parameters ride a routed `list` and a leaf's mailbox item), and the peer selects its entries
 the way a local `list` does. A default `list` fetches a peer's live entries only, however much
-parked history the peer holds; `status: "inactive"` fetches the parked and closed entries within
-`within`. Bare-reference resolution and handoff ask a peer only for the entries with the ID or
-name they resolve, never its whole listing.
+parked history the peer holds. `status: "inactive"` fetches the peer's inactive entries within
+`within`: parked instances and their subagents, closed pi and plugin sessions, and Codex roots
+`awaiting_reattestation`. A peer's full listing (what an older asker gets) holds parked entries
+only, so an inactive remote `list` shares more of a peer's history than before, still narrowed
+by its `targets` and its user. Bare-reference resolution, handoff and `xmsg locate` ask a peer
+only for the entries with the ID or name they resolve, never its whole listing.
 
 - **Every answer is bounded.** A peer cuts its answer to the asker's `limit` and to `max_bytes`,
-  the most the asker reads (by default the peer's own `--max-body`, 64 KiB). It keeps live
-  entries first, then the newest, and marks the answer `truncated`. The asker shows that node as
-  `status: "ok", detail: "truncated"` and sets the result's `truncated`.
-- **An unreadable answer is not an unreachable node.** An answer over the asker's read cap
-  (`--max-body` plus 6,736 bytes), or one that is not a listing, shows as `status: "error"` with
-  the cause in `detail`. `unreachable` stays for a node that could not be asked: no connection,
-  a TLS or HTTP failure, or a refusal.
+  the most the asker reads, never more than the peer's own `--max-body` (64 KiB by default). It
+  keeps live entries first, then the newest, and marks the answer `truncated`. The asker shows
+  that node as `status: "ok", detail: "truncated"`, sets the result's `truncated`, and counts
+  `total` as a lower bound. With `tag`, `coverage.complete` is false.
+- **Locate answers are never cut.** A read-only answer (`xmsg locate`) has no way to say it was
+  cut, so a peer sends it whole; the locator asks for the one ID or label it locates, which keeps
+  it small. An older peer's whole answer can still exceed the read cap and show `error`.
+- **An unreadable answer is not an unreachable node.** An answer that arrives whole but is over
+  the asker's read cap (`--max-body` plus 6,736 bytes), or is not a listing, shows as
+  `status: "error"` with the cause in `detail`. This holds for a direct peer, a routed member and
+  a leaf answering through its hub's mailbox (the hub reports the leaf's unreadable answer to the
+  asker at once). `unreachable` stays for a node that could not be asked or did not finish
+  answering: no connection, a TLS failure, a connection dropped mid-answer, an HTTP error status,
+  a refusal, or a leaf that did not answer in time.
 - **Older peers.** A peer without v4 ignores the parameters and answers its full listing (v3),
   which the asker filters itself, as before. Such an answer can still exceed the read cap and
   show `error`. A v4 peer answers an older asker's v3 request cut to its own `--max-body`, with
