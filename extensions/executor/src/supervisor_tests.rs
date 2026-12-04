@@ -2305,6 +2305,54 @@ fn production_backend_unavailable_precedes_filesystem_or_spawn() {
     assert!(matches!(result, Err(SupervisorError::BackendUnavailable)));
 }
 #[test]
+fn serve_reaps_a_supervisor_whose_launch_failed_after_spawn() {
+    let f = fixture();
+    admit(&f);
+    let mut runtime = fake_runtime(&f);
+    // The after-spawn pause fails on a closed peer, before the launch is recorded running.
+    let (barrier, peer) = UnixStream::pair().unwrap();
+    drop(peer);
+    runtime.barrier = Some(FixtureBarrier {
+        point: "after_spawn".into(),
+        fd: barrier.as_raw_fd(),
+    });
+    let mut launched = Vec::new();
+    let result = SupervisorController::new(runtime).start_admitted_tracked(
+        &f.service,
+        1,
+        &|| Ok(100),
+        &mut launched,
+    );
+    assert!(
+        result.is_err(),
+        "injected after-spawn failure did not fail the launch"
+    );
+    let pid: i64 = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row("SELECT diagnostic_pid FROM executions", [], |r| r.get(0))
+        .unwrap();
+    let leader = i32::try_from(pid).unwrap();
+    assert_eq!(unsafe { libc::kill(-leader, libc::SIGKILL) }, 0);
+    for _ in 0..200 {
+        crate::operator::reap_ended(&mut launched);
+        if unsafe { libc::kill(leader, 0) } != 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let reaped = unsafe { libc::waitpid(leader, std::ptr::null_mut(), libc::WNOHANG) };
+    assert_eq!(
+        (reaped, std::io::Error::last_os_error().raw_os_error()),
+        (-1, Some(libc::ECHILD)),
+        "serve left the supervisor whose launch failed after spawn unreaped"
+    );
+    assert!(launched.is_empty(), "serve kept a reaped supervisor");
+}
+#[test]
 fn genuine_admission_starts_one_real_fake_supervisor_and_stops_owned_backend() {
     let f = fixture();
     admit(&f);

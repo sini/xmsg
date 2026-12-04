@@ -751,6 +751,17 @@ impl SupervisorController {
         admission_id: i64,
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
     ) -> Result<ExecutionObservation, SupervisorError> {
+        self.start_admitted_tracked(service, admission_id, clock, &mut Vec::new())
+    }
+    /// Adds the supervisor's pid to `launched` as soon as it is spawned, so the caller can reap
+    /// it whatever happens to the launch afterwards.
+    pub(crate) fn start_admitted_tracked(
+        &self,
+        service: &ControlService,
+        admission_id: i64,
+        clock: &dyn Fn() -> Result<i64, ErrorCode>,
+        launched: &mut Vec<u32>,
+    ) -> Result<ExecutionObservation, SupervisorError> {
         let program = self.config.program(service, admission_id, clock)?;
         let (session, generation) = service
             .journal
@@ -799,7 +810,10 @@ impl SupervisorController {
             &lock,
             &lease.resolved.budget,
         ) {
-            Ok(g) => g,
+            Ok(g) => {
+                launched.push(g.child.id());
+                g
+            }
             Err(e) => {
                 journal.mark_execution(&lease.identity, false)?;
                 return Err(e);

@@ -314,10 +314,12 @@ pub(crate) fn serve_pass(
     reap_ended(launched);
 }
 
-/// Reaps each launched supervisor once it has exited, whether stopped or ended on its own, so
-/// none stays a zombie of the long-lived serve. One a stop already reaped reads ECHILD and is
-/// dropped the same way.
-fn reap_ended(launched: &mut Vec<u32>) {
+/// Reaps each launched supervisor once it has exited, whether stopped, failed during launch or
+/// ended on its own, so none stays a zombie of the long-lived serve. One that a stop or a launch
+/// abort already reaped reads ECHILD and is dropped the same way. Pid reuse: serve's only other
+/// children are workspace git commands, spawned and waited on this same thread before this runs,
+/// so a reused pid that serve can wait on here is another supervisor it launched.
+pub(crate) fn reap_ended(launched: &mut Vec<u32>) {
     launched.retain(|&pid| {
         i32::try_from(pid).is_ok_and(
             |pid| unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } == 0,
@@ -417,16 +419,15 @@ pub(crate) fn dispatch_once_inner(
             runtime
         };
         crate::supervisor::SupervisorController::new(runtime)
-            .start_admitted_at(service, id, &crate::runtime_process::unix_now)
+            .start_admitted_tracked(service, id, &crate::runtime_process::unix_now, launched)
             .map_err(|_| ErrorCode::AttestationUnavailable)
     })();
-    match &result {
-        Ok(observation) => launched.extend(observation.diagnostic_pid),
-        Err(code) => service
+    if let Err(code) = result {
+        service
             .journal
             .lock()
             .map_err(|_| ErrorCode::Storage)?
-            .fail_before_launch(id, *code, crate::runtime_process::unix_now()?)?,
+            .fail_before_launch(id, code, crate::runtime_process::unix_now()?)?;
     }
     result.map(Some)
 }
