@@ -5244,6 +5244,16 @@ async fn test_routed_list_off_without_list_in_route() {
 
 /// One request from the leaf's identity to its hub, as an older or a hand-driven leaf.
 async fn leaf_to_hub(trio: &RoutedTrio, method: &str, uri: &str, body: Option<Value>) -> Value {
+    leaf_to_hub_raw(
+        trio,
+        method,
+        uri,
+        body.map(|b| b.to_string()).unwrap_or_default(),
+    )
+    .await
+}
+
+async fn leaf_to_hub_raw(trio: &RoutedTrio, method: &str, uri: &str, body: String) -> Value {
     let connector =
         make_tls_connector(&trio.leaf.cert_der, &trio.leaf.key_der, &trio.hub.pin).unwrap();
     let tcp = tokio::net::TcpStream::connect(trio.hub.fed_addr)
@@ -5262,9 +5272,7 @@ async fn leaf_to_hub(trio: &RoutedTrio, method: &str, uri: &str, body: Option<Va
         .method(method)
         .uri(uri)
         .header("content-type", "application/json")
-        .body(http_body_util::Full::new(bytes::Bytes::from(
-            body.map(|b| b.to_string()).unwrap_or_default(),
-        )))
+        .body(http_body_util::Full::new(bytes::Bytes::from(body)))
         .unwrap();
     let resp = sender.send_request(req).await.unwrap();
     use http_body_util::BodyExt;
@@ -5422,4 +5430,39 @@ async fn test_routed_list_v4_filter_crosses_the_hub_to_a_leaf_mailbox() {
     })
     .await;
     routed_list_is_bounded(&trio, &trio.leaf, &trio.leaf_node, ROUTE_LEAF_SESSION).await;
+}
+
+/// A leaf that answers a routed `list` with something that is not a listing reads `error`
+/// through the hub, as a direct or routed node does, not `unreachable` after a timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_routed_list_leaf_answer_that_is_not_a_listing_reads_error() {
+    let trio = routed_trio(TrioGrants {
+        origin_route_allow: LISTING,
+        leaf_route_allow: LISTING,
+        ..TRIO
+    })
+    .await;
+    trio.pull.abort();
+    let asked = spawn_list(&trio.origin, &trio.leaf_node);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let item = leaf_to_hub(&trio, "GET", "/fed/v2/inbox?wait=3&routed_list=1", None).await;
+    assert_eq!(item["kind"], "list", "{item}");
+    let query = item["query"].as_str().unwrap();
+    let posted = leaf_to_hub_raw(
+        &trio,
+        "POST",
+        &format!("/fed/v2/list/{query}"),
+        "not a listing".to_string(),
+    )
+    .await;
+    assert_ne!(posted["status"], "ok", "{posted}");
+    let listed = asked.await.unwrap();
+    let status = node_status(&listed, &trio.leaf_node);
+    assert_eq!(status["status"], "error", "{listed}");
+    assert!(
+        status["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("unreadable list")),
+        "{listed}"
+    );
 }

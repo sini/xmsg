@@ -372,10 +372,12 @@ pub async fn locate(state: &AppState, query: &Query) -> Result<Located, AppError
             _ => Vec::new(),
         };
         let mut requests = tokio::task::JoinSet::new();
+        // A peer answers only the entry asked for, so a large peer still answers whole.
+        let name = address.or(query.label.as_deref()).map(str::to_string);
         for key in peers {
-            let fs = fs.clone();
+            let (fs, name) = (fs.clone(), name.clone());
             requests.spawn(async move {
-                let result = crate::fed::list_peer_read_only(&fs, &key).await;
+                let result = crate::fed::list_peer_read_only(&fs, &key, name.as_deref()).await;
                 (key, result)
             });
         }

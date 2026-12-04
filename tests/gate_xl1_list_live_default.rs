@@ -21,6 +21,9 @@
 //!   live-only for a default `list`, cut and `truncated` for an inactive one, and a bare
 //!   name resolves on it. A v3-only peer still lists, an answer over the read cap reads
 //!   `error`, and a peer that cannot be dialled reads `unreachable`.
+//! - 7: An answer that breaks off mid-body reads `unreachable`, one that is not a listing
+//!   reads `error`, and a peer that cut its answer leaves tag coverage incomplete.
+//! - 8: Locating the oldest parked instance on a peer with a large history finds it.
 
 mod agy_env;
 mod short_sock;
@@ -1008,7 +1011,171 @@ async fn test_oracle_6c_bare_name_resolves_on_a_peer_with_large_history() {
     // resolution asks the peer for that ID alone.
     let oldest = format!("{:08x}-0000-4000-8000-{:012x}", PARKED - 1, PARKED - 1);
     let (st, sent) = a.http_send(&oldest, "hello").await;
-    assert_eq!(st, 202, "bare ID of a parked instance deep in a peer's history: {sent}");
+    assert_eq!(
+        st, 202,
+        "bare ID of a parked instance deep in a peer's history: {sent}"
+    );
     assert_eq!(sent["address"], format!("{oldest}@eve.b"), "{sent}");
     assert_eq!(sent["outcome"], "queued", "{sent}");
+}
+
+/// A peer that answers `200` with `content-length: 50000`, sends 20 bytes and hangs up.
+async fn stub_cut_peer(creds: &Creds, client_pin: &str) -> u16 {
+    let mut peers = HashMap::new();
+    peers.insert(
+        "client".to_string(),
+        PeerConfig {
+            name: "client".to_string(),
+            address: "127.0.0.1:1".to_string(),
+            pin: Some(normalize_pin(client_pin)),
+            allow: vec!["list".to_string()],
+            ..Default::default()
+        },
+    );
+    let acceptor = xmsg::fed::make_tls_acceptor(
+        &[rustls::pki_types::CertificateDer::from(
+            creds.cert_der.clone(),
+        )],
+        &creds.key_der,
+        Arc::new(PeersMap::new(peers)),
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if tls.read(&mut byte).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    head.push(byte[0]);
+                }
+                let _ = tls
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 50000\r\n\r\n{\"v\":3,\"entries\":[",
+                    )
+                    .await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+    port
+}
+
+/// `GET path` on a node's unix HTTP socket (where `/v1/locate` is served).
+async fn unix_get(sock: &Path, path: &str) -> (u16, Value) {
+    let mut stream = UnixStream::connect(sock).await.unwrap();
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nhost: xmsg\r\nconnection: close\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).await.unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+// =============================================================================
+// Oracle 7: what a peer's answer says about the peer.
+// - 7a: an answer that breaks off mid-body is a transport failure: `unreachable`.
+// - 7b: an answer that is not a listing: `error`.
+// - 7c: a peer that cut its answer leaves tag coverage incomplete.
+// =============================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_oracle_7_broken_garbled_and_cut_answers() {
+    let ca = Ca::new();
+    let ca_a = ca.issue(URI_A);
+    let pa = prepare(&ca);
+    let (uri_cut, uri_garbled, uri_tagged) = (
+        "spiffe://xl1.test/host/cut/user/eve",
+        "spiffe://xl1.test/host/garbled/user/eve",
+        "spiffe://xl1.test/host/tagged/user/eve",
+    );
+    let cut_port = stub_cut_peer(&ca.issue(uri_cut), &ca_a.pin).await;
+    let garbled_port =
+        stub_older_peer(&ca.issue(uri_garbled), &ca_a.pin, json!("not a listing")).await;
+    let tagged = json!({ "v": 4, "truncated": true, "entries": [
+        { "id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc", "kind": "instance", "status": "live",
+          "user": "eve", "registered_at": 1, "tags": ["t"] }
+    ]});
+    let tagged_port = stub_older_peer(&ca.issue(uri_tagged), &ca_a.pin, tagged).await;
+    let peers_a = json!({
+        "eve.cut": ca_entry(cut_port, &pa.ca_file(), uri_cut, &["list"]),
+        "eve.garbled": ca_entry(garbled_port, &pa.ca_file(), uri_garbled, &["list"]),
+        "eve.tagged": ca_entry(tagged_port, &pa.ca_file(), uri_tagged, &["list"]),
+    });
+    let a = start_node(pa, &ca_a, peers_a).await;
+    let node = |res: &Value, name: &str| {
+        res["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["node"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no node {name}: {res}"))
+    };
+
+    let (st, listed) = a.http_get("/v1/recipients").await;
+    assert_eq!(st, 200, "{listed}");
+    assert_eq!(
+        node(&listed, "eve.cut")["status"],
+        "unreachable",
+        "{listed}"
+    );
+    let garbled = node(&listed, "eve.garbled");
+    assert_eq!(garbled["status"], "error", "{listed}");
+    assert!(
+        garbled["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("unreadable list"),
+        "{listed}"
+    );
+
+    let (st, by_tag) = a.http_get("/v1/recipients?node=eve.tagged&tag=t").await;
+    assert_eq!(st, 200, "{by_tag}");
+    assert_eq!(
+        node(&by_tag, "eve.tagged")["detail"],
+        "truncated",
+        "{by_tag}"
+    );
+    assert_eq!(by_tag["truncated"], true, "{by_tag}");
+    assert_eq!(by_tag["coverage"]["complete"], false, "{by_tag}");
+}
+
+// =============================================================================
+// Oracle 8: locating an instance on a peer with a large history asks for that instance
+// alone, so the oldest parked instance is found, not reported absent.
+// =============================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_oracle_8_locate_on_a_peer_with_large_history() {
+    let ca = Ca::new();
+    let pa = prepare(&ca);
+    let (b, _s_live, _in_live) = large_history_peer(&ca).await;
+    let peers_a = json!({
+        "eve.b": ca_entry(b.fed_port, &pa.ca_file(), URI_B, &["send", "reply", "list"]),
+    });
+    let a = start_node(pa, &ca.issue(URI_A), peers_a).await;
+    for i in [0, PARKED - 1] {
+        let id = format!("{i:08x}-0000-4000-8000-{i:012x}");
+        let (st, located) = unix_get(&a.http_sock, &format!("/v1/locate?address={id}@eve.b")).await;
+        assert_eq!(st, 200, "{located}");
+        assert_eq!(located["nodes"][0]["status"], "ok", "{located}");
+        let found = located["locators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l.to_string().contains(&id));
+        assert!(found, "parked instance {i} must be located: {located}");
+    }
 }
