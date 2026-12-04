@@ -836,3 +836,196 @@ fn a_bumped_control_revision_is_adopted_and_admits_under_owner_trust() {
     let resolved: serde_json::Value = serde_json::from_str(&resolved).unwrap();
     assert_eq!(resolved["workspace"]["base_revision"], "d".repeat(40));
 }
+
+fn stored_control(c: &RuntimeConfig) -> (i64, String, i64) {
+    let db = rusqlite::Connection::open(
+        crate::unix::private_parent(&c.paths.journal, xmsg::client::current_uid()).unwrap(),
+    )
+    .unwrap();
+    db.query_row(
+        "SELECT revision,body,(SELECT COUNT(*) FROM audit) FROM configuration",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .unwrap()
+}
+
+/// Sends one dispatch to a running serve's lifecycle socket and returns its authorization.
+fn dispatch_through_socket(c: &RuntimeConfig, id: &str) -> serde_json::Value {
+    use std::io::{BufRead, Write};
+    let mut stream = std::os::unix::net::UnixStream::connect(&c.paths.lifecycle_socket).unwrap();
+    let mut body = serde_json::to_vec(&LifecycleCall {
+        request: ControlRequest::dispatch(id.into(), "brief".into()),
+        caller_context: None,
+    })
+    .unwrap();
+    body.push(b'\n');
+    stream.write_all(&body).unwrap();
+    let mut reply = String::new();
+    std::io::BufReader::new(stream)
+        .read_line(&mut reply)
+        .unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    reply["result"]["receipt"]["authorization"].clone()
+}
+
+// A second serve is refused as already running before it can touch the running serve's journal.
+#[test]
+fn a_refused_second_serve_leaves_the_running_journal_and_admission_unchanged() {
+    let f = base();
+    let mut c = serve_configuration(&f);
+    c.paths.journal = c.paths.journal.with_file_name("contender-journal");
+    let (stop, first) = spawn_serve(&c);
+    await_serving(&c, &first);
+    let allowed_at_1 = serde_json::json!({"state": "allowed", "policy_revision": "1"});
+    assert_eq!(dispatch_through_socket(&c, "first"), allowed_at_1);
+    let before = stored_control(&c);
+    let mut contender = c.clone();
+    contender.control.revision = 2;
+    contender.control.defaults[0]
+        .resolved
+        .workspace
+        .base_revision = "d".repeat(40);
+    contender.workspaces[0].base_revision = "d".repeat(40);
+    let (contender_stop, second) = spawn_serve(&contender);
+    assert_eq!(
+        refused(contender_stop, second),
+        Err(ErrorCode::AlreadyRunning)
+    );
+    assert_eq!(
+        stored_control(&c),
+        before,
+        "a refused serve changed the running journal"
+    );
+    assert_eq!(dispatch_through_socket(&c, "second"), allowed_at_1);
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(first.join().unwrap(), Ok(()));
+    // Positive control: once the running serve is gone, a normal restart serves.
+    let (stop, restarted) = spawn_serve(&c);
+    await_serving(&c, &restarted);
+    assert_eq!(dispatch_through_socket(&c, "third"), allowed_at_1);
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(restarted.join().unwrap(), Ok(()));
+    let after = stored_control(&c);
+    assert_eq!((after.0, after.1), (before.0, before.1));
+}
+
+fn revoke_safe_profile(service: &ControlService, expected_revision: u64) {
+    service
+        .admin(
+            peer(),
+            OWNER_PROOF,
+            AdminCommand::RevokeProfile {
+                request_id: format!("revoke-{expected_revision}"),
+                expected_revision,
+                profile_id: "safe".into(),
+            },
+            NOW,
+        )
+        .unwrap();
+}
+
+// Adopting a higher revision never silently undoes a runtime profile revocation.
+#[test]
+fn adoption_refuses_to_re_enable_a_revoked_profile_unless_the_file_reissues_it() {
+    let f = base();
+    let mut c = configuration(&f, true);
+    let first = service(&c);
+    revoke_safe_profile(&first, 1);
+    assert_eq!(dispatch(&first, "revoked"), denied("profile_denied"));
+    drop(first);
+    // The file bumped without carrying the revocation is refused, and the journal is unchanged.
+    let before = stored_control(&c);
+    c.control.revision = 3;
+    assert!(matches!(
+        open_owner_trust(&c),
+        Err(ErrorCode::InvalidConfiguration)
+    ));
+    assert_eq!(stored_control(&c), before);
+    let stored: serde_json::Value = serde_json::from_str(&before.1).unwrap();
+    let message = crate::journal::control_conflict(2, &stored, &c.control)
+        .unwrap()
+        .unwrap();
+    assert!(message.contains("profile safe is revoked"), "{message}");
+    assert!(message.contains("enabled: false"), "{message}");
+    assert!(
+        message.contains("bump that profile's revision"),
+        "{message}"
+    );
+    // Carrying the revocation adopts and stays revoked.
+    c.control.profiles[0].enabled = false;
+    let carried = service(&c);
+    assert_eq!(stored_control(&c).0, 3);
+    assert_eq!(dispatch(&carried, "carried"), denied("profile_denied"));
+    drop(carried);
+    // Re-issuing the profile at a new profile revision re-enables it deliberately, audited.
+    let audits = stored_control(&c).2;
+    c.control.revision = 4;
+    c.control.profiles[0].enabled = true;
+    c.control.profiles[0].revision = "2".into();
+    let reissued = service(&c);
+    let after = stored_control(&c);
+    assert_eq!(after.0, 4);
+    assert_eq!(after.2, audits + 1);
+    assert_eq!(
+        dispatch(&reissued, "reissued"),
+        Authorization::Allowed {
+            policy_revision: "4".into()
+        }
+    );
+}
+
+// A stored copy written before a defaulted field existed reads equal to the same file.
+#[test]
+fn a_stored_control_missing_a_defaulted_field_is_not_a_change() {
+    let f = base();
+    let mut c = configuration(&f, true);
+    c.control.defaults[0].lifecycle_verbs = vec![];
+    drop(service(&c));
+    let journal =
+        crate::unix::private_parent(&c.paths.journal, xmsg::client::current_uid()).unwrap();
+    let db = rusqlite::Connection::open(&journal).unwrap();
+    let body: String = db
+        .query_row("SELECT body FROM configuration", [], |r| r.get(0))
+        .unwrap();
+    let mut older: serde_json::Value = serde_json::from_str(&body).unwrap();
+    older["defaults"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("lifecycle_verbs")
+        .unwrap();
+    db.execute(
+        "UPDATE configuration SET body=?1",
+        [serde_json::to_string(&older).unwrap()],
+    )
+    .unwrap();
+    drop(db);
+    drop(open_owner_trust(&c).unwrap());
+}
+
+// The recorded detail is capped at 256 bytes, cut back to a character boundary.
+#[test]
+fn a_pre_launch_failure_detail_is_capped_on_a_character_boundary() {
+    let f = base();
+    let c = configuration(&f, true);
+    let service = service(&c);
+    assert!(matches!(
+        dispatch(&service, "capped"),
+        Authorization::Allowed { .. }
+    ));
+    let long = format!("a{}", "\u{e9}".repeat(400));
+    let mut journal = service.journal.lock().unwrap();
+    journal
+        .fail_before_launch(1, ErrorCode::InvalidConfiguration, Some(&long), NOW)
+        .unwrap();
+    let detail: String = journal
+        .db
+        .query_row(
+            "SELECT detail FROM pre_launch_failures WHERE admission_id=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(detail.len(), 255);
+    assert_eq!(detail, format!("a{}", "\u{e9}".repeat(127)));
+}

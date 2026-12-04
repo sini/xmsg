@@ -1025,15 +1025,35 @@ pub(crate) fn control_conflict(
     stored: &serde_json::Value,
     file: &OwnerConfig,
 ) -> Result<Option<String>, ErrorCode> {
+    // Read the stored copy through the current type, so a field added with a default since it was
+    // written does not count as a change.
+    let stored_config: OwnerConfig = serde_json::from_value(stored.clone()).map_err(storage)?;
+    let stored = serde_json::to_value(&stored_config).map_err(storage)?;
     let file_value = serde_json::to_value(file).map_err(storage)?;
     if file.revision < stored_revision {
         return Ok(Some(format!(
-            "control revision {} in the configuration file is older than the journal's control revision {stored_revision}; refusing to roll the journal back. Set control.revision to {} or higher to adopt the file's control",
+            "control revision {} in the configuration file is older than the journal's control revision {stored_revision}; refusing to roll the journal back. Carry any runtime admin change (such as a revoked profile, enabled: false) into the file, then set control.revision to {} or higher to adopt it",
             file.revision,
             stored_revision + 1
         )));
     }
-    if file.revision > stored_revision || &file_value == stored {
+    if file.revision > stored_revision {
+        // Adoption never re-enables a profile revoked in the journal unless the file re-issues it.
+        for revoked in stored_config.profiles.iter().filter(|p| !p.enabled) {
+            if file
+                .profiles
+                .iter()
+                .any(|p| p.id == revoked.id && p.enabled && p.revision == revoked.revision)
+            {
+                return Ok(Some(format!(
+                    "profile {} is revoked in the journal but enabled in the configuration file at the same profile revision {}; set enabled: false for it in the file to keep it revoked, or bump that profile's revision to re-enable it deliberately",
+                    revoked.id, revoked.revision
+                )));
+            }
+        }
+        return Ok(None);
+    }
+    if file_value == stored {
         return Ok(None);
     }
     let changed: Vec<&str> = file_value

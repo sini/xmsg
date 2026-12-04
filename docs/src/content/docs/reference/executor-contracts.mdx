@@ -83,15 +83,23 @@ The journal keeps its own copy of `control`, and admission reads that copy. When
 | no journal copy yet | the file's `control` is stored |
 | equal, same content | `serve` starts |
 | equal, different content | `serve` refuses to start, naming the changed fields (for example `changed: defaults`) and the fix: bump `control.revision`, or apply the change with the `ReplacePolicy` admin command |
-| higher | the file's `control` replaces the journal's copy at start, audited as `policy_changed` by `owner-config`; admission then reports the new `policy_revision` |
+| higher | the file's `control` replaces the journal's copy at start, audited as `policy_changed` by `owner-config`; admission then reports the new `policy_revision`. It refuses instead if it would re-enable a revoked profile (below) |
 | lower | `serve` refuses to start rather than roll the journal back |
 
-An owner admin command that raises the journal's revision (`ReplacePolicy`,
-`owner-disable`, a profile revocation) therefore needs the file raised above it
-before the next start. Adoption takes the file's `control` as written, so carry the
-admin change into the file first: a profile revoked in the journal but still enabled
-in the file is enabled again. The `owner-disable` fence itself is kept apart from
-`control` and survives adoption. Under [owner trust](#owner-trust) the derived records follow
+A runtime admin command (`ReplacePolicy`, `owner-disable`, a profile revocation)
+raises the journal's revision, so the next `serve` start refuses until the owner's
+configuration file carries the change at a higher revision. Adoption takes the
+file's `control` as written, with one exception: a profile revoked in the journal
+(`enabled: false`) that the file still enables at the same profile `revision`
+refuses to start, naming the profile. Keep it revoked with `enabled: false` in the
+file, or bump that profile's `revision` to re-enable it deliberately. The
+`owner-disable` fence is kept apart from `control` and survives adoption. The
+stored copy is read through the current configuration type before it is compared,
+so a field added with a default in a later release does not count as a change.
+`serve` claims its sockets before it opens the journal, so a second `serve` that is
+refused leaves the running serve's journal untouched.
+
+Under [owner trust](#owner-trust) the derived records follow
 the adopted revision, so a bump is the way to deploy a changed `control`.
 
 The launch-settings digest is not proof of the native tool/hook/account settings.

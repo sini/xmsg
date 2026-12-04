@@ -181,7 +181,7 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> Result<(), ErrorCod
     }
 }
 
-struct Listener {
+pub(crate) struct Listener {
     socket: std::os::unix::net::UnixListener,
     file: PathBuf,
     identity: (u64, u64),
@@ -246,6 +246,20 @@ pub(crate) fn open_service(configuration: &RuntimeConfig) -> Result<ControlServi
     .with_runtime_configuration(configuration.clone())
 }
 
+/// Claims the sockets before opening the journal, so a refused second serve cannot migrate,
+/// reconcile or adopt control in the running serve's journal.
+pub(crate) fn start(
+    configuration: &RuntimeConfig,
+) -> Result<([Listener; 3], ControlService), ErrorCode> {
+    let listeners = [
+        Listener::bind(&configuration.paths.lifecycle_socket)?,
+        Listener::bind(&configuration.paths.owner_socket)?,
+        Listener::bind(&configuration.paths.human_socket)?,
+    ];
+    let service = open_service(configuration)?;
+    Ok((listeners, service))
+}
+
 static TERMINATE: AtomicBool = AtomicBool::new(false);
 extern "C" fn terminate(_: libc::c_int) {
     TERMINATE.store(true, Ordering::Release);
@@ -266,12 +280,7 @@ pub(crate) fn serve_until(
     configuration: RuntimeConfig,
     stop: &'static AtomicBool,
 ) -> Result<(), ErrorCode> {
-    let service = open_service(&configuration)?;
-    let listeners = [
-        Listener::bind(&configuration.paths.lifecycle_socket)?,
-        Listener::bind(&configuration.paths.owner_socket)?,
-        Listener::bind(&configuration.paths.human_socket)?,
-    ];
+    let (listeners, service) = start(&configuration)?;
     // Settle launches a previous serve left in flight before any new one starts.
     crate::supervisor::reconcile_on_start(
         &configuration.paths.runtime_root,
