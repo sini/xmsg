@@ -90,6 +90,9 @@ The meanings are precise:
 
 Dispatch keeps harness and model separate. Its descriptor names an executor,
 workspace identity and immutable base, environment/profile and resource budget.
+The base defaults to the configured one; a dispatch may name another full
+commit ID, which must exist in the configured repository
+([reference](/reference/executor-contracts/#per-dispatch-base-revision)).
 The shape allows a foreign executor later, but v1 resolves locally and must
 report unsupported placement rather than switch host or harness.
 
@@ -130,6 +133,11 @@ waiting, from the journal alone:
   spent and the lane needs a deliberate replacement.
 - `working`, `ended` and `unknown`: a turn is running, the execution is over,
   or there is no evidence either way (a cancelled turn, for example).
+
+A started process is not yet a teammate you can message. `status` reports
+`ready: true` only once the execution is running and the teammate has
+registered on the bus, and `address` is the bus address to send to
+([readiness](/reference/executor-contracts/#status-readiness)).
 
 `awaiting_answer` and `scheduled_wake` are always listed as `not_supported`:
 no executor adapter can tell a question from a finished turn, and the executor

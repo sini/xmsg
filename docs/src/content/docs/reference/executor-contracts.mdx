@@ -224,6 +224,25 @@ root. Identity, HEAD and worktree inventory are revalidated before execution;
 preparation does not copy dirty work or harness auth files. Dirty or unowned
 workspaces are preserved on cleanup.
 
+### Per-dispatch base revision
+
+The configured workspace's `base_revision` is the default. A `dispatch` may name
+its own in `args.requested.base_revision`: a full 40- or 64-character lowercase
+hex commit ID, never a branch or abbreviation. The executor checks at admission
+that it is a commit in the configured repository, and checks again at launch, as
+it does for the configured base. A commit it cannot find is refused with
+`invalid_configuration` and admits nothing. The workspace is created at that
+commit, and the journal records it as the dispatch's base, which `result`
+reports as `base_revision`. The repository, approved root and destination stay
+the configured ones; an adapter qualification record binds the configured
+base, not the requested one. The base is part of the request, so the same
+`request_id` with a different base is a changed input and conflicts.
+
+```json
+{"version":1,"request_id":"lane-7","verb":"dispatch","target":null,
+ "args":{"brief":"…","requested":{"base_revision":"<40-hex commit>"}},"deadline":null}
+```
+
 ### Runtime socket location
 
 The owner configuration's `paths.runtime_root` selects the short private parent
@@ -282,6 +301,24 @@ A `status` reply's `StatusReport` carries `attention`, derived from the journal:
 
 `turn_ended` is not a verified completed task, and no attention state is ever
 derived from message text.
+
+### Status readiness
+
+A `StatusReport` also carries `ready` and `address`. With `bus` configured, the
+supervisor registers the teammate as an ordinary service named
+`team_<id>`, then journals the address the daemon assigned. `address` is that
+journaled address, or `null` until registration. `ready` is `true` only while
+the execution is `running` and its address is journaled: a started process
+alone is not ready, nor is an execution that has stopped or become `unknown`.
+Without `bus` no address is ever recorded, so `ready` stays `false`. A
+supervisor that is running before its first turn reports state `working`.
+
+| Moment | `state` | `ready` | `address` |
+|---|---|---|---|
+| Admitted, launching | `starting` | `false` | `null` |
+| Running, not yet registered on the bus | `working` | `false` | `null` |
+| Running and registered | `working` (or the turn's state) | `true` | `team_…` address |
+| Stopped | `stopped` | `false` | the recorded address |
 
 ## Managed content tools
 

@@ -177,9 +177,24 @@ fn workspace_and_budget_are_typed_without_preparing_or_resolving_them() {
     let mut bad = req.clone();
     bad["args"]["requested"]["workspace"]["base_revision"] = json!("main");
     assert!(serde_json::from_value::<ControlRequest>(bad).is_err());
-    let mut bad = req;
+    let mut bad = req.clone();
     bad["args"]["requested"]["budget"]["worker_slots"] = json!(0);
     assert!(serde_json::from_value::<ControlRequest>(bad).is_err());
+    for (base, accepted) in [
+        ("c".repeat(40), true),
+        ("c".repeat(64), true),
+        ("C".repeat(40), false),
+        ("c".repeat(39), false),
+        ("main".into(), false),
+    ] {
+        let mut based = req.clone();
+        based["args"]["requested"]["base_revision"] = json!(base);
+        assert_eq!(
+            serde_json::from_value::<ControlRequest>(based).is_ok(),
+            accepted,
+            "base_revision {base}"
+        );
+    }
 }
 #[test]
 fn strict_steer_and_interrupt_require_generation_and_turn() {
@@ -570,8 +585,12 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
             refused_permissions: 0,
             last_refused_permission: None,
         },
+        ready: true,
+        address: Some("team_a@node".into()),
     };
     let value = serde_json::to_value(status).unwrap();
+    assert_eq!(value["ready"], true);
+    assert_eq!(value["address"], "team_a@node");
     assert_eq!(value["state"], "background");
     assert_eq!(value["source"], "native_frame");
     assert_eq!(value["observed_at"], 100);

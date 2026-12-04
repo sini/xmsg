@@ -442,6 +442,16 @@ enum AcpScenario {
     ExpiredPermission,
     AutoCancelledPermission,
     UnrecordedRefusal,
+    Readiness,
+    ExplicitBase,
+}
+#[test]
+fn a_launched_teammate_is_ready_only_once_running_and_registered_on_the_bus() {
+    real_acp_fixture(AcpScenario::Readiness);
+}
+#[test]
+fn a_dispatch_with_its_own_base_revision_builds_its_workspace_at_that_commit() {
+    real_acp_fixture(AcpScenario::ExplicitBase);
 }
 #[test]
 fn unsupported_native_request_gets_bounded_failure_without_human_or_terminal_execution() {
@@ -470,6 +480,23 @@ fn short_journal_writer_preserves_owned_runtime_and_reconnect() {
 #[test]
 fn held_journal_writer_has_bounded_unknown_without_native_replay() {
     real_acp_fixture(AcpScenario::WriterHeld);
+}
+/// The daemon's default node name, `<user>.<short host>`, as the bus reports it.
+fn local_node_name() -> String {
+    let mut host = [0u8; 256];
+    assert_eq!(
+        unsafe { libc::gethostname(host.as_mut_ptr().cast(), host.len()) },
+        0
+    );
+    let host = std::ffi::CStr::from_bytes_until_nul(&host).unwrap();
+    let entry = unsafe { libc::getpwuid(libc::getuid()) };
+    assert!(!entry.is_null());
+    let user = unsafe { std::ffi::CStr::from_ptr((*entry).pw_name) };
+    format!(
+        "{}.{}",
+        user.to_str().unwrap(),
+        host.to_str().unwrap().split('.').next().unwrap()
+    )
 }
 fn acp_lease_state(root: &Path, identity: &ExecutionIdentity) -> String {
     let lease = root
@@ -554,7 +581,12 @@ fn real_acp_fixture(scenario: AcpScenario) {
     let expired_permission = matches!(scenario, AcpScenario::ExpiredPermission);
     let auto_cancelled = matches!(scenario, AcpScenario::AutoCancelledPermission);
     let unrecorded_refusal = matches!(scenario, AcpScenario::UnrecordedRefusal);
-    let stop_scenario = matches!(scenario, AcpScenario::Stop);
+    let readiness = matches!(scenario, AcpScenario::Readiness);
+    let explicit_base = matches!(scenario, AcpScenario::ExplicitBase);
+    let stop_scenario = matches!(
+        scenario,
+        AcpScenario::Stop | AcpScenario::Readiness | AcpScenario::ExplicitBase
+    );
     use crate::runtime_config::{
         PinnedExecutable, ProgramConfig, RuntimeConfig, ServicePaths, WorkspaceConfig,
     };
@@ -740,6 +772,17 @@ fn real_acp_fixture(scenario: AcpScenario) {
                 },
             });
         }
+    }
+    let bus_dir = root.join("bus");
+    if readiness {
+        fs::create_dir(&bus_dir).unwrap();
+        fs::set_permissions(&bus_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        configuration.bus = Some(crate::content::BusConfig {
+            node: local_node_name(),
+            register_socket: bus_dir.join("register.sock"),
+            agent_socket: bus_dir.join("agent.sock"),
+            auto_input: false,
+        });
     }
     for index in 0..configuration.control.defaults.len() {
         let digest = configuration
@@ -928,9 +971,137 @@ fn real_acp_fixture(scenario: AcpScenario) {
             team_id: "team-a".into(),
         });
     }
-    service.lifecycle(peer(), good, now).unwrap();
+    let with_base = |request: &ControlRequest, base: &str| {
+        let mut request = request.clone();
+        let Action::Dispatch(args) = &mut request.action else {
+            unreachable!()
+        };
+        args.requested.base_revision = Some(base.into());
+        request
+    };
+    let configured_base = configuration.workspaces[0].base_revision.clone();
+    let explicit = explicit_base.then(|| {
+        let repo = root.join("repo");
+        fs::write(repo.join("tracked.txt"), b"explicit\n").unwrap();
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@invalid",
+                "commit",
+                "-qam",
+                "explicit",
+            ],
+        );
+        let base = git(&repo, &["rev-parse", "HEAD"]);
+        assert_ne!(base, configured_base);
+        let unknown = with_base(
+            &ControlRequest::dispatch("unknown-base".into(), "never launched".into()),
+            &"e".repeat(40),
+        );
+        let refused = service.lifecycle(peer(), unknown, now).unwrap();
+        assert_eq!(
+            refused.receipt.authorization,
+            crate::protocol::Authorization::Denied {
+                code: ErrorCode::InvalidConfiguration.to_string()
+            },
+            "a base that is not a commit in the configured repository was admitted"
+        );
+        good = with_base(&good, &base);
+        base
+    });
+    let admitted = service.lifecycle(peer(), good.clone(), now).unwrap();
+    assert!(
+        matches!(
+            admitted.receipt.authorization,
+            crate::protocol::Authorization::Allowed { .. }
+        ),
+        "dispatch refused: {:?}",
+        admitted.receipt.authorization
+    );
+    if explicit_base {
+        assert!(
+            matches!(
+                service.lifecycle(peer(), with_base(&good, &configured_base), now),
+                Err(ErrorCode::RequestConflict)
+            ),
+            "the same request_id with a different base was not refused"
+        );
+    }
+    let session_report = |service: &ControlService| {
+        crate::execution::journal_reports(
+            &service.journal.lock().unwrap().db,
+            &Target::Session {
+                session_id: "session-1".into(),
+            },
+            now,
+        )
+        .unwrap()
+    };
+    let _bus_daemon = readiness.then(|| {
+        let starting = session_report(&service).0;
+        assert_eq!(starting.state, crate::protocol::SessionState::Starting);
+        assert!(!starting.ready && starting.address.is_none());
+        let lease = service
+            .journal
+            .lock()
+            .unwrap()
+            .reserve_launch(1, now)
+            .unwrap();
+        let name =
+            crate::membership::ProxyBinding::new("session-1".into(), 1, lease.service_id, 1024)
+                .unwrap()
+                .service_name();
+        let sessions = root.join("bus-sessions");
+        fs::create_dir(&sessions).unwrap();
+        fs::set_permissions(&sessions, fs::Permissions::from_mode(0o700)).unwrap();
+        let bus = configuration.bus.as_ref().unwrap();
+        let mut daemon = FixtureDaemon::new(
+            Command::new(fixture_daemon_binary())
+                .env_clear()
+                .env("HOME", root)
+                .env("XDG_RUNTIME_DIR", &bus_dir)
+                .args(["serve", "--db-path"])
+                .arg(root.join("bus.db"))
+                .arg("--sessions-dir")
+                .arg(&sessions)
+                .arg("--http-sock")
+                .arg(bus_dir.join("http.sock"))
+                .arg("--register-sock")
+                .arg(&bus.register_socket)
+                .arg("--agent-sock")
+                .arg(&bus.agent_socket)
+                .arg("--svc-exe")
+                .arg(format!(
+                    "{name}={}",
+                    std::env::current_exe().unwrap().display()
+                ))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while UnixStream::connect(&bus.register_socket).is_err()
+            || UnixStream::connect(&bus.agent_socket).is_err()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "scratch daemon readiness bound"
+            );
+            assert!(
+                daemon.0.try_wait().unwrap().is_none(),
+                "scratch daemon exited"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        (daemon, name)
+    });
     let controller = SupervisorController::new(runtime.clone());
-    let started = if prelaunch_failure {
+    let started = if prelaunch_failure || explicit_base {
         crate::operator::dispatch_once_inner(&service, &configuration, runtime.fixture.clone())
             .map_err(SupervisorError::from)
             .map(|r| r.expect("valid second admission never progressed"))
@@ -1095,6 +1266,47 @@ fn real_acp_fixture(scenario: AcpScenario) {
     let mut reached = [0];
     prompt.read_exact(&mut reached).unwrap();
     assert_eq!(reached, [b'P']);
+    if let Some((_, name)) = &_bus_daemon {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            let status = session_report(&service).0;
+            if status.ready || std::time::Instant::now() >= deadline {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            status.ready,
+            "a running teammate never became ready: {status:?}"
+        );
+        assert!(
+            status
+                .address
+                .as_deref()
+                .is_some_and(|address| address.starts_with(name.as_str())),
+            "ready without the registered address of {name}: {status:?}"
+        );
+    }
+    if let Some(base) = &explicit {
+        let (destination, recorded): (String, String) = service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT json_extract(workspace,'$.destination'),json_extract(workspace,'$.base_revision') FROM executions WHERE session_id='session-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(&recorded, base);
+        assert_eq!(&git(Path::new(&destination), &["rev-parse", "HEAD"]), base);
+        assert_eq!(
+            session_report(&service).1.base_revision.as_ref(),
+            Some(base),
+            "the journal does not record the dispatch's own base"
+        );
+    }
     if stop_scenario {
         let target = Some(Target::Execution {
             session_id: started.identity.session_id.clone(),
@@ -1144,6 +1356,7 @@ fn real_acp_fixture(scenario: AcpScenario) {
             .status
             .unwrap();
         assert_eq!(status.state, crate::protocol::SessionState::Stopped);
+        assert!(!status.ready, "a stopped teammate still reads ready");
         service
             .lifecycle(
                 peer(),

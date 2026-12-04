@@ -168,9 +168,13 @@ impl RuntimeConfig {
             .find(|w| {
                 w.repo_id == resolved.workspace.repo_identity
                     && w.destination_selector == resolved.workspace.destination_selector
-                    && w.base_revision == resolved.workspace.base_revision
             })
             .ok_or(ErrorCode::InvalidConfiguration)?;
+        // A dispatch's own base is checked against the repository, not qualified: hash the configured one.
+        let requested = crate::protocol::WorkspaceSpec {
+            base_revision: workspace.base_revision.clone(),
+            ..resolved.workspace.clone()
+        };
         let bytes = serde_json::to_vec(&(
             &self.paths,
             &self.launch_environment,
@@ -181,11 +185,35 @@ impl RuntimeConfig {
             &resolved.model,
             &resolved.environment,
             &resolved.profile,
-            &resolved.workspace,
+            &requested,
             &resolved.budget,
         ))
         .map_err(invalid)?;
         Ok(hex::encode(Sha256::digest(bytes)))
+    }
+
+    /// A dispatch's own base must be a commit in the configured repository, checked as the launch will.
+    pub(crate) fn require_base(
+        &self,
+        requested: &crate::protocol::WorkspaceSpec,
+    ) -> Result<(), ErrorCode> {
+        let w = self
+            .workspaces
+            .iter()
+            .find(|w| {
+                w.repo_id == requested.repo_identity
+                    && w.destination_selector == requested.destination_selector
+            })
+            .ok_or(ErrorCode::InvalidConfiguration)?;
+        crate::workspace::OwnerWorkspaceBinding::new(
+            &w.repo_id,
+            &w.repository,
+            &w.approved_root,
+            &requested.base_revision,
+            &w.destination_selector,
+        )
+        .map(drop)
+        .map_err(|_| ErrorCode::InvalidConfiguration)
     }
 
     pub fn validate(&self) -> Result<(), ErrorCode> {

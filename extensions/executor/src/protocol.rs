@@ -162,6 +162,8 @@ pub struct DispatchOptions {
     #[serde(default)]
     pub required_capabilities: Vec<crate::capability::Capability>,
     pub budget: Option<ResourceBudget>,
+    /// A full commit in the configured repository; overrides the configured base for this dispatch.
+    pub base_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -345,6 +347,15 @@ impl ControlRequest {
                             return Err(ContractError::Invalid("context_digest"));
                         }
                     }
+                }
+                // Lowercase only: the launch compares it byte for byte with `git rev-parse` output.
+                if a.requested.base_revision.as_ref().is_some_and(|b| {
+                    !matches!(b.len(), 40 | 64)
+                        || !b
+                            .bytes()
+                            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                }) {
+                    return Err(ContractError::Invalid("base_revision"));
                 }
                 if let Some(b) = &a.requested.budget {
                     if b.worker_slots == 0
@@ -668,6 +679,9 @@ pub struct StatusReport {
     pub observed_at: i64,
     pub source: ObservationSource,
     pub attention: Attention,
+    /// True only while the supervisor runs and the teammate is registered on the bus at `address`.
+    pub ready: bool,
+    pub address: Option<String>,
 }
 
 /// Why a teammate is or is not waiting, derived from the journal only.

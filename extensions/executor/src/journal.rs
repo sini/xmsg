@@ -255,6 +255,11 @@ impl Journal {
                         clock,
                         runtime_disabled(&tx)?,
                     )?;
+                    if let Action::Dispatch(args) = &request.action {
+                        if args.requested.base_revision.is_some() {
+                            policy.configuration.require_base(&selected.workspace)?;
+                        }
+                    }
                     let context = caller
                         .as_ref()
                         .ok_or(ErrorCode::CallerScopeUnproven)?
@@ -1054,6 +1059,9 @@ pub(crate) fn admit_new(
         }
         if let Some(budget) = &args.requested.budget {
             resolved.budget = budget.clone();
+        }
+        if let Some(base) = &args.requested.base_revision {
+            resolved.workspace.base_revision = base.clone();
         }
         let live: i64 = tx
             .query_row(

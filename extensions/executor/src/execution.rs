@@ -61,7 +61,8 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
       CREATE TABLE IF NOT EXISTS execution_effects(admission_id INTEGER PRIMARY KEY,operation TEXT NOT NULL,identity TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS execution_content(session_id TEXT NOT NULL,generation INTEGER NOT NULL,message_id TEXT NOT NULL,record TEXT NOT NULL,bytes INTEGER NOT NULL,PRIMARY KEY(session_id,generation,message_id));
       CREATE TABLE IF NOT EXISTS execution_events(session_id TEXT NOT NULL,generation INTEGER NOT NULL,cursor INTEGER NOT NULL,event TEXT NOT NULL,PRIMARY KEY(session_id,generation,cursor));
-      CREATE TABLE IF NOT EXISTS pre_launch_failures(admission_id INTEGER PRIMARY KEY,code TEXT NOT NULL,observed_at INTEGER NOT NULL);").map_err(storage)
+      CREATE TABLE IF NOT EXISTS pre_launch_failures(admission_id INTEGER PRIMARY KEY,code TEXT NOT NULL,observed_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS bus_addresses(session_id TEXT NOT NULL,generation INTEGER NOT NULL,address TEXT NOT NULL,PRIMARY KEY(session_id,generation));").map_err(storage)
 }
 
 impl Journal {
@@ -160,6 +161,12 @@ pub(crate) fn journal_reports(
             "journal records a native request awaiting human review",
             "check current request eligibility before review",
         ),
+        "running" => (
+            SessionState::Working,
+            Outcome::Working,
+            "journal records a running supervisor",
+            "verify task outcome and artifacts",
+        ),
         "background" => (
             SessionState::Background,
             Outcome::Working,
@@ -186,6 +193,13 @@ pub(crate) fn journal_reports(
         ),
     };
     let attention = attention(db, session, generation, &state, now)?;
+    let (address, running): (Option<String>, bool) = db
+        .query_row(
+            "SELECT (SELECT address FROM bus_addresses WHERE session_id=?1 AND generation=?2),EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND state='running')",
+            params![session, integer(generation)?],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(storage)?;
     let resolved: Option<String> = db
         .query_row(
             "SELECT resolved FROM admissions WHERE session_id=?1 AND verb='\"dispatch\"'",
@@ -210,6 +224,8 @@ pub(crate) fn journal_reports(
             observed_at: now,
             source: ObservationSource::Journal,
             attention,
+            ready: running && address.is_some(),
+            address,
         },
         NormalizedResult {
             session_id: session.clone(),
@@ -257,7 +273,7 @@ fn attention(
                 _ => AttentionState::Unknown,
             }
         }
-        ("admitted" | "reserved" | "spawn_intent" | "foreground" | "working", _) => {
+        ("admitted" | "reserved" | "spawn_intent" | "running" | "foreground" | "working", _) => {
             AttentionState::Working
         }
         ("background", Some("max_tokens")) => AttentionState::ContextExhausted,
@@ -361,6 +377,8 @@ fn authorize(tx: &Transaction<'_>, record: &DispatchRecord, now: i64) -> Result<
     let mut permitted = current.resolved.clone();
     permitted.budget = record.resolved.budget.clone();
     permitted.required_capabilities = record.resolved.required_capabilities.clone();
+    // The dispatch's own base was checked against the repository at admission and is again at launch.
+    permitted.workspace.base_revision = record.resolved.workspace.base_revision.clone();
     if permitted != record.resolved
         || !current
             .resolved
@@ -623,6 +641,14 @@ impl Journal {
         )
         .map_err(storage)?;
         tx.commit().map_err(storage)
+    }
+    /// Records the bus address the teammate registered under; ignored for a superseded identity.
+    pub(crate) fn record_bus_address(
+        &mut self,
+        id: &ExecutionIdentity,
+        address: &str,
+    ) -> Result<(), ErrorCode> {
+        self.db.execute("INSERT OR IGNORE INTO bus_addresses SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?4)",params![id.session_id,integer(id.generation)?,address,serde_json::to_string(id).map_err(storage)?]).map(drop).map_err(journal::metadata_error)
     }
     pub(crate) fn mark_execution(
         &mut self,

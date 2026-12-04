@@ -380,7 +380,7 @@ pub(crate) fn dispatch_once_inner(
             &workspace.repo_id,
             &workspace.repository,
             &workspace.approved_root,
-            &workspace.base_revision,
+            &resolved.workspace.base_revision,
             &workspace.destination_selector,
         )
         .map_err(|_| ErrorCode::InvalidConfiguration)?;

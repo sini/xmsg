@@ -3944,6 +3944,57 @@ fn attention_status(f: &Fixture) -> crate::protocol::StatusReport {
     .unwrap()
     .0
 }
+#[test]
+fn a_running_supervisor_reads_working_and_is_ready_only_with_its_journaled_bus_address() {
+    let f = fixture();
+    let status = attention_status(&f);
+    assert_eq!(status.state, crate::protocol::SessionState::Working);
+    assert_eq!(
+        status.attention.state,
+        crate::protocol::AttentionState::Working
+    );
+    assert!(!status.ready && status.address.is_none());
+    let identity = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .execution("session-1", 1)
+        .unwrap()
+        .unwrap()
+        .identity;
+    let mut stale = identity.clone();
+    stale.launch_nonce = "superseded".into();
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .record_bus_address(&stale, "team_stale@node")
+        .unwrap();
+    assert!(
+        !attention_status(&f).ready,
+        "a superseded identity recorded an address"
+    );
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .record_bus_address(&identity, "team_a@node")
+        .unwrap();
+    let status = attention_status(&f);
+    assert!(status.ready);
+    assert_eq!(status.address.as_deref(), Some("team_a@node"));
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .mark_execution(&identity, true)
+        .unwrap();
+    assert!(
+        !attention_status(&f).ready,
+        "a stopped execution still reads ready"
+    );
+}
 /// Finishes the queued prompt with `stop` as its ACP stopReason, through the journal.
 fn finish_queued_with(f: &mut Fixture, stop: &str) {
     let id = queue(f);
