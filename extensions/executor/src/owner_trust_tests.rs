@@ -843,7 +843,7 @@ fn stored_control(c: &RuntimeConfig) -> (i64, String, i64) {
     )
     .unwrap();
     db.query_row(
-        "SELECT revision,body,(SELECT COUNT(*) FROM audit) FROM configuration",
+        "SELECT revision,body,(SELECT COUNT(*) FROM audit WHERE principal='owner-config') FROM configuration",
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )
