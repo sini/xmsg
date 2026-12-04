@@ -23,6 +23,7 @@
           src = package.src;
           strictDeps = true;
           CARGO_PROFILE = "dev";
+          FONTCONFIG_FILE = import ./_browser-fonts.nix pkgs;
           cargoArtifacts = inputs.self.checks.${system}.tests.cargoArtifacts;
           cargoExtraArgs = "--locked --test gate_dtxj_collector";
           nativeBuildInputs = [
