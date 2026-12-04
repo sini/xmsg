@@ -234,6 +234,9 @@ pub enum PreLaunchFailure {
         admission_id: i64,
         code: ErrorCode,
         submission: PreLaunchSubmission,
+        /// The failure reason, a fixed error text bounded in length; absent when none was recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
 }
 

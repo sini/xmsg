@@ -810,12 +810,19 @@ pub(crate) fn dispatch_once_inner(
     let Some((id, raw, record_raw)) = selected? else {
         return Ok(None);
     };
-    let result = (|| {
+    // The error carries a bounded reason for the journal; the reply keeps only the code.
+    let result = (|| -> Result<_, (ErrorCode, String)> {
+        let unreadable = || {
+            (
+                ErrorCode::Storage,
+                "admission record is unreadable".to_owned(),
+            )
+        };
         let mut resolved = serde_json::from_str::<crate::capability::ResolvedDispatch>(&raw)
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(|_| unreadable())?;
         if let Some(rec_raw) = record_raw {
             let rec = serde_json::from_str::<crate::protocol::ReplacementRecord>(&rec_raw)
-                .map_err(|_| ErrorCode::Storage)?;
+                .map_err(|_| unreadable())?;
             resolved.workspace.base_revision = rec.result_revision;
         }
         let workspace = configuration
@@ -825,7 +832,12 @@ pub(crate) fn dispatch_once_inner(
                 w.repo_id == resolved.workspace.repo_identity
                     && w.destination_selector == resolved.workspace.destination_selector
             })
-            .ok_or(ErrorCode::InvalidConfiguration)?;
+            .ok_or_else(|| {
+                (
+                    ErrorCode::InvalidConfiguration,
+                    "no configured workspace matches the admission".to_owned(),
+                )
+            })?;
         let owner = crate::workspace::OwnerWorkspaceBinding::new(
             &workspace.repo_id,
             &workspace.repository,
@@ -833,12 +845,12 @@ pub(crate) fn dispatch_once_inner(
             &resolved.workspace.base_revision,
             &workspace.destination_selector,
         )
-        .map_err(|_| ErrorCode::InvalidConfiguration)?;
+        .map_err(|error| (ErrorCode::InvalidConfiguration, error.to_string()))?;
         let runtime = crate::supervisor::OwnerRuntimeConfig::new(
             configuration.paths.runtime_root.clone(),
             Arc::new(owner),
         )
-        .map_err(|_| ErrorCode::InvalidConfiguration)?;
+        .map_err(|error| (ErrorCode::InvalidConfiguration, error.to_string()))?;
         #[cfg(test)]
         let runtime = {
             let mut runtime = runtime;
@@ -847,16 +859,16 @@ pub(crate) fn dispatch_once_inner(
         };
         crate::supervisor::SupervisorController::new(runtime)
             .start_admitted_tracked(service, id, &crate::runtime_process::unix_now, launched)
-            .map_err(|_| ErrorCode::AttestationUnavailable)
+            .map_err(|error| (ErrorCode::AttestationUnavailable, error.to_string()))
     })();
-    if let Err(code) = result {
+    if let Err((code, detail)) = &result {
         service
             .journal
             .lock()
             .map_err(|_| ErrorCode::Storage)?
-            .fail_before_launch(id, code, crate::runtime_process::unix_now()?)?;
+            .fail_before_launch(id, *code, Some(detail), crate::runtime_process::unix_now()?)?;
     }
-    result.map(Some)
+    result.map(Some).map_err(|(code, _)| code)
 }
 
 #[cfg(test)]

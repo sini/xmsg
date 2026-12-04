@@ -1058,7 +1058,8 @@ fn real_acp_fixture(scenario: AcpScenario) {
             Some(crate::control::PreLaunchFailure::Failed {
                 admission_id: 1,
                 code: ErrorCode::InvalidConfiguration,
-                submission: crate::control::PreLaunchSubmission::NotAttempted
+                submission: crate::control::PreLaunchSubmission::NotAttempted,
+                detail: Some("invalid owner workspace binding".into()),
             })
         );
         for (id, action) in [
@@ -1339,7 +1340,7 @@ fn real_acp_fixture(scenario: AcpScenario) {
     if prelaunch_failure {
         let mut journal = service.journal.lock().unwrap();
         journal
-            .fail_before_launch(4, ErrorCode::Storage, now)
+            .fail_before_launch(4, ErrorCode::Storage, None, now)
             .unwrap();
         assert!(
             crate::execution::pre_launch_failure(&journal.db, &started.identity.session_id)
@@ -2235,7 +2236,20 @@ fn spawn_broker(f: &Fixture, point: &str, backend: Option<PathBuf>) -> (FixtureD
         backend: backend.unwrap_or_else(|| {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake_acp_process.py")
         }),
-        config: f.config.clone(),
+        // The broker restarts with the journal's current control, as an owner whose file tracks an
+        // admin ReplacePolicy would; an older file revision refuses to open.
+        config: serde_json::from_str(
+            &f.service
+                .journal
+                .lock()
+                .unwrap()
+                .db
+                .query_row("SELECT body FROM configuration", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap(),
+        )
+        .unwrap(),
         point: point.into(),
         fd: child.as_raw_fd(),
     };

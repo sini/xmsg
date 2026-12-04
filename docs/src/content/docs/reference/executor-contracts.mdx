@@ -72,6 +72,28 @@ refused. See the [non-activating example](/use-cases/#inspect-the-optional-execu
 - `owner_trust`: optional, `false` by default. `true` turns on
   [owner trust](#owner-trust).
 
+### Control revision at serve start
+
+The journal keeps its own copy of `control`, and admission reads that copy. When
+`serve` opens the journal it compares the copy with the configuration file's
+`control`:
+
+| File `control.revision` against the journal's | Result |
+|---|---|
+| no journal copy yet | the file's `control` is stored |
+| equal, same content | `serve` starts |
+| equal, different content | `serve` refuses to start, naming the changed fields (for example `changed: defaults`) and the fix: bump `control.revision`, or apply the change with the `ReplacePolicy` admin command |
+| higher | the file's `control` replaces the journal's copy at start, audited as `policy_changed` by `owner-config`; admission then reports the new `policy_revision` |
+| lower | `serve` refuses to start rather than roll the journal back |
+
+An owner admin command that raises the journal's revision (`ReplacePolicy`,
+`owner-disable`, a profile revocation) therefore needs the file raised above it
+before the next start. Adoption takes the file's `control` as written, so carry the
+admin change into the file first: a profile revoked in the journal but still enabled
+in the file is enabled again. The `owner-disable` fence itself is kept apart from
+`control` and survives adoption. Under [owner trust](#owner-trust) the derived records follow
+the adopted revision, so a bump is the way to deploy a changed `control`.
+
 The launch-settings digest is not proof of the native tool/hook/account settings.
 Caller qualification and managed-adapter effects use separate records. The daemon
 attests caller identity and call binding; executor caller qualification is an
@@ -171,7 +193,13 @@ retaining quota until owned absence is proved. It never replays an uncertain
 submission or launches an implicit replacement.
 
 A known failure before any execution row/spawn intent becomes a durable typed
-`pre_launch_failure` with `failed` / `not_attempted`, audit and result. It is
+`pre_launch_failure` with `failed` / `not_attempted`, audit and result. Its
+`detail`, when recorded, is the failure's fixed reason text, at most 256 bytes and
+never file contents: for example `workspace dirty: 1 uncommitted changes`,
+`base revision not found in the repository`, or `repository identity, HEAD or
+worktree inventory changed`. The `code` stays `invalid_configuration` for a
+workspace or runtime-configuration refusal and `attestation_unavailable` for a
+supervisor refusal. It is
 excluded from broker selection and direct launch leases, so later work can
 proceed without automatically retrying it. Post-spawn uncertainty remains
 `unknown` and consumes its slot; a saved PID is not proof of ownership or death.
@@ -234,7 +262,11 @@ is buffered. The bootstrap channel is not inherited by the adapter.
 
 Workspaces bind an owner-approved repository, immutable base and destination
 root. Identity, HEAD and worktree inventory are revalidated before execution;
-preparation does not copy dirty work or harness auth files. Dirty or unowned
+preparation does not copy dirty work or harness auth files. The source checkout
+must have no tracked changes (staged or unstaged). Untracked files do not count:
+the workspace is created from the base commit, so they cannot enter it. This also
+means the result does not depend on the owner's global Git excludes, which the
+executor's Git, run with a cleared environment, does not read. Dirty or unowned
 workspaces are preserved on cleanup.
 
 ### Per-dispatch base revision

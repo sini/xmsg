@@ -647,3 +647,192 @@ fn sigterm_stops_serve_and_removes_its_sockets() {
         assert!(!socket.exists(), "{} left behind", socket.display());
     }
 }
+
+fn fixture_git(root: &std::path::Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "fixture Git failed");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+// A workspace refusal fails the admission before launch, and Status shows the refusal's reason.
+#[test]
+fn a_dirty_workspace_fails_before_launch_with_its_reason_in_status() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = base();
+    let mut c = configuration(&f, true);
+    let root = c.paths.journal.with_file_name("dirty-workspace");
+    let repository = root.join("repository");
+    let approved = root.join("workspaces");
+    for directory in [&repository, &approved] {
+        std::fs::create_dir_all(directory).unwrap();
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fixture_git(&repository, &["init", "--quiet"]);
+    std::fs::write(repository.join("file.txt"), b"base\n").unwrap();
+    fixture_git(&repository, &["add", "file.txt"]);
+    fixture_git(&repository, &["commit", "--quiet", "-m", "initial"]);
+    let commit = fixture_git(&repository, &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+    std::fs::write(repository.join("file.txt"), b"unsaved\n").unwrap();
+    c.workspaces[0].repository = repository;
+    c.workspaces[0].approved_root = approved;
+    c.workspaces[0].base_revision = commit.clone();
+    c.control.defaults[0].resolved.workspace.base_revision = commit;
+    let service = service(&c);
+    assert!(matches!(
+        dispatch(&service, "dirty"),
+        Authorization::Allowed { .. }
+    ));
+    assert_eq!(
+        crate::operator::dispatch_once_inner(&service, &c, &mut Vec::new(), None).unwrap_err(),
+        ErrorCode::InvalidConfiguration
+    );
+    let reply = service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: 1,
+                request_id: "dirty-status".into(),
+                target: Some(crate::protocol::Target::Execution {
+                    session_id: "session-1".into(),
+                    generation: 1,
+                }),
+                action: crate::protocol::Action::Status(crate::protocol::ReadArgs {
+                    max_events: 1,
+                    max_text_bytes: 1024,
+                }),
+                deadline: None,
+            },
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(
+        reply.pre_launch_failure,
+        Some(crate::control::PreLaunchFailure::Failed {
+            admission_id: 1,
+            code: ErrorCode::InvalidConfiguration,
+            submission: crate::control::PreLaunchSubmission::NotAttempted,
+            detail: Some("workspace dirty: 1 uncommitted changes".into()),
+        })
+    );
+}
+
+fn open_owner_trust(c: &RuntimeConfig) -> Result<ControlService, ErrorCode> {
+    ControlService::open_owner_trust(
+        &c.paths.journal,
+        xmsg::client::current_uid(),
+        c.control.clone(),
+        credentials(),
+    )
+}
+
+// The journal's stored control copy never silently outlives a changed configuration file.
+#[test]
+fn a_changed_control_at_the_same_revision_refuses_to_open_and_names_the_fix() {
+    let f = base();
+    let mut c = configuration(&f, true);
+    drop(service(&c));
+    c.control.defaults[0].resolved.workspace.base_revision = "d".repeat(40);
+    assert!(matches!(
+        open_owner_trust(&c),
+        Err(ErrorCode::InvalidConfiguration)
+    ));
+    let journal = rusqlite::Connection::open(
+        crate::unix::private_parent(&c.paths.journal, xmsg::client::current_uid()).unwrap(),
+    )
+    .unwrap();
+    let (revision, body): (i64, String) = journal
+        .query_row(
+            "SELECT revision,body FROM configuration WHERE singleton=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(revision, 1);
+    let stored: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let message = crate::journal::control_conflict(1, &stored, &c.control)
+        .unwrap()
+        .unwrap();
+    assert!(message.contains("same revision 1"), "{message}");
+    assert!(message.contains("changed: defaults"), "{message}");
+    assert!(message.contains("bump control.revision to 2"), "{message}");
+    assert!(message.contains("ReplacePolicy"), "{message}");
+    // An unchanged file reopens; an older revision is a rollback and refuses.
+    c.control.defaults[0].resolved.workspace.base_revision = "b".repeat(40);
+    drop(open_owner_trust(&c).unwrap());
+    let mut older = c.clone();
+    c.control.revision = 3;
+    drop(open_owner_trust(&c).unwrap());
+    older.control.revision = 2;
+    assert!(matches!(
+        open_owner_trust(&older),
+        Err(ErrorCode::InvalidConfiguration)
+    ));
+    let message = crate::journal::control_conflict(
+        3,
+        &serde_json::to_value(&c.control).unwrap(),
+        &older.control,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        message.contains("older than the journal's control revision 3"),
+        "{message}"
+    );
+}
+
+// A higher revision in the file is adopted at open, audited, and binds admission under owner trust.
+#[test]
+fn a_bumped_control_revision_is_adopted_and_admits_under_owner_trust() {
+    let f = base();
+    let mut c = configuration(&f, true);
+    let first = service(&c);
+    assert_eq!(
+        dispatch(&first, "before"),
+        Authorization::Allowed {
+            policy_revision: "1".into()
+        }
+    );
+    drop(first);
+    c.control.revision = 2;
+    c.control.defaults[0].resolved.workspace.base_revision = "d".repeat(40);
+    c.workspaces[0].base_revision = "d".repeat(40);
+    let service = service(&c);
+    assert_eq!(
+        dispatch(&service, "after"),
+        Authorization::Allowed {
+            policy_revision: "2".into()
+        }
+    );
+    let journal = service.journal.lock().unwrap();
+    let (revision, resolved, audited): (i64, String, i64) = journal
+        .db
+        .query_row(
+            "SELECT (SELECT revision FROM configuration),(SELECT resolved FROM admissions WHERE request_id='after'),(SELECT COUNT(*) FROM audit WHERE event='policy_changed' AND principal='owner-config')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(revision, 2);
+    assert_eq!(audited, 1);
+    let resolved: serde_json::Value = serde_json::from_str(&resolved).unwrap();
+    assert_eq!(resolved["workspace"]["base_revision"], "d".repeat(40));
+}

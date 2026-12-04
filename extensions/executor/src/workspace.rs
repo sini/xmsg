@@ -29,8 +29,10 @@ pub enum WorkspaceError {
     UnsafeConfiguration,
     #[error("repository identity, HEAD or worktree inventory changed")]
     RepositoryChanged,
-    #[error("workspace contains uncommitted work")]
-    Dirty,
+    #[error("workspace dirty: {0} uncommitted changes")]
+    Dirty(usize),
+    #[error("base revision not found in the repository")]
+    BaseNotFound,
     #[error("workspace destination already exists or is unsafe")]
     Destination,
     #[error("context or patch reference is not owner-bound and digest verified")]
@@ -194,23 +196,29 @@ impl OwnerWorkspaceBinding {
         let common_dir = common_directory(&git_dir)?;
         safe_config(&repository)?;
         let head = self.text(&repository, &["rev-parse", "--verify", "HEAD"])?;
-        let base = self.text(
-            &repository,
-            &[
-                "rev-parse",
-                "--verify",
-                &format!("{}^{{commit}}", self.base_revision),
-            ],
-        )?;
+        let base = self
+            .text(
+                &repository,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    &format!("{}^{{commit}}", self.base_revision),
+                ],
+            )
+            .map_err(|error| match error {
+                WorkspaceError::Git => WorkspaceError::BaseNotFound,
+                other => other,
+            })?;
         if base.trim_end() != self.base_revision {
             return Err(WorkspaceError::OutsideBinding);
         }
+        // The worktree is created from a commit, so untracked files in the source cannot enter it.
         let status = self.text(
             &repository,
-            &["status", "--porcelain=v1", "--untracked-files=all"],
+            &["status", "--porcelain=v1", "--untracked-files=no"],
         )?;
         if !status.is_empty() {
-            return Err(WorkspaceError::Dirty);
+            return Err(WorkspaceError::Dirty(status.lines().count()));
         }
         let inventory = self.text(&repository, &["worktree", "list", "--porcelain", "-z"])?;
         Ok(RepositorySnapshot {
@@ -604,7 +612,7 @@ impl PreparedWorkspace {
             return Err(if status.is_empty() {
                 WorkspaceError::Git
             } else {
-                WorkspaceError::Dirty
+                WorkspaceError::Dirty(status.lines().count())
             });
         }
         Ok(())

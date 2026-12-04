@@ -162,7 +162,7 @@ fn workspace_dirty_source_is_refused_without_copying_auth_file() {
         "fixture-workspace-nonce",
     );
     assert!(!f.workspaces.join("execution-dirty").exists());
-    assert!(matches!(result, Err(WorkspaceError::Dirty)));
+    assert!(matches!(result, Err(WorkspaceError::Dirty(_))));
 }
 #[test]
 fn workspace_owner_base_repo_and_selector_are_not_caller_authority() {
@@ -293,7 +293,7 @@ fn workspace_digest_pinned_patch_applies_only_inside_owned_tree() {
     );
     assert_eq!(fs::read(f.repository.join("file.txt")).unwrap(), b"base\n");
     let destination = prepared.path().to_owned();
-    assert!(matches!(prepared.cleanup(), Err(WorkspaceError::Dirty)));
+    assert!(matches!(prepared.cleanup(), Err(WorkspaceError::Dirty(_))));
     assert_eq!(
         fs::read(destination.join("file.txt")).unwrap(),
         b"patched\n"
@@ -319,7 +319,7 @@ fn workspace_dirty_cleanup_preserves_work() {
         matches!(preserved.as_deref(), Ok(bytes) if bytes == b"user-work\n"),
         "dirty cleanup discarded user work"
     );
-    assert!(matches!(result, Err(WorkspaceError::Dirty)));
+    assert!(matches!(result, Err(WorkspaceError::Dirty(_))));
 }
 #[test]
 fn workspace_replaced_clean_tree_is_not_cleanup_authority() {
@@ -476,4 +476,60 @@ fn workspace_local_worktree_config_cannot_redirect_patch_effect() {
         fs::read(prepared.path().join("file.txt")).unwrap(),
         b"patched\n"
     );
+}
+// The worktree is created from a commit, so untracked entries in the source checkout, such as
+// tool state ignored only by the owner's global excludes, cannot enter it and do not refuse.
+#[test]
+fn workspace_untracked_source_entries_do_not_refuse_and_stay_out_of_the_worktree() {
+    let f = fixture();
+    for entry in [".serena", ".worktrees/branch"] {
+        fs::create_dir_all(f.repository.join(entry)).unwrap();
+        fs::write(f.repository.join(entry).join("state"), b"untracked\n").unwrap();
+    }
+    let owner = binding(&f);
+    let prepared = WorkspacePlan::prepare(
+        &owner,
+        &request(&f),
+        "execution-untracked",
+        "fixture-workspace-nonce",
+    )
+    .unwrap()
+    .create()
+    .unwrap();
+    assert_eq!(
+        fs::read(prepared.path().join("file.txt")).unwrap(),
+        b"base\n"
+    );
+    assert!(!prepared.path().join(".serena").exists());
+    assert!(!prepared.path().join(".worktrees").exists());
+}
+// A tracked modification still refuses, and the error names how many changes it found.
+#[test]
+fn workspace_tracked_modification_refuses_with_its_change_count() {
+    let f = fixture();
+    fs::write(f.repository.join("file.txt"), b"unsaved\n").unwrap();
+    fs::create_dir_all(f.repository.join(".serena")).unwrap();
+    fs::write(f.repository.join(".serena/state"), b"untracked\n").unwrap();
+    let result = OwnerWorkspaceBinding::new(
+        "fixture-repo",
+        &f.repository,
+        &f.workspaces,
+        &f.base,
+        "owned",
+    );
+    let error = result.unwrap_err();
+    assert_eq!(error, WorkspaceError::Dirty(1));
+    assert_eq!(error.to_string(), "workspace dirty: 1 uncommitted changes");
+}
+#[test]
+fn workspace_missing_base_is_named() {
+    let f = fixture();
+    let result = OwnerWorkspaceBinding::new(
+        "fixture-repo",
+        &f.repository,
+        &f.workspaces,
+        "c".repeat(40),
+        "owned",
+    );
+    assert_eq!(result.unwrap_err(), WorkspaceError::BaseNotFound);
 }

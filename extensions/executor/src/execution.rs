@@ -61,19 +61,43 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
       CREATE TABLE IF NOT EXISTS execution_effects(admission_id INTEGER PRIMARY KEY,operation TEXT NOT NULL,identity TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS execution_content(session_id TEXT NOT NULL,generation INTEGER NOT NULL,message_id TEXT NOT NULL,record TEXT NOT NULL,bytes INTEGER NOT NULL,PRIMARY KEY(session_id,generation,message_id));
       CREATE TABLE IF NOT EXISTS execution_events(session_id TEXT NOT NULL,generation INTEGER NOT NULL,cursor INTEGER NOT NULL,event TEXT NOT NULL,PRIMARY KEY(session_id,generation,cursor));
-      CREATE TABLE IF NOT EXISTS pre_launch_failures(admission_id INTEGER PRIMARY KEY,code TEXT NOT NULL,observed_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS pre_launch_failures(admission_id INTEGER PRIMARY KEY,code TEXT NOT NULL,observed_at INTEGER NOT NULL,detail TEXT);
       CREATE TABLE IF NOT EXISTS bus_addresses(session_id TEXT NOT NULL,generation INTEGER NOT NULL,address TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS replacements(admission_id INTEGER PRIMARY KEY,session_id TEXT NOT NULL,from_generation INTEGER NOT NULL,reason TEXT NOT NULL,note TEXT,state TEXT NOT NULL,record TEXT,next_workspace TEXT,created_at INTEGER NOT NULL);
-      CREATE UNIQUE INDEX IF NOT EXISTS replacements_active ON replacements(session_id) WHERE state IN('admitted','stopped');").map_err(storage)
+      CREATE UNIQUE INDEX IF NOT EXISTS replacements_active ON replacements(session_id) WHERE state IN('admitted','stopped');").map_err(storage)?;
+    // A journal created before the failure detail was recorded gains the column in place.
+    let has_detail: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pre_launch_failures') WHERE name='detail')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(storage)?;
+    if !has_detail {
+        db.execute("ALTER TABLE pre_launch_failures ADD COLUMN detail TEXT", [])
+            .map_err(storage)?;
+    }
+    Ok(())
 }
+
+/// Longest pre-launch failure detail kept; the detail is a fixed error text, never file contents.
+pub(crate) const MAX_PRE_LAUNCH_DETAIL: usize = 256;
 
 impl Journal {
     pub(crate) fn fail_before_launch(
         &mut self,
         admission: i64,
         code: ErrorCode,
+        detail: Option<&str>,
         now: i64,
     ) -> Result<(), ErrorCode> {
+        let detail = detail.map(|detail| {
+            let mut end = detail.len().min(MAX_PRE_LAUNCH_DETAIL);
+            while !detail.is_char_boundary(end) {
+                end -= 1;
+            }
+            &detail[..end]
+        });
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -86,11 +110,12 @@ impl Journal {
         if let Some(_verb) = verb {
             let changed = tx
                 .execute(
-                    "INSERT OR IGNORE INTO pre_launch_failures VALUES(?1,?2,?3)",
+                    "INSERT OR IGNORE INTO pre_launch_failures(admission_id,code,observed_at,detail) VALUES(?1,?2,?3,?4)",
                     params![
                         admission,
                         serde_json::to_string(&code).map_err(storage)?,
-                        now
+                        now,
+                        detail
                     ],
                 )
                 .map_err(storage)?;
@@ -107,12 +132,13 @@ pub(crate) fn pre_launch_failure(
     db: &rusqlite::Connection,
     session: &str,
 ) -> Result<Option<crate::control::PreLaunchFailure>, ErrorCode> {
-    let row:Option<(i64,String)>=db.query_row("SELECT f.admission_id,f.code FROM pre_launch_failures f JOIN admissions a ON a.id=f.admission_id WHERE a.session_id=?1 ORDER BY f.admission_id DESC LIMIT 1",[session],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(storage)?;
-    row.map(|(admission_id, code)| {
+    let row:Option<(i64,String,Option<String>)>=db.query_row("SELECT f.admission_id,f.code,f.detail FROM pre_launch_failures f JOIN admissions a ON a.id=f.admission_id WHERE a.session_id=?1 ORDER BY f.admission_id DESC LIMIT 1",[session],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(storage)?;
+    row.map(|(admission_id, code, detail)| {
         Ok(crate::control::PreLaunchFailure::Failed {
             admission_id,
             code: serde_json::from_str(&code).map_err(storage)?,
             submission: crate::control::PreLaunchSubmission::NotAttempted,
+            detail,
         })
     })
     .transpose()
@@ -1176,5 +1202,25 @@ impl Journal {
         )
         .map_err(storage)?;
         tx.commit().map_err(storage)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // A journal from before the failure detail gains the column and keeps its rows.
+    #[test]
+    fn an_older_pre_launch_failures_table_gains_the_detail_column() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE pre_launch_failures(admission_id INTEGER PRIMARY KEY,code TEXT NOT NULL,observed_at INTEGER NOT NULL); INSERT INTO pre_launch_failures VALUES(1,'\"storage\"',5);").unwrap();
+        super::initialize(&db).unwrap();
+        super::initialize(&db).unwrap();
+        let row: (String, Option<String>) = db
+            .query_row(
+                "SELECT code,detail FROM pre_launch_failures WHERE admission_id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("\"storage\"".into(), None));
     }
 }

@@ -96,14 +96,8 @@ impl Journal {
         db.execute_batch("CREATE TABLE IF NOT EXISTS caller_receipts(admission_id INTEGER PRIMARY KEY,receipt TEXT NOT NULL); CREATE TABLE IF NOT EXISTS caller_revocations(record_id TEXT NOT NULL,record_revision INTEGER NOT NULL,revoked_at INTEGER NOT NULL,PRIMARY KEY(record_id,record_revision));").map_err(storage)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS owner_record_requests(request_id TEXT PRIMARY KEY,input_digest TEXT NOT NULL,response_revision INTEGER NOT NULL);").map_err(storage)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS session_delegations(principal TEXT NOT NULL,session_id TEXT NOT NULL,generation INTEGER NOT NULL,verb TEXT NOT NULL,team_id TEXT NOT NULL,profile_id TEXT NOT NULL,policy_revision INTEGER NOT NULL,dispatch_admission INTEGER NOT NULL,PRIMARY KEY(principal,session_id,generation,verb));").map_err(storage)?;
-        db.execute(
-            "INSERT OR IGNORE INTO configuration VALUES(1,?1,?2)",
-            params![
-                sql_u64(configuration.revision)?,
-                serde_json::to_string(configuration).map_err(storage)?
-            ],
-        )
-        .map_err(storage)?;
+        let mut db = db;
+        reconcile_control(&mut db, configuration)?;
         crate::execution::initialize(&db)?;
         crate::lifecycle::initialize(&db)?;
         crate::content_delivery::initialize(&db)?;
@@ -975,6 +969,87 @@ fn replay(
         }
     }
 }
+/// Seeds the journal's control copy from the configuration file, adopts the file at a higher
+/// revision, and refuses to open on any other difference, so a stale copy is never used silently.
+fn reconcile_control(db: &mut Connection, file: &OwnerConfig) -> Result<(), ErrorCode> {
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    let body = serde_json::to_string(file).map_err(storage)?;
+    let stored: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT revision,body FROM configuration WHERE singleton=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(storage)?;
+    match stored {
+        None => {
+            tx.execute(
+                "INSERT INTO configuration VALUES(1,?1,?2)",
+                params![sql_u64(file.revision)?, body],
+            )
+            .map_err(storage)?;
+        }
+        Some((revision, stored)) => {
+            let revision = u64::try_from(revision).map_err(storage)?;
+            let stored: serde_json::Value = serde_json::from_str(&stored).map_err(storage)?;
+            if let Some(message) = control_conflict(revision, &stored, file)? {
+                eprintln!("{message}");
+                return Err(ErrorCode::InvalidConfiguration);
+            }
+            if file.revision > revision {
+                tx.execute(
+                    "UPDATE configuration SET revision=?1,body=?2 WHERE singleton=1",
+                    params![sql_u64(file.revision)?, body],
+                )
+                .map_err(storage)?;
+                audit(
+                    &tx,
+                    "owner-config",
+                    &format!("configuration-file-revision-{}", file.revision),
+                    "policy_changed",
+                    crate::runtime_process::unix_now()?,
+                )?;
+            }
+        }
+    }
+    tx.commit().map_err(storage)
+}
+
+/// The start-time refusal for a configuration file whose control section disagrees with the
+/// journal's stored copy: a different body at the same revision, or an older revision.
+pub(crate) fn control_conflict(
+    stored_revision: u64,
+    stored: &serde_json::Value,
+    file: &OwnerConfig,
+) -> Result<Option<String>, ErrorCode> {
+    let file_value = serde_json::to_value(file).map_err(storage)?;
+    if file.revision < stored_revision {
+        return Ok(Some(format!(
+            "control revision {} in the configuration file is older than the journal's control revision {stored_revision}; refusing to roll the journal back. Set control.revision to {} or higher to adopt the file's control",
+            file.revision,
+            stored_revision + 1
+        )));
+    }
+    if file.revision > stored_revision || &file_value == stored {
+        return Ok(None);
+    }
+    let changed: Vec<&str> = file_value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, value)| stored.get(key.as_str()) != Some(value))
+        .map(|(key, _)| key.as_str())
+        .collect();
+    Ok(Some(format!(
+        "control in the configuration file differs from the journal's stored copy at the same revision {stored_revision} (changed: {}); bump control.revision to {} to adopt the file, or apply the change with the ReplacePolicy admin command",
+        changed.join(", "),
+        stored_revision + 1
+    )))
+}
+
 fn audit(
     tx: &Transaction<'_>,
     principal: &str,
