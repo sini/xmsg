@@ -62,6 +62,47 @@ pub fn bind_private_socket(socket_path: &Path) -> Result<UnixListener, ErrorCode
         .map_err(|_| ErrorCode::InvalidConfiguration)?;
     Ok(listener)
 }
+/// Binds one of `serve`'s sockets. A socket file with no listener is what a killed `serve` leaves
+/// behind, so it is removed; a listener that answers, or a path that is not this user's socket, is
+/// refused and left in place. The error carries the reason alongside the code.
+pub(crate) fn bind_serve_socket(socket_path: &Path) -> Result<UnixListener, (ErrorCode, String)> {
+    use std::{io::ErrorKind, os::unix::fs::FileTypeExt};
+    let uid = xmsg::client::current_uid();
+    let socket_path = private_parent(socket_path, uid).map_err(|code| {
+        (
+            code,
+            "its directory is missing or not private (mode 0700, owned by this user)".into(),
+        )
+    })?;
+    let io = |what: &str, error: std::io::Error| (ErrorCode::Storage, format!("{what}: {error}"));
+    match std::fs::symlink_metadata(&socket_path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(io("cannot inspect the path", error)),
+        Ok(metadata) if !metadata.file_type().is_socket() || metadata.uid() != uid => {
+            return Err((
+                ErrorCode::InvalidConfiguration,
+                "the path exists and is not this user's socket; it was left in place".into(),
+            ))
+        }
+        Ok(_) => match UnixStream::connect(&socket_path) {
+            Ok(_) => {
+                return Err((
+                    ErrorCode::AlreadyRunning,
+                    "already running: a listener answers on this socket".into(),
+                ))
+            }
+            Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
+                std::fs::remove_file(&socket_path)
+                    .map_err(|error| io("cannot remove the stale socket", error))?
+            }
+            Err(error) => return Err(io("cannot tell whether the socket is live", error)),
+        },
+    }
+    let listener = UnixListener::bind(&socket_path).map_err(|error| io("cannot bind", error))?;
+    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|error| io("cannot set mode 0600", error))?;
+    Ok(listener)
+}
 pub(crate) fn peer(stream: &UnixStream) -> Result<PeerWitness, ErrorCode> {
     #[cfg(target_os = "linux")]
     {

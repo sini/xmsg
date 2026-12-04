@@ -510,3 +510,140 @@ fn owner_trust_admits_and_rechecks_at_a_later_policy_revision() {
     let child = RuntimePolicy::reviewed(c.clone()).unwrap();
     assert_eq!(child.callers.require(&journal.db, 1, 3, NOW), Ok(()));
 }
+
+/// A serve configuration on a fresh fixture, its credential files written.
+fn serve_configuration(f: &Fixture) -> RuntimeConfig {
+    use std::os::unix::fs::PermissionsExt;
+    let c = configuration(f, true);
+    for (file, proof) in [
+        (&c.paths.owner_credential_file, OWNER_PROOF),
+        (&c.paths.human_credential_file, HUMAN_PROOF),
+    ] {
+        std::fs::write(file, proof).unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    c
+}
+fn serve_sockets(c: &RuntimeConfig) -> [std::path::PathBuf; 3] {
+    [
+        c.paths.lifecycle_socket.clone(),
+        c.paths.owner_socket.clone(),
+        c.paths.human_socket.clone(),
+    ]
+}
+/// Waits until every serve socket answers, failing early with serve's own result if it ended.
+fn await_serving(c: &RuntimeConfig, serve: &std::thread::JoinHandle<Result<(), ErrorCode>>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !serve_sockets(c)
+        .iter()
+        .all(|s| std::os::unix::net::UnixStream::connect(s).is_ok())
+    {
+        assert!(!serve.is_finished(), "serve ended before it was serving");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "serve readiness bound"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+fn spawn_serve(
+    c: &RuntimeConfig,
+) -> (
+    &'static std::sync::atomic::AtomicBool,
+    std::thread::JoinHandle<Result<(), ErrorCode>>,
+) {
+    let stop: &'static _ = Box::leak(Box::new(std::sync::atomic::AtomicBool::new(false)));
+    let c = c.clone();
+    (
+        stop,
+        std::thread::spawn(move || crate::operator::serve_until(c, stop)),
+    )
+}
+
+/// Joins a serve expected to refuse; one that is still serving after the bound is stopped and fails.
+fn refused(
+    stop: &'static std::sync::atomic::AtomicBool,
+    serve: std::thread::JoinHandle<Result<(), ErrorCode>>,
+) -> Result<(), ErrorCode> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !serve.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let finished = serve.is_finished();
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    let result = serve.join().unwrap();
+    assert!(finished, "serve started instead of refusing");
+    result
+}
+
+// Socket files a killed serve left behind have no listener, so a new serve reclaims them.
+#[test]
+fn serve_starts_over_stale_sockets_and_removes_its_sockets_when_stopped() {
+    let f = base();
+    let c = serve_configuration(&f);
+    for socket in serve_sockets(&c) {
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        assert!(socket.exists(), "stale socket fixture");
+    }
+    let (stop, serve) = spawn_serve(&c);
+    await_serving(&c, &serve);
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(serve.join().unwrap(), Ok(()));
+    for socket in serve_sockets(&c) {
+        assert!(!socket.exists(), "{} left behind", socket.display());
+    }
+}
+
+// A live serve keeps its sockets: a second serve on the same paths refuses as already running.
+#[test]
+fn a_second_serve_refuses_while_the_first_still_answers() {
+    let f = base();
+    let c = serve_configuration(&f);
+    let (stop, first) = spawn_serve(&c);
+    await_serving(&c, &first);
+    let (second_stop, second) = spawn_serve(&c);
+    assert_eq!(refused(second_stop, second), Err(ErrorCode::AlreadyRunning));
+    for socket in serve_sockets(&c) {
+        std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(first.join().unwrap(), Ok(()));
+}
+
+// Only a socket is ever reclaimed: any other file at a socket path is refused and kept.
+#[test]
+fn serve_refuses_a_regular_file_at_a_socket_path_and_keeps_it() {
+    let f = base();
+    let c = serve_configuration(&f);
+    std::fs::write(&c.paths.owner_socket, b"not a socket").unwrap();
+    let (stop, serve) = spawn_serve(&c);
+    assert_eq!(refused(stop, serve), Err(ErrorCode::InvalidConfiguration));
+    assert_eq!(
+        std::fs::read(&c.paths.owner_socket).unwrap(),
+        b"not a socket"
+    );
+    let (code, reason) = crate::unix::bind_serve_socket(&c.paths.owner_socket).unwrap_err();
+    assert_eq!(code, ErrorCode::InvalidConfiguration);
+    assert!(reason.contains("not this user's socket"), "{reason}");
+}
+
+// SIGTERM ends serve through its handler, and serve removes its sockets on the way out.
+#[test]
+fn sigterm_stops_serve_and_removes_its_sockets() {
+    let f = base();
+    let c = serve_configuration(&f);
+    let serve = {
+        let c = c.clone();
+        std::thread::spawn(move || crate::operator::serve(c))
+    };
+    await_serving(&c, &serve);
+    assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+    let result = serve.join().unwrap();
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+    }
+    assert_eq!(result, Ok(()));
+    for socket in serve_sockets(&c) {
+        assert!(!socket.exists(), "{} left behind", socket.display());
+    }
+}

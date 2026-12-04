@@ -186,6 +186,12 @@ retried. A transient failure, such as a busy journal, records nothing, so the
 next pass retries the stop. `serve` reaps each supervisor it launched once it
 exits, stopped or ended on its own, so none lingers as a zombie process.
 
+When `serve` binds its lifecycle, owner and human sockets, it removes a socket file
+that no listener answers on (one a killed `serve` left behind), refuses to start
+with `already_running` if a listener answers, and refuses a path that is not its
+own socket without removing it; on SIGTERM or SIGINT it removes its sockets
+before it exits.
+
 When `serve` starts, before its dispatch loop, it reconciles every execution
 the journal still holds as reserved, spawn intent or running. It never
 relaunches one:

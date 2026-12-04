@@ -6,7 +6,7 @@ use std::{
     ffi::OsString,
     path::PathBuf,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -189,8 +189,11 @@ struct Listener {
 impl Listener {
     fn bind(file: &std::path::Path) -> Result<Self, ErrorCode> {
         use std::os::unix::fs::MetadataExt;
+        let socket = crate::unix::bind_serve_socket(file).map_err(|(code, reason)| {
+            eprintln!("xmsg-executor serve: {}: {reason}", file.display());
+            code
+        })?;
         let file = crate::unix::private_parent(file, xmsg::client::current_uid())?;
-        let socket = crate::unix::bind_private_socket(&file)?;
         socket
             .set_nonblocking(true)
             .map_err(|_| ErrorCode::Storage)?;
@@ -243,7 +246,26 @@ pub(crate) fn open_service(configuration: &RuntimeConfig) -> Result<ControlServi
     .with_runtime_configuration(configuration.clone())
 }
 
-fn serve(configuration: RuntimeConfig) -> Result<(), ErrorCode> {
+static TERMINATE: AtomicBool = AtomicBool::new(false);
+extern "C" fn terminate(_: libc::c_int) {
+    TERMINATE.store(true, Ordering::Release);
+}
+
+pub(crate) fn serve(configuration: RuntimeConfig) -> Result<(), ErrorCode> {
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let handler = terminate as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        if unsafe { libc::signal(signal, handler) } == libc::SIG_ERR {
+            return Err(ErrorCode::Storage);
+        }
+    }
+    serve_until(configuration, &TERMINATE)
+}
+
+/// Serves until `stop` is set, then returns so the listeners' drop removes the sockets.
+pub(crate) fn serve_until(
+    configuration: RuntimeConfig,
+    stop: &'static AtomicBool,
+) -> Result<(), ErrorCode> {
     let service = open_service(&configuration)?;
     let listeners = [
         Listener::bind(&configuration.paths.lifecycle_socket)?,
@@ -262,12 +284,12 @@ fn serve(configuration: RuntimeConfig) -> Result<(), ErrorCode> {
     let dispatch_service = service.clone();
     std::thread::spawn(move || {
         let mut launched = Vec::new();
-        loop {
+        while !stop.load(Ordering::Acquire) {
             serve_pass(&dispatch_service, &configuration, &mut launched);
             std::thread::sleep(Duration::from_millis(25));
         }
     });
-    loop {
+    while !stop.load(Ordering::Acquire) {
         for (kind, listener) in listeners.iter().enumerate() {
             if workers.load(Ordering::Acquire) >= 4 {
                 break;
@@ -300,6 +322,7 @@ fn serve(configuration: RuntimeConfig) -> Result<(), ErrorCode> {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+    Ok(())
 }
 
 /// `launched` holds the supervisors this serve spawned and has not reaped yet.

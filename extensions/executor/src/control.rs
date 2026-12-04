@@ -54,6 +54,8 @@ pub enum ErrorCode {
     NativeDescriptorOutsideLimit,
     #[error("journal_busy")]
     JournalBusy,
+    #[error("already_running")]
+    AlreadyRunning,
     #[error("invalid_configuration")]
     InvalidConfiguration,
     #[error("unknown_target")]
