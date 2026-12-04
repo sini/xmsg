@@ -183,7 +183,8 @@ supervisor cannot be reached or the group is not observed gone within a few
 seconds, the execution stays `unknown`. A stop that no longer applies, for
 example because the execution already ended, is recorded as refused and is not
 retried. A transient failure, such as a busy journal, records nothing, so the
-next pass retries the stop.
+next pass retries the stop. `serve` reaps each supervisor it launched once it
+exits, stopped or ended on its own, so none lingers as a zombie process.
 
 When `serve` starts, before its dispatch loop, it reconciles every execution
 the journal still holds as reserved, spawn intent or running. It never

@@ -347,6 +347,7 @@
   "supervisor::tests::runtime_directory_metadata_rejects_other_uid_at_component_scope",
   "supervisor::tests::runtime_namespace_identity_collision_never_adopts_existing_root",
   "supervisor::tests::runtime_namespace_refuses_precreation_without_taking_it_over",
+  "supervisor::tests::serve_reaps_a_supervisor_it_launched_that_ended_on_its_own",
   "supervisor::tests::serve_restart_readopts_running_supervisor_and_stop_still_works",
   "supervisor::tests::serve_restart_records_launch_interrupted_at_reserved_unknown_without_relaunch",
   "supervisor::tests::serve_restart_records_supervisor_gone_while_down_stopped",

@@ -428,8 +428,13 @@ fn qualified_reconnect_attaches_same_live_owned_lease_without_native_session_or_
 fn admitted_stop_is_executed_by_the_serve_pass_and_reports_stopped() {
     real_acp_fixture(AcpScenario::Stop);
 }
+#[test]
+fn serve_reaps_a_supervisor_it_launched_that_ended_on_its_own() {
+    real_acp_fixture(AcpScenario::SelfEnded);
+}
 enum AcpScenario {
     Stop,
+    SelfEnded,
     Bootstrap,
     CodexEnvironment,
     Fairness,
@@ -587,6 +592,8 @@ fn real_acp_fixture(scenario: AcpScenario) {
         scenario,
         AcpScenario::Stop | AcpScenario::Readiness | AcpScenario::ExplicitBase
     );
+    let self_ended = matches!(scenario, AcpScenario::SelfEnded);
+    let mut launched = Vec::new();
     use crate::runtime_config::{
         PinnedExecutable, ProgramConfig, RuntimeConfig, ServicePaths, WorkspaceConfig,
     };
@@ -970,6 +977,7 @@ fn real_acp_fixture(scenario: AcpScenario) {
         assert!(crate::operator::dispatch_once_inner(
             &service,
             &configuration,
+            &mut launched,
             runtime.fixture.clone()
         )
         .is_err());
@@ -1013,6 +1021,7 @@ fn real_acp_fixture(scenario: AcpScenario) {
         repeated_outcome = Some(crate::operator::dispatch_once_inner(
             &service,
             &configuration,
+            &mut launched,
             runtime.fixture.clone(),
         ));
         let replay = service.lifecycle(peer(), bad, now).unwrap();
@@ -1198,10 +1207,15 @@ fn real_acp_fixture(scenario: AcpScenario) {
         (daemon, name)
     });
     let controller = SupervisorController::new(runtime.clone());
-    let started = if prelaunch_failure || explicit_base {
-        crate::operator::dispatch_once_inner(&service, &configuration, runtime.fixture.clone())
-            .map_err(SupervisorError::from)
-            .map(|r| r.expect("valid second admission never progressed"))
+    let started = if prelaunch_failure || explicit_base || self_ended {
+        crate::operator::dispatch_once_inner(
+            &service,
+            &configuration,
+            &mut launched,
+            runtime.fixture.clone(),
+        )
+        .map_err(SupervisorError::from)
+        .map(|r| r.expect("valid second admission never progressed"))
     } else {
         controller.start_admitted_at(&service, 1, &crate::runtime_process::unix_now)
     };
@@ -1346,6 +1360,32 @@ fn real_acp_fixture(scenario: AcpScenario) {
         "held:WouldBlock",
         "intended supervisor execution lease did not survive native exec"
     );
+    if self_ended {
+        let pid = started.diagnostic_pid.unwrap();
+        assert_eq!(
+            launched,
+            [pid],
+            "serve did not keep the supervisor it launched"
+        );
+        let leader = i32::try_from(pid).unwrap();
+        // The teammate ends without any stop from serve.
+        assert_eq!(unsafe { libc::kill(-leader, libc::SIGKILL) }, 0);
+        for _ in 0..200 {
+            crate::operator::serve_pass(&service, &configuration, &mut launched);
+            if unsafe { libc::kill(leader, 0) } != 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let reaped = unsafe { libc::waitpid(leader, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(
+            (reaped, std::io::Error::last_os_error().raw_os_error()),
+            (-1, Some(libc::ECHILD)),
+            "serve left the supervisor that ended on its own unreaped"
+        );
+        assert!(launched.is_empty(), "serve kept a reaped supervisor");
+        return;
+    }
     let prompt_result = accept_fixture(&barrier, "real ACP prompt effect");
     assert!(
         prompt_result.is_ok(),
@@ -1426,7 +1466,7 @@ fn real_acp_fixture(scenario: AcpScenario) {
             admitted.receipt.authorization,
             crate::protocol::Authorization::Allowed { .. }
         ));
-        crate::operator::serve_pass(&service, &configuration);
+        crate::operator::serve_pass(&service, &configuration, &mut launched);
         let group = -i32::try_from(started.diagnostic_pid.unwrap()).unwrap();
         assert_ne!(
             unsafe { libc::kill(group, 0) },
@@ -1470,7 +1510,7 @@ fn real_acp_fixture(scenario: AcpScenario) {
                 now,
             )
             .unwrap();
-        crate::operator::serve_pass(&service, &configuration);
+        crate::operator::serve_pass(&service, &configuration, &mut launched);
         let effects: Vec<String> = {
             let journal = service.journal.lock().unwrap();
             let mut query = journal

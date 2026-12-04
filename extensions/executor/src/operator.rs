@@ -260,9 +260,12 @@ fn serve(configuration: RuntimeConfig) -> Result<(), ErrorCode> {
     let service = Arc::new(service);
     let workers = Arc::new(AtomicUsize::new(0));
     let dispatch_service = service.clone();
-    std::thread::spawn(move || loop {
-        serve_pass(&dispatch_service, &configuration);
-        std::thread::sleep(Duration::from_millis(25));
+    std::thread::spawn(move || {
+        let mut launched = Vec::new();
+        loop {
+            serve_pass(&dispatch_service, &configuration, &mut launched);
+            std::thread::sleep(Duration::from_millis(25));
+        }
     });
     loop {
         for (kind, listener) in listeners.iter().enumerate() {
@@ -299,10 +302,27 @@ fn serve(configuration: RuntimeConfig) -> Result<(), ErrorCode> {
     }
 }
 
-pub(crate) fn serve_pass(service: &ControlService, configuration: &RuntimeConfig) {
-    dispatch_once(service, configuration);
+/// `launched` holds the supervisors this serve spawned and has not reaped yet.
+pub(crate) fn serve_pass(
+    service: &ControlService,
+    configuration: &RuntimeConfig,
+    launched: &mut Vec<u32>,
+) {
+    dispatch_once(service, configuration, launched);
     let _ = crate::resume::process_one(service, configuration, &crate::runtime_process::unix_now);
     let _ = stop_once(service, configuration);
+    reap_ended(launched);
+}
+
+/// Reaps each launched supervisor once it has exited, whether stopped or ended on its own, so
+/// none stays a zombie of the long-lived serve. One a stop already reaped reads ECHILD and is
+/// dropped the same way.
+fn reap_ended(launched: &mut Vec<u32>) {
+    launched.retain(|&pid| {
+        i32::try_from(pid).is_ok_and(
+            |pid| unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } == 0,
+        )
+    });
 }
 
 /// Executes the oldest admitted Stop that has no recorded effect yet.
@@ -345,16 +365,17 @@ fn stop_definitively_refused(error: &crate::supervisor::SupervisorError) -> bool
     )
 }
 
-fn dispatch_once(service: &ControlService, configuration: &RuntimeConfig) {
+fn dispatch_once(service: &ControlService, configuration: &RuntimeConfig, launched: &mut Vec<u32>) {
     #[cfg(test)]
-    let _ = dispatch_once_inner(service, configuration, None);
+    let _ = dispatch_once_inner(service, configuration, launched, None);
     #[cfg(not(test))]
-    let _ = dispatch_once_inner(service, configuration);
+    let _ = dispatch_once_inner(service, configuration, launched);
 }
 
 pub(crate) fn dispatch_once_inner(
     service: &ControlService,
     configuration: &RuntimeConfig,
+    launched: &mut Vec<u32>,
     #[cfg(test)] fixture: Option<crate::supervisor::FixtureProgram>,
 ) -> Result<Option<crate::execution::ExecutionObservation>, ErrorCode> {
     use rusqlite::OptionalExtension;
@@ -399,12 +420,13 @@ pub(crate) fn dispatch_once_inner(
             .start_admitted_at(service, id, &crate::runtime_process::unix_now)
             .map_err(|_| ErrorCode::AttestationUnavailable)
     })();
-    if let Err(code) = result {
-        service
+    match &result {
+        Ok(observation) => launched.extend(observation.diagnostic_pid),
+        Err(code) => service
             .journal
             .lock()
             .map_err(|_| ErrorCode::Storage)?
-            .fail_before_launch(id, code, crate::runtime_process::unix_now()?)?;
+            .fail_before_launch(id, *code, crate::runtime_process::unix_now()?)?,
     }
     result.map(Some)
 }
