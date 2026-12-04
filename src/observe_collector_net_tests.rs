@@ -417,11 +417,30 @@ async fn wire_schema_and_fixed_paths_preserve_explicit_backfill() {
         "initial history did not use explicit zero cursor"
     );
     assert!(
-        !ledger
-            .iter()
-            .any(|r| r.contains("inbox") || r.contains("ack") || r.contains("messages")),
+        !ledger.iter().any(|r| touches_bus_state(r)),
         "collector fetched bus state"
     );
+    // The predicate itself: a host header that spells a bus word is not a bus request.
+    assert!(!touches_bus_state(
+        "GET /fed/v2/observe/snapshot HTTP/1.1\r\nhost: qhackzv2ab7mlnte\r\n\r\n"
+    ));
+    for target in ["/fed/v2/inbox?wait=0", "/fed/v2/inbox/m1/ack", "/fed/v2/messages"] {
+        assert!(touches_bus_state(&format!("GET {target} HTTP/1.1\r\n\r\n")));
+    }
+}
+
+/// Whether a recorded request head targets a bus-state endpoint (`/fed/v2/inbox`,
+/// `.../ack`, `/fed/v2/messages`). Only the request-line path is read: the head also
+/// carries a `host` header holding a random base32 node name, which can spell `ack`.
+fn touches_bus_state(request: &str) -> bool {
+    let line = request.lines().next().unwrap_or_default();
+    let target = line.split(' ').nth(1).expect("request line has a target");
+    let route = target.split('?').next().unwrap_or_default();
+    route.split('/').any(|segment| {
+        ["inbox", "ack", "messages"]
+            .iter()
+            .any(|bus| segment.starts_with(bus))
+    })
 }
 
 #[tokio::test]
