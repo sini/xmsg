@@ -928,12 +928,16 @@ async fn poll_source(client: Arc<Client>, state: Arc<State>, index: usize) {
                     )
                     .await
                     {
+                        // A failed snapshot is retried at the next poll, not the next 30 s refresh:
+                        // until one is stored the node shows no endpoints.
+                        snapshot_due = true;
                         mark_storage_error(&state, source.node.clone(), error).await;
                     } else {
                         accepted_scope(&state, &source.node, scope);
                     }
                 }
                 Err(error) => {
+                    snapshot_due = true;
                     failure = Some(error);
                 }
             }

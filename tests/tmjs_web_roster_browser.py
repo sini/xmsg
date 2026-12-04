@@ -16,7 +16,7 @@ import threading
 import urllib.parse
 from pathlib import Path
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 CANONICAL_CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
@@ -526,7 +526,9 @@ def main():
                             assert rows.nth(0).get_attribute("data-endpoint") == "b-input@laptop-a"
                             assert rows.nth(1).get_attribute("data-endpoint") == "a-perm@laptop-a"
                             assert rows.nth(2).get_attribute("data-endpoint") == "z-idle@laptop-a"
-                            assert page.locator("[data-node='laptop-stale'] .mc-status-unreachable").count() == 1
+                            # node_unreachable arrives on the separate attention subscription, so it can
+                            # land after the fleet snapshot that drew the badge: wait for it.
+                            expect(page.locator("[data-node='laptop-stale'] .mc-status-unreachable")).to_have_count(1, timeout=5000)
                             assert page.locator("[data-node='old-retained'] button", has_text="Node detail").count() == 0
                             # WR-6: history_hidden immediate deletion + detail teardown
                             page.locator("[data-node='laptop-a'] button", has_text="Node detail").click()

@@ -539,7 +539,8 @@ lowered ceiling.
 
 Polling uses at least two seconds between requests to one node, one request in
 flight per node and eight globally, with a five-second whole-RPC deadline. Rate
-limits back off rather than becoming successful empty histories. The HTTP view is
+limits back off rather than becoming successful empty histories. A failed snapshot,
+including one refused a store slot, is retried at the next poll. The HTTP view is
 bounded to 64 connections, eight requests and a five-second admitted-request budget,
 including response delivery;
 introspection has a two-second deadline and 64 KiB streamed-response cap. Bearers

@@ -901,6 +901,82 @@ async fn events_backoff_is_applied_to_scheduler() {
     backoff_case(false).await;
 }
 
+async fn failed_snapshot_case(refuse_ingest: bool) {
+    let fixture = Fixture::new().await;
+    let exporter = net::tests::Fixture::new().await;
+    let config = exporter.load().unwrap();
+    let node = config.sources[0].node.clone();
+    let store = Arc::new(
+        Store::open(
+            &fixture.files.path().join("failed-snapshot"),
+            vec![NodePolicy {
+                relay: None,
+                node: node.clone(),
+                labels: false,
+                supported: true,
+            }],
+            Arc::new(|| 1000),
+        )
+        .unwrap(),
+    );
+    let snapshot = serde_json::to_vec(&ExportSnapshot {
+        v: 2,
+        node: node.clone(),
+        scope: "a".repeat(64),
+        observed_at: 1000,
+        endpoints: vec![],
+        truncated: false,
+        available: SnapshotAvailability::Available,
+        activity: crate::activity::SnapshotActivity {
+            status: crate::activity::ActivityStatus::Disabled,
+            complete: true,
+        },
+    })
+    .unwrap();
+    let state = scheduler_state(&fixture, &node, store.clone());
+    // Fail the first snapshot either at the source or at the store's single admission slot.
+    let held = if refuse_ingest {
+        exporter.set_response("200 OK", "", &snapshot);
+        Some(state.store_slots.clone().try_acquire_owned().unwrap())
+    } else {
+        exporter.set_response("503 Service Unavailable", "", b"");
+        None
+    };
+    let task = tokio::spawn(poll_source(
+        Arc::new(Client::new(&config).unwrap()),
+        state.clone(),
+        0,
+    ));
+    if refuse_ingest {
+        eventually(|| state.store_slot_refusals.load(Ordering::SeqCst) >= 1).await;
+        drop(held);
+    } else {
+        eventually(|| exporter.requests.load(Ordering::SeqCst) == 1).await;
+        exporter.set_response("200 OK", "", &snapshot);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while exporter.requests.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+        tokio::task::yield_now().await;
+    }
+    task.abort();
+    let _ = task.await;
+    let ledger = exporter.ledger.lock().unwrap();
+    assert!(ledger.len() >= 2, "poller stopped after a failed snapshot");
+    assert!(
+        ledger[1].starts_with("GET /fed/v2/observe/snapshot?"),
+        "failed snapshot was not retried at the next poll (refuse_ingest={refuse_ingest}): {:?}",
+        ledger[1]
+    );
+}
+#[tokio::test]
+async fn failed_snapshot_fetch_is_retried_at_next_poll() {
+    failed_snapshot_case(false).await;
+}
+#[tokio::test]
+async fn refused_snapshot_ingest_is_retried_at_next_poll() {
+    failed_snapshot_case(true).await;
+}
+
 #[tokio::test]
 async fn runtime_preserves_original_future_kind() {
     let fixture = Fixture::new().await;
