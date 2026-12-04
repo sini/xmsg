@@ -180,6 +180,7 @@
   "lifecycle::tests::a_decided_permission_request_is_not_reported_as_awaiting_approval",
   "lifecycle::tests::a_finished_turn_is_never_reported_as_awaiting_anything",
   "lifecycle::tests::a_refused_permission_is_counted_and_shown_in_status",
+  "lifecycle::tests::a_reviewed_digest_binds_the_requested_base_and_budget",
   "lifecycle::tests::a_running_supervisor_reads_working_and_is_ready_only_with_its_journaled_bus_address",
   "lifecycle::tests::adapter_and_native_artifact_drift_each_block_queued_effects",
   "lifecycle::tests::adapter_record_expiry_blocks_queued_frame_with_current_caller_and_turn",

@@ -165,16 +165,12 @@ impl RuntimeConfig {
         let workspace = self
             .workspaces
             .iter()
+            // No base match: the requested base is hashed below, so a reviewed record binds it.
             .find(|w| {
                 w.repo_id == resolved.workspace.repo_identity
                     && w.destination_selector == resolved.workspace.destination_selector
             })
             .ok_or(ErrorCode::InvalidConfiguration)?;
-        // A dispatch's own base is checked against the repository, not qualified: hash the configured one.
-        let requested = crate::protocol::WorkspaceSpec {
-            base_revision: workspace.base_revision.clone(),
-            ..resolved.workspace.clone()
-        };
         let bytes = serde_json::to_vec(&(
             &self.paths,
             &self.launch_environment,
@@ -185,7 +181,7 @@ impl RuntimeConfig {
             &resolved.model,
             &resolved.environment,
             &resolved.profile,
-            &requested,
+            &resolved.workspace,
             &resolved.budget,
         ))
         .map_err(invalid)?;

@@ -3945,6 +3945,25 @@ fn attention_status(f: &Fixture) -> crate::protocol::StatusReport {
     .0
 }
 #[test]
+fn a_reviewed_digest_binds_the_requested_base_and_budget() {
+    let f = fixture();
+    let template = &f.configuration.control.defaults[0].resolved;
+    let digest = |resolved: &crate::capability::ResolvedDispatch| {
+        f.configuration.effective_digest(resolved).unwrap()
+    };
+    assert_eq!(
+        digest(template),
+        template.qualification.effective_config_digest,
+        "the qualified template does not reproduce its own digest"
+    );
+    let mut based = template.clone();
+    based.workspace.base_revision = "c".repeat(40);
+    assert_ne!(digest(&based), digest(template), "base not bound");
+    let mut budgeted = template.clone();
+    budgeted.budget.max_wall_ms -= 1;
+    assert_ne!(digest(&budgeted), digest(template), "budget not bound");
+}
+#[test]
 fn a_running_supervisor_reads_working_and_is_ready_only_with_its_journaled_bus_address() {
     let f = fixture();
     let status = attention_status(&f);

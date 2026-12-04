@@ -832,17 +832,125 @@ fn real_acp_fixture(scenario: AcpScenario) {
             .clone();
         records.push(bad_record);
     }
-    let mut service = ControlService::open(
-        &configuration.paths.journal,
-        xmsg::client::current_uid(),
-        configuration.control.clone(),
-        ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
-    )
-    .unwrap()
-    .fixture_attributed("worker");
-    service.journal.lock().unwrap().runtime_policy = Some(Arc::new(
-        crate::runtime_policy::RuntimePolicy::fixture(configuration.clone(), records, executor),
-    ));
+    let with_base = |request: &ControlRequest, base: &str| {
+        let mut request = request.clone();
+        let Action::Dispatch(args) = &mut request.action else {
+            unreachable!()
+        };
+        args.requested.base_revision = Some(base.into());
+        request
+    };
+    let configured_base = configuration.workspaces[0].base_revision.clone();
+    // The explicit base is a second commit; its annotated tag's object id is not a commit.
+    let explicit = explicit_base.then(|| {
+        let repo = root.join("repo");
+        fs::write(repo.join("tracked.txt"), b"explicit\n").unwrap();
+        let author = [
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@invalid",
+        ];
+        git(
+            &repo,
+            &[&author[..], &["commit", "-qam", "explicit"]].concat(),
+        );
+        git(
+            &repo,
+            &[&author[..], &["tag", "-a", "-m", "explicit", "explicit"]].concat(),
+        );
+        let base = git(&repo, &["rev-parse", "HEAD"]);
+        let tag = git(&repo, &["rev-parse", "explicit"]);
+        assert_ne!(base, configured_base);
+        assert_ne!(tag, base);
+        (base, tag)
+    });
+    if let Some((base, _)) = &explicit {
+        // Reviewed mode: the qualified digest binds the base, so another base needs its own record.
+        let mut reviewed = configuration.clone();
+        reviewed.paths.journal = root.join("reviewed-journal.db");
+        // The digest covers the paths, so the separate journal needs its own qualified digest.
+        let digest = reviewed
+            .effective_digest(&reviewed.control.defaults[0].resolved)
+            .unwrap();
+        reviewed.control.defaults[0]
+            .resolved
+            .qualification
+            .effective_config_digest = digest.clone();
+        let mut reviewed_records = records.clone();
+        for record in &mut reviewed_records {
+            record.key.effective_config_digest = digest.clone();
+        }
+        let service = ControlService::open(
+            &reviewed.paths.journal,
+            xmsg::client::current_uid(),
+            reviewed.control.clone(),
+            ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+        )
+        .unwrap()
+        .fixture_attributed("worker");
+        service.journal.lock().unwrap().runtime_policy =
+            Some(Arc::new(crate::runtime_policy::RuntimePolicy::fixture(
+                reviewed.clone(),
+                reviewed_records,
+                executor.clone(),
+            )));
+        let dispatch = |id: &str, base: &str| {
+            service
+                .lifecycle(
+                    peer(),
+                    with_base(
+                        &ControlRequest::dispatch(id.into(), "never launched".into()),
+                        base,
+                    ),
+                    now,
+                )
+                .unwrap()
+                .receipt
+                .authorization
+        };
+        assert_eq!(
+            dispatch("reviewed-unqualified", base),
+            crate::protocol::Authorization::Denied {
+                code: ErrorCode::InvalidConfiguration.to_string()
+            },
+            "a reviewed record admitted a base it does not bind"
+        );
+        let qualified = dispatch("reviewed-qualified", &configured_base);
+        assert!(
+            matches!(qualified, crate::protocol::Authorization::Allowed { .. }),
+            "the reviewed control refused its own qualified base: {qualified:?}"
+        );
+        // Owner trust (the deployed mode) is where a dispatch picks its own base.
+        configuration.owner_trust = true;
+        for grant in &mut configuration.control.grants {
+            grant.principal = crate::auth::OWNER_PRINCIPAL.into();
+        }
+    }
+    let mut service = if explicit_base {
+        ControlService::open_owner_trust(
+            &configuration.paths.journal,
+            xmsg::client::current_uid(),
+            configuration.control.clone(),
+            ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+        )
+        .unwrap()
+        .with_runtime_configuration(configuration.clone())
+        .unwrap()
+    } else {
+        let service = ControlService::open(
+            &configuration.paths.journal,
+            xmsg::client::current_uid(),
+            configuration.control.clone(),
+            ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+        )
+        .unwrap()
+        .fixture_attributed("worker");
+        service.journal.lock().unwrap().runtime_policy = Some(Arc::new(
+            crate::runtime_policy::RuntimePolicy::fixture(configuration.clone(), records, executor),
+        ));
+        service
+    };
     runtime.fixture.as_mut().unwrap().acp_configuration = Some(configuration.clone());
     let mut repeated_outcome = None;
     if prelaunch_failure {
@@ -971,47 +1079,36 @@ fn real_acp_fixture(scenario: AcpScenario) {
             team_id: "team-a".into(),
         });
     }
-    let with_base = |request: &ControlRequest, base: &str| {
-        let mut request = request.clone();
-        let Action::Dispatch(args) = &mut request.action else {
-            unreachable!()
+    if let Some((base, tag)) = &explicit {
+        let invalid = crate::protocol::Authorization::Denied {
+            code: ErrorCode::InvalidConfiguration.to_string(),
         };
-        args.requested.base_revision = Some(base.into());
-        request
-    };
-    let configured_base = configuration.workspaces[0].base_revision.clone();
-    let explicit = explicit_base.then(|| {
-        let repo = root.join("repo");
-        fs::write(repo.join("tracked.txt"), b"explicit\n").unwrap();
-        git(
-            &repo,
-            &[
-                "-c",
-                "user.name=fixture",
-                "-c",
-                "user.email=fixture@invalid",
-                "commit",
-                "-qam",
-                "explicit",
-            ],
-        );
-        let base = git(&repo, &["rev-parse", "HEAD"]);
-        assert_ne!(base, configured_base);
-        let unknown = with_base(
-            &ControlRequest::dispatch("unknown-base".into(), "never launched".into()),
-            &"e".repeat(40),
-        );
-        let refused = service.lifecycle(peer(), unknown, now).unwrap();
-        assert_eq!(
-            refused.receipt.authorization,
-            crate::protocol::Authorization::Denied {
-                code: ErrorCode::InvalidConfiguration.to_string()
-            },
-            "a base that is not a commit in the configured repository was admitted"
-        );
-        good = with_base(&good, &base);
-        base
-    });
+        for (id, unknown, why) in [
+            (
+                "unknown-base",
+                "e".repeat(40),
+                "a base that is not a commit in the configured repository was admitted",
+            ),
+            (
+                "tag-base",
+                tag.clone(),
+                "an annotated tag's object id was admitted as a base",
+            ),
+        ] {
+            let refused = service
+                .lifecycle(
+                    peer(),
+                    with_base(
+                        &ControlRequest::dispatch(id.into(), "never launched".into()),
+                        &unknown,
+                    ),
+                    now,
+                )
+                .unwrap();
+            assert_eq!(refused.receipt.authorization, invalid, "{why}");
+        }
+        good = with_base(&good, base);
+    }
     let admitted = service.lifecycle(peer(), good.clone(), now).unwrap();
     assert!(
         matches!(
@@ -1287,7 +1384,7 @@ fn real_acp_fixture(scenario: AcpScenario) {
             "ready without the registered address of {name}: {status:?}"
         );
     }
-    if let Some(base) = &explicit {
+    if let Some((base, _)) = &explicit {
         let (destination, recorded): (String, String) = service
             .journal
             .lock()

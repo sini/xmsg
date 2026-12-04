@@ -50,12 +50,17 @@ pub(crate) fn run_until(manifest: ChildManifest, expires: Instant) -> Result<(),
         #[cfg(test)]
         _ => return Err(SupervisorError::Protocol),
     };
+    // An owner-trust fixture runs the production policy, which derives its own records.
     #[cfg(test)]
-    let policy = if let Backend::Acp {
-        fixture_records: Some(records),
-        ..
-    } = &manifest.backend
-    {
+    let fixture_records = match &manifest.backend {
+        Backend::Acp {
+            fixture_records: Some(records),
+            ..
+        } if !configuration.owner_trust => Some(records),
+        _ => None,
+    };
+    #[cfg(test)]
+    let policy = if let Some(records) = fixture_records {
         let executor = std::sync::Arc::new(crate::runtime_config::ExecutableArtifact::observe(
             &std::env::current_exe()?,
         )?);
@@ -71,13 +76,7 @@ pub(crate) fn run_until(manifest: ChildManifest, expires: Instant) -> Result<(),
     let policy = crate::runtime_policy::RuntimePolicy::reviewed(configuration.as_ref().clone())?;
     let mut journal = Journal::open_existing(&configuration.paths.journal)?;
     #[cfg(test)]
-    if matches!(
-        &manifest.backend,
-        Backend::Acp {
-            fixture_records: Some(_),
-            ..
-        }
-    ) {
+    if fixture_records.is_some() {
         policy.callers.restore_fixture(&journal.db)?;
     }
     journal.runtime_policy = Some(std::sync::Arc::new(policy));
@@ -287,13 +286,7 @@ pub(crate) fn run_until(manifest: ChildManifest, expires: Instant) -> Result<(),
         expires,
         content: content.take(),
         #[cfg(test)]
-        refresh_caller_fixtures: matches!(
-            &manifest.backend,
-            Backend::Acp {
-                fixture_records: Some(_),
-                ..
-            }
-        ),
+        refresh_caller_fixtures: fixture_records.is_some(),
     };
     let hello_deadline = expires.min(Instant::now() + Duration::from_secs(2));
     crate::supervisor::frame_until(

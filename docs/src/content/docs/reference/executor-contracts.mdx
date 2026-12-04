@@ -234,9 +234,13 @@ it does for the configured base. A commit it cannot find is refused with
 `invalid_configuration` and admits nothing. The workspace is created at that
 commit, and the journal records it as the dispatch's base, which `result`
 reports as `base_revision`. The repository, approved root and destination stay
-the configured ones; an adapter qualification record binds the configured
-base, not the requested one. The base is part of the request, so the same
-`request_id` with a different base is a changed input and conflicts.
+the configured ones. Under a reviewed adapter qualification record the base is
+part of the qualified digest, so a different base needs its own record and is
+otherwise refused with `invalid_configuration`. Under
+[owner trust](#owner-trust) any commit in the configured repository is
+accepted. An annotated tag's object ID is not a commit and is refused. The base
+is part of the request, so the same `request_id` with a different base is a
+changed input and conflicts.
 
 ```json
 {"version":1,"request_id":"lane-7","verb":"dispatch","target":null,
