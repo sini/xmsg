@@ -1471,7 +1471,40 @@ fn real_acp_fixture(scenario: AcpScenario) {
         assert_eq!(response["error"]["code"], -32601);
         assert!(response.get("result").is_none());
     }
-    if refused_permission {
+    if unrecorded_refusal {
+        // The supervisor stops serving rather than drop the refusal. It then kills its own
+        // process group at once, which can kill the fake before it reports the Cancel, so
+        // only the group's exit, the child's error and the session state are asserted.
+        let group = -i32::try_from(started.diagnostic_pid.unwrap()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while unsafe { libc::kill(group, 0) } == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_ne!(
+            unsafe { libc::kill(group, 0) },
+            0,
+            "an unrecorded refusal was swallowed and the teammate's process group kept running"
+        );
+        let result: serde_json::Value =
+            serde_json::from_slice(&fs::read(trace.with_extension("runtime-result")).unwrap())
+                .unwrap();
+        assert_eq!(result["error"], "Journal(Storage)");
+        let state: String = service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT state FROM sessions WHERE id=?1",
+                [&started.identity.session_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_ne!(
+            state, "background",
+            "an unrecorded refusal was swallowed and the session kept serving"
+        );
+    } else if refused_permission {
         // An expiring request is answered only once its deadline passes, so allow several phases.
         let mut denied = (0..4)
             .find_map(|_| accept_fixture(&buffer_barrier, "native permission answer").ok())
@@ -1487,81 +1520,55 @@ fn real_acp_fixture(scenario: AcpScenario) {
             .find(|frame| frame["id"] == request)
             .unwrap();
         assert_eq!(response["result"]["outcome"]["outcome"], "cancelled");
-        if unrecorded_refusal {
-            // The supervisor stops serving rather than drop the refusal: the prompt's end_turn,
-            // sent after the Cancel, is never observed, so the session never reads background.
-            let group = -i32::try_from(started.diagnostic_pid.unwrap()).unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while unsafe { libc::kill(group, 0) } == 0 && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(50));
+        // The child answers Cancel before it records the refusal, so wait for the record.
+        let session = Target::Session {
+            session_id: started.identity.session_id.clone(),
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            let status = crate::execution::journal_reports(
+                &service.journal.lock().unwrap().db,
+                &session,
+                now,
+            )
+            .unwrap()
+            .0;
+            if status.attention.refused_permissions > 0 || std::time::Instant::now() > deadline {
+                break status;
             }
-            let state: String = service
-                .journal
-                .lock()
-                .unwrap()
-                .db
-                .query_row(
-                    "SELECT state FROM sessions WHERE id=?1",
-                    [&started.identity.session_id],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_ne!(
-                state, "background",
-                "an unrecorded refusal was swallowed and the session kept serving"
-            );
-        } else {
-            // The child answers Cancel before it records the refusal, so wait for the record.
-            let session = Target::Session {
-                session_id: started.identity.session_id.clone(),
-            };
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            let status = loop {
-                let status = crate::execution::journal_reports(
-                    &service.journal.lock().unwrap().db,
-                    &session,
-                    now,
-                )
-                .unwrap()
-                .0;
-                if status.attention.refused_permissions > 0 || std::time::Instant::now() > deadline
-                {
-                    break status;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            };
-            assert_eq!(
-                status.attention.refused_permissions, 1,
-                "a cancelled native permission request left no record in Status"
-            );
-            let last = status.attention.last_refused_permission.unwrap();
-            let (tool, reason) = match scenario {
-                AcpScenario::ExpiredPermission => (Some("refused-tool"), "expired"),
-                AcpScenario::AutoCancelledPermission => (None, "turn_not_live"),
-                _ => (Some("refused-tool"), "not_supported"),
-            };
-            assert_eq!(
-                (last.tool_call_id.as_deref(), last.reason.as_str()),
-                (tool, reason)
-            );
-            assert_eq!(last.turn_id.is_some(), tool.is_some());
-            assert_ne!(
-                status.attention.state,
-                crate::protocol::AttentionState::AwaitingApproval
-            );
-            let pending: (i64, i64) = service
-                .journal
-                .lock()
-                .unwrap()
-                .db
-                .query_row(
-                    "SELECT COUNT(*),COUNT(CASE WHEN state='expired' THEN 1 END) FROM native_pending",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .unwrap();
-            assert_eq!(pending, if expired_permission { (1, 1) } else { (0, 0) });
-        }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(
+            status.attention.refused_permissions, 1,
+            "a cancelled native permission request left no record in Status"
+        );
+        let last = status.attention.last_refused_permission.unwrap();
+        let (tool, reason) = match scenario {
+            AcpScenario::ExpiredPermission => (Some("refused-tool"), "expired"),
+            AcpScenario::AutoCancelledPermission => (None, "turn_not_live"),
+            _ => (Some("refused-tool"), "not_supported"),
+        };
+        assert_eq!(
+            (last.tool_call_id.as_deref(), last.reason.as_str()),
+            (tool, reason)
+        );
+        assert_eq!(last.turn_id.is_some(), tool.is_some());
+        assert_ne!(
+            status.attention.state,
+            crate::protocol::AttentionState::AwaitingApproval
+        );
+        let pending: (i64, i64) = service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT COUNT(*),COUNT(CASE WHEN state='expired' THEN 1 END) FROM native_pending",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(pending, if expired_permission { (1, 1) } else { (0, 0) });
     }
     if fairness {
         let mut buffered = accept_fixture(&buffer_barrier, "buffered native fairness").unwrap();
