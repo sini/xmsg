@@ -1474,16 +1474,19 @@ fn real_acp_fixture(scenario: AcpScenario) {
     if unrecorded_refusal {
         // The supervisor stops serving rather than drop the refusal. It then kills its own
         // process group at once, which can kill the fake before it reports the Cancel, so
-        // only the group's exit, the child's error and the session state are asserted.
-        let group = -i32::try_from(started.diagnostic_pid.unwrap()).unwrap();
+        // assert what survives that: the execution lease, held by the supervisor and the
+        // native child, is released, the child's error, and that the session never reads
+        // background. The group itself may linger as an unreaped zombie, so it is not polled.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while unsafe { libc::kill(group, 0) } == 0 && std::time::Instant::now() < deadline {
+        while acp_lease_state(&runtime.root, &started.identity) != "free"
+            && std::time::Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert_ne!(
-            unsafe { libc::kill(group, 0) },
-            0,
-            "an unrecorded refusal was swallowed and the teammate's process group kept running"
+        assert_eq!(
+            acp_lease_state(&runtime.root, &started.identity),
+            "free",
+            "an unrecorded refusal was swallowed and the teammate kept running"
         );
         let result: serde_json::Value =
             serde_json::from_slice(&fs::read(trace.with_extension("runtime-result")).unwrap())
