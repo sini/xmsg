@@ -8219,7 +8219,8 @@ pub(crate) async fn answer_list_query_mode(
             Ok((entries, truncated)) => FedListAnswer::Ok {
                 v: include_tags.then_some(if filter.is_some() { 4 } else { 3 }),
                 entries,
-                truncated,
+                // A hub older than v4 refuses an answer with fields it does not know.
+                truncated: truncated && filter.is_some(),
             },
             Err(e) => {
                 tracing::warn!("list for '{peer_key}' failed: {e}");

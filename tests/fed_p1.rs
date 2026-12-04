@@ -5357,3 +5357,69 @@ async fn test_routed_list_unknown_nodes_and_older_leaf() {
         "{listed}"
     );
 }
+
+/// Parks `n` instances on `node`, the newest a minute ago: more history than one `list`
+/// answer can carry.
+fn park_history(node: &TestNode, n: usize) {
+    let db = node.db.lock().unwrap();
+    let now = storage::now_epoch_secs();
+    for i in 0..n {
+        let id = format!("{i:08x}-0000-4000-8000-{i:012x}");
+        storage::mark_live(&db, &id, "claude", now - 60 - i as i64).unwrap();
+    }
+}
+
+/// A routed member with a large parked history, listed through the hub (v4): a default
+/// list asks for live entries only and reads `ok` with none cut; an inactive list reads
+/// `ok`, cut, with the member's `truncated` reaching the asker through the hub.
+async fn routed_list_is_bounded(trio: &RoutedTrio, member: &TestNode, node: &str, live: &str) {
+    park_history(member, 900);
+    let list = list_on(&trio.origin, Some(node)).await;
+    assert_eq!(list["status"], "ok", "{list}");
+    let status = node_status(&list, node);
+    assert_eq!(status["status"], "ok", "{list}");
+    assert!(status.get("detail").is_none(), "live list was cut: {list}");
+    let addrs: Vec<&str> = list["recipients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["address"].as_str().unwrap())
+        .collect();
+    assert_eq!(addrs, [format!("{live}@{node}")], "{list}");
+
+    let inactive = agent_request(
+        &trio.origin,
+        serde_json::json!({"action": "list", "node": node, "status": "inactive", "limit": 500}),
+    )
+    .await;
+    assert_eq!(inactive["status"], "ok", "{inactive}");
+    let status = node_status(&inactive, node);
+    assert_eq!(status["status"], "ok", "{inactive}");
+    assert_eq!(status["detail"], "truncated", "{inactive}");
+    assert_eq!(inactive["truncated"], true, "{inactive}");
+    let n = inactive["recipients"].as_array().unwrap().len();
+    assert!(n > 0 && n <= 500, "{n}: {inactive}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_routed_list_v4_filter_crosses_the_hub_to_a_node() {
+    let trio = routed_trio(TrioGrants {
+        origin_route_allow: LISTING,
+        second: true,
+        ..TRIO
+    })
+    .await;
+    let (second, second_node) = trio.second.as_ref().unwrap();
+    routed_list_is_bounded(&trio, second, second_node, ROUTE_SECOND_SESSION).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_routed_list_v4_filter_crosses_the_hub_to_a_leaf_mailbox() {
+    let trio = routed_trio(TrioGrants {
+        origin_route_allow: LISTING,
+        leaf_route_allow: LISTING,
+        ..TRIO
+    })
+    .await;
+    routed_list_is_bounded(&trio, &trio.leaf, &trio.leaf_node, ROUTE_LEAF_SESSION).await;
+}

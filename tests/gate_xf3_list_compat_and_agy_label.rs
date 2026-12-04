@@ -883,6 +883,16 @@ async fn test_oracle_1_pre_xl1_wire_compat_direct_and_dialout() {
         "agent-on-newb",
         &inbox_b_inproc.sock,
     );
+    // More parked history than one answer carries: the leaf cuts its answer, and an older
+    // hub, which knows no `truncated`, must still read it.
+    {
+        let conn = rusqlite::Connection::open(&node_new_b_direct.db_path).unwrap();
+        let now = xmsg::storage::now_epoch_secs();
+        for i in 0..1200usize {
+            let id = format!("{i:08x}-0000-4000-8000-{i:012x}");
+            xmsg::storage::mark_live(&conn, &id, "claude", now - 60 - i as i64).unwrap();
+        }
+    }
     ready_to_query.store(true, std::sync::atomic::Ordering::SeqCst);
 
     let dialout_ans_bytes = tokio::time::timeout(Duration::from_secs(5), ans_rx)
@@ -897,6 +907,11 @@ async fn test_oracle_1_pre_xl1_wire_compat_direct_and_dialout() {
             assert!(
                 entries.iter().any(|e| e.id == id_b_inproc),
                 "expected {id_b_inproc} in dial-out entries: {entries:?}"
+            );
+            assert!(
+                entries.len() < 1200,
+                "the leaf's answer is cut to its read cap: {} entries",
+                entries.len()
             );
         }
         PreXl1FedListAnswer::Denied => panic!("unexpected denied answer"),
