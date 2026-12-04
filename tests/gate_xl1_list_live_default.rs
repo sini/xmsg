@@ -947,6 +947,8 @@ async fn test_oracle_6_large_parked_history_bounded_remote_list() {
     let (st, live) = a.http_get("/v1/recipients").await;
     assert_eq!(st, 200, "{live}");
     assert_eq!(node(&live, "eve.b")["status"], "ok", "{live}");
+    // Asked for its live entries alone, the peer had nothing to cut.
+    assert!(node(&live, "eve.b").get("detail").is_none(), "{live}");
     let from_b: Vec<&Value> = live["recipients"]
         .as_array()
         .unwrap()
@@ -1001,4 +1003,12 @@ async fn test_oracle_6c_bare_name_resolves_on_a_peer_with_large_history() {
     );
     assert_eq!(sent["address"], format!("{ID_LIVE}@eve.b"), "{sent}");
     assert_eq!(sent["outcome"], "delivered", "{sent}");
+
+    // The oldest parked instance: far past what a whole listing could carry, found because
+    // resolution asks the peer for that ID alone.
+    let oldest = format!("{:08x}-0000-4000-8000-{:012x}", PARKED - 1, PARKED - 1);
+    let (st, sent) = a.http_send(&oldest, "hello").await;
+    assert_eq!(st, 202, "bare ID of a parked instance deep in a peer's history: {sent}");
+    assert_eq!(sent["address"], format!("{oldest}@eve.b"), "{sent}");
+    assert_eq!(sent["outcome"], "queued", "{sent}");
 }
