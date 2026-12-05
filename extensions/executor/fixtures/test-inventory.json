@@ -306,6 +306,7 @@
   "multiplexer::tests::tmux_launch_output_becomes_the_attach_point",
   "multiplexer::tests::tmux_stop_of_a_gone_session_leaves_a_prefix_sibling_alone",
   "multiplexer::tests::tmux_stop_signals_only_the_recorded_pane_process_and_reports_a_survivor",
+  "multiplexer_exit_is_recorded_through_a_busy_journal",
   "multiplexer_graceful_stop_sends_the_quit_keys_and_records_the_exit",
   "multiplexer_late_launch_removes_the_session_it_could_not_supervise",
   "multiplexer_launch_onto_a_taken_name_fails_and_leaves_that_session",
