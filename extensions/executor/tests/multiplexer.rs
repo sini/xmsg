@@ -928,47 +928,157 @@ fn multiplexer_teammate_is_readopted_by_a_restarted_serve() {
 
 #[test]
 fn multiplexer_runtime_starts_in_the_configured_systemd_scope() {
-    let Some(f) = start_with(&[], |_, socket, configuration| {
-        // A systemd-run stand-in: it records its arguments, then runs the command after `--`
-        // in place, as `systemd-run --scope` does.
-        let log = socket.with_file_name("systemd-run.log");
-        let fake = socket.with_file_name("systemd-run");
-        std::fs::write(
-            &fake,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{log}'\nprintf 'xdg=%s\\n' \"${{XDG_RUNTIME_DIR:-unset}}\" >> '{log}'\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
-                log = log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
-        configuration.multiplexers[0].systemd_run = Some(pinned(fake));
+    let (Some(systemd_run), Some(systemctl)) = (find("systemd-run"), find("systemctl")) else {
+        eprintln!("skipped: systemd user scopes are unavailable");
+        return;
+    };
+    if !Command::new(&systemctl)
+        .args(["--user", "show-environment"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        eprintln!("skipped: systemd user manager is unavailable");
+        return;
+    }
+    let Some(f) = start_with(&[], |_, _, configuration| {
+        configuration.multiplexers[0].systemd_run =
+            Some(pinned(systemd_run.canonicalize().unwrap()));
+        configuration.control.defaults[0]
+            .resolved
+            .budget
+            .worker_slots = 2;
     }) else {
         return;
     };
-    let status = f.dispatch();
-    let pid = status["attach"]["pid"].as_u64().unwrap();
-    let log = std::fs::read_to_string(f.socket.with_file_name("systemd-run.log")).unwrap();
-    let lines: Vec<&str> = log.lines().collect();
-    for expected in ["--user", "--scope", "--quiet", "--collect", "--", "runtime"] {
-        assert!(lines.contains(&expected), "{expected} missing: {log}");
+    f.dispatch();
+    let reply = f.call(
+        "dispatch-two",
+        "dispatch",
+        json!({"kind":"team","team_id":"team"}),
+        json!({"brief":"second teammate"}),
+    );
+    assert_eq!(
+        reply["receipt"]["authorization"]["state"], "allowed",
+        "{reply}"
+    );
+    let session = reply["dispatch"]["session_id"].as_str().unwrap();
+    let second_session = format!("=xmsg-team-{session}-g1");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let second = loop {
+        let (found, pane) = f.tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            &format!("{second_session}:"),
+            "#{pane_pid}",
+        ]);
+        if found {
+            if let Ok(pid) = pane.trim().parse::<u64>() {
+                break pid;
+            }
+        }
+        assert!(Instant::now() < deadline, "{reply}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let journal = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+    let runtime: i64 = journal
+        .query_row(
+            "SELECT diagnostic_pid FROM executions WHERE session_id='session-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let cgroup = |pid| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+    let runtime = u64::try_from(runtime).unwrap();
+    let runtime_scope = cgroup(runtime);
+    let unit = runtime_scope
+        .lines()
+        .find_map(|line| {
+            line.rsplit('/')
+                .next()
+                .filter(|name| name.starts_with("xmsg-teammate-") && name.ends_with(".scope"))
+        })
+        .expect("teammate runtime has no systemd scope");
+    assert!(Command::new(&systemctl)
+        .args(["--user", "stop", unit])
+        .status()
+        .unwrap()
+        .success());
+    assert!(wait_gone(runtime));
+    assert!(
+        alive(second) && f.tmux(&["has-session", "-t", &second_session]).0,
+        "stopping the first runtime scope ended the second pane"
+    );
+    let (ok, server) = f.tmux(&["display-message", "-p", "#{pid}"]);
+    assert!(ok);
+    let server_scope = cgroup(server.trim().parse().unwrap());
+    assert!(server_scope.contains("/xmsg-tmux-"), "{server_scope}");
+    assert!(!cgroup(second).contains(unit));
+}
+
+#[test]
+fn multiplexer_scope_refusals_have_specific_prelaunch_reasons() {
+    for (stderr, expected) in [
+        (
+            "Failed to start transient scope unit: Unit example.scope was already loaded or has a fragment file.",
+            "scope unit already exists",
+        ),
+        (
+            "Failed to connect to user bus: No medium found",
+            "user manager is unavailable",
+        ),
+    ] {
+        let Some(f) = start_with(&[], |_, socket, configuration| {
+            let fake = socket.with_file_name("systemd-run");
+            std::fs::write(
+                &fake,
+                format!("#!/bin/sh\nprintf '%s\\n' '{stderr}' >&2\nexit 1\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+            configuration.multiplexers[0].systemd_run = Some(pinned(fake));
+        }) else {
+            return;
+        };
+        let reply = f.call(
+            "dispatch",
+            "dispatch",
+            json!({"kind":"team","team_id":"team"}),
+            json!({"brief":"scope refusal"}),
+        );
+        assert_eq!(
+            reply["receipt"]["authorization"]["state"], "allowed",
+            "{reply}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let failed = (0..).find_map(|attempt| {
+            let reply = f.call(
+                &format!("scope-status-{attempt}"),
+                "status",
+                json!({"kind":"session","session_id":"session-1"}),
+                json!({"max_events":1,"max_text_bytes":1024}),
+            );
+            if reply["status"]["state"] == "failed" || reply["status"]["startup_failure"].is_object() {
+                return Some(reply);
+            }
+            assert!(Instant::now() < deadline, "scope refusal: {reply}");
+            std::thread::sleep(Duration::from_millis(100));
+            None
+        }).unwrap();
+        assert_eq!(
+            failed["pre_launch_failure"]["code"], "pre_launch_failed",
+            "{failed}"
+        );
+        assert!(
+            failed["pre_launch_failure"]["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains(expected)),
+            "{failed}"
+        );
+        assert!(!f.tmux(&["has-session", "-t", "=xmsg-team-session-1-g1"]).0);
     }
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.starts_with("--unit=xmsg-teammate-") && l.ends_with("-a1")),
-        "{log}"
-    );
-    assert!(
-        lines
-            .iter()
-            .any(|l| *l == EXECUTOR || l.ends_with("/xmsg-executor")),
-        "{log}"
-    );
-    assert!(!lines.contains(&"xdg=unset"), "{log}");
-    f.stop(json!({}));
-    f.status_until("stopped", |s| s["state"] == "stopped");
-    assert!(wait_gone(pid));
 }
 
 #[test]
@@ -1101,4 +1211,51 @@ fn multiplexer_runtime_answers_its_socket_while_the_journal_is_busy() {
         "a supervisor request waited {slowest:?} on a busy journal"
     );
     assert!(!f.tmux(&["has-session", "-t", "=xmsg-team-session-1-g1"]).0);
+}
+
+#[test]
+fn multiplexer_records_exit_after_a_reader_blocks_commit() {
+    let Some(f) = start(&[]) else { return };
+    let status = f.dispatch();
+    let pid = status["attach"]["pid"].as_u64().unwrap();
+    let reader = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let mode: String = reader
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    let count: i64 = reader
+        .query_row("SELECT count(*) FROM executions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    assert!(
+        f.tmux(&[
+            "send-keys",
+            "-t",
+            "=xmsg-team-session-1-g1:",
+            "/quit7",
+            "Enter"
+        ])
+        .0
+    );
+    assert!(wait_gone(pid));
+    std::thread::sleep(Duration::from_secs(3));
+    reader.execute_batch("COMMIT").unwrap();
+
+    f.status_until("terminal exit", |status| status["state"] == "stopped");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let recorded: bool = reader
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM audit WHERE event='terminal_exited: exit status 7')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if recorded {
+            break;
+        }
+        assert!(Instant::now() < deadline, "terminal exit audit was lost");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

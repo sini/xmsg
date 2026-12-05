@@ -1505,7 +1505,7 @@ impl Journal {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(journal::metadata_error)?;
-        let changed=tx.execute("UPDATE executions SET state='stopped',cursor=?1 WHERE session_id=?2 AND generation=?3 AND identity=?4 AND cursor<=?1",params![integer(cursor)?,id.session_id,integer(id.generation)?,serde_json::to_string(id).map_err(storage)?]).map_err(storage)?;
+        let changed=tx.execute("UPDATE executions SET state='stopped',cursor=?1 WHERE session_id=?2 AND generation=?3 AND identity=?4 AND cursor<=?1",params![integer(cursor)?,id.session_id,integer(id.generation)?,serde_json::to_string(id).map_err(storage)?]).map_err(journal::metadata_error)?;
         if changed != 1 {
             return Err(ErrorCode::RequestConflict);
         }
@@ -1513,8 +1513,8 @@ impl Journal {
             "UPDATE sessions SET state='ended' WHERE id=?1 AND generation=?2",
             params![id.session_id, integer(id.generation)?],
         )
-        .map_err(storage)?;
-        tx.commit().map_err(storage)
+        .map_err(journal::metadata_error)?;
+        tx.commit().map_err(journal::metadata_error)
     }
 }
 
