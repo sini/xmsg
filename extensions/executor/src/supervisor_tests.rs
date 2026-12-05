@@ -507,8 +507,12 @@ fn a_runtime_slower_to_start_than_three_seconds_launches_within_the_default_wait
     real_acp_fixture(AcpScenario::SlowStartup);
 }
 #[test]
-fn a_runtime_that_dies_at_startup_shows_its_redacted_stderr_tail_in_status() {
+fn a_runtime_whose_adapter_dies_at_startup_names_the_exit_in_status() {
     real_acp_fixture(AcpScenario::StartupStderr);
+}
+#[test]
+fn one_startup_deadline_covers_every_bootstrap_reply() {
+    real_acp_fixture(AcpScenario::StartupTotal);
 }
 enum AcpScenario {
     Stop,
@@ -516,6 +520,7 @@ enum AcpScenario {
     SelfEnded,
     SlowStartup,
     StartupStderr,
+    StartupTotal,
     Bootstrap,
     CodexEnvironment,
     PassEnvironment,
@@ -701,6 +706,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
     };
     let slow_startup = matches!(scenario, AcpScenario::SlowStartup);
     let startup_stderr = matches!(scenario, AcpScenario::StartupStderr);
+    let startup_total = matches!(scenario, AcpScenario::StartupTotal);
     // A slow start then runs like a teammate that ends on its own, which reaps it.
     let self_ended = matches!(scenario, AcpScenario::SelfEnded) || slow_startup;
     let mut launched = Vec::new();
@@ -891,6 +897,13 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
         configuration.programs[0]
             .arguments
             .push("stderr-die".into());
+    }
+    if startup_total {
+        // Four replies of 1.2 s each: every one inside 3 s, the whole startup well past it.
+        configuration.startup_timeout_ms = Some(3_000);
+        configuration.programs[0]
+            .arguments
+            .extend(["slow-each".into(), "1.2".into()]);
     }
     if fairness {
         configuration.programs[0].arguments.extend([
@@ -1374,34 +1387,60 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
     } else {
         controller.start_admitted_at(&service, 1, &crate::runtime_process::unix_now)
     };
-    if startup_stderr {
+    if startup_stderr || startup_total {
+        use crate::protocol::{StartupFailureCode, StartupPhase};
         assert!(
             matches!(started, Err(SupervisorError::Unknown)),
-            "a runtime whose adapter died at startup was launched: {started:?}"
+            "a runtime that never got ready was launched: {started:?}"
         );
         let status = session_report(&service).0;
         assert_eq!(status.state, crate::protocol::SessionState::Unknown);
         let failure = status
             .startup_failure
             .expect("status shows no startup failure");
-        let tail = failure
-            .stderr_tail
-            .clone()
-            .expect("startup failure kept no stderr");
-        assert!(
-            tail.contains("fake adapter: refusing to start; credential [redacted]"),
-            "adapter stderr missing from the tail: {tail:?}"
+        let wire = serde_json::to_value(&failure).unwrap();
+        assert_eq!(
+            wire.as_object().unwrap().keys().collect::<Vec<_>>(),
+            [
+                "code",
+                "elapsed_ms",
+                "exit_status",
+                "local_log",
+                "phase",
+                "timeout_ms"
+            ],
+            "status carries more than the structured startup fields"
         );
-        assert!(
-            !tail.contains("AbCdEf0123456789"),
-            "token-like stderr was not redacted: {tail:?}"
-        );
-        assert!(tail.len() <= crate::execution::MAX_STARTUP_STDERR_TAIL);
-        assert_eq!(failure.timeout_ms, 30_000);
-        assert!(
-            failure.elapsed_ms < failure.timeout_ms,
-            "a dead adapter was reported as a startup timeout: {failure:?}"
-        );
+        if startup_stderr {
+            assert_eq!(failure.code, StartupFailureCode::AdapterExited);
+            assert_eq!(failure.exit_status, Some(7));
+            assert_eq!(failure.phase, Some(StartupPhase::Initialize));
+            assert_eq!(failure.timeout_ms, 30_000);
+            assert!(failure.elapsed_ms < failure.timeout_ms);
+            assert!(failure.local_log);
+            let log = fs::read_to_string(
+                runtime
+                    .root
+                    .join(component("session-1", 1))
+                    .join(crate::supervisor::STDERR_LOG),
+            )
+            .unwrap();
+            assert!(
+                log.contains("fake adapter: refusing to start"),
+                "the local log lost the adapter's stderr: {log:?}"
+            );
+        } else {
+            assert_eq!(failure.code, StartupFailureCode::StartupTimeout);
+            assert_eq!(failure.timeout_ms, 3_000);
+            assert!(
+                (3_000..4_000).contains(&failure.elapsed_ms),
+                "the startup deadline was not one bound from the spawn: {failure:?}"
+            );
+            assert!(matches!(
+                failure.phase,
+                Some(StartupPhase::SessionNew | StartupPhase::Configure)
+            ));
+        }
         return;
     }
     if prelaunch_failure {

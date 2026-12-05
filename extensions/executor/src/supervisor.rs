@@ -625,17 +625,48 @@ pub(crate) fn open_stderr_log(directory: &Path) -> std::io::Result<File> {
         .open(directory.join(STDERR_LOG))
 }
 
-fn read_stderr_tail(directory: &Path) -> Option<String> {
-    let mut raw = Vec::new();
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(directory.join(STDERR_LOG))
-        .ok()?
-        .take(2 * MAX_STDERR_LOG)
-        .read_to_end(&mut raw)
-        .ok()?;
-    crate::execution::redacted_stderr_tail(&raw)
+/// Names why a launch got no ready report, from what `serve` saw and the runtime's own marker.
+fn startup_failure(
+    startup: &Result<SupervisorHello, SupervisorError>,
+    runtime: &mut Child,
+    directory: &Path,
+    timeout: Duration,
+    elapsed: Duration,
+) -> crate::protocol::StartupFailure {
+    use crate::protocol::StartupFailureCode as Code;
+    let marker = crate::runtime_process::StartupMarker::read(directory);
+    let timed_out = matches!(startup, Err(SupervisorError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut)
+        || marker.is_some_and(|m| m.timed_out);
+    let (code, exit_status) = if timed_out {
+        (Code::StartupTimeout, None)
+    } else if let Some(m) = marker.filter(|m| m.adapter_exited) {
+        (Code::AdapterExited, m.adapter_status)
+    } else if startup.is_ok() {
+        (Code::BootstrapProtocolError, None)
+    } else {
+        // A closed startup channel means the runtime is exiting; give it a moment to be reaped.
+        let mut exited = None;
+        for _ in 0..50 {
+            if let Ok(Some(status)) = runtime.try_wait() {
+                exited = Some(status.code());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        match exited {
+            Some(status) => (Code::RuntimeExited, status),
+            None => (Code::BootstrapProtocolError, None),
+        }
+    };
+    let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    crate::protocol::StartupFailure {
+        code,
+        exit_status,
+        phase: marker.map(|m| m.phase),
+        timeout_ms: millis(timeout),
+        elapsed_ms: millis(elapsed),
+        local_log: fs::metadata(directory.join(STDERR_LOG)).is_ok_and(|m| m.len() > 0),
+    }
 }
 
 fn negative_owned_group(group: i32) -> Result<i32, SupervisorError> {
@@ -839,6 +870,8 @@ impl SupervisorController {
         self.fixture_pause("before_spawn", 0)?;
         journal.commit_spawn_intent(&lease, clock()?)?;
         let startup_timeout = program.startup_timeout;
+        // The one startup deadline runs from the spawn, as the runtime's own does.
+        let startup_wait = std::time::Instant::now();
         let mut group = match OwnedProcessGroup::spawn(
             program,
             &lease.identity,
@@ -865,7 +898,6 @@ impl SupervisorController {
                 .mark_execution(&lease.identity, false)?;
             return Err(error);
         }
-        let startup_wait = std::time::Instant::now();
         let startup =
             read_frame_until::<SupervisorHello>(&group.startup, startup_wait + startup_timeout);
         let hello: SupervisorHello = match startup {
@@ -885,13 +917,15 @@ impl SupervisorController {
                         serde_json::to_vec(&receipt).unwrap(),
                     );
                 }
+                let elapsed = startup_wait.elapsed();
+                let failure = startup_failure(
+                    &_invalid,
+                    &mut group.child,
+                    &lock.directory,
+                    startup_timeout,
+                    elapsed,
+                );
                 let _ = group.abort_owned();
-                let failure = crate::protocol::StartupFailure {
-                    timeout_ms: u64::try_from(startup_timeout.as_millis()).unwrap_or(u64::MAX),
-                    elapsed_ms: u64::try_from(startup_wait.elapsed().as_millis())
-                        .unwrap_or(u64::MAX),
-                    stderr_tail: read_stderr_tail(&lock.directory),
-                };
                 let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
                 journal.mark_execution(&lease.identity, false)?;
                 journal.record_startup_failure(&lease.identity, &failure)?;
@@ -1431,7 +1465,7 @@ fn run_supervisor_process_at(
             .map(|trace| PathBuf::from(trace).with_extension("runtime-result")),
         _ => None,
     };
-    let result = run_supervisor_until(manifest, expires);
+    let result = run_supervisor_until(manifest, expires, started);
     #[cfg(test)]
     if let Some(destination) = diagnostic_path {
         let receipt = serde_json::json!({"error":result.as_ref().err().map(|e|format!("{e:?}")),"elapsed_ms":started.elapsed().as_millis(),"pid":std::process::id()});
@@ -1515,6 +1549,7 @@ pub(crate) fn run_inherited(fd: RawFd, max_wall_ms: u64) -> Result<(), Superviso
 fn run_supervisor_until(
     manifest: ChildManifest,
     expires: std::time::Instant,
+    started: std::time::Instant,
 ) -> Result<(), SupervisorError> {
     #[cfg(test)]
     if matches!(
@@ -1523,7 +1558,7 @@ fn run_supervisor_until(
     ) {
         return run_fixture_supervisor_until(manifest, expires);
     }
-    crate::runtime_process::run_until(manifest, expires)
+    crate::runtime_process::run_until(manifest, expires, started)
 }
 
 #[cfg(test)]
