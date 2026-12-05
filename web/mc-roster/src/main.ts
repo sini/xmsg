@@ -111,8 +111,8 @@ class MissionControlClient {
       onWatchLive: (nodeName, sessionId, generation) => {
         window.location.hash = `#live/${nodeName}/${sessionId}/${generation}`;
       },
-      onDecideExecutor: (nodeName, sessionId, generation, choice, toolLabel, expiresAt) =>
-        this.decideExecutorApproval(nodeName, sessionId, generation, choice, toolLabel, expiresAt),
+      onDecideExecutor: (nodeName, sessionId, generation, choice, toolLabel, expiresAt, approvalRef) =>
+        this.decideExecutorApproval(nodeName, sessionId, generation, choice, toolLabel, expiresAt, approvalRef),
     });
   }
 
@@ -129,6 +129,7 @@ class MissionControlClient {
     choice: "approve" | "deny",
     toolLabel: string,
     expiresAt: number,
+    approvalRef: string,
   ): void {
     if (this.viewer || !this.store.wsOpen || !this.store.capabilities.includes("commands")) return;
     const key = `${nodeName}:${sessionId}:${generation}`;
@@ -165,6 +166,7 @@ class MissionControlClient {
         decision: choice,
         tool_label: toolLabel,
         expires_at: expiresAt,
+        approval_ref: approvalRef,
       },
     });
     this.renderNow();

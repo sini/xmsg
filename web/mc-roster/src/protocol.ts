@@ -439,6 +439,7 @@ export type ExecutorAvailability =
 export interface ExecutorPendingApproval {
   tool_label: string;
   expires_at: number;
+  approval_ref?: string;
 }
 
 export interface ExecutorAttention {
@@ -925,11 +926,14 @@ function decodeExecutorView(raw: unknown): ExecutorView {
       const pa = asObject(
         att.pending_approval,
         "executor.session.attention.pending_approval",
-        new Set(["tool_label", "expires_at"]),
+        new Set(["tool_label", "expires_at", "approval_ref"]),
       );
       attention.pending_approval = {
         tool_label: asString(pa.tool_label, "executor.session.attention.pending_approval.tool_label"),
         expires_at: asInt(pa.expires_at, "executor.session.attention.pending_approval.expires_at", 0),
+        ...(pa.approval_ref !== undefined
+          ? { approval_ref: asString(pa.approval_ref, "executor.session.attention.pending_approval.approval_ref") }
+          : {}),
       };
     }
     const row: ExecutorSessionRow = {

@@ -341,6 +341,7 @@ def make_handler(state: FixtureState):
                             if msg["verb"] == "decide":
                                 assert msg["params"]["tool_label"] == "execute", msg["params"]
                                 assert msg["params"]["expires_at"] == 1795000060, msg["params"]
+                                assert msg["params"]["approval_ref"] == "appr-u2-1", msg["params"]
                                 review = {
                                     "verb": msg["verb"], "node": msg["target"]["node"],
                                     "selector": msg["target"]["selector"],
@@ -348,6 +349,7 @@ def make_handler(state: FixtureState):
                                         {"name": "decision", "value": msg["params"]["decision"]},
                                         {"name": "tool_label", "value": msg["params"]["tool_label"]},
                                         {"name": "expires_at", "value": msg["params"]["expires_at"]},
+                                        {"name": "approval_ref", "value": msg["params"]["approval_ref"]},
                                     ],
                                 }
                             else:
@@ -1273,7 +1275,7 @@ def main():
                         "attention": {
                             "state": "awaiting_approval", "stop_reason": None,
                             "not_supported": ["awaiting_answer"], "refused_permissions": 0,
-                            "pending_approval": {"tool_label": "execute", "expires_at": 1795000060},
+                            "pending_approval": {"tool_label": "execute", "expires_at": 1795000060, "approval_ref": "appr-u2-1"},
                         },
                         "ready": True, "address": "svc:w@laptop-a", "observed_at": 1795000000000,
                     }

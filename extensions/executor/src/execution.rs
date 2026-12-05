@@ -530,15 +530,15 @@ fn attention(
         })
     }).transpose()?;
     let pending_approval = if attention_state == AttentionState::AwaitingApproval {
-        let row: Option<(String, i64)> = db
+        let row: Option<(String, String, i64)> = db
             .query_row(
-                "SELECT p.record,a.expires_at FROM native_pending p JOIN approvals a ON a.id=p.approval_id WHERE p.session_id=?1 AND p.generation=?2 AND p.state='pending' AND a.expires_at>?3 ORDER BY p.rowid DESC LIMIT 1",
+                "SELECT p.approval_id,p.record,a.expires_at FROM native_pending p JOIN approvals a ON a.id=p.approval_id WHERE p.session_id=?1 AND p.generation=?2 AND p.state='pending' AND a.expires_at>?3 ORDER BY p.rowid ASC LIMIT 1",
                 params![session, generation, now],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(storage)?;
-        row.map(|(record, expires_at)| {
+        row.map(|(approval_id, record, expires_at)| {
             let tool_label = serde_json::from_str::<crate::approval::NativePending>(&record)
                 .ok()
                 .map(|p| coarse_tool_label(&p.raw))
@@ -546,6 +546,7 @@ fn attention(
             crate::protocol::PendingApprovalSummary {
                 tool_label,
                 expires_at,
+                approval_ref: Some(approval_id),
             }
         })
     } else {

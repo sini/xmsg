@@ -294,6 +294,9 @@ impl PreparedRequest {
                 valid_request_id(&r.request_id)
                     && authority::valid_node(&r.target.node)
                     && valid_selector(&r.target.selector)
+                    && !r.params.approval_ref.is_empty()
+                    && r.params.approval_ref.len() <= 128
+                    && !r.params.approval_ref.chars().any(char::is_control)
                     && !r.params.tool_label.is_empty()
                     && r.params.tool_label.len() <= 32
                     && r.params.expires_at >= 0
@@ -316,6 +319,7 @@ pub(super) struct SendPreparedRequest {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DecideParams {
+    pub approval_ref: String,
     pub decision: DecideChoice,
     pub expires_at: i64,
     pub tool_label: String,

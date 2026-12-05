@@ -1023,6 +1023,7 @@ impl Issuer {
                         if pending.binding.identity.session_id != decide.target.selector.session_id
                             || pending.binding.identity.generation
                                 != decide.target.selector.generation
+                            || pending.approval_id != decide.params.approval_ref
                             || pending.expires_at != decide.params.expires_at
                             || pending.tool_label() != decide.params.tool_label
                         {
@@ -3218,11 +3219,12 @@ pub(super) mod tests {
         super::super::tests::issuer_with_config(oidc, dir, false, cfg).await
     }
 
-    fn decide_req_with(
+    fn decide_req_ref(
         id: u128,
         at: i64,
         node: &str,
         decision: &str,
+        approval_ref: &str,
         tool_label: &str,
         expires_at: i64,
     ) -> PreparedRequest {
@@ -3235,12 +3237,24 @@ pub(super) mod tests {
                 "selector": { "kind": "execution", "session_id": "session-1", "generation": 1 }
             },
             "params": {
+                "approval_ref": approval_ref,
                 "decision": decision,
                 "tool_label": tool_label,
                 "expires_at": expires_at,
             }
         }))
         .unwrap()
+    }
+
+    fn decide_req_with(
+        id: u128,
+        at: i64,
+        node: &str,
+        decision: &str,
+        tool_label: &str,
+        expires_at: i64,
+    ) -> PreparedRequest {
+        decide_req_ref(id, at, node, decision, "appr-u5-1", tool_label, expires_at)
     }
 
     fn decide_req(
@@ -3527,11 +3541,12 @@ pub(super) mod tests {
             &issuer,
             &owner.record,
             "ws",
-            decide_req_with(
+            decide_req_ref(
                 4101,
                 now_ms(),
                 "laptop-a",
                 "approve",
+                "d4c655b0e2002fabf79c5d5c297c97b7",
                 "permission",
                 future_exp,
             ),
@@ -3637,7 +3652,15 @@ pub(super) mod tests {
             &issuer,
             &owner.record,
             "ws",
-            decide_req(4501, now_ms(), "laptop-a", "deny", exp),
+            decide_req_ref(
+                4501,
+                now_ms(),
+                "laptop-a",
+                "deny",
+                "appr-no-reject",
+                "execute",
+                exp,
+            ),
         )
         .unwrap();
         assert_eq!(p.body["type"], "prepared");
@@ -3725,7 +3748,15 @@ pub(super) mod tests {
             &issuer,
             &owner.record,
             "ws",
-            decide_req(4702, now_ms(), "laptop-a", "approve", exp),
+            decide_req_ref(
+                4702,
+                now_ms(),
+                "laptop-a",
+                "approve",
+                "appr-other",
+                "execute",
+                exp,
+            ),
         )
         .unwrap();
         assert_eq!(r.body["code"], "stale_approval");
@@ -3830,5 +3861,169 @@ pub(super) mod tests {
         let _ = commit(&issuer, &owner.record, "ws", &p);
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(fake.received.lock().unwrap().len(), 0);
+    }
+
+    // C1: same tool_label AND same expires_at, different approval_ref -> stale_approval, 0 executor calls.
+    #[tokio::test]
+    async fn c1_same_label_and_expiry_different_approval_ref_refused() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_human_door("laptop-a");
+        let exp = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        // Browser saw appr-A1 (execute, exp); appr-u5-1 (execute, exp) is now pending.
+        let p = prepare(
+            &issuer,
+            &owner.record,
+            "ws",
+            decide_req_ref(
+                4801,
+                now_ms(),
+                "laptop-a",
+                "approve",
+                "appr-A1",
+                "execute",
+                exp,
+            ),
+        )
+        .unwrap();
+        assert_eq!(p.body["outcome"], "refused");
+        assert_eq!(p.body["code"], "stale_approval");
+        assert!(fake.received.lock().unwrap().is_empty());
+    }
+
+    // P6 N2: vary only tool_label (same approval_ref and expires_at) -> stale_approval.
+    #[tokio::test]
+    async fn n2_vary_only_tool_label_refused_stale_approval() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_human_door("laptop-a");
+        let exp = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let p = prepare(
+            &issuer,
+            &owner.record,
+            "ws",
+            decide_req_ref(
+                4802,
+                now_ms(),
+                "laptop-a",
+                "approve",
+                "appr-u5-1",
+                "read",
+                exp,
+            ),
+        )
+        .unwrap();
+        assert_eq!(p.body["outcome"], "refused");
+        assert_eq!(p.body["code"], "stale_approval");
+        assert!(fake.received.lock().unwrap().is_empty());
+    }
+
+    // P6 N3/N4: observe off alone (with commands: ["decide"]) and commands without decide alone (with observe: true).
+    #[tokio::test]
+    async fn n3_n4_observe_off_or_commands_without_decide_disables_decide() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_human_door("laptop-a");
+        let exp = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
+
+        // N3: observe = false alone with commands = ["decide"].
+        let observe_off = executor_wire::ExecutorConfig {
+            lifecycle_socket: fake.door.human_socket.with_file_name("lifecycle.sock"),
+            node: "laptop-a".into(),
+            observe: false,
+            commands: vec!["decide".into()],
+            poll_ms: 5000,
+            human_socket: Some(fake.door.human_socket.clone()),
+            human_credential_file: Some(fake.door.human_credential_file.clone()),
+        };
+        assert!(observe_off.validate(Some("laptop-a")).is_err());
+        assert!(observe_off.human_door().is_none());
+
+        // N4: observe = true with commands = ["dispatch"] (without "decide").
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = super::super::tests::config(&oidc.issuer());
+        cfg.executor = Some(executor_wire::ExecutorConfig {
+            lifecycle_socket: fake.door.human_socket.with_file_name("lifecycle.sock"),
+            node: "laptop-a".into(),
+            observe: true,
+            commands: vec!["dispatch".into()],
+            poll_ms: 5000,
+            human_socket: Some(fake.door.human_socket.clone()),
+            human_credential_file: Some(fake.door.human_credential_file.clone()),
+        });
+        assert!(cfg
+            .executor
+            .as_ref()
+            .unwrap()
+            .validate(Some("laptop-a"))
+            .is_ok());
+        assert!(cfg.executor.as_ref().unwrap().human_door().is_none());
+        let issuer = super::super::tests::issuer_with_config(&oidc, &dir, false, cfg).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let res = prepare(
+            &issuer,
+            &owner.record,
+            "ws",
+            decide_req(4803, now_ms(), "laptop-a", "approve", exp),
+        );
+        assert_eq!(res.err(), Some(Refusal::UNAVAILABLE));
+        assert!(fake.received.lock().unwrap().is_empty());
+    }
+
+    // P6 D13: revocation between commit's two entitlement checks never reaches the human door.
+    #[tokio::test]
+    async fn d13_revocation_between_commit_checks_never_reaches_door() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_human_door("laptop-a");
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = super::super::tests::config(&oidc.issuer());
+        cfg.executor = Some(executor_wire::ExecutorConfig {
+            lifecycle_socket: fake.door.human_socket.with_file_name("lifecycle.sock"),
+            node: "laptop-a".into(),
+            observe: true,
+            commands: vec!["decide".into()],
+            poll_ms: 5000,
+            human_socket: Some(fake.door.human_socket.clone()),
+            human_credential_file: Some(fake.door.human_credential_file.clone()),
+        });
+        let mut issuer = super::super::tests::issuer_with_config(&oidc, &dir, false, cfg).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let fixture = Arc::new(ExactCommandAuthorityFixture::default());
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        *fixture.before_submit.lock().unwrap() = Some((entered.clone(), release.clone()));
+        let exp = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let p = prepare(
+            &issuer,
+            &owner.record,
+            "ws",
+            decide_req(4804, now_ms(), "laptop-a", "approve", exp),
+        )
+        .unwrap();
+        // Install fixture on Commands while keeping human_door active.
+        Arc::get_mut(&mut issuer).unwrap().commands.fixture = Some(fixture);
+        let issuer_for_commit = issuer.clone();
+        let owner_record = owner.record.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            commit(&issuer_for_commit, &owner_record, "ws", &p)
+        });
+        entered.wait();
+        issuer.authority.revoke(&owner.record.record_id).unwrap();
+        release.wait();
+        let reply = handle.await.unwrap().unwrap();
+        assert_eq!(reply.body["outcome"], "refused");
+        assert_eq!(reply.body["code"], "denied");
+        assert!(fake.received.lock().unwrap().is_empty());
     }
 }

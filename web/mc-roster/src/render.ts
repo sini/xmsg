@@ -54,6 +54,7 @@ export interface RenderCallbacks {
     choice: "approve" | "deny",
     toolLabel: string,
     expiresAt: number,
+    approvalRef: string,
   ) => void;
 }
 
@@ -689,8 +690,9 @@ export class RosterRenderer {
           row.appendChild(detail);
           const decideKey = `${nodeName}:${sess.session_id}:${sess.generation}`;
           const decState = store.executorDecisions.get(decideKey);
-          if (store.capabilities.includes("commands") && cb.onDecideExecutor && pa) {
+          if (store.capabilities.includes("commands") && cb.onDecideExecutor && pa && pa.approval_ref) {
             const onDecide = cb.onDecideExecutor;
+            const approvalRef = pa.approval_ref;
             const busy =
               decState?.state === "preparing" ||
               decState?.state === "committing" ||
@@ -700,7 +702,7 @@ export class RosterRenderer {
             approveBtn.setAttribute("data-decide-action", "approve");
             approveBtn.disabled = busy;
             approveBtn.addEventListener("click", () => {
-              onDecide(nodeName, sess.session_id, sess.generation, "approve", pa.tool_label, pa.expires_at);
+              onDecide(nodeName, sess.session_id, sess.generation, "approve", pa.tool_label, pa.expires_at, approvalRef);
             });
             row.appendChild(approveBtn);
             const denyBtn = el("button", "mc-btn mc-btn-small", "Deny");
@@ -708,7 +710,7 @@ export class RosterRenderer {
             denyBtn.setAttribute("data-decide-action", "deny");
             denyBtn.disabled = busy;
             denyBtn.addEventListener("click", () => {
-              onDecide(nodeName, sess.session_id, sess.generation, "deny", pa.tool_label, pa.expires_at);
+              onDecide(nodeName, sess.session_id, sess.generation, "deny", pa.tool_label, pa.expires_at, approvalRef);
             });
             row.appendChild(denyBtn);
             if (decState) {

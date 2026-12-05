@@ -5192,6 +5192,7 @@ fn u2_list_carries_coarse_pending_approval_and_clears_on_expiry_or_decide() {
         Some(crate::protocol::PendingApprovalSummary {
             tool_label: "permission".into(),
             expires_at: pending.expires_at,
+            approval_ref: Some(pending.approval_id.clone()),
         })
     );
     let raw = serde_json::to_string(&reply).unwrap();
@@ -5234,6 +5235,7 @@ fn u2_list_carries_coarse_pending_approval_and_clears_on_expiry_or_decide() {
         Some(crate::protocol::PendingApprovalSummary {
             tool_label: "permission".into(),
             expires_at: pending.expires_at,
+            approval_ref: Some(pending.approval_id.clone()),
         })
     );
 
@@ -5280,6 +5282,7 @@ fn u2_list_carries_coarse_pending_approval_and_clears_on_expiry_or_decide() {
         Some(crate::protocol::PendingApprovalSummary {
             tool_label: "execute".into(),
             expires_at: pending.expires_at,
+            approval_ref: Some(pending.approval_id.clone()),
         })
     );
     assert!(!serde_json::to_string(&exec_reply).unwrap().contains(secret));
@@ -6538,4 +6541,64 @@ fn lc10_list_reply_with_a_refused_registration_matches_its_vector() {
         .status
         .registration
         .is_none());
+}
+
+#[test]
+fn c1_two_pending_asks_list_and_human_pending_pick_oldest() {
+    let mut f = fixture();
+    let _call = pending_decision(&mut f);
+    let first = parked(&f);
+    let mut second = first.clone();
+    second.approval_id = "appr-second".into();
+    second.tool_call_id = "call-second".into();
+    second.expires_at = first.expires_at + 60;
+    {
+        let j = f.service.journal.lock().unwrap();
+        j.db.execute(
+            "INSERT INTO native_pending(approval_id,session_id,generation,transport_epoch,turn_id,native_request_id,tool_call_id,record,state)
+             SELECT 'appr-second', session_id, generation, transport_epoch, turn_id, 'req-second', 'call-second', ?1, state
+             FROM native_pending WHERE approval_id=?2",
+            [serde_json::to_string(&second).unwrap(), first.approval_id.clone()],
+        )
+        .unwrap();
+    }
+
+    let list_reply = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: crate::protocol::CONTROL_VERSION,
+                request_id: "c1-list-two".into(),
+                target: None,
+                action: Action::List(crate::protocol::ListArgs { max_sessions: 64 }),
+                deadline: None,
+            },
+            110,
+        )
+        .unwrap();
+    let pa = list_reply.list.unwrap().sessions[0]
+        .status
+        .attention
+        .pending_approval
+        .clone()
+        .unwrap();
+    assert_eq!(pa.approval_ref.as_deref(), Some(first.approval_id.as_str()));
+    assert_eq!(pa.expires_at, first.expires_at);
+
+    let pending = f
+        .service
+        .pending_human(
+            peer(),
+            HUMAN,
+            crate::approval::HumanPendingQuery {
+                operation: crate::approval::HumanQueryKind::Pending,
+                session_id: "session-1".into(),
+                generation: 1,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.approval_id, first.approval_id);
+    assert_ne!(pending.approval_id, second.approval_id);
 }

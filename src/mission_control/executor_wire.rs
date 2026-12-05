@@ -167,6 +167,8 @@ pub(crate) enum ExecutorAvailability {
 pub(crate) struct PendingApprovalSummary {
     pub tool_label: String,
     pub expires_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_ref: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -634,6 +636,7 @@ impl ExecutorPoller {
                                     .map(|p| PendingApprovalSummary {
                                         tool_label: allow_tool_label(&p.tool_label).to_owned(),
                                         expires_at: p.expires_at,
+                                        approval_ref: p.approval_ref.map(|s| bound_str(&s)),
                                     }),
                             },
                             ready: item.status.ready,
@@ -1724,6 +1727,7 @@ mod tests {
             Some(PendingApprovalSummary {
                 tool_label: "execute".into(),
                 expires_at: 1795000060,
+                approval_ref: None,
             })
         );
         let v2 = poller.poll_once(1500);
@@ -1732,6 +1736,7 @@ mod tests {
             Some(PendingApprovalSummary {
                 tool_label: "permission".into(),
                 expires_at: 1795000060,
+                approval_ref: None,
             })
         );
         assert!(!serde_json::to_string(&v2)
