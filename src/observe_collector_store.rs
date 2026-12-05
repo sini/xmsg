@@ -1,4 +1,6 @@
-use crate::observe_export::{ExportEvent, ExportGap, ExportPage, ExportSnapshot, Reason, Scope};
+use crate::observe_export::{
+    ExportEvent, ExportGap, ExportPage, ExportSnapshot, Reason, Scope, SnapshotAvailability,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -1063,7 +1065,7 @@ impl Store {
             &key,
             origin,
         )?;
-        let result = transaction(&mut inner, |c| {
+        let store_snapshot = |c: &Connection| {
             let node = key.as_str();
             if scope_changed {
                 purge(c, node)?;
@@ -1078,7 +1080,14 @@ impl Store {
             } else {
                 (now, snapshot.observed_at.min(now))
             };
-            c.execute("UPDATE nodes SET scope=?2,snapshot=?3,snapshot_activity=?4,snapshot_receipt=?5,snapshot_base=?6,snapshot_fingerprint=?7,snapshot_origin_hub=?8,last_activity=?9 WHERE node=?1",params![node,snapshot.scope,compat_bytes,activity_bytes,receipt,base,fingerprint,origin,now])?;
+            // A partial catalog can still be a complete response. Keep gaps
+            // while replaying history or when the inventory was cut short.
+            let resynced = snapshot.available != SnapshotAvailability::Unavailable
+                && !snapshot.truncated
+                && base >= now.saturating_sub(TTL);
+            c.execute("UPDATE nodes SET scope=?2,snapshot=?3,snapshot_activity=?4,snapshot_receipt=?5,snapshot_base=?6,snapshot_fingerprint=?7,snapshot_origin_hub=?8,last_activity=?9,
+                gaps=CASE WHEN ?10 AND backfill=0 AND (snapshot_base IS NULL OR snapshot_base < ?6)
+                    THEN '[]' ELSE gaps END WHERE node=?1",params![node,snapshot.scope,compat_bytes,activity_bytes,receipt,base,fingerprint,origin,now,resynced])?;
             self.retain(c, node, now)?;
             Ok(CommitOutcome {
                 cursor: read_cursor(c, node)?,
@@ -1086,20 +1095,10 @@ impl Store {
                 scope_changed,
                 epoch_changed: false,
             })
-        });
-        let result = match result {
+        };
+        let result = match transaction(&mut inner, &store_snapshot) {
             Err(StoreError::Full) if self.evict_oldest_inactive(&mut inner)? => {
-                transaction(&mut inner, |c| {
-                    let node = key.as_str();
-                    c.execute("UPDATE nodes SET scope=?2,snapshot=?3,snapshot_activity=?4,snapshot_receipt=?5,snapshot_base=?6,snapshot_fingerprint=?7,snapshot_origin_hub=?8,last_activity=?9 WHERE node=?1",params![node,snapshot.scope,compat_bytes,activity_bytes,now,snapshot.observed_at.min(now),fingerprint,origin,now])?;
-                    self.retain(c, node, now)?;
-                    Ok(CommitOutcome {
-                        cursor: read_cursor(c, node)?,
-                        inserted: 0,
-                        scope_changed,
-                        epoch_changed: false,
-                    })
-                })
+                transaction(&mut inner, store_snapshot)
             }
             other => other,
         };

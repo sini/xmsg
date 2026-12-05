@@ -927,6 +927,81 @@ fn authenticated_cursor_ahead_resets_and_conflicting_replay_refuses() {
     );
 }
 #[test]
+fn fresh_snapshot_clears_recovered_gaps_without_losing_history() {
+    let (_dir, store, now) = fixture();
+    let mut snapshot = snapshot();
+    store.ingest_snapshot("node", snapshot.clone()).unwrap();
+
+    let restart = ExportGap {
+        reason: Reason::WriterRestart,
+        unknown_loss: true,
+    };
+    let mut backfill = page(1);
+    backfill.gaps.push(restart.clone());
+    backfill.has_more = true;
+    let first = store
+        .ingest_page("node", &store.cursor("node").unwrap(), backfill)
+        .unwrap()
+        .cursor;
+    now.store(NOW + 1, Ordering::SeqCst);
+    snapshot.observed_at = NOW + 1;
+    store.ingest_snapshot("node", snapshot.clone()).unwrap();
+    assert_eq!(
+        store.view(None, 100).unwrap()[0].gaps,
+        [restart.clone()],
+        "a snapshot during backfill cleared the active gap"
+    );
+
+    let recovered = store.ingest_page("node", &first, page(2)).unwrap().cursor;
+    now.store(NOW + 2, Ordering::SeqCst);
+    store.ingest_snapshot("node", snapshot.clone()).unwrap();
+    assert_eq!(
+        store.view(None, 100).unwrap()[0].gaps,
+        [restart.clone()],
+        "a replayed snapshot cleared the gap"
+    );
+
+    snapshot.observed_at = NOW;
+    store.ingest_snapshot("node", snapshot.clone()).unwrap();
+    assert_eq!(
+        store.view(None, 100).unwrap()[0].gaps,
+        [restart.clone()],
+        "an older observation cleared the gap"
+    );
+
+    now.store(NOW + 3, Ordering::SeqCst);
+    snapshot.observed_at = NOW + 3;
+    snapshot.truncated = true;
+    store.ingest_snapshot("node", snapshot.clone()).unwrap();
+    assert_eq!(
+        store.view(None, 100).unwrap()[0].gaps,
+        [restart.clone()],
+        "a truncated snapshot cleared the gap"
+    );
+
+    now.store(NOW + 4, Ordering::SeqCst);
+    snapshot.observed_at = NOW + 4;
+    snapshot.truncated = false;
+    store.ingest_snapshot("node", snapshot).unwrap();
+    let view = &store.view(None, 100).unwrap()[0];
+    assert!(
+        view.gaps.is_empty(),
+        "fresh snapshot retained the recovered gap"
+    );
+    assert_eq!(view.events.len(), 2);
+    assert_eq!(view.cursor.as_ref(), Some(&recovered));
+
+    let later_gap = ExportGap {
+        reason: Reason::CursorEvicted,
+        unknown_loss: true,
+    };
+    let mut later = page(3);
+    later.gaps.push(later_gap.clone());
+    store.ingest_page("node", &recovered, later).unwrap();
+    assert_eq!(store.view(None, 100).unwrap()[0].gaps, [later_gap]);
+}
+
+#[test]
 fn snapshot_budget_and_replay_receipt_are_independent() {
     let dir = private_temp();
     let now = Arc::new(AtomicI64::new(NOW));
