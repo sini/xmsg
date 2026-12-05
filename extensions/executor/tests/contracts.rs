@@ -639,6 +639,7 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
         startup_failure: None,
         registration: None,
         observe_drops: None,
+        exit_cause: None,
         attach: None,
     };
     let closed = serde_json::to_value(StatusReport {

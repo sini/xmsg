@@ -57,6 +57,43 @@ fn integer(n: u64) -> Result<i64, ErrorCode> {
     i64::try_from(n).map_err(|_| ErrorCode::InvalidConfiguration)
 }
 
+/// The limit a generation's runtime recorded before it ended itself.
+pub(crate) fn runtime_exit_cause(
+    db: &rusqlite::Connection,
+    session: &str,
+    generation: u64,
+) -> Result<Option<crate::protocol::RuntimeExitCause>, ErrorCode> {
+    Ok(db
+        .query_row(
+            "SELECT cause FROM runtime_exit_causes WHERE session_id=?1 AND generation=?2",
+            params![session, integer(generation)?],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(storage)?
+        // A cause this build cannot read is left out, never an error for the session.
+        .and_then(|cause| serde_json::from_value(serde_json::Value::String(cause)).ok()))
+}
+
+/// Records why a runtime is ending itself. A row of its own, so it is written even when the
+/// generation's content budget is exhausted.
+pub(crate) fn record_runtime_exit_cause(
+    db: &rusqlite::Connection,
+    identity: &ExecutionIdentity,
+    cause: crate::protocol::RuntimeExitCause,
+) -> Result<(), ErrorCode> {
+    db.execute(
+        "INSERT OR REPLACE INTO runtime_exit_causes VALUES(?1,?2,?3)",
+        params![
+            identity.session_id,
+            integer(identity.generation)?,
+            cause.as_str()
+        ],
+    )
+    .map_err(storage)?;
+    Ok(())
+}
+
 pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS executions(session_id TEXT NOT NULL,generation INTEGER NOT NULL,admission_id INTEGER NOT NULL UNIQUE,identity TEXT NOT NULL,service_id TEXT NOT NULL,state TEXT NOT NULL,cursor INTEGER NOT NULL DEFAULT 0,diagnostic_pid INTEGER,workspace TEXT,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS execution_effects(admission_id INTEGER PRIMARY KEY,operation TEXT NOT NULL,identity TEXT NOT NULL);
@@ -64,6 +101,7 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
       CREATE TABLE IF NOT EXISTS execution_content(session_id TEXT NOT NULL,generation INTEGER NOT NULL,message_id TEXT NOT NULL,record TEXT NOT NULL,bytes INTEGER NOT NULL,PRIMARY KEY(session_id,generation,message_id));
       CREATE TABLE IF NOT EXISTS execution_events(session_id TEXT NOT NULL,generation INTEGER NOT NULL,cursor INTEGER NOT NULL,event TEXT NOT NULL,PRIMARY KEY(session_id,generation,cursor));
       CREATE TABLE IF NOT EXISTS command_inventory_omissions(session_id TEXT NOT NULL,generation INTEGER NOT NULL,count INTEGER NOT NULL,bytes INTEGER NOT NULL,last_at INTEGER NOT NULL,PRIMARY KEY(session_id,generation));
+      CREATE TABLE IF NOT EXISTS runtime_exit_causes(session_id TEXT NOT NULL,generation INTEGER NOT NULL,cause TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS observe_drops(session_id TEXT NOT NULL,generation INTEGER NOT NULL,count INTEGER NOT NULL,last_at INTEGER NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS pre_launch_failures(admission_id INTEGER PRIMARY KEY,code TEXT NOT NULL,observed_at INTEGER NOT NULL,detail TEXT);
       CREATE TABLE IF NOT EXISTS startup_failures(session_id TEXT NOT NULL,generation INTEGER NOT NULL,failure TEXT NOT NULL,PRIMARY KEY(session_id,generation));
@@ -345,6 +383,7 @@ pub(crate) fn journal_reports(
         .map_err(storage)?
         .and_then(|count| u64::try_from(count).ok())
         .filter(|count| *count > 0);
+    let exit_cause = runtime_exit_cause(db, session, generation)?;
     let replacement_status: Option<(i64, i64, String, String)> = db
         .query_row(
             "SELECT admission_id,from_generation,state,reason FROM replacements WHERE session_id=?1 ORDER BY admission_id DESC LIMIT 1",
@@ -467,6 +506,7 @@ pub(crate) fn journal_reports(
             startup_failure,
             registration,
             observe_drops,
+            exit_cause,
             attach,
         },
         NormalizedResult {

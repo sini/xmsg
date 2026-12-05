@@ -528,6 +528,9 @@ pub(crate) struct StatusReport {
     /// Informational events the runtime dropped under journal contention; not shown in the row.
     #[serde(default)]
     pub observe_drops: Option<u64>,
+    /// Why the runtime ended itself on a limit (`resource_limit`); not shown in the row.
+    #[serde(default)]
+    pub exit_cause: Option<String>,
     #[serde(default)]
     pub attach: Option<TerminalAttach>,
 }

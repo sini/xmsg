@@ -918,6 +918,20 @@ pub enum SessionState {
 pub enum CloseFallback {
     Stop,
 }
+/// Why a runtime ended itself, when it ended on a limit it enforces.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeExitCause {
+    /// A generation budget was exhausted (`max_content_bytes`, or a fenced turn budget).
+    ResourceLimit,
+}
+impl RuntimeExitCause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ResourceLimit => "resource_limit",
+        }
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ObservationSource {
@@ -955,6 +969,9 @@ pub struct StatusReport {
     /// journal stayed busy; absent when none were dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observe_drops: Option<u64>,
+    /// Why the runtime ended itself, when it ended on a limit; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_cause: Option<RuntimeExitCause>,
     /// A running multiplexer session's attach point; absent for headless sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attach: Option<TerminalAttach>,

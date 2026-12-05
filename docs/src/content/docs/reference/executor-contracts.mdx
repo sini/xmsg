@@ -379,6 +379,14 @@ while the session sits idle. The inventory is state, not content, so:
 Every other event is charged as before, so a generation that fills its content
 budget still ends.
 
+A runtime that ends on a limit it enforces (the content budget, or a fenced
+turn budget) records the cause in the journal before it kills its process
+group, in a row of its own that is not charged against the exhausted budget.
+`serve` then audits the exit with the cause and the signal, for example
+`runtime_exited: resource_limit (signal 9)`, and Status reports
+`"exit_cause":"resource_limit"` for that generation (absent for any other
+exit). Mission Control accepts the field.
+
 Before effects, current caller and adapter qualification, grant/profile,
 generation/turn, policy, expiry, epoch and disable state are rechecked. Losing
 eligibility stops new work, including queued input and reconnect/resume. Restart

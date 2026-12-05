@@ -64,6 +64,7 @@ close_self = len(sys.argv) > 3 and sys.argv[3] == "close-self"
 close_advertised = len(sys.argv) > 3 and sys.argv[3] == "close-advertised"
 ignore_eof = len(sys.argv) > 3 and sys.argv[3] == "close-ignore-eof"
 idle_notify = len(sys.argv) > 3 and sys.argv[3] == "idlenotify"
+content_flood = len(sys.argv) > 3 and sys.argv[3] == "content-flood"
 prompt_id = None
 
 def configuration():
@@ -114,6 +115,16 @@ for raw in sys.stdin:
         result = configuration()
     elif method == "session/prompt":
         prompt_id = frame["id"]
+        if content_flood:
+            # An unchanged 73 KB command list announced 20 times, then content over the budget.
+            commands = [{"name": "skill-%d" % i, "description": "d" * 80} for i in range(600)]
+            for _ in range(20):
+                print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": session, "update": {"sessionUpdate": "available_commands_update",
+                    "availableCommands": commands}}}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": session, "update": {"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "x" * 70000}}}}), flush=True)
         if len(sys.argv) > 2:
             with socket.socket(socket.AF_UNIX) as barrier:
                 barrier.connect(sys.argv[2])

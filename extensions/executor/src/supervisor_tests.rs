@@ -475,6 +475,12 @@ fn a_busy_journal_drops_an_idle_notification_without_ending_the_session() {
 fn serve_reaps_a_supervisor_it_launched_that_ended_on_its_own() {
     real_acp_fixture(AcpScenario::SelfEnded);
 }
+/// A runtime that exhausts its content budget ends itself, and serve audits and reports the
+/// limit, not only the signal; repeated identical command inventories before it cost nothing.
+#[test]
+fn a_runtime_ended_by_its_content_budget_names_resource_limit_in_audit_and_status() {
+    real_acp_fixture(AcpScenario::ContentExhausted);
+}
 #[test]
 fn graceful_close_uses_eof_and_reports_the_adapter_exit_code() {
     real_acp_fixture(AcpScenario::GracefulClose(CloseFixture::Eof));
@@ -527,6 +533,7 @@ fn one_startup_deadline_covers_every_bootstrap_reply() {
 }
 enum AcpScenario {
     IdleNotifyBusy,
+    ContentExhausted,
     Stop,
     GracefulClose(CloseFixture),
     SelfEnded,
@@ -747,7 +754,9 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
     let startup_total = matches!(scenario, AcpScenario::StartupTotal);
     let stderr_flood = matches!(scenario, AcpScenario::StderrFlood);
     // A slow start then runs like a teammate that ends on its own, which reaps it.
-    let self_ended = matches!(scenario, AcpScenario::SelfEnded) || slow_startup;
+    let content_exhausted = matches!(scenario, AcpScenario::ContentExhausted);
+    let self_ended =
+        matches!(scenario, AcpScenario::SelfEnded) || slow_startup || content_exhausted;
     let idle_busy = matches!(scenario, AcpScenario::IdleNotifyBusy);
     let mut launched = Vec::new();
     use crate::runtime_config::{
@@ -946,6 +955,11 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
         configuration.programs[0]
             .arguments
             .push("stderr-die".into());
+    }
+    if content_exhausted {
+        configuration.programs[0]
+            .arguments
+            .push("content-flood".into());
     }
     if stderr_flood {
         configuration.programs[0]
@@ -1720,9 +1734,11 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             "serve did not keep the supervisor it launched"
         );
         let leader = i32::try_from(pid).unwrap();
-        // The teammate ends without any stop from serve.
-        assert_eq!(unsafe { libc::kill(-leader, libc::SIGKILL) }, 0);
-        for _ in 0..200 {
+        // The teammate ends without any stop from serve; a content flood ends it by itself.
+        if !content_exhausted {
+            assert_eq!(unsafe { libc::kill(-leader, libc::SIGKILL) }, 0);
+        }
+        for _ in 0..3000 {
             crate::operator::serve_pass(&service, &configuration, &mut launched);
             if unsafe { libc::kill(leader, 0) } != 0 {
                 break;
@@ -1750,13 +1766,24 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
         )
         .unwrap()
         .0;
+        let reason = if content_exhausted {
+            "runtime_exited: resource_limit (signal 9)"
+        } else {
+            "runtime_exited: signal 9"
+        };
         let audited: i64 = journal
             .db
-            .query_row(
-                "SELECT COUNT(*) FROM audit WHERE event='runtime_exited: signal 9'",
-                [],
-                |r| r.get(0),
-            )
+            .query_row("SELECT COUNT(*) FROM audit WHERE event=?1", [reason], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let audit: Vec<String> = journal
+            .db
+            .prepare("SELECT event FROM audit WHERE event LIKE 'runtime_exited%'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(
             (settled.state, status.state, status.ready, audited),
@@ -1766,8 +1793,24 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
                 false,
                 1
             ),
-            "a runtime that died stayed journaled as running"
+            "a runtime that died stayed journaled as running, or its exit was not audited as {reason:?}: {audit:?}"
         );
+        assert_eq!(
+            status.exit_cause,
+            content_exhausted.then_some(crate::protocol::RuntimeExitCause::ResourceLimit),
+            "status did not name the limit the runtime ended on"
+        );
+        if content_exhausted {
+            let inventories: i64 = journal
+                .db
+                .query_row(
+                    "SELECT COUNT(*) FROM execution_events WHERE json_extract(event,'$.native_event.raw.update.sessionUpdate')='available_commands_update'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(inventories, 1, "identical command inventories were stored");
+        }
         return;
     }
     // The first prompt follows a full runtime startup (initialize, session/new, mode and config),

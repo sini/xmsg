@@ -1506,16 +1506,22 @@ fn fence_recorded_group(
     owned_group_gone(pid, Duration::from_secs(3))
 }
 
-/// The bounded reason recorded when a runtime exits on its own.
-fn exit_reason(status: Option<i32>) -> String {
-    match status {
+/// The bounded reason recorded when a runtime exits on its own, naming the limit it recorded.
+fn exit_reason(status: Option<i32>, cause: Option<crate::protocol::RuntimeExitCause>) -> String {
+    let detail = match status {
         Some(status) if libc::WIFEXITED(status) => {
-            format!("runtime_exited: exit status {}", libc::WEXITSTATUS(status))
+            Some(format!("exit status {}", libc::WEXITSTATUS(status)))
         }
         Some(status) if libc::WIFSIGNALED(status) => {
-            format!("runtime_exited: signal {}", libc::WTERMSIG(status))
+            Some(format!("signal {}", libc::WTERMSIG(status)))
         }
-        _ => "runtime_exited".into(),
+        _ => None,
+    };
+    match (cause.map(crate::protocol::RuntimeExitCause::as_str), detail) {
+        (Some(cause), Some(detail)) => format!("runtime_exited: {cause} ({detail})"),
+        (Some(cause), None) => format!("runtime_exited: {cause}"),
+        (None, Some(detail)) => format!("runtime_exited: {detail}"),
+        (None, None) => "runtime_exited".into(),
     }
 }
 
@@ -1553,7 +1559,12 @@ pub(crate) fn settle_runtime_exit(
             )?
             .ok_or(ErrorCode::UnknownTarget)?
     };
-    let reason = exit_reason(status);
+    let cause = crate::execution::runtime_exit_cause(
+        &service.journal.lock().map_err(|_| ErrorCode::Storage)?.db,
+        &observed.identity.session_id,
+        observed.identity.generation,
+    )?;
+    let reason = exit_reason(status, cause);
     // Members killed with the leader can still be present a moment after it is reaped (not yet
     // reaped by their new parent, slower under load), so absence gets a short bound.
     if !owned_group_gone(pid, RUNTIME_EXIT_GRACE)? {

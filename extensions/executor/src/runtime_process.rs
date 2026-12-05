@@ -105,6 +105,41 @@ pub(crate) fn run_until(
     expires: Instant,
     started: Instant,
 ) -> Result<(), SupervisorError> {
+    let journal = match &manifest.backend {
+        Backend::Acp { configuration, .. } => configuration.paths.journal.clone(),
+        #[cfg(test)]
+        _ => return Err(SupervisorError::Protocol),
+    };
+    let identity = manifest.identity.clone();
+    let result = run_session(manifest, expires, started);
+    if let Err(SupervisorError::Journal(ErrorCode::ResourceLimit)) = &result {
+        // Serve sees only the signal this runtime is about to kill itself with; name the limit.
+        let recorded = Journal::open_existing(&journal)
+            .map_err(SupervisorError::from)
+            .and_then(|mut journal| {
+                retry_metadata(
+                    &mut journal,
+                    Instant::now() + Duration::from_secs(2),
+                    |journal| {
+                        crate::execution::record_runtime_exit_cause(
+                            &journal.db,
+                            &identity,
+                            crate::protocol::RuntimeExitCause::ResourceLimit,
+                        )
+                    },
+                )
+            });
+        // Without the row serve still audits the signal, and the runtime's stderr names the limit.
+        let _ = recorded;
+    }
+    result
+}
+
+fn run_session(
+    manifest: ChildManifest,
+    expires: Instant,
+    started: Instant,
+) -> Result<(), SupervisorError> {
     let (configuration, admission, load_native) = match &manifest.backend {
         Backend::Acp {
             configuration,
