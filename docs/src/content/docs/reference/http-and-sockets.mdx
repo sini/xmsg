@@ -775,9 +775,12 @@ deadline for the planned WebSocket and SSE writers.
 Every message is a versioned JSON object. WebSocket offers
 `xmsg.mission-control.v1`, then sends `hello` within five seconds before
 `subscribe` or `unsubscribe`. The server accepts text only and ignores
-compression offers. Subscriptions use `fleet`, `attention`, `node` or
-`session` scope. Both HTTP bindings accept the same scope in the path.
-Percent-encode the session endpoint path segment.
+compression offers. Subscriptions use `fleet`, `attention`, `node`,
+`session`, or (planned, when `executor` capability is granted) `executor` scope.
+Both HTTP bindings accept the same scope in the path.
+Percent-encode the session endpoint path segment. The `executor` scope
+delivers `snapshot.executor` and `executor_changed` replacement views
+(`delivery: delayed`).
 
 A `snapshot` is applied at its `final` part. A later `event` carries a
 collector sequence and an opaque cursor. SSE sends a single JSON

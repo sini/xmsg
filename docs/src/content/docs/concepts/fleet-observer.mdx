@@ -242,3 +242,11 @@ also stale. Items keep their IDs while the underlying condition persists.
 collector's `{ node; address; identity; ca; }` source list directly from `observe`
 grants (`F5`) so `observedBy` and `collector.sources` cannot drift;
 `programs.xmsg.observeCollector.fleet` wires it into Home Manager (on `main`, unreleased).
+
+### Executor session observation (planned)
+
+When `mission_control.executor.observe` is enabled, the collector polls the
+local executor's read-only `list` verb and publishes an `executor` scope
+(`delivery: delayed`). Stale last-good rows stay visible only while the
+executor socket is `unreachable` and read authority remains valid; explicit
+refusals (`refused`) or policy/scope shrinks clear cached rows.

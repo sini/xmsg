@@ -203,8 +203,14 @@ async fn session(
             record.class,
             super::authority::Class::Machine | super::authority::Class::Viewer
         );
-    let capabilities: Vec<_> = ["observe", "activity", "commands"]
+    let observe_executor = issuer
+        .config
+        .executor
+        .as_ref()
+        .is_some_and(|exec| exec.observe);
+    let capabilities: Vec<_> = ["observe", "activity", "executor", "commands"]
         .into_iter()
+        .filter(|name| *name != "executor" || observe_executor)
         .filter(|name| *name != "commands" || commands)
         .filter(|name| offered.iter().any(|item| item == name))
         .collect();
@@ -217,6 +223,7 @@ async fn session(
         return;
     }
     let observe_activity = capabilities.contains(&"activity");
+    let observe_executor = capabilities.contains(&"executor");
     let commands = capabilities.contains(&"commands");
     if commands {
         let (sender, receiver) = tokio::sync::mpsc::channel(issuer.config.receipt_lane_max);
@@ -316,7 +323,7 @@ async fn session(
                                     if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }
                                     continue;
                                 }
-                                match begin_subscription(&mut socket,&writer,&issuer,&hub,&record,&sub,scope,id,cursor,observe_activity).await {
+                                match begin_subscription(&mut socket,&writer,&issuer,&hub,&record,&sub,scope,id,cursor,observe_activity,observe_executor).await {
                                     Ok(Some(state)) => { subscriptions.insert(sub,state); }
                                     Ok(None) => {}
                                     Err(()) => break,
@@ -630,7 +637,14 @@ async fn begin_subscription(
     id: u32,
     cursor: Option<String>,
     activity: bool,
+    observe_executor: bool,
 ) -> Result<Option<Subscription>, ()> {
+    if matches!(scope, Scope::Executor { .. }) && !observe_executor {
+        send_error(socket, Some(id), Code::CapabilityUnavailable, false)
+            .await
+            .map_err(|_| ())?;
+        return Ok(None);
+    }
     let mask = issuer.authority.masked_nodes().map_err(|_| ())?;
     let projection = Projection {
         viewer: record.class == super::authority::Class::Viewer,
@@ -890,6 +904,7 @@ async fn parts(
     let mut truncated = false;
     let format = |nodes: &[super::protocol::Node],
                   attention: Option<&[super::protocol::Attention]>,
+                  executor: Option<&super::executor_wire::ExecutorView>,
                   part,
                   final_part: bool,
                   truncated| {
@@ -905,6 +920,7 @@ async fn parts(
             truncated,
             nodes,
             attention,
+            executor,
         })
         .map_err(|_| ())
     };
@@ -913,7 +929,7 @@ async fn parts(
         .iter()
         .filter_map(|node| projection.project_node(node))
     {
-        let frame = format(std::slice::from_ref(&node), None, number, false, None)?;
+        let frame = format(std::slice::from_ref(&node), None, None, number, false, None)?;
         if frame.len() > writer.limits.max_server_message_bytes
             || used.saturating_add(frame.len())
                 > writer.limits.snapshot_max_bytes.saturating_sub(1024)
@@ -932,7 +948,14 @@ async fn parts(
     }
     let mut attention = snapshot.attention.as_deref();
     loop {
-        let frame = format(&[], attention, number, true, Some(truncated))?;
+        let frame = format(
+            &[],
+            attention,
+            snapshot.executor.as_ref(),
+            number,
+            true,
+            Some(truncated),
+        )?;
         if frame.len() <= writer.limits.max_server_message_bytes {
             let guarded: Vec<_> = attention
                 .iter()

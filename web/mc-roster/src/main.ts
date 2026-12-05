@@ -56,6 +56,12 @@ class MissionControlClient {
       this.store.selectedDetailSub = null;
       this.sendJson({ v: 1, type: "unsubscribe", id: this.nextId++, sub: oldSub });
     }
+    if (this.store.selectedExecutorSub) {
+      const oldExec = this.store.selectedExecutorSub;
+      this.store.retireSub(oldExec);
+      this.store.selectedExecutorSub = null;
+      this.sendJson({ v: 1, type: "unsubscribe", id: this.nextId++, sub: oldExec });
+    }
     this.store.selectedNode = nodeName;
     if (nodeName) {
       const nv = this.store.nodes.get(nodeName);
@@ -71,6 +77,11 @@ class MissionControlClient {
         };
         if (rec.cursor) msg.cursor = rec.cursor;
         this.sendJson(msg);
+        if (this.store.capabilities.includes("executor")) {
+          const exRec = this.store.allocSub("executor", nodeName);
+          this.store.selectedExecutorSub = exRec.sub;
+          this.sendSubscribe(exRec.sub, { kind: "executor", node: nodeName }, exRec.cursor);
+        }
       }
     }
     this.renderNow();
@@ -109,7 +120,7 @@ class MissionControlClient {
         type: "hello",
         id: this.nextId++,
         protocol: 1,
-        capabilities: ["observe", "activity"],
+        capabilities: ["observe", "activity", "executor"],
         require: ["observe"],
         client: { name: "mc-web", version: "0.1.0" },
       });
@@ -156,6 +167,11 @@ class MissionControlClient {
         if (msg.type === "snapshot" && msg.final && msg.sub === "fleet") {
           this.readmit4401Active = false;
           this.readmit4403Active = false;
+        }
+        if (msg.type === "hello" && this.store.selectedNode && this.store.capabilities.includes("executor") && !this.store.selectedExecutorSub) {
+          const exRec = this.store.allocSub("executor", this.store.selectedNode);
+          this.store.selectedExecutorSub = exRec.sub;
+          this.sendSubscribe(exRec.sub, { kind: "executor", node: this.store.selectedNode }, exRec.cursor);
         }
         if (changed || msg.type === "hello") {
           this.renderNow();

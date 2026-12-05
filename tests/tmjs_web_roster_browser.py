@@ -92,6 +92,8 @@ class FixtureState:
         self.idp_auto_approve = False
         self.idp_origin = ""
         self.app_origin = ""
+        self.grant_executor = False
+        self.executor_view = None
 
     def wait_for_ws_conns(self, expected: int, timeout: float = 5.0) -> None:
         with self.ws_cond:
@@ -303,7 +305,7 @@ def make_handler(state: FixtureState):
                                     "type": "hello",
                                     "re": msg["id"],
                                     "protocol": 1,
-                                    "capabilities": ["observe", "activity"],
+                                    "capabilities": ["observe", "activity", "executor"] if state.grant_executor else ["observe", "activity"],
                                     "connection": f"c_{state.ws_attempts}",
                                     "actor": {"principal": "p_1", "display": "owner", "class": "browser"},
                                     "lease_expires_at": 1795000010000,
@@ -360,6 +362,18 @@ def make_handler(state: FixtureState):
                         "stream_epoch": "e1", "cursor": "att_c1", "server_at": 1795000000100,
                         "truncated": False, "nodes": [],
                         "attention": items,
+                    }),
+                )
+                return
+
+            if kind == "executor":
+                ws_send_text(
+                    conn,
+                    json.dumps({
+                        "v": 1, "type": "snapshot", "sub": sub, "part": 0, "final": True,
+                        "stream_epoch": "e1", "cursor": f"exec_{node_name}_c1", "server_at": 1795000000100,
+                        "truncated": False, "nodes": [],
+                        "executor": state.executor_view,
                     }),
                 )
                 return
@@ -581,7 +595,7 @@ def main():
                             for u in ws_urls:
                                 assert u in ws_allowlist, f"off-allowlist ws: {u}"
                             hello = state.client_hellos[-1]
-                            assert hello["capabilities"] == ["observe", "activity"]
+                            assert hello["capabilities"] == ["observe", "activity", "executor"]
                             assert hello["require"] == ["observe"]
                             rows = page.locator("[data-node='laptop-a'] tbody tr")
                             assert rows.nth(0).get_attribute("data-endpoint") == "b-input@laptop-a"
@@ -788,7 +802,111 @@ def main():
                     assert all(r["revoked"] for r in state.records.values())
                     ctx.close()
 
-                    print("WR-1..WR-8a browser gate PASS")
+                    # LC-11: Executor sessions table (6 attention states, ready+address, hostile strings, unreachable stale, refused cleared)
+                    state.idp_auto_approve = True
+                    state.grant_executor = True
+                    base_sessions = [
+                        {
+                            "session_id": "s-1", "generation": 1, "team_id": "<img src=x onerror=alert(1)>",
+                            "harness": "claude", "repo_identity": "<script>repo</script>", "base_revision": "a" * 40,
+                            "state": "needs_human",
+                            "attention": {"state": "awaiting_approval", "stop_reason": None, "not_supported": ["awaiting_answer"], "refused_permissions": 0},
+                            "ready": True, "address": "<b onfocus=alert(1)>svc:w@laptop-a", "observed_at": 1795000000000,
+                        },
+                        {
+                            "session_id": "s-2", "generation": 1, "team_id": "t2",
+                            "harness": "codex", "repo_identity": "repo2", "base_revision": "b" * 40,
+                            "state": "working",
+                            "attention": {"state": "working", "stop_reason": None, "not_supported": [], "refused_permissions": 0},
+                            "ready": True, "address": "svc:w2@laptop-a", "observed_at": 1795000000000,
+                        },
+                        {
+                            "session_id": "s-3", "generation": 1, "team_id": "t3",
+                            "harness": "claude", "repo_identity": "repo3", "base_revision": "c" * 40,
+                            "state": "background",
+                            "attention": {"state": "turn_ended", "stop_reason": "<svg onload=alert(1)>", "not_supported": [], "refused_permissions": 0},
+                            "ready": False, "address": None, "observed_at": 1795000000000,
+                        },
+                        {
+                            "session_id": "s-4", "generation": 1, "team_id": "t4",
+                            "harness": "claude", "repo_identity": "repo4", "base_revision": "d" * 40,
+                            "state": "stopped",
+                            "attention": {"state": "context_exhausted", "stop_reason": "max_tokens", "not_supported": [], "refused_permissions": 0},
+                            "ready": False, "address": None, "observed_at": 1795000000000,
+                        },
+                        {
+                            "session_id": "s-5", "generation": 1, "team_id": "t5",
+                            "harness": "claude", "repo_identity": "repo5", "base_revision": "e" * 40,
+                            "state": "stopped",
+                            "attention": {"state": "ended", "stop_reason": "end_turn", "not_supported": [], "refused_permissions": 0},
+                            "ready": False, "address": None, "observed_at": 1795000000000,
+                        },
+                        {
+                            "session_id": "s-6", "generation": 1, "team_id": "t6",
+                            "harness": "claude", "repo_identity": "repo6", "base_revision": "f" * 40,
+                            "state": "unknown",
+                            "attention": {"state": "unknown", "stop_reason": None, "not_supported": [], "refused_permissions": 0},
+                            "ready": False, "address": None, "observed_at": 1795000000000,
+                        },
+                    ]
+                    state.executor_view = {
+                        "node": "laptop-a", "delivery": "delayed", "observed_at": 1795000000000,
+                        "available": {"state": "ok"}, "truncated": False, "sessions": base_sessions, "templates": [],
+                    }
+                    ctx = browser.new_context()
+                    page = ctx.new_page()
+                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.locator("a[href='/login']").click()
+                    page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
+                    page.locator("[data-node='laptop-a'] button:has-text('Detail')").click()
+                    page.wait_for_selector("[data-executor-sessions='laptop-a']", timeout=5000)
+                    tbl_text = page.locator("[data-executor-sessions='laptop-a']").text_content() or ""
+                    for expected_lbl in [
+                        "awaiting approval ▲ (review on executor human channel)",
+                        "working ▶",
+                        "turn ended (unverified)",
+                        "context exhausted",
+                        "ended",
+                        "unknown ?",
+                        "ready (<b onfocus=alert(1)>svc:w@laptop-a)",
+                        "<img src=x onerror=alert(1)>",
+                        "<script>repo</script>",
+                        "<svg onload=alert(1)>",
+                        "not_supported: awaiting_answer",
+                    ]:
+                        assert expected_lbl in tbl_text, f"missing {expected_lbl!r} in {tbl_text!r}"
+                    # Unreachable keeps stale rows
+                    ws_send_text(
+                        state.ws_conns[-1],
+                        json.dumps({
+                            "v": 1, "type": "event", "sub": "n2", "seq": 1, "cursor": "ex_c2", "at": 1795000005000,
+                            "delta": {
+                                "kind": "executor_changed", "node": "laptop-a", "delivery": "delayed",
+                                "observed_at": 1795000000000, "available": {"state": "unreachable"},
+                                "truncated": False, "sessions": base_sessions, "templates": [],
+                            },
+                        }),
+                    )
+                    page.wait_for_selector("text=Executor unreachable (showing stale rows).", timeout=5000)
+                    assert page.locator("[data-executor-sessions='laptop-a'] tbody tr").count() == 6
+                    # Refused clears cached rows
+                    ws_send_text(
+                        state.ws_conns[-1],
+                        json.dumps({
+                            "v": 1, "type": "event", "sub": "n2", "seq": 2, "cursor": "ex_c3", "at": 1795000006000,
+                            "delta": {
+                                "kind": "executor_changed", "node": "laptop-a", "delivery": "delayed",
+                                "observed_at": 1795000006000, "available": {"state": "refused", "code": "peer_uid"},
+                                "truncated": False, "sessions": [], "templates": [],
+                            },
+                        }),
+                    )
+                    page.wait_for_selector("text=Executor refused: peer_uid", timeout=5000)
+                    assert page.locator("[data-executor-sessions='laptop-a']").count() == 0
+                    ctx.close()
+                    state.grant_executor = False
+
+                    print("WR-1..WR-8a + LC-11 browser gate PASS")
                 finally:
                     browser.close()
         except Exception:

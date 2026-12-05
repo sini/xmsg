@@ -4626,3 +4626,293 @@ fn with_no_notify_list_nothing_is_sent() {
     .unwrap();
     assert_eq!(sends, 1);
 }
+
+#[test]
+fn lc1_list_returns_status_reports_and_writes_nothing() {
+    let f = fixture_with_turn_budget_in(false, i64::MAX, Some(4), None);
+    {
+        let j = f.service.journal.lock().unwrap();
+        let resolved: String =
+            j.db.query_row("SELECT resolved FROM admissions WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        for (aid, sid, state) in [
+            (200i64, "session-2", "failed"),
+            (201, "session-3", "unknown"),
+            (202, "session-4", "stopped"),
+        ] {
+            j.db.execute(
+                "INSERT INTO sessions(id,team_id,generation,active_turn,state,profile_id) VALUES(?1,'team',1,NULL,?2,'safe')",
+                rusqlite::params![sid, state],
+            )
+            .unwrap();
+            j.db.execute(
+                "INSERT INTO admissions(id,principal,request_id,verb,target,policy_revision,payload,resolved,session_id) VALUES(?1,'worker',?2,'\"dispatch\"','{\"kind\":\"team\",\"team_id\":\"team\"}','1','{}',?4,?3)",
+                rusqlite::params![aid, format!("req-{sid}"), sid, &resolved],
+            )
+            .unwrap();
+            j.db.execute(
+                "INSERT INTO session_delegations(principal,session_id,generation,verb,team_id,profile_id,policy_revision,dispatch_admission) VALUES('worker',?1,1,'\"status\"','team','safe',1,?2)",
+                rusqlite::params![sid, aid],
+            )
+            .unwrap();
+        }
+        j.db.execute(
+            "INSERT INTO pre_launch_failures(admission_id,code,observed_at) VALUES(200,'\"invalid_configuration\"',101)",
+            [],
+        )
+        .unwrap();
+    }
+    let counts = |db: &rusqlite::Connection| -> (i64, i64, i64) {
+        (
+            db.query_row("SELECT COUNT(*) FROM requests", [], |r| r.get(0))
+                .unwrap(),
+            db.query_row("SELECT COUNT(*) FROM admissions", [], |r| r.get(0))
+                .unwrap(),
+            db.query_row("SELECT COUNT(*) FROM audit", [], |r| r.get(0))
+                .unwrap(),
+        )
+    };
+    let before = counts(&f.service.journal.lock().unwrap().db);
+    let mut last_reply = None;
+    for i in 0..100 {
+        let reply = f
+            .service
+            .lifecycle(
+                peer(),
+                ControlRequest {
+                    version: crate::protocol::CONTROL_VERSION,
+                    request_id: format!("list-{i}"),
+                    target: None,
+                    action: Action::List(crate::protocol::ListArgs { max_sessions: 256 }),
+                    deadline: None,
+                },
+                105,
+            )
+            .unwrap();
+        last_reply = Some(reply);
+    }
+    let after = counts(&f.service.journal.lock().unwrap().db);
+    assert_eq!(before, after, "list must not write to journal");
+
+    let reply = last_reply.unwrap();
+    let list = reply.list.as_ref().unwrap();
+    assert!(!list.truncated);
+    assert_eq!(list.observed_at, 105);
+    let ids: Vec<&str> = list
+        .sessions
+        .iter()
+        .map(|s| s.status.session_id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["session-4", "session-3", "session-2", "session-1"]
+    );
+    let j = f.service.journal.lock().unwrap();
+    for s in &list.sessions {
+        let (expected_status, _) = crate::execution::journal_reports(
+            &j.db,
+            &Target::Session {
+                session_id: s.status.session_id.clone(),
+            },
+            105,
+        )
+        .unwrap();
+        assert_eq!(s.status, expected_status);
+    }
+    let s2 = list
+        .sessions
+        .iter()
+        .find(|s| s.status.session_id == "session-2")
+        .unwrap();
+    assert_eq!(
+        s2.pre_launch_failure,
+        Some(crate::control::PreLaunchFailure::Failed {
+            admission_id: 200,
+            code: ErrorCode::InvalidConfiguration,
+            submission: crate::control::PreLaunchSubmission::NotAttempted,
+            detail: None,
+        })
+    );
+    let raw = serde_json::to_string(&reply).unwrap();
+    assert!(
+        !raw.contains("initial brief"),
+        "brief must not appear in list reply"
+    );
+}
+
+#[test]
+fn lc2_list_filters_by_status_and_dispatch_grants_and_uid() {
+    let f = fixture_with_turn_budget_in(false, i64::MAX, Some(4), None);
+    {
+        let mut cfg = f.configuration.control.clone();
+        let mut t_no_status = cfg.defaults[0].clone();
+        t_no_status.team_id = "team-no-status".into();
+        let mut t_no_dispatch = cfg.defaults[0].clone();
+        t_no_dispatch.team_id = "team-no-dispatch".into();
+        cfg.defaults.push(t_no_status);
+        cfg.defaults.push(t_no_dispatch);
+        cfg.grants.push(Grant {
+            principal: "worker".into(),
+            verb: Verb::Status,
+            target: GrantTarget::Team {
+                team_id: "team".into(),
+            },
+        });
+        cfg.grants.push(Grant {
+            principal: "worker".into(),
+            verb: Verb::Dispatch,
+            target: GrantTarget::Team {
+                team_id: "team-no-status".into(),
+            },
+        });
+        cfg.grants.push(Grant {
+            principal: "worker".into(),
+            verb: Verb::Status,
+            target: GrantTarget::Team {
+                team_id: "team-no-dispatch".into(),
+            },
+        });
+        let j = f.service.journal.lock().unwrap();
+        j.db.execute(
+            "UPDATE configuration SET body=?1",
+            [serde_json::to_string(&cfg).unwrap()],
+        )
+        .unwrap();
+        let resolved: String =
+            j.db.query_row("SELECT resolved FROM admissions WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        // Team status grant alone (without session delegation or session grant) must NOT list or allow status.
+        j.db.execute(
+            "INSERT INTO sessions(id,team_id,generation,active_turn,state,profile_id) VALUES('session-team-only','team-no-dispatch',1,NULL,'running','safe')",
+            [],
+        )
+        .unwrap();
+        j.db.execute(
+            "INSERT INTO admissions(id,principal,request_id,verb,target,policy_revision,payload,resolved,session_id) VALUES(210,'worker','d-team-only','\"dispatch\"','{\"kind\":\"team\",\"team_id\":\"team-no-dispatch\"}','1','{}',?1,'session-team-only')",
+            [&resolved],
+        )
+        .unwrap();
+    }
+
+    let reply = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: crate::protocol::CONTROL_VERSION,
+                request_id: "list-filtered".into(),
+                target: None,
+                action: Action::List(crate::protocol::ListArgs { max_sessions: 256 }),
+                deadline: None,
+            },
+            105,
+        )
+        .unwrap();
+    let list = reply.list.unwrap();
+    let session_ids: Vec<&str> = list
+        .sessions
+        .iter()
+        .map(|s| s.status.session_id.as_str())
+        .collect();
+    assert_eq!(session_ids, vec!["session-1"]);
+    let template_teams: Vec<&str> = list.templates.iter().map(|t| t.team_id.as_str()).collect();
+    assert_eq!(template_teams, vec!["team", "team-no-status"]);
+
+    // List/status parity: session-1 is allowed by status, session-team-only is denied.
+    let status_ok = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: crate::protocol::CONTROL_VERSION,
+                request_id: "parity-ok".into(),
+                target: Some(Target::Session {
+                    session_id: "session-1".into(),
+                }),
+                action: Action::Status(crate::protocol::ReadArgs {
+                    max_events: 10,
+                    max_text_bytes: 1024,
+                }),
+                deadline: None,
+            },
+            105,
+        )
+        .unwrap();
+    assert!(matches!(
+        status_ok.receipt.authorization,
+        crate::protocol::Authorization::Allowed { .. }
+    ));
+    let status_denied = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: crate::protocol::CONTROL_VERSION,
+                request_id: "parity-denied".into(),
+                target: Some(Target::Session {
+                    session_id: "session-team-only".into(),
+                }),
+                action: Action::Status(crate::protocol::ReadArgs {
+                    max_events: 10,
+                    max_text_bytes: 1024,
+                }),
+                deadline: None,
+            },
+            105,
+        )
+        .unwrap();
+    assert!(matches!(
+        status_denied.receipt.authorization,
+        crate::protocol::Authorization::Denied { ref code } if code == "grant_denied"
+    ));
+
+    let wrong_uid = PeerWitness {
+        uid: xmsg::client::current_uid() + 1,
+        pid: None,
+    };
+    let err = f
+        .service
+        .lifecycle(
+            wrong_uid,
+            ControlRequest {
+                version: crate::protocol::CONTROL_VERSION,
+                request_id: "list-wrong-uid".into(),
+                target: None,
+                action: Action::List(crate::protocol::ListArgs { max_sessions: 256 }),
+                deadline: None,
+            },
+            105,
+        )
+        .unwrap_err();
+    assert_eq!(err, ErrorCode::PeerUid);
+}
+
+#[test]
+fn lc10_list_reply_matches_vector_and_rejects_extra_field() {
+    let f = fixture_with_turn_budget_in(false, i64::MAX, Some(4), None);
+    let reply = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: crate::protocol::CONTROL_VERSION,
+                request_id: "vec-list-1".into(),
+                target: None,
+                action: Action::List(crate::protocol::ListArgs { max_sessions: 64 }),
+                deadline: None,
+            },
+            105,
+        )
+        .unwrap();
+    let actual = serde_json::to_string_pretty(&reply).unwrap() + "\n";
+    let expected = include_str!("../../../tests/vectors/executor-lifecycle/v1/list_reply.json");
+    assert_eq!(actual, expected);
+
+    let extra =
+        include_str!("../../../tests/vectors/executor-lifecycle/v1/list_reply_extra_field.json");
+    assert!(serde_json::from_str::<crate::control::ControlReply>(extra).is_err());
+}

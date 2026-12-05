@@ -156,6 +156,10 @@ pub(super) enum Delta {
         #[serde(skip)]
         removed: Attention,
     },
+    ExecutorChanged {
+        #[serde(flatten)]
+        view: super::executor_wire::ExecutorView,
+    },
 }
 
 impl Delta {
@@ -167,6 +171,7 @@ impl Delta {
             Self::ActivityChanged { node, event } => Some((2, node, event.from.as_deref()?)),
             Self::AttentionUpserted { item } => Some((3, &item.id, "")),
             Self::AttentionCleared { id, .. } => Some((3, id, "")),
+            Self::ExecutorChanged { view } => Some((4, &view.node, "")),
             Self::Exchange { .. } | Self::SourceGap { .. } => None,
         }
     }
@@ -182,11 +187,15 @@ impl Delta {
             Self::AttentionUpserted { item } | Self::AttentionCleared { removed: item, .. } => {
                 &item.node
             }
+            Self::ExecutorChanged { view } => &view.node,
         }
     }
 
     pub(super) fn contains_history(&self) -> bool {
-        !matches!(self, Self::NodeStatus(_) | Self::AttentionCleared { .. })
+        !matches!(
+            self,
+            Self::NodeStatus(_) | Self::AttentionCleared { .. } | Self::ExecutorChanged { .. }
+        )
     }
 }
 
@@ -207,7 +216,7 @@ impl Node {
 pub(super) fn scope_node(scope: &Scope) -> Option<&str> {
     match scope {
         Scope::Fleet | Scope::Attention => None,
-        Scope::Node { node } | Scope::Session { node, .. } => Some(node),
+        Scope::Node { node } | Scope::Session { node, .. } | Scope::Executor { node } => Some(node),
     }
 }
 
@@ -270,6 +279,16 @@ impl Projection<'_> {
     }
 
     pub(super) fn project_delta(&self, delta: &Delta) -> Option<Delta> {
+        if matches!(self.scope, Scope::Executor { .. }) {
+            return match delta {
+                Delta::ExecutorChanged { view }
+                    if self.node_allowed(&view.node) && !(self.masked)(&view.node) =>
+                {
+                    Some(delta.clone())
+                }
+                _ => None,
+            };
+        }
         if self.scope == &Scope::Attention {
             return match delta {
                 Delta::AttentionUpserted { item } => self
@@ -417,7 +436,9 @@ impl Projection<'_> {
 
     pub(super) fn project_node(&self, node: &Node) -> Option<Node> {
         let name = &node.node;
-        if self.scope == &Scope::Attention || !self.node_allowed(name) {
+        if matches!(self.scope, Scope::Attention | Scope::Executor { .. })
+            || !self.node_allowed(name)
+        {
             return None;
         }
         if self.viewer {

@@ -603,7 +603,17 @@ the effect boundary.
 ## Planned Mission Control boundary
 
 The collector withholds production command capability until it has a
-trusted source of command authority. A test-only authority fixture runs
+trusted source of command authority (planned). Same-host Mission Control
+observation (planned) uses the read-only `list` lifecycle verb (`target: null`,
+`max_sessions` in `1..=256`), which writes no `requests`, `admissions`, or
+`audit` rows and omits briefs and resume data. `list` filters sessions using
+the same per-session predicate as `status` (enabled profile plus a current
+session grant or template delegation; a team `status` grant alone does not list
+a session) and filters templates by `dispatch` grant. Under `owner_trust`,
+a same-UID collector is attested as `owner`; under a caller bridge, the bridge
+attests the caller; with neither `owner_trust` nor a bridge, the lifecycle
+socket answers `malformed_frame`. Attribution prefixes such as `mc-` are
+record-keeping only and never grant authority. A test-only authority fixture runs
 the real local refusal decision on an otherwise entitled request. Commit
 settles as `refused{unattested}` before submission, with zero executor I/O.
 A separate test-only executor double covers admission, typed pre-admission

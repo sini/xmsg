@@ -142,6 +142,7 @@ pub(crate) enum Scope {
     Fleet,
     Node { node: String },
     Session { node: String, endpoint: String },
+    Executor { node: String },
     Attention,
 }
 
@@ -253,6 +254,7 @@ fn valid_scopes(nodes: &[String], scopes: &[Scope]) -> bool {
             Scope::Session { node, endpoint } => {
                 nodes.contains(node) && valid_endpoint(node, endpoint)
             }
+            Scope::Executor { node } => nodes.contains(node),
         })
 }
 

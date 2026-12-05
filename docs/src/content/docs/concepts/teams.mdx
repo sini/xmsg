@@ -176,6 +176,11 @@ A permission request the executor cannot park, or one that expires before a
 person decides it, is answered with Cancel, but never silently: Status counts
 it in `refused_permissions` and shows the latest with its reason.
 
+When `mission_control.executor.observe` is enabled on a same-host collector
+(planned), Mission Control node detail displays a read-only Executor sessions
+table populated from `list` polls (showing attention, readiness, bus address,
+and pre-launch failures without exposing briefs).
+
 ## Capability evidence
 
 Capabilities belong to a harness, adapter/runtime version, mode and session.

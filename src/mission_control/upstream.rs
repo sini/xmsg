@@ -85,6 +85,27 @@ impl ReadHub {
         Ok(())
     }
 
+    pub(crate) fn accept_executor(
+        &self,
+        view: super::executor_wire::ExecutorView,
+        now: i64,
+    ) -> Result<(), ()> {
+        let mut state = self.state.lock().map_err(|_| ())?;
+        state
+            .hub
+            .apply_executor(view, milliseconds(now), Instant::now())
+            .map_err(|_| ())?;
+        self.changed.send_if_modified(|seq| {
+            if *seq == state.hub.watermark() {
+                false
+            } else {
+                *seq = state.hub.watermark();
+                true
+            }
+        });
+        Ok(())
+    }
+
     pub(super) fn snapshot(
         &self,
         projection: &Projection<'_>,

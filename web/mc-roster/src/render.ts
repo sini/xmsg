@@ -437,7 +437,95 @@ export class RosterRenderer {
       }
       panel.appendChild(ul);
     }
+
+    if (store.capabilities.includes("executor")) {
+      panel.appendChild(this.renderExecutorSessions(store, nv.node, serverNowMs));
+    }
     return panel;
+  }
+
+  private renderExecutorSessions(store: RosterStore, nodeName: string, serverNowMs: number): HTMLElement {
+    const box = el("section", "mc-executor-section");
+    box.appendChild(el("h4", undefined, "Executor sessions"));
+    const ev = store.executors.get(nodeName);
+    if (!ev) {
+      box.appendChild(el("p", "mc-muted", "Waiting for executor poll…"));
+      return box;
+    }
+    if (ev.available.state === "unreachable") {
+      box.appendChild(el("p", "mc-muted", "Executor unreachable (showing stale rows)."));
+    } else if (ev.available.state === "refused") {
+      box.appendChild(el("p", "mc-muted", `Executor refused: ${ev.available.code}`));
+    }
+    if (ev.sessions.length === 0) {
+      box.appendChild(el("p", "mc-muted", "No executor sessions."));
+      return box;
+    }
+
+    const table = el("table", "mc-table");
+    table.setAttribute("data-executor-sessions", nodeName);
+    const thead = el("thead");
+    const hr = el("tr");
+    for (const c of ["Team", "Harness", "Repository", "Base", "Session / Gen", "State", "Attention", "Ready", "Changed"]) {
+      const th = el("th", undefined, c);
+      th.setAttribute("scope", "col");
+      hr.appendChild(th);
+    }
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    const tbody = el("tbody");
+    for (const row of ev.sessions) {
+      const tr = el("tr");
+      tr.appendChild(el("td", undefined, row.team_id));
+      tr.appendChild(el("td", "mc-mono", row.harness));
+      tr.appendChild(el("td", "mc-mono", row.repo_identity));
+      tr.appendChild(el("td", "mc-mono", row.base_revision.slice(0, 8)));
+      tr.appendChild(el("td", "mc-mono", `${row.session_id}#${row.generation}`));
+      const stateText = row.pre_launch_failure ? `${row.state} (${row.pre_launch_failure})` : row.state;
+      tr.appendChild(el("td", "mc-mono", stateText));
+
+      const attTd = el("td");
+      let attLabel: string;
+      switch (row.attention.state) {
+        case "awaiting_approval":
+          attLabel = "awaiting approval ▲ (review on executor human channel)";
+          break;
+        case "working":
+          attLabel = "working ▶";
+          break;
+        case "turn_ended":
+          attLabel = "turn ended (unverified)";
+          break;
+        case "context_exhausted":
+          attLabel = "context exhausted";
+          break;
+        case "ended":
+          attLabel = "ended";
+          break;
+        default:
+          attLabel = "unknown ?";
+          break;
+      }
+      if (row.attention.stop_reason) {
+        attLabel += ` — ${row.attention.stop_reason}`;
+      }
+      attTd.appendChild(el("span", undefined, attLabel));
+      if (row.attention.not_supported.length > 0) {
+        attTd.appendChild(
+          el("div", "mc-muted", `not_supported: ${row.attention.not_supported.join(", ")}`),
+        );
+      }
+      tr.appendChild(attTd);
+
+      const readyText = row.ready ? (row.address ? `ready (${row.address})` : "ready") : "not ready";
+      tr.appendChild(el("td", "mc-mono", readyText));
+      tr.appendChild(el("td", "mc-mono", formatAgeMs(serverNowMs - row.observed_at)));
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    box.appendChild(table);
+    return box;
   }
 
   private flushAnnouncements(store: RosterStore): void {

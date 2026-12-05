@@ -1042,6 +1042,32 @@ fn background_tasks(client: Arc<Client>, state: Arc<State>) -> tokio::task::Join
     for index in 0..client.sources.len() {
         tasks.spawn(poll_source(client.clone(), state.clone(), index));
     }
+    if let (Some(issuer), Some(hub)) = (&state.issuer, &state.read_hub) {
+        if let Some(exec) = issuer.config().executor.as_ref().filter(|e| e.observe) {
+            let hub = hub.clone();
+            let node = exec.node.clone();
+            let socket = exec.lifecycle_socket.clone();
+            let poll_ms = exec.poll_ms;
+            let store = state.store.clone();
+            tasks.spawn(async move {
+                let mut poller =
+                    crate::mission_control::executor_wire::ExecutorPoller::new(node, socket);
+                loop {
+                    let now_secs = store.epoch_now();
+                    let now_ms = now_secs.saturating_mul(1000);
+                    let (next_poller, view) = tokio::task::spawn_blocking(move || {
+                        let view = poller.poll_once(now_ms);
+                        (poller, view)
+                    })
+                    .await
+                    .expect("executor poller task");
+                    poller = next_poller;
+                    let _ = hub.accept_executor(view, now_secs);
+                    tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+                }
+            });
+        }
+    }
     tasks.spawn(maintain(state));
     tasks
 }
@@ -1173,6 +1199,17 @@ pub async fn run(args: Args) -> Result<(), Error> {
         for view in store.view(None, 200)? {
             hub.accept_poll(view, None, true, store.epoch_now())
                 .map_err(|_| Error::Storage)?;
+        }
+        if let Some(exec) = issuer.config().executor.as_ref().filter(|e| e.observe) {
+            let now = store.epoch_now();
+            hub.accept_executor(
+                crate::mission_control::executor_wire::ExecutorView::initial(
+                    exec.node.clone(),
+                    now.saturating_mul(1000),
+                ),
+                now,
+            )
+            .map_err(|_| Error::Storage)?;
         }
         Some(Arc::new(hub))
     } else {

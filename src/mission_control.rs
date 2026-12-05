@@ -27,6 +27,7 @@ mod command_wire;
 )]
 mod cursor;
 mod device;
+pub(crate) mod executor_wire;
 #[allow(
     dead_code,
     reason = "Mission Control read-only hub staged before transport integration"
@@ -173,6 +174,8 @@ pub struct Config {
     pub(crate) receipt_retention_secs: u64,
     #[serde(default = "confirm_ttl_secs")]
     pub(crate) confirm_ttl_secs: u64,
+    #[serde(default)]
+    pub executor: Option<executor_wire::ExecutorConfig>,
 }
 
 fn default_viewer_groups_claim() -> String {
@@ -403,6 +406,12 @@ impl Config {
             || self.receipt_retention_secs <= self.request_max_age_secs
         {
             return Err(Error::Configuration);
+        }
+        if let Some(executor) = &self.executor {
+            if let Err(message) = executor.validate(None) {
+                tracing::error!("{message}");
+                return Err(Error::Configuration);
+            }
         }
         Ok(())
     }

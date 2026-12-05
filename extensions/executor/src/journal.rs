@@ -465,6 +465,7 @@ impl Journal {
             status,
             result,
             reconnect: None,
+            list: None,
         };
         tx.execute(
             "INSERT INTO requests VALUES(?1,?2,?3,?4,?5)",
@@ -792,6 +793,7 @@ impl Journal {
             result: None,
             reconnect: None,
             turn_budget_refusal: None,
+            list: None,
             receipt: OperationReceipt {
                 request_id: request.request_id.clone(),
                 target: request.target.clone(),
@@ -829,6 +831,129 @@ impl Journal {
         )?;
         tx.commit().map_err(storage)?;
         Ok(reply)
+    }
+
+    pub(crate) fn list_attested(
+        &mut self,
+        principal: &str,
+        request_id: &str,
+        args: &crate::protocol::ListArgs,
+        now: i64,
+    ) -> Result<ControlReply, ErrorCode> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(storage)?;
+        let configuration = config(&tx)?;
+        let can_dispatch_team = |team_id: &str| {
+            configuration.grants.iter().any(|g| {
+                g.principal == principal
+                    && g.verb == crate::protocol::Verb::Dispatch
+                    && matches!(&g.target, crate::auth::GrantTarget::Team { team_id: t } if t == team_id)
+            })
+        };
+        let mut stmt = tx
+            .prepare("SELECT id, team_id FROM sessions ORDER BY rowid DESC")
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(storage)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        let mut sessions = Vec::new();
+        let mut truncated = false;
+        let limit = usize::from(args.max_sessions);
+        for (session_id, team_id) in rows {
+            let Ok(current) = session(&tx, &session_id) else {
+                continue;
+            };
+            if profile(&configuration, &current.2).is_err() {
+                continue;
+            }
+            let target = Target::Execution {
+                session_id: session_id.clone(),
+                generation: current.0,
+            };
+            if !has_current_grant(
+                &tx,
+                &configuration,
+                principal,
+                crate::protocol::Verb::Status,
+                &target,
+            )? {
+                continue;
+            }
+            if sessions.len() >= limit {
+                truncated = true;
+                break;
+            }
+            let (status, _) = crate::execution::journal_reports(
+                &tx,
+                &Target::Session {
+                    session_id: session_id.clone(),
+                },
+                now,
+            )?;
+            let pre_launch_failure = crate::execution::pre_launch_failure(&tx, &session_id)?;
+            let resolved_raw: String = tx
+                .query_row(
+                    "SELECT resolved FROM admissions WHERE session_id=?1 AND verb='\"dispatch\"' ORDER BY id DESC LIMIT 1",
+                    [&session_id],
+                    |r| r.get(0),
+                )
+                .map_err(storage)?;
+            let resolved: crate::capability::ResolvedDispatch =
+                serde_json::from_str(&resolved_raw).map_err(storage)?;
+            sessions.push(crate::protocol::SessionSummary {
+                team_id,
+                harness: resolved.harness,
+                repo_identity: resolved.workspace.repo_identity,
+                base_revision: resolved.workspace.base_revision,
+                status,
+                pre_launch_failure,
+            });
+        }
+        let templates = configuration
+            .defaults
+            .iter()
+            .filter(|d| can_dispatch_team(&d.team_id))
+            .map(|d| crate::protocol::TemplateSummary {
+                team_id: d.team_id.clone(),
+                harness: d.resolved.harness.clone(),
+                model: d.resolved.model.clone(),
+                repo_identity: d.resolved.workspace.repo_identity.clone(),
+                base_revision: d.resolved.workspace.base_revision.clone(),
+                profile_mode: d.resolved.profile.mode,
+            })
+            .collect();
+        Ok(ControlReply {
+            request_id: request_id.to_owned(),
+            replayed: false,
+            historical: false,
+            receipt: OperationReceipt {
+                request_id: request_id.to_owned(),
+                target: None,
+                authorization: Authorization::Allowed {
+                    policy_revision: configuration.revision.to_string(),
+                },
+                admission: Admission::NotAdmitted,
+                submission: Submission::NotAttempted,
+                observed_effect: ObservedEffect::NotObserved,
+            },
+            dispatch: None,
+            decision: None,
+            pre_launch_failure: None,
+            status: None,
+            result: None,
+            reconnect: None,
+            turn_budget_refusal: None,
+            list: Some(crate::protocol::ListReport {
+                observed_at: now,
+                truncated,
+                sessions,
+                templates,
+            }),
+        })
     }
 }
 pub(crate) fn runtime_disabled(db: &Connection) -> Result<bool, ErrorCode> {

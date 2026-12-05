@@ -19,12 +19,14 @@ pub(super) struct ReplayLimits {
 pub(super) struct Snapshot {
     pub nodes: Vec<Node>,
     pub attention: Option<Vec<Attention>>,
+    pub executor: Option<super::executor_wire::ExecutorView>,
     pub watermark: u64,
 }
 
 pub(super) struct Frozen {
     pub nodes: Vec<Arc<Node>>,
     pub attention: Option<Vec<Attention>>,
+    pub executor: Option<super::executor_wire::ExecutorView>,
     pub watermark: u64,
 }
 
@@ -65,6 +67,7 @@ pub(super) struct Hub {
     nodes: BTreeMap<String, Arc<Node>>,
     history_barriers: BTreeMap<String, u64>,
     attention: BTreeMap<String, Attention>,
+    executors: BTreeMap<String, super::executor_wire::ExecutorView>,
 }
 
 impl Hub {
@@ -78,7 +81,22 @@ impl Hub {
             nodes: BTreeMap::new(),
             history_barriers: BTreeMap::new(),
             attention: BTreeMap::new(),
+            executors: BTreeMap::new(),
         })
+    }
+
+    pub(super) fn apply_executor(
+        &mut self,
+        view: super::executor_wire::ExecutorView,
+        at: i64,
+        now: Instant,
+    ) -> Result<(), serde_json::Error> {
+        let changed = self.executors.get(&view.node) != Some(&view);
+        self.executors.insert(view.node.clone(), view.clone());
+        if changed {
+            self.append(Delta::ExecutorChanged { view }, at, now)?;
+        }
+        Ok(())
     }
 
     pub(super) fn watermark(&self) -> u64 {
@@ -253,6 +271,11 @@ impl Hub {
                         .iter()
                         .any(|entry| entry.descriptor.id == *endpoint)
             }),
+            Scope::Executor { node } => {
+                self.executors.contains_key(node)
+                    && !(projection.masked)(node)
+                    && projection.node_allowed(node)
+            }
         }
     }
 
@@ -266,6 +289,14 @@ impl Hub {
             items.sort_by(|a, b| (a.since, &a.id).cmp(&(b.since, &b.id)));
             items
         });
+        let executor = match projection.scope {
+            Scope::Executor { node }
+                if projection.node_allowed(node) && !(projection.masked)(node) =>
+            {
+                self.executors.get(node).cloned()
+            }
+            _ => None,
+        };
         Frozen {
             nodes: self
                 .nodes
@@ -274,6 +305,7 @@ impl Hub {
                 .cloned()
                 .collect(),
             attention,
+            executor,
             watermark: self.seq,
         }
     }
@@ -287,6 +319,7 @@ impl Hub {
                 .filter_map(|node| projection.project_node(node))
                 .collect(),
             attention: frozen.attention,
+            executor: frozen.executor,
             watermark: frozen.watermark,
         }
     }

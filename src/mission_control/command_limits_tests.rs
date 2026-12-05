@@ -456,3 +456,187 @@ async fn sc11_machine_hello_never_grants_available_commands() {
         );
     }
 }
+
+#[tokio::test]
+async fn lc3_executor_switch_off_and_observe_on_ws() {
+    // 1. Default (executor: None): hello does not advertise executor; subscribe refused.
+    {
+        let h = Harness::new(|_| {}).await;
+        let collector = Collector::command_fixture(h.issuer.clone()).await;
+        let mut url = reqwest::Url::parse(&collector.url).unwrap();
+        url.set_scheme("ws").unwrap();
+        url.set_path("/v1/mission-control/session");
+        let mut request = url.as_str().into_client_request().unwrap();
+        request.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            "xmsg.mission-control.v1".parse().unwrap(),
+        );
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", h.native.handle).parse().unwrap(),
+        );
+        let (mut socket, _) = timeout(WAIT, connect_async(request))
+            .await
+            .unwrap()
+            .unwrap();
+        let hello = json!({"v":1,"type":"hello","id":1,"protocol":1,
+                           "capabilities":["observe","executor"],"require":["observe"]});
+        timeout(WAIT, socket.send(Message::Text(hello.to_string().into())))
+            .await
+            .unwrap()
+            .unwrap();
+        let Message::Text(payload) = timeout(WAIT, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected hello")
+        };
+        let response: Value = serde_json::from_str(payload.as_str()).unwrap();
+        assert_eq!(response["capabilities"], json!(["observe"]));
+
+        let sub = json!({"v":1,"type":"subscribe","id":2,"sub":"ex1",
+                         "scope":{"kind":"executor","node":NODE}});
+        timeout(WAIT, socket.send(Message::Text(sub.to_string().into())))
+            .await
+            .unwrap()
+            .unwrap();
+        let Message::Text(err_payload) = timeout(WAIT, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected error")
+        };
+        let err_val: Value = serde_json::from_str(err_payload.as_str()).unwrap();
+        assert_eq!(err_val["type"], "error");
+        assert_eq!(err_val["code"], "capability_unavailable");
+    }
+
+    // 2. observe: true -> hello advertises executor; snapshot + executor_changed delivered.
+    {
+        let h = Harness::new(|cfg| {
+            cfg.executor = Some(super::executor_wire::ExecutorConfig {
+                lifecycle_socket: "/run/user/1000/xmsg-executor/lifecycle.sock".into(),
+                node: NODE.into(),
+                observe: true,
+                commands: Vec::new(),
+                poll_ms: 5000,
+            });
+        })
+        .await;
+        let collector = Collector::command_fixture(h.issuer.clone()).await;
+        let hub = collector.command_read_hub();
+        let now = crate::storage::now_epoch_secs();
+        hub.accept_executor(
+            super::executor_wire::ExecutorView::initial(NODE.into(), now * 1000),
+            now,
+        )
+        .unwrap();
+
+        let mut url = reqwest::Url::parse(&collector.url).unwrap();
+        url.set_scheme("ws").unwrap();
+        url.set_path("/v1/mission-control/session");
+        let mut request = url.as_str().into_client_request().unwrap();
+        request.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            "xmsg.mission-control.v1".parse().unwrap(),
+        );
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", h.native.handle).parse().unwrap(),
+        );
+        let (mut socket, _) = timeout(WAIT, connect_async(request))
+            .await
+            .unwrap()
+            .unwrap();
+        let hello = json!({"v":1,"type":"hello","id":1,"protocol":1,
+                           "capabilities":["observe","executor"],"require":["observe"]});
+        timeout(WAIT, socket.send(Message::Text(hello.to_string().into())))
+            .await
+            .unwrap()
+            .unwrap();
+        let Message::Text(payload) = timeout(WAIT, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected hello")
+        };
+        let response: Value = serde_json::from_str(payload.as_str()).unwrap();
+        assert_eq!(response["capabilities"], json!(["observe", "executor"]));
+
+        let sub = json!({"v":1,"type":"subscribe","id":2,"sub":"ex1",
+                         "scope":{"kind":"executor","node":NODE}});
+        timeout(WAIT, socket.send(Message::Text(sub.to_string().into())))
+            .await
+            .unwrap()
+            .unwrap();
+        let Message::Text(sub_ack) = timeout(WAIT, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected subscribed")
+        };
+        let sub_val: Value = serde_json::from_str(sub_ack.as_str()).unwrap();
+        assert_eq!(sub_val["type"], "subscribed");
+
+        let Message::Text(snap_payload) = timeout(WAIT, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected snapshot")
+        };
+        let snap_val: Value = serde_json::from_str(snap_payload.as_str()).unwrap();
+        assert_eq!(snap_val["type"], "snapshot");
+        assert_eq!(snap_val["executor"]["delivery"], "delayed");
+        assert_eq!(snap_val["executor"]["available"]["state"], "unreachable");
+
+        let mut updated =
+            super::executor_wire::ExecutorView::initial(NODE.into(), (now + 1) * 1000);
+        updated.available = super::executor_wire::ExecutorAvailability::Ok;
+        hub.accept_executor(updated, now + 1).unwrap();
+
+        let Message::Text(ev_payload) = timeout(WAIT, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected executor_changed event")
+        };
+        let ev_val: Value = serde_json::from_str(ev_payload.as_str()).unwrap();
+        assert_eq!(ev_val["type"], "event");
+        assert_eq!(ev_val["delta"]["kind"], "executor_changed");
+        assert_eq!(ev_val["delta"]["available"]["state"], "ok");
+
+        // 3. Policy/scope shrink: unauthorized node is denied and receives no cached executor view.
+        let denied_sub = json!({"v":1,"type":"subscribe","id":3,"sub":"ex2",
+                                "scope":{"kind":"executor","node":"other-node"}});
+        timeout(
+            WAIT,
+            socket.send(Message::Text(denied_sub.to_string().into())),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let Message::Text(denied_payload) = timeout(WAIT, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected error for unauthorized executor node")
+        };
+        let denied_val: Value = serde_json::from_str(denied_payload.as_str()).unwrap();
+        assert_eq!(denied_val["type"], "error");
+        assert_eq!(denied_val["code"], "not_found_or_denied");
+    }
+}

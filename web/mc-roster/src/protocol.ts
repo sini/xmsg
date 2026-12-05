@@ -298,7 +298,7 @@ const ERROR_CODE = new Set([
   "unavailable",
   "internal",
 ]);
-const CAPABILITIES = new Set(["observe", "activity", "commands"]);
+const CAPABILITIES = new Set(["observe", "activity", "executor", "commands"]);
 
 function asObject(v: unknown, ctx: string, allowed: Set<string>): Record<string, unknown> {
   if (typeof v !== "object" || v === null || Array.isArray(v)) {
@@ -426,6 +426,53 @@ export interface AttentionItem {
   detail: { reason?: string; unknown_loss?: boolean; delivery: "live" | "delayed" };
 }
 
+export type ExecutorAvailability =
+  | { state: "ok" }
+  | { state: "unreachable" }
+  | { state: "refused"; code: string };
+
+export interface ExecutorAttention {
+  state: "working" | "awaiting_approval" | "turn_ended" | "context_exhausted" | "ended" | "unknown";
+  stop_reason: string | null;
+  not_supported: ("awaiting_answer" | "scheduled_wake")[];
+  refused_permissions: number;
+}
+
+export interface ExecutorSessionRow {
+  session_id: string;
+  generation: number;
+  team_id: string;
+  harness: string;
+  repo_identity: string;
+  base_revision: string;
+  state: "starting" | "working" | "needs_human" | "background" | "unknown" | "stopped";
+  attention: ExecutorAttention;
+  ready: boolean;
+  address: string | null;
+  observed_at: number;
+  pre_launch_failure?: string;
+  replacement?: unknown;
+}
+
+export interface ExecutorTemplateRow {
+  team_id: string;
+  harness: string;
+  model: { provider: string; name: string };
+  repo_identity: string;
+  base_revision: string;
+  profile_mode: string;
+}
+
+export interface ExecutorView {
+  node: string;
+  delivery: "live" | "delayed";
+  observed_at: number;
+  available: ExecutorAvailability;
+  truncated: boolean;
+  sessions: ExecutorSessionRow[];
+  templates: ExecutorTemplateRow[];
+}
+
 export type ServerMessage =
   | {
       v: 1;
@@ -459,6 +506,7 @@ export type ServerMessage =
       truncated?: boolean;
       nodes: NodeView[];
       attention?: AttentionItem[];
+      executor?: ExecutorView;
     }
   | { v: 1; type: "event"; sub: string; seq: number; cursor: string; replayed?: boolean; at: number; delta: Record<string, unknown> }
   | { v: 1; type: "gap"; sub: string; reason: string; unknown_loss: boolean; reset: boolean }
@@ -700,9 +748,131 @@ function decodeDelta(v: unknown): Record<string, unknown> {
       asInt(d.cleared_at, "delta.cleared_at", 0);
       return d;
     }
+    case "executor_changed": {
+      const { kind: _kind, ...rest } = d;
+      decodeExecutorView(rest);
+      return d;
+    }
     default:
       throw new DecodeError(`unknown delta.kind: ${kind}`);
   }
+}
+
+const EXECUTOR_ATTENTION_STATES = new Set([
+  "working",
+  "awaiting_approval",
+  "turn_ended",
+  "context_exhausted",
+  "ended",
+  "unknown",
+]);
+const EXECUTOR_SIGNALS = new Set(["awaiting_answer", "scheduled_wake"]);
+const EXECUTOR_SESSION_STATES = new Set([
+  "starting",
+  "working",
+  "needs_human",
+  "background",
+  "unknown",
+  "stopped",
+]);
+
+function decodeExecutorView(raw: unknown): ExecutorView {
+  const o = asObject(
+    raw,
+    "executor",
+    new Set(["node", "delivery", "observed_at", "available", "truncated", "sessions", "templates"]),
+  );
+  const availObj = asObject(o.available, "executor.available", new Set(["state", "code"]));
+  const availState = asString(availObj.state, "executor.available.state");
+  let available: ExecutorAvailability;
+  if (availState === "ok") {
+    available = { state: "ok" };
+  } else if (availState === "unreachable") {
+    available = { state: "unreachable" };
+  } else if (availState === "refused") {
+    available = { state: "refused", code: asString(availObj.code, "executor.available.code") };
+  } else {
+    throw new DecodeError(`executor.available.state invalid: ${availState}`);
+  }
+  const sessions = asArray(o.sessions, "executor.sessions").map((item) => {
+    const s = asObject(
+      item,
+      "executor.session",
+      new Set([
+        "session_id",
+        "generation",
+        "team_id",
+        "harness",
+        "repo_identity",
+        "base_revision",
+        "state",
+        "attention",
+        "ready",
+        "address",
+        "observed_at",
+        "pre_launch_failure",
+        "replacement",
+      ]),
+    );
+    const att = asObject(
+      s.attention,
+      "executor.session.attention",
+      new Set(["state", "stop_reason", "not_supported", "refused_permissions"]),
+    );
+    const row: ExecutorSessionRow = {
+      session_id: asString(s.session_id, "executor.session.session_id"),
+      generation: asInt(s.generation, "executor.session.generation", 1),
+      team_id: asString(s.team_id, "executor.session.team_id"),
+      harness: asString(s.harness, "executor.session.harness"),
+      repo_identity: asString(s.repo_identity, "executor.session.repo_identity"),
+      base_revision: asString(s.base_revision, "executor.session.base_revision"),
+      state: asEnum(s.state, EXECUTOR_SESSION_STATES, "executor.session.state"),
+      attention: {
+        state: asEnum(att.state, EXECUTOR_ATTENTION_STATES, "executor.session.attention.state"),
+        stop_reason: att.stop_reason === null ? null : asString(att.stop_reason, "executor.session.attention.stop_reason"),
+        not_supported: asArray(att.not_supported, "executor.session.attention.not_supported").map((sig) =>
+          asEnum(sig, EXECUTOR_SIGNALS, "executor.session.attention.not_supported[]"),
+        ),
+        refused_permissions: asInt(att.refused_permissions, "executor.session.attention.refused_permissions", 0),
+      },
+      ready: asBool(s.ready, "executor.session.ready"),
+      address: s.address === null ? null : asString(s.address, "executor.session.address"),
+      observed_at: asInt(s.observed_at, "executor.session.observed_at", 0),
+    };
+    if (s.pre_launch_failure !== undefined) {
+      row.pre_launch_failure = asString(s.pre_launch_failure, "executor.session.pre_launch_failure");
+    }
+    if (s.replacement !== undefined) row.replacement = s.replacement;
+    return row;
+  });
+  const templates = asArray(o.templates, "executor.templates").map((item) => {
+    const t = asObject(
+      item,
+      "executor.template",
+      new Set(["team_id", "harness", "model", "repo_identity", "base_revision", "profile_mode"]),
+    );
+    const m = asObject(t.model, "executor.template.model", new Set(["provider", "name"]));
+    return {
+      team_id: asString(t.team_id, "executor.template.team_id"),
+      harness: asString(t.harness, "executor.template.harness"),
+      model: {
+        provider: asString(m.provider, "executor.template.model.provider"),
+        name: asString(m.name, "executor.template.model.name"),
+      },
+      repo_identity: asString(t.repo_identity, "executor.template.repo_identity"),
+      base_revision: asString(t.base_revision, "executor.template.base_revision"),
+      profile_mode: asString(t.profile_mode, "executor.template.profile_mode"),
+    };
+  });
+  return {
+    node: asString(o.node, "executor.node"),
+    delivery: asEnum(o.delivery, new Set(["live", "delayed"]), "executor.delivery"),
+    observed_at: asInt(o.observed_at, "executor.observed_at", 0),
+    available,
+    truncated: asBool(o.truncated, "executor.truncated"),
+    sessions,
+    templates,
+  };
 }
 
 export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_MESSAGE_BYTES): ServerMessage {
@@ -771,7 +941,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
       return { v: 1, type: "unsubscribed", re: asInt(o.re, "unsubscribed.re", 1), sub };
     }
     case "snapshot": {
-      asObject(o, "snapshot", new Set(["v", "type", "sub", "part", "final", "stream_epoch", "cursor", "server_at", "truncated", "nodes", "attention"]));
+      asObject(o, "snapshot", new Set(["v", "type", "sub", "part", "final", "stream_epoch", "cursor", "server_at", "truncated", "nodes", "attention", "executor"]));
       const sub = asString(o.sub, "snapshot.sub");
       if (!SUB_RE.test(sub)) throw new DecodeError("snapshot.sub grammar");
       const final = asBool(o.final, "snapshot.final");
@@ -793,6 +963,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
       if (o.cursor !== undefined) out.cursor = asString(o.cursor, "snapshot.cursor");
       if (o.truncated !== undefined) out.truncated = asBool(o.truncated, "snapshot.truncated");
       if (o.attention !== undefined) out.attention = asArray(o.attention, "snapshot.attention").map(decodeAttentionItem);
+      if (o.executor !== undefined) out.executor = decodeExecutorView(o.executor);
       return out;
     }
     case "event": {

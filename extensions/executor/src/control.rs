@@ -216,6 +216,8 @@ pub struct ControlReply {
     pub reconnect: Option<crate::protocol::ReconnectReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_budget_refusal: Option<TurnBudgetRefusal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<crate::protocol::ListReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -495,10 +497,11 @@ impl ControlService {
             input_digest: input.clone(),
         };
         let principal = auth::principal(self.attestor.as_ref(), &binding, self.uid)?;
-        self.journal
-            .lock()
-            .map_err(|_| ErrorCode::Storage)?
-            .admit_attested(&principal, &input, &request, now)
+        let mut journal = self.journal.lock().map_err(|_| ErrorCode::Storage)?;
+        if let crate::protocol::Action::List(args) = &request.action {
+            return journal.list_attested(principal.id(), &request.request_id, args, now);
+        }
+        journal.admit_attested(&principal, &input, &request, now)
     }
     pub(crate) fn admin(
         &self,

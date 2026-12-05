@@ -31,6 +31,8 @@ pub(super) struct SnapshotMessage<'a> {
     pub(super) nodes: &'a [Node],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) attention: Option<&'a [Attention]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) executor: Option<&'a super::executor_wire::ExecutorView>,
 }
 
 pub(super) fn grants(record: &Record) -> &[Scope] {
@@ -168,6 +170,7 @@ pub(super) fn encode_snapshot(
                 .as_ref()
                 .zip(attention)
                 .map(|(items, count)| &items[..count]),
+            executor: snapshot.executor.as_ref(),
         })
         .map_err(|_| Refusal::UNAVAILABLE)
     };
@@ -212,6 +215,9 @@ pub(super) fn parse_scope(value: &str) -> Result<Scope, Refusal> {
                 segments.next(),
             ) {
                 (Some("node"), Some(node), None, None) => Scope::Node {
+                    node: node.to_owned(),
+                },
+                (Some("executor"), Some(node), None, None) => Scope::Executor {
                     node: node.to_owned(),
                 },
                 (Some("session"), Some(node), Some(endpoint), None) => Scope::Session {

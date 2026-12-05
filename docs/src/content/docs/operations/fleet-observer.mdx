@@ -734,3 +734,25 @@ heartbeat and a ten-minute lease cap. Choose a heartbeat shorter than
 the proxy's documented idle bound. The issuer still applies the earlier
 of the record's idle and absolute expiration. The authority watchdog and
 revocation SLO remain peer fields under `mission_control`.
+
+### Observe local executor sessions (planned)
+
+Add an optional `mission_control.executor` object (`deny_unknown_fields`,
+absent by default) to enable read-only executor observation on the collector's
+local node:
+
+```json
+"executor": {
+  "lifecycle_socket": "/run/user/1000/xmsg-executor/lifecycle.sock",
+  "node": "cortex",
+  "observe": true,
+  "commands": [],
+  "poll_ms": 5000
+}
+```
+
+`lifecycle_socket` must be absolute and pass the private-socket check at connect
+time. `commands` accepts only `"dispatch"` and `"stop"` (requiring
+`observe: true`); production command execution remains withheld. The collector
+must run under the same UID as the executor with `owner_trust: true` (or a
+configured caller bridge) and `status` grants on the sessions to observe.

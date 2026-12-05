@@ -542,6 +542,17 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-11-24',
 		note: 'Optional session-scoped capability tags with v3 federation coverage.',
 	},
+	'mission-control.executor-observe': {
+		status: 'planned',
+		surface: 'http',
+		owner: 'sini',
+		evidence: [
+			{ path: 'extensions/executor/src/journal.rs', anchor: 'pub(crate) fn list_attested' },
+			{ path: 'src/mission_control/executor_wire.rs', anchor: 'pub struct ExecutorConfig' },
+		],
+		plannedSince: '2026-12-05',
+		note: 'Read-only executor session observation via executor list verb and Mission Control executor scope.',
+	},
 };
 
 export const SIBLING_ALLOWLIST: SiblingAllowlistEntry[] = [

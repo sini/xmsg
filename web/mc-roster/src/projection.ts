@@ -3,13 +3,14 @@ import type {
   ActivityDescriptor,
   AttentionItem,
   EndpointEntry,
+  ExecutorView,
   ExportEvent,
   ExportGap,
   NodeView,
   ServerMessage,
 } from "./protocol.ts";
 
-export type ScopeKind = "fleet" | "attention" | "node";
+export type ScopeKind = "fleet" | "attention" | "node" | "executor";
 
 export interface SubRecord {
   sub: string;
@@ -123,8 +124,10 @@ export class RosterStore {
   nodeOrder: string[] = [];
   nodes = new Map<string, NodeView>();
   attention = new Map<string, AttentionItem>();
+  executors = new Map<string, ExecutorView>();
   selectedNode: string | null = null;
   selectedDetailSub: string | null = null;
+  selectedExecutorSub: string | null = null;
   fleetTruncated = false;
 
   wsOpen = false;
@@ -181,8 +184,10 @@ export class RosterStore {
     this.nodes.clear();
     this.nodeOrder = [];
     this.attention.clear();
+    this.executors.clear();
     this.selectedNode = null;
     this.selectedDetailSub = null;
+    this.selectedExecutorSub = null;
     this.fleetTruncated = false;
     this.initialFleetApplied = false;
     this.announcedBlocked.clear();
@@ -338,11 +343,14 @@ export class RosterStore {
           if (msg.reason === "scope_changed") {
             if (rec.kind === "fleet") this.invalidateOnPolicyOrScope();
             else if (rec.kind === "node" && rec.node) this.invalidateNode(rec.node);
+            else if (rec.kind === "executor" && rec.node) this.executors.delete(rec.node);
           } else if (rec.kind === "fleet") {
             this.nodes.clear();
             this.nodeOrder = [];
           } else if (rec.kind === "attention") {
             this.attention.clear();
+          } else if (rec.kind === "executor" && rec.node) {
+            this.executors.delete(rec.node);
           }
           return true;
         }
@@ -409,6 +417,12 @@ export class RosterStore {
               }
             }
           }
+        } else if (rec.kind === "executor" && rec.node) {
+          for (const p of parts) {
+            if (p.executor) {
+              this.executors.set(p.executor.node, p.executor);
+            }
+          }
         }
         return true;
       }
@@ -421,6 +435,12 @@ export class RosterStore {
         const d = msg.delta;
         const kind = d.kind as string;
 
+        if (kind === "executor_changed") {
+          const { kind: _kind, ...view } = d;
+          const ev = view as unknown as ExecutorView;
+          this.executors.set(ev.node, ev);
+          return true;
+        }
         if (kind === "node_status") {
           const nodeName = d.node as string;
           const existing = this.nodes.get(nodeName);

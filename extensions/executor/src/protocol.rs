@@ -259,6 +259,7 @@ pub enum Verb {
     Status,
     Result,
     Approve,
+    List,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,6 +274,7 @@ pub enum Action {
     Status(ReadArgs),
     Result(ReadArgs),
     Approve(ApproveArgs),
+    List(ListArgs),
 }
 
 impl Action {
@@ -288,6 +290,7 @@ impl Action {
             Self::Status(_) => Verb::Status,
             Self::Result(_) => Verb::Result,
             Self::Approve(_) => Verb::Approve,
+            Self::List(_) => Verb::List,
         }
     }
     fn args(&self) -> Result<Box<serde_json::value::RawValue>, serde_json::Error> {
@@ -300,8 +303,15 @@ impl Action {
             Self::Replace(a) => serde_json::value::to_raw_value(a),
             Self::Status(a) | Self::Result(a) => serde_json::value::to_raw_value(a),
             Self::Approve(a) => serde_json::value::to_raw_value(a),
+            Self::List(a) => serde_json::value::to_raw_value(a),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ListArgs {
+    pub max_sessions: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -462,6 +472,14 @@ impl ControlRequest {
                     return Err(ContractError::Invalid("read_limit"));
                 }
             }
+            Action::List(a) => {
+                if self.target.is_some() {
+                    return Err(ContractError::Target);
+                }
+                if !(1..=256).contains(&a.max_sessions) {
+                    return Err(ContractError::Invalid("max_sessions"));
+                }
+            }
         }
         if let Action::Approve(a) = &self.action {
             token(&a.approval_id, "approval_id")?;
@@ -523,6 +541,9 @@ impl<'de> Deserialize<'de> for ControlRequest {
             }
             Verb::Approve => {
                 Action::Approve(serde_json::from_str(r.args.get()).map_err(D::Error::custom)?)
+            }
+            Verb::List => {
+                Action::List(serde_json::from_str(r.args.get()).map_err(D::Error::custom)?)
             }
         };
         let request = Self {
@@ -823,4 +844,36 @@ pub struct ReconnectReport {
     pub state: ReconnectState,
     pub observed_at: i64,
     pub source: ObservationSource,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ListReport {
+    pub observed_at: i64,
+    pub truncated: bool,
+    pub sessions: Vec<SessionSummary>,
+    pub templates: Vec<TemplateSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SessionSummary {
+    pub team_id: String,
+    pub harness: Harness,
+    pub repo_identity: String,
+    pub base_revision: String,
+    pub status: StatusReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_launch_failure: Option<crate::control::PreLaunchFailure>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateSummary {
+    pub team_id: String,
+    pub harness: Harness,
+    pub model: Model,
+    pub repo_identity: String,
+    pub base_revision: String,
+    pub profile_mode: crate::capability::TrustProfile,
 }

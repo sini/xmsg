@@ -173,7 +173,7 @@ fn valid_sub(value: &str) -> bool {
 pub(super) fn valid_scope(scope: &Scope) -> bool {
     match scope {
         Scope::Fleet | Scope::Attention => true,
-        Scope::Node { node } => super::authority::valid_node(node),
+        Scope::Node { node } | Scope::Executor { node } => super::authority::valid_node(node),
         Scope::Session { node, endpoint } => super::authority::valid_endpoint(node, endpoint),
     }
 }
