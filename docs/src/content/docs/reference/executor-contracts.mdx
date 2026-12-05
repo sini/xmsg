@@ -508,17 +508,25 @@ adds the TUI's arguments and the keys a graceful stop sends. The template's
   `xmsg-reviewers-session-4-g1`; the prefix and the team ID must be 1 to 64
   letters, digits, `_` or `-`. A `socket`, when set, must be an absolute path
   under 100 bytes of letters, digits and `/._-`. Without one, the session runs
-  on the default server of the executor's UID; a service with a private `/tmp`
-  or a different `TMUX_TMPDIR` has a different default server, so set a socket
-  for a service.
+  on the default server tmux finds for the executor, which starts tmux with an
+  empty environment and so ignores `TMUX_TMPDIR` (`/tmp/tmux-<uid>/default`);
+  a service with a private `/tmp` has its own. The attach command always names
+  the socket, so it reaches the session from a shell whose default differs.
 - **Launch.** The pane runs the pinned native program in the session's
   worktree with the [launch environment](#owner-configuration-and-qualification),
   `pass_env` included, plus the terminal facts tmux gives the pane (`TERM`,
   `COLORTERM`, `TMUX`, `TMUX_PANE`). The environment never appears on a command
   line: the runtime writes it to a private file in the execution directory, and
   the pane's first process, `xmsg-executor terminal-exec`, reads and removes
-  that file, checks the program's pin and replaces itself with the program. The
-  journal records the session name, the pane ID and the pane's process ID.
+  that file, checks the program's pin and replaces itself with the program; the
+  file is removed even when it cannot be read. tmux itself runs with an empty
+  environment, so a server the executor starts holds none of the launch
+  environment, and the pane inherits nothing from the server's. The journal
+  records the session name, the pane ID and the pane's process ID. A launch
+  whose `tmux new-session` does not answer within 3 seconds, or answers
+  unreadably, is a startup failure, and the runtime removes the session it may
+  have created (by exact name). A `new-session` that fails, such as on a name
+  already taken, created nothing, and nothing is removed.
 - **Supervision.** The runtime watches the pane's process. When the TUI exits
   on its own (the owner typed its quit command, or it crashed), the generation
   is recorded `stopped`, the audit names the exit (`terminal_exited: exit status
@@ -545,8 +553,9 @@ adds the TUI's arguments and the keys a graceful stop sends. The template's
 }
 ```
 
-`socket` is omitted for the default server, and `attach` is omitted once the
-generation is no longer running and for headless sessions.
+`socket` is the server's socket as tmux reports it, also for the default
+server. `attach` is omitted once the generation is no longer running and for
+headless sessions.
 
 What `status` cannot see in this mode. There is no ACP channel to the TUI, so:
 
@@ -556,8 +565,9 @@ What `status` cannot see in this mode. There is no ACP channel to the TUI, so:
   TUI, and the owner answers there. The [approval policy](#native-request-approval)
   and the `human` command do not apply, and `attention` never reports
   `awaiting_approval` for these sessions;
-- `send`, `steer`, `interrupt` and `resume` have no ACP session to reach: the
-  runtime refuses their submission with `not_supported`;
+- `send`, `steer`, `interrupt` and `resume` have no ACP session to reach: each
+  is denied at authorization with `not_supported`, whatever turn or generation
+  it names, and nothing is admitted;
 - `ready` stays `false` and `address` stays `null`. The harness registers on the
   bus through its own xmsg hooks or MCP server, under its own address, and the
   bus listing carries no process ID the executor could match against the pane.

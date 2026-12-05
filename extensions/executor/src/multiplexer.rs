@@ -57,6 +57,8 @@ pub(crate) trait MultiplexerAdapter {
     fn send_keys(&self, attach: &TerminalAttach, keys: &[String]) -> Result<(), SupervisorError>;
     /// Ends the pane's process group, then the session, and confirms the pane's process is gone.
     fn stop(&self, attach: &TerminalAttach) -> Result<(), SupervisorError>;
+    /// Removes session `name` after a launch whose outcome this runtime could not read.
+    fn abandon(&self, name: &str);
 }
 
 /// The adapter for a configured multiplexer. Only tmux has one; `check-config` refuses the rest.
@@ -94,7 +96,9 @@ struct Tmux {
 impl Tmux {
     fn command(&self) -> Command {
         let mut command = Command::new(&self.executable.path);
-        command.arg("-u");
+        // A server this command starts keeps the environment it was started with, and every
+        // window the owner opens there inherits it; the pane gets its own from `terminal-exec`.
+        command.env_clear().arg("-u");
         if let Some(socket) = &self.socket {
             command.arg("-S").arg(socket);
         }
@@ -123,7 +127,7 @@ impl MultiplexerAdapter for Tmux {
         command
             .args(["new-session", "-d", "-s", name, "-c"])
             .arg(workspace)
-            .args(["-P", "-F", "#{pane_id} #{pane_pid}", "--"])
+            .args(["-P", "-F", "#{pane_id} #{pane_pid} #{socket_path}", "--"])
             .args(program)
             // The pane stays after its process exits, so its exit status can be read.
             .args([";", "set-option", "-w", "-t", name, "remain-on-exit", "on"]);
@@ -131,10 +135,15 @@ impl MultiplexerAdapter for Tmux {
     }
 
     fn launched(&self, name: &str, output: &str) -> Result<TerminalAttach, SupervisorError> {
-        let mut fields = output.split_whitespace();
-        let (Some(pane), Some(pid), None) = (fields.next(), fields.next(), fields.next()) else {
+        let mut fields = output.trim_end_matches('\n').splitn(3, ' ');
+        let (Some(pane), Some(pid), Some(socket)) = (fields.next(), fields.next(), fields.next())
+        else {
             return Err(SupervisorError::Protocol);
         };
+        let socket = PathBuf::from(socket);
+        if !socket.is_absolute() || socket.as_os_str().as_encoded_bytes().contains(&b'\n') {
+            return Err(SupervisorError::Protocol);
+        }
         let pid: u32 = pid.parse().map_err(|_| SupervisorError::Protocol)?;
         if pid <= 1
             || pane.len() > 16
@@ -143,16 +152,15 @@ impl MultiplexerAdapter for Tmux {
         {
             return Err(SupervisorError::Protocol);
         }
-        let command = match &self.socket {
-            Some(socket) => format!("tmux -S {} attach -t {name}", socket.display()),
-            None => format!("tmux attach -t {name}"),
-        };
+        // Always the server's own socket: the owner's shell may resolve the default elsewhere
+        // (its TMUX_TMPDIR), and the executor launches with a cleared environment.
+        let command = format!("tmux -S {} attach -t {name}", shell_word(&socket));
         Ok(TerminalAttach {
             kind: MultiplexerKind::Tmux,
             session: name.into(),
             pane: pane.into(),
             pid,
-            socket: self.socket.clone(),
+            socket: Some(socket),
             command,
         })
     }
@@ -177,6 +185,11 @@ impl MultiplexerAdapter for Tmux {
         self.run(&args).map(drop)
     }
 
+    fn abandon(&self, name: &str) {
+        // Exact match only; a duplicate name fails at once, so this never meets another session.
+        let _ = self.run(&["kill-session", "-t", &format!("={name}")]);
+    }
+
     fn stop(&self, attach: &TerminalAttach) -> Result<(), SupervisorError> {
         // Signal the group only while the pane still runs the recorded process.
         let current = self
@@ -194,7 +207,21 @@ impl MultiplexerAdapter for Tmux {
     }
 }
 
-/// Waits for a short-lived command and returns whether it succeeded and its output.
+/// A path as one shell word: bare when it needs no quoting, single-quoted otherwise.
+fn shell_word(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if text
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+    {
+        text.into_owned()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
+/// Waits for a short-lived command and returns whether it succeeded and its output; a command
+/// still running at the deadline is killed and reported as `TimedOut`.
 fn finish(mut child: Child, deadline: Instant) -> Result<(bool, String), SupervisorError> {
     loop {
         if let Some(status) = child.try_wait()? {
@@ -210,7 +237,7 @@ fn finish(mut child: Child, deadline: Instant) -> Result<(bool, String), Supervi
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(SupervisorError::BackendUnavailable);
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -348,11 +375,18 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         }
         let child =
             journal.spawn_native_backend(admission, identity, &unix_now, &mut command, &passed)?;
-        let (success, output) = finish(child, ready_by.min(Instant::now() + COMMAND_BOUND))?;
-        if !success {
-            return Err(SupervisorError::BackendUnavailable);
+        // A failed `new-session` (a duplicate name included) created nothing. A late or
+        // unreadable one may have created our session, which nothing would supervise.
+        match finish(child, ready_by.min(Instant::now() + COMMAND_BOUND)) {
+            Ok((false, _)) => Err(SupervisorError::BackendUnavailable),
+            Ok((true, output)) => adapter.launched(&name, &output).inspect_err(|_| {
+                adapter.abandon(&name);
+            }),
+            Err(error) => {
+                adapter.abandon(&name);
+                Err(error)
+            }
         }
-        adapter.launched(&name, &output)
     })();
     let attach = match launched {
         Ok(attach) => attach,
@@ -680,11 +714,13 @@ fn settle(
 /// private hand-off, checks the program against its pin, and replaces itself with it, so the
 /// pane's process is the harness and the environment never appears on a command line.
 pub(crate) fn exec(manifest: &Path) -> ErrorCode {
-    let handoff = match crate::runtime_config::private_bytes(manifest, 1024 * 1024) {
+    let handoff = crate::runtime_config::private_bytes(manifest, 1024 * 1024);
+    // Removed whatever the read found: an unreadable hand-off still holds the environment.
+    let _ = std::fs::remove_file(manifest);
+    let handoff = match handoff {
         Ok(bytes) => bytes,
         Err(code) => return code,
     };
-    let _ = std::fs::remove_file(manifest);
     let Ok(handoff) = serde_json::from_slice::<TerminalExec>(&handoff) else {
         return ErrorCode::InvalidConfiguration;
     };
@@ -737,17 +773,137 @@ mod tests {
 
     #[test]
     fn tmux_launch_output_becomes_the_attach_point() {
-        let attach = tmux(None).launched("xmsg-t-s-g1", "%12 4242\n").unwrap();
-        assert_eq!(attach.command, "tmux attach -t xmsg-t-s-g1");
-        assert_eq!((attach.pane.as_str(), attach.pid), ("%12", 4242));
-        assert!(attach.socket.is_none());
-        let attach = tmux(Some("/run/t/s"))
-            .launched("xmsg-t-s-g1", "%1 9\n")
+        // The attach command always names the server's socket, as tmux reported it.
+        let attach = tmux(None)
+            .launched("xmsg-t-s-g1", "%12 4242 /tmp/tmux-1000/default\n")
             .unwrap();
-        assert_eq!(attach.command, "tmux -S /run/t/s attach -t xmsg-t-s-g1");
-        for bad in ["", "%1", "%1 1", "1 42", "%1 42 extra", "%x 42", "%1 -3"] {
+        assert_eq!(
+            attach.command,
+            "tmux -S /tmp/tmux-1000/default attach -t xmsg-t-s-g1"
+        );
+        assert_eq!((attach.pane.as_str(), attach.pid), ("%12", 4242));
+        assert_eq!(
+            attach.socket.as_deref(),
+            Some(Path::new("/tmp/tmux-1000/default"))
+        );
+        let attach = tmux(Some("/run/t/s"))
+            .launched("xmsg-t-s-g1", "%1 9 /run/t/it's here\n")
+            .unwrap();
+        assert_eq!(
+            attach.command,
+            "tmux -S '/run/t/it'\\''s here' attach -t xmsg-t-s-g1"
+        );
+        for bad in [
+            "",
+            "%1",
+            "%1 42",
+            "%1 1 /s",
+            "1 42 /s",
+            "%x 42 /s",
+            "%1 -3 /s",
+            "%1 42 relative",
+        ] {
             assert!(tmux(None).launched("n", bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// A real tmux on a private socket, or `None` to skip where tmux is absent (the nix check
+    /// sets `XMSG_EXECUTOR_REQUIRE_TMUX`, which makes absence a failure).
+    fn live_tmux() -> Option<(tempfile::TempDir, Tmux, PathBuf)> {
+        let find = |program: &str| {
+            std::env::var_os("PATH").and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|dir| dir.join(program))
+                    .find(|candidate| candidate.is_file())
+            })
+        };
+        let Some(path) = find("tmux") else {
+            assert!(
+                std::env::var_os("XMSG_EXECUTOR_REQUIRE_TMUX").is_none(),
+                "tmux is required here (XMSG_EXECUTOR_REQUIRE_TMUX) but is not on PATH"
+            );
+            eprintln!("skipped: tmux is not on PATH");
+            return None;
+        };
+        let sleep = find("sleep").expect("sleep on PATH");
+        let dir = tempfile::Builder::new()
+            .prefix("xt-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let socket = dir.path().join("s");
+        let tmux = Tmux {
+            executable: PinnedExecutable {
+                path,
+                sha256: "a".repeat(64),
+            },
+            socket: Some(socket),
+        };
+        Some((dir, tmux, sleep))
+    }
+
+    fn live_session(tmux: &Tmux, name: &str, sleep: &Path) -> TerminalAttach {
+        let sleep = sleep.to_str().unwrap();
+        let output = tmux
+            .run(&[
+                "new-session",
+                "-d",
+                "-s",
+                name,
+                "-P",
+                "-F",
+                "#{pane_id} #{pane_pid} #{socket_path}",
+                "--",
+                sleep,
+                "300",
+            ])
+            .unwrap();
+        tmux.launched(name, &output).unwrap()
+    }
+
+    fn has_session(tmux: &Tmux, name: &str) -> bool {
+        tmux.run(&["has-session", "-t", &format!("={name}")])
+            .is_ok()
+    }
+
+    #[test]
+    fn tmux_stop_of_a_gone_session_leaves_a_prefix_sibling_alone() {
+        let Some((_dir, tmux, sleep)) = live_tmux() else {
+            return;
+        };
+        let own = live_session(&tmux, "xmsg-t-session-1-g1", &sleep);
+        live_session(&tmux, "xmsg-t-session-1-g10", &sleep);
+        // The owner ends the session first; the stop that follows names it by an exact target.
+        tmux.run(&["kill-session", "-t", "=xmsg-t-session-1-g1"])
+            .unwrap();
+        assert!(gone(own.pid, Duration::from_secs(5)));
+        assert!(tmux.stop(&own).is_ok());
+        assert!(has_session(&tmux, "xmsg-t-session-1-g10"));
+        let _ = tmux.run(&["kill-server"]);
+    }
+
+    #[test]
+    fn tmux_stop_signals_only_the_recorded_pane_process_and_reports_a_survivor() {
+        let Some((_dir, tmux, sleep)) = live_tmux() else {
+            return;
+        };
+        let mut attach = live_session(&tmux, "xmsg-t-session-2-g1", &sleep);
+        // A process that is not the pane's, in its own group, recorded in place of the pane pid.
+        let mut decoy = Command::new(&sleep)
+            .arg("300")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        attach.pid = decoy.id();
+        let stopped = tmux.stop(&attach);
+        let survived = decoy.try_wait().unwrap().is_none();
+        let _ = decoy.kill();
+        let _ = decoy.wait();
+        let _ = tmux.run(&["kill-server"]);
+        assert!(survived, "stop signalled a process the pane no longer runs");
+        assert!(
+            matches!(stopped, Err(SupervisorError::Unknown)),
+            "stop reported success while the recorded process lives: {stopped:?}"
+        );
     }
 
     #[test]
