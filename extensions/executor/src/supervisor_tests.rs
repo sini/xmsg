@@ -433,8 +433,43 @@ fn admitted_stop_is_executed_by_the_serve_pass_and_reports_stopped() {
 fn serve_reaps_a_supervisor_it_launched_that_ended_on_its_own() {
     real_acp_fixture(AcpScenario::SelfEnded);
 }
+#[test]
+fn graceful_close_uses_eof_and_reports_the_adapter_exit_code() {
+    real_acp_fixture(AcpScenario::GracefulClose(CloseFixture::Eof));
+}
+
+#[test]
+fn graceful_close_uses_advertised_acp_close_before_eof() {
+    real_acp_fixture(AcpScenario::GracefulClose(CloseFixture::Advertised));
+}
+
+#[test]
+fn graceful_close_falls_back_to_stop_when_the_adapter_ignores_eof() {
+    real_acp_fixture(AcpScenario::GracefulClose(CloseFixture::IgnoreEof));
+}
+
+#[test]
+fn graceful_close_waits_for_the_current_prompt_to_finish() {
+    real_acp_fixture(AcpScenario::GracefulClose(CloseFixture::ActiveTurn));
+}
+
+#[test]
+fn graceful_self_close_is_confirmed_by_an_outside_status_caller() {
+    real_acp_fixture(AcpScenario::GracefulClose(CloseFixture::SelfRequest));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseFixture {
+    Eof,
+    Advertised,
+    IgnoreEof,
+    ActiveTurn,
+    SelfRequest,
+}
+
 enum AcpScenario {
     Stop,
+    GracefulClose(CloseFixture),
     SelfEnded,
     Bootstrap,
     CodexEnvironment,
@@ -604,6 +639,10 @@ fn real_acp_fixture(scenario: AcpScenario) {
         scenario,
         AcpScenario::Stop | AcpScenario::Readiness | AcpScenario::ExplicitBase
     );
+    let close = match scenario {
+        AcpScenario::GracefulClose(kind) => Some(kind),
+        _ => None,
+    };
     let self_ended = matches!(scenario, AcpScenario::SelfEnded);
     let mut launched = Vec::new();
     use crate::runtime_config::{
@@ -647,7 +686,7 @@ fn real_acp_fixture(scenario: AcpScenario) {
             },
         });
     }
-    if stop_scenario {
+    if stop_scenario || close.is_some() {
         for verb in [Verb::Stop, Verb::Status] {
             config.grants.push(Grant {
                 principal: "worker".into(),
@@ -740,6 +779,28 @@ fn real_acp_fixture(scenario: AcpScenario) {
             account_home: None,
         },
     };
+    let self_listener = close
+        .filter(|kind| *kind == CloseFixture::SelfRequest)
+        .map(|_| crate::unix::bind_private_socket(&configuration.paths.lifecycle_socket).unwrap());
+    if let Some(kind) = close {
+        configuration.programs[0].arguments.push(
+            match kind {
+                CloseFixture::Eof | CloseFixture::ActiveTurn => "close-eof",
+                CloseFixture::Advertised => "close-advertised",
+                CloseFixture::IgnoreEof => "close-ignore-eof",
+                CloseFixture::SelfRequest => "close-self",
+            }
+            .into(),
+        );
+        if kind == CloseFixture::SelfRequest {
+            let socket = configuration
+                .paths
+                .lifecycle_socket
+                .to_string_lossy()
+                .into_owned();
+            configuration.programs[0].arguments.push(socket);
+        }
+    }
     if writer_probe {
         configuration.control.defaults[0]
             .resolved
@@ -1493,6 +1554,172 @@ fn real_acp_fixture(scenario: AcpScenario) {
             Some(base),
             "the journal does not record the dispatch's own base"
         );
+    }
+    if let Some(kind) = close {
+        use crate::protocol::{Admission, CloseFallback, GracefulStopArgs, SessionState};
+        use rusqlite::OptionalExtension;
+
+        let request_id = if self_listener.is_some() {
+            "self-close"
+        } else {
+            "graceful-stop"
+        };
+        let target = Some(Target::Execution {
+            session_id: started.identity.session_id.clone(),
+            generation: started.identity.generation,
+        });
+        let fallback = kind == CloseFixture::IgnoreEof;
+        let timeout_ms = if fallback { 500 } else { 5_000 };
+        let bound = std::time::Instant::now() + Duration::from_secs(12);
+
+        if kind != CloseFixture::ActiveTurn {
+            prompt.write_all(b"R").unwrap();
+            if let Some(listener) = &self_listener {
+                let stream = accept_fixture(listener, "native self-close request").unwrap();
+                let peer_pid = crate::unix::peer(&stream).unwrap().pid.unwrap() as i32;
+                let supervisor_pid = started.diagnostic_pid.unwrap() as i32;
+                assert_ne!(peer_pid, supervisor_pid);
+                assert_eq!(
+                    unsafe { libc::getpgid(peer_pid) },
+                    supervisor_pid,
+                    "the close caller was outside the owned process group"
+                );
+                // The adapter closes its socket without reading the reply.
+                let _ = service.handle_lifecycle_connection(stream);
+            } else {
+                while session_report(&service).0.turn_id.is_some() {
+                    assert!(std::time::Instant::now() < bound, "prompt did not finish");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+
+        let admitted_at = std::time::Instant::now();
+        if self_listener.is_none() {
+            let reply = service
+                .lifecycle(
+                    peer(),
+                    ControlRequest {
+                        version: 1,
+                        request_id: request_id.into(),
+                        target: target.clone(),
+                        action: Action::GracefulStop(GracefulStopArgs {
+                            timeout_ms: Some(timeout_ms),
+                            turn_wait_ms: Some(5_000),
+                        }),
+                        deadline: None,
+                    },
+                    now,
+                )
+                .unwrap();
+            assert!(matches!(reply.receipt.admission, Admission::Durable { .. }));
+        }
+
+        if kind == CloseFixture::ActiveTurn {
+            loop {
+                crate::operator::serve_pass(&service, &configuration, &mut launched);
+                let operation: Option<String> = service.journal.lock().unwrap().db.query_row(
+                    "SELECT e.operation FROM execution_effects e JOIN admissions a ON a.id=e.admission_id WHERE a.request_id=?1",
+                    [request_id],
+                    |row| row.get(0),
+                ).optional().unwrap();
+                if operation.as_deref() == Some("close") {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < bound,
+                    "graceful close was not claimed"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                session_report(&service).0.turn_id.as_deref(),
+                Some("turn-1")
+            );
+            assert!(
+                !trace.with_extension("close-eof").exists(),
+                "ACP input closed during the active prompt"
+            );
+            prompt.write_all(b"R").unwrap();
+        }
+
+        let expected = if fallback {
+            SessionState::Stopped
+        } else {
+            SessionState::Closed
+        };
+        loop {
+            crate::operator::serve_pass(&service, &configuration, &mut launched);
+            let status = session_report(&service).0;
+            if status.state == expected {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < bound,
+                "graceful close did not become terminal: {status:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let status = service
+            .lifecycle(
+                peer(),
+                ControlRequest {
+                    version: 1,
+                    request_id: "outside-close-status".into(),
+                    target,
+                    action: Action::Status(crate::protocol::ReadArgs {
+                        max_events: 1,
+                        max_text_bytes: 1024,
+                    }),
+                    deadline: None,
+                },
+                now,
+            )
+            .unwrap()
+            .status
+            .unwrap();
+        assert_eq!(status.state, expected);
+        assert!(!status.ready);
+        if fallback {
+            assert!(admitted_at.elapsed() >= Duration::from_millis(timeout_ms));
+            assert_eq!(status.close_fallback, Some(CloseFallback::Stop));
+            assert_eq!(status.exit_code, None);
+        } else {
+            assert_eq!(status.exit_code, Some(0));
+            assert_eq!(status.close_fallback, None);
+        }
+        assert_eq!(
+            fs::read_to_string(trace.with_extension("close-eof")).unwrap(),
+            "eof\n"
+        );
+        let frames = fs::read_to_string(&trace).unwrap();
+        assert_eq!(
+            frames.matches(r#""method": "session/close""#).count(),
+            usize::from(kind == CloseFixture::Advertised)
+        );
+
+        let admissions: i64 = service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                r#"SELECT COUNT(*) FROM admissions WHERE request_id=?1 AND verb='"stop"'"#,
+                [request_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(admissions, 1, "close was not durably admitted exactly once");
+        while !launched.is_empty() {
+            crate::operator::serve_pass(&service, &configuration, &mut launched);
+            assert!(
+                std::time::Instant::now() < bound,
+                "terminal supervisor was not reaped"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        return;
     }
     if stop_scenario {
         let target = Some(Target::Execution {

@@ -23,6 +23,13 @@ export interface SiblingAllowlistEntry {
 }
 
 export const FEATURES: Record<string, FeatureEntry> = {
+	'teams.graceful-stop': {
+		id: 'teams.graceful-stop',
+		title: 'Graceful executor session close',
+		owner: 'sini',
+		evidence: [{ path: 'extensions/executor/src/protocol.rs', anchor: 'pub struct GracefulStopArgs' }],
+		plannedSince: '2026-12-05',
+	},
 	'teams.attribution-bridge': {
 		id: 'teams.attribution-bridge',
 		title: 'Default-unqualified local executor caller attribution',
@@ -543,8 +550,8 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		note: 'Optional session-scoped capability tags with v3 federation coverage.',
 	},
 	'mission-control.executor-observe': {
-		status: 'planned',
-		surface: 'http',
+		id: 'mission-control.executor-observe',
+		title: 'Mission Control executor observation',
 		owner: 'sini',
 		evidence: [
 			{ path: 'extensions/executor/src/journal.rs', anchor: 'pub(crate) fn list_attested' },

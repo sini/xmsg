@@ -196,6 +196,41 @@ pub struct SteerArgs {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct EmptyArgs {}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GracefulStopArgs {
+    pub turn_wait_ms: Option<u64>,
+    pub timeout_ms: Option<u64>,
+}
+
+impl GracefulStopArgs {
+    pub fn turn_wait_ms(&self) -> u64 {
+        self.turn_wait_ms.unwrap_or(120_000)
+    }
+
+    pub fn timeout_ms(&self) -> u64 {
+        self.timeout_ms.unwrap_or(5_000)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum GracefulStopWire {
+    Graceful {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_wait_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StopWire {
+    Immediate(EmptyArgs),
+    Graceful(GracefulStopWire),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ResumeKind {
@@ -270,6 +305,7 @@ pub enum Action {
     Interrupt(EmptyArgs),
     Resume(ResumeArgs),
     Stop(EmptyArgs),
+    GracefulStop(GracefulStopArgs),
     Replace(ReplaceArgs),
     Status(ReadArgs),
     Result(ReadArgs),
@@ -285,7 +321,7 @@ impl Action {
             Self::Steer(_) => Verb::Steer,
             Self::Interrupt(_) => Verb::Interrupt,
             Self::Resume(_) => Verb::Resume,
-            Self::Stop(_) => Verb::Stop,
+            Self::Stop(_) | Self::GracefulStop(_) => Verb::Stop,
             Self::Replace(_) => Verb::Replace,
             Self::Status(_) => Verb::Status,
             Self::Result(_) => Verb::Result,
@@ -299,6 +335,10 @@ impl Action {
             Self::Send(a) => serde_json::value::to_raw_value(a),
             Self::Steer(a) => serde_json::value::to_raw_value(a),
             Self::Interrupt(a) | Self::Stop(a) => serde_json::value::to_raw_value(a),
+            Self::GracefulStop(a) => serde_json::value::to_raw_value(&GracefulStopWire::Graceful {
+                turn_wait_ms: a.turn_wait_ms,
+                timeout_ms: a.timeout_ms,
+            }),
             Self::Resume(a) => serde_json::value::to_raw_value(a),
             Self::Replace(a) => serde_json::value::to_raw_value(a),
             Self::Status(a) | Self::Result(a) => serde_json::value::to_raw_value(a),
@@ -452,6 +492,17 @@ impl ControlRequest {
                     return Err(ContractError::Target);
                 }
             }
+            Action::GracefulStop(a) => {
+                if !matches!(self.target, Some(Target::Execution { .. })) {
+                    return Err(ContractError::Target);
+                }
+                if !(1..=3_600_000).contains(&a.turn_wait_ms()) {
+                    return Err(ContractError::Invalid("turn_wait_ms"));
+                }
+                if !(1..=30_000).contains(&a.timeout_ms()) {
+                    return Err(ContractError::Invalid("timeout_ms"));
+                }
+            }
             Action::Replace(a) => {
                 if !matches!(self.target, Some(Target::Execution { .. })) {
                     return Err(ContractError::Target);
@@ -527,9 +578,16 @@ impl<'de> Deserialize<'de> for ControlRequest {
             Verb::Resume => {
                 Action::Resume(serde_json::from_str(r.args.get()).map_err(D::Error::custom)?)
             }
-            Verb::Stop => {
-                Action::Stop(serde_json::from_str(r.args.get()).map_err(D::Error::custom)?)
-            }
+            Verb::Stop => match serde_json::from_str(r.args.get()).map_err(D::Error::custom)? {
+                StopWire::Immediate(args) => Action::Stop(args),
+                StopWire::Graceful(GracefulStopWire::Graceful {
+                    turn_wait_ms,
+                    timeout_ms,
+                }) => Action::GracefulStop(GracefulStopArgs {
+                    turn_wait_ms,
+                    timeout_ms,
+                }),
+            },
             Verb::Replace => {
                 Action::Replace(serde_json::from_str(r.args.get()).map_err(D::Error::custom)?)
             }
@@ -760,7 +818,13 @@ pub enum SessionState {
     Background,
     NeedsHuman,
     Stopped,
+    Closed,
     Unknown,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseFallback {
+    Stop,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -783,6 +847,10 @@ pub struct StatusReport {
     /// True only while the supervisor runs and the teammate is registered on the bus at `address`.
     pub ready: bool,
     pub address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_fallback: Option<CloseFallback>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement: Option<StatusReplacement>,
 }
