@@ -612,6 +612,10 @@ What `status` cannot see in this mode. There is no ACP channel to the TUI, so:
   it untouched until the brief is sent. An unconfirmed submission is logged
   locally and never retried automatically.
 
+A lifecycle call that returns `journal_busy` can be retried with the same
+request ID. A Status poll can encounter this while the runtime updates its
+registration.
+
 Nothing is inferred from the screen. The harness retains responsibility for
 its own approval prompts.
 

@@ -394,31 +394,37 @@ impl Fixture {
 }
 
 impl Fixture {
-    /// One lifecycle call. A loaded host can miss the CLI's reply bound (`outcome_unknown`);
-    /// the call is then sent again with the same `request_id`, as the CLI advises.
+    fn call_once(&self, request: &Value) -> std::process::Output {
+        let mut child = Command::new(EXECUTOR)
+            .args(["call", "--config"])
+            .arg(&self.config)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(request).unwrap())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    /// Retry a loaded host's uncertain reply or explicit journal contention with the same ID.
     fn call(&self, id: &str, verb: &str, target: Value, args: Value) -> Value {
         let request = json!({"request":{"version":1,"request_id":id,"verb":verb,"target":target,"args":args}});
         for _ in 0..10 {
-            let mut child = Command::new(EXECUTOR)
-                .args(["call", "--config"])
-                .arg(&self.config)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(&serde_json::to_vec(&request).unwrap())
-                .unwrap();
-            let output = child.wait_with_output().unwrap();
+            let output = self.call_once(&request);
             if output.status.success() {
                 return serde_json::from_slice(&output.stdout).unwrap();
             }
             let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(stderr.contains("outcome_unknown"), "{verb}: {output:?}");
+            assert!(
+                stderr.contains("outcome_unknown") || stderr.trim() == "journal_busy",
+                "{verb}: {output:?}"
+            );
         }
         panic!("{verb}: no reply after 10 attempts")
     }
@@ -1372,6 +1378,22 @@ done
     let initial = f.dispatch();
     assert_eq!(initial["ready"], false, "{initial}");
     assert!(initial["address"].is_null(), "{initial}");
+    // A held SQLite writer makes the Status admission's BEGIN IMMEDIATE busy.
+    let writer = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let request = json!({"request":{"version":1,"request_id":"busy-status",
+        "verb":"status","target":{"kind":"session","session_id":"session-1"},
+        "args":{"max_events":1,"max_text_bytes":1024}}});
+    let busy = f.call_once(&request);
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(String::from_utf8_lossy(&busy.stderr).trim(), "journal_busy");
+    let resumed = f.call(
+        "busy-status",
+        "status",
+        json!({"kind":"session","session_id":"session-1"}),
+        json!({"max_events":1,"max_text_bytes":1024}),
+    );
+    assert_eq!(resumed["status"]["ready"], false, "{resumed}");
     let pane = initial["attach"]["pane"].as_str().unwrap();
     let session = initial["attach"]["session"].as_str().unwrap();
     let until = Instant::now() + Duration::from_secs(5);
