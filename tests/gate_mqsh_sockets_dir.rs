@@ -704,6 +704,21 @@ fn p7_doctor_names_recorded_endpoints_in_an_unpinned_shell() {
         .args(pins.serve_args());
     let mut daemon = spawn(serve);
     wait_for_socket(&pins.http(), &mut daemon);
+    let state_root = db.parent().unwrap();
+    wait_until("the daemon records all three bound endpoints", || {
+        OwnerRecord::load(state_root)
+            .unwrap()
+            .is_some_and(|record| {
+                record.pid == daemon.0.id()
+                    && pins.env().iter().all(|(_, path)| {
+                        let expected = fs::canonicalize(path).unwrap();
+                        record
+                            .endpoints
+                            .values()
+                            .any(|endpoint| endpoint.path == expected)
+                    })
+            })
+    });
 
     let check = |v: &serde_json::Value| {
         v["install"]["checks"]
