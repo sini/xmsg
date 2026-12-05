@@ -1965,6 +1965,7 @@ fn configured_runtime_with_empty_registry_has_zero_dispatch_effects() {
     let runtime = RuntimeConfig {
         bus: None,
         owner_trust: false,
+        startup_timeout_ms: None,
         launch_environment: Default::default(),
         version: 1,
         control: configuration,

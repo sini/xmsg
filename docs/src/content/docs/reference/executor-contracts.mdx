@@ -46,6 +46,12 @@ represented native session/root; it is not identity or qualification. Unknown
 fields, caller-provided principals, role proofs and qualification record IDs are
 refused. See the [non-activating example](/use-cases/#inspect-the-optional-executor-boundary).
 
+`call` waits two seconds for the broker's reply. A reply that does not arrive in
+time fails with `deadline_expired`, not `malformed_frame`: the broker may still
+have admitted the request (a `serve` that is still starting answers late). Send
+the same request again with the same `request_id` to read its receipt; a replay
+does not admit it twice.
+
 ## Owner configuration and qualification
 
 `RuntimeConfig` version 1 separates these owner-selected settings from caller input:
@@ -71,6 +77,8 @@ refused. See the [non-activating example](/use-cases/#inspect-the-optional-execu
   default. `auto_input: true` separately authorizes automatic content input.
 - `owner_trust`: optional, `false` by default. `true` turns on
   [owner trust](#owner-trust).
+- `startup_timeout_ms`: optional, 30000 by default, from 1000 to 600000. How long
+  a launch waits for its runtime to report ready. See [runtime startup](#runtime-startup).
 
 <Status id="teams.pass-env" />
 
@@ -305,6 +313,34 @@ lock and durable spawn intent precede the OS effect; receipts supplied by a
 caller are not launch authority. Native startup and client I/O share an absolute
 wall-time bound. Control polling and scheduling remain fair while native output
 is buffered. The bootstrap channel is not inherited by the adapter.
+
+### Runtime startup
+
+After the spawn, `serve` waits for the runtime to report ready. In that time the
+runtime checks the pinned programs (it hashes the native executable, which for
+Codex is several hundred megabytes), starts the adapter, and completes
+`initialize`, `session/new` and the mode and model selection. The wait is
+`startup_timeout_ms`, 30 seconds by default; each adapter reply in that phase may
+take up to the same wait. A warm Codex start measured about 1.5 to 2 seconds in a
+release build, and a debug build spends several seconds on the hash alone. The
+runtime reports ready as soon as it is, so a longer wait only delays noticing an
+adapter that hangs.
+
+The runtime's stderr and its adapter's go to `stderr.log` in the execution's
+directory under `paths.runtime_root`, mode 0600. Adapter output past 64 KiB is
+read and dropped, so the log stays bounded and a chatty adapter never blocks. If
+the runtime never reports ready, the execution is `unknown` and its status
+carries `startup_failure`:
+
+| Field | Meaning |
+|---|---|
+| `timeout_ms` | The configured wait |
+| `elapsed_ms` | How long the launch waited. At or past `timeout_ms`, the runtime was still starting; below it, the runtime exited or answered wrongly |
+| `stderr_tail` | The last 1024 bytes of `stderr.log`, or `null` when it is empty. Any word of 20 or more letters, digits, `_`, `-`, `+` or `=` that holds both a letter and a digit is replaced by `[redacted]`, and control characters other than newline and tab by `?` |
+
+The adapter runs with only the `launch_environment` variables (`PATH`, and `HOME`
+when `account_home` is set) and the pinned native path. Codex finds its sign-in
+and configuration under that home.
 
 Workspaces bind an owner-approved repository, immutable base and destination
 root. Identity, HEAD and worktree inventory are revalidated before execution;

@@ -189,6 +189,11 @@ impl OwnerRuntimeConfig {
                         python: p.python.clone(),
                     }
                 },
+                // The python fixture backend answers at once; its fault tests keep the short wait.
+                startup_timeout: p
+                    .acp_configuration
+                    .as_ref()
+                    .map_or(Duration::from_secs(3), |c| c.startup_timeout()),
                 #[cfg(test)]
                 accept_probe: p.accept_probe.clone(),
                 environment: p
@@ -232,6 +237,7 @@ impl OwnerRuntimeConfig {
                 #[cfg(test)]
                 fixture_records: Some(policy.fixture_records()),
             },
+            startup_timeout: policy.configuration.startup_timeout(),
             #[cfg(test)]
             accept_probe: None,
             environment: Some(environment),
@@ -290,6 +296,8 @@ struct TrustedProgram {
     executable: PathBuf,
     args: Vec<String>,
     backend: crate::runtime_process::Backend,
+    /// How long the launch waits for the runtime's ready report.
+    startup_timeout: Duration,
     environment: Option<Vec<(std::ffi::OsString, std::ffi::OsString)>>,
     #[cfg(test)]
     accept_probe: Option<PathBuf>,
@@ -603,6 +611,33 @@ struct OwnedProcessGroup {
     bootstrap: Option<ChildManifest>,
 }
 
+/// The runtime's and its adapter's stderr, one private file per execution under the runtime root.
+pub(crate) const STDERR_LOG: &str = "stderr.log";
+/// Adapter output past this many bytes is read and dropped, so the log stays bounded.
+pub(crate) const MAX_STDERR_LOG: u64 = 64 * 1024;
+
+pub(crate) fn open_stderr_log(directory: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(directory.join(STDERR_LOG))
+}
+
+fn read_stderr_tail(directory: &Path) -> Option<String> {
+    let mut raw = Vec::new();
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(directory.join(STDERR_LOG))
+        .ok()?
+        .take(2 * MAX_STDERR_LOG)
+        .read_to_end(&mut raw)
+        .ok()?;
+    crate::execution::redacted_stderr_tail(&raw)
+}
+
 fn negative_owned_group(group: i32) -> Result<i32, SupervisorError> {
     if group <= 1 {
         return Err(SupervisorError::Unknown);
@@ -649,7 +684,7 @@ impl OwnedProcessGroup {
             .current_dir(workspace)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(open_stderr_log(&lock.directory)?))
             .process_group(0);
         if let Some(environment) = program.environment {
             command.env_remove("LANG").envs(environment);
@@ -803,6 +838,7 @@ impl SupervisorController {
         #[cfg(test)]
         self.fixture_pause("before_spawn", 0)?;
         journal.commit_spawn_intent(&lease, clock()?)?;
+        let startup_timeout = program.startup_timeout;
         let mut group = match OwnedProcessGroup::spawn(
             program,
             &lease.identity,
@@ -829,22 +865,9 @@ impl SupervisorController {
                 .mark_execution(&lease.identity, false)?;
             return Err(error);
         }
-        #[cfg(test)]
         let startup_wait = std::time::Instant::now();
-        #[cfg(test)]
-        let startup: Result<SupervisorHello, _> = if self
-            .config
-            .fixture
-            .as_ref()
-            .is_some_and(|fixture| fixture.acp_configuration.is_some())
-        {
-            // Fake ACP bootstrap must reach the verified hello before a fault oracle can run.
-            read_frame_until(&group.startup, startup_wait + Duration::from_secs(15))
-        } else {
-            read_frame(&group.startup)
-        };
-        #[cfg(not(test))]
-        let startup = read_frame::<SupervisorHello>(&group.startup);
+        let startup =
+            read_frame_until::<SupervisorHello>(&group.startup, startup_wait + startup_timeout);
         let hello: SupervisorHello = match startup {
             Ok(hello)
                 if hello.identity == lease.identity
@@ -863,11 +886,15 @@ impl SupervisorController {
                     );
                 }
                 let _ = group.abort_owned();
-                service
-                    .journal
-                    .lock()
-                    .map_err(|_| ErrorCode::Storage)?
-                    .mark_execution(&lease.identity, false)?;
+                let failure = crate::protocol::StartupFailure {
+                    timeout_ms: u64::try_from(startup_timeout.as_millis()).unwrap_or(u64::MAX),
+                    elapsed_ms: u64::try_from(startup_wait.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                    stderr_tail: read_stderr_tail(&lock.directory),
+                };
+                let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+                journal.mark_execution(&lease.identity, false)?;
+                journal.record_startup_failure(&lease.identity, &failure)?;
                 return Err(SupervisorError::Unknown);
             }
         };

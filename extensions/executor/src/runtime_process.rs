@@ -39,6 +39,32 @@ pub(crate) enum Backend {
     },
 }
 
+/// Appends the adapter's stderr to the execution's log up to its bound, then drains the rest, so
+/// a chatty adapter neither fills the disk nor blocks on a full pipe.
+fn copy_adapter_stderr(
+    mut stderr: std::process::ChildStderr,
+    directory: &std::path::Path,
+) -> Result<StderrCopy, SupervisorError> {
+    let mut log = crate::supervisor::open_stderr_log(directory)?;
+    let (done, copied) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("adapter-stderr".into())
+        .spawn(move || {
+            let mut kept = std::io::Read::take(&mut stderr, crate::supervisor::MAX_STDERR_LOG);
+            let _ = std::io::copy(&mut kept, &mut log);
+            let _ = done.try_send(());
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        })?;
+    Ok(StderrCopy(copied))
+}
+/// Dropped when the runtime ends: waits briefly for a dead adapter's last words to reach the log.
+struct StderrCopy(std::sync::mpsc::Receiver<()>);
+impl Drop for StderrCopy {
+    fn drop(&mut self) {
+        let _ = self.0.recv_timeout(Duration::from_secs(1));
+    }
+}
+
 pub(crate) fn run_until(manifest: ChildManifest, expires: Instant) -> Result<(), SupervisorError> {
     let (configuration, admission, load_native) = match &manifest.backend {
         Backend::Acp {
@@ -132,24 +158,7 @@ pub(crate) fn run_until(manifest: ChildManifest, expires: Instant) -> Result<(),
         .current_dir(&manifest.workspace)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(test)]
-    if matches!(
-        &manifest.backend,
-        Backend::Acp {
-            fixture_records: Some(_),
-            ..
-        }
-    ) {
-        if let Some(trace) = program.arguments.get(1) {
-            let stderr = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(std::path::Path::new(trace).with_extension("native-stderr"))?;
-            command.stderr(Stdio::from(stderr));
-        }
-    }
+        .stderr(Stdio::piped());
     match selected.harness {
         crate::protocol::Harness::Claude => {
             command.env("CLAUDE_CODE_EXECUTABLE", &program.native.path);
@@ -176,6 +185,10 @@ pub(crate) fn run_until(manifest: ChildManifest, expires: Instant) -> Result<(),
         &mut command,
         &passed_env_names,
     )?;
+    let _stderr = copy_adapter_stderr(
+        backend.stderr.take().ok_or(SupervisorError::Protocol)?,
+        manifest.socket.parent().ok_or(SupervisorError::Directory)?,
+    )?;
     let mut input = backend.stdin.take().ok_or(SupervisorError::Protocol)?;
     let mut output = backend.stdout.take().ok_or(SupervisorError::Protocol)?;
     let output_fd = output.as_raw_fd();
@@ -188,6 +201,9 @@ pub(crate) fn run_until(manifest: ChildManifest, expires: Instant) -> Result<(),
         .ok_or(ErrorCode::NotSupported)?
         .pin;
     let adapter = launch_adapter(&pin, configuration, &selected, program)?;
+    // A cold adapter can take seconds to answer `session/new`; each bootstrap reply gets the
+    // owner's startup wait rather than the session loop's two-second poll slice.
+    let ready_by = expires.min(Instant::now() + configuration.startup_timeout());
     let model_declared = adapter.declared_model().is_some();
     let mut driver = Driver::new(adapter);
     let id = initialize_command(
@@ -200,7 +216,7 @@ pub(crate) fn run_until(manifest: ChildManifest, expires: Instant) -> Result<(),
         },
         expires,
     )?;
-    finish_initialization(&mut reader, &mut driver, &id, &mut input, expires)?;
+    finish_initialization(&mut reader, &mut driver, &id, &mut input, ready_by)?;
     let mut content = RuntimeContent::prepare(configuration, &manifest)?;
     let mcp_servers = content
         .as_ref()
@@ -225,7 +241,7 @@ pub(crate) fn run_until(manifest: ChildManifest, expires: Instant) -> Result<(),
         session,
         expires,
     )?;
-    finish_initialization(&mut reader, &mut driver, &id, &mut input, expires)?;
+    finish_initialization(&mut reader, &mut driver, &id, &mut input, ready_by)?;
     let native_session_id = driver
         .native_session_id()
         .ok_or(ErrorCode::NotSupported)?
@@ -251,7 +267,7 @@ pub(crate) fn run_until(manifest: ChildManifest, expires: Instant) -> Result<(),
             operation,
             expires,
         )?;
-        finish_initialization(&mut reader, &mut driver, &id, &mut input, expires)?;
+        finish_initialization(&mut reader, &mut driver, &id, &mut input, ready_by)?;
     }
     if !driver.human_mode_observed()
         || driver.observed_model_id() != Some(program.native_model_id.as_str())
@@ -631,7 +647,11 @@ fn finish_initialization(
     expires: Instant,
 ) -> Result<(), SupervisorError> {
     loop {
-        let frame = native_frame(reader, expires)?;
+        reader.inner_mut().get_mut().set_deadline(expires);
+        let frame = reader
+            .next_frame()
+            .map_err(|_| SupervisorError::Protocol)?
+            .ok_or(SupervisorError::Unknown)?;
         let done = matches!(&frame,Frame::Success(reply) if &reply.id==expected);
         let events = driver
             .observe(frame)

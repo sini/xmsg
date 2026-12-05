@@ -636,6 +636,7 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
         exit_code: None,
         close_fallback: None,
         replacement: None,
+        startup_failure: None,
     };
     let closed = serde_json::to_value(StatusReport {
         state: SessionState::Closed,
