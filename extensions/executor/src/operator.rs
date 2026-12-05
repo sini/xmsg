@@ -349,7 +349,7 @@ pub(crate) fn serve_pass(
 
 /// Reaps the supervisors this serve launched and records each one that has exited, then checks
 /// the ones it re-adopted, so a dead runtime never stays journaled as running.
-fn settle_ended(service: &ControlService, launched: &mut Vec<u32>) {
+pub(crate) fn settle_ended(service: &ControlService, launched: &mut Vec<u32>) {
     let Ok(now) = crate::runtime_process::unix_now() else {
         return;
     };

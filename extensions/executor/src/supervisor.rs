@@ -40,7 +40,7 @@ pub(crate) enum SupervisorError {
     Protocol,
     #[error("unsafe owner runtime directory")]
     Directory,
-    #[error("socket path {bytes} bytes exceeds {platform} capacity {capacity} including its terminating NUL; use a shorter runtime_root with OwnerRuntimeConfig::new or OwnerRuntimeConfig::for_user")]
+    #[error("runtime socket path would be {bytes} bytes, over the {capacity}-byte {platform} Unix socket path limit (sun_path, including its terminating NUL); use a shorter runtime_root")]
     SocketPath {
         bytes: usize,
         capacity: usize,
@@ -319,6 +319,43 @@ fn private_directory(path: &Path) -> Result<(), SupervisorError> {
 fn private_directory_metadata(is_dir: bool, uid: u32, mode: u32, expected_uid: u32) -> bool {
     is_dir && uid == expected_uid && mode & 0o7777 == 0o700
 }
+/// The supervisor's socket in its execution's runtime directory.
+pub(crate) const SUPERVISOR_SOCKET: &str = "sup.sock";
+/// Longest generation the runtime root is checked against up front (`u32::MAX`, ten digits);
+/// a launch past it is still checked against its own socket path.
+const CHECKED_GENERATION: u64 = u32::MAX as u64;
+
+/// The per-execution directory under the runtime root: 16 hex digits of the session's hash and
+/// the generation, short so the sockets under it fit `sun_path` from ordinary roots.
+fn runtime_component(session: &str, generation: u64) -> String {
+    format!("{}-{generation}", &component(session, generation)[..16])
+}
+
+/// The supervisor socket for an execution. A supervisor launched before the short layout keeps
+/// its socket at the old path, which is used while it is the only one present.
+fn supervisor_socket(root: &Path, session: &str, generation: u64) -> PathBuf {
+    let socket = root
+        .join(runtime_component(session, generation))
+        .join(SUPERVISOR_SOCKET);
+    let legacy = root
+        .join(component(session, generation))
+        .join("supervisor.sock");
+    if fs::symlink_metadata(&socket).is_err() && fs::symlink_metadata(&legacy).is_ok() {
+        return legacy;
+    }
+    socket
+}
+
+/// Refuses a runtime root under which the longest runtime socket (a checked generation's
+/// supervisor socket) would not fit `sun_path`; the error names the limit and the length.
+pub(crate) fn check_runtime_root(root: &Path) -> Result<(), SupervisorError> {
+    validate_socket_path(
+        &root
+            .join(runtime_component("", CHECKED_GENERATION))
+            .join(SUPERVISOR_SOCKET),
+    )
+}
+
 fn component(session: &str, generation: u64) -> String {
     use sha2::{Digest, Sha256};
     format!(
@@ -333,7 +370,7 @@ struct ExecutionLock {
 impl ExecutionLock {
     fn acquire(root: &Path, session: &str, generation: u64) -> Result<Self, SupervisorError> {
         private_directory(root)?;
-        let directory = root.join(component(session, generation));
+        let directory = root.join(runtime_component(session, generation));
         match fs::DirBuilder::new().mode(0o700).create(&directory) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -598,9 +635,7 @@ pub(crate) fn attach_existing(
     identity: &ExecutionIdentity,
 ) -> Result<SupervisorHello, SupervisorError> {
     call(
-        &root
-            .join(component(&identity.session_id, identity.generation))
-            .join("supervisor.sock"),
+        &supervisor_socket(root, &identity.session_id, identity.generation),
         identity,
         false,
     )
@@ -690,7 +725,7 @@ impl OwnedProcessGroup {
         lock: &ExecutionLock,
         budget: &crate::protocol::ResourceBudget,
     ) -> Result<Self, SupervisorError> {
-        let socket = lock.directory.join("supervisor.sock");
+        let socket = lock.directory.join(SUPERVISOR_SOCKET);
         if fs::symlink_metadata(&socket).is_ok() {
             return Err(SupervisorError::Unknown);
         }
@@ -845,8 +880,8 @@ impl SupervisorController {
             &self
                 .config
                 .root
-                .join(component(&session, generation))
-                .join("supervisor.sock"),
+                .join(runtime_component(&session, generation))
+                .join(SUPERVISOR_SOCKET),
         )?;
         self.config.ensure_root()?;
         let lock = ExecutionLock::acquire(&self.config.root, &session, generation)?;
@@ -895,7 +930,8 @@ impl SupervisorController {
                 return Err(e);
             }
         };
-        journal.db.execute("UPDATE executions SET diagnostic_pid=?1 WHERE session_id=?2 AND generation=?3 AND state='spawn_intent'",rusqlite::params![i64::from(group.child.id()),lease.identity.session_id,i64::try_from(lease.identity.generation).map_err(|_|ErrorCode::InvalidConfiguration)?]).map_err(|_|ErrorCode::Storage)?;
+        let started_at = process_start(group.child.id()).and_then(|t| i64::try_from(t).ok());
+        journal.db.execute("UPDATE executions SET diagnostic_pid=?1,diagnostic_start=?4 WHERE session_id=?2 AND generation=?3 AND state='spawn_intent'",rusqlite::params![i64::from(group.child.id()),lease.identity.session_id,i64::try_from(lease.identity.generation).map_err(|_|ErrorCode::InvalidConfiguration)?,started_at]).map_err(|_|ErrorCode::Storage)?;
         drop(journal);
         if let Err(error) = group.begin_bootstrap() {
             service
@@ -1162,21 +1198,90 @@ fn reconcile_after_restart(
     let Some(pid) = observed.diagnostic_pid else {
         return record_unknown(service, observed, "no supervisor process recorded", now);
     };
+    let mut reason = "reconciled_stopped";
     if !owned_group_gone(pid, Duration::ZERO)? {
-        return record_unknown(
-            service,
-            observed,
-            "supervisor process group still present",
-            now,
-        );
+        // It did not answer as this execution: stop its process group, but only the one
+        // recorded at launch, never a later group that reused the pid.
+        if !fence_recorded_group(service, &observed.identity, pid)? {
+            return record_unknown(
+                service,
+                observed,
+                "supervisor process group still present; its identity is unverified",
+                now,
+            );
+        }
+        reason = "reconciled_fenced: supervisor did not answer";
     }
+    settle_stopped(service, observed, reason, now)
+}
+
+/// Records an execution whose process group is gone as `stopped`, settling any graceful close
+/// still pending against it, and audits why.
+fn settle_stopped(
+    service: &ControlService,
+    observed: ExecutionObservation,
+    reason: &str,
+    now: i64,
+) -> Result<ExecutionObservation, SupervisorError> {
     let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
     journal.mark_stopped(&observed.identity, observed.cursor)?;
-    reconcile_audit(&journal, &observed.identity, "reconciled_stopped", now)?;
+    journal.settle_pending_close(&observed.identity)?;
+    reconcile_audit(&journal, &observed.identity, reason, now)?;
     Ok(ExecutionObservation {
         state: ExecutionState::Stopped,
         ..observed
     })
+}
+
+/// When a process started, in the kernel's clock ticks since boot; with the pid it names one
+/// process for good. `None` where it cannot be read (no Linux /proc), which leaves the process
+/// unverifiable, so it is never fenced.
+fn process_start(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Field 22; the command name before it is parenthesised and may hold spaces.
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+/// Kills the supervisor's process group when its leader is still the process recorded at launch
+/// (same pid, same start time, still leading its group), then waits for the group to go.
+/// Returns false, touching nothing, when that cannot be verified.
+fn fence_recorded_group(
+    service: &ControlService,
+    identity: &ExecutionIdentity,
+    pid: u32,
+) -> Result<bool, SupervisorError> {
+    let recorded: Option<i64> = service
+        .journal
+        .lock()
+        .map_err(|_| ErrorCode::Storage)?
+        .db
+        .query_row(
+            "SELECT diagnostic_start FROM executions WHERE session_id=?1 AND generation=?2 AND diagnostic_pid=?3",
+            rusqlite::params![
+                identity.session_id,
+                i64::try_from(identity.generation).map_err(|_| ErrorCode::Storage)?,
+                i64::from(pid)
+            ],
+            |r| r.get(0),
+        )
+        .map_err(|_| ErrorCode::Storage)?;
+    let leader = i32::try_from(pid).map_err(|_| SupervisorError::Unknown)?;
+    let verified = recorded.is_some_and(|start| {
+        process_start(pid).and_then(|t| i64::try_from(t).ok()) == Some(start)
+            && unsafe { libc::getpgid(leader) } == leader
+    });
+    if !verified {
+        return Ok(false);
+    }
+    if unsafe { libc::kill(negative_owned_group(leader)?, libc::SIGKILL) } != 0 {
+        return Ok(false);
+    }
+    owned_group_gone(pid, Duration::from_secs(3))
 }
 
 /// The bounded reason recorded when a runtime exits on its own.
@@ -1225,21 +1330,21 @@ pub(crate) fn settle_runtime_exit(
     };
     let reason = exit_reason(status);
     if !owned_group_gone(pid, Duration::ZERO)? {
-        return record_unknown(
+        let unknown = record_unknown(
             service,
             observed,
             &format!("{reason}; process group still present"),
             now,
-        )
-        .map(Some);
+        )?;
+        // No runtime is left to finish a graceful close, so it ends as its Stop fallback.
+        service
+            .journal
+            .lock()
+            .map_err(|_| ErrorCode::Storage)?
+            .settle_pending_close(&unknown.identity)?;
+        return Ok(Some(unknown));
     }
-    let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
-    journal.mark_stopped(&observed.identity, observed.cursor)?;
-    reconcile_audit(&journal, &observed.identity, &reason, now)?;
-    Ok(Some(ExecutionObservation {
-        state: ExecutionState::Stopped,
-        ..observed
-    }))
+    settle_stopped(service, observed, &reason, now).map(Some)
 }
 
 /// Settles running executions this serve did not launch (re-adopted after a restart) whose
@@ -1326,9 +1431,7 @@ fn reconcile_at(
     ) {
         return Ok(old);
     }
-    let socket = root
-        .join(component(session, generation))
-        .join("supervisor.sock");
+    let socket = supervisor_socket(root, session, generation);
     let administrative_stop = service
         .journal
         .lock()
@@ -1348,7 +1451,13 @@ fn reconcile_at(
     }
     match call(&socket, &old.identity, false) {
         Ok(hello) => {
-            if !hello.running {
+            // Adopt only the supervisor launched for this execution, never another answering
+            // for its identity.
+            if !hello.running
+                || old
+                    .diagnostic_pid
+                    .is_some_and(|pid| pid != hello.diagnostic_pid)
+            {
                 service
                     .journal
                     .lock()
@@ -1409,9 +1518,7 @@ fn stop_owned_at_inner(
             journal.authorize_stop(admission_id, now)?
         }
     };
-    let socket = root
-        .join(component(&identity.session_id, identity.generation))
-        .join("supervisor.sock");
+    let socket = supervisor_socket(root, &identity.session_id, identity.generation);
     match call(&socket, &identity, true) {
         Ok(hello) => {
             let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
