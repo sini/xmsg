@@ -17,7 +17,7 @@ let
     ;
   inherit (import ./_lib.nix { inherit lib; })
     peerType
-    mkPeersFile
+    mkPeersFileWithReverseObserve
     peerAssertions
     renderPeer
     ;
@@ -159,7 +159,15 @@ let
           peersFile = mkOption {
             type = types.path;
             readOnly = true;
-            default = mkPeersFile pkgs icfg.federation.peers;
+            default = mkPeersFileWithReverseObserve pkgs icfg.federation.peers (
+              if icfg.federation.fleet == null then
+                null
+              else
+                fleetLib.reverseObserveFor {
+                  fleet = icfg.federation.fleet.value;
+                  self = icfg.federation.fleet.self;
+                }
+            );
             defaultText = lib.literalExpression "the store file rendered from federation.peers";
             description = "Read-only: the rendered peers file `--peers-file` names.";
           };
@@ -386,7 +394,21 @@ in
               ++ fleetLib.checkFinal {
                 value = fl.value;
                 self = fl.self;
-                file = lib.mapAttrs renderPeer fed.peers;
+                file =
+                  let
+                    rendered = lib.mapAttrs renderPeer fed.peers;
+                    rev = fleetLib.reverseObserveFor {
+                      fleet = fl.value;
+                      self = fl.self;
+                    };
+                  in
+                  if rev == null then
+                    rendered
+                  else
+                    {
+                      peers = rendered;
+                      reverse_observe = rev;
+                    };
                 hostOwned = fl.hostOwned;
               }
               ++ lib.optional isNode (

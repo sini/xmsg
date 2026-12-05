@@ -150,10 +150,20 @@ let
     // lib.optionalAttrs (p.routed or false) { routed = true; }
     // lib.optionalAttrs (p.principals != [ ]) { inherit (p) principals; };
 
-  mkPeersFile =
-    pkgs: peers:
+  mkPeersFileWithReverseObserve =
+    pkgs: peers: reverseObserve:
     let
-      peersJson = builtins.toJSON (lib.mapAttrs renderPeer peers);
+      renderedPeers = lib.mapAttrs renderPeer peers;
+      peersJson = builtins.toJSON (
+        if reverseObserve == null then
+          renderedPeers
+        else
+          {
+            peers = renderedPeers;
+            reverse_observe = reverseObserve;
+          }
+      );
+      jqPinFilter = if reverseObserve == null then ".[$name].pin = $pin" else ".peers[$name].pin = $pin";
       pinned = lib.filterAttrs (_: p: p.pinFromCert != null) peers;
       peersBase = pkgs.writeText "xmsg-peers.json" peersJson;
     in
@@ -174,12 +184,14 @@ let
               openssl x509 -in ${p.pinFromCert} -pubkey -noout > pub.pem
               openssl pkey -pubin -in pub.pem -outform DER > spki.der
               pin=$(sha256sum spki.der | cut -d' ' -f1)
-              jq --arg name ${lib.escapeShellArg name} --arg pin "sha256:$pin" '.[$name].pin = $pin' peers.json > next.json
+              jq --arg name ${lib.escapeShellArg name} --arg pin "sha256:$pin" ${lib.escapeShellArg jqPinFilter} peers.json > next.json
               mv next.json peers.json
             '') pinned
           )}
           cp peers.json $out
         '';
+
+  mkPeersFile = pkgs: peers: mkPeersFileWithReverseObserve pkgs peers null;
   peerAssertions =
     prefix: p:
     let
@@ -229,6 +241,7 @@ in
     peerType
     renderPeer
     mkPeersFile
+    mkPeersFileWithReverseObserve
     peerAssertions
     ;
 }
