@@ -772,6 +772,102 @@ Downgrading to an older collector **permanently deletes relay history**, includi
 up to seven days of metadata; direct history remains subject to normal retention.
 A later upgrade starts a fresh relay poll, without restoring deleted history.
 
+## Fleet topology grants for services and leaves (`lib.fleet`)
+
+When declaring a fleet topology with `lib.fleet`, a collector `<owner>.collector`
+accepts `"observe"` grants from:
+
+- any node `<owner>.<host>` whose implicit owner is `<owner>`;
+- any service node `<service>.<host>` whose explicit `owner = "<owner>"` matches
+  the collector's owner (grants from a node held by another owner are refused);
+- any leaf `<leaf>.leaves` behind a hub `<owner>.<hub>` whose relay hub is owned
+  by `<owner>`, and whose explicit `owner` (if set) also matches `<owner>`.
+
+From a leaf's `"observe"` grant, `lib.fleet` automatically derives:
+
+- the hub's `reverse_observe` (`hub_enabled = true`) and leaf's `reverse_observe`
+  (`leaf_enabled = true`) routes in `peers.json`;
+- the collector peer entry (`allow = ["observe"]`, plus `observe_labels = true`
+  when `observeLabels = true`) on both the hub and the leaf (this also lets the
+  collector observe the hub directly, as the relay requires);
+- the collector's `outbound_only = true` `relay` source entry in
+  `collectorSourcesFor`.
+
+Worked example for a service node (`matrix-xmsg.bitstream`) and a relayed leaf
+(`xmsg-gateway.leaves` behind hub `sini.cortex`):
+
+```nix
+{
+  trustDomain = "example.org";
+  ca = "/etc/xmsg/ca/root.crt";
+  nodes = {
+    "sini.cortex".address = "cortex.example.net:7788";
+    "matrix-xmsg.bitstream" = {
+      address = "bitstream.example.net:7788";
+      owner = "sini";
+    };
+    "xmsg-gateway.leaves" = {
+      kind = "leaf";
+      owner = "sini";
+    };
+    "sini.collector".kind = "collector";
+  };
+  grants = {
+    "sini.cortex"."xmsg-gateway.leaves" = {
+      mailbox = true;
+      allow = [ "send" "reply" "list" ];
+    };
+    "xmsg-gateway.leaves"."sini.cortex".allow = [ "send" "reply" "list" ];
+    "matrix-xmsg.bitstream"."sini.collector".allow = [ "observe" ];
+    "xmsg-gateway.leaves"."sini.collector".allow = [ "observe" ];
+  };
+  relays."xmsg-gateway.leaves" = {
+    via = "sini.cortex";
+    to = [ ];
+  };
+}
+```
+
+For `sini.cortex`, `lib.fleet` emits a wrapped `peers.json` containing the
+`sini.collector` peer entry (`"allow": ["observe"]`) and:
+
+```json
+"reverse_observe": {
+  "hub_enabled": true,
+  "routes": [
+    {
+      "hub": "spiffe://example.org/host/cortex/user/sini",
+      "leaf": "spiffe://example.org/ns/leaves/sa/xmsg-gateway",
+      "collector": "spiffe://example.org/host/collector/user/sini"
+    }
+  ]
+}
+```
+
+For `sini.collector`, `collectorSourcesFor` emits a direct source for
+`matrix-xmsg.bitstream` and a relay source for `xmsg-gateway.leaves`:
+
+```json
+[
+  {
+    "node": "matrix-xmsg.bitstream",
+    "address": "bitstream.example.net:7788",
+    "identity": "spiffe://example.org/host/bitstream/user/matrix-xmsg",
+    "ca": "/etc/xmsg/ca/root.crt"
+  },
+  {
+    "node": "xmsg-gateway.leaves",
+    "outbound_only": true,
+    "relay": {
+      "hub": "spiffe://example.org/host/cortex/user/sini",
+      "leaf": "spiffe://example.org/ns/leaves/sa/xmsg-gateway",
+      "address": "cortex.example.net:7788",
+      "ca": "/etc/xmsg/ca/root.crt"
+    }
+  }
+]
+```
+
 ## Session activity export
 
 <Status id="fleet-observer.activity-export" />
