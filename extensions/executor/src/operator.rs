@@ -344,7 +344,19 @@ pub(crate) fn serve_pass(
     let _ = crate::resume::process_one(service, configuration, &crate::runtime_process::unix_now);
     let _ = stop_once(service, configuration);
     let _ = replace_once(service, configuration);
-    reap_ended(launched);
+    settle_ended(service, launched);
+}
+
+/// Reaps the supervisors this serve launched and records each one that has exited, then checks
+/// the ones it re-adopted, so a dead runtime never stays journaled as running.
+fn settle_ended(service: &ControlService, launched: &mut Vec<u32>) {
+    let Ok(now) = crate::runtime_process::unix_now() else {
+        return;
+    };
+    for (pid, status) in reap_ended(launched) {
+        let _ = crate::supervisor::settle_runtime_exit(service, pid, status, now);
+    }
+    let _ = crate::supervisor::settle_adopted_exits(service, launched, now);
 }
 
 #[cfg(test)]
@@ -358,7 +370,7 @@ pub(crate) fn serve_pass_with_fixture(
     let _ = crate::resume::process_one(service, configuration, &crate::runtime_process::unix_now);
     let _ = stop_once(service, configuration);
     let _ = replace_once(service, configuration);
-    reap_ended(launched);
+    settle_ended(service, launched);
 }
 
 /// Reaps each launched supervisor once it has exited, whether stopped, failed during launch or
@@ -366,12 +378,28 @@ pub(crate) fn serve_pass_with_fixture(
 /// abort already reaped reads ECHILD and is dropped the same way. Pid reuse: serve's only other
 /// children are workspace git commands, spawned and waited on this same thread before this runs,
 /// so a reused pid that serve can wait on here is another supervisor it launched.
-pub(crate) fn reap_ended(launched: &mut Vec<u32>) {
+/// Returns each one dropped with its wait status, or `None` when another reaper took it.
+pub(crate) fn reap_ended(launched: &mut Vec<u32>) -> Vec<(u32, Option<i32>)> {
+    let mut ended = Vec::new();
     launched.retain(|&pid| {
-        i32::try_from(pid).is_ok_and(
-            |pid| unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } == 0,
-        )
+        let Ok(leader) = i32::try_from(pid) else {
+            ended.push((pid, None));
+            return false;
+        };
+        let mut status = 0;
+        match unsafe { libc::waitpid(leader, &mut status, libc::WNOHANG) } {
+            0 => true,
+            reaped if reaped == leader => {
+                ended.push((pid, Some(status)));
+                false
+            }
+            _ => {
+                ended.push((pid, None));
+                false
+            }
+        }
     });
+    ended
 }
 
 /// Executes the oldest admitted Stop that has no recorded effect yet.

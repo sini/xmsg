@@ -301,6 +301,16 @@ Each `unknown` and `stopped` outcome writes an audit event (`reconciled_unknown:
 with a reason, or `reconciled_stopped`). If the journal cannot be read,
 `serve` refuses to start.
 
+While `serve` runs, it also notices a supervisor that exits on its own: one it
+launched when it reaps the process, and one it re-adopted within about a second.
+The execution is recorded `stopped` once no member of its process group
+remains, so its session reads `stopped` and never `ready`; with members left it
+is recorded `unknown`. The audit event names the exit, for example
+`runtime_exited: exit status 1`, `runtime_exited: signal 9`, or plain
+`runtime_exited` for a re-adopted supervisor whose status this `serve` cannot
+read. A stop admitted after the supervisor died settles `stopped` the same way,
+instead of staying `unknown`.
+
 Before effects, current caller and adapter qualification, grant/profile,
 generation/turn, policy, expiry, epoch and disable state are rechecked. Losing
 eligibility stops new work, including queued input and reconnect/resume. Restart

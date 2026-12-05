@@ -1179,6 +1179,104 @@ fn reconcile_after_restart(
     })
 }
 
+/// The bounded reason recorded when a runtime exits on its own.
+fn exit_reason(status: Option<i32>) -> String {
+    match status {
+        Some(status) if libc::WIFEXITED(status) => {
+            format!("runtime_exited: exit status {}", libc::WEXITSTATUS(status))
+        }
+        Some(status) if libc::WIFSIGNALED(status) => {
+            format!("runtime_exited: signal {}", libc::WTERMSIG(status))
+        }
+        _ => "runtime_exited".into(),
+    }
+}
+
+/// Records an execution whose supervisor (`pid`) has exited. With its whole process group gone
+/// it is `stopped`, so its session reads ended and never ready; with members left it is
+/// `unknown`. Either way the reason is audited. An execution already settled is left as it is.
+pub(crate) fn settle_runtime_exit(
+    service: &ControlService,
+    pid: u32,
+    status: Option<i32>,
+    now: i64,
+) -> Result<Option<ExecutionObservation>, SupervisorError> {
+    use rusqlite::OptionalExtension;
+    let observed = {
+        let journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+        let row: Option<(String, i64)> = journal
+            .db
+            .query_row(
+                "SELECT session_id,generation FROM executions WHERE diagnostic_pid=?1 AND state IN('spawn_intent','running') ORDER BY admission_id DESC LIMIT 1",
+                [i64::from(pid)],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| ErrorCode::Storage)?;
+        let Some((session, generation)) = row else {
+            return Ok(None);
+        };
+        journal
+            .execution(
+                &session,
+                u64::try_from(generation).map_err(|_| ErrorCode::Storage)?,
+            )?
+            .ok_or(ErrorCode::UnknownTarget)?
+    };
+    let reason = exit_reason(status);
+    if !owned_group_gone(pid, Duration::ZERO)? {
+        return record_unknown(
+            service,
+            observed,
+            &format!("{reason}; process group still present"),
+            now,
+        )
+        .map(Some);
+    }
+    let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+    journal.mark_stopped(&observed.identity, observed.cursor)?;
+    reconcile_audit(&journal, &observed.identity, &reason, now)?;
+    Ok(Some(ExecutionObservation {
+        state: ExecutionState::Stopped,
+        ..observed
+    }))
+}
+
+/// Settles running executions this serve did not launch (re-adopted after a restart) whose
+/// supervisor process group is gone. Runs at most once a second per process.
+pub(crate) fn settle_adopted_exits(
+    service: &ControlService,
+    launched: &[u32],
+    now: i64,
+) -> Result<(), SupervisorError> {
+    static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+    if LAST.swap(now, std::sync::atomic::Ordering::AcqRel) == now {
+        return Ok(());
+    }
+    let adopted: Vec<u32> = {
+        let journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+        let mut query = journal
+            .db
+            .prepare("SELECT diagnostic_pid FROM executions WHERE state='running' AND diagnostic_pid IS NOT NULL")
+            .map_err(|_| ErrorCode::Storage)?;
+        let rows = query
+            .query_map([], |r| r.get::<_, i64>(0))
+            .map_err(|_| ErrorCode::Storage)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ErrorCode::Storage)?;
+        rows.into_iter()
+            .filter_map(|pid| u32::try_from(pid).ok())
+            .filter(|pid| !launched.contains(pid))
+            .collect()
+    };
+    for pid in adopted {
+        if owned_group_gone(pid, Duration::ZERO)? {
+            settle_runtime_exit(service, pid, None, now)?;
+        }
+    }
+    Ok(())
+}
+
 fn record_unknown(
     service: &ControlService,
     observed: ExecutionObservation,
@@ -1327,16 +1425,16 @@ fn stop_owned_at_inner(
             })
         }
         Err(_) => {
-            service
-                .journal
-                .lock()
-                .map_err(|_| ErrorCode::Storage)?
-                .mark_execution(&identity, false)?;
+            // No supervisor answered. Keep its journaled pid so the caller can still observe
+            // that the process group is gone and record the stop, rather than leave it unknown.
+            let mut silent = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+            let recorded = silent.execution(&identity.session_id, identity.generation)?;
+            silent.mark_execution(&identity, false)?;
             Ok(ExecutionObservation {
                 identity,
                 state: ExecutionState::Unknown,
-                cursor: 0,
-                diagnostic_pid: None,
+                cursor: recorded.as_ref().map_or(0, |r| r.cursor),
+                diagnostic_pid: recorded.and_then(|r| r.diagnostic_pid),
             })
         }
     }

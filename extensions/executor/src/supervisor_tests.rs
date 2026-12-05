@@ -1713,6 +1713,38 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             "serve left the supervisor that ended on its own unreaped"
         );
         assert!(launched.is_empty(), "serve kept a reaped supervisor");
+        let journal = service.journal.lock().unwrap();
+        let settled = journal
+            .execution(&started.identity.session_id, started.identity.generation)
+            .unwrap()
+            .unwrap();
+        let status = crate::execution::journal_reports(
+            &journal.db,
+            &Target::Session {
+                session_id: started.identity.session_id.clone(),
+            },
+            now,
+        )
+        .unwrap()
+        .0;
+        let audited: i64 = journal
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM audit WHERE event='runtime_exited: signal 9'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            (settled.state, status.state, status.ready, audited),
+            (
+                ExecutionState::Stopped,
+                crate::protocol::SessionState::Stopped,
+                false,
+                1
+            ),
+            "a runtime that died stayed journaled as running"
+        );
         return;
     }
     let prompt_result = accept_fixture(&barrier, "real ACP prompt effect");
@@ -6725,4 +6757,102 @@ fn r1b_team_replace_grant_authorizes_nothing() {
         }
     );
     cleanup_launched(&mut h);
+}
+
+fn kill_group_and_wait(pid: u32) {
+    let leader = i32::try_from(pid).unwrap();
+    assert_eq!(unsafe { libc::kill(-leader, libc::SIGKILL) }, 0);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        unsafe { libc::waitpid(leader, std::ptr::null_mut(), libc::WNOHANG) };
+        if unsafe { libc::kill(-leader, 0) } != 0 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the killed supervisor group never went away");
+}
+/// A stop admitted after the runtime died settles `stopped` against the dead group instead of
+/// staying `unknown` forever.
+#[test]
+fn a_stop_admitted_after_the_runtime_died_settles_stopped() {
+    let f = fixture();
+    let pid = launched_then_serve_exited(&f);
+    let service = restarted_serve(&f);
+    crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
+    kill_group_and_wait(pid);
+    service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: 1,
+                request_id: "stop-after-death".into(),
+                target: Some(Target::Execution {
+                    session_id: "session-1".into(),
+                    generation: 1,
+                }),
+                action: Action::Stop(EmptyArgs::default()),
+                deadline: None,
+            },
+            101,
+        )
+        .unwrap();
+    let stopped = stop_admitted(&f.runtime.root, &service, 2, 101).unwrap();
+    assert_eq!(
+        (stopped.state, execution_state(&service).state),
+        (ExecutionState::Stopped, ExecutionState::Stopped),
+        "a stop of a dead runtime never settled"
+    );
+}
+/// A re-adopted runtime that dies while serve runs is settled by the serve's liveness check:
+/// `stopped`, never ready, with the exit audited.
+#[test]
+fn a_readopted_runtime_that_dies_is_settled_stopped_and_not_ready() {
+    let f = fixture();
+    let pid = launched_then_serve_exited(&f);
+    let service = restarted_serve(&f);
+    crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
+    assert_eq!(execution_state(&service).state, ExecutionState::Running);
+    kill_group_and_wait(pid);
+    for now in 200..210 {
+        crate::supervisor::settle_adopted_exits(&service, &[], now).unwrap();
+        if execution_state(&service).state != ExecutionState::Running {
+            break;
+        }
+    }
+    let status = crate::execution::journal_reports(
+        &service.journal.lock().unwrap().db,
+        &Target::Session {
+            session_id: "session-1".into(),
+        },
+        210,
+    )
+    .unwrap()
+    .0;
+    let audited: i64 = service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT COUNT(*) FROM audit WHERE event='runtime_exited'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            execution_state(&service).state,
+            status.state,
+            status.ready,
+            audited
+        ),
+        (
+            ExecutionState::Stopped,
+            crate::protocol::SessionState::Stopped,
+            false,
+            1
+        ),
+        "a re-adopted runtime that died stayed journaled as running"
+    );
 }
