@@ -14,6 +14,9 @@ use crate::error::AppError;
 use crate::http::AppState;
 use crate::process::{Ancestry, PeerCred};
 
+#[path = "codex_transcript.rs"]
+pub mod transcript;
+
 /// Maximum bytes allowed for the first `session_meta` line of a Codex rollout (§2.1 XB2: 1 MiB).
 pub const MAX_CODEX_ROLLOUT_FIRST_LINE_BYTES: usize = 1_048_576;
 
@@ -1050,7 +1053,7 @@ fn walk_sessions_dir_fd(
             )));
         }
 
-        let first_line = read_bounded_first_line(file_fd, &name)?;
+        let first_line = read_bounded_first_line(&mut std::fs::File::from(file_fd), &name)?;
         if first_line.trim().is_empty() {
             if name_mentions_target {
                 return Err(RolloutLookupError::Invalid(format!(
@@ -1185,10 +1188,9 @@ fn walk_sessions_dir_fd(
 }
 
 fn read_bounded_first_line(
-    file_fd: OwnedFd,
+    file: &mut std::fs::File,
     name: &str,
 ) -> std::result::Result<String, RolloutLookupError> {
-    let mut file = std::fs::File::from(file_fd);
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     loop {
@@ -3230,6 +3232,16 @@ fn readonly_rollout(
     parent: Option<&str>,
     deadline: std::time::Instant,
 ) -> Result<CodexRolloutMeta, crate::client::caller_attribution::FailureReason> {
+    open_readonly_rollout(home, target, session, parent, deadline).map(|(meta, _)| meta)
+}
+
+fn open_readonly_rollout(
+    home: &Path,
+    target: &str,
+    session: &str,
+    parent: Option<&str>,
+    deadline: std::time::Instant,
+) -> Result<(CodexRolloutMeta, std::fs::File), crate::client::caller_attribution::FailureReason> {
     use crate::client::caller_attribution::FailureReason;
     let sessions = home.join("sessions");
     let expected =
@@ -3360,7 +3372,8 @@ fn readonly_rollout(
             {
                 return Err(FailureReason::Context);
             }
-            let text = read_bounded_first_line(owned, &name)
+            let mut file = std::fs::File::from(owned);
+            let text = read_bounded_first_line(&mut file, &name)
                 .map_err(|_| FailureReason::AuthorityUnavailable)?;
             let value: Value =
                 serde_json::from_str(&text).map_err(|_| FailureReason::AuthorityUnavailable)?;
@@ -3401,15 +3414,18 @@ fn readonly_rollout(
             {
                 return Err(FailureReason::Context);
             }
-            matches.push(CodexRolloutMeta {
-                id: id.into(),
-                session_id: session.into(),
-                parent_thread_id: parent.map(str::to_owned),
-                cwd: None,
-                agent_type: None,
-                rollout_dev: after.st_dev as u64,
-                rollout_ino: after.st_ino as u64,
-            });
+            matches.push((
+                CodexRolloutMeta {
+                    id: id.into(),
+                    session_id: session.into(),
+                    parent_thread_id: parent.map(str::to_owned),
+                    cwd: None,
+                    agent_type: None,
+                    rollout_dev: after.st_dev as u64,
+                    rollout_ino: after.st_ino as u64,
+                },
+                file,
+            ));
             if matches.len() > 1 {
                 return Err(FailureReason::Ambiguous);
             }
@@ -3524,6 +3540,159 @@ mod readonly_attribution_tests {
     fn deadline() -> std::time::Instant {
         std::time::Instant::now() + std::time::Duration::from_secs(2)
     }
+    fn append_rollout(f: &Fixture, id: &str, rows: &[Value]) -> PathBuf {
+        use std::io::Write;
+        let path = f.home.join("sessions").join(format!("rollout-{id}.jsonl"));
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        for row in rows {
+            writeln!(file, "{row}").unwrap();
+        }
+        path
+    }
+
+    fn transcript_message(text: &str) -> Value {
+        serde_json::json!({"type":"response_item", "payload":{
+            "type":"message", "role":"user", "content":[{"type":"input_text","text":text}]
+        }})
+    }
+
+    #[test]
+    fn transcript_refuses_a_replaced_rollout_even_with_matching_metadata() {
+        use transcript::{ReadError, Reader};
+        let mut f = fixture();
+        root(&mut f, A, 1);
+        let path = append_rollout(&f, A, &[transcript_message("visible")]);
+        let mut reader = Reader::default();
+        assert_eq!(
+            reader
+                .read(&f.store, &f.config, "owner-a", A, None)
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
+        let replacement = path.with_extension("new");
+        std::fs::copy(&path, &replacement).unwrap();
+        std::fs::rename(replacement, path).unwrap();
+        assert!(matches!(
+            reader.read(&f.store, &f.config, "owner-a", A, None),
+            Err(ReadError::Changed)
+        ));
+    }
+
+    #[test]
+    fn transcript_cursor_is_scoped_and_refuses_truncation() {
+        use transcript::{ReadError, Reader};
+        let mut f = fixture();
+        root(&mut f, A, 1);
+        root(&mut f, B, 2);
+        append_rollout(&f, A, &vec![transcript_message("visible"); 70]);
+        let mut reader = Reader::default();
+        let page = reader
+            .read(&f.store, &f.config, "owner-a", A, None)
+            .unwrap();
+        assert_eq!(page.events.len(), 64);
+        let cursor = page.next_cursor.unwrap();
+        assert!(matches!(
+            reader.read(&f.store, &f.config, "owner-a", B, Some(&cursor)),
+            Err(ReadError::InvalidCursor)
+        ));
+        assert!(matches!(
+            reader.read(&f.store, &f.config, "owner-b", A, Some(&cursor)),
+            Err(ReadError::InvalidCursor)
+        ));
+        rollout(&f, A, A, None);
+        assert!(matches!(
+            reader.read(&f.store, &f.config, "owner-a", A, Some(&cursor)),
+            Err(ReadError::Changed)
+        ));
+    }
+
+    #[test]
+    fn transcript_projects_allowlisted_fields_without_echoing_canaries() {
+        let mut f = fixture();
+        root(&mut f, A, 1);
+        append_rollout(
+            &f,
+            A,
+            &[
+                serde_json::json!({"type":"turn_context", "payload":{"base_instructions":"DROP_CONTEXT_CANARY"}}),
+                serde_json::json!({"type":"event_msg","timestamp":"2026-12-05T00:00:00Z","payload":{"type":"task_started","cwd":"DROP_TURN_CANARY"}}),
+                serde_json::json!({"type":"response_item","payload":{"type":"message","role":"system","content":[{"type":"input_text","text":"DROP_SYSTEM_CANARY"}]}}),
+                serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user", "env":"DROP_ENV_CANARY","content":[{"type":"input_text","text":"visible user","file_path":"DROP_PATH_CANARY"}]}}),
+                serde_json::json!({"type":"response_item","payload":{"type":"function_call","name":"test_tool","arguments":"visible arguments","account":"DROP_ACCOUNT_CANARY"}}),
+                serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","output":"visible result","tokens":"DROP_TOKEN_CANARY"}}),
+                serde_json::json!({"type":"event_msg", "timestamp":"DROP_TIMESTAMP_CANARY", "payload":{"type":"task_complete"}}),
+            ],
+        );
+        let mut reader = transcript::Reader::default();
+        let page = reader
+            .read(&f.store, &f.config, "owner-a", A, None)
+            .unwrap();
+        assert_eq!(page.events.len(), 5);
+        assert_eq!(page.ignored_records, 3);
+        let encoded = serde_json::to_string(&page).unwrap();
+        for allowed in [
+            "visible user",
+            "test_tool",
+            "visible arguments",
+            "visible result",
+            "2026-12-05T00:00:00Z",
+        ] {
+            assert!(encoded.contains(allowed), "missing {allowed}");
+        }
+        assert!(!encoded.contains("DROP_"));
+        assert!(!encoded.contains(f.home.to_str().unwrap()));
+    }
+
+    #[test]
+    fn transcript_pages_cap_output_and_keep_the_open_window() {
+        use std::io::Write;
+        let mut f = fixture();
+        root(&mut f, A, 1);
+        let long_text = format!("{}é", "\u{001b}".repeat(2047));
+        let path = append_rollout(
+            &f,
+            A,
+            &[
+                serde_json::json!({"type":"unlisted", "padding":"x".repeat(1024*1024)}),
+                serde_json::json!({"type":"unlisted", "padding":"x".repeat(128*1024)}),
+                transcript_message(&long_text),
+                transcript_message(&long_text),
+                transcript_message(&long_text),
+            ],
+        );
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        write!(file, "{{").unwrap();
+        let mut reader = transcript::Reader::default();
+        let first = reader
+            .read(&f.store, &f.config, "owner-a", A, None)
+            .unwrap();
+        assert!(first.earlier_window_omitted && first.incomplete_tail);
+        assert_eq!(first.events.len(), 2);
+        assert_eq!(first.oversized_records, 1);
+        assert!(serde_json::to_vec(&first).unwrap().len() <= 32 * 1024);
+        let transcript::EventKind::Message { content, .. } = &first.events[0].kind else {
+            panic!("expected projected message");
+        };
+        assert!(content.truncated);
+        assert_eq!(content.text.len(), 2047);
+        let cursor = first.next_cursor.unwrap();
+        writeln!(file, "}}").unwrap();
+        writeln!(file, "{}", transcript_message("appended outside window")).unwrap();
+        let second = reader
+            .read(&f.store, &f.config, "owner-a", A, Some(&cursor))
+            .unwrap();
+        assert_eq!(second.events.len(), 1);
+        assert!(second.next_cursor.is_none());
+        assert!(!serde_json::to_string(&second)
+            .unwrap()
+            .contains("appended outside window"));
+    }
+
     #[test]
     fn readonly_held_sibling_roots_do_not_require_single_root_owner() {
         let mut f = fixture();
