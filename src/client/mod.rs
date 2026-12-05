@@ -458,6 +458,19 @@ impl RegisteredService {
         self.agent_client().send_service(to, text, key).await
     }
 
+    /// Sends text to an exact service with an exclusive Unix-seconds delivery deadline.
+    pub async fn send_service_until(
+        &self,
+        to: &str,
+        text: &str,
+        key: Option<&str>,
+        expires_at: i64,
+    ) -> Result<SendResult, ClientError> {
+        self.agent_client()
+            .send_service_until(to, text, key, expires_at)
+            .await
+    }
+
     pub async fn reply(
         &self,
         message_id: &str,
@@ -579,7 +592,31 @@ impl AgentClient {
         text: &str,
         key: Option<&str>,
     ) -> Result<SendResult, ClientError> {
+        self.send_service_inner(to, text, key, None).await
+    }
+
+    /// Sends text to an exact service with an exclusive Unix-seconds delivery deadline.
+    /// The deadline must be at most an hour ahead and stay fixed on keyed retries.
+    pub async fn send_service_until(
+        &self,
+        to: &str,
+        text: &str,
+        key: Option<&str>,
+        expires_at: i64,
+    ) -> Result<SendResult, ClientError> {
+        self.send_service_inner(to, text, key, Some(expires_at))
+            .await
+    }
+
+    async fn send_service_inner(
+        &self,
+        to: &str,
+        text: &str,
+        key: Option<&str>,
+        expires_at: Option<i64>,
+    ) -> Result<SendResult, ClientError> {
         self.send_frame(AgentFrame::SendService {
+            expires_at,
             schema_version: Some(SCHEMA_VERSION),
             to: to.to_owned(),
             text: text.to_owned(),

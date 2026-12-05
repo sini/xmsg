@@ -437,6 +437,7 @@ async fn socket_specific_exact_frame_keys() {
             json!({"status":"ok","recipients":[],"nodes":[],"total":80,"truncated":true}),
             json!({"status":"ok","message_id":"strict","address":"receiver@fixture","outcome":"queued"}),
             json!({"status":"error","error":"bad_request","detail":"unknown variant send_service"}),
+            json!({"status":"ok","message_id":"deadline","address":"receiver@fixture","outcome":"queued"}),
         ] {
             let mut stream = BufReader::new(agent.accept().await.unwrap().0);
             frames.push(request(&mut stream, response).await);
@@ -508,6 +509,19 @@ async fn socket_specific_exact_frame_keys() {
         client.send_service("receiver@fixture", "strict", None).await,
         Err(ClientError::Refused { code }) if code == "bad_request"
     ));
+    assert_eq!(
+        client
+            .send_service_until(
+                "receiver@fixture",
+                "expiring",
+                Some("deadline-key"),
+                1_900_000_000
+            )
+            .await
+            .unwrap()
+            .message_id,
+        "deadline",
+    );
     release_tx.send(()).unwrap();
     let (reg, poll, ack) = svc.await.unwrap();
     assert_eq!(reg, json!({"harness":"svc","name":"bridge","cwd":"/"}));
@@ -534,6 +548,10 @@ async fn socket_specific_exact_frame_keys() {
     assert_eq!(
         frames[5],
         json!({"action":"send_service","schema_version":2,"to":"receiver@fixture","text":"strict"})
+    );
+    assert_eq!(
+        frames[6],
+        json!({"action":"send_service","schema_version":2,"to":"receiver@fixture","text":"expiring","idempotency_key":"deadline-key","expires_at":1_900_000_000})
     );
 }
 

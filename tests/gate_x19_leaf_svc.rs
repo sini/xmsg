@@ -2512,6 +2512,7 @@ async fn test_leaf_reply_oracle_2_idempotent_redelivered_or_retried_reply() {
         id: reply_id.clone(),
         origin: Origin::service("genie", "hub"),
         to: xmsg::fed::FedTarget {
+            expires_at: None,
             r#ref: "guard".to_string(),
         },
         body: "Idempotent reply from alice".to_string(),
@@ -2726,6 +2727,7 @@ async fn test_leaf_reply_oracle_4_targets_ceiling_applies_to_queued_replies() {
         id: "01M72555555555555555555501".to_string(),
         origin: Origin::service("genie", "hub"),
         to: xmsg::fed::FedTarget {
+            expires_at: None,
             r#ref: "other".to_string(),
         },
         body: "Reply to disallowed target".to_string(),
@@ -2760,6 +2762,7 @@ async fn test_leaf_reply_oracle_4_targets_ceiling_applies_to_queued_replies() {
         id: "01M72555555555555555555502".to_string(),
         origin: Origin::service("genie", "hub"),
         to: xmsg::fed::FedTarget {
+            expires_at: None,
             r#ref: "guard".to_string(),
         },
         body: "Reply to allowed target".to_string(),
