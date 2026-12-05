@@ -33,10 +33,12 @@ const TERMINAL_EXEC: &str = "terminal-exec.json";
 const TERMINAL_ENV: [&str; 4] = ["TERM", "COLORTERM", "TMUX", "TMUX_PANE"];
 /// How long one multiplexer command may take.
 const COMMAND_BOUND: Duration = Duration::from_secs(3);
-/// How long one round of recording a pane's exit waits out a busy journal. The runtime answers
-/// no supervisor call meanwhile, so this stays well under serve's 3-second call bound; a
-/// journal still busy is tried again next round, until the wall clock ends the runtime.
-const SETTLE_ROUND: Duration = Duration::from_secs(1);
+/// How long one round of supervision waits on a busy journal, for each of its checks and for
+/// recording a pane's exit. The runtime answers no supervisor call meanwhile, so a round stays
+/// far inside serve's 3-second call bound; what is still busy is tried again next round.
+const JOURNAL_ROUND: Duration = Duration::from_millis(200);
+/// How long one journal attempt blocks inside SQLite while supervising.
+const JOURNAL_ATTEMPT: Duration = Duration::from_millis(100);
 /// How long a stop waits for the pane's process group after each signal.
 const STOP_BOUND: Duration = Duration::from_secs(2);
 
@@ -465,6 +467,10 @@ fn supervise(
     expires: Instant,
     ready_by: Instant,
 ) -> Result<Ended, SupervisorError> {
+    journal
+        .db
+        .busy_timeout(JOURNAL_ATTEMPT)
+        .map_err(|_| ErrorCode::Storage)?;
     let mut close: Option<Close> = None;
     // The pane's exit status, once its process is gone and until the journal records it.
     let mut exited: Option<Option<i32>> = None;
@@ -477,7 +483,7 @@ fn supervise(
             let _ = adapter.stop(attach);
         }
         if let Some(status) = exited {
-            let round = expires.min(Instant::now() + SETTLE_ROUND);
+            let round = expires.min(Instant::now() + JOURNAL_ROUND);
             if busy_later(settle(
                 journal,
                 identity,
@@ -491,7 +497,7 @@ fn supervise(
                 return Ok(Ended::Settled);
             }
         }
-        let deadline = expires.min(Instant::now() + Duration::from_secs(2));
+        let deadline = expires.min(Instant::now() + JOURNAL_ROUND);
         // A journal busy past this round's bound is read again next round: ending the runtime
         // over it would take the owner's TUI with it.
         if exited.is_none()
@@ -536,7 +542,8 @@ fn supervise(
             if let Ok((stream, _)) =
                 xmsg::client::caller_attribution::with_fd_inheritance_gate(|| listener.accept())
             {
-                if let Ok(true) = control(journal, identity, adapter, attach, stream, deadline) {
+                let io = Instant::now() + Duration::from_secs(2);
+                if let Ok(true) = control(journal, identity, adapter, attach, stream, io) {
                     return Ok(Ended::Stopped);
                 }
             }
@@ -643,7 +650,7 @@ fn begin_close(
     quit_keys: &[String],
     expires: Instant,
 ) -> Result<Option<Close>, SupervisorError> {
-    let deadline = expires.min(Instant::now() + Duration::from_secs(2));
+    let deadline = expires.min(Instant::now() + JOURNAL_ROUND);
     let generation = i64::try_from(identity.generation).map_err(|_| ErrorCode::Storage)?;
     let next: Option<(i64, String)> = retry_metadata(journal, deadline, |j| {
         j.db.query_row(

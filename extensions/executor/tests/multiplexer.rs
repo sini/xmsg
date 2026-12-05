@@ -1033,3 +1033,72 @@ fn multiplexer_live_tui_survives_a_busy_journal() {
     );
     assert_eq!(after["attach"], status["attach"], "{after}");
 }
+
+/// One supervisor request straight to the runtime's socket; its reply and how long it took.
+fn supervisor_request(socket: &Path, request: &Value) -> (Value, Duration) {
+    use std::io::{BufRead, BufReader};
+    let asked = Instant::now();
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut line = serde_json::to_vec(request).unwrap();
+    line.push(b'\n');
+    stream.write_all(&line).unwrap();
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply).unwrap();
+    (serde_json::from_str(&reply).unwrap(), asked.elapsed())
+}
+
+#[test]
+fn multiplexer_runtime_answers_its_socket_while_the_journal_is_busy() {
+    let Some(f) = start(&[]) else { return };
+    let status = f.dispatch();
+    let pid = status["attach"]["pid"].as_u64().unwrap();
+    let journal = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+    let identity: Value = serde_json::from_str(
+        &journal
+            .query_row("SELECT identity FROM executions", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    let socket = walk(&f.configuration.paths.runtime_root)
+        .into_iter()
+        .find(|p| p.ends_with("supervisor.sock"))
+        .unwrap();
+    // Another writer holds the journal; the TUI exits, so the runtime has an exit to record and
+    // keeps failing to write it while the hold lasts.
+    journal.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(
+        f.tmux(&[
+            "send-keys",
+            "-t",
+            "=xmsg-team-session-1-g1:",
+            "/quit7",
+            "Enter"
+        ])
+        .0
+    );
+    assert!(wait_gone(pid));
+    // Each request must be answered well inside serve's 3-second supervisor-call bound.
+    let mut slowest = Duration::ZERO;
+    for _ in 0..8 {
+        let (reply, took) =
+            supervisor_request(&socket, &json!({"operation":"attach","identity":identity}));
+        assert_eq!(reply["identity"], identity, "{reply}");
+        slowest = slowest.max(took);
+        std::thread::sleep(Duration::from_millis(137));
+    }
+    let (reply, took) =
+        supervisor_request(&socket, &json!({"operation":"stop","identity":identity}));
+    slowest = slowest.max(took);
+    journal.execute_batch("COMMIT").unwrap();
+    assert_eq!(reply["running"], false, "{reply}");
+    assert!(
+        slowest < Duration::from_millis(750),
+        "a supervisor request waited {slowest:?} on a busy journal"
+    );
+    assert!(!f.tmux(&["has-session", "-t", "=xmsg-team-session-1-g1"]).0);
+}
