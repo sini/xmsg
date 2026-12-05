@@ -466,7 +466,7 @@ impl Journal {
             crate::execution::revalidate_dispatch(db, admission_id, now)?
         } else {
             let (current, _) =
-                journal::admit_new(db, &configuration, principal, request, now, true)?;
+                journal::admit_new(db, &configuration, principal, request, now, true, true)?;
             if current != *target {
                 return Err(ErrorCode::StaleGeneration);
             }

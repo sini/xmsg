@@ -115,8 +115,7 @@ requests. A known human-mandatory request remains human-only.
 
 Who may answer a parked request is the owner's
 [approval policy](/reference/executor-contracts/#the-approval-policy),
-`control.approval`. The default, and the only form accepted today, is
-human-only:
+`control.approval`. The default is human-only:
 
 ```json
 "approval": { "approvers": [ { "kind": "human" } ], "notify": [] }
@@ -131,13 +130,17 @@ UID can read; the UID is the boundary. What the policy guarantees is that no
 path records an agent's decision as a person's: each decision stores who made
 it, and Status shows the newest as `last_decision`.
 
-Granting a named agent is planned. A selector
-`{ "kind": "agent", "principal": "<xmsg principal>" }` will admit that one
-principal on the lifecycle door, and only with a verified attribution from the
-daemon caller-attribution bridge; without the bridge the configuration stays
-human-only. `owner`, the principal every same-UID caller gets under owner
-trust, is never an agent approver. Decisions by other users are reserved and
-refused today.
+To delegate approval to a named agent, list
+`{ "kind": "agent", "principal": "<xmsg principal>" }` in `control.approval.approvers`.
+This admits that one principal on the lifecycle door, and only with a verified
+attribution from the daemon caller-attribution bridge (`owner_trust: false`).
+Under `owner_trust: true`, `check-config` and `serve` refuse agent approvers.
+`owner`, the principal every same-UID caller gets under owner trust, is never
+an agent approver; removing `human` closes the human door. The parked
+execution itself (`bus_addresses` and sub-addresses) and callers inside its
+runtime process group, session, or Linux `/proc` ancestry are also refused
+(failing closed with `attestation_unavailable` when lineage cannot be
+determined). Decisions by other users are reserved and refused today.
 
 To have someone told when a request parks, list xmsg addresses in `notify`.
 Nobody is told by default. The message only points at the request (session,

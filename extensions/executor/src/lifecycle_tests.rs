@@ -5441,7 +5441,20 @@ fn mission_control_human_decision_keeps_carrier_in_journal_and_status() {
                 (SELECT carrier_asserted_actor FROM audit WHERE request_id=?1 AND event='native_decision_recorded')",
         [&pending.confirmation.approval_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).unwrap();
+    // The shared decision recorder keeps the carrier in the stored call as well as the decider.
+    let payload: String = journal
+        .db
+        .query_row(
+            "SELECT payload FROM decisions WHERE approval_id=?1",
+            [&pending.confirmation.approval_id],
+            |row| row.get(0),
+        )
+        .unwrap();
     drop(journal);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&payload).unwrap()["carrier"],
+        carrier
+    );
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&recorded).unwrap(),
         decider
@@ -5490,4 +5503,684 @@ fn mission_control_human_door_refuses_oversize_control_and_format_fields() {
             assert_eq!(decision_count(&f), 0);
         }
     }
+}
+
+fn set_approvers(f: &Fixture, principals: &[&str]) {
+    set_approvers_with_human(f, principals, false);
+}
+
+fn set_approvers_with_human(f: &Fixture, principals: &[&str], include_human: bool) {
+    let db = &f.service.journal.lock().unwrap().db;
+    let body: String = db
+        .query_row("SELECT body FROM configuration", [], |r| r.get(0))
+        .unwrap();
+    let mut configuration: OwnerConfig = serde_json::from_str(&body).unwrap();
+    let mut approvers: Vec<_> = principals
+        .iter()
+        .map(|p| crate::approval::ApproverSelector::Agent {
+            principal: (*p).to_owned(),
+        })
+        .collect();
+    if include_human {
+        approvers.push(crate::approval::ApproverSelector::Human {});
+    }
+    configuration.approval = Some(crate::approval::ApprovalPolicy {
+        approvers,
+        notify: vec![],
+    });
+    configuration.validate_with_bridge(true).unwrap();
+    db.execute(
+        "UPDATE configuration SET body=?1",
+        [serde_json::to_string(&configuration).unwrap()],
+    )
+    .unwrap();
+}
+
+fn enroll_caller(f: &Fixture, principal: &str) {
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .runtime_policy
+        .as_ref()
+        .unwrap()
+        .callers
+        .fixture_add_principal(principal)
+        .unwrap();
+}
+
+fn audit_events(f: &Fixture) -> Vec<String> {
+    let db = &f.service.journal.lock().unwrap().db;
+    let mut stmt = db
+        .prepare("SELECT event FROM audit ORDER BY rowid")
+        .unwrap();
+    stmt.query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+}
+
+#[test]
+fn c1_named_dispatcher_approves_teammate_request_and_records_agent_decider() {
+    let mut f = fixture();
+    enroll_caller(&f, "dispatcher@node");
+    set_approvers(&f, &["dispatcher@node"]);
+    let call = pending_decision(&mut f);
+    let identity = binding(&f.service.journal.lock().unwrap().db, "session-1", 1)
+        .unwrap()
+        .identity;
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .set_bus_address(&identity, Some("teammate@node"))
+        .unwrap();
+    let identity = binding(&f.service.journal.lock().unwrap().db, "session-1", 1)
+        .unwrap()
+        .identity;
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .set_bus_address(&identity, Some("teammate@node"))
+        .unwrap();
+
+    let dispatcher_digest = hex::encode(Sha256::digest(b"dispatcher@node"));
+    let dispatcher = crate::auth::TrustedPrincipal::fixture_attested(
+        "dispatcher@node",
+        &dispatcher_digest,
+        &"a".repeat(32),
+    );
+    let req_json = serde_json::to_string(&call.request).unwrap();
+    let reply = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .admit_attested(&dispatcher, &req_json, &call.request, 103)
+        .unwrap();
+    assert!(
+        matches!(
+            reply.receipt.authorization,
+            crate::protocol::Authorization::Allowed { .. }
+        ),
+        "unexpected authorization: {:?}",
+        reply.receipt.authorization
+    );
+    assert_eq!(
+        native_state(&f, &call.confirmation.approval_id),
+        "decision_recorded"
+    );
+    assert_eq!(decision_count(&f), 1);
+
+    let (decider, payload): (String, String) = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT decider,payload FROM decisions WHERE approval_id=?1",
+            [&call.confirmation.approval_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<crate::approval::DecisionAuthority>(&decider).unwrap(),
+        crate::approval::DecisionAuthority::Agent {
+            door: crate::approval::DecisionDoor::Lifecycle,
+            principal: "dispatcher@node".into(),
+            attestor_epoch: "a".repeat(32),
+        }
+    );
+    let stored: crate::approval::AgentDecisionCall = serde_json::from_str(&payload).unwrap();
+    assert_eq!(stored.authorization.principal, "dispatcher@node");
+    assert_eq!(stored.authorization.registration_digest, dispatcher_digest);
+
+    let (sent, wire) = respond(&mut f, &call.confirmation.approval_id, EPOCH, 104);
+    sent.unwrap();
+    let response: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(response["id"], 77);
+    assert_eq!(response["result"]["outcome"]["optionId"], "once");
+}
+
+#[test]
+fn c5_unlisted_verified_agent_is_denied_without_changing_parked_ask() {
+    let mut f = fixture();
+    set_approvers(&f, &["dispatcher@node"]);
+    let call = pending_decision(&mut f);
+
+    let unlisted = crate::auth::TrustedPrincipal::fixture_attested(
+        "other-agent@node",
+        &"2".repeat(64),
+        &"a".repeat(32),
+    );
+    let req_json = serde_json::to_string(&call.request).unwrap();
+    let reply = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .admit_attested(&unlisted, &req_json, &call.request, 103)
+        .unwrap();
+    assert_eq!(
+        reply.receipt.authorization,
+        crate::protocol::Authorization::Denied {
+            code: "grant_denied".into()
+        }
+    );
+    assert_eq!(native_state(&f, &call.confirmation.approval_id), "pending");
+    assert_eq!(decision_count(&f), 0);
+}
+
+#[test]
+fn c8_same_execution_sub_address_and_setsid_descendant_denied_while_dispatcher_succeeds() {
+    let mut f = fixture();
+    for p in [
+        "dispatcher@node",
+        "team_1@node",
+        "team_1@node/sub",
+        "descendant-alias@node",
+    ] {
+        enroll_caller(&f, p);
+    }
+    set_approvers(
+        &f,
+        &[
+            "dispatcher@node",
+            "team_1@node",
+            "team_1@node/sub",
+            "descendant-alias@node",
+        ],
+    );
+    let call = pending_decision(&mut f);
+    let identity = binding(&f.service.journal.lock().unwrap().db, "session-1", 1)
+        .unwrap()
+        .identity;
+
+    // F2a: without any bus_addresses row, lineage cannot be determined -> attestation_unavailable.
+    let dispatcher_digest = hex::encode(Sha256::digest(b"dispatcher@node"));
+    let dispatcher = crate::auth::TrustedPrincipal::fixture_attested(
+        "dispatcher@node",
+        &dispatcher_digest,
+        &"a".repeat(32),
+    );
+    let mut no_addr_req = call.request.clone();
+    no_addr_req.request_id = "approve-no-bus-addr".into();
+    let no_addr_reply = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .admit_attested(
+            &dispatcher,
+            &serde_json::to_string(&no_addr_req).unwrap(),
+            &no_addr_req,
+            103,
+        )
+        .unwrap();
+    assert_eq!(
+        no_addr_reply.receipt.authorization,
+        crate::protocol::Authorization::Denied {
+            code: "attestation_unavailable".into()
+        }
+    );
+
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .set_bus_address(&identity, Some("team_1@node"))
+        .unwrap();
+
+    // Launch a real child process group (simulating runtime/adapter) that spawns a setsid descendant.
+    use std::io::BufRead as _;
+    use std::os::unix::process::CommandExt as _;
+    let mut runtime_child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("setsid sleep 30 >/dev/null 2>&1 & echo $!; wait")
+        .process_group(0)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child_out = std::io::BufReader::new(runtime_child.stdout.take().unwrap());
+    let mut pid_line = String::new();
+    child_out.read_line(&mut pid_line).unwrap();
+    let setsid_pid: u32 = pid_line.trim().parse().unwrap();
+    let exec_pid = runtime_child.id();
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE executions SET diagnostic_pid=?1 WHERE session_id='session-1' AND generation=1",
+            [i64::from(exec_pid)],
+        )
+        .unwrap();
+
+    let parked_digest = hex::encode(Sha256::digest(b"team_1@node"));
+    let parked_caller = crate::auth::TrustedPrincipal::fixture_attested(
+        "team_1@node",
+        &parked_digest,
+        &"a".repeat(32),
+    );
+
+    // 1. Self (same bus address).
+    let mut self_req = call.request.clone();
+    self_req.request_id = "approve-self".into();
+    let self_reply = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .admit_attested(
+            &parked_caller,
+            &serde_json::to_string(&self_req).unwrap(),
+            &self_req,
+            103,
+        )
+        .unwrap();
+    assert_eq!(
+        self_reply.receipt.authorization,
+        crate::protocol::Authorization::Denied {
+            code: "grant_denied".into()
+        }
+    );
+
+    // 2. Sub-address of parked execution.
+    let sub = crate::auth::TrustedPrincipal::fixture_attested(
+        "team_1@node/sub",
+        &hex::encode(Sha256::digest(b"team_1@node/sub")),
+        &"a".repeat(32),
+    );
+    let mut sub_req = call.request.clone();
+    sub_req.request_id = "approve-sub".into();
+    let sub_reply = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .admit_attested(
+            &sub,
+            &serde_json::to_string(&sub_req).unwrap(),
+            &sub_req,
+            103,
+        )
+        .unwrap();
+    assert_eq!(
+        sub_reply.receipt.authorization,
+        crate::protocol::Authorization::Denied {
+            code: "grant_denied".into()
+        }
+    );
+
+    // 3. Real setsid descendant launched by the runtime child, attested under a different principal.
+    let desc_digest = hex::encode(Sha256::digest(b"descendant-alias@node"));
+    let descendant = crate::auth::TrustedPrincipal::fixture_attested_with_pid(
+        "descendant-alias@node",
+        &desc_digest,
+        &"a".repeat(32),
+        setsid_pid,
+    );
+    let mut desc_req = call.request.clone();
+    desc_req.request_id = "approve-desc".into();
+    let desc_reply = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .admit_attested(
+            &descendant,
+            &serde_json::to_string(&desc_req).unwrap(),
+            &desc_req,
+            103,
+        )
+        .unwrap();
+    assert_eq!(
+        desc_reply.receipt.authorization,
+        crate::protocol::Authorization::Denied {
+            code: "grant_denied".into()
+        }
+    );
+    assert_eq!(
+        audit_events(&f)
+            .iter()
+            .filter(|e| e.as_str() == "same_lineage")
+            .count(),
+        3
+    );
+    assert_eq!(native_state(&f, &call.confirmation.approval_id), "pending");
+
+    // 4. Positive control: separately attested dispatcher succeeds even though it launched session-1.
+    let ok_reply = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .admit_attested(
+            &dispatcher,
+            &serde_json::to_string(&call.request).unwrap(),
+            &call.request,
+            103,
+        )
+        .unwrap();
+    assert!(matches!(
+        ok_reply.receipt.authorization,
+        crate::protocol::Authorization::Allowed { .. }
+    ));
+    assert_eq!(decision_count(&f), 1);
+
+    unsafe {
+        libc::kill(setsid_pid as i32, libc::SIGKILL);
+    }
+    let _ = runtime_child.kill();
+    let _ = runtime_child.wait();
+}
+
+#[test]
+fn c11_missing_or_mismatched_attribution_refused_and_owner_trust_bridge_rules() {
+    let mut f = fixture();
+    let mut cfg = f.configuration.control.clone();
+    cfg.approval = Some(crate::approval::ApprovalPolicy {
+        approvers: vec![crate::approval::ApproverSelector::Agent {
+            principal: "dispatcher@node".into(),
+        }],
+        notify: vec![],
+    });
+    assert_eq!(
+        cfg.validate_with_bridge(false).unwrap_err(),
+        ErrorCode::InvalidConfiguration
+    );
+    cfg.validate_with_bridge(true).unwrap();
+
+    // open_owner_trust without bridge refuses agent approver config.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let no_bridge = ControlService::open_owner_trust(
+        &dir.path().join("no-bridge.db"),
+        xmsg::client::current_uid(),
+        cfg.clone(),
+        crate::auth::ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+    );
+    assert_eq!(no_bridge.err(), Some(ErrorCode::InvalidConfiguration));
+
+    // open_owner_trust_with_bridge accepts agent approver config, and still requires
+    // verified attribution on Approve (bridge-down / no peer pid -> AttestationUnavailable,
+    // wrong binding -> AttestationBinding).
+    let bridge_service = ControlService::open_owner_trust_with_bridge(
+        &dir.path().join("with-bridge.db"),
+        xmsg::client::current_uid(),
+        cfg.clone(),
+        crate::auth::ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+        crate::auth::daemon::DaemonAttributionConfig {
+            query_socket: dir.path().join("missing-attribution.sock"),
+            lifecycle_socket: dir.path().join("lifecycle.sock"),
+            expected_uid: xmsg::client::current_uid(),
+        },
+    )
+    .unwrap();
+    let (_client_stream, server_stream) = std::os::unix::net::UnixStream::pair().unwrap();
+    let call = pending_decision(&mut f);
+    assert_eq!(
+        bridge_service
+            .lifecycle_from_stream(
+                &server_stream,
+                crate::control::LifecycleCall {
+                    request: call.request.clone(),
+                    caller_context: None,
+                },
+            )
+            .unwrap_err(),
+        ErrorCode::AttestationUnavailable
+    );
+    let mut attested_service = ControlService::open_with_daemon_attribution(
+        &dir.path().join("attested.db"),
+        xmsg::client::current_uid(),
+        cfg,
+        crate::auth::ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+        crate::auth::daemon::DaemonAttributionConfig {
+            query_socket: dir.path().join("missing-attribution.sock"),
+            lifecycle_socket: dir.path().join("lifecycle.sock"),
+            expected_uid: xmsg::client::current_uid(),
+        },
+    )
+    .unwrap();
+    attested_service.set_attestor(Box::new(crate::auth::fake::FakeAttestor {
+        principal: "dispatcher@node".into(),
+        wrong_binding: true,
+    }));
+    assert_eq!(
+        attested_service
+            .lifecycle(peer(), call.request.clone(), 103)
+            .unwrap_err(),
+        ErrorCode::AttestationBinding
+    );
+
+    // Unattested Journal::admit on Approve returns AttestationUnavailable when agent door is open.
+    set_approvers(&f, &["dispatcher@node"]);
+    let unattested = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .admit(
+            "dispatcher@node",
+            &serde_json::to_string(&call.request).unwrap(),
+            &call.request,
+            103,
+        )
+        .unwrap();
+    assert_eq!(
+        unattested.receipt.authorization,
+        crate::protocol::Authorization::Denied {
+            code: "attestation_unavailable".into()
+        }
+    );
+    assert_eq!(native_state(&f, &call.confirmation.approval_id), "pending");
+
+    // F3: Under agent-only policy (human unlisted), the human door is closed.
+    assert_eq!(
+        f.service
+            .native_human(peer(), HUMAN, call.clone())
+            .unwrap_err(),
+        ErrorCode::HumanRequired
+    );
+
+    // When human is listed alongside agent, human door works even when agent attribution failed.
+    set_approvers_with_human(&f, &["dispatcher@node"], true);
+    f.service.native_human(peer(), HUMAN, call.clone()).unwrap();
+    assert_eq!(
+        native_state(&f, &call.confirmation.approval_id),
+        "decision_recorded"
+    );
+}
+
+#[test]
+fn c12_point_of_effect_recheck_refuses_revoked_reregistered_or_stale_agent_decision() {
+    // Subcase A: re-registered caller (registration_digest changed) invalidates queued decision.
+    let mut f = fixture();
+    enroll_caller(&f, "dispatcher@node");
+    set_approvers(&f, &["dispatcher@node"]);
+    let call = pending_decision(&mut f);
+    let identity = binding(&f.service.journal.lock().unwrap().db, "session-1", 1)
+        .unwrap()
+        .identity;
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .set_bus_address(&identity, Some("teammate@node"))
+        .unwrap();
+    let dispatcher_v1 = crate::auth::TrustedPrincipal::fixture_attested(
+        "dispatcher@node",
+        &hex::encode(Sha256::digest(b"dispatcher@node")),
+        &"a".repeat(32),
+    );
+    let ok = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .admit_attested(
+            &dispatcher_v1,
+            &serde_json::to_string(&call.request).unwrap(),
+            &call.request,
+            103,
+        )
+        .unwrap();
+    assert!(matches!(
+        ok.receipt.authorization,
+        crate::protocol::Authorization::Allowed { .. }
+    ));
+    assert_eq!(
+        native_state(&f, &call.confirmation.approval_id),
+        "decision_recorded"
+    );
+
+    // Caller re-registers with a new registration_digest and touches the bus.
+    let dispatcher_v2 = crate::auth::TrustedPrincipal::fixture_attested(
+        "dispatcher@node",
+        &"2".repeat(64),
+        &"a".repeat(32),
+    );
+    let ping = ControlRequest {
+        version: 1,
+        request_id: "rereg-status".into(),
+        target: Some(Target::Execution {
+            session_id: "session-1".into(),
+            generation: 1,
+        }),
+        action: Action::Status(crate::protocol::ReadArgs {
+            max_events: 10,
+            max_text_bytes: 1024,
+        }),
+        deadline: None,
+    };
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .admit_attested(
+            &dispatcher_v2,
+            &serde_json::to_string(&ping).unwrap(),
+            &ping,
+            103,
+        )
+        .unwrap();
+
+    let (sent, wire) = respond(&mut f, &call.confirmation.approval_id, EPOCH, 104);
+    assert_eq!(sent.unwrap_err(), ErrorCode::GrantDenied);
+    assert!(wire.is_empty());
+    assert_eq!(native_state(&f, &call.confirmation.approval_id), "pending");
+    let refused_decision: String = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT decision FROM decisions WHERE approval_id=?1",
+            [&call.confirmation.approval_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(refused_decision, "\"refused\"");
+    let consumed: bool = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT consumed FROM approvals WHERE id=?1",
+            [&call.confirmation.approval_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!consumed);
+    assert!(audit_events(&f)
+        .iter()
+        .any(|e| e == "native_decision_refused: grant_denied"));
+
+    // Subcase B: expiry between admission and response refuses at point of effect.
+    let mut approve_v3 = call.request.clone();
+    approve_v3.request_id = "approve-v3".into();
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .admit_attested(
+            &dispatcher_v1,
+            &serde_json::to_string(&approve_v3).unwrap(),
+            &approve_v3,
+            103,
+        )
+        .unwrap();
+    let (sent3, wire3) = respond(&mut f, &call.confirmation.approval_id, EPOCH, 999);
+    assert_eq!(sent3.unwrap_err(), ErrorCode::GrantDenied);
+    assert!(wire3.is_empty());
+    assert_eq!(native_state(&f, &call.confirmation.approval_id), "pending");
+    let refused_decision3: String = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT decision FROM decisions WHERE approval_id=?1",
+            [&call.confirmation.approval_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(refused_decision3, "\"refused\"");
+    assert!(audit_events(&f)
+        .iter()
+        .any(|e| e == "native_decision_refused: grant_denied"));
+
+    // Subcase C: real AdminCommand::RevokeCallerQualification refuses queued agent decision at point of effect.
+    let mut approve_v2 = call.request.clone();
+    approve_v2.request_id = "approve-v2".into();
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .admit_attested(
+            &dispatcher_v1,
+            &serde_json::to_string(&approve_v2).unwrap(),
+            &approve_v2,
+            103,
+        )
+        .unwrap();
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .admin(
+            crate::control::AdminCommand::RevokeCallerQualification {
+                request_id: "revoke-dispatcher".into(),
+                expected_revision: 1,
+                record_id: "fixture-dispatcher@node".into(),
+                record_revision: 1,
+            },
+            104,
+        )
+        .unwrap();
+    let (sent2, wire2) = respond(&mut f, &call.confirmation.approval_id, EPOCH, 104);
+    assert_eq!(sent2.unwrap_err(), ErrorCode::GrantDenied);
+    assert!(wire2.is_empty());
+    assert_eq!(native_state(&f, &call.confirmation.approval_id), "pending");
+    let refused_decision2: String = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT decision FROM decisions WHERE approval_id=?1",
+            [&call.confirmation.approval_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(refused_decision2, "\"refused\"");
 }
