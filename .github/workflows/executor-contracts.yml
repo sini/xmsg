@@ -52,6 +52,7 @@ jobs:
           run_captured .artifacts/executor/tests cargo +1.88 test --manifest-path "$manifest" --locked -- --test-threads=1
           platform=linux
           if [[ "$RUNNER_OS" == macOS ]]; then platform=darwin; fi
+          python3 extensions/executor/scripts/control_faults.py --validate-manifests
           python3 extensions/executor/scripts/census.py --self-test
           python3 extensions/executor/scripts/census.py --inventory extensions/executor/fixtures/test-inventory.json --listing .artifacts/executor/list.log --results .artifacts/executor/tests.log --platform "$platform" --output .artifacts/executor/census.json
           cargo +1.88 clippy --manifest-path "$manifest" --all-targets --locked -- -D warnings
@@ -115,6 +116,7 @@ jobs:
           assert not any(key.startswith(('GITHUB', 'ACTIONS')) or 'TOKEN' in key or key.endswith('API_KEY') for key in os.environ)
           manifest = root / 'extensions/executor/fixtures/runtime-mutants.json'
           runner = root / 'extensions/executor/scripts/control_faults.py'
+          subprocess.run([sys.executable, str(runner), '--validate-manifests'], check=True)
           cases = json.loads(manifest.read_bytes())
           identifiers = [case['id'] for case in cases]
           assert len(identifiers) == len(set(identifiers)) and len(identifiers) >= 6

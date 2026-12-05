@@ -282,9 +282,50 @@ def artifact(output, target, require_fresh=True):
     return binary, item.get('fresh')
 
 
+def validate_manifests(root, manifest_paths):
+    if not manifest_paths:
+        manifest_paths = sorted((root / 'extensions/executor/fixtures').glob('*-mutants.json'))
+    errors = []
+    total = 0
+    for manifest in manifest_paths:
+        cases = json.loads(Path(manifest).read_text())
+        identifiers = [case['id'] for case in cases]
+        if len(identifiers) != len(set(identifiers)):
+            errors.append(f'{manifest}: duplicate case id')
+        for case in cases:
+            total += 1
+            source_path = root / case['file']
+            if not source_path.is_file():
+                errors.append(f"{manifest}: {case['id']}: missing file {case['file']}")
+                continue
+            source_text = source_path.read_text()
+            needle_count = source_text.count(case['needle'])
+            if needle_count != 1:
+                errors.append(f"{manifest}: {case['id']}: needle count={needle_count} (expected 1) in {case['file']}")
+            if case['replacement'] == case['needle']:
+                errors.append(f"{manifest}: {case['id']}: no-op replacement")
+            test_file = root / case.get('test_file', 'extensions/executor/src/control_tests.rs')
+            if not test_file.is_file():
+                errors.append(f"{manifest}: {case['id']}: missing test_file {test_file}")
+                continue
+            fn_anchor = f"fn {case['test']}() {{"
+            fn_count = test_file.read_text().count(fn_anchor)
+            if fn_count != 1:
+                errors.append(f"{manifest}: {case['id']}: test anchor count={fn_count} (expected 1) in {test_file}")
+    if errors:
+        raise RuntimeError('manifest needle validation failed:\n' + '\n'.join(errors))
+    return {'manifests': len(manifest_paths), 'cases': total}
+
+
 def main():
     if sys.argv[1:] == ['--self-test']:
         print(json.dumps(self_controls(), sort_keys=True))
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == '--validate-manifests':
+        crate = Path(__file__).resolve().parent.parent
+        root = crate.parent.parent
+        paths = [Path(p) for p in sys.argv[2:]]
+        print(json.dumps(validate_manifests(root, paths), sort_keys=True))
         return
     parser = argparse.ArgumentParser()
     parser.add_argument('--manifest', type=Path, required=True)
