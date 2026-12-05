@@ -506,6 +506,7 @@ export interface ExecutorView {
   sessions: ExecutorSessionRow[];
   templates: ExecutorTemplateRow[];
   commands?: ExecutorVerb[];
+  allow_unsafe_launch?: boolean;
 }
 
 export type PreparedCommand = {
@@ -899,7 +900,7 @@ function decodeExecutorView(raw: unknown): ExecutorView {
   const o = asObject(
     raw,
     "executor",
-    new Set(["node", "delivery", "observed_at", "available", "truncated", "sessions", "templates", "commands"]),
+    new Set(["node", "delivery", "observed_at", "available", "truncated", "sessions", "templates", "commands", "allow_unsafe_launch"]),
   );
   const availObj = asObject(o.available, "executor.available", new Set(["state", "code"]));
   const availState = asString(availObj.state, "executor.available.state");
@@ -1016,6 +1017,7 @@ function decodeExecutorView(raw: unknown): ExecutorView {
     truncated: asBool(o.truncated, "executor.truncated"),
     sessions,
     templates,
+    allow_unsafe_launch: o.allow_unsafe_launch === undefined ? undefined : asBool(o.allow_unsafe_launch, "executor.allow_unsafe_launch"),
     commands: o.commands === undefined ? undefined : asArray(o.commands, "executor.commands").map(
       (verb) => asEnum<ExecutorVerb>(verb, EXECUTOR_VERBS, "executor.commands[]"),
     ),

@@ -157,6 +157,10 @@
       {
         "tests": 4,
         "desc": "online state-only backup and verify tests"
+      },
+      {
+        "tests": 1,
+        "desc": "Mission Control unsafe template launch grant test"
       }
     ]
   },

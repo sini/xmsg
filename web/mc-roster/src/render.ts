@@ -1399,6 +1399,8 @@ export class RosterRenderer {
     const harnessNames = new Map([
       ["codex", "Codex"], ["claude", "Claude"], ["agy", "Antigravity"],
     ]);
+    const blocked = (item: ExecutorView["templates"][number]) =>
+      item.profile_mode === "unsafe" && view.allow_unsafe_launch !== true;
     const groups = new Map<string, HTMLOptGroupElement>();
     const mode = (profile: string) => {
       if (profile === "unsafe") return "Full access";
@@ -1417,10 +1419,11 @@ export class RosterRenderer {
       const option = el("option", undefined,
         `${item.team_id} · ${harness} · ${mode(item.profile_mode)} · ${item.backend ?? "headless"} · ${item.model.provider}/${item.model.name} · ${item.repo_identity}`);
       option.value = item.team_id;
+      option.disabled = blocked(item);
       group.appendChild(option);
     }
     const selectedTemplate = () => view.templates.find((item) => item.team_id === template.value);
-    template.value = view.templates.some((item) => item.team_id === cb.launchDraft.team)
+    template.value = view.templates.some((item) => item.team_id === cb.launchDraft.team && !blocked(item))
       ? cb.launchDraft.team
       : view.templates.find((item) => mode(item.profile_mode) === "Prompting")?.team_id ?? "";
 
@@ -1431,7 +1434,7 @@ export class RosterRenderer {
     const updateWarning = () => {
       warning.textContent = selectedTemplate()?.profile_mode === "unsafe"
         ? "Full access runs without approval prompts."
-        : "";
+        : view.templates.some(blocked) ? "Full-access templates require the launch_unsafe permission." : "";
     };
     updateWarning();
     template.addEventListener("input", updateWarning);
@@ -1464,7 +1467,7 @@ export class RosterRenderer {
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       const selected = selectedTemplate();
-      if (!selected || !form.reportValidity()) return;
+      if (!selected || blocked(selected) || !form.reportValidity()) return;
       cb.onPrepare({
         verb: "dispatch",
         target: { node: view.node, selector: { kind: "team", team_id: selected.team_id } },

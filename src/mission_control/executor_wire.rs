@@ -232,6 +232,8 @@ pub(crate) struct ExecutorView {
     pub templates: Vec<TemplateSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) allow_unsafe_launch: bool,
 }
 
 impl ExecutorView {
@@ -252,6 +254,7 @@ impl ExecutorView {
             sessions: Vec::new(),
             templates: Vec::new(),
             commands: Vec::new(),
+            allow_unsafe_launch: false,
         }
     }
 }
@@ -463,6 +466,10 @@ pub(crate) struct TemplateSummary {
 }
 
 impl TemplateSummary {
+    pub(super) fn is_unsafe(&self) -> bool {
+        self.profile_mode == "unsafe"
+    }
+
     pub(super) fn command_identity_present(&self) -> bool {
         self.template_identity.as_ref().is_some_and(|identity| {
             identity.len() == 64
@@ -754,6 +761,7 @@ impl ExecutorPoller {
                         sessions: self.last_sessions.clone(),
                         templates: self.last_templates.clone(),
                         commands: Vec::new(),
+                        allow_unsafe_launch: false,
                     }
                 } else {
                     self.unavailable(ExecutorAvailability::Unreachable, now_ms)
@@ -790,6 +798,7 @@ impl ExecutorPoller {
             sessions: self.last_sessions.clone(),
             templates: self.last_templates.clone(),
             commands: Vec::new(),
+            allow_unsafe_launch: false,
         }
     }
 

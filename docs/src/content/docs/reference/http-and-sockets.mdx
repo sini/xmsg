@@ -756,7 +756,8 @@ when command effects are enabled. Grant entries may also use a tier-1 `subject`
 selector (`{ "iss": "...", "sub": "..." }`, matching both `iss` and `sub`
 exactly) or an explicit `permissions` array. Enforced permissions are
 `observe`, `observe_full`, `send` (bus messaging), `operate` (executor
-lifecycle commands), `approve` (decisions through the executor approval channel),
+lifecycle commands), `launch_unsafe` (allows full-access templates with
+`operate` and matching scope), `approve` (decisions through the executor approval channel),
 `device`, and `admin` (token minting bounded by the
 minter's own `scope` and `permissions`); other parsed permission names are
 reserved for planned surfaces. Machine tokens may carry explicit `permissions`

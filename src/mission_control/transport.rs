@@ -69,6 +69,10 @@ pub(super) fn grants(record: &Record) -> &[Scope] {
 }
 
 pub(super) fn project_executor_view(issuer: &Issuer, record: &Record, view: &mut ExecutorView) {
+    view.allow_unsafe_launch = issuer
+        .commands
+        .executor_command_allowed(record, "dispatch", &view.node)
+        && super::command::Commands::unsafe_launch_entitled(record, &view.node);
     let show_attach = record.class == super::authority::Class::Browser
         && matches!(record.grants, Grants::Owner)
         && matches!(

@@ -1300,11 +1300,25 @@ def main():
                         expect(group.locator(f"option[value='{harness}-tmux-full']")).to_contain_text(f"{label} · Full access · tmux")
                         expect(group.get_by_text(f"{label} · Prompting · tmux", exact=False)).to_have_count(1)
                     expect(picker.locator("option[value='headless-team']")).to_contain_text("Codex · Prompting · headless")
+                    full_option = picker.locator("option[value='agy-tmux-full']")
+                    expect(full_option).to_have_js_property("disabled", True)
+                    expect(form.get_by_text("Full-access templates require the launch_unsafe permission.")).to_be_visible()
+                    expect(picker.locator("option[value='<b>team</b>']")).to_have_js_property("disabled", False)
+                    ws_send_text(
+                        state.ws_conns[-1],
+                        json.dumps({
+                            "v": 1, "type": "event", "sub": "n2", "seq": 1, "cursor": "launch_unsafe_c1",
+                            "at": 1795000001000,
+                            "delta": {"kind": "executor_changed", **state.executor_view, "allow_unsafe_launch": True},
+                        }),
+                    )
+                    expect(full_option).to_have_js_property("disabled", False)
+                    expect(form.get_by_text("Full-access templates require the launch_unsafe permission.")).to_have_count(0)
                     picker.select_option("agy-tmux-full")
                     expect(warning).to_be_visible()
                     picker.select_option("<b>team</b>")
                     expect(warning).to_have_count(0)
-                    print("Launch picker groups harnesses, defaults to prompting and warns on full access PASS")
+                    print("Launch picker groups harnesses, defaults to prompting and enforces full-access eligibility PASS")
                     form.get_by_label("Base revision (optional)").fill("d" * 40)
                     form.get_by_label("Brief").fill("<script>hostile brief</script>\u202e full\nnext line")
                     frame_start = len(state.client_frames)
@@ -1356,7 +1370,7 @@ def main():
                     ws_send_text(
                         state.ws_conns[-1],
                         json.dumps({
-                            "v": 1, "type": "event", "sub": "n2", "seq": 1, "cursor": "commands_c2",
+                            "v": 1, "type": "event", "sub": "n2", "seq": 2, "cursor": "commands_c2",
                             "at": 1795000005000,
                             "delta": {"kind": "executor_changed", **state.executor_view, "commands": ["stop"]},
                         }),

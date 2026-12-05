@@ -668,6 +668,7 @@ export const FEATURES: Record<string, FeatureEntry> = {
 			{ path: 'src/mission_control/command.rs', anchor: 'fn spawn_executor_submission(' },
 			{ path: 'src/mission_control/executor_wire.rs', anchor: 'struct LocalExecutorSubmitter' },
 			{ path: 'web/mc-roster/src/render.ts', anchor: 'Full access runs without approval prompts.' },
+			{ path: 'src/mission_control/command.rs', anchor: 'launch_unsafe_required' },
 		],
 	},
 };

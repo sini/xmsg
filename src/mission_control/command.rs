@@ -430,6 +430,13 @@ impl Commands {
             && record.grants.allows_executor_node(node)
     }
 
+    pub(super) fn unsafe_launch_entitled(record: &Record, node: &str) -> bool {
+        Self::executor_command_entitled(record, node)
+            && record
+                .grants
+                .has_permission(super::authority::Permission::LaunchUnsafe)
+    }
+
     pub(super) fn executor_command_allowed(&self, record: &Record, verb: &str, node: &str) -> bool {
         Self::executor_command_entitled(record, node)
             && self.executor.as_ref().is_some_and(|config| {
@@ -748,7 +755,15 @@ impl Issuer {
             | PreparedRequest::Dispatch(send)
             | PreparedRequest::Stop(send) => {
                 let target = &send.target;
-                if send.executor.is_some() {
+                if let Some(executor) = &send.executor {
+                    if executor
+                        .template
+                        .as_ref()
+                        .is_some_and(|template| template.is_unsafe())
+                        && !Commands::unsafe_launch_entitled(&record, &target.node)
+                    {
+                        return Err(Refusal::NOT_FOUND);
+                    }
                     return if self.commands.executor_command_allowed(
                         &record,
                         request.verb_str(),
@@ -1037,6 +1052,26 @@ impl Issuer {
                     }
                     PreparedRequest::Dispatch(mut send) => {
                         match self.commands.bind_executor(&mut send, "dispatch") {
+                            Ok(_)
+                                if send
+                                    .executor
+                                    .as_ref()
+                                    .and_then(|executor| executor.template.as_ref())
+                                    .is_some_and(|template| template.is_unsafe())
+                                    && !Commands::unsafe_launch_entitled(
+                                        &record,
+                                        &send.target.node,
+                                    ) =>
+                            {
+                                return refused(
+                                    &self.commands,
+                                    id,
+                                    &request_id,
+                                    "launch_unsafe_required",
+                                    at,
+                                    Some(StoredCommandRequest::Dispatch(send)),
+                                );
+                            }
                             Ok(presentation) => {
                                 (StoredCommandRequest::Dispatch(send), presentation)
                             }
@@ -2117,6 +2152,182 @@ pub(super) mod tests {
                 "template_identity":"b".repeat(64),"policy_revision":"1","profile_id":"safe"
             }]
         })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn launch_unsafe_requires_explicit_permission_and_an_allowed_node() {
+        use super::super::authority::{GrantPreset, Permission};
+
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut issuer, _) = super::super::tests::transport_fixture(&oidc, &dir).await;
+        let (owner, native, delegated) =
+            super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let node_scope = vec![Scope::Node {
+            node: "fixture.node".into(),
+        }];
+        let machine = issuer
+            .authority
+            .mint_machine_with_permissions(
+                &owner.record.principal,
+                "unsafe-probe",
+                node_scope.clone(),
+                None,
+                3,
+                Some(vec![Permission::Operate, Permission::LaunchUnsafe]),
+            )
+            .unwrap();
+        Arc::get_mut(&mut issuer).unwrap().commands = Commands::configured(Some(ExecutorConfig {
+            lifecycle_socket: dir.path().join("missing.sock"),
+            node: "fixture.node".into(),
+            observe: true,
+            commands: vec!["dispatch".into()],
+            poll_ms: 5_000,
+            approval_socket: None,
+            approval_credential_file: None,
+        }));
+        let mut view = attested_view();
+        view.templates[0].profile_mode = "unsafe".into();
+        let fixture = Arc::new(ExactCommandAuthorityFixture::default());
+        Arc::get_mut(&mut issuer).unwrap().commands.fixture = Some(fixture.clone());
+        issuer.observe_executor(&mut view);
+        for (id, record, carrier) in [
+            (90, &owner.record, "ws"),
+            (91, &native.record, "http"),
+            (92, &machine.record, "http"),
+        ] {
+            let mut projected = view.clone();
+            super::super::transport::project_executor_view(&issuer, record, &mut projected);
+            assert!(projected.allow_unsafe_launch);
+            assert_eq!(
+                prepare(&issuer, record, carrier, executor_dispatch(id, now_ms()))
+                    .unwrap()
+                    .body["type"],
+                "prepared"
+            );
+        }
+        let denied = prepare(
+            &issuer,
+            &delegated.record,
+            "http",
+            executor_dispatch(93, now_ms()),
+        );
+        assert!(matches!(denied, Err(Refusal::NOT_FOUND)));
+        let mut viewer = owner.record.clone();
+        viewer.class = super::super::authority::Class::Viewer;
+        issuer
+            .authority
+            .edit_fixture_record(&viewer.record_id, |record| {
+                *record = viewer.clone();
+            });
+        let denied = prepare(&issuer, &viewer, "ws", executor_dispatch(94, now_ms()));
+        assert!(denied.is_err());
+
+        let set_grant = |preset, permissions, scope| {
+            let grants = Grants::Granted {
+                preset,
+                permissions,
+                scope,
+                grant_name: "fixture".into(),
+            };
+            issuer
+                .authority
+                .edit_fixture_record(&owner.record.record_id, |record| {
+                    record.class = owner.record.class;
+                    record.grants = grants.clone();
+                });
+            let mut record = owner.record.clone();
+            record.grants = grants;
+            record
+        };
+        for preset in [
+            GrantPreset::Owner,
+            GrantPreset::Operator,
+            GrantPreset::Approver,
+            GrantPreset::Viewer,
+        ] {
+            assert_eq!(
+                preset.permissions().contains(&Permission::LaunchUnsafe),
+                preset == GrantPreset::Owner
+            );
+        }
+        let operator = set_grant(
+            Some(GrantPreset::Operator),
+            GrantPreset::Operator.permissions(),
+            node_scope.clone(),
+        );
+        let mut projected = view.clone();
+        super::super::transport::project_executor_view(&issuer, &operator, &mut projected);
+        assert!(!projected.allow_unsafe_launch);
+        let denied = prepare(&issuer, &operator, "ws", executor_dispatch(95, now_ms())).unwrap();
+        assert_eq!(denied.body["code"], "launch_unsafe_required");
+        let state = issuer.authority.locked().unwrap();
+        assert_eq!(state.conn.query_row(
+            "SELECT outcome FROM audit WHERE action='command_prepare' AND request_id=?1 AND verb='dispatch'",
+            [format!("{:032x}", 95)], |row| row.get::<_, String>(0),
+        ).unwrap(), "refused");
+        drop(state);
+
+        let explicit = vec![Permission::Operate, Permission::LaunchUnsafe];
+        let outside = set_grant(
+            None,
+            explicit.clone(),
+            vec![Scope::Node {
+                node: "elsewhere".into(),
+            }],
+        );
+        assert!(matches!(
+            prepare(&issuer, &outside, "ws", executor_dispatch(96, now_ms())),
+            Err(Refusal::NOT_FOUND)
+        ));
+        let alone = set_grant(None, vec![Permission::LaunchUnsafe], node_scope.clone());
+        assert!(matches!(
+            prepare(&issuer, &alone, "ws", executor_dispatch(97, now_ms())),
+            Err(Refusal::NOT_FOUND)
+        ));
+        let allowed = set_grant(None, explicit, node_scope.clone());
+        let prepared = prepare(&issuer, &allowed, "ws", executor_dispatch(98, now_ms())).unwrap();
+        assert_eq!(prepared.body["type"], "prepared");
+
+        let lost = set_grant(None, vec![Permission::Operate], node_scope.clone());
+        assert!(matches!(
+            commit(&issuer, &lost, "ws", &prepared),
+            Err(Refusal::NOT_FOUND)
+        ));
+        assert!(store::reservation(
+            &issuer.authority.locked().unwrap().conn,
+            &lost.principal,
+            prepared.body["request_id"].as_str().unwrap()
+        )
+        .unwrap()
+        .is_none());
+        let allowed = set_grant(
+            None,
+            vec![Permission::Operate, Permission::LaunchUnsafe],
+            node_scope.clone(),
+        );
+        let prepared = prepare(&issuer, &allowed, "ws", executor_dispatch(100, now_ms())).unwrap();
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        *fixture.before_submit.lock().unwrap() = Some((entered.clone(), release.clone()));
+        let commit_issuer = issuer.clone();
+        let pending =
+            tokio::task::spawn_blocking(move || commit(&commit_issuer, &allowed, "ws", &prepared));
+        entered.wait();
+        set_grant(None, vec![Permission::Operate], node_scope);
+        release.wait();
+        let receipt = pending.await.unwrap().unwrap();
+        assert_eq!(receipt.body["outcome"], "refused");
+        assert_eq!(receipt.body["code"], "denied");
+        assert!(receipt.body.get("executor").is_none());
+
+        issuer.observe_executor(&mut attested_view());
+        assert_eq!(
+            prepare(&issuer, &lost, "ws", executor_dispatch(99, now_ms()))
+                .unwrap()
+                .body["type"],
+            "prepared"
+        );
     }
 
     #[tokio::test]

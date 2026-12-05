@@ -21,6 +21,7 @@ pub(crate) enum Permission {
     TerminalView,
     TerminalInput,
     Dispatch,
+    LaunchUnsafe,
     Send,
     Operate,
     Steer,
@@ -45,6 +46,7 @@ impl Permission {
         Self::TerminalView,
         Self::TerminalInput,
         Self::Dispatch,
+        Self::LaunchUnsafe,
         Self::Send,
         Self::Operate,
         Self::Steer,
@@ -63,6 +65,7 @@ impl Permission {
                 | Self::TerminalView
                 | Self::TerminalInput
                 | Self::Dispatch
+                | Self::LaunchUnsafe
                 | Self::Send
                 | Self::Operate
                 | Self::Steer
@@ -99,7 +102,12 @@ impl GrantPreset {
             Self::Operator => Permission::OWNER_PERMISSIONS
                 .iter()
                 .copied()
-                .filter(|p| !matches!(p, Permission::Admin | Permission::Approve))
+                .filter(|p| {
+                    !matches!(
+                        p,
+                        Permission::Admin | Permission::Approve | Permission::LaunchUnsafe
+                    )
+                })
                 .collect(),
             Self::Viewer => vec![Permission::Observe],
             Self::Approver => vec![
