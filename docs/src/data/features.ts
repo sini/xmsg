@@ -23,6 +23,13 @@ export interface SiblingAllowlistEntry {
 }
 
 export const FEATURES: Record<string, FeatureEntry> = {
+	'service.hello-capabilities': {
+		id: 'service.hello-capabilities',
+		title: 'Registered service capability advertisement',
+		owner: 'sini',
+		evidence: [{ path: 'src/client/mod.rs', anchor: 'pub fn supports_capability' }],
+		plannedSince: '2026-12-05',
+	},
 	'teams.graceful-stop': {
 		id: 'teams.graceful-stop',
 		title: 'Graceful executor session close',

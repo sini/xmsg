@@ -6,6 +6,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use xmsg::client::{
     validate_service_name, ClientError, ClientOptions, ListQuery, RegisteredService,
+    CAP_STRICT_ATTACHMENTS, CAP_STRICT_SERVICE_SEND,
 };
 
 fn fixture() -> (TempDir, ClientOptions, UnixListener, UnixListener) {
@@ -897,7 +898,9 @@ async fn registration_exposes_effective_limits_and_absent_baseline_fields() {
         assert_eq!(client.idempotency_ttl_secs(), None);
         assert_eq!(client.svc_queue_cap(), None);
         assert_eq!(client.max_body_bytes(), None);
+        assert!(!client.supports_capability(CAP_STRICT_SERVICE_SEND));
         let reg = client.registration().unwrap();
+        assert!(reg.capabilities.is_empty());
         assert_eq!(reg.reply_ttl_secs, None);
         assert_eq!(reg.idempotency_ttl_secs, None);
         assert_eq!(reg.svc_queue_cap, None);
@@ -953,7 +956,8 @@ async fn registration_exposes_effective_limits_and_absent_baseline_fields() {
                     "reply_ttl_secs": 3600,
                     "idempotency_ttl_secs": 1800,
                     "svc_queue_cap": 42,
-                    "max_body_bytes": 4096
+                    "max_body_bytes": 4096,
+                    "capabilities": ["strict_service_send", "strict_attachments", "future_feature"]
                 }),
             )
             .await;
@@ -969,6 +973,10 @@ async fn registration_exposes_effective_limits_and_absent_baseline_fields() {
         assert_eq!(reg.idempotency_ttl_secs, Some(1800));
         assert_eq!(reg.svc_queue_cap, Some(42));
         assert_eq!(reg.max_body_bytes, Some(4096));
+        assert!(client.supports_capability(CAP_STRICT_SERVICE_SEND));
+        assert!(client.supports_capability(CAP_STRICT_ATTACHMENTS));
+        assert!(client.supports_capability("future_feature"));
+        assert!(!client.supports_capability("unadvertised"));
         server.abort();
         let _ = server.await;
     }

@@ -39,7 +39,7 @@ stale or revoked generation, even while its runtime is still connected.
    ```
    `xmsg` checks the peer UID (`peer_uid == server_uid`) and the canonical executable path
    (`/proc/<pid>/exe` on Linux, `proc_pidpath` on macOS). Then it answers with the service
-   address, the node name and the effective server limits:
+   address, the node name, the effective server limits and its capabilities:
    ```json
    {
      "status": "ok",
@@ -48,9 +48,28 @@ stale or revoked generation, even while its runtime is still connected.
      "reply_ttl_secs": 604800,
      "idempotency_ttl_secs": 86400,
      "svc_queue_cap": 100,
-     "max_body_bytes": 65536
+     "max_body_bytes": 65536,
+     "capabilities": ["strict_service_send", "strict_attachments"]
    }
    ```
+   **Startup capability checks** <Status id="service.hello-capabilities" />
+
+   `strict_service_send` advertises support for exact service delivery. `strict_attachments`
+   advertises support for attachment references on that send path. These names describe the
+   local daemon. Delivery still depends on the destination, peer support and policy.
+
+   An older daemon may omit `capabilities`, which the Rust client reads as an empty list.
+   Older clients can ignore the new field. Check for the names your integration requires
+   and ignore unknown names.
+
+   ```rust
+   use xmsg::client::CAP_STRICT_SERVICE_SEND;
+
+   if !service.supports_capability(CAP_STRICT_SERVICE_SEND) {
+       return Err("local xmsg daemon lacks exact service delivery support".into());
+   }
+   ```
+
 2. **Long-poll (`poll`):**
    ```json
    { "action": "poll", "waitSecs": 30 }

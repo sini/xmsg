@@ -25,6 +25,12 @@ use tokio::net::UnixStream;
 use tokio::time::timeout;
 use wire::{AgentFrame, DeliveryFrame, ServiceResponse, SvcFrame, SvcRegisterRequest};
 
+/// The local daemon supports exact service delivery.
+pub const CAP_STRICT_SERVICE_SEND: &str = "strict_service_send";
+
+/// The local daemon accepts attachment references on exact service sends.
+pub const CAP_STRICT_ATTACHMENTS: &str = "strict_attachments";
+
 /// Returns the real process UID used by the daemon's same-user service checks.
 pub fn current_uid() -> u32 {
     unsafe { libc::getuid() }
@@ -320,6 +326,11 @@ impl RegisteredService {
 
     pub fn registration(&self) -> Option<&Registration> {
         self.connection.as_ref().map(|_| &self.registration)
+    }
+    /// Whether the local daemon advertised this capability during registration.
+    pub fn supports_capability(&self, name: &str) -> bool {
+        self.registration()
+            .is_some_and(|registration| registration.capabilities.iter().any(|item| item == name))
     }
     /// Non-consuming, point-in-time health of the registration transport.
     pub fn health(&self) -> Result<(), ClientError> {

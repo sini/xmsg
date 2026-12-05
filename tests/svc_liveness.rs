@@ -227,6 +227,22 @@ async fn live_portable_peer_is_registered() {
         result.is_ok() && frames.contains("\"status\":\"ok\""),
         "live portable positive control: {frames}"
     );
+    #[derive(serde::Deserialize)]
+    struct LegacyRegistration {
+        status: String,
+        address: String,
+        node: String,
+    }
+    let hello = frames.lines().next().unwrap();
+    let legacy: LegacyRegistration = serde_json::from_str(hello).unwrap();
+    assert_eq!(legacy.status, "ok");
+    assert_eq!(legacy.address, format!("worker@{}", legacy.node));
+    let current: serde_json::Value = serde_json::from_str(hello).unwrap();
+    let capabilities = current["capabilities"]
+        .as_array()
+        .expect("advertised capabilities");
+    assert!(capabilities.contains(&serde_json::json!("strict_service_send")));
+    assert!(capabilities.contains(&serde_json::json!("strict_attachments")));
 }
 
 async fn running_registration(

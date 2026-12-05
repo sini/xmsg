@@ -337,6 +337,9 @@ pub struct Registration {
     pub max_body_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_attachment_bytes: Option<usize>,
+    /// Local daemon capabilities. Empty when an older daemon omits the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

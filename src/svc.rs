@@ -690,6 +690,10 @@ async fn handle_svc_connection_captured<
         svc_queue_cap: Some(svc_queue_cap),
         max_body_bytes: Some(max_body_bytes),
         max_attachment_bytes: Some(state.max_attachment_bytes),
+        capabilities: vec![
+            crate::client::CAP_STRICT_SERVICE_SEND.to_owned(),
+            crate::client::CAP_STRICT_ATTACHMENTS.to_owned(),
+        ],
     })?;
     writer.write_all(format!("{ok_resp}\n").as_bytes()).await?;
 
