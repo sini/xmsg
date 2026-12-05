@@ -418,13 +418,24 @@ Absent, it is the default:
 
 - `approvers` is a closed list of exact-match selectors; there is no wildcard.
   `human` is the human door below: the human socket, the human credential and
-  a fresh per-request confirmation. It is the only selector accepted today.
-- `{ "kind": "agent", "principal": "<verified xmsg principal>" }` is planned:
+  a fresh per-request confirmation.
+- `{ "kind": "agent", "principal": "<verified xmsg principal>" }`:
   a named agent answering on the lifecycle door, admitted only with a verified
-  attribution from the [daemon caller-attribution bridge](#daemon-caller-attribution-bridge).
-  `check-config` and `serve` refuse it with `invalid_configuration` until that
-  door ships. `owner`, the principal every same-UID caller gets under
-  [owner trust](#owner-trust), is never accepted as an agent approver.
+  attribution from the [daemon caller-attribution bridge](#daemon-caller-attribution-bridge)
+  (`owner_trust: false`). `check-config` and `serve` refuse it with
+  `invalid_configuration` under `owner_trust: true`. `owner`, the principal
+  every same-UID caller gets under [owner trust](#owner-trust), is never
+  accepted as an agent approver. Removing `human` from `approvers` closes the
+  human door (`human_required`). Missing or unverified attribution is refused
+  (`attestation_unavailable`, or `attestation_binding` on binding mismatch).
+  The parked execution itself (`bus_addresses` or sub-address `addr/...`) and
+  callers inside its recorded runtime process group, session, or `/proc`
+  ancestry on Linux are refused (`grant_denied`, audited as `same_lineage`),
+  failing closed with `attestation_unavailable` when lineage cannot be
+  determined. At point of effect, the executor re-checks policy listing,
+  revocations by the admitting caller-qualification record id and revision,
+  `attestor_epoch`, and `registration_digest`, recording the refused decision
+  and resetting the ask to `pending` if the caller is no longer valid.
 - `{ "kind": "user", ... }`, another user's decision, is reserved and refused:
   there is no verified remote decision path.
 - `check-config` and `serve` also refuse an empty list, a duplicate selector,
@@ -440,9 +451,9 @@ Absent, it is the default:
 ### Who decided
 
 Each recorded decision stores its `decider`:
-`{"kind":"human","door":"human"}` for the human door. A future agent decision
-would record `{"kind":"agent","door":"lifecycle","principal":…,"attestor_epoch":…}`.
-Each kind has its own record shape. Decisions recorded before the
+`{"kind":"human","door":"human"}` for the human door, or
+`{"kind":"agent","door":"lifecycle","principal":…,"attestor_epoch":…}` for
+the agent door. Each kind has its own record shape. Decisions recorded before the
 field existed read as human, since the human door was the only one. Status
 shows the newest as [`last_decision`](#status-attention).
 

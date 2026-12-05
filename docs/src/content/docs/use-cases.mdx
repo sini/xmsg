@@ -239,6 +239,13 @@ executor wall-time/content-byte limits. Ordinary [`xmsg send`](/reference/cli-an
 remains messaging: “interrupt this teammate” in a message is content, not an
 interrupt operation.
 
+In a future qualified deployment (`owner_trust: false` with the daemon
+caller-attribution bridge active), configuring `control.approval.approvers`
+with `{ "kind": "agent", "principal": "<xmsg principal>" }` will allow a
+verified dispatcher to answer a teammate's parked permission requests on the
+lifecycle door, while the parked teammate itself, processes in its runtime
+ancestry, and unlisted callers remain denied.
+
 ## Poll for open attention items from a script
 
 <Status id="mission-control.http" />

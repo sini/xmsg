@@ -70,7 +70,7 @@ pub(crate) const MAX_NOTIFY: usize = 8;
 impl ApprovalPolicy {
     /// Why `check` refuses this policy, or `None`. Each named refusal is checked before the
     /// blanket refusal of agent selectors, so a test can tell them apart.
-    pub(crate) fn refusal(&self) -> Option<&'static str> {
+    pub(crate) fn refusal_with_bridge(&self, bridge_configured: bool) -> Option<&'static str> {
         if self.approvers.is_empty() {
             return Some("empty_approvers");
         }
@@ -88,7 +88,11 @@ impl ApprovalPolicy {
                 {
                     return Some("owner_is_never_an_agent_approver")
                 }
-                ApproverSelector::Agent { .. } => return Some("agent_approver_unavailable"),
+                ApproverSelector::Agent { .. } => {
+                    if !bridge_configured {
+                        return Some("agent_approver_unavailable");
+                    }
+                }
                 ApproverSelector::User { .. } => return Some("remote_user_unavailable"),
             }
         }
@@ -208,6 +212,78 @@ impl HumanCarrier {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentAuthorization {
+    pub approval_id: String,
+    pub operation_digest: String,
+    pub principal: String,
+    pub attestor_epoch: String,
+    pub registration_digest: String,
+    pub authorized_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_record_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_record_revision: Option<u64>,
+}
+
+impl AgentAuthorization {
+    pub(crate) fn validate(&self, request: &ControlRequest, now: i64) -> Result<(), ErrorCode> {
+        let Action::Approve(args) = &request.action else {
+            return Err(ErrorCode::HumanRequired);
+        };
+        if args.approval_id != self.approval_id
+            || args.operation_digest != self.operation_digest
+            || self.principal.is_empty()
+            || self.attestor_epoch.is_empty()
+            || self.registration_digest.is_empty()
+            || !now
+                .checked_sub(self.authorized_at)
+                .is_some_and(|age| (0..=30).contains(&age))
+        {
+            return Err(ErrorCode::GrantDenied);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AgentDecisionCall {
+    pub(crate) request: ControlRequest,
+    pub(crate) authorization: AgentAuthorization,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum StoredDecisionCall {
+    Human(HumanDecisionCall),
+    Agent(AgentDecisionCall),
+}
+
+impl StoredDecisionCall {
+    fn from_json(payload: &str) -> Result<Self, ErrorCode> {
+        let probe: serde_json::Value =
+            serde_json::from_str(payload).map_err(|_| ErrorCode::Storage)?;
+        if probe.get("confirmation").is_some() {
+            serde_json::from_str::<HumanDecisionCall>(payload)
+                .map(Self::Human)
+                .map_err(|_| ErrorCode::Storage)
+        } else if probe.get("authorization").is_some() {
+            serde_json::from_str::<AgentDecisionCall>(payload)
+                .map(Self::Agent)
+                .map_err(|_| ErrorCode::Storage)
+        } else {
+            Err(ErrorCode::Storage)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DecisionCallAuthority<'a> {
+    Human(Option<&'a HumanConfirmation>),
+    Agent(&'a AgentAuthorization),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum HumanQueryKind {
@@ -241,7 +317,8 @@ pub(crate) struct NativePending {
 pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS native_pending(approval_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,generation INTEGER NOT NULL,transport_epoch TEXT NOT NULL,turn_id TEXT NOT NULL,native_request_id TEXT NOT NULL,tool_call_id TEXT NOT NULL,record TEXT NOT NULL,state TEXT NOT NULL,UNIQUE(session_id,generation,transport_epoch,turn_id,native_request_id,tool_call_id));
       CREATE TABLE IF NOT EXISTS permission_refusals(session_id TEXT NOT NULL,generation INTEGER NOT NULL,count INTEGER NOT NULL,last TEXT NOT NULL,PRIMARY KEY(session_id,generation));
-      CREATE TABLE IF NOT EXISTS native_notices(approval_id TEXT NOT NULL,address TEXT NOT NULL,outcome TEXT NOT NULL,PRIMARY KEY(approval_id,address));").map_err(|_|ErrorCode::Storage)?;
+      CREATE TABLE IF NOT EXISTS native_notices(approval_id TEXT NOT NULL,address TEXT NOT NULL,outcome TEXT NOT NULL,PRIMARY KEY(approval_id,address));
+      CREATE TABLE IF NOT EXISTS verified_callers(principal TEXT PRIMARY KEY,attestor_epoch TEXT NOT NULL,registration_digest TEXT NOT NULL,updated_at INTEGER NOT NULL);").map_err(|_|ErrorCode::Storage)?;
     let has_decider: bool = db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('decisions') WHERE name='decider')",
@@ -381,10 +458,10 @@ pub(crate) enum DecisionPhase {
     Response,
 }
 
-pub(crate) fn prepare_confirmation(
+pub(crate) fn prepare_decision(
     tx: &Transaction<'_>,
     request: &ControlRequest,
-    confirmation: Option<&HumanConfirmation>,
+    authority: DecisionCallAuthority<'_>,
     clock: &dyn Fn() -> Result<i64, ErrorCode>,
     policy: Option<&crate::runtime_policy::RuntimePolicy>,
     phase: DecisionPhase,
@@ -402,15 +479,70 @@ pub(crate) fn prepare_confirmation(
         .optional()
         .map_err(|_| ErrorCode::Storage)?;
     let Some((raw, state)) = stored else {
-        return if confirmation.is_some() {
+        return if matches!(authority, DecisionCallAuthority::Human(Some(_))) {
             Err(ErrorCode::PendingMismatch)
         } else {
+            if let DecisionCallAuthority::Agent(auth) = authority {
+                auth.validate(request, now)?;
+            }
             Ok(false)
         };
     };
-    confirmation
-        .ok_or(ErrorCode::HumanRequired)?
-        .validate(request, now)?;
+    match authority {
+        DecisionCallAuthority::Human(confirmation) => {
+            confirmation
+                .ok_or(ErrorCode::HumanRequired)?
+                .validate(request, now)?;
+        }
+        DecisionCallAuthority::Agent(auth) => {
+            auth.validate(request, now)?;
+            let cfg = crate::journal::config(tx)?;
+            let listed = cfg
+                .approval
+                .as_ref()
+                .is_some_and(|p| {
+                    p.approvers.iter().any(|s| {
+                        matches!(s, ApproverSelector::Agent { principal } if principal == &auth.principal)
+                    })
+                });
+            if !listed {
+                return Err(ErrorCode::GrantDenied);
+            }
+            if policy.is_some() {
+                let (Some(rec_id), Some(rec_rev)) =
+                    (&auth.caller_record_id, auth.caller_record_revision)
+                else {
+                    return Err(ErrorCode::GrantDenied);
+                };
+                let rec_rev_i64 = i64::try_from(rec_rev).map_err(|_| ErrorCode::Storage)?;
+                let revoked: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM caller_revocations WHERE record_id=?1 AND record_revision=?2)",
+                        params![rec_id, rec_rev_i64],
+                        |r| r.get(0),
+                    )
+                    .map_err(|_| ErrorCode::Storage)?;
+                if revoked {
+                    return Err(ErrorCode::GrantDenied);
+                }
+            }
+            let current_caller: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT attestor_epoch,registration_digest FROM verified_callers WHERE principal=?1",
+                    [&auth.principal],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|_| ErrorCode::Storage)?;
+            if let Some((cur_epoch, cur_reg)) = current_caller {
+                if cur_epoch != auth.attestor_epoch || cur_reg != auth.registration_digest {
+                    return Err(ErrorCode::GrantDenied);
+                }
+            } else {
+                return Err(ErrorCode::AttestationUnavailable);
+            }
+        }
+    }
     let expected = match phase {
         DecisionPhase::Human => state == "pending",
         DecisionPhase::Response => {
@@ -605,8 +737,7 @@ impl crate::journal::Journal {
             }
             let pending: NativePending =
                 serde_json::from_str(&raw).map_err(|_| ErrorCode::Storage)?;
-            let call: HumanDecisionCall =
-                serde_json::from_str(&payload).map_err(|_| ErrorCode::Storage)?;
+            let stored_call = StoredDecisionCall::from_json(&payload)?;
             if pending.binding.transport_epoch != epoch {
                 return Err(ErrorCode::PendingMismatch);
             }
@@ -625,22 +756,68 @@ impl crate::journal::Journal {
             {
                 return Err(ErrorCode::PendingMismatch);
             }
-            prepare_confirmation(
-                &tx,
-                &call.request,
-                Some(&call.confirmation),
-                clock,
-                policy.as_deref(),
-                DecisionPhase::Response,
-            )?;
+            let recheck = match &stored_call {
+                StoredDecisionCall::Human(c) => prepare_decision(
+                    &tx,
+                    &c.request,
+                    DecisionCallAuthority::Human(Some(&c.confirmation)),
+                    clock,
+                    policy.as_deref(),
+                    DecisionPhase::Response,
+                ),
+                StoredDecisionCall::Agent(c) => prepare_decision(
+                    &tx,
+                    &c.request,
+                    DecisionCallAuthority::Agent(&c.authorization),
+                    clock,
+                    policy.as_deref(),
+                    DecisionPhase::Response,
+                ),
+            };
+            if let Err(err) = recheck {
+                if let StoredDecisionCall::Agent(c) = &stored_call {
+                    let now = clock().unwrap_or(0);
+                    let changed = tx
+                        .execute(
+                            "UPDATE native_pending SET state='pending' WHERE approval_id=?1 AND state='decision_recorded'",
+                            [approval_id],
+                        )
+                        .map_err(|_| ErrorCode::Storage)?;
+                    if changed == 1 {
+                        tx.execute("UPDATE approvals SET consumed=0 WHERE id=?1", [approval_id])
+                            .map_err(|_| ErrorCode::Storage)?;
+                        tx.execute(
+                            "UPDATE decisions SET decision='\"refused\"' WHERE approval_id=?1",
+                            [approval_id],
+                        )
+                        .map_err(|_| ErrorCode::Storage)?;
+                        tx.execute(
+                            "INSERT INTO audit(principal,request_id,event,at) VALUES(?1,?2,?3,?4)",
+                            params![
+                                c.authorization.principal,
+                                c.request.request_id,
+                                format!("native_decision_refused: {err}"),
+                                now
+                            ],
+                        )
+                        .map_err(|_| ErrorCode::Storage)?;
+                        tx.commit().map_err(|_| ErrorCode::Storage)?;
+                    }
+                }
+                return Err(err);
+            }
             let changed=tx.execute("UPDATE native_pending SET state='response_submitting' WHERE approval_id=?1 AND state='decision_recorded'",[approval_id]).map_err(|_|ErrorCode::Storage)?;
             if changed != 1 {
                 return Err(ErrorCode::AlreadyConsumed);
             }
             tx.commit().map_err(|_| ErrorCode::Storage)?;
-            (pending, call)
+            (pending, stored_call)
         };
-        let Action::Approve(args) = &call.request.action else {
+        let call_request = match &call {
+            StoredDecisionCall::Human(c) => &c.request,
+            StoredDecisionCall::Agent(c) => &c.request,
+        };
+        let Action::Approve(args) = &call_request.action else {
             return Err(ErrorCode::HumanRequired);
         };
         let choice =
@@ -678,14 +855,24 @@ impl crate::journal::Journal {
             if current != "response_submitting" {
                 return Err(ErrorCode::AlreadyConsumed);
             }
-            prepare_confirmation(
-                &tx,
-                &call.request,
-                Some(&call.confirmation),
-                clock,
-                policy.as_deref(),
-                DecisionPhase::Response,
-            )?;
+            match &call {
+                StoredDecisionCall::Human(c) => prepare_decision(
+                    &tx,
+                    &c.request,
+                    DecisionCallAuthority::Human(Some(&c.confirmation)),
+                    clock,
+                    policy.as_deref(),
+                    DecisionPhase::Response,
+                )?,
+                StoredDecisionCall::Agent(c) => prepare_decision(
+                    &tx,
+                    &c.request,
+                    DecisionCallAuthority::Agent(&c.authorization),
+                    clock,
+                    policy.as_deref(),
+                    DecisionPhase::Response,
+                )?,
+            };
             crate::framing::write_frame(writer, &frame).map_err(|_| ErrorCode::Storage)?;
             tx.execute("UPDATE native_pending SET state='response_submitted' WHERE approval_id=?1 AND state='response_submitting'",[approval_id]).map_err(|_|ErrorCode::Storage)?;
             tx.commit().map_err(|_| ErrorCode::Storage)

@@ -16,6 +16,12 @@ impl CallerAdmission {
     pub(crate) fn receipt(&self) -> serde_json::Value {
         self.reference.journal_receipt()
     }
+    pub(crate) fn record_id(&self) -> &str {
+        self.reference.id()
+    }
+    pub(crate) fn record_revision(&self) -> u64 {
+        self.reference.revision()
+    }
 }
 struct State {
     provider: CallerEligibility,

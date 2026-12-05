@@ -144,6 +144,39 @@ impl TrustedPrincipal {
         self.context_digest = None;
         self
     }
+    #[cfg(test)]
+    pub(crate) fn fixture_attested(id: &str, reg_digest: &str, epoch: &str) -> Self {
+        Self::fixture_attested_with_pid(id, reg_digest, epoch, 1)
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_attested_with_pid(
+        id: &str,
+        reg_digest: &str,
+        epoch: &str,
+        peer_pid: u32,
+    ) -> Self {
+        Self {
+            id: id.to_owned(),
+            binding: CallBinding {
+                peer: PeerWitness {
+                    uid: xmsg::client::current_uid(),
+                    pid: Some(peer_pid),
+                },
+                call_nonce: 1,
+                input_digest: "0".repeat(64),
+            },
+            authority_stamp: Some(Box::new(xmsg::client::caller_attribution::AuthorityStamp {
+                source: "claude".into(),
+                matched_pid: 44,
+                matched_start: "fixture-start".into(),
+                registration_digest: reg_digest.to_owned(),
+                root_generation: None,
+                child_generation: None,
+            })),
+            attestor_epoch: Some(epoch.to_owned()),
+            context_digest: Some("b".repeat(64)),
+        }
+    }
     pub(crate) fn id(&self) -> &str {
         &self.id
     }

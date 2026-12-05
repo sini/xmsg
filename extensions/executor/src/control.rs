@@ -115,12 +115,15 @@ pub struct OwnerConfig {
 }
 impl OwnerConfig {
     pub(crate) fn validate(&self) -> Result<(), ErrorCode> {
+        self.validate_with_bridge(false)
+    }
+    pub(crate) fn validate_with_bridge(&self, bridge_configured: bool) -> Result<(), ErrorCode> {
         if self.revision == 0
             || self.local_host.is_empty()
             || self
                 .approval
                 .as_ref()
-                .is_some_and(|a| a.refusal().is_some())
+                .is_some_and(|a| a.refusal_with_bridge(bridge_configured).is_some())
         {
             return Err(ErrorCode::InvalidConfiguration);
         }
@@ -361,9 +364,23 @@ impl ControlService {
         bridge: DaemonAttributionConfig,
     ) -> Result<Self, ErrorCode> {
         bridge.validate(uid)?;
-        let mut service = Self::open(path, uid, configuration, credentials)?;
-        service.bridge = Some(bridge);
-        Ok(service)
+        configuration.validate_with_bridge(true)?;
+        let database_path = crate::unix::private_parent(path, uid)?;
+        let mut epoch = [0u8; 16];
+        getrandom::fill(&mut epoch).map_err(|_| ErrorCode::Storage)?;
+        Ok(Self {
+            journal: Mutex::new(Journal::open(&database_path, &configuration)?),
+            uid,
+            credentials,
+            attestor: Box::new(auth::Unavailable),
+            next_call: AtomicU64::new(1),
+            bridge: Some(bridge),
+            owner_trust: false,
+            runtime_epoch: hex::encode(epoch),
+            clock: Box::new(SystemClock),
+            #[cfg(test)]
+            after_attestation: Mutex::new(None),
+        })
     }
     /// Attests every same-UID lifecycle caller as the owner; no daemon bridge is consulted.
     pub fn open_owner_trust(
@@ -373,6 +390,25 @@ impl ControlService {
         credentials: ProvisionedCredentials,
     ) -> Result<Self, ErrorCode> {
         let mut service = Self::open(path, uid, configuration, credentials)?;
+        service.attestor = Box::new(auth::OwnerUid);
+        service.owner_trust = true;
+        Ok(service)
+    }
+    #[cfg(test)]
+    pub(crate) fn set_attestor(&mut self, attestor: Box<dyn crate::auth::HostAttestor>) {
+        self.attestor = attestor;
+    }
+    #[cfg(test)]
+    pub(crate) fn open_owner_trust_with_bridge(
+        path: &Path,
+        uid: u32,
+        configuration: OwnerConfig,
+        credentials: ProvisionedCredentials,
+        bridge: DaemonAttributionConfig,
+    ) -> Result<Self, ErrorCode> {
+        bridge.validate(uid)?;
+        let mut service =
+            Self::open_with_daemon_attribution(path, uid, configuration, credentials, bridge)?;
         service.attestor = Box::new(auth::OwnerUid);
         service.owner_trust = true;
         Ok(service)
@@ -418,8 +454,10 @@ impl ControlService {
             input_digest: input.clone(),
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let principal = match bridge {
-            Some(bridge) => {
+        let needs_bridge =
+            !self.owner_trust || matches!(call.request.action, crate::protocol::Action::Approve(_));
+        let principal = match (bridge, needs_bridge) {
+            (Some(bridge), true) => {
                 let duplicate = xmsg::client::caller_attribution::with_fd_inheritance_gate(|| {
                     stream.try_clone()
                 })
@@ -433,7 +471,7 @@ impl ControlService {
                 )?;
                 auth::principal(&attestor, &binding, self.uid)?
             }
-            None => auth::principal(self.attestor.as_ref(), &binding, self.uid)?,
+            _ => auth::principal(self.attestor.as_ref(), &binding, self.uid)?,
         };
         #[cfg(test)]
         if let Some(barrier) = self
@@ -498,6 +536,16 @@ impl ControlService {
             Err(panic) => std::panic::resume_unwind(panic),
         }
     }
+    fn attest_lifecycle_principal(
+        &self,
+        binding: &CallBinding,
+        action: &crate::protocol::Action,
+    ) -> Result<auth::TrustedPrincipal, ErrorCode> {
+        if matches!(action, crate::protocol::Action::Approve(_)) && self.owner_trust {
+            return Err(ErrorCode::AttestationUnavailable);
+        }
+        auth::principal(self.attestor.as_ref(), binding, self.uid)
+    }
     pub(crate) fn lifecycle(
         &self,
         peer: PeerWitness,
@@ -511,7 +559,7 @@ impl ControlService {
             call_nonce: self.call_nonce()?,
             input_digest: input.clone(),
         };
-        let principal = auth::principal(self.attestor.as_ref(), &binding, self.uid)?;
+        let principal = self.attest_lifecycle_principal(&binding, &request.action)?;
         let mut journal = self.journal.lock().map_err(|_| ErrorCode::Storage)?;
         if let crate::protocol::Action::List(args) = &request.action {
             return journal.list_attested(principal.id(), &request.request_id, args, now);
