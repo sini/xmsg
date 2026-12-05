@@ -1248,11 +1248,10 @@ fn fixture_metadata_busy(journal: &Journal, deadline: Instant) -> Result<bool, S
         return Ok(false);
     }
     let trace = program.arguments.get(1).ok_or(SupervisorError::Protocol)?;
-    if !std::path::Path::new(trace)
-        .with_extension("writer-armed")
-        .exists()
-    {
-        return Ok(false);
+    match std::fs::remove_file(std::path::Path::new(trace).with_extension("writer-armed")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
     }
     let destination = program.arguments.get(4).ok_or(SupervisorError::Protocol)?;
     let mut stream = UnixStream::connect(destination)?;

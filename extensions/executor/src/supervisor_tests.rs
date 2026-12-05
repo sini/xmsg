@@ -1595,6 +1595,10 @@ fn real_acp_fixture(scenario: AcpScenario) {
         let mut notice = [0];
         observed.read_exact(&mut notice).unwrap();
         assert_eq!(notice, [b'B']);
+        assert!(
+            !trace.with_extension("writer-armed").exists(),
+            "busy notification left its fixture barrier armed"
+        );
         assert_eq!(
             acp_lease_state(&runtime.root, &started.identity),
             "held:WouldBlock"
