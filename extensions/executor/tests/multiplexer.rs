@@ -423,9 +423,13 @@ impl Fixture {
         panic!("{verb}: no reply after 10 attempts")
     }
 
+    /// A fresh Status read. Each call gets its own request id: a repeated id is answered with
+    /// the earlier receipt (`historical_replay`), an old Status.
     fn status(&self, n: usize) -> Value {
+        static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let read = READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.call(
-            &format!("status-{n}"),
+            &format!("status-{n}-{read}"),
             "status",
             json!({"kind":"session","session_id":"session-1"}),
             json!({"max_events":1,"max_text_bytes":1024}),
@@ -987,4 +991,45 @@ fn check_config_requires_a_configured_systemd_run_to_be_present() {
     let (ok, stderr) = check(&write_config(&root, &configuration));
     assert!(!ok);
     assert!(stderr.contains("systemd_run is unavailable"), "{stderr}");
+}
+
+#[test]
+fn multiplexer_live_tui_survives_a_busy_journal() {
+    let Some(f) = start(&[]) else { return };
+    let status = f.dispatch();
+    let pid = status["attach"]["pid"].as_u64().unwrap();
+    // Another writer holds the journal well past the runtime's per-round bounds.
+    let held = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+    held.execute_batch("BEGIN IMMEDIATE").unwrap();
+    std::thread::sleep(Duration::from_secs(6));
+    held.execute_batch("COMMIT").unwrap();
+    drop(held);
+    std::thread::sleep(Duration::from_secs(1));
+    let after = f.status(7);
+    let journal = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+    let mut audit = journal.prepare("SELECT event FROM audit").unwrap();
+    let events: Vec<String> = audit
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let logs: Vec<String> = walk(&f.configuration.paths.runtime_root)
+        .iter()
+        .filter(|p| p.ends_with("stderr.log"))
+        .map(|p| std::fs::read_to_string(p).unwrap_or_default())
+        .collect();
+    let rows: (String, String) = journal
+        .query_row(
+            "SELECT e.state, s.state FROM executions e JOIN sessions s ON s.id=e.session_id",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let events = (events, rows);
+    assert!(alive(pid), "a busy journal ended the owner's TUI");
+    assert_eq!(
+        after["state"], "working",
+        "{after}; audit {events:?}; runtime logs {logs:?}"
+    );
+    assert_eq!(after["attach"], status["attach"], "{after}");
 }
