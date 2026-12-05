@@ -11,6 +11,24 @@ use serde::{Deserialize, Serialize};
 
 const MAX_QUEUED: i64 = 32;
 
+/// Stored bytes of command-inventory updates (`available_commands_update`) per generation. The
+/// inventory is adapter state that agents re-announce while idle, so it is charged here instead of
+/// against `max_content_bytes`: an identical repeat is not stored, and a changed list that would
+/// cross this bound replaces the earlier lists, so only the latest is kept.
+pub(crate) const MAX_COMMAND_INVENTORY_BYTES: i64 = 256 * 1024;
+const COMMAND_INVENTORY_ROW: &str = "COALESCE(json_extract(event,'$.native_event.event') IN('unknown_notification','native_child_observed') AND json_extract(event,'$.native_event.raw.update.sessionUpdate')='available_commands_update',0)";
+
+fn command_inventory(event: &crate::acp::Event) -> bool {
+    let raw = match event {
+        crate::acp::Event::UnknownNotification { raw: Some(raw), .. }
+        | crate::acp::Event::NativeChildObserved { raw } => raw,
+        _ => return false,
+    };
+    raw.pointer("/update/sessionUpdate")
+        .and_then(serde_json::Value::as_str)
+        == Some("available_commands_update")
+}
+
 pub(crate) fn require_action_capability(
     request: &ControlRequest,
     resolved: &mut ResolvedDispatch,
@@ -215,14 +233,33 @@ impl Journal {
             })
             .is_ok()
         });
+        let inventory = command_inventory(event);
+        if inventory {
+            let last:Option<String>=tx.query_row(&format!("SELECT json_extract(event,'$.native_event') FROM execution_events WHERE session_id=?1 AND generation=?2 AND {COMMAND_INVENTORY_ROW} ORDER BY cursor DESC LIMIT 1"),params![native.identity.session_id,generation],|r|r.get(0)).optional().map_err(storage)?;
+            if let Some(last) = last {
+                if serde_json::from_str::<serde_json::Value>(&last).ok()
+                    == Some(serde_json::to_value(event).map_err(storage)?)
+                {
+                    return Ok(None);
+                }
+            }
+        }
         let at = clock()?;
         let encoded=serde_json::to_string(&serde_json::json!({"observed_at":at,"transport_epoch":native.transport_epoch,"native_event":event})).map_err(storage)?;
-        let bytes:i64=tx.query_row("SELECT COALESCE(SUM(length(CAST(event AS BLOB))),0) FROM execution_events WHERE session_id=?1 AND generation=?2",params![native.identity.session_id,generation],|r|r.get(0)).map_err(storage)?;
+        let bytes:i64=tx.query_row(&format!("SELECT COALESCE(SUM(length(CAST(event AS BLOB))),0) FROM execution_events WHERE session_id=?1 AND generation=?2 AND {COMMAND_INVENTORY_ROW}=?3"),params![native.identity.session_id,generation,inventory],|r|r.get(0)).map_err(storage)?;
+        let limit = if inventory {
+            MAX_COMMAND_INVENTORY_BYTES
+        } else {
+            i64::from(selected.budget.max_content_bytes)
+        };
         if bytes
             .checked_add(i64::try_from(encoded.len()).map_err(storage)?)
-            .is_none_or(|n| n > i64::from(selected.budget.max_content_bytes))
+            .is_none_or(|n| n > limit)
         {
-            return Err(ErrorCode::ResourceLimit);
+            if !inventory {
+                return Err(ErrorCode::ResourceLimit);
+            }
+            tx.execute(&format!("DELETE FROM execution_events WHERE session_id=?1 AND generation=?2 AND {COMMAND_INVENTORY_ROW}"),params![native.identity.session_id,generation]).map_err(storage)?;
         }
         let cursor:i64=tx.query_row("SELECT MAX(e.cursor,COALESCE((SELECT MAX(v.cursor) FROM execution_events v WHERE v.session_id=e.session_id AND v.generation=e.generation),0))+1 FROM executions e WHERE e.session_id=?1 AND e.generation=?2",params![native.identity.session_id,generation],|r|r.get(0)).map_err(storage)?;
         tx.execute(

@@ -359,6 +359,23 @@ steering outcome, a failure) and real storage faults still end it: a turn end
 that cannot be journaled within those two seconds ends the session with
 `Journal(JournalBusy)`.
 
+Journaled events count against the generation's content budget
+(`budget.max_content_bytes`). An event that would cross it ends the runtime
+with `resource_limit`. One kind is exempt: the adapter's command inventory
+(the ACP `available_commands_update` notification). Adapters such as Claude's
+re-announce the whole command and skill list, tens of kilobytes each time,
+while the session sits idle. The inventory is state, not content, so:
+
+- an announcement identical to the generation's last stored inventory is not
+  stored and not charged;
+- a changed inventory is stored and charged against a separate bound of 256 KiB
+  of inventory per generation. When a new list would cross that bound, the
+  earlier lists are removed and only the latest is kept. The bound never ends a
+  session.
+
+Every other event is charged as before, so a generation that fills its content
+budget still ends.
+
 Before effects, current caller and adapter qualification, grant/profile,
 generation/turn, policy, expiry, epoch and disable state are rechecked. Losing
 eligibility stops new work, including queued input and reconnect/resume. Restart

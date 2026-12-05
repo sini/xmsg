@@ -2238,4 +2238,237 @@ mod tests {
             "content exhaustion must end generation, got {err:?}"
         );
     }
+
+    /// A finished turn: the session sits idle in `background`, with the generation's content
+    /// budget set to `max_content_bytes`.
+    fn idle_fixture(max_content_bytes: i64) -> crate::lifecycle::tests::Fixture {
+        let mut f = fixture_with_turn_budget_in(false, i64::MAX, Some(4), None);
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .queue_native(1, &|| Ok(101))
+            .unwrap();
+        let (res, _) = submit(&mut f, 1, EPOCH);
+        assert!(res.unwrap());
+        let rpc: String = f
+            .service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT rpc_id FROM native_operations WHERE admission_id=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        finish_prompt(&mut f, serde_json::from_str(&rpc).unwrap());
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .execute(
+                "UPDATE admissions SET resolved = json_set(resolved, '$.budget.max_content_bytes', ?1) WHERE id=1",
+                [max_content_bytes],
+            )
+            .unwrap();
+        f
+    }
+
+    /// The runtime's `Session` over an idle fixture, with a live backend child.
+    fn runtime_session(
+        service: &crate::control::ControlService,
+        journal_path: &std::path::Path,
+        driver: crate::acp::Driver,
+    ) -> Session {
+        let (native, policy) = {
+            let j = service.journal.lock().unwrap();
+            (
+                crate::lifecycle::binding(&j.db, "session-1", 1).unwrap(),
+                j.runtime_policy.clone(),
+            )
+        };
+        let mut journal = Journal::open_existing(journal_path).unwrap();
+        journal.runtime_policy = policy;
+        let (backend, input) = spawn_sink_child();
+        Session {
+            observe_dropped: 0,
+            journal,
+            driver,
+            backend,
+            input: Some(input),
+            closing: None,
+            binding: native,
+            expires: Instant::now() + Duration::from_secs(30),
+            content: None,
+            refresh_caller_fixtures: false,
+        }
+    }
+
+    /// A Claude ACP `available_commands_update` of about 73 KB, the size seen in the field.
+    fn command_inventory(variant: usize) -> Frame {
+        let commands: Vec<_> = (0..600)
+            .map(|i| {
+                serde_json::json!({
+                    "name": format!("skill-{variant}-{i}"),
+                    "description": "d".repeat(80),
+                })
+            })
+            .collect();
+        Frame::Notification(crate::framing::Notification {
+            jsonrpc: "2.0".into(),
+            method: "session/update".into(),
+            params: Some(serde_json::json!({
+                "sessionId": "native",
+                "update": {"sessionUpdate": "available_commands_update", "availableCommands": commands}
+            })),
+        })
+    }
+
+    const INVENTORY_ROWS: &str = "FROM execution_events WHERE session_id='session-1' AND generation=1 AND json_extract(event,'$.native_event.raw.update.sessionUpdate')='available_commands_update'";
+
+    fn inventory_rows(service: &crate::control::ControlService) -> (i64, i64) {
+        service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*),COALESCE(SUM(length(CAST(event AS BLOB))),0) {INVENTORY_ROWS}"
+                ),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    fn status_answers(service: &crate::control::ControlService) {
+        let reply = service
+            .lifecycle(
+                peer(),
+                crate::protocol::ControlRequest {
+                    version: crate::protocol::CONTROL_VERSION,
+                    request_id: "status".into(),
+                    target: Some(crate::protocol::Target::Session {
+                        session_id: "session-1".into(),
+                    }),
+                    action: crate::protocol::Action::Status(crate::protocol::ReadArgs {
+                        max_events: 10,
+                        max_text_bytes: 1024,
+                    }),
+                    deadline: None,
+                },
+                105,
+            )
+            .unwrap();
+        assert!(matches!(
+            reply.receipt.authorization,
+            crate::protocol::Authorization::Allowed { .. }
+        ));
+    }
+
+    #[test]
+    fn repeated_identical_command_inventory_keeps_an_idle_session_up() {
+        let f = idle_fixture(1_048_576);
+        let mut session = runtime_session(&f.service, &f.configuration.paths.journal, f.driver);
+        let frame = command_inventory(0);
+        let Frame::Notification(n) = &frame else {
+            unreachable!()
+        };
+        assert!(serde_json::to_vec(&n.params).unwrap().len() > 70_000);
+        session.observe(frame.clone()).unwrap();
+        let first = inventory_rows(&f.service);
+        assert_eq!(first.0, 1, "the first inventory is recorded");
+        for i in 1..20 {
+            if let Err(err) = session.observe(frame.clone()) {
+                panic!(
+                    "identical inventory announcement {} ended the runtime: {err:?}",
+                    i + 1
+                );
+            }
+        }
+        assert_eq!(
+            inventory_rows(&f.service),
+            first,
+            "identical repeats were stored"
+        );
+        assert!(
+            session.backend.try_wait().unwrap().is_none(),
+            "runtime ended"
+        );
+        status_answers(&f.service);
+        let _ = session.backend.kill();
+        let _ = session.backend.wait();
+    }
+
+    #[test]
+    fn changed_command_inventory_is_recorded_within_its_own_bound() {
+        const INVENTORY_BOUND: i64 = 256 * 1024;
+        // A content budget smaller than two inventories: inventories must not be charged to it.
+        let f = idle_fixture(100_000);
+        let mut session = runtime_session(&f.service, &f.configuration.paths.journal, f.driver);
+        for variant in 0..10 {
+            if let Err(err) = session.observe(command_inventory(variant)) {
+                panic!("changed inventory {variant} ended the runtime: {err:?}");
+            }
+            let (rows, bytes) = inventory_rows(&f.service);
+            assert!(
+                rows >= 1 && bytes <= INVENTORY_BOUND,
+                "inventory unbounded: {rows} rows, {bytes} bytes"
+            );
+            let latest: String = f
+                .service
+                .journal
+                .lock()
+                .unwrap()
+                .db
+                .query_row(
+                    &format!("SELECT json_extract(event,'$.native_event.raw.update.availableCommands[0].name') {INVENTORY_ROWS} ORDER BY cursor DESC LIMIT 1"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                latest,
+                format!("skill-{variant}-0"),
+                "the latest inventory is kept"
+            );
+        }
+        // Ordinary content is still charged against max_content_bytes and still fits.
+        session
+            .observe(Frame::Notification(crate::framing::Notification {
+                jsonrpc: "2.0".into(),
+                method: "session/update".into(),
+                params: Some(serde_json::json!({
+                    "sessionId": "native",
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "still here"}}
+                })),
+            }))
+            .unwrap();
+        assert!(
+            session.backend.try_wait().unwrap().is_none(),
+            "runtime ended"
+        );
+        status_answers(&f.service);
+        // Genuine content exhaustion still ends the generation.
+        let err = session
+            .observe(Frame::Notification(crate::framing::Notification {
+                jsonrpc: "2.0".into(),
+                method: "session/update".into(),
+                params: Some(serde_json::json!({
+                    "sessionId": "native",
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "x".repeat(100_000)}}
+                })),
+            }))
+            .unwrap_err();
+        let _ = session.backend.kill();
+        let _ = session.backend.wait();
+        assert!(
+            matches!(err, SupervisorError::Journal(ErrorCode::ResourceLimit)),
+            "content exhaustion must end generation, got {err:?}"
+        );
+    }
 }
