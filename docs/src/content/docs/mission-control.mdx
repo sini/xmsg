@@ -138,9 +138,12 @@ administration. An operator has full observation and device approval within
 the configured scope. A viewer has scoped, coarse observation.
 An approver combines full observation, executor observation, and approval
 within the configured scope.
-Owners retain approval authority. The operator preset and the `operate`
-permission leave approval to an explicit `approve` grant or the
-`approver` preset.
+Owners retain approval authority within their configured scope. The operator
+preset and the `operate` permission leave approval to an explicit `approve`
+grant or the `approver` preset. In a grant's `permissions` list, replace
+`decide` with `approve`. Existing scoped owner sessions must sign in again
+to pick up approval. Existing operator sessions may also need to sign in again to
+refresh their stored permissions.
 
 Cross-node exchange metadata identifies each counterpart only when the
 observer's grants cover that endpoint at its own node. When a counterpart

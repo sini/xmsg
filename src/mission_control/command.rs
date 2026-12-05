@@ -3413,10 +3413,14 @@ pub(super) mod tests {
             {"name":"reviewer","match":{"email":"reviewer@example.test"},"preset":"approver",
              "scope":[{"kind":"node","node":"fixture.node"}],"expires_at":"never"},
             {"name":"operator","match":{"email":"operate@example.test"},"permissions":["operate"],
-             "scope":[{"kind":"fleet"}],"expires_at":"never"}
+             "scope":[{"kind":"fleet"}],"expires_at":"never"},
+            {"name":"scoped-owner","match":{"email":"scoped-owner@example.test"},"preset":"owner",
+             "scope":[{"kind":"node","node":"fixture.node"}],"expires_at":"never"}
         ]))
         .unwrap();
-        let issuer = super::super::tests::issuer_with_config(&oidc, &dir, false, cfg).await;
+        let mut issuer = super::super::tests::issuer_with_config(&oidc, &dir, false, cfg).await;
+        let clock = Arc::new(ExactCommandAuthorityFixture::default());
+        Arc::get_mut(&mut issuer).unwrap().commands.fixture = Some(clock.clone());
         let login = |email: &str, subject: &str| {
             issuer
                 .authority
@@ -3461,6 +3465,14 @@ pub(super) mod tests {
         .is_err());
         assert!(fake.received.lock().unwrap().is_empty());
 
+        let scoped_owner = login("scoped-owner@example.test", "scoped-owner");
+        prepare(
+            &issuer,
+            &scoped_owner,
+            "ws",
+            decide_req(7104, now_ms(), "fixture.node", "approve", expires),
+        )
+        .expect("a scoped owner can prepare an approval");
         let prepared = prepare(
             &issuer,
             &reviewer,
@@ -3490,7 +3502,13 @@ pub(super) mod tests {
                 })
             );
         }
-        for (attempt, change) in ["permission", "scope", "revocation"]
+        issuer
+            .commands
+            .rate
+            .lock()
+            .unwrap()
+            .remove(&reviewer.principal);
+        for (attempt, change) in ["carrier", "expiry", "permission", "scope", "revocation"]
             .into_iter()
             .enumerate()
         {
@@ -3505,12 +3523,26 @@ pub(super) mod tests {
             let (entered, entered_wait) = tokio::sync::oneshot::channel();
             let (release, release_wait) = std::sync::mpsc::channel();
             *issuer.commands.before_decide_handoff.lock().unwrap() = Some((entered, release_wait));
-            commit(&issuer, &reviewer, "ws", &prepared).unwrap();
+            let committed = commit(&issuer, &reviewer, "ws", &prepared).unwrap();
+            assert_eq!(committed.body["outcome"], "effect_unknown", "{change}");
             tokio::time::timeout(std::time::Duration::from_secs(3), entered_wait)
                 .await
                 .unwrap()
                 .unwrap();
-            if change == "revocation" {
+            if change == "carrier" {
+                let state = issuer.authority.locked().unwrap();
+                state
+                    .conn
+                    .execute(
+                        "UPDATE general_principals SET subject='new-subject' WHERE principal=?1",
+                        [&reviewer.principal],
+                    )
+                    .unwrap();
+                state.conn.execute("UPDATE general_records SET decision=json_set(decision,'$.proof.subject','new-subject') WHERE record_id=?1",
+                    [&reviewer.record_id]).unwrap();
+            } else if change == "expiry" {
+                clock.freeze_clock(expires * 1_000);
+            } else if change == "revocation" {
                 issuer.authority.revoke(&reviewer.record_id).unwrap();
             } else {
                 issuer
@@ -3543,7 +3575,15 @@ pub(super) mod tests {
                     };
                     if receipt.state != Phase::Submitting {
                         assert_eq!(receipt.state, Phase::Refused, "{change}");
-                        assert_eq!(receipt.code, Some("denied".into()), "{change}");
+                        assert_eq!(
+                            receipt.code.as_deref(),
+                            Some(if change == "expiry" {
+                                "expired"
+                            } else {
+                                "denied"
+                            }),
+                            "{change}"
+                        );
                         break;
                     }
                     tokio::task::yield_now().await;
@@ -3556,7 +3596,20 @@ pub(super) mod tests {
                 1,
                 "{change} crossed the human door"
             );
-            if change != "revocation" {
+            if change == "carrier" {
+                let state = issuer.authority.locked().unwrap();
+                state
+                    .conn
+                    .execute(
+                        "UPDATE general_principals SET subject='reviewer' WHERE principal=?1",
+                        [&reviewer.principal],
+                    )
+                    .unwrap();
+                state.conn.execute("UPDATE general_records SET decision=json_set(decision,'$.proof.subject','reviewer') WHERE record_id=?1",
+                    [&reviewer.record_id]).unwrap();
+            } else if change == "expiry" {
+                clock.freeze_clock(0);
+            } else if change != "revocation" {
                 issuer
                     .authority
                     .edit_fixture_record(&reviewer.record_id, |current| {
