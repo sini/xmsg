@@ -948,7 +948,7 @@ fn fresh_snapshot_clears_recovered_gaps_without_losing_history() {
     store.ingest_snapshot("node", snapshot.clone()).unwrap();
     assert_eq!(
         store.view(None, 100).unwrap()[0].gaps,
-        [restart.clone()],
+        std::slice::from_ref(&restart),
         "a snapshot during backfill cleared the active gap"
     );
 
@@ -957,7 +957,7 @@ fn fresh_snapshot_clears_recovered_gaps_without_losing_history() {
     store.ingest_snapshot("node", snapshot.clone()).unwrap();
     assert_eq!(
         store.view(None, 100).unwrap()[0].gaps,
-        [restart.clone()],
+        std::slice::from_ref(&restart),
         "a replayed snapshot cleared the gap"
     );
 
@@ -965,7 +965,7 @@ fn fresh_snapshot_clears_recovered_gaps_without_losing_history() {
     store.ingest_snapshot("node", snapshot.clone()).unwrap();
     assert_eq!(
         store.view(None, 100).unwrap()[0].gaps,
-        [restart.clone()],
+        std::slice::from_ref(&restart),
         "an older observation cleared the gap"
     );
 
@@ -975,7 +975,7 @@ fn fresh_snapshot_clears_recovered_gaps_without_losing_history() {
     store.ingest_snapshot("node", snapshot.clone()).unwrap();
     assert_eq!(
         store.view(None, 100).unwrap()[0].gaps,
-        [restart.clone()],
+        std::slice::from_ref(&restart),
         "a truncated snapshot cleared the gap"
     );
 

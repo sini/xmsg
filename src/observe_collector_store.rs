@@ -1096,7 +1096,7 @@ impl Store {
                 epoch_changed: false,
             })
         };
-        let result = match transaction(&mut inner, &store_snapshot) {
+        let result = match transaction(&mut inner, store_snapshot) {
             Err(StoreError::Full) if self.evict_oldest_inactive(&mut inner)? => {
                 transaction(&mut inner, store_snapshot)
             }
