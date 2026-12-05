@@ -309,6 +309,7 @@
   "multiplexer_late_launch_removes_the_session_it_could_not_supervise",
   "multiplexer_launch_onto_a_taken_name_fails_and_leaves_that_session",
   "multiplexer_launch_reports_attach_and_stop_removes_the_session",
+  "multiplexer_live_tui_survives_a_busy_journal",
   "multiplexer_pane_does_not_inherit_the_tmux_server_environment",
   "multiplexer_prompt_verbs_are_refused_not_supported",
   "multiplexer_runtime_starts_in_the_configured_systemd_scope",
