@@ -67,6 +67,7 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
       CREATE TABLE IF NOT EXISTS pre_launch_failures(admission_id INTEGER PRIMARY KEY,code TEXT NOT NULL,observed_at INTEGER NOT NULL,detail TEXT);
       CREATE TABLE IF NOT EXISTS startup_failures(session_id TEXT NOT NULL,generation INTEGER NOT NULL,failure TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS bus_registration_failures(session_id TEXT NOT NULL,generation INTEGER NOT NULL,report TEXT NOT NULL,PRIMARY KEY(session_id,generation));
+      CREATE TABLE IF NOT EXISTS execution_terminals(session_id TEXT NOT NULL,generation INTEGER NOT NULL,record TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS bus_addresses(session_id TEXT NOT NULL,generation INTEGER NOT NULL,address TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS replacements(admission_id INTEGER PRIMARY KEY,session_id TEXT NOT NULL,from_generation INTEGER NOT NULL,reason TEXT NOT NULL,note TEXT,state TEXT NOT NULL,record TEXT,next_workspace TEXT,created_at INTEGER NOT NULL);
       CREATE UNIQUE INDEX IF NOT EXISTS replacements_active ON replacements(session_id) WHERE state IN('admitted','stopped');").map_err(storage)?;
@@ -295,6 +296,20 @@ pub(crate) fn journal_reports(
             (unsafe { libc::kill(pid, 0) }) == 0
                 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
         });
+    // Only a running execution whose runtime lives has a session to attach to.
+    let attach = if running && alive {
+        db.query_row(
+            "SELECT record FROM execution_terminals WHERE session_id=?1 AND generation=?2",
+            params![session, integer(generation)?],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(storage)?
+        .map(|raw| serde_json::from_str(&raw).map_err(storage))
+        .transpose()?
+    } else {
+        None
+    };
     let startup_failure = db
         .query_row(
             "SELECT failure FROM startup_failures WHERE session_id=?1 AND generation=?2",
@@ -451,6 +466,7 @@ pub(crate) fn journal_reports(
             startup_failure,
             registration,
             observe_drops,
+            attach,
         },
         NormalizedResult {
             session_id: session.clone(),
@@ -1006,6 +1022,28 @@ impl Journal {
         )
         .map_err(storage)?;
         tx.commit().map_err(storage)
+    }
+    /// Records where a multiplexer launch put its session, while the launch is still the
+    /// current spawn intent.
+    pub(crate) fn record_terminal(
+        &mut self,
+        id: &ExecutionIdentity,
+        attach: &crate::protocol::TerminalAttach,
+    ) -> Result<(), ErrorCode> {
+        let changed = self.db.execute(
+            "INSERT INTO execution_terminals SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?4 AND state='spawn_intent')",
+            params![
+                id.session_id,
+                integer(id.generation)?,
+                serde_json::to_string(attach).map_err(storage)?,
+                serde_json::to_string(id).map_err(storage)?
+            ],
+        )
+        .map_err(journal::metadata_error)?;
+        if changed != 1 {
+            return Err(ErrorCode::RequestConflict);
+        }
+        Ok(())
     }
     pub(crate) fn set_bus_address(
         &mut self,

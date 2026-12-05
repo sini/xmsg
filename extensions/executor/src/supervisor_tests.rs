@@ -838,6 +838,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
     let mut configuration = RuntimeConfig {
         owner_trust: false,
         startup_timeout_ms: None,
+        multiplexers: vec![],
         bus: None,
         version: 1,
         control: config,
@@ -863,6 +864,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             native_mode: native_mode.into(),
             model,
             native_model_id: "fake-model".into(),
+            terminal: None,
         }],
         workspaces: vec![WorkspaceConfig {
             repo_id: workspace.repo_identity,
@@ -5148,6 +5150,7 @@ fn replace_harness(delegated: bool) -> ReplaceHarness {
     let root = f.dir.path();
     let mut configuration = RuntimeConfig {
         owner_trust: false,
+        multiplexers: vec![],
         startup_timeout_ms: None,
         bus: None,
         version: 1,
@@ -5173,6 +5176,7 @@ fn replace_harness(delegated: bool) -> ReplaceHarness {
             ],
             native_mode: "default".into(),
             model,
+            terminal: None,
             native_model_id: "fake-model".into(),
         }],
         workspaces: vec![WorkspaceConfig {

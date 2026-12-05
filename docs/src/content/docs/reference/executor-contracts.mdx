@@ -33,6 +33,7 @@ and socket arguments below must be absolute paths.
 | `human --config <file> --session <id> --generation <N>` | Query genuine outstanding native requests through the human credential channel, then require explicit per-request confirmation on the controlling terminal. |
 | `owner-disable --config <file> --expected-revision <N>` | Use the owner credential channel to persist an emergency-disable fence. Success does not confirm that native processes have stopped. There is no restore/enable command. |
 | `content-mcp --socket <path>` | Stdio content sidecar for one owned execution socket. It exposes only text `list`, `send` and `reply`, not lifecycle management. |
+| `terminal-exec --manifest <file>` | Internal: the first process of a [multiplexer](#multiplexer-environments) pane. It reads and removes the launch's private hand-off file, checks the program against its pin and replaces itself with it. |
 
 The native runtime bootstrap is internal, not an operator activation interface.
 There is no control-MCP facade: a shared MCP process is not proof of the agent
@@ -83,6 +84,9 @@ twice. `call` says so on stderr.
 - `startup_timeout_ms`: optional, 30000 by default, from 1000 to 600000. How long
   a launch waits, from the spawn, for its runtime to report ready. See
   [runtime startup](#runtime-startup).
+- `multiplexers` and `programs[].terminal`: optional; the terminal multiplexers a
+  template's `multiplexer` environment launches into, and each program's
+  interactive command line. See [multiplexer environments](#multiplexer-environments).
 
 <Status id="teams.pass-env" />
 
@@ -458,6 +462,108 @@ The internal `OwnerRuntimeConfig::for_user` library chooser prefers a validated
 owner-private `XDG_RUNTIME_DIR` on Linux, or a short per-user directory under
 canonical `/tmp` on macOS/Linux without that variable. This helper is not an
 activation flag or a replacement for the CLI's explicit owner configuration.
+
+## Multiplexer environments
+
+<Status id="teams.multiplexer" />
+
+A template whose environment backend is `{"multiplexer": {"adapter": "tmux"}}`
+launches the harness's own interactive TUI (for example `claude` or `codex`
+with their usual arguments) instead of its ACP adapter. The TUI runs in a named
+tmux session that the owner can attach to from any terminal. A template with
+the `headless` backend is unchanged, and no dispatch picks a multiplexer by
+itself: only the owner's template selects one.
+
+```json title="executor.json (excerpt)"
+{
+  "multiplexers": [
+    {
+      "adapter": "tmux",
+      "executable": { "path": "/run/current-system/sw/bin/tmux", "sha256": "<sha256 of that file>" },
+      "socket": "/run/user/1000/xmsg-tmux",
+      "session_prefix": "xmsg"
+    }
+  ],
+  "programs": [
+    {
+      "pin_id": "codex-acp-v1",
+      "terminal": { "arguments": ["--sandbox", "workspace-write"], "quit_keys": ["C-c", "C-c"] }
+    }
+  ]
+}
+```
+
+The `programs` entry is abbreviated: it keeps its usual fields, and `terminal`
+adds the TUI's arguments and the keys a graceful stop sends. The template's
+`resolved.environment.backend` names the adapter.
+
+- **Adapters.** tmux is the only adapter. `zellij` and `herdr` are named, and
+  `check-config` refuses a configuration that selects either:
+  `multiplexer adapter zellij is not implemented; only tmux is`.
+- **Configuration checks.** `check-config` also checks that the pinned tmux is
+  present with its pinned bytes (`multiplexer tmux is unavailable: …`), that the
+  selected multiplexer is configured, that the program has a `terminal` command,
+  and that the session name can be formed. A session is named
+  `<session_prefix>-<team>-<session>-g<generation>`, for example
+  `xmsg-reviewers-session-4-g1`; the prefix and the team ID must be 1 to 64
+  letters, digits, `_` or `-`. A `socket`, when set, must be an absolute path
+  under 100 bytes of letters, digits and `/._-`. Without one, the session runs
+  on the default server of the executor's UID; a service with a private `/tmp`
+  or a different `TMUX_TMPDIR` has a different default server, so set a socket
+  for a service.
+- **Launch.** The pane runs the pinned native program in the session's
+  worktree with the [launch environment](#owner-configuration-and-qualification),
+  `pass_env` included, plus the terminal facts tmux gives the pane (`TERM`,
+  `COLORTERM`, `TMUX`, `TMUX_PANE`). The environment never appears on a command
+  line: the runtime writes it to a private file in the execution directory, and
+  the pane's first process, `xmsg-executor terminal-exec`, reads and removes
+  that file, checks the program's pin and replaces itself with the program. The
+  journal records the session name, the pane ID and the pane's process ID.
+- **Supervision.** The runtime watches the pane's process. When the TUI exits
+  on its own (the owner typed its quit command, or it crashed), the generation
+  is recorded `stopped`, the audit names the exit (`terminal_exited: exit status
+  7`), and the session is removed.
+- **Stop.** An immediate `stop` ends the pane's process group (SIGTERM, then
+  SIGKILL), then the tmux session, and confirms the process is gone before the
+  generation is recorded `stopped`. A graceful stop sends the program's
+  `quit_keys` to the pane as `tmux send-keys` arguments (`C-c` is a key, `/exit`
+  is typed text, `Enter` presses Enter). If the TUI exits within the stop's
+  `timeout_ms`, the generation is `closed` with its exit status; otherwise the
+  stop falls back to the immediate stop and Status reports `close_fallback`. An
+  empty `quit_keys` falls back at once.
+
+`status` carries the attach point while the generation runs:
+
+```json
+"attach": {
+  "kind": "tmux",
+  "session": "xmsg-reviewers-session-4-g1",
+  "pane": "%7",
+  "pid": 412233,
+  "socket": "/run/user/1000/xmsg-tmux",
+  "command": "tmux -S /run/user/1000/xmsg-tmux attach -t xmsg-reviewers-session-4-g1"
+}
+```
+
+`socket` is omitted for the default server, and `attach` is omitted once the
+generation is no longer running and for headless sessions.
+
+What `status` cannot see in this mode. There is no ACP channel to the TUI, so:
+
+- there are no turns and no journaled events: `state` is `working` while the
+  pane runs, and a `result` read has no events;
+- the executor relays no approvals: the harness asks for permission in its own
+  TUI, and the owner answers there. The [approval policy](#native-request-approval)
+  and the `human` command do not apply, and `attention` never reports
+  `awaiting_approval` for these sessions;
+- `send`, `steer`, `interrupt` and `resume` have no ACP session to reach: the
+  runtime refuses their submission with `not_supported`;
+- `ready` stays `false` and `address` stays `null`. The harness registers on the
+  bus through its own xmsg hooks or MCP server, under its own address, and the
+  bus listing carries no process ID the executor could match against the pane.
+
+Nothing is inferred from the screen, and no keys are sent except a graceful
+stop's configured `quit_keys`.
 
 ## Native request approval
 

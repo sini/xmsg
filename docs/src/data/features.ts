@@ -262,6 +262,14 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-11-20',
 		note: 'Default-off optional mechanism; only the owner-trust switch enables real launches, and no real tuple is qualified.',
 	},
+	'teams.multiplexer': {
+		id: 'teams.multiplexer',
+		title: 'Executor teammates in an attachable tmux session',
+		owner: 'sini',
+		evidence: [{ path: 'extensions/executor/src/protocol.rs', anchor: 'Multiplexer { adapter: MultiplexerKind }' }],
+		plannedSince: '2026-12-05',
+		note: 'tmux adapter only; zellij and herdr are named and refused by check-config.',
+	},
 	'teams.owner-trust': {
 		id: 'teams.owner-trust',
 		title: 'Default-off owner trust for same-UID teammate launches',

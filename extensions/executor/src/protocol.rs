@@ -45,9 +45,47 @@ pub struct Model {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum EnvironmentBackend {
     Headless,
+    /// The harness's own interactive TUI in a named multiplexer session the owner can attach to.
+    Multiplexer {
+        adapter: MultiplexerKind,
+    },
+}
+
+/// The terminal multiplexers an environment can name. Only tmux has an adapter; the others are
+/// refused by `check-config` until theirs exists.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum MultiplexerKind {
+    Tmux,
+    Zellij,
+    Herdr,
+}
+
+impl MultiplexerKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Tmux => "tmux",
+            Self::Zellij => "zellij",
+            Self::Herdr => "herdr",
+        }
+    }
+}
+
+/// Where a multiplexer session runs and how the owner attaches to it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalAttach {
+    pub kind: MultiplexerKind,
+    pub session: String,
+    pub pane: String,
+    pub pid: u32,
+    /// Absent for the multiplexer's default server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<std::path::PathBuf>,
+    pub command: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -906,6 +944,9 @@ pub struct StatusReport {
     /// journal stayed busy; absent when none were dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observe_drops: Option<u64>,
+    /// A running multiplexer session's attach point; absent for headless sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attach: Option<TerminalAttach>,
 }
 
 /// A launch that spawned its runtime but never got its ready report, recorded by the journal.

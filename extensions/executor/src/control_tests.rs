@@ -1966,6 +1966,7 @@ fn configured_runtime_with_empty_registry_has_zero_dispatch_effects() {
         bus: None,
         owner_trust: false,
         startup_timeout_ms: None,
+        multiplexers: vec![],
         launch_environment: Default::default(),
         version: 1,
         control: configuration,
@@ -1993,6 +1994,7 @@ fn configured_runtime_with_empty_registry_has_zero_dispatch_effects() {
             native_mode: "default".into(),
             model,
             native_model_id: "fixture-native-model".into(),
+            terminal: None,
         }],
         workspaces: vec![WorkspaceConfig {
             repo_id: "fixture-repo".into(),

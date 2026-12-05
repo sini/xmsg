@@ -1,0 +1,769 @@
+//! The multiplexer environment: a teammate runs as its harness's own interactive TUI in a named
+//! terminal-multiplexer session the owner can attach to. The runtime supervises the pane instead
+//! of an ACP adapter, so this mode has no ACP events, no turns and no executor approvals: the
+//! harness asks its questions in the TUI, and the owner answers them there.
+use crate::{
+    control::ErrorCode,
+    execution::ExecutionIdentity,
+    journal::Journal,
+    protocol::{MultiplexerKind, TerminalAttach},
+    runtime_config::{MultiplexerConfig, PinnedExecutable, ProgramConfig, RuntimeConfig},
+    runtime_process::{retry_metadata, unix_now},
+    supervisor::{ChildManifest, SupervisorError, SupervisorHello, SupervisorRequest},
+};
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
+use std::{
+    ffi::OsString,
+    fs::{File, OpenOptions},
+    io::{Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{fs::OpenOptionsExt, net::UnixStream, process::CommandExt},
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+/// The private file a launch hands its pane: the program, its arguments and its environment.
+/// It keeps the launch environment off every command line, where another user could read it.
+const TERMINAL_EXEC: &str = "terminal-exec.json";
+/// The terminal facts the multiplexer gives the pane, kept by `terminal-exec`.
+const TERMINAL_ENV: [&str; 4] = ["TERM", "COLORTERM", "TMUX", "TMUX_PANE"];
+/// How long one multiplexer command may take.
+const COMMAND_BOUND: Duration = Duration::from_secs(3);
+/// How long a stop waits for the pane's process group after each signal.
+const STOP_BOUND: Duration = Duration::from_secs(2);
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalExec {
+    program: PinnedExecutable,
+    arguments: Vec<String>,
+    workspace: PathBuf,
+    environment: Vec<(String, String)>,
+}
+
+/// One multiplexer's operations on the sessions this executor launches.
+pub(crate) trait MultiplexerAdapter {
+    /// The command that creates session `name` running `program` in `workspace`, detached, and
+    /// prints the new pane's id and process id.
+    fn launch_command(&self, name: &str, workspace: &Path, program: &[OsString]) -> Command;
+    /// Reads the launch command's output into the session's attach point.
+    fn launched(&self, name: &str, output: &str) -> Result<TerminalAttach, SupervisorError>;
+    /// The exit status of a pane whose process has exited, when the multiplexer kept it.
+    fn exit_status(&self, attach: &TerminalAttach) -> Option<i32>;
+    fn send_keys(&self, attach: &TerminalAttach, keys: &[String]) -> Result<(), SupervisorError>;
+    /// Ends the pane's process group, then the session, and confirms the pane's process is gone.
+    fn stop(&self, attach: &TerminalAttach) -> Result<(), SupervisorError>;
+}
+
+/// The adapter for a configured multiplexer. Only tmux has one; `check-config` refuses the rest.
+pub(crate) fn adapter(
+    config: &MultiplexerConfig,
+) -> Result<Box<dyn MultiplexerAdapter>, ErrorCode> {
+    match config.adapter {
+        MultiplexerKind::Tmux => Ok(Box::new(Tmux {
+            executable: config.executable.clone(),
+            socket: config.socket.clone(),
+        })),
+        MultiplexerKind::Zellij | MultiplexerKind::Herdr => Err(ErrorCode::NotSupported),
+    }
+}
+
+/// `<prefix>-<team>-<session>-g<generation>`, the same for every launch of that generation.
+pub(crate) fn session_name(
+    prefix: &str,
+    team: &str,
+    session: &str,
+    generation: u64,
+) -> Result<String, ErrorCode> {
+    use crate::runtime_config::session_name_part;
+    if !(session_name_part(prefix) && session_name_part(team) && session_name_part(session)) {
+        return Err(ErrorCode::InvalidConfiguration);
+    }
+    Ok(format!("{prefix}-{team}-{session}-g{generation}"))
+}
+
+struct Tmux {
+    executable: PinnedExecutable,
+    socket: Option<PathBuf>,
+}
+
+impl Tmux {
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.executable.path);
+        command.arg("-u");
+        if let Some(socket) = &self.socket {
+            command.arg("-S").arg(socket);
+        }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Result<String, SupervisorError> {
+        let mut command = self.command();
+        command.args(args);
+        let child = xmsg::client::caller_attribution::with_fd_inheritance_gate(|| command.spawn())?;
+        let (success, output) = finish(child, Instant::now() + COMMAND_BOUND)?;
+        if !success {
+            return Err(SupervisorError::BackendUnavailable);
+        }
+        Ok(output)
+    }
+}
+
+impl MultiplexerAdapter for Tmux {
+    fn launch_command(&self, name: &str, workspace: &Path, program: &[OsString]) -> Command {
+        let mut command = self.command();
+        command
+            .args(["new-session", "-d", "-s", name, "-c"])
+            .arg(workspace)
+            .args(["-P", "-F", "#{pane_id} #{pane_pid}", "--"])
+            .args(program)
+            // The pane stays after its process exits, so its exit status can be read.
+            .args([";", "set-option", "-w", "-t", name, "remain-on-exit", "on"]);
+        command
+    }
+
+    fn launched(&self, name: &str, output: &str) -> Result<TerminalAttach, SupervisorError> {
+        let mut fields = output.split_whitespace();
+        let (Some(pane), Some(pid), None) = (fields.next(), fields.next(), fields.next()) else {
+            return Err(SupervisorError::Protocol);
+        };
+        let pid: u32 = pid.parse().map_err(|_| SupervisorError::Protocol)?;
+        if pid <= 1
+            || pane.len() > 16
+            || !pane.starts_with('%')
+            || !pane[1..].bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(SupervisorError::Protocol);
+        }
+        let command = match &self.socket {
+            Some(socket) => format!("tmux -S {} attach -t {name}", socket.display()),
+            None => format!("tmux attach -t {name}"),
+        };
+        Ok(TerminalAttach {
+            kind: MultiplexerKind::Tmux,
+            session: name.into(),
+            pane: pane.into(),
+            pid,
+            socket: self.socket.clone(),
+            command,
+        })
+    }
+
+    fn exit_status(&self, attach: &TerminalAttach) -> Option<i32> {
+        self.run(&[
+            "display-message",
+            "-p",
+            "-t",
+            &attach.pane,
+            "#{pane_dead_status}",
+        ])
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+    }
+
+    fn send_keys(&self, attach: &TerminalAttach, keys: &[String]) -> Result<(), SupervisorError> {
+        let mut args = vec!["send-keys", "-t", attach.pane.as_str()];
+        args.extend(keys.iter().map(String::as_str));
+        self.run(&args).map(drop)
+    }
+
+    fn stop(&self, attach: &TerminalAttach) -> Result<(), SupervisorError> {
+        // Signal the group only while the pane still runs the recorded process.
+        let current = self
+            .run(&["display-message", "-p", "-t", &attach.pane, "#{pane_pid}"])
+            .ok();
+        if current.as_deref().map(str::trim) == Some(attach.pid.to_string().as_str()) {
+            end_group(attach.pid)?;
+        }
+        let target = format!("={}", attach.session);
+        let _ = self.run(&["kill-session", "-t", &target]);
+        if !gone(attach.pid, STOP_BOUND) {
+            return Err(SupervisorError::Unknown);
+        }
+        Ok(())
+    }
+}
+
+/// Waits for a short-lived command and returns whether it succeeded and its output.
+fn finish(mut child: Child, deadline: Instant) -> Result<(bool, String), SupervisorError> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let mut output = String::new();
+            if let Some(stdout) = child.stdout.take() {
+                stdout
+                    .take(4096)
+                    .read_to_string(&mut output)
+                    .map_err(|_| SupervisorError::Protocol)?;
+            }
+            return Ok((status.success(), output));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SupervisorError::BackendUnavailable);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    let signalled = unsafe { libc::kill(pid, 0) } == 0;
+    signalled || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+fn gone(pid: u32, wait: Duration) -> bool {
+    let until = Instant::now() + wait;
+    loop {
+        if !alive(pid) {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The pane's process leads its own process group: SIGTERM it, then SIGKILL what remains.
+fn end_group(pid: u32) -> Result<(), SupervisorError> {
+    let group = i32::try_from(pid)
+        .ok()
+        .filter(|pid| *pid > 1)
+        .ok_or(SupervisorError::Unknown)?;
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
+        if unsafe { libc::kill(-group, signal) } != 0 {
+            return Ok(());
+        }
+        let until = Instant::now() + STOP_BOUND;
+        while Instant::now() < until {
+            if unsafe { libc::kill(-group, 0) } != 0 {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    Ok(())
+}
+
+/// What the runtime hands over once the admitted dispatch selects a multiplexer environment.
+pub(crate) struct Launch<'a> {
+    pub(crate) journal: Journal,
+    pub(crate) manifest: &'a ChildManifest,
+    pub(crate) configuration: &'a RuntimeConfig,
+    pub(crate) program: &'a ProgramConfig,
+    pub(crate) kind: MultiplexerKind,
+    pub(crate) admission: i64,
+    pub(crate) startup: UnixStream,
+    pub(crate) lock: File,
+    pub(crate) expires: Instant,
+    pub(crate) ready_by: Instant,
+}
+
+/// Launches the pane, reports ready, then supervises it until it exits or is stopped.
+pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
+    let Launch {
+        mut journal,
+        manifest,
+        configuration,
+        program,
+        kind,
+        admission,
+        mut startup,
+        lock: _lock,
+        expires,
+        ready_by,
+    } = launch;
+    let identity = &manifest.identity;
+    let config = configuration.multiplexer(kind)?;
+    let terminal = program
+        .terminal
+        .as_ref()
+        .ok_or(ErrorCode::InvalidConfiguration)?;
+    let adapter = adapter(config)?;
+    config.executable.verify()?;
+    let team: String = journal
+        .db
+        .query_row(
+            "SELECT team_id FROM sessions WHERE id=?1",
+            [&identity.session_id],
+            |r| r.get(0),
+        )
+        .map_err(|_| ErrorCode::Storage)?;
+    let name = session_name(
+        &config.session_prefix,
+        &team,
+        &identity.session_id,
+        identity.generation,
+    )?;
+    let directory = manifest.socket.parent().ok_or(SupervisorError::Directory)?;
+    let environment = configuration.launch_environment.snapshot()?;
+    let passed: Vec<String> = environment
+        .iter()
+        .filter_map(|(name, _)| name.to_str())
+        .filter(|name| !matches!(*name, "PATH" | "HOME"))
+        .map(str::to_owned)
+        .collect();
+    let handoff = directory.join(TERMINAL_EXEC);
+    write_handoff(
+        &handoff,
+        &TerminalExec {
+            program: program.native.clone(),
+            arguments: terminal.arguments.clone(),
+            workspace: manifest.workspace.clone(),
+            environment: environment
+                .into_iter()
+                .map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                .collect::<Option<_>>()
+                .ok_or(ErrorCode::InvalidConfiguration)?,
+        },
+    )?;
+    let launched = (|| {
+        let executable = std::env::current_exe()?;
+        let mut command = adapter.launch_command(
+            &name,
+            &manifest.workspace,
+            &[
+                executable.into_os_string(),
+                "terminal-exec".into(),
+                "--manifest".into(),
+                handoff.clone().into_os_string(),
+            ],
+        );
+        journal.validate_bootstrap(admission, identity, &manifest.workspace, unix_now()?)?;
+        if Instant::now() >= ready_by {
+            return Err(ErrorCode::DeadlineExpired.into());
+        }
+        let child =
+            journal.spawn_native_backend(admission, identity, &unix_now, &mut command, &passed)?;
+        let (success, output) = finish(child, ready_by.min(Instant::now() + COMMAND_BOUND))?;
+        if !success {
+            return Err(SupervisorError::BackendUnavailable);
+        }
+        adapter.launched(&name, &output)
+    })();
+    let attach = match launched {
+        Ok(attach) => attach,
+        Err(error) => {
+            // A pane that never started leaves its environment behind; remove it.
+            let _ = std::fs::remove_file(&handoff);
+            return Err(error);
+        }
+    };
+    let supervised = (|| {
+        journal.record_terminal(identity, &attach)?;
+        let listener = crate::unix::bind_private_socket(&manifest.socket)?;
+        listener.set_nonblocking(true)?;
+        let hello_deadline = ready_by.min(Instant::now() + Duration::from_secs(2));
+        let ready = hello(&mut journal, identity, alive(attach.pid), hello_deadline)?;
+        crate::supervisor::frame_until(&mut startup, &ready, hello_deadline)?;
+        supervise(
+            &mut journal,
+            identity,
+            &listener,
+            adapter.as_ref(),
+            &attach,
+            &terminal.quit_keys,
+            expires,
+            ready_by,
+        )
+    })();
+    if !matches!(supervised, Ok(Ended::Settled | Ended::Stopped)) {
+        let _ = adapter.stop(&attach);
+    }
+    supervised.and_then(|ended| match ended {
+        Ended::Settled | Ended::Stopped => Ok(()),
+        Ended::Abandoned => Err(SupervisorError::Unknown),
+    })
+}
+
+fn write_handoff(path: &Path, handoff: &TerminalExec) -> Result<(), SupervisorError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    file.write_all(&serde_json::to_vec(handoff).map_err(|_| SupervisorError::Protocol)?)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+enum Ended {
+    /// The pane exited and the journal records it.
+    Settled,
+    /// An owner stop ended the pane; serve records it.
+    Stopped,
+    /// The wall clock or an administrative stop ended it; the pane is killed on the way out.
+    Abandoned,
+}
+
+struct Close {
+    admission: i64,
+    deadline: Instant,
+    fallback: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn supervise(
+    journal: &mut Journal,
+    identity: &ExecutionIdentity,
+    listener: &std::os::unix::net::UnixListener,
+    adapter: &dyn MultiplexerAdapter,
+    attach: &TerminalAttach,
+    quit_keys: &[String],
+    expires: Instant,
+    ready_by: Instant,
+) -> Result<Ended, SupervisorError> {
+    let mut close: Option<Close> = None;
+    loop {
+        if Instant::now() >= expires {
+            return Ok(Ended::Abandoned);
+        }
+        if !alive(attach.pid) {
+            let status = adapter.exit_status(attach);
+            let _ = adapter.stop(attach);
+            settle(journal, identity, status, close.as_ref(), ready_by)?;
+            return Ok(Ended::Settled);
+        }
+        let deadline = expires.min(Instant::now() + Duration::from_secs(2));
+        if retry_metadata(journal, deadline, |j| {
+            j.administrative_stop_needed(identity)
+        })? {
+            return Ok(Ended::Abandoned);
+        }
+        match &mut close {
+            None => close = begin_close(journal, identity, adapter, attach, quit_keys, expires)?,
+            Some(c) if !c.fallback && Instant::now() >= c.deadline => {
+                // The TUI did not quit in time: serve's stop takes over through this socket.
+                let admission = c.admission;
+                retry_metadata(journal, deadline, |j| j.close_fallback(admission, identity))?;
+                c.fallback = true;
+            }
+            Some(_) => {}
+        }
+        let mut ready = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let count = unsafe { libc::poll(&mut ready, 1, 100) };
+        if count < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if count > 0 && ready.revents & libc::POLLIN != 0 {
+            if let Ok((stream, _)) =
+                xmsg::client::caller_attribution::with_fd_inheritance_gate(|| listener.accept())
+            {
+                if let Ok(true) = control(journal, identity, adapter, attach, stream, deadline) {
+                    return Ok(Ended::Stopped);
+                }
+            }
+        }
+    }
+}
+
+/// Answers one supervisor request. Returns true once a stop has ended the pane.
+fn control(
+    journal: &mut Journal,
+    identity: &ExecutionIdentity,
+    adapter: &dyn MultiplexerAdapter,
+    attach: &TerminalAttach,
+    mut stream: UnixStream,
+    deadline: Instant,
+) -> Result<bool, SupervisorError> {
+    if crate::unix::peer(&stream)?.uid != xmsg::client::current_uid() {
+        return Err(ErrorCode::PeerUid.into());
+    }
+    let request: SupervisorRequest = crate::supervisor::read_frame_until(&stream, deadline)?;
+    let (SupervisorRequest::Attach { identity: asked }
+    | SupervisorRequest::Stop { identity: asked }
+    | SupervisorRequest::ReadEvents {
+        identity: asked, ..
+    }
+    | SupervisorRequest::SubmitNative {
+        identity: asked, ..
+    }
+    | SupervisorRequest::SubmitDecision {
+        identity: asked, ..
+    }) = &request;
+    if asked != identity {
+        return Err(SupervisorError::Protocol);
+    }
+    let mut reply = hello(journal, identity, alive(attach.pid), deadline)?;
+    let stopped = match request {
+        SupervisorRequest::Stop { .. } => {
+            adapter.stop(attach)?;
+            reply.running = false;
+            true
+        }
+        // A pane has no ACP event stream: the page is always empty.
+        SupervisorRequest::ReadEvents { after, max, .. } => {
+            if max == 0 || max > 32 || after > reply.event_cursor {
+                return Err(SupervisorError::Protocol);
+            }
+            false
+        }
+        SupervisorRequest::Attach { .. } => false,
+        // No ACP prompt or approval reaches a TUI; the owner types and answers in the pane.
+        SupervisorRequest::SubmitNative { .. } | SupervisorRequest::SubmitDecision { .. } => {
+            return Err(ErrorCode::NotSupported.into())
+        }
+    };
+    crate::supervisor::frame_until(&mut stream, &reply, deadline)?;
+    Ok(stopped)
+}
+
+fn hello(
+    journal: &mut Journal,
+    identity: &ExecutionIdentity,
+    running: bool,
+    deadline: Instant,
+) -> Result<SupervisorHello, SupervisorError> {
+    let generation = i64::try_from(identity.generation).map_err(|_| ErrorCode::Storage)?;
+    let cursor: i64 = retry_metadata(journal, deadline, |j| {
+        j.db.query_row(
+            "SELECT cursor FROM executions WHERE session_id=?1 AND generation=?2",
+            rusqlite::params![identity.session_id, generation],
+            |row| row.get(0),
+        )
+        .map_err(crate::journal::metadata_error)
+    })?;
+    Ok(SupervisorHello {
+        identity: identity.clone(),
+        event_cursor: u64::try_from(cursor).map_err(|_| ErrorCode::Storage)?,
+        diagnostic_pid: std::process::id(),
+        stopped: false,
+        running,
+        events: vec![],
+    })
+}
+
+/// Starts the oldest admitted graceful stop for this generation: the harness's quit keys go to
+/// the pane, and the TUI has the stop's `timeout_ms` to exit on its own.
+fn begin_close(
+    journal: &mut Journal,
+    identity: &ExecutionIdentity,
+    adapter: &dyn MultiplexerAdapter,
+    attach: &TerminalAttach,
+    quit_keys: &[String],
+    expires: Instant,
+) -> Result<Option<Close>, SupervisorError> {
+    let deadline = expires.min(Instant::now() + Duration::from_secs(2));
+    let generation = i64::try_from(identity.generation).map_err(|_| ErrorCode::Storage)?;
+    let next: Option<(i64, String)> = retry_metadata(journal, deadline, |j| {
+        j.db.query_row(
+            "SELECT a.id,a.payload FROM admissions a
+             WHERE a.verb='\"stop\"' AND json_extract(a.payload,'$.args.mode')='graceful'
+               AND json_extract(a.target,'$.session_id')=?1 AND json_extract(a.target,'$.generation')=?2
+               AND NOT EXISTS(SELECT 1 FROM execution_effects e WHERE e.admission_id=a.id)
+             ORDER BY a.id LIMIT 1",
+            rusqlite::params![identity.session_id, generation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(crate::journal::metadata_error)
+    })?;
+    let Some((admission, payload)) = next else {
+        return Ok(None);
+    };
+    let request: crate::protocol::ControlRequest =
+        serde_json::from_str(&payload).map_err(|_| SupervisorError::Protocol)?;
+    let crate::protocol::Action::GracefulStop(args) = request.action else {
+        return Err(SupervisorError::Protocol);
+    };
+    match retry_metadata(journal, deadline, |j| {
+        j.authorize_stop(admission, unix_now()?)
+    }) {
+        Ok(claimed) if claimed == *identity => {}
+        Ok(_) => return Err(SupervisorError::Protocol),
+        Err(SupervisorError::Journal(
+            ErrorCode::GrantDenied
+            | ErrorCode::ProfileDenied
+            | ErrorCode::DeadlineExpired
+            | ErrorCode::StaleGeneration
+            | ErrorCode::UnknownTarget,
+        )) => {
+            retry_metadata(journal, deadline, |j| {
+                j.db.execute(
+                    "INSERT INTO execution_effects(admission_id,operation,identity) VALUES(?1,'close_refused','')
+                     ON CONFLICT(admission_id) DO UPDATE SET operation='close_refused' WHERE execution_effects.operation='close'",
+                    [admission],
+                )
+                .map(drop)
+                .map_err(crate::journal::metadata_error)
+            })?;
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    }
+    // No quit keys, or keys the multiplexer refused: fall back to the stop at once.
+    let sent = !quit_keys.is_empty() && adapter.send_keys(attach, quit_keys).is_ok();
+    Ok(Some(Close {
+        admission,
+        deadline: if sent {
+            expires.min(Instant::now() + Duration::from_millis(args.timeout_ms()))
+        } else {
+            Instant::now()
+        },
+        fallback: false,
+    }))
+}
+
+/// Records a pane that exited. Within a graceful stop that it answered, the generation is
+/// `closed` with the TUI's exit status; otherwise it is `stopped`, and the audit names the exit.
+fn settle(
+    journal: &mut Journal,
+    identity: &ExecutionIdentity,
+    status: Option<i32>,
+    close: Option<&Close>,
+    ready_by: Instant,
+) -> Result<(), SupervisorError> {
+    let generation = i64::try_from(identity.generation).map_err(|_| ErrorCode::Storage)?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    // A pane that exits at once can beat serve's running record; settle after it.
+    loop {
+        let state: String = retry_metadata(journal, deadline, |j| {
+            j.db.query_row(
+                "SELECT state FROM executions WHERE session_id=?1 AND generation=?2",
+                rusqlite::params![identity.session_id, generation],
+                |row| row.get(0),
+            )
+            .map_err(crate::journal::metadata_error)
+        })?;
+        if state != "spawn_intent" || Instant::now() >= ready_by {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if let (Some(code), Some(_)) = (status, close.filter(|c| !c.fallback)) {
+        return retry_metadata(journal, deadline, |j| j.close_finished(identity, code));
+    }
+    let reason = match status {
+        Some(code) => format!("terminal_exited: exit status {code}"),
+        None => "terminal_exited".into(),
+    };
+    retry_metadata(journal, deadline, |j| {
+        let cursor: i64 =
+            j.db.query_row(
+                "SELECT cursor FROM executions WHERE session_id=?1 AND generation=?2",
+                rusqlite::params![identity.session_id, generation],
+                |row| row.get(0),
+            )
+            .map_err(crate::journal::metadata_error)?;
+        j.mark_stopped(
+            identity,
+            u64::try_from(cursor).map_err(|_| ErrorCode::Storage)?,
+        )?;
+        j.db.execute(
+            "INSERT INTO audit(principal,request_id,event,at) SELECT a.principal,a.request_id,?3,?4 FROM executions e JOIN admissions a ON a.id=e.admission_id WHERE e.session_id=?1 AND e.generation=?2",
+            rusqlite::params![identity.session_id, generation, reason, unix_now()?],
+        )
+        .map(drop)
+        .map_err(crate::journal::metadata_error)
+    })
+}
+
+/// `terminal-exec --manifest <file>`: the pane's first process. It reads and removes the
+/// private hand-off, checks the program against its pin, and replaces itself with it, so the
+/// pane's process is the harness and the environment never appears on a command line.
+pub(crate) fn exec(manifest: &Path) -> ErrorCode {
+    let handoff = match crate::runtime_config::private_bytes(manifest, 1024 * 1024) {
+        Ok(bytes) => bytes,
+        Err(code) => return code,
+    };
+    let _ = std::fs::remove_file(manifest);
+    let Ok(handoff) = serde_json::from_slice::<TerminalExec>(&handoff) else {
+        return ErrorCode::InvalidConfiguration;
+    };
+    if let Err(code) = handoff.program.verify() {
+        return code;
+    }
+    let mut command = Command::new(&handoff.program.path);
+    command.env_clear();
+    for name in TERMINAL_ENV {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
+        .envs(handoff.environment)
+        .args(handoff.arguments)
+        .current_dir(handoff.workspace);
+    let _ = command.exec();
+    ErrorCode::NotSupported
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmux(socket: Option<&str>) -> Tmux {
+        Tmux {
+            executable: PinnedExecutable {
+                path: "/fixture/tmux".into(),
+                sha256: "a".repeat(64),
+            },
+            socket: socket.map(PathBuf::from),
+        }
+    }
+
+    #[test]
+    fn session_names_are_deterministic_and_refuse_separators() {
+        assert_eq!(
+            session_name("xmsg", "team_a", "session-3", 2).unwrap(),
+            "xmsg-team_a-session-3-g2"
+        );
+        for (prefix, team) in [("xmsg", "a:b"), ("xmsg", "a.b"), ("", "t"), ("x y", "t")] {
+            assert_eq!(
+                session_name(prefix, team, "session-1", 1),
+                Err(ErrorCode::InvalidConfiguration),
+                "{prefix} {team}"
+            );
+        }
+    }
+
+    #[test]
+    fn tmux_launch_output_becomes_the_attach_point() {
+        let attach = tmux(None).launched("xmsg-t-s-g1", "%12 4242\n").unwrap();
+        assert_eq!(attach.command, "tmux attach -t xmsg-t-s-g1");
+        assert_eq!((attach.pane.as_str(), attach.pid), ("%12", 4242));
+        assert!(attach.socket.is_none());
+        let attach = tmux(Some("/run/t/s"))
+            .launched("xmsg-t-s-g1", "%1 9\n")
+            .unwrap();
+        assert_eq!(attach.command, "tmux -S /run/t/s attach -t xmsg-t-s-g1");
+        for bad in ["", "%1", "%1 1", "1 42", "%1 42 extra", "%x 42", "%1 -3"] {
+            assert!(tmux(None).launched("n", bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn only_tmux_has_an_adapter() {
+        let config = |adapter| MultiplexerConfig {
+            adapter,
+            executable: PinnedExecutable {
+                path: "/fixture/m".into(),
+                sha256: "a".repeat(64),
+            },
+            socket: None,
+            session_prefix: "xmsg".into(),
+        };
+        assert!(adapter(&config(MultiplexerKind::Tmux)).is_ok());
+        for kind in [MultiplexerKind::Zellij, MultiplexerKind::Herdr] {
+            assert_eq!(adapter(&config(kind)).err(), Some(ErrorCode::NotSupported));
+        }
+    }
+}
