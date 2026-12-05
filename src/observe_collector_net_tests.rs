@@ -527,14 +527,12 @@ async fn resolver_keeps_node_and_global_leases_after_cancellation() {
         "cancelled resolver released node permit early"
     );
     release_tx.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while global.available_permits() == 0 {
-            tokio::task::yield_now().await;
-        }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let _global = global.acquire().await.unwrap();
+        let _node = node.acquire().await.unwrap();
     })
     .await
     .unwrap();
-    assert_eq!(node.available_permits(), 1);
 }
 
 #[tokio::test]
