@@ -74,6 +74,7 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
         // The supervisor's start time, read at launch, so a restarted serve can tell its process
         // group from a later one that reused the pid.
         ("executions", "diagnostic_start INTEGER"),
+        ("executions", "diagnostic_boot TEXT"),
     ] {
         let name = column.split(' ').next().unwrap_or(column);
         let present: bool = db
