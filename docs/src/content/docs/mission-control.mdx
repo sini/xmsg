@@ -195,6 +195,13 @@ Harness support is listed only as verified end to end. None is listed yet: the
 read and the view are tested against fixtures shaped like `claude-agent-acp`,
 `codex-acp` and agy updates, not against a live harness session.
 
+## Views
+
+- **Roster**: live node reachability, endpoint descriptors, coarse activity, and per-node detail.
+- **Channel** (owner-only): chronological IRC-style stream over the live fleet `exchange` and `source_gap` feed, merging both ends of a message by `message_id` into one row with stages, grouping threads by `thread_id`, filtering by agent, node, or thread, and displaying explicit `source_gap` rows. Message bodies are never shown (`body: not_recorded` or `retained at node`). Cross-node participants are shown when your grant covers their node; otherwise they appear as 'other node'. Viewers do not see the Channel tab.
+- **Requests**: sessions currently waiting for input or permission (and executor-parked approvals for owners).
+- **Traffic graph and history backfill**: endpoint traffic graph and collector history paging are planned separately.
+
 ## Tool-by-tool comparison
 
 ### RimZ

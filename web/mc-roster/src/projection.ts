@@ -134,6 +134,45 @@ export function formatAgeMs(deltaMs: number): string {
   return `${Math.floor(h / 24)}d`;
 }
 
+export const MAX_CHANNEL_ROWS = 2000;
+
+export interface ChannelStage {
+  node: string;
+  kind: string;
+  sequence: number;
+  observed_at: number;
+  persisted_at: number;
+  source_at?: number;
+  outcome?: string;
+  reason?: string;
+  available: string;
+}
+
+export interface ChannelMessageRow {
+  rowKind: "message";
+  key: string;
+  message_id?: string;
+  reply_id?: number;
+  thread_id?: string;
+  from?: string;
+  to?: string;
+  stages: ChannelStage[];
+  first_at: number;
+  latest_at: number;
+  available: string;
+}
+
+export interface ChannelGapRow {
+  rowKind: "gap";
+  key: string;
+  node: string;
+  reason: string;
+  unknown_loss: boolean;
+  at: number;
+}
+
+export type ChannelRow = ChannelMessageRow | ChannelGapRow;
+
 export class RosterStore {
   readonly subs = new Map<string, SubRecord>();
   private nextSubSeq = 1;
@@ -142,6 +181,10 @@ export class RosterStore {
   attention = new Map<string, AttentionItem>();
   executors = new Map<string, ExecutorView>();
   executorRejections = new Map<string, string>();
+  channelRows: ChannelRow[] = [];
+  channelTruncated = false;
+  private channelByKey = new Map<string, ChannelMessageRow>();
+  private nextGapSeq = 0;
   selectedNode: string | null = null;
   selectedDetailSub: string | null = null;
   selectedExecutorSub: string | null = null;
@@ -205,6 +248,7 @@ export class RosterStore {
     this.attention.clear();
     this.executors.clear();
     this.executorRejections.clear();
+    this.clearChannel();
     this.selectedNode = null;
     this.selectedDetailSub = null;
     this.selectedExecutorSub = null;
@@ -380,6 +424,7 @@ export class RosterStore {
           } else if (rec.kind === "fleet") {
             this.nodes.clear();
             this.nodeOrder = [];
+            this.clearChannel();
           } else if (rec.kind === "attention") {
             this.attention.clear();
           } else if (rec.kind === "executor" && rec.node) {
@@ -538,13 +583,20 @@ export class RosterStore {
             nv.exchanges.push({ event: ev });
             if (nv.exchanges.length > 200) nv.exchanges.shift();
           }
+          if (!nv || (!nv.history_hidden && nv.status !== "removed_retained")) {
+            this.recordChannelExchange(nodeName, ev);
+          }
           return true;
         }
         if (kind === "source_gap") {
           const nodeName = d.node as string;
           const nv = this.nodes.get(nodeName);
+          const gap = d.gap as ExportGap;
           if (nv && !nv.history_hidden && nv.status !== "removed_retained") {
-            nv.source_gaps.push(d.gap as ExportGap);
+            nv.source_gaps.push(gap);
+          }
+          if (!nv || (!nv.history_hidden && nv.status !== "removed_retained")) {
+            this.recordChannelGap(nodeName, gap, msg.at);
           }
           return true;
         }
@@ -560,6 +612,83 @@ export class RosterStore {
         return false;
       }
     }
+  }
+
+  private clearChannel(): void {
+    this.channelRows = [];
+    this.channelByKey.clear();
+    this.channelTruncated = false;
+  }
+
+  private pushChannelRow(row: ChannelRow): void {
+    this.channelRows.push(row);
+    if (this.channelRows.length > MAX_CHANNEL_ROWS) {
+      const dropped = this.channelRows.shift();
+      if (dropped && dropped.rowKind === "message") {
+        this.channelByKey.delete(dropped.key);
+      }
+      this.channelTruncated = true;
+    }
+  }
+
+  private recordChannelExchange(nodeName: string, ev: ExportEvent): void {
+    const at = ev.source_at ?? ev.observed_at;
+    const key = ev.message_id ? `msg:${ev.message_id}:${ev.reply_id ?? ""}` : `ev:${nodeName}:${ev.sequence}`;
+    const stage: ChannelStage = {
+      node: nodeName,
+      kind: ev.kind,
+      sequence: ev.sequence,
+      observed_at: ev.observed_at,
+      persisted_at: ev.persisted_at,
+      source_at: ev.source_at,
+      outcome: ev.outcome,
+      reason: ev.reason,
+      available: ev.available,
+    };
+    const existing = this.channelByKey.get(key);
+    if (existing) {
+      if (
+        existing.stages.some(
+          (s) => s.node === nodeName && s.sequence === ev.sequence && s.kind === ev.kind,
+        )
+      ) {
+        return;
+      }
+      existing.stages.push(stage);
+      if (!existing.from && ev.from) existing.from = ev.from;
+      if (!existing.to && ev.to) existing.to = ev.to;
+      if (!existing.thread_id && ev.thread_id) existing.thread_id = ev.thread_id;
+      existing.first_at = Math.min(existing.first_at, at);
+      existing.latest_at = Math.max(existing.latest_at, at);
+      if (ev.available !== "not_recorded") existing.available = ev.available;
+      return;
+    }
+    const row: ChannelMessageRow = {
+      rowKind: "message",
+      key,
+      message_id: ev.message_id,
+      reply_id: ev.reply_id,
+      thread_id: ev.thread_id,
+      from: ev.from,
+      to: ev.to,
+      stages: [stage],
+      first_at: at,
+      latest_at: at,
+      available: ev.available,
+    };
+    this.channelByKey.set(key, row);
+    this.pushChannelRow(row);
+  }
+
+  private recordChannelGap(nodeName: string, gap: ExportGap, at: number): void {
+    this.pushChannelRow({
+      rowKind: "gap",
+      key: `gap:${nodeName}:${this.nextGapSeq++}:${gap.reason}`,
+      node: nodeName,
+      reason: gap.reason,
+      unknown_loss: gap.unknown_loss,
+      at,
+    });
   }
 
   private maybeQueueAnnouncement(nodeName: string, entry: EndpointEntry, replayed: boolean): void {

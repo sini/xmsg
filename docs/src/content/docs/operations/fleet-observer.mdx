@@ -683,6 +683,9 @@ Set `retention_after_inactive_secs` in the collector configuration (default `604
 
 Per node, the cache retains at most seven days, 10,000 events and 16 MiB of accounted
 metadata, including its latest snapshot. It does not accumulate snapshot archives.
+In the Mission Control browser client, the owner-only Channel view retains at most
+2,000 merged rows (displaying `"showing the last 2000"` when capped), and each
+node view retains at most 200 recent exchanges.
 Page records and their cursor commit together. Replays do not duplicate retained
 rows or refresh their retention age; expiry also runs while polling is idle.
 Retention uses observation time capped by collector receipt time, not a future
