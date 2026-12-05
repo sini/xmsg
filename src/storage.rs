@@ -231,7 +231,8 @@ pub(crate) const SCHEMA_N: &str = r#"
             envelope TEXT NOT NULL,
             delivered_at INTEGER,
             origin TEXT NOT NULL,
-            in_reply_to TEXT
+            in_reply_to TEXT,
+            expires_at INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS idempotency_keys (
@@ -445,6 +446,14 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         conn.execute_batch(crate::session_context::SCHEMA)?;
         conn.execute_batch(crate::activity::SCHEMA)?;
         conn.execute_batch(crate::pairing::store::SCHEMA)?;
+        let svc_has_expiry: bool = conn.query_row(
+            "SELECT COUNT(*)>0 FROM pragma_table_info('svc_pending_messages') WHERE name='expires_at'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !svc_has_expiry {
+            conn.execute_batch("ALTER TABLE svc_pending_messages ADD COLUMN expires_at INTEGER")?;
+        }
         let has_admitted: bool = conn.query_row(
             "SELECT COUNT(*)>0 FROM pragma_table_info('peer_mailbox') WHERE name='admitted'",
             [],
@@ -1162,11 +1171,21 @@ pub fn svc_queue_cap_for_db(db: &std::sync::Arc<std::sync::Mutex<Connection>>) -
     MAX_SVC_QUEUE_PER_SESSION
 }
 
+// Old daemons must not poll expiring rows without enforcing their deadline.
+fn expiring_svc_session(session_id: &str) -> String {
+    format!("svc-expiring:{session_id}")
+}
+
 pub fn count_pending_svc_messages(conn: &Connection, session_id: &str) -> Result<usize> {
+    // Keep undelivered rows charged until normal purge. A polled row can still be awaiting ACK.
     let mut stmt = conn.prepare(
-        "SELECT COUNT(*) FROM svc_pending_messages WHERE session_id = ?1 AND delivered_at IS NULL",
+        "SELECT COUNT(*) FROM svc_pending_messages
+         WHERE session_id IN (?1, ?2) AND delivered_at IS NULL",
     )?;
-    let count: i64 = stmt.query_row(params![session_id], |row| row.get(0))?;
+    let count: i64 = stmt.query_row(
+        params![session_id, expiring_svc_session(session_id)],
+        |row| row.get(0),
+    )?;
     Ok(count as usize)
 }
 
@@ -1178,6 +1197,15 @@ pub fn insert_svc_message_with_cap(
     conn: &Connection,
     msg: &SvcPendingMessage,
     cap: usize,
+) -> Result<bool> {
+    insert_svc_message_with_expiry(conn, msg, cap, None)
+}
+
+pub(crate) fn insert_svc_message_with_expiry(
+    conn: &Connection,
+    msg: &SvcPendingMessage,
+    cap: usize,
+    expires_at: Option<i64>,
 ) -> Result<bool> {
     if has_svc_message(conn, &msg.id)? {
         let _ = upgrade_svc_message_origin(
@@ -1195,11 +1223,18 @@ pub fn insert_svc_message_with_cap(
     }
     let origin_json = serde_json::to_string(&msg.origin)
         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    let expiring_session;
+    let session = if expires_at.is_some() {
+        expiring_session = expiring_svc_session(&msg.session_id);
+        &expiring_session
+    } else {
+        &msg.session_id
+    };
     conn.execute(
-        "INSERT INTO svc_pending_messages (id, session_id, created_at, from_name, bytes, text, envelope, delivered_at, origin, in_reply_to) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO svc_pending_messages (id, session_id, created_at, from_name, bytes, text, envelope, delivered_at, origin, in_reply_to, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             msg.id,
-            msg.session_id,
+            session,
             msg.created_at,
             msg.from_name,
             msg.bytes as i64,
@@ -1208,6 +1243,7 @@ pub fn insert_svc_message_with_cap(
             msg.delivered_at,
             origin_json,
             msg.in_reply_to,
+            expires_at,
         ],
     )?;
     Ok(true)
@@ -1267,9 +1303,17 @@ pub fn get_next_pending_svc_message_excluding(
     in_flight: &std::collections::HashSet<String>,
 ) -> Result<Option<SvcPendingMessage>> {
     let mut stmt = conn.prepare(
-        "SELECT id, session_id, created_at, from_name, bytes, text, envelope, delivered_at, origin, in_reply_to FROM svc_pending_messages WHERE session_id = ?1 AND delivered_at IS NULL ORDER BY created_at ASC, rowid ASC",
+        "SELECT id, session_id, created_at, from_name, bytes, text, envelope, delivered_at, origin, in_reply_to
+         FROM svc_pending_messages
+         WHERE session_id IN (?1, ?2) AND delivered_at IS NULL
+           AND (expires_at IS NULL OR expires_at > ?3)
+         ORDER BY created_at ASC, rowid ASC",
     )?;
-    let mut rows = stmt.query(params![session_id])?;
+    let mut rows = stmt.query(params![
+        session_id,
+        expiring_svc_session(session_id),
+        now_epoch_secs()
+    ])?;
 
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
@@ -1280,7 +1324,7 @@ pub fn get_next_pending_svc_message_excluding(
         let origin = origin_from_sql(row.get(8)?)?;
         return Ok(Some(SvcPendingMessage {
             id,
-            session_id: row.get(1)?,
+            session_id: session_id.to_owned(),
             created_at: row.get(2)?,
             from_name: row.get(3)?,
             bytes: bytes_i64 as usize,
@@ -1298,8 +1342,14 @@ pub fn get_next_pending_svc_message_excluding(
 pub fn ack_svc_message(conn: &Connection, session_id: &str, message_id: &str) -> Result<bool> {
     let now = now_epoch_secs();
     let count = conn.execute(
-        "UPDATE svc_pending_messages SET delivered_at = ?1 WHERE id = ?2 AND session_id = ?3 AND delivered_at IS NULL",
-        params![now, message_id, session_id],
+        "UPDATE svc_pending_messages SET delivered_at = ?1
+         WHERE id = ?2 AND session_id IN (?3, ?4) AND delivered_at IS NULL",
+        params![
+            now,
+            message_id,
+            session_id,
+            expiring_svc_session(session_id)
+        ],
     )?;
     if count > 0 {
         update_message_outcome(conn, message_id, "delivered")?;

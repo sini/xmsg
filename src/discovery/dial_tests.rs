@@ -385,6 +385,7 @@ async fn static_address_wins_over_an_actually_verified_discovered_presence_for_s
         id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
         origin: crate::storage::Origin::anonymous("fixture", &fixture.fs.node_name),
         to: crate::fed::FedTarget {
+            expires_at: None,
             r#ref: "fixture-target".into(),
         },
         body: "fixture".into(),
@@ -1146,6 +1147,7 @@ async fn x6_prepared_send_rejects_a_reloaded_policy_before_request() {
         id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
         origin: crate::storage::Origin::anonymous("fixture", &fixture.fs.node_name),
         to: crate::fed::FedTarget {
+            expires_at: None,
             r#ref: "receiver".into(),
         },
         body: "x6".into(),

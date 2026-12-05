@@ -3323,6 +3323,8 @@ pub enum FedInboxItem {
 #[serde(deny_unknown_fields)]
 pub struct FedTarget {
     pub r#ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
 }
 
 /// A reply between nodes. The `replier`'s node is attested by the receiving node (N-2).
@@ -3958,6 +3960,14 @@ async fn fed_send_message_handler(
         )));
     }
 
+    if service_only {
+        crate::surface::validate_service_expiry(envelope.to.expires_at)?;
+    } else if envelope.to.expires_at.is_some() {
+        return Err(AppError::BadRequest(
+            "a delivery deadline requires a service-only send".into(),
+        ));
+    }
+
     // 1. Check peer config and allow list via single §5/§5.4 decision point.
     let init_peers = fed_state.current_peers();
     let peer_cfg = init_peers.get_authenticated_peer_config(&peer)?;
@@ -4135,6 +4145,7 @@ async fn fed_send_message_handler(
             id: envelope.id.clone(),
             origin: origin.clone(),
             to: FedTarget {
+                expires_at: envelope.to.expires_at,
                 r#ref: target_ref.to_string(),
             },
             body: envelope.body.clone(),
@@ -4394,13 +4405,14 @@ async fn fed_send_message_handler(
     }
 
     // 8. Deliver to local target session
-    let deliver_res = crate::surface::deliver(
+    let deliver_res = crate::surface::deliver_until(
         &fed_state.local(),
         &target,
         &from_name,
         &envelope.id,
         &envelope.body,
         origin,
+        envelope.to.expires_at,
     )
     .await;
 
@@ -4938,6 +4950,7 @@ async fn fed_reply_handler(
                         id: reply.id.clone(),
                         origin: replier.clone(),
                         to: FedTarget {
+                            expires_at: None,
                             r#ref: origin_target_ref,
                         },
                         body: reply.text.clone(),
@@ -6029,7 +6042,7 @@ fn queue_leaf_mailbox_message_in(
     from_name: &str,
     in_reply_to: Option<&str>,
 ) -> Result<DeliveryResponse, AppError> {
-    if envelope.v == SERVICE_ONLY_WIRE_VERSION {
+    if envelope.v == SERVICE_ONLY_WIRE_VERSION || envelope.to.expires_at.is_some() {
         return Err(AppError::OpDenied(
             "service-only delivery is unavailable through a leaf mailbox".into(),
         ));
@@ -10251,6 +10264,7 @@ mod attachment_query_tests {
             id: "item".into(),
             origin: storage::Origin::anonymous("cli", "origin"),
             to: FedTarget {
+                expires_at: None,
                 r#ref: "target".into(),
             },
             body: "text".into(),

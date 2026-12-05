@@ -72,16 +72,22 @@ async fn send_frame_via_agent_sock(
     text: &str,
     key: Option<&str>,
 ) -> Value {
+    request_via_agent_sock(
+        agent_sock,
+        serde_json::json!({
+            "action": action,
+            "to": target_ref,
+            "text": text,
+            "idempotency_key": key,
+        }),
+    )
+    .await
+}
+
+async fn request_via_agent_sock(agent_sock: &Path, send_req: Value) -> Value {
     let stream = UnixStream::connect(agent_sock).await.unwrap();
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
-
-    let send_req = serde_json::json!({
-        "action": action,
-        "to": target_ref,
-        "text": text,
-        "idempotency_key": key,
-    });
     writer
         .write_all(format!("{send_req}\n").as_bytes())
         .await
@@ -731,15 +737,39 @@ async fn service_only_federation_refuses_label_and_leaf_fallbacks() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let sender_address = listener.local_addr().unwrap();
     let (certificate, key, pin) = generate_self_signed_ed25519("sender").unwrap();
+    let hub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_address = hub_listener.local_addr().unwrap();
+    let hub_credentials = generate_self_signed_ed25519("relay").unwrap();
+    let hub_pin = hub_credentials.2.clone();
+    let hub_name = xmsg::node::node_name_from_pin(&hub_pin).unwrap();
+    let mut receiver_relay_policy = service_test_peer("relay", hub_address, hub_pin.clone());
+    receiver_relay_policy.allow.push("relayed".into());
     let receiver_credentials = generate_self_signed_ed25519("receiver").unwrap();
     let receiver_pin = receiver_credentials.2.clone();
     let receiver = create_full_test_node(
         "receiver",
         "guard",
-        vec![service_test_peer("sender", sender_address, pin.clone())],
+        vec![
+            service_test_peer("sender", sender_address, pin.clone()),
+            receiver_relay_policy,
+        ],
         None,
         Some(receiver_credentials),
         "guard",
+    )
+    .await;
+    let mut relay_sender_policy = service_test_peer("sender", sender_address, pin.clone());
+    relay_sender_policy.allow.push("forward".into());
+    let _hub = create_full_test_node(
+        &hub_name,
+        "relay",
+        vec![
+            relay_sender_policy,
+            service_test_peer("receiver", receiver.fed_addr, receiver_pin.clone()),
+        ],
+        Some(hub_listener),
+        Some(hub_credentials),
+        "relay-service",
     )
     .await;
     let mut leaf = service_test_peer("leaf", receiver.fed_addr, receiver_pin.clone());
@@ -750,6 +780,7 @@ async fn service_only_federation_refuses_label_and_leaf_fallbacks() {
         vec![
             service_test_peer("receiver", receiver.fed_addr, receiver_pin),
             leaf,
+            service_test_peer("relay", hub_address, hub_pin),
         ],
         Some(listener),
         Some((certificate, key, pin)),
@@ -789,14 +820,210 @@ async fn service_only_federation_refuses_label_and_leaf_fallbacks() {
     );
 
     let (mut reader, mut writer) = register_guard(&receiver).await;
-    let sent = send_frame_via_agent_sock(
+    let now = xmsg::storage::now_epoch_secs();
+    let expires_at = now + 60;
+    for (version, deadline, error) in [
+        (3, now - 1, "service delivery deadline has expired"),
+        (
+            3,
+            now + 7200,
+            "service delivery deadline exceeds 3600 seconds",
+        ),
+        (
+            2,
+            expires_at,
+            "a delivery deadline requires a service-only send",
+        ),
+    ] {
+        let envelope = xmsg::fed::FedEnvelope {
+            v: version,
+            id: ulid::Ulid::new().to_string(),
+            origin: xmsg::client::Origin::service("sender-service", "sender"),
+            to: xmsg::fed::FedTarget {
+                r#ref: "guard".into(),
+                expires_at: Some(deadline),
+            },
+            body: "must not queue".into(),
+            thread_id: ulid::Ulid::new().to_string(),
+            created_at: now,
+            forwarded: None,
+            attachments: Vec::new(),
+        };
+        let refusal = xmsg::fed::send_federated_message(&sender.fed_state, "receiver", &envelope)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refusal, xmsg::error::AppError::BadRequest(ref detail) if detail == error),
+            "{refusal}"
+        );
+        assert!(
+            !xmsg::storage::has_svc_message(&receiver.db.lock().unwrap(), &envelope.id).unwrap()
+        );
+    }
+
+    let sent = request_via_agent_sock(
         &sender.agent_sock,
-        "send_service",
-        "guard@receiver",
-        "owner alert",
-        None,
+        serde_json::json!({
+            "action": "send_service",
+            "to": "guard@receiver",
+            "text": "owner alert",
+            "expires_at": expires_at,
+        }),
     )
     .await;
     assert_eq!(sent["address"], "guard@receiver", "{sent}");
+    let stored_expiry: i64 = receiver
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT expires_at FROM svc_pending_messages WHERE id = ?1",
+            [sent["message_id"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_expiry, expires_at);
     assert_guard_delivery(&mut reader, &mut writer, &sent).await;
+
+    let forwarded = xmsg::fed::FedEnvelope {
+        v: 3,
+        id: ulid::Ulid::new().to_string(),
+        origin: xmsg::client::Origin::service("sender-service", "sender"),
+        to: xmsg::fed::FedTarget {
+            r#ref: "guard@receiver".into(),
+            expires_at: Some(expires_at),
+        },
+        body: "forwarded owner alert".into(),
+        thread_id: ulid::Ulid::new().to_string(),
+        created_at: now,
+        forwarded: None,
+        attachments: Vec::new(),
+    };
+    let receipt = xmsg::fed::send_federated_message(&sender.fed_state, "relay", &forwarded)
+        .await
+        .unwrap();
+    assert_eq!(receipt.session_id, "guard");
+    let forwarded_expiry: i64 = receiver
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT expires_at FROM svc_pending_messages WHERE id = ?1",
+            [&forwarded.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        forwarded_expiry, expires_at,
+        "relay preserves the original absolute deadline"
+    );
+}
+
+#[tokio::test]
+async fn service_deadline_filters_pending_rows_without_changing_ordinary_inbox() {
+    let node =
+        create_full_test_node("receiver", "local-label", Vec::new(), None, None, "guard").await;
+    let (mut reader, mut writer) = register_guard(&node).await;
+    let ordinary = send_via_agent_sock(&node.agent_sock, "guard@receiver", "owner alert").await;
+    let ordinary_id = ordinary["message_id"].as_str().unwrap();
+    {
+        let db = node.db.lock().unwrap();
+        db.execute_batch("ALTER TABLE svc_pending_messages DROP COLUMN expires_at")
+            .unwrap();
+        xmsg::storage::init_db(&db).unwrap();
+        let deadline: Option<i64> = db
+            .query_row(
+                "SELECT expires_at FROM svc_pending_messages WHERE id = ?1",
+                [ordinary_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            deadline, None,
+            "migration keeps existing rows without a deadline"
+        );
+    }
+    let deadline = xmsg::storage::now_epoch_secs() + 60;
+    let strict = |deadline: Value, key: &'static str| {
+        request_via_agent_sock(
+            &node.agent_sock,
+            serde_json::json!({
+                "action": "send_service",
+                "to": "guard@receiver",
+                "text": "owner alert",
+                "idempotency_key": key,
+                "expires_at": deadline,
+            }),
+        )
+    };
+    for invalid in [
+        serde_json::json!(deadline - 61),
+        serde_json::json!(deadline + 7200),
+        serde_json::json!("invalid"),
+    ] {
+        let refused = strict(invalid, "expired-or-invalid").await;
+        assert_eq!(refused["error"], "bad_request", "{refused}");
+    }
+    let expiring = strict(serde_json::json!(deadline), "expires-before-poll").await;
+    let changes_deadline = strict(serde_json::json!(deadline + 1), "expires-before-poll").await;
+    assert_eq!(changes_deadline["error"], "conflict", "{changes_deadline}");
+    let valid = strict(serde_json::json!(deadline), "valid-at-poll").await;
+    let valid_id = valid["message_id"].as_str().unwrap();
+    let expiring_id = expiring["message_id"].as_str().unwrap();
+    {
+        let db = node.db.lock().unwrap();
+        let legacy_count: i64 = db.query_row(
+            "SELECT COUNT(*) FROM svc_pending_messages WHERE session_id = 'guard' AND delivered_at IS NULL",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(
+            legacy_count, 1,
+            "prior poll query sees only the ordinary message"
+        );
+        assert_eq!(
+            xmsg::storage::count_pending_svc_messages(&db, "guard").unwrap(),
+            3
+        );
+        db.execute(
+            "UPDATE svc_pending_messages SET expires_at = ?1 WHERE id = ?2",
+            rusqlite::params![xmsg::storage::now_epoch_secs(), expiring_id],
+        )
+        .unwrap();
+        assert_eq!(
+            xmsg::storage::count_pending_svc_messages(&db, "guard").unwrap(),
+            3,
+            "expired undelivered rows still count against the physical queue cap"
+        );
+    }
+    assert_guard_delivery(&mut reader, &mut writer, &ordinary).await;
+    assert_guard_delivery(&mut reader, &mut writer, &valid).await;
+    writer
+        .write_all(b"{\"action\":\"poll\",\"waitSecs\":0}\n")
+        .await
+        .unwrap();
+    let no_stale_message = read_json_line(&mut reader).await;
+    assert_eq!(no_stale_message["action"], "timeout", "{no_stale_message}");
+    node.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE svc_pending_messages SET expires_at = ?1 WHERE id = ?2",
+            rusqlite::params![xmsg::storage::now_epoch_secs(), valid_id],
+        )
+        .unwrap();
+    let ack = serde_json::json!({"action":"ack","messageId":valid_id});
+    writer
+        .write_all(format!("{ack}\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_json_line(&mut reader).await["status"], "ok");
+    let db = node.db.lock().unwrap();
+    assert_eq!(
+        xmsg::storage::get_message(&db, valid_id)
+            .unwrap()
+            .unwrap()
+            .outcome,
+        "delivered"
+    );
+    assert!(!xmsg::storage::is_svc_message_acked(&db, expiring_id).unwrap());
 }

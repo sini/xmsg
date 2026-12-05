@@ -106,6 +106,7 @@ impl Node {
                 id: id.into(),
                 origin: storage::Origin::service("source", "hub"),
                 to: fed::FedTarget {
+                    expires_at: None,
                     r#ref: "demo".into(),
                 },
                 body: "ordinary message".into(),

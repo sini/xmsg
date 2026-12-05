@@ -223,6 +223,8 @@ pub enum AgentFrame {
         to: String,
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         idempotency_key: Option<String>,
     },
     Reply {

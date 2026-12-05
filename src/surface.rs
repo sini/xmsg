@@ -1309,7 +1309,28 @@ pub async fn deliver(
     body: &str,
     origin: Origin,
 ) -> Result<(String, String, &'static str), AppError> {
-    deliver_with_in_reply_to(local, target, from_name, message_id, body, origin, None).await
+    deliver_until(local, target, from_name, message_id, body, origin, None).await
+}
+
+pub(crate) async fn deliver_until(
+    local: &Local<'_>,
+    target: &ResolvedTarget,
+    from_name: &str,
+    message_id: &str,
+    body: &str,
+    origin: Origin,
+    expires_at: Option<i64>,
+) -> Result<(String, String, &'static str), AppError> {
+    deliver_impl(
+        local,
+        target,
+        from_name,
+        message_id,
+        body,
+        origin,
+        (None, expires_at),
+    )
+    .await
 }
 
 /// Delivers a message or a pulled leaf-mailbox reply (`in_reply_to = Some(...)`) to a
@@ -1322,6 +1343,27 @@ pub async fn deliver_with_in_reply_to(
     body: &str,
     origin: Origin,
     in_reply_to: Option<&str>,
+) -> Result<(String, String, &'static str), AppError> {
+    deliver_impl(
+        local,
+        target,
+        from_name,
+        message_id,
+        body,
+        origin,
+        (in_reply_to, None),
+    )
+    .await
+}
+
+async fn deliver_impl(
+    local: &Local<'_>,
+    target: &ResolvedTarget,
+    from_name: &str,
+    message_id: &str,
+    body: &str,
+    origin: Origin,
+    (in_reply_to, expires_at): (Option<&str>, Option<i64>),
 ) -> Result<(String, String, &'static str), AppError> {
     crate::fed::check_origin(&origin)?;
     crate::fed::validate_no_control_chars("from_name", from_name)?;
@@ -1713,7 +1755,10 @@ pub async fn deliver_with_in_reply_to(
             {
                 let cap = storage::svc_queue_cap_for_db(local.db);
                 let db = local.db.lock().map_err(db_err)?;
-                if !storage::insert_svc_message_with_cap(&db, &svc_msg, cap).map_err(db_err)? {
+                validate_service_expiry(expires_at)?;
+                if !storage::insert_svc_message_with_expiry(&db, &svc_msg, cap, expires_at)
+                    .map_err(db_err)?
+                {
                     return Err(AppError::ServiceUnavailable(
                         "svc session message queue is full".to_string(),
                     ));
@@ -2615,7 +2660,16 @@ pub async fn send_with_attachments(
     idempotency_key: Option<&str>,
     refs: &[AttachmentRef],
 ) -> Result<SendResult, AppError> {
-    send_impl(state, sender, to, text, idempotency_key, refs, false).await
+    send_impl(
+        state,
+        sender,
+        to,
+        text,
+        idempotency_key,
+        refs,
+        SendMode::Ordinary,
+    )
+    .await
 }
 
 pub(crate) async fn send_service(
@@ -2624,8 +2678,51 @@ pub(crate) async fn send_service(
     to: &str,
     text: &str,
     idempotency_key: Option<&str>,
+    expires_at: Option<i64>,
 ) -> Result<SendResult, AppError> {
-    send_impl(state, sender, to, text, idempotency_key, &[], true).await
+    send_impl(
+        state,
+        sender,
+        to,
+        text,
+        idempotency_key,
+        &[],
+        SendMode::Service(expires_at),
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum SendMode {
+    Ordinary,
+    Service(Option<i64>),
+}
+
+impl SendMode {
+    fn expires_at(self) -> Option<i64> {
+        match self {
+            Self::Ordinary => None,
+            Self::Service(expires_at) => expires_at,
+        }
+    }
+}
+
+pub(crate) fn validate_service_expiry(expires_at: Option<i64>) -> Result<(), AppError> {
+    let Some(expires_at) = expires_at else {
+        return Ok(());
+    };
+    let now = storage::now_epoch_secs();
+    if expires_at <= now {
+        return Err(AppError::BadRequest(
+            "service delivery deadline has expired".into(),
+        ));
+    }
+    if expires_at > now.saturating_add(3600) {
+        return Err(AppError::BadRequest(
+            "service delivery deadline exceeds 3600 seconds".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn send_impl(
@@ -2635,7 +2732,7 @@ async fn send_impl(
     text: &str,
     idempotency_key: Option<&str>,
     refs: &[AttachmentRef],
-    service_only: bool,
+    mode: SendMode,
 ) -> Result<SendResult, AppError> {
     if text.is_empty() {
         return Err(AppError::BadRequest("text must not be empty".to_string()));
@@ -2647,7 +2744,8 @@ async fn send_impl(
         });
     }
     let (target_ref, node) = parse_to(to)?;
-    if service_only {
+    if let SendMode::Service(expires_at) = mode {
+        validate_service_expiry(expires_at)?;
         crate::client::validate_service_name(target_ref).map_err(AppError::BadRequest)?;
         if node.is_none() {
             return Err(AppError::BadRequest(
@@ -2658,11 +2756,11 @@ async fn send_impl(
     let from_name = sender.label(&state.node_name)?;
     let principal = sender.idempotency_principal();
     let refs = attachments::normalize_refs(refs, state.max_attachment_bytes)?;
-    let refs_digest = if service_only {
-        // Strict text sends occupy a distinct idempotency domain from ordinary sends.
-        Some("service-only".to_string())
-    } else {
-        attachment_digest(&refs)?
+    let refs_digest = match mode {
+        SendMode::Ordinary => attachment_digest(&refs)?,
+        // The delivery mode and deadline are part of the keyed submission.
+        SendMode::Service(None) => Some("service-only".to_string()),
+        SendMode::Service(Some(expires_at)) => Some(format!("service-only:{expires_at}")),
     };
 
     let message_id = match idempotency_key {
@@ -2705,6 +2803,7 @@ async fn send_impl(
                     )));
                 }
                 Reservation::Held(r) => {
+                    validate_service_expiry(mode.expires_at())?;
                     // The key follows its message's record, which a later delivery (an ack,
                     // a drained queue) moves from `queued` to `delivered`.
                     let outcome = match r.outcome.as_str() {
@@ -2740,14 +2839,7 @@ async fn send_impl(
         let key = idempotency_key.map(str::to_string);
         tokio::spawn(async move {
             let res = deliver_send(
-                &state,
-                &sender,
-                &to,
-                &text,
-                &from_name,
-                message_id,
-                &refs,
-                service_only,
+                &state, &sender, &to, &text, &from_name, message_id, &refs, mode,
             )
             .await;
             if let Some(key) = key {
@@ -2779,8 +2871,11 @@ async fn deliver_send(
     from_name: &str,
     message_id: String,
     refs: &[AttachmentRef],
-    service_only: bool,
+    mode: SendMode,
 ) -> Result<SendResult, AppError> {
+    let service_only = matches!(mode, SendMode::Service(_));
+    let expires_at = mode.expires_at();
+    validate_service_expiry(expires_at)?;
     prepare_attachment_refs(state, sender, refs).await?;
     let (target_ref, node) = parse_to(to)?;
     let from_name = from_name.to_string();
@@ -2953,13 +3048,14 @@ async fn deliver_send(
                     })
                     .map_err(db_err)?;
                 }
-                let (id, harness, outcome) = deliver(
+                let (id, harness, outcome) = deliver_until(
                     &state.local(),
                     &target,
                     &from_name,
                     &message_id,
                     text,
                     sender.origin(&state.node_name),
+                    expires_at,
                 )
                 .await?;
                 run_post_deliver_pause(&state.node_name, &message_id).await;
@@ -3035,7 +3131,7 @@ async fn deliver_send(
                 id: message_id.clone(),
                 // Its node is attested by the receiver (N-2).
                 origin: sender.origin(&state.node_name),
-                to: crate::fed::FedTarget { r#ref: key.clone() },
+                to: crate::fed::FedTarget { r#ref: key.clone(), expires_at },
                 body: text.to_string(),
                 thread_id: message_id.clone(),
                 created_at: now,
@@ -3910,6 +4006,7 @@ async fn deliver_reply(
                             id: reply_id.clone(),
                             origin: replier_origin,
                             to: crate::fed::FedTarget {
+                                expires_at: None,
                                 r#ref: to.to_string(),
                             },
                             body: text.to_string(),
