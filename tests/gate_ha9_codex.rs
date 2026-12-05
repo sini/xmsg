@@ -7351,6 +7351,12 @@ async fn attachment_operations_reattest_known_codex_root_after_restart() {
 }
 
 async fn va41_restart_fixture(root: &str) -> CodexTestEnv {
+    let env = va41_registered_fixture(root).await;
+    restart_codex_fixture(&env);
+    env
+}
+
+async fn va41_registered_fixture(root: &str) -> CodexTestEnv {
     let env = CodexTestEnv::new();
     let pid = std::process::id();
     let start = xmsg::process::starttime(Path::new(xmsg::process::LIVE_PROC_ROOT), pid).unwrap();
@@ -7366,7 +7372,6 @@ async fn va41_restart_fixture(root: &str) -> CodexTestEnv {
     )
     .await
     .unwrap();
-    restart_codex_fixture(&env);
     env
 }
 
@@ -7460,6 +7465,50 @@ async fn va41_restart_queued_message_wakes_without_mcp_or_hook() {
             .0,
         "accepted"
     );
+}
+
+#[tokio::test]
+async fn restart_queues_first_send_to_codex_root_with_expired_last_seen() {
+    const ROOT: &str = "019a0000-0000-7000-8000-000000000496";
+    let env = va41_registered_fixture(ROOT).await;
+    env.state
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE instance_seen SET last_live = 0 WHERE id = ?1",
+            [ROOT],
+        )
+        .unwrap();
+    restart_codex_fixture(&env);
+
+    let sent = xmsg::surface::send(
+        &env.state,
+        &xmsg::surface::Sender::Anonymous("fixture".into()),
+        ROOT,
+        "RESTART_FIRST_SEND",
+        None,
+    )
+    .await
+    .expect("the first send after restart must reach the parked queue before a scheduler pass");
+    assert_eq!(sent.outcome, "queued");
+
+    let mut relay = tokio::spawn(va41_accept_turn(va41_listener(&env), ROOT));
+    let scheduler = tokio::spawn(xmsg::codex::run_restart_recovery(env.state.clone()));
+    let turn = tokio::time::timeout(Duration::from_secs(4), &mut relay).await;
+    if turn.is_err() {
+        relay.abort();
+    } else {
+        va41_wait_accepted(&env, &sent.message_id).await;
+    }
+    scheduler.abort();
+    let turn = turn
+        .expect("scheduler must deliver the first send")
+        .unwrap();
+    assert!(turn["params"]["input"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("RESTART_FIRST_SEND"));
 }
 
 #[tokio::test]

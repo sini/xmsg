@@ -1175,7 +1175,7 @@ mod tests {
                         assert!(storage::mark_owned_codex_push_unknown(conn, "root", 1, id)?)
                     }
                     "startup" => {
-                        storage::startup_invalidate_codex(conn)?;
+                        storage::startup_invalidate_codex(conn, |_, _| false)?;
                     }
                     _ => unreachable!(),
                 }

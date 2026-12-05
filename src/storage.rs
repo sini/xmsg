@@ -2947,6 +2947,7 @@ pub struct PersistedStaleCodexRoot {
 /// `unknown` with message outcome `delivery_unknown` (§2.5).
 pub fn startup_invalidate_codex(
     conn: &Connection,
+    owner_is_live: impl Fn(u32, &str) -> bool,
 ) -> Result<(
     u64,
     std::collections::HashSet<String>,
@@ -2980,10 +2981,11 @@ pub fn startup_invalidate_codex(
         u32,
         String,
         bool,
+        bool,
     );
     let rows: Vec<CodexRootRow> = {
         let mut stmt = tx.prepare(
-            "SELECT root_id, codex_home, rollout_dev, rollout_ino, label, cwd, generation, revoked, owner_pid, owner_starttime, restart_pending FROM codex_roots",
+            "SELECT root_id, codex_home, rollout_dev, rollout_ino, label, cwd, generation, revoked, owner_pid, owner_starttime, restart_pending, active FROM codex_roots",
         )?;
         let mapped = stmt.query_map([], |r| {
             Ok((
@@ -2998,6 +3000,7 @@ pub fn startup_invalidate_codex(
                 r.get::<_, u32>(8)?,
                 r.get::<_, String>(9)?,
                 r.get::<_, bool>(10)?,
+                r.get::<_, bool>(11)?,
             ))
         })?;
         mapped.collect::<Result<Vec<_>>>()?
@@ -3014,9 +3017,14 @@ pub fn startup_invalidate_codex(
         owner_pid,
         owner_starttime,
         restart_pending,
+        was_active,
     ) in rows
     {
         if rev == 0 {
+            // A live owner renews parked custody once when its active root is invalidated.
+            if was_active && !home.is_empty() && owner_is_live(owner_pid, &owner_starttime) {
+                mark_live(&tx, &id, "codex", now)?;
+            }
             let child_ids: Vec<String> = {
                 let mut cstmt = tx.prepare("SELECT agent_id FROM subagents WHERE parent = ?1")?;
                 let c_rows = cstmt.query_map(params![id], |r| r.get::<_, String>(0))?;

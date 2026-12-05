@@ -2619,7 +2619,9 @@ pub fn init_for_db(
     let (max_gen, revoked, stale_rows) = {
         let conn = db.lock().unwrap();
         crate::observe_effects::autocommit_registered(&conn, |observed_connection| {
-            crate::storage::startup_invalidate_codex(observed_connection)
+            crate::storage::startup_invalidate_codex(observed_connection, |pid, starttime| {
+                is_trusted_codex_owner_step(&config, pid, starttime).is_some()
+            })
         })
         .unwrap_or_default()
     };
