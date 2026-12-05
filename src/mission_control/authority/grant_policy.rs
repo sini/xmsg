@@ -105,7 +105,7 @@ impl GrantPreset {
                 .filter(|p| {
                     !matches!(
                         p,
-                        Permission::Admin | Permission::Approve | Permission::LaunchUnsafe
+                        Permission::Admin | Permission::Approve | Permission::LaunchUnsafe | Permission::Transcript
                     )
                 })
                 .collect(),

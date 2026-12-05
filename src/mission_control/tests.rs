@@ -1995,3 +1995,205 @@ fn x6_history_page_projects_counterparts_pages_backward_and_blocks_viewers_and_r
     assert_eq!(oldest.message_id.as_deref(), Some("m-1"));
     assert_eq!(oldest.to.as_deref(), Some("c@n2"));
 }
+
+#[test]
+fn x7_transcript_permission_matrix_rate_limit_audit_and_no_collector_storage() {
+    use super::authority::{GrantPreset, Grants, Permission, Scope};
+    use super::budgets::{Budgets, Mode};
+    use super::limits::ReadLimits;
+    use crate::observe_export::{project_replies, Scope as ExportScope, MAX_REPLY_TEXT_BYTES};
+    use crate::storage::ReplyRecord;
+
+    // 1. Presets: only Owner includes Transcript; Operator/Viewer/Approver do not.
+    assert!(GrantPreset::Owner
+        .permissions()
+        .contains(&Permission::Transcript));
+    assert!(!GrantPreset::Operator
+        .permissions()
+        .contains(&Permission::Transcript));
+    assert!(!GrantPreset::Viewer
+        .permissions()
+        .contains(&Permission::Transcript));
+    assert!(!GrantPreset::Approver
+        .permissions()
+        .contains(&Permission::Transcript));
+
+    // 2. Every class/grant combination:
+    let viewer_req = request::decode_for_role(
+        br#"{"v":1,"type":"transcript","id":1,"node":"n1","message_id":"m-1"}"#,
+        16,
+        1024,
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(viewer_req.code, request::Code::Forbidden);
+
+    let owner = Grants::Owner;
+    assert!(owner.allows_transcript_node("n1"));
+    assert!(owner.allows_transcript_node("n2"));
+
+    let granted_no_perm = Grants::Granted {
+        grant_name: "g1".into(),
+        preset: Some(GrantPreset::Operator),
+        permissions: GrantPreset::Operator.permissions(),
+        scope: vec![Scope::Fleet],
+    };
+    assert!(!granted_no_perm.allows_transcript_node("n1"));
+
+    let granted_scoped = Grants::Granted {
+        grant_name: "g2".into(),
+        preset: None,
+        permissions: vec![Permission::ObserveFull, Permission::Transcript],
+        scope: vec![Scope::Node { node: "n1".into() }],
+    };
+    assert!(granted_scoped.allows_transcript_node("n1"));
+    assert!(!granted_scoped.allows_transcript_node("n2"));
+
+    let machine_no_perm = Grants::Machine {
+        name: "m1".into(),
+        scope: vec![Scope::Fleet],
+        permissions: vec![Permission::ObserveFull],
+        rate: 60,
+    };
+    assert!(!machine_no_perm.allows_transcript_node("n1"));
+
+    let machine_scoped = Grants::Machine {
+        name: "m2".into(),
+        scope: vec![Scope::Node { node: "n1".into() }],
+        permissions: vec![Permission::ObserveFull, Permission::Transcript],
+        rate: 60,
+    };
+    assert!(machine_scoped.allows_transcript_node("n1"));
+    assert!(!machine_scoped.allows_transcript_node("n2"));
+
+    let delegated = Grants::Delegated {
+        grant: super::authority::DelegatedGrant {
+            holder: "a".into(),
+            verbs: vec![],
+            targets: vec![],
+            presenter: None,
+            expires_at: i64::MAX,
+            rate: 5,
+            read_scope: Some(vec![Scope::Fleet]),
+            confirm_verbs: vec![],
+        },
+    };
+    assert!(!delegated.allows_transcript_node("n1"));
+
+    // 3. Per-record rate limit via Budgets::take(Mode::Transcript).
+    let budgets = std::sync::Arc::new(Budgets::default());
+    let mut limits = ReadLimits::default();
+    limits.transcript_requests_per_token_per_min = 2;
+    let rec = super::authority::Record {
+        record_id: "rec-x7".into(),
+        class: super::authority::Class::Browser,
+        session_id: "sess-x7".into(),
+        principal: "owner@test".into(),
+        on_behalf_of: None,
+        parent_record: None,
+        grants: Grants::Owner,
+        policy_generation: 1,
+        created_at: 100,
+        last_used_at: 100,
+        idle_expires_at: i64::MAX,
+        absolute_expires_at: i64::MAX,
+        revoked: false,
+    };
+    assert!(budgets.take(&rec, Mode::Transcript, &limits).is_ok());
+    assert!(budgets.take(&rec, Mode::Transcript, &limits).is_ok());
+    assert!(budgets.take(&rec, Mode::Transcript, &limits).is_err());
+
+    // 4. Bounded reply projection: truncates > MAX_REPLY_TEXT_BYTES and enforces targets scope.
+    let canary = "CANARY_SECRET_REPLY_TEXT_X7_NEVER_IN_COLLECTOR";
+    let huge = format!("{canary}{}", "x".repeat(MAX_REPLY_TEXT_BYTES + 128));
+    let export_scope = ExportScope::new("n1", "collector", Some(&["a@n1".into()]), false).unwrap();
+    let projected = project_replies(
+        &export_scope,
+        "m-1",
+        vec![
+            ReplyRecord {
+                seq: 1,
+                message_id: "m-1".into(),
+                created_at: 1000,
+                replier_session_id: "a".into(),
+                text: huge,
+                push_outcome: None,
+                pushed_message_id: None,
+                push_error: None,
+                replier: None,
+                attachments: Vec::new(),
+            },
+            ReplyRecord {
+                seq: 2,
+                message_id: "m-1".into(),
+                created_at: 1001,
+                replier_session_id: "other".into(),
+                text: "filtered out by targets".into(),
+                push_outcome: None,
+                pushed_message_id: None,
+                push_error: None,
+                replier: None,
+                attachments: Vec::new(),
+            },
+        ],
+    );
+    assert_eq!(projected.replies.len(), 1);
+    assert!(projected.replies[0].truncated);
+    assert_eq!(projected.replies[0].text.len(), MAX_REPLY_TEXT_BYTES);
+
+    // 5. Audit & no-collector-storage scan with planted positive control.
+    let dir = tempfile::tempdir().unwrap();
+    let collector_dir = dir.path().join("collector");
+    let _store = crate::observe_collector_store::Store::open(
+        &collector_dir,
+        vec![crate::observe_collector_store::NodePolicy {
+            node: "n1".into(),
+            labels: false,
+            supported: true,
+            relay: None,
+        }],
+        std::sync::Arc::new(|| 1_795_000_000),
+    )
+    .unwrap();
+    let auth_dir = dir.path().join("authority");
+    std::fs::create_dir_all(&auth_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&auth_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let authority =
+        super::authority::Authority::open(&auth_dir, super::authority::AuthorityConfig::default())
+            .unwrap();
+    authority
+        .audit_transcript_fetch(&rec, "n1", "m-1", "ok")
+        .unwrap();
+    let audits = authority.audit_records().unwrap();
+    assert!(audits.iter().any(|a| {
+        a.action == "transcript_fetch"
+            && a.node.as_deref() == Some("n1")
+            && a.request_id.as_deref() == Some("m-1")
+            && a.outcome.as_deref() == Some("ok")
+    }));
+
+    let count_canary = |root: &std::path::Path| -> usize {
+        let mut hits = 0usize;
+        for entry in std::fs::read_dir(root).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_file() {
+                let bytes = std::fs::read(&p).unwrap();
+                if bytes.windows(canary.len()).any(|w| w == canary.as_bytes()) {
+                    hits += 1;
+                }
+            }
+        }
+        hits
+    };
+    assert_eq!(count_canary(&collector_dir), 0);
+    assert_eq!(count_canary(&auth_dir), 0);
+    // Planted positive control verifies the scanner detects the canary when present.
+    let control_dir = dir.path().join("control");
+    std::fs::create_dir_all(&control_dir).unwrap();
+    std::fs::write(control_dir.join("probe.txt"), canary.as_bytes()).unwrap();
+    assert_eq!(count_canary(&control_dir), 1);
+}

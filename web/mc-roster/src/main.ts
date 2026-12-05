@@ -1,7 +1,7 @@
 import { executorSelection, sessionPanel, type TreeSelection } from "./session-panel.ts";
 import { executorCommandEnabled, reviewMatches } from "./commands.ts";
 import type { CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
-import { CLIENT_DEFAULTS, RosterStore } from "./projection.ts";
+import { CLIENT_DEFAULTS, RosterStore, transcriptKey } from "./projection.ts";
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "./protocol.ts";
 import type { ServerMessage } from "./protocol.ts";
 import { RosterRenderer } from "./render.ts";
@@ -41,6 +41,7 @@ class MissionControlClient {
   private view: "roster" | "channel" | "graph" | "requests" = "roster";
   private readonly executorSubs = new Map<string, string>();
   private readonly pendingSubscriptions = new Map<number, string>();
+  private readonly pendingTranscripts = new Map<number, string>();
   private readonly expandedNodes = new Set<string>();
   private readonly hiddenHosts = new Set<string>();
   private subscriptionLimit = 16;
@@ -149,6 +150,7 @@ class MissionControlClient {
           this.requestHistoryPage(this.store.historyCursor);
         }
       },
+      onLoadTranscript: (node, messageId) => this.requestTranscript(node, messageId),
     });
   }
 
@@ -213,6 +215,19 @@ class MissionControlClient {
     }
     this.renderNow();
     return true;
+  }
+
+  private requestTranscript(node: string, messageId: string): void {
+    if (this.viewer || !this.store.wsOpen || !this.store.capabilities.includes("transcript")) {
+      return;
+    }
+    const key = transcriptKey(node, messageId);
+    if (this.store.transcripts.get(key)?.loading) return;
+    const id = this.nextId++;
+    this.pendingTranscripts.set(id, key);
+    this.store.transcripts.set(key, { loading: true });
+    this.sendJson({ v: 1, type: "transcript", id, node, message_id: messageId });
+    this.renderNow();
   }
 
   private randomRequestId(): string {
@@ -572,7 +587,15 @@ class MissionControlClient {
         // live_view is offered for owner browsers so "Watch live" knows if the server granted it.
         capabilities: this.viewer
           ? ["observe", "activity"]
-          : ["observe", "activity", "executor", "commands", ...(this.offeredLive ? ["live_view"] : []), "pane_view"],
+          : [
+              "observe",
+              "activity",
+              "executor",
+              "commands",
+              "transcript",
+              ...(this.offeredLive ? ["live_view"] : []),
+              "pane_view",
+            ],
         require: ["observe"],
         client: { name: "mc-web", version: "0.1.0" },
       });
@@ -646,6 +669,16 @@ class MissionControlClient {
             this.renderNow();
             return;
           }
+          const tKey = this.pendingTranscripts.get(msg.re);
+          if (tKey) {
+            this.pendingTranscripts.delete(msg.re);
+            this.store.transcripts.set(tKey, { loading: false, error: msg.code });
+            this.renderNow();
+            return;
+          }
+        }
+        if (msg.type === "transcript") {
+          this.pendingTranscripts.delete(msg.re);
         } else if (msg.type === "receipt") {
           const fromId = msg.re !== undefined ? this.pendingCommands.get(msg.re) : undefined;
           if (msg.re !== undefined) this.pendingCommands.delete(msg.re);
@@ -683,6 +716,16 @@ class MissionControlClient {
             this.renderNow();
             return;
           }
+          const tKey = this.pendingTranscripts.get(msg.re);
+          if (tKey) {
+            this.pendingTranscripts.delete(msg.re);
+            this.store.transcripts.set(tKey, { loading: false, error: msg.code });
+            this.renderNow();
+            return;
+          }
+        }
+        if (msg.type === "transcript") {
+          this.pendingTranscripts.delete(msg.re);
         } else if (msg.type === "error" && msg.re !== undefined) {
           const pending = this.pendingCommands.get(msg.re);
           if (pending) {
@@ -697,6 +740,16 @@ class MissionControlClient {
             this.renderNow();
             return;
           }
+          const tKey = this.pendingTranscripts.get(msg.re);
+          if (tKey) {
+            this.pendingTranscripts.delete(msg.re);
+            this.store.transcripts.set(tKey, { loading: false, error: msg.code });
+            this.renderNow();
+            return;
+          }
+        }
+        if (msg.type === "transcript") {
+          this.pendingTranscripts.delete(msg.re);
         }
         const subscriptionChanged = this.receiveSubscription(msg);
         const commandChanged = this.receiveCommand(msg);
@@ -739,6 +792,7 @@ class MissionControlClient {
       for (const sub of this.executorSubs.values()) this.store.subs.delete(sub);
       this.executorSubs.clear();
       this.pendingSubscriptions.clear();
+      this.pendingTranscripts.clear();
       this.store.executors.clear();
       this.store.executorRejections.clear();
       this.store.selectedExecutorSub = null;

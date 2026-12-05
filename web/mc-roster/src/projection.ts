@@ -9,6 +9,7 @@ import type {
   LiveRow,
   NodeView,
   ServerMessage,
+  TranscriptReply,
 } from "./protocol.ts";
 
 export type ScopeKind = "fleet" | "attention" | "node" | "executor";
@@ -180,6 +181,17 @@ export interface ExecutorDecisionState {
   requestId: string;
 }
 
+export interface TranscriptState {
+  loading: boolean;
+  replies?: TranscriptReply[];
+  hasMore?: boolean;
+  error?: string;
+}
+
+export function transcriptKey(node: string, messageId: string): string {
+  return `${node}\0${messageId}`;
+}
+
 export class RosterStore {
   readonly subs = new Map<string, SubRecord>();
   private nextSubSeq = 1;
@@ -195,6 +207,7 @@ export class RosterStore {
   historyTruncated = false;
   historyLoading = false;
   historyLoaded = false;
+  transcripts = new Map<string, TranscriptState>();
   private channelByKey = new Map<string, ChannelMessageRow>();
   private nextGapSeq = 0;
   executorDecisions = new Map<string, ExecutorDecisionState>();
@@ -409,6 +422,14 @@ export class RosterStore {
           const atA = a.rowKind === "message" ? a.first_at : a.at;
           const atB = b.rowKind === "message" ? b.first_at : b.at;
           return atA - atB;
+        });
+        return true;
+      }
+      case "transcript": {
+        this.transcripts.set(transcriptKey(msg.node, msg.message_id), {
+          loading: false,
+          replies: msg.replies,
+          hasMore: msg.has_more,
         });
         return true;
       }

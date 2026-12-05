@@ -415,6 +415,26 @@ impl Client {
         crate::observe_collector_decode::decode_page(&bytes).map_err(|_| Error::Malformed)
     }
 
+    pub async fn reply_text(
+        &self,
+        node: &str,
+        message_id: &str,
+    ) -> Result<crate::observe_export::ExportRepliesResponse, Error> {
+        let index = self
+            .sources
+            .iter()
+            .position(|source| source.node == node)
+            .ok_or(Error::Configuration)?;
+        let mut url = reqwest::Url::parse("https://collector.invalid/fed/v2/observe/reply")
+            .map_err(|_| Error::Configuration)?;
+        url.query_pairs_mut()
+            .append_pair("v", "2")
+            .append_pair("message_id", message_id);
+        let path = format!("{}?{}", url.path(), url.query().unwrap_or_default());
+        let bytes = self.get(index, path).await?;
+        serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)
+    }
+
     async fn get(&self, index: usize, path: String) -> Result<Vec<u8>, Error> {
         let source = self.sources.get(index).ok_or(Error::Configuration)?;
         if !source.supported {

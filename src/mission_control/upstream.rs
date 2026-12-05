@@ -31,11 +31,30 @@ pub(super) struct HistoryPageOutput {
     pub truncated: bool,
 }
 
+pub(crate) trait TranscriptFetcher: Send + Sync {
+    fn fetch_replies<'a>(
+        &'a self,
+        node: &'a str,
+        message_id: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        crate::observe_export::ExportRepliesResponse,
+                        crate::observe_collector_net::Error,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    >;
+}
+
 pub(crate) struct ReadHub {
     state: Mutex<ReadState>,
     changed: tokio::sync::watch::Sender<u64>,
     pub(super) budgets: std::sync::Arc<super::budgets::Budgets>,
     history_store: Mutex<Option<std::sync::Arc<crate::observe_collector_store::Store>>>,
+    transcript_fetcher: Mutex<Option<std::sync::Arc<dyn TranscriptFetcher>>>,
     #[cfg(test)]
     snapshot_hold: Mutex<Option<Duration>>,
 }
@@ -53,6 +72,7 @@ impl ReadHub {
             changed: tokio::sync::watch::channel(0).0,
             budgets: std::sync::Arc::default(),
             history_store: Mutex::new(None),
+            transcript_fetcher: Mutex::new(None),
             #[cfg(test)]
             snapshot_hold: Mutex::new(None),
             state: Mutex::new(ReadState {
@@ -298,6 +318,56 @@ impl ReadHub {
             retained_from: raw.retained_from_ms,
             truncated: raw.truncated,
         })
+    }
+
+    pub(crate) fn set_transcript_fetcher(&self, fetcher: std::sync::Arc<dyn TranscriptFetcher>) {
+        *self.transcript_fetcher.lock().unwrap() = Some(fetcher);
+    }
+
+    pub(super) async fn fetch_transcript(
+        &self,
+        grants: &[super::authority::Scope],
+        node: &str,
+        message_id: &str,
+        masked: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Result<crate::observe_export::ExportRepliesResponse, super::request::Code> {
+        use super::request::Code;
+        let scope = super::authority::Scope::Node {
+            node: node.to_owned(),
+        };
+        let proj = Projection {
+            viewer: false,
+            scope: &scope,
+            grants,
+            masked,
+            activity: false,
+        };
+        {
+            let state = self.state.lock().map_err(|_| Code::Internal)?;
+            let Some(nv) = state.hub.nodes_ref().get(node) else {
+                return Err(Code::NotFoundOrDenied);
+            };
+            if nv.status == Status::RemovedRetained
+                || nv.history_hidden
+                || masked(node)
+                || !proj.node_allowed(node)
+            {
+                return Err(Code::NotFoundOrDenied);
+            }
+        }
+        let fetcher = self
+            .transcript_fetcher
+            .lock()
+            .map_err(|_| Code::Internal)?
+            .clone()
+            .ok_or(Code::Unavailable)?;
+        fetcher
+            .fetch_replies(node, message_id)
+            .await
+            .map_err(|err| match err {
+                crate::observe_collector_net::Error::Configuration => Code::NotFoundOrDenied,
+                _ => Code::Unavailable,
+            })
     }
 
     #[cfg(test)]

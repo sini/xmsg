@@ -667,6 +667,7 @@ async fn test_gate3_symmetric_reply_federated() {
         "node_a",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "node_b".to_string(),
             address: node_b_addr.to_string(),
             pin: Some(pin_b.clone()),
@@ -688,6 +689,7 @@ async fn test_gate3_symmetric_reply_federated() {
         "node_b",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "node_a".to_string(),
             address: node_a_addr.to_string(),
             pin: Some(pin_a.clone()),
@@ -1305,6 +1307,7 @@ async fn test_ng1_37_bare_host_nickname_and_unknown_node_candidates() {
         "vic.cortex",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "sini.cortex".to_string(),
             address: addr_sini2.to_string(),
             pin: Some(creds_sini.2.clone()),
@@ -1338,6 +1341,7 @@ async fn test_ng1_37_bare_host_nickname_and_unknown_node_candidates() {
         &nick_canonical,
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "sini.cortex".to_string(),
             address: addr_sini2.to_string(),
             pin: Some(creds_sini.2.clone()),
@@ -1378,6 +1382,7 @@ async fn test_ng1_37_bare_host_nickname_and_unknown_node_candidates() {
         vec![
             PeerConfig {
                 observe_labels: false,
+                observe_transcript: false,
                 name: "vic.cortex".to_string(),
                 address: addr_vic.to_string(),
                 pin: Some(creds_vic.2.clone()),
@@ -1392,6 +1397,7 @@ async fn test_ng1_37_bare_host_nickname_and_unknown_node_candidates() {
             },
             PeerConfig {
                 observe_labels: false,
+                observe_transcript: false,
                 name: "uplink".to_string(),
                 address: addr_nick.to_string(),
                 pin: Some(creds_nick.2.clone()),

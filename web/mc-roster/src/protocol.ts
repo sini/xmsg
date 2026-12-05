@@ -301,7 +301,7 @@ const ERROR_CODE = new Set([
 ]);
 const EXECUTOR_VERBS = new Set(["dispatch", "stop", "decide"]);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
-const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "live_view", "pane_view"]);
+const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "live_view", "pane_view", "transcript"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 
@@ -546,6 +546,15 @@ export interface LiveRow {
   text: string;
 }
 
+export interface TranscriptReply {
+  seq: number;
+  message_id: string;
+  created_at: number;
+  replier_session_id: string;
+  text: string;
+  truncated: boolean;
+}
+
 export type ServerMessage =
   | {
       v: 1;
@@ -605,6 +614,15 @@ export type ServerMessage =
       before?: string;
       retained_from?: number;
       truncated: boolean;
+    }
+  | {
+      v: 1;
+      type: "transcript";
+      re: number;
+      node: string;
+      message_id: string;
+      replies: TranscriptReply[];
+      has_more: boolean;
     }
   | { v: 1; type: "error"; re?: number; code: string; fatal: boolean };
 
@@ -1258,6 +1276,33 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         before: o.before === undefined ? undefined : asString(o.before, "history_page.before"),
         retained_from: o.retained_from === undefined ? undefined : asInt(o.retained_from, "history_page.retained_from", 0),
         truncated: asBool(o.truncated, "history_page.truncated"),
+      };
+    }
+    case "transcript": {
+      asObject(o, "transcript", new Set(["v", "type", "re", "node", "message_id", "replies", "has_more"]));
+      const replies = asArray(o.replies, "transcript.replies").map((raw) => {
+        const item = asObject(
+          raw,
+          "transcript.replies[]",
+          new Set(["seq", "message_id", "created_at", "replier_session_id", "text", "truncated"]),
+        );
+        return {
+          seq: asInt(item.seq, "transcript.replies[].seq", 0),
+          message_id: asString(item.message_id, "transcript.replies[].message_id"),
+          created_at: asInt(item.created_at, "transcript.replies[].created_at", 0),
+          replier_session_id: asString(item.replier_session_id, "transcript.replies[].replier_session_id"),
+          text: asString(item.text, "transcript.replies[].text"),
+          truncated: asBool(item.truncated, "transcript.replies[].truncated"),
+        };
+      });
+      return {
+        v: 1,
+        type: "transcript",
+        re: asInt(o.re, "transcript.re", 1),
+        node: asString(o.node, "transcript.node"),
+        message_id: asString(o.message_id, "transcript.message_id"),
+        replies,
+        has_more: asBool(o.has_more, "transcript.has_more"),
       };
     }
     case "tick": {

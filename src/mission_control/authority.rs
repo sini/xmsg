@@ -270,6 +270,27 @@ impl Grants {
             Self::Delegated { .. } => false,
         }
     }
+
+    pub(super) fn allows_transcript_node(&self, node: &str) -> bool {
+        if !self.has_permission(Permission::Transcript) {
+            return false;
+        }
+        let in_scope = |scope: &[Scope]| {
+            scope.iter().any(|allowed| match allowed {
+                Scope::Fleet => true,
+                Scope::Node { node: allowed_node } => allowed_node == node,
+                Scope::Executor { .. }
+                | Scope::Session { .. }
+                | Scope::Attention
+                | Scope::LiveView { .. } => false,
+            })
+        };
+        match self {
+            Self::Owner => true,
+            Self::Granted { scope, .. } | Self::Machine { scope, .. } => in_scope(scope),
+            Self::Delegated { .. } => false,
+        }
+    }
 }
 
 pub(super) fn scope_contained(requested: &Scope, allowed: &[Scope]) -> bool {
@@ -1439,6 +1460,32 @@ impl Authority {
         let mut state = self.locked()?;
         let tx = state.conn.transaction()?;
         audit(&tx, now(), action, None, None)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn audit_transcript_fetch(
+        &self,
+        record: &Record,
+        node: &str,
+        message_id: &str,
+        outcome: &str,
+    ) -> Result<()> {
+        let mut state = self.locked()?;
+        let tx = state.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO audit(at, action, principal, record_id, on_behalf_of, node, verb, request_id, outcome)
+             VALUES (?1, 'transcript_fetch', ?2, ?3, ?4, ?5, 'transcript', ?6, ?7)",
+            params![
+                now(),
+                record.principal,
+                record.record_id,
+                record.on_behalf_of,
+                node,
+                message_id,
+                outcome,
+            ],
+        )?;
         tx.commit()?;
         Ok(())
     }

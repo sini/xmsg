@@ -126,6 +126,19 @@ to populate **Channel** and **Graph**, with **Load older** paging and an explici
 `history before <time> is not retained` boundary when the store's retention
 floor is reached. Viewers do not receive history backfill.
 
+### On-demand reply text
+
+Reply exchanges in **Channel** offer an on-demand **Show reply** action when
+both consents are present: the session carries the `transcript` grant permission
+(included in the `owner` preset, absent from `operator`, `approver`, and
+`viewer`, and never granted to viewers) and the reporting node enables
+`observe_transcript: true` on its collector peer/rule (off by default). When
+requested (`transcript`), Mission Control fetches bounded `replies.text` on
+demand from the reporting node via `/fed/v2/observe/reply` (or through a
+relayed leaf's existing `observe` hub path), truncating responses over 16 KiB,
+auditing every request on both ends without logging text, and never storing
+reply text in the collector database.
+
 ## Planned Mission Control command protocol
 
 The command protocol is planned. The production collector keeps the command

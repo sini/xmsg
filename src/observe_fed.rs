@@ -1,6 +1,6 @@
 use crate::error::AppError;
 use crate::fed::{AuthenticatedPeer, FedState, PeerConfig, PeersMap};
-use crate::observe_export::{ExportQuery, Scope, SnapshotQuery};
+use crate::observe_export::{ExportQuery, ReplyQuery, Scope, SnapshotQuery};
 use axum::extract::{Query, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -136,6 +136,7 @@ pub fn router(fed: Arc<FedState>) -> Router {
     Router::new()
         .route("/fed/v2/observe/events", get(events))
         .route("/fed/v2/observe/snapshot", get(snapshot))
+        .route("/fed/v2/observe/reply", get(reply))
         .with_state(state)
 }
 
@@ -198,6 +199,72 @@ async fn snapshot(State(state): State<Arc<ExportState>>, request: Request) -> Re
         Ok(result) => result.unwrap_or_else(IntoResponse::into_response),
         Err(_) => unavailable().into_response(),
     }
+}
+
+async fn reply(State(state): State<Arc<ExportState>>, request: Request) -> Response {
+    match tokio::time::timeout(REQUEST_BUDGET, reply_inner(state, request)).await {
+        Ok(result) => result.unwrap_or_else(IntoResponse::into_response),
+        Err(_) => unavailable().into_response(),
+    }
+}
+
+async fn reply_inner(state: Arc<ExportState>, request: Request) -> Result<Response, AppError> {
+    let admission = admit(&state, &request)?;
+    if !admission.config.observe_transcript {
+        tracing::info!(
+            peer = %admission.peer,
+            outcome = "denied",
+            "observe transcript reply refused: observe_transcript disabled"
+        );
+        return Err(AppError::Denied(
+            "transcript export is not enabled for this peer".into(),
+        ));
+    }
+    query_shape(&request)?;
+    let Query(query) = Query::<ReplyQuery>::try_from_uri(request.uri()).map_err(|_| bad_query())?;
+    query.validate().map_err(|_| bad_query())?;
+    let scope = Scope::new(
+        &state.fed.node_name,
+        &admission.peer,
+        admission.config.targets.as_deref(),
+        false,
+    )
+    .map_err(|_| unavailable())?;
+    let slot = state
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AppError::RateLimited("observation export busy".into()))?;
+    let reader = state.fed.clone();
+    let msg_id = query.message_id.clone();
+    let payload = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let db = reader.db.lock().map_err(|_| unavailable())?;
+        let mut records =
+            crate::storage::get_all_replies(&db, &msg_id).map_err(|_| unavailable())?;
+        if records.is_empty() {
+            if let Some(pushed) =
+                crate::storage::get_reply_by_pushed_id(&db, &msg_id).map_err(|_| unavailable())?
+            {
+                records.push(pushed);
+            }
+        }
+        Ok::<_, AppError>(crate::observe_export::project_replies(
+            &scope, &msg_id, records,
+        ))
+    })
+    .await
+    .map_err(|_| unavailable())??;
+    tracing::info!(
+        peer = %admission.peer,
+        message_id = %query.message_id,
+        count = payload.replies.len(),
+        has_more = payload.has_more,
+        "observe transcript reply read"
+    );
+    let response = Json(payload).into_response();
+    current(&state, &admission)?;
+    Ok(response)
 }
 
 async fn snapshot_inner(state: Arc<ExportState>, request: Request) -> Result<Response, AppError> {

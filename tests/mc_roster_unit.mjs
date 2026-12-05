@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { CLIENT_DEFAULTS, MAX_CHANNEL_ROWS, RosterStore, shouldResetBackoff } from "../web/mc-roster/src/projection.ts";
+import { CLIENT_DEFAULTS, MAX_CHANNEL_ROWS, RosterStore, shouldResetBackoff, transcriptKey } from "../web/mc-roster/src/projection.ts";
 import { DecodeError, decodeServerMessage, parseStrictJson } from "../web/mc-roster/src/protocol.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1078,6 +1078,44 @@ test("X6: history_page backfills channelRows chronologically, deduplicates live 
   assert.equal(store.channelRows[0].message_id, "m-old");
   assert.equal(store.channelRows[1].message_id, "m-live");
   assert.equal(store.channelRows[1].stages.length, 1);
+});
+
+test("X7: transcript decodes strictly and stores replies on demand", () => {
+  const store = new RosterStore();
+  const helloRaw = JSON.stringify({
+    v: 1, type: "hello", re: 1, protocol: 1,
+    capabilities: ["observe", "activity", "transcript"],
+    connection: "live", actor: { principal: "p_1", display: "owner", class: "browser" }, lease_expires_at: 9999999,
+    server_at: 1000,
+    limits: {
+      max_client_message_bytes: 16384,
+      max_server_message_bytes: 262144,
+      max_json_depth: 16,
+      subscriptions_per_connection: 16,
+      tick_interval_ms: 15000,
+    },
+  });
+  store.applyMessage(decodeServerMessage(helloRaw), Buffer.byteLength(helloRaw), 1000);
+  assert.equal(store.capabilities.includes("transcript"), true);
+
+  const trRaw = JSON.stringify({
+    v: 1, type: "transcript", re: 4, node: "n1", message_id: "m-1",
+    replies: [{
+      seq: 1, message_id: "m-1", created_at: 1795000200,
+      replier_session_id: "b", text: "ack from b", truncated: false,
+    }],
+    has_more: false,
+  });
+  store.applyMessage(decodeServerMessage(trRaw), Buffer.byteLength(trRaw), 2000);
+  const tState = store.transcripts.get(transcriptKey("n1", "m-1"));
+  assert.equal(tState?.loading, false);
+  assert.equal(tState?.replies?.length, 1);
+  assert.equal(tState?.replies?.[0].text, "ack from b");
+
+  assert.throws(
+    () => decodeServerMessage(JSON.stringify({ v: 1, type: "transcript", re: 4, node: "n1", message_id: "m-1", replies: [], has_more: false, extra: 1 })),
+    DecodeError,
+  );
 });
 
 test("tmux metadata is decoded for executor snapshots and rejects invalid wire values", () => {
