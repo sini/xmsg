@@ -314,6 +314,7 @@
   "strict_steer_and_interrupt_require_generation_and_turn",
   "supervisor::tests::a_dispatch_with_its_own_base_revision_builds_its_workspace_at_that_commit",
   "supervisor::tests::a_launched_teammate_is_ready_only_once_running_and_registered_on_the_bus",
+  "supervisor::tests::a_parked_permission_request_sends_one_pointer_over_a_live_bus",
   "supervisor::tests::a_permission_request_in_an_unknown_turn_is_cancelled_and_recorded",
   "supervisor::tests::a_permission_request_the_executor_cannot_park_is_cancelled_recorded_and_shown_in_status",
   "supervisor::tests::a_refusal_that_cannot_be_recorded_ends_the_session_loop",

@@ -446,6 +446,7 @@ enum AcpScenario {
     UnsupportedRequest,
     RefusedPermission,
     ExpiredPermission,
+    NotifiedPermission,
     AutoCancelledPermission,
     UnrecordedRefusal,
     Readiness,
@@ -470,6 +471,10 @@ fn a_permission_request_the_executor_cannot_park_is_cancelled_recorded_and_shown
 #[test]
 fn an_expired_parked_permission_request_is_cancelled_and_recorded() {
     real_acp_fixture(AcpScenario::ExpiredPermission);
+}
+#[test]
+fn a_parked_permission_request_sends_one_pointer_over_a_live_bus() {
+    real_acp_fixture(AcpScenario::NotifiedPermission);
 }
 #[test]
 fn a_permission_request_in_an_unknown_turn_is_cancelled_and_recorded() {
@@ -581,10 +586,16 @@ fn real_acp_fixture(scenario: AcpScenario) {
         scenario,
         AcpScenario::RefusedPermission
             | AcpScenario::ExpiredPermission
+            | AcpScenario::NotifiedPermission
             | AcpScenario::AutoCancelledPermission
             | AcpScenario::UnrecordedRefusal
     );
-    let expired_permission = matches!(scenario, AcpScenario::ExpiredPermission);
+    // A notified request is an expiring one whose notice goes over a live scratch bus.
+    let notified = matches!(scenario, AcpScenario::NotifiedPermission);
+    let expired_permission = matches!(
+        scenario,
+        AcpScenario::ExpiredPermission | AcpScenario::NotifiedPermission
+    );
     let auto_cancelled = matches!(scenario, AcpScenario::AutoCancelledPermission);
     let unrecorded_refusal = matches!(scenario, AcpScenario::UnrecordedRefusal);
     let readiness = matches!(scenario, AcpScenario::Readiness);
@@ -648,10 +659,15 @@ fn real_acp_fixture(scenario: AcpScenario) {
             });
         }
     }
+    let watcher_address = format!("approval_watcher@{}", local_node_name());
     if expired_permission {
-        // No bus is configured here, so the listed address is recorded as not_configured.
+        // Without a bus the listed address is recorded as not_configured.
         config.approval = Some(crate::approval::ApprovalPolicy {
-            notify: vec!["orchestrator@node".into()],
+            notify: vec![if notified {
+                watcher_address.clone()
+            } else {
+                "orchestrator@node".into()
+            }],
             ..Default::default()
         });
     }
@@ -750,6 +766,8 @@ fn real_acp_fixture(scenario: AcpScenario) {
         configuration.programs[0].arguments.extend([
             if auto_cancelled {
                 "autocancel"
+            } else if notified {
+                "notified"
             } else {
                 "permission"
             }
@@ -789,7 +807,8 @@ fn real_acp_fixture(scenario: AcpScenario) {
         }
     }
     let bus_dir = root.join("bus");
-    if readiness {
+    let live_bus = readiness || notified;
+    if live_bus {
         fs::create_dir(&bus_dir).unwrap();
         fs::set_permissions(&bus_dir, fs::Permissions::from_mode(0o700)).unwrap();
         configuration.bus = Some(crate::content::BusConfig {
@@ -1089,7 +1108,8 @@ fn real_acp_fixture(scenario: AcpScenario) {
     let mut good = ControlRequest::dispatch("real-acp".into(), "only fake brief".into());
     if expired_permission {
         // The parked request expires at the prompt's deadline, a few seconds out.
-        good.deadline = Some(now + 5);
+        // A live scratch bus first has to start and register the teammate, so allow longer.
+        good.deadline = Some(now + if notified { 20 } else { 5 });
     }
     if prelaunch_failure {
         good.target = Some(Target::Team {
@@ -1154,7 +1174,7 @@ fn real_acp_fixture(scenario: AcpScenario) {
         )
         .unwrap()
     };
-    let _bus_daemon = readiness.then(|| {
+    let _bus_daemon = live_bus.then(|| {
         let starting = session_report(&service).0;
         assert_eq!(starting.state, crate::protocol::SessionState::Starting);
         assert!(!starting.ready && starting.address.is_none());
@@ -1192,6 +1212,11 @@ fn real_acp_fixture(scenario: AcpScenario) {
                     "{name}={}",
                     std::env::current_exe().unwrap().display()
                 ))
+                .arg("--svc-exe")
+                .arg(format!(
+                    "approval_watcher={}",
+                    std::env::current_exe().unwrap().display()
+                ))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1213,6 +1238,29 @@ fn real_acp_fixture(scenario: AcpScenario) {
             std::thread::sleep(Duration::from_millis(10));
         }
         (daemon, name)
+    });
+    // The notify address: a real service on the scratch bus, registered before any request parks.
+    let watcher_runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut watcher = notified.then(|| {
+        let bus = configuration.bus.as_ref().unwrap();
+        let watcher = watcher_runtime
+            .block_on(xmsg::client::RegisteredService::register(
+                xmsg::client::ClientOptions {
+                    register_socket: bus.register_socket.clone(),
+                    agent_socket: bus.agent_socket.clone(),
+                    max_frame_bytes: 1024 * 1024,
+                    operation_timeout: Duration::from_secs(5),
+                    service: "approval_watcher".into(),
+                    expected_node: None,
+                    daemon_uid: xmsg::client::current_uid(),
+                },
+            ))
+            .unwrap();
+        assert_eq!(watcher.address(), Some(watcher_address.as_str()));
+        watcher
     });
     let controller = SupervisorController::new(runtime.clone());
     let started = if prelaunch_failure || explicit_base || self_ended {
@@ -1780,11 +1828,13 @@ fn real_acp_fixture(scenario: AcpScenario) {
         ]
     );
     assert_eq!(methods[4], "session/prompt");
-    assert_eq!(
-        frames[1]["params"]["mcpServers"],
-        serde_json::json!([]),
-        "absent owner bus configuration created a content service"
-    );
+    if !live_bus {
+        assert_eq!(
+            frames[1]["params"]["mcpServers"],
+            serde_json::json!([]),
+            "absent owner bus configuration created a content service"
+        );
+    }
     assert_eq!(frames[4]["params"]["prompt"][0]["text"], "only fake brief");
     if unrecorded_refusal {
         service
@@ -1867,7 +1917,7 @@ fn real_acp_fixture(scenario: AcpScenario) {
         );
     } else if refused_permission {
         // An expiring request is answered only once its deadline passes, so allow several phases.
-        let mut denied = (0..4)
+        let mut denied = (0..if notified { 10 } else { 4 })
             .find_map(|_| accept_fixture(&buffer_barrier, "native permission answer").ok())
             .unwrap();
         let mut notice = [0];
@@ -1905,7 +1955,9 @@ fn real_acp_fixture(scenario: AcpScenario) {
         );
         let last = status.attention.last_refused_permission.unwrap();
         let (tool, reason) = match scenario {
-            AcpScenario::ExpiredPermission => (Some("refused-tool"), "expired"),
+            AcpScenario::ExpiredPermission | AcpScenario::NotifiedPermission => {
+                (Some("refused-tool"), "expired")
+            }
             AcpScenario::AutoCancelledPermission => (None, "turn_not_live"),
             _ => (Some("refused-tool"), "not_supported"),
         };
@@ -1943,12 +1995,53 @@ fn real_acp_fixture(scenario: AcpScenario) {
                 .unwrap();
             rows
         };
-        let expected: Vec<(String, String)> = if expired_permission {
+        let expected: Vec<(String, String)> = if notified {
+            vec![(watcher_address.clone(), "sent".into())]
+        } else if expired_permission {
             vec![("orchestrator@node".into(), "not_configured".into())]
         } else {
             vec![]
         };
         assert_eq!(notices, expected);
+        if let Some(watcher) = &mut watcher {
+            // The harness sent its request twice; the watcher must hold exactly one pointer.
+            let mut received = Vec::new();
+            while let Some(delivery) = watcher_runtime.block_on(watcher.poll(2)).unwrap() {
+                watcher_runtime
+                    .block_on(watcher.ack(delivery.message_id()))
+                    .unwrap();
+                received.push(delivery.text().to_owned());
+            }
+            assert_eq!(received.len(), 1, "pointer messages received: {received:?}");
+            let (approval_id, expires_at): (String, i64) = service
+                .journal
+                .lock()
+                .unwrap()
+                .db
+                .query_row(
+                    "SELECT approval_id,json_extract(record,'$.expires_at') FROM native_pending",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let text = &received[0];
+            for required in [
+                format!("session={}", started.identity.session_id),
+                "generation=1".into(),
+                format!("approval_id={approval_id}"),
+                format!("expires_at={expires_at}"),
+            ] {
+                assert!(text.contains(&required), "{required} missing: {text}");
+            }
+            for absent in [
+                "write outside the sandbox",
+                "refused-tool",
+                "once",
+                "approve",
+            ] {
+                assert!(!text.contains(absent), "{absent} in the pointer: {text}");
+            }
+        }
     }
     if fairness {
         let mut buffered = accept_fixture(&buffer_barrier, "buffered native fairness").unwrap();

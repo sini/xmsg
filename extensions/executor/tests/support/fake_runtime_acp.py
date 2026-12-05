@@ -36,7 +36,8 @@ model = "fake-model"
 mode = "default"
 fairness = len(sys.argv) > 3 and sys.argv[3] == "fairness"
 unsupported = len(sys.argv) > 3 and sys.argv[3] == "unsupported"
-permission = len(sys.argv) > 3 and sys.argv[3] == "permission"
+notified = len(sys.argv) > 3 and sys.argv[3] == "notified"
+permission = len(sys.argv) > 3 and sys.argv[3] in ("permission", "notified")
 autocancel = len(sys.argv) > 3 and sys.argv[3] == "autocancel"
 prompt_id = None
 
@@ -103,9 +104,12 @@ for raw in sys.stdin:
                 "options": [{"optionId": "once", "name": "Once", "kind": "allow_once"}]}}), flush=True)
             continue
         if permission:
-            print(json.dumps({"jsonrpc": "2.0", "id": 901, "method": "session/request_permission", "params": {
+            request = json.dumps({"jsonrpc": "2.0", "id": 901, "method": "session/request_permission", "params": {
                 "sessionId": session, "toolCall": {"toolCallId": "refused-tool", "title": "write outside the sandbox"},
-                "options": [{"optionId": "once", "name": "Once", "kind": "allow_once"}]}}), flush=True)
+                "options": [{"optionId": "once", "name": "Once", "kind": "allow_once"}]}})
+            # A notified run sends the same request again: it must not be announced twice.
+            for _ in range(2 if notified else 1):
+                print(request, flush=True)
             continue
         if fairness:
             frames = []
