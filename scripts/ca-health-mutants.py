@@ -55,7 +55,7 @@ def main():
         tree = Path(temp)
         for name in ("Cargo.toml", "Cargo.lock"):
             shutil.copyfile(ROOT / name, tree / name)
-        for name in ("src", "tests", "scripts", "ci", "assets"):
+        for name in ("src", "tests", "scripts", "ci", "assets", "web"):
             if (ROOT / name).exists():
                 shutil.copytree(ROOT / name, tree / name)
         compile_assets = asset_hashes(ROOT)
