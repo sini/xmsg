@@ -473,6 +473,7 @@
   "supervisor::tests::r7_replace_failed_launch_is_visible_and_not_retried",
   "supervisor::tests::r8_replace_worktree_carries_over_dirty_and_refuses_tampered",
   "supervisor::tests::r9_replace_idempotency_and_conflict",
+  "supervisor::tests::readopted_runtime_picks_up_new_bus_socket_dir_without_new_generation",
   "supervisor::tests::real_acp_bootstrap_uses_inherited_lease_and_observed_model_before_brief",
   "supervisor::tests::real_acp_receives_only_opted_in_environment_and_journals_names",
   "supervisor::tests::real_bus_sender_commits_control_looking_content_without_authority",
