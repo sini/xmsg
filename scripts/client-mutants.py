@@ -27,7 +27,13 @@ if not TARGET_DIR.is_absolute():
 TARGET_DIR = TARGET_DIR.resolve()
 CASES = [
     ("bounded-read", "src/client/mod.rs", ".take(self.max_frame_bytes as u64 + 1)", "", "oversized_and_unterminated_frames_are_refused"),
-    ("registration-deadline", "src/client/mod.rs", "timeout(options.operation_timeout, async", "timeout(Duration::from_secs(60), async", "registration_deadline_is_a_client_error"),
+    (
+        "registration-deadline",
+        "src/client/mod.rs",
+        "let (mut connection, registration) = timeout(options.operation_timeout, async {",
+        "let (mut connection, registration) = timeout(Duration::from_secs(60), async {",
+        "registration_deadline_is_a_client_error",
+    ),
     ("required-origin", "src/client/mod.rs", "let parsed: ServiceResponse = match serde_json::from_value(response)", 'let parsed: ServiceResponse = match serde_json::from_value({ let mut response = response; response.as_object_mut().unwrap().entry("origin").or_insert(serde_json::json!({"node":"fixture"})); response })', "delivery_requires_origin_and_preserves_all_origin_kinds"),
     ("wrong-registration-node", "src/client/mod.rs", 'is_some_and(|node| node != &registration.node)', 'is_some_and(|_node| false)', "missing_or_wrong_registration_identity_is_refused"),
     ("agent-version", "src/client/mod.rs", "schema_version: Some(SCHEMA_VERSION),", "schema_version: None,", "socket_specific_exact_frame_keys"),
