@@ -426,9 +426,15 @@ export class RosterStore {
         return true;
       }
       case "transcript": {
-        this.transcripts.set(transcriptKey(msg.node, msg.message_id), {
+        const key = transcriptKey(msg.node, msg.message_id);
+        const existing = this.transcripts.get(key)?.replies ?? [];
+        const lastSeq = existing.length ? existing[existing.length - 1].seq : 0;
+        const merged = existing.length
+          ? [...existing, ...msg.replies.filter((r) => r.seq > lastSeq)]
+          : msg.replies;
+        this.transcripts.set(key, {
           loading: false,
-          replies: msg.replies,
+          replies: merged,
           hasMore: msg.has_more,
         });
         return true;

@@ -1286,6 +1286,7 @@ impl crate::mission_control::upstream::TranscriptFetcher for Client {
         &'a self,
         node: &'a str,
         message_id: &'a str,
+        after: Option<i64>,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
@@ -1297,7 +1298,7 @@ impl crate::mission_control::upstream::TranscriptFetcher for Client {
                 + 'a,
         >,
     > {
-        Box::pin(self.reply_text(node, message_id))
+        Box::pin(self.reply_text(node, message_id, after))
     }
 }
 

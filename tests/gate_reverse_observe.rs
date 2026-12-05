@@ -4257,4 +4257,20 @@ async fn gate431_hub_relay_targets_checks_both_original_message_endpoints() {
         String::from_utf8_lossy(&body)
     );
     assert!(!String::from_utf8_lossy(&body).contains("RELAY_TARGETS_SECRET"));
+
+    // Positive hub-targets case: when hub targets include BOTH endpoints, the reply passes.
+    drop(_worker);
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]["targets"] = json!(["sender", "receiver"]);
+    });
+    let _worker =
+        xmsg::observe_relay::test_hooks::start_worker(f.leaf_state.clone(), f.hub.node.clone());
+    let (status, body) = f.request(&f.collector, "GET", &uri, vec![], &[]).await;
+    assert_eq!(
+        status,
+        200,
+        "hub validate_dto must allow reply when both endpoints are in hub targets: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(String::from_utf8_lossy(&body).contains("RELAY_TARGETS_SECRET"));
 }

@@ -1440,7 +1440,7 @@ async fn gate431_reply_text_exempt_from_poll_gate() {
     };
 
     // 1. reply_text must not populate last_start.
-    let err = client.reply_text("n1", "m-1").await.unwrap_err();
+    let err = client.reply_text("n1", "m-1", None).await.unwrap_err();
     assert!(matches!(err, Error::Configuration));
     assert!(client.sources[0].last_start.lock().unwrap().is_none());
 
@@ -1450,6 +1450,6 @@ async fn gate431_reply_text_exempt_from_poll_gate() {
         panic!("expected Pending from 2s poll gate");
     };
     assert!(matches!(poll_err, Error::Pending));
-    let reply_err = client.reply_text("n1", "m-1").await.unwrap_err();
+    let reply_err = client.reply_text("n1", "m-1", None).await.unwrap_err();
     assert!(matches!(reply_err, Error::Configuration));
 }

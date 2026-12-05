@@ -415,7 +415,13 @@ async fn session(
                                     }
                                 }
                             }
-                            Ok(ClientMessage::Transcript { id, node, message_id, .. }) => {
+                            Ok(ClientMessage::Transcript {
+                                id,
+                                node,
+                                message_id,
+                                after,
+                                ..
+                            }) => {
                                 if record.class == super::authority::Class::Viewer
                                     || !record.grants.allows_transcript_node(&node)
                                 {
@@ -464,7 +470,10 @@ async fn session(
                                     }
                                     continue;
                                 }
-                                match hub.fetch_transcript(grants(&record), &node, &message_id, &masked).await {
+                                match hub
+                                    .fetch_transcript(grants(&record), &node, &message_id, after, &masked)
+                                    .await
+                                {
                                     Ok(resp) => {
                                         if issuer
                                             .authority

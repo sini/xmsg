@@ -36,6 +36,7 @@ pub(crate) trait TranscriptFetcher: Send + Sync {
         &'a self,
         node: &'a str,
         message_id: &'a str,
+        after: Option<i64>,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
@@ -329,6 +330,7 @@ impl ReadHub {
         grants: &[super::authority::Scope],
         node: &str,
         message_id: &str,
+        after: Option<i64>,
         masked: &(dyn Fn(&str) -> bool + Sync),
     ) -> Result<crate::observe_export::ExportRepliesResponse, super::request::Code> {
         use super::request::Code;
@@ -362,7 +364,7 @@ impl ReadHub {
             .clone()
             .ok_or(Code::Unavailable)?;
         fetcher
-            .fetch_replies(node, message_id)
+            .fetch_replies(node, message_id, after)
             .await
             .map_err(|err| match err {
                 crate::observe_collector_net::Error::Configuration => Code::NotFoundOrDenied,

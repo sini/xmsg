@@ -72,6 +72,7 @@ pub(super) enum Request {
         id: u32,
         node: String,
         message_id: String,
+        after: Option<i64>,
     },
 }
 
@@ -204,11 +205,15 @@ pub(super) fn decode_for_role(
             return Err(bad(reply));
         }
         Request::Transcript {
-            node, message_id, ..
+            node,
+            message_id,
+            after,
+            ..
         } if !super::authority::valid_node(node)
             || message_id.is_empty()
             || message_id.len() > 256
-            || !message_id.bytes().all(|b| b.is_ascii_graphic()) =>
+            || !message_id.bytes().all(|b| b.is_ascii_graphic())
+            || after.is_some_and(|a| a < 0) =>
         {
             return Err(bad(reply));
         }

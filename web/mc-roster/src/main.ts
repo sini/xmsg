@@ -150,7 +150,7 @@ class MissionControlClient {
           this.requestHistoryPage(this.store.historyCursor);
         }
       },
-      onLoadTranscript: (node, messageId) => this.requestTranscript(node, messageId),
+      onLoadTranscript: (node, messageId, after) => this.requestTranscript(node, messageId, after),
     });
   }
 
@@ -217,16 +217,31 @@ class MissionControlClient {
     return true;
   }
 
-  private requestTranscript(node: string, messageId: string): void {
+  private requestTranscript(node: string, messageId: string, after?: number): void {
     if (this.viewer || !this.store.wsOpen || !this.store.capabilities.includes("transcript")) {
       return;
     }
     const key = transcriptKey(node, messageId);
-    if (this.store.transcripts.get(key)?.loading) return;
+    const existing = this.store.transcripts.get(key);
+    if (existing?.loading) return;
     const id = this.nextId++;
     this.pendingTranscripts.set(id, key);
-    this.store.transcripts.set(key, { loading: true });
-    this.sendJson({ v: 1, type: "transcript", id, node, message_id: messageId });
+    this.store.transcripts.set(key, {
+      loading: true,
+      replies: existing?.replies,
+      hasMore: existing?.hasMore,
+    });
+    const payload: Record<string, unknown> = {
+      v: 1,
+      type: "transcript",
+      id,
+      node,
+      message_id: messageId,
+    };
+    if (after !== undefined) {
+      payload.after = after;
+    }
+    this.sendJson(payload);
     this.renderNow();
   }
 
