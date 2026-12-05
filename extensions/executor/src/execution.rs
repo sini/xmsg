@@ -28,6 +28,7 @@ pub enum ExecutionState {
     Running,
     Unknown,
     Stopped,
+    Failed,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
