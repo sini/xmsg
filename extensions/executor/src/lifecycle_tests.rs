@@ -4983,7 +4983,8 @@ fn lc5_template_identity_fences_admission_and_launch() {
         )
         .unwrap();
     };
-    let mutations: [(&str, fn(&mut OwnerConfig)); 6] = [
+    type PolicyMutation = (&'static str, fn(&mut OwnerConfig));
+    let mutations: [PolicyMutation; 6] = [
         ("revision", |cfg| cfg.revision += 1),
         ("repo", |cfg| {
             cfg.defaults[0].resolved.workspace.repo_identity = "other".into()
