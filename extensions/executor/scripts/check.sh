@@ -13,6 +13,7 @@ XMSG_EXECUTOR_FIXTURE_PYTHON=$(python3 -c 'import sys;print(sys.executable)')
 printf 'fixture daemon revision=%s sha256=%s\n' "$revision" "$XMSG_EXECUTOR_FIXTURE_DAEMON_SHA256"
 "$XMSG_EXECUTOR_FIXTURE_DAEMON" --version
 "$XMSG_EXECUTOR_FIXTURE_PYTHON" --version
+python3 extensions/executor/scripts/control_faults.py --validate-manifests
 cargo test --manifest-path extensions/executor/Cargo.toml --locked -j4 -- --test-threads=1
 cargo clippy --manifest-path extensions/executor/Cargo.toml --all-targets --locked -j4 -- -D warnings
 cargo fmt --manifest-path extensions/executor/Cargo.toml -- --check

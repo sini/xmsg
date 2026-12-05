@@ -2,15 +2,15 @@
   {
     "id": "missing-grant",
     "file": "extensions/executor/src/journal.rs",
-    "needle": "if !config.grants.iter().any(|g| {",
-    "replacement": "if false && !config.grants.iter().any(|g| {",
+    "needle": "    if !has_current_grant(tx, config, principal, request.action.verb(), &target)? {",
+    "replacement": "    if false && !has_current_grant(tx, config, principal, request.action.verb(), &target)? {",
     "test": "missing_grant_has_no_admission_effect",
     "assertion": "unauthorized admission effect reached journal"
   },
   {
     "id": "wrong-verb",
     "file": "extensions/executor/src/journal.rs",
-    "needle": " && g.verb == request.action.verb()",
+    "needle": " && g.verb == verb",
     "replacement": "",
     "test": "wrong_verb_has_no_admission_effect",
     "assertion": "unauthorized admission effect reached journal"
@@ -18,7 +18,7 @@
   {
     "id": "wrong-target",
     "file": "extensions/executor/src/journal.rs",
-    "needle": " && g.target.matches(&target)",
+    "needle": " && g.target.matches(target)",
     "replacement": "",
     "test": "wrong_target_has_no_admission_effect",
     "assertion": "unauthorized admission effect reached journal"
@@ -82,16 +82,16 @@
   {
     "id": "owner-credential-role",
     "file": "extensions/executor/src/control.rs",
-    "needle": "if !self.credentials.verify(credential, CredentialRole::Owner) {",
-    "replacement": "if false && !self.credentials.verify(credential, CredentialRole::Owner) {",
+    "needle": "        self.authorize_role(peer, credential, CredentialRole::Owner)?;",
+    "replacement": "        let _ = (peer, credential);",
     "test": "owner_and_human_credentials_are_distinct",
     "assertion": "human proof changed owner policy"
   },
   {
     "id": "human-credential-role",
     "file": "extensions/executor/src/control.rs",
-    "needle": "if !self.credentials.verify(credential, CredentialRole::Human) {",
-    "replacement": "if false && !self.credentials.verify(credential, CredentialRole::Human) {",
+    "needle": "    pub(crate) fn human(\n        &self,\n        peer: PeerWitness,\n        credential: &[u8],\n        request: ControlRequest,\n        now: i64,\n    ) -> Result<ControlReply, ErrorCode> {\n        self.authorize_role(peer, credential, CredentialRole::Human)?;",
+    "replacement": "    pub(crate) fn human(\n        &self,\n        peer: PeerWitness,\n        credential: &[u8],\n        request: ControlRequest,\n        now: i64,\n    ) -> Result<ControlReply, ErrorCode> {\n        let _ = (peer, credential);",
     "test": "human_channel_rejects_owner_credential_without_consumption",
     "assertion": "owner proof consumed human pending action"
   },
