@@ -1066,8 +1066,8 @@ fn multiplexer_runtime_answers_its_socket_while_the_journal_is_busy() {
     .unwrap();
     let socket = walk(&f.configuration.paths.runtime_root)
         .into_iter()
-        .find(|p| p.ends_with("supervisor.sock"))
-        .unwrap();
+        .find(|p| p.ends_with("sup.sock") || p.ends_with("supervisor.sock"))
+        .expect("the runtime's supervisor socket");
     // Another writer holds the journal; the TUI exits, so the runtime has an exit to record and
     // keeps failing to write it while the hold lasts.
     journal.execute_batch("BEGIN IMMEDIATE").unwrap();
