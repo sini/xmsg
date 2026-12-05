@@ -558,6 +558,14 @@ fn authorize(tx: &Transaction<'_>, record: &DispatchRecord, now: i64) -> Result<
     }) {
         return Err(ErrorCode::GrantDenied);
     }
+    if matches!(record.request.action, Action::Replace(_)) {
+        let Some(rep_target) = record.request.target.as_ref() else {
+            return Err(ErrorCode::UnknownTarget);
+        };
+        if !journal::has_current_grant(tx, &cfg, &record.principal, Verb::Replace, rep_target)? {
+            return Err(ErrorCode::GrantDenied);
+        }
+    }
     let slots: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM sessions WHERE state NOT IN('ended','failed')",

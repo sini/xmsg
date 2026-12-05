@@ -925,4 +925,8 @@ fn r1_replace_decodes_and_validates_only_on_execution_target() {
         zero_gen.validate(),
         Err(ContractError::Invalid("generation"))
     );
+
+    let mut no_target = req;
+    no_target.target = None;
+    assert_eq!(no_target.validate(), Err(ContractError::Target));
 }
