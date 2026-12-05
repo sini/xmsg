@@ -6602,3 +6602,86 @@ fn c1_two_pending_asks_list_and_human_pending_pick_oldest() {
     assert_eq!(pending.approval_id, first.approval_id);
     assert_ne!(pending.approval_id, second.approval_id);
 }
+
+#[test]
+fn c1_oldest_expired_newer_live_list_and_human_pending_agree() {
+    let mut f = fixture();
+    let _call = pending_decision(&mut f);
+    let mut expired = parked(&f);
+    let live_exp = expired.expires_at + 60;
+    let mut live = expired.clone();
+    live.approval_id = "appr-live".into();
+    live.tool_call_id = "call-live".into();
+    live.expires_at = live_exp;
+
+    expired.expires_at = 1;
+    {
+        let j = f.service.journal.lock().unwrap();
+        j.db.execute(
+            "INSERT INTO approvals(id,session_id,generation,turn_id,operation_digest,policy_revision,expires_at,option_id,consumed)
+             SELECT 'appr-live', session_id, generation, turn_id, operation_digest, policy_revision, ?1, option_id, consumed
+             FROM approvals WHERE id=?2",
+            rusqlite::params![live_exp, expired.approval_id],
+        )
+        .unwrap();
+        j.db.execute(
+            "INSERT INTO native_pending(approval_id,session_id,generation,transport_epoch,turn_id,native_request_id,tool_call_id,record,state)
+             SELECT 'appr-live', session_id, generation, transport_epoch, turn_id, 'req-live', 'call-live', ?1, state
+             FROM native_pending WHERE approval_id=?2",
+            [serde_json::to_string(&live).unwrap(), expired.approval_id.clone()],
+        )
+        .unwrap();
+        j.db.execute(
+            "UPDATE approvals SET expires_at=1 WHERE id=?1",
+            [expired.approval_id.clone()],
+        )
+        .unwrap();
+        j.db.execute(
+            "UPDATE native_pending SET record=?1 WHERE approval_id=?2",
+            [
+                serde_json::to_string(&expired).unwrap(),
+                expired.approval_id.clone(),
+            ],
+        )
+        .unwrap();
+    }
+
+    let list_reply = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: crate::protocol::CONTROL_VERSION,
+                request_id: "c1-list-exp-live".into(),
+                target: None,
+                action: Action::List(crate::protocol::ListArgs { max_sessions: 64 }),
+                deadline: None,
+            },
+            110,
+        )
+        .unwrap();
+    let pa = list_reply.list.unwrap().sessions[0]
+        .status
+        .attention
+        .pending_approval
+        .clone()
+        .unwrap();
+    assert_eq!(pa.approval_ref.as_deref(), Some("appr-live"));
+    assert_eq!(pa.expires_at, live_exp);
+
+    let pending = f
+        .service
+        .pending_human(
+            peer(),
+            HUMAN,
+            crate::approval::HumanPendingQuery {
+                operation: crate::approval::HumanQueryKind::Pending,
+                session_id: "session-1".into(),
+                generation: 1,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.approval_id, "appr-live");
+    assert_eq!(pending.expires_at, live_exp);
+}

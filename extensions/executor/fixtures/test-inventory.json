@@ -205,6 +205,7 @@
   "lifecycle::tests::an_expired_parked_request_leaves_review_for_a_cancel",
   "lifecycle::tests::approval_defaults_to_human_only_and_the_lifecycle_door_stays_closed",
   "lifecycle::tests::background_silence_without_structured_request_never_becomes_human_review",
+  "lifecycle::tests::c1_oldest_expired_newer_live_list_and_human_pending_agree",
   "lifecycle::tests::c1_two_pending_asks_list_and_human_pending_pick_oldest",
   "lifecycle::tests::caller_expiry_blocks_frame_while_adapter_turn_and_request_deadlines_remain_valid",
   "lifecycle::tests::c11_missing_or_mismatched_attribution_refused_and_owner_trust_bridge_rules",

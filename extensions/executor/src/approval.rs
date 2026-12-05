@@ -673,13 +673,17 @@ impl crate::journal::Journal {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
             .map_err(|_| ErrorCode::Storage)?;
+        let now = clock()?;
         let records = {
-            let mut statement=tx.prepare("SELECT record FROM native_pending WHERE session_id=?1 AND generation=?2 AND state='pending' ORDER BY rowid LIMIT 32").map_err(|_|ErrorCode::Storage)?;
+            let mut statement = tx
+                .prepare("SELECT p.record FROM native_pending p JOIN approvals a ON a.id=p.approval_id WHERE p.session_id=?1 AND p.generation=?2 AND p.state='pending' AND a.expires_at>?3 ORDER BY p.rowid ASC LIMIT 32")
+                .map_err(|_| ErrorCode::Storage)?;
             let records = statement
                 .query_map(
                     params![
                         query.session_id,
-                        i64::try_from(query.generation).map_err(|_| ErrorCode::Storage)?
+                        i64::try_from(query.generation).map_err(|_| ErrorCode::Storage)?,
+                        now
                     ],
                     |r| r.get::<_, String>(0),
                 )
