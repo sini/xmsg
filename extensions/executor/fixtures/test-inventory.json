@@ -410,6 +410,7 @@
   "supervisor::tests::real_acp_bootstrap_uses_inherited_lease_and_observed_model_before_brief",
   "supervisor::tests::real_acp_receives_only_opted_in_environment_and_journals_names",
   "supervisor::tests::real_bus_sender_commits_control_looking_content_without_authority",
+  "supervisor::tests::replacement_records_do_not_nest_across_generations",
   "supervisor::tests::resistant_descendant_stop_is_unknown_and_retains_slot_and_workspace",
   "supervisor::tests::runtime_directory_metadata_rejects_other_uid_at_component_scope",
   "supervisor::tests::runtime_namespace_identity_collision_never_adopts_existing_root",
