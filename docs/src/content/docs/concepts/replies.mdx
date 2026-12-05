@@ -88,17 +88,19 @@ Each envelope that xmsg delivers to a recipient has a reply instruction footer:
   ```text
   [xmsg] reply to message_id=<orig_id> — message_id=<new_id>; reply with the xmsg reply tool
   ```
-- **Push outcomes:** xmsg records one on each reply: `pushed`, `sender_gone`, `push_failed` or
-  `stored`. `stored` means the origin is a leaf or an outbound-linked node, which pulls its
+- **Push outcomes:** xmsg records one on each reply: `pushed`, `queued_for_parked`,
+  `sender_gone`, `push_failed` or `stored`. `stored` means the origin is a leaf or an outbound-linked node, which pulls its
   replies. A reply to a live Codex root reports `pushed` when the relay accepts it. It also
   reports `pushed` when xmsg holds it in that live root's queue for its next hook, as for an
   embedded `codex exec` root without an app-server. A revoked root reports `sender_gone`. A
   reply to an anonymous HTTP caller has no push outcome. The caller reads it with `replies`.
   (<Status id="xmsg.codex-restart-custody" />) A failed immediate push still reports `pushed` when durable custody is
   proven for that live root's current generation, including an idle subagent's parent
-  fallback. Parked or revoked roots retain `sender_gone`; uncertain handoffs are not
-  replayed automatically. For example, an embedded root can receive the queued reply
-  through its next hook without the sender retrying it.
+  fallback. `queued_for_parked` means xmsg has accepted a reply for a parked Codex
+  root or one awaiting startup recovery. The receipt carries the reply ID so the
+  caller can correlate later messages. xmsg reports `pushed` for that reply after a
+  verified handoff. Replies that cannot queue for a revoked root still report
+  `sender_gone`. Uncertain handoffs are never replayed automatically.
 - **Codex restart custody (<Status id="xmsg.codex-restart-custody" />):** These rules apply to a Codex root after an xmsg daemon restart:
   - Startup opens a new reply TTL window for a previously active, nonrevoked root when its
     trusted owner process still matches. Sends during this window can queue before recovery
@@ -117,7 +119,9 @@ Each envelope that xmsg delivers to a recipient has a reply instruction footer:
     four seconds. This is not a two-second total budget. If more pending
     envelopes remain, later bounded passes continue the work.
   - New replies with definite non-handoff custody keep their stable message ID, return
-    provenance and original queue time. The same verified root receives them in FIFO order.
+    provenance and original queue time. Until the reply TTL expires, the same verified
+    root can receive them in FIFO order. Repeating a keyed reply reads its existing
+    receipt and ID.
   - xmsg marks accepted handoffs `pushed`. It never replays an unknown or in-flight handoff
     automatically. An explicit operator revocation still refuses delivery.
   - Older `sender_gone` or `push_failed` rows without a matching durable handoff remain pull-only,

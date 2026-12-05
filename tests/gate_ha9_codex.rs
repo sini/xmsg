@@ -6616,7 +6616,7 @@ async fn restart_root_queues_before_tool_call_and_explicit_revoke_stays_gone() {
 }
 
 #[tokio::test]
-async fn gone_codex_reply_reregisters_fifo_once_with_stable_id_and_ttl() {
+async fn parked_codex_reply_reregisters_fifo_once_with_stable_id_and_ttl() {
     let env = CodexTestEnv::new();
     let root = "019a0000-0000-7000-8000-000000000462";
     let pid = 7462;
@@ -6659,7 +6659,7 @@ async fn gone_codex_reply_reregisters_fifo_once_with_stable_id_and_ttl() {
     let second = xmsg::surface::reply(&env.state, &recipient, "ORIGINAL", "SECOND_REPLY", None)
         .await
         .unwrap();
-    assert_eq!(first.push_outcome.as_deref(), Some("sender_gone"));
+    assert_eq!(first.push_outcome.as_deref(), Some("queued_for_parked"));
     let expired = xmsg::surface::reply(&env.state, &recipient, "ORIGINAL", "EXPIRED_REPLY", None)
         .await
         .unwrap();
@@ -6922,7 +6922,7 @@ async fn live_embedded_root_queue_only_reply_reports_pushed_and_drains_on_stop()
 }
 
 #[tokio::test]
-async fn federated_gone_reply_preserves_attested_return_path_and_stages_once() {
+async fn federated_parked_reply_preserves_attested_return_path_and_stages_once() {
     let env = CodexTestEnv::new();
     let root = "019a0000-0000-7000-8000-000000000465";
     let pid = 7465;
@@ -7029,7 +7029,7 @@ async fn federated_gone_reply_preserves_attested_return_path_and_stages_once() {
             )
             .await
             .unwrap(),
-            "sender_gone"
+            "queued_for_parked"
         );
     }
     assert_eq!(
@@ -7386,6 +7386,10 @@ fn va41_listener(env: &CodexTestEnv) -> UnixListener {
 }
 
 async fn va41_accept_turn(listener: UnixListener, root: &'static str) -> Value {
+    va41_accept_turn_from(&listener, root).await
+}
+
+async fn va41_accept_turn_from(listener: &UnixListener, root: &'static str) -> Value {
     let (mut stream, _) = listener.accept().await.unwrap();
     mock_ws_accept(&mut stream).await;
     while let Some(message) = mock_ws_read_client_text(&mut stream).await {
@@ -8368,6 +8372,188 @@ impl Drop for Va41Child {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+async fn parked_reply_agent(sock: &Path, frame: Value) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut stream = UnixStream::connect(sock).await.unwrap();
+        stream
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).await.unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["status"], "ok", "{response}");
+        response
+    })
+    .await
+    .expect("scratch daemon agent response deadline")
+}
+
+#[tokio::test]
+async fn scratch_daemon_restart_reports_parked_reply_custody_before_handoff() {
+    const ROOT: &str = "019a0000-0000-7000-8000-000000000497";
+    const REPLIER: &str = "019a0000-0000-7000-8000-000000000498";
+    let env = CodexTestEnv::new();
+    let dir = tempfile::Builder::new()
+        .prefix("parked-reply-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let sessions = dir.path().join("sessions");
+    fs::create_dir(&sessions).unwrap();
+    let db_path = dir.path().join("db");
+    let agent = dir.path().join("a.sock");
+
+    let start = || {
+        Va41Child(
+            spawn::command(env!("CARGO_BIN_EXE_xmsg"))
+                .args(["serve", "--db-path"])
+                .arg(&db_path)
+                .arg("--http-sock")
+                .arg(dir.path().join("h.sock"))
+                .arg("--agent-sock")
+                .arg(&agent)
+                .arg("--register-sock")
+                .arg(dir.path().join("r.sock"))
+                .arg("--sessions-dir")
+                .arg(&sessions)
+                .arg("--codex-home")
+                .arg(&env.codex_home)
+                .arg("--codex-exe")
+                .arg(std::env::current_exe().unwrap())
+                .env_clear()
+                .env("HOME", dir.path())
+                .env("XDG_RUNTIME_DIR", dir.path())
+                .current_dir(dir.path())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let ready = || async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while UnixStream::connect(&agent).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("scratch daemon startup deadline");
+    };
+    for (index, root) in [ROOT, REPLIER].into_iter().enumerate() {
+        env.create_writer_lock(&env.codex_home, std::process::id(), root, 3 + index as u32);
+        env.write_root_rollout(&env.codex_home, root, "/workspace");
+    }
+    let mut daemon = start();
+    ready().await;
+    for root in [ROOT, REPLIER] {
+        parked_reply_agent(
+            &agent,
+            json!({
+                "action":"codex_hook", "event":"SessionStart",
+                "payload":{"session_id":root,"source":"startup"}
+            }),
+        )
+        .await;
+    }
+    let sent = parked_reply_agent(
+        &agent,
+        json!({
+            "action":"send","to":REPLIER,"text":"original",
+            "codex_session":ROOT,"codex_thread":ROOT
+        }),
+    )
+    .await;
+    let sent_id = sent["message_id"].as_str().unwrap();
+    daemon.0.kill().unwrap();
+    daemon.0.wait().unwrap();
+    drop(daemon);
+
+    let _daemon = start();
+    ready().await;
+    let inactive = parked_reply_agent(
+        &agent,
+        json!({
+            "action":"list","status":"inactive",
+            "codex_session":REPLIER,"codex_thread":REPLIER
+        }),
+    )
+    .await;
+    assert!(
+        inactive["recipients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| {
+                row["address"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with(ROOT)
+                    && row["status"] == "awaiting_reattestation"
+            }),
+        "known root must be listed parked: {inactive}"
+    );
+    let reply = json!({
+        "action":"reply","message_id":sent_id,"text":"parked reply",
+        "idempotency_key":"scratch-parked-reply",
+        "codex_session":REPLIER,"codex_thread":REPLIER
+    });
+    let first = parked_reply_agent(&agent, reply.clone()).await;
+    assert_eq!(
+        first["reply"]["pushOutcome"], "queued_for_parked",
+        "before handoff the reply must report durable parked custody: {first}"
+    );
+    let replay = parked_reply_agent(&agent, reply.clone()).await;
+    assert_eq!(replay["reply"]["pushOutcome"], "queued_for_parked");
+    let id = first["reply"]["pushedMessageId"].as_str().unwrap();
+    assert_eq!(replay["reply"]["pushedMessageId"], id);
+    let db = Connection::open(&db_path).unwrap();
+    let generation = db.query_row(
+        "SELECT generation FROM codex_roots WHERE root_id=?1 AND active=1 AND restart_pending=1",
+        [ROOT], |row| row.get::<_, i64>(0),
+    ).expect("scheduler re-attested the owner but is still waiting for its relay");
+    assert_eq!(
+        storage::get_codex_handoff_state(&db, id).unwrap().unwrap(),
+        ("pending".into(), "none".into(), generation as u64)
+    );
+
+    let mut second_reply = reply;
+    second_reply["idempotency_key"] = json!("scratch-recovering-reply");
+    second_reply["text"] = json!("reply still awaiting handoff");
+    let second = parked_reply_agent(&agent, second_reply).await;
+    assert_eq!(second["reply"]["pushOutcome"], "queued_for_parked");
+
+    let listener = va41_listener(&env);
+    tokio::time::timeout(Duration::from_secs(7), async {
+        for body in ["parked reply", "reply still awaiting handoff"] {
+            let delivered = va41_accept_turn_from(&listener, ROOT).await;
+            assert!(delivered["params"]["input"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(body));
+        }
+    })
+    .await
+    .expect("parked replies recovered in order without a new root tool call");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if storage::get_reply_by_pushed_id(&db, id)
+                .unwrap()
+                .unwrap()
+                .push_outcome
+                .as_deref()
+                == Some("pushed")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("accepted handoff must update the same persisted reply");
 }
 
 #[tokio::test]
