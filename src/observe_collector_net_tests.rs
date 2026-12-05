@@ -1,7 +1,9 @@
 use super::*;
 use serde_json::json;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
 
 pub(crate) struct Fixture {
     _directory: tempfile::TempDir,
@@ -9,7 +11,8 @@ pub(crate) struct Fixture {
     pub(crate) config: serde_json::Value,
     task: tokio::task::JoinHandle<()>,
     pub(crate) requests: Arc<AtomicUsize>,
-    reply: Arc<Mutex<Vec<u8>>>,
+    reply: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    request_started: Arc<Notify>,
     hold: Arc<AtomicBool>,
     pub(crate) ledger: Arc<Mutex<Vec<String>>>,
     closed: Arc<AtomicUsize>,
@@ -76,16 +79,11 @@ impl Fixture {
         )
         .unwrap();
         let body = serde_json::to_vec(&snapshot).unwrap();
-        let reply = Arc::new(Mutex::new(
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            )
-            .into_bytes()
-            .into_iter()
-            .chain(body)
-            .collect::<Vec<_>>(),
-        ));
+        let reply = Arc::new(Mutex::new(VecDeque::from([response_bytes(
+            "200 OK", "", &body,
+        )])));
+        let request_started = Arc::new(Notify::new());
+        let request_notify = request_started.clone();
         let hold = Arc::new(AtomicBool::new(false));
         let ledger = Arc::new(Mutex::new(Vec::new()));
         let closed = Arc::new(AtomicUsize::new(0));
@@ -99,6 +97,7 @@ impl Fixture {
                 let acceptor = acceptor.clone();
                 let observed = observed.clone();
                 let starts = request_starts.clone();
+                let request_notify = request_notify.clone();
                 let (reply, hold, ledger, closed) = (
                     responses.clone(),
                     held.clone(),
@@ -126,10 +125,18 @@ impl Fixture {
                         .push(String::from_utf8(request).unwrap());
                     starts.lock().unwrap().push(Instant::now());
                     observed.fetch_add(1, Ordering::SeqCst);
+                    request_notify.notify_one();
                     while hold.load(Ordering::SeqCst) {
                         tokio::task::yield_now().await;
                     }
-                    let response = reply.lock().unwrap().clone();
+                    let response = {
+                        let mut reply = reply.lock().unwrap();
+                        if reply.len() > 1 {
+                            reply.pop_front().unwrap()
+                        } else {
+                            reply[0].clone()
+                        }
+                    };
                     let _ = tls.write_all(&response).await;
                     let mut byte = [0];
                     let _ = tls.read(&mut byte).await;
@@ -147,6 +154,7 @@ impl Fixture {
             task,
             requests,
             reply,
+            request_started,
             hold,
             ledger,
             closed,
@@ -154,18 +162,37 @@ impl Fixture {
         }
     }
     pub(crate) fn set_response(&self, status: &str, headers: &str, body: &[u8]) {
-        let mut response = format!(
-            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        )
-        .into_bytes();
-        response.extend_from_slice(body);
-        *self.reply.lock().unwrap() = response;
+        self.set_responses(&[(status, headers, body)]);
     }
+
+    pub(crate) fn set_responses(&self, responses: &[(&str, &str, &[u8])]) {
+        assert!(!responses.is_empty());
+        *self.reply.lock().unwrap() = responses
+            .iter()
+            .map(|(status, headers, body)| response_bytes(status, headers, body))
+            .collect();
+    }
+
+    pub(crate) async fn wait_for_requests(&self, count: usize) {
+        while self.requests.load(Ordering::SeqCst) < count {
+            self.request_started.notified().await;
+        }
+    }
+
     pub(crate) fn load(&self) -> Result<Config, Error> {
         std::fs::write(&self.config_file, self.config.to_string()).unwrap();
         Config::load(&self.config_file)
     }
+}
+
+fn response_bytes(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut response = format!(
+        "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(body);
+    response
 }
 
 #[tokio::test]
@@ -307,12 +334,12 @@ async fn streamed_cap_encoding_status_and_closed_driver_are_independent() {
         "stream byte cap bypassed"
     );
     reset_spacing(&client);
-    *fixture.reply.lock().unwrap() = format!(
+    *fixture.reply.lock().unwrap() = VecDeque::from([format!(
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
         256 * 1024 + 1,
         " ".repeat(256 * 1024 + 1)
     )
-    .into_bytes();
+    .into_bytes()]);
     assert!(
         matches!(client.get(0, path.clone()).await, Err(Error::Malformed)),
         "chunked byte cap bypassed"
@@ -379,7 +406,8 @@ async fn whole_rpc_deadline_aborts_header_and_body_drivers() {
     );
     fixture.hold.store(false, Ordering::SeqCst);
     reset_spacing(&client);
-    *fixture.reply.lock().unwrap() = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{".to_vec();
+    *fixture.reply.lock().unwrap() =
+        VecDeque::from([b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{".to_vec()]);
     let started = Instant::now();
     assert!(
         matches!(client.snapshot(0).await, Err(Error::Timeout)),

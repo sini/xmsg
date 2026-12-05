@@ -826,55 +826,40 @@ async fn backoff_case(snapshot_limited: bool) {
         .unwrap();
     let cursor = store.cursor(&node).unwrap();
     let state = scheduler_state(&fixture, &node, store.clone());
-    if snapshot_limited {
-        exporter.set_response("429 Too Many Requests", "Retry-After: 3\r\n", b"");
-    } else {
-        exporter.set_response(
-            "200 OK",
-            "",
-            &serde_json::to_vec(&ExportSnapshot {
-                v: 2,
-                node: node.clone(),
-                scope: "a".repeat(64),
-                observed_at: 1000,
-                endpoints: vec![],
-                truncated: false,
-                available: SnapshotAvailability::Available,
-                activity: crate::activity::SnapshotActivity {
-                    status: crate::activity::ActivityStatus::Disabled,
-                    complete: true,
-                },
-            })
-            .unwrap(),
-        );
-    }
-    let client = Arc::new(Client::new(&config).unwrap());
-    let task = tokio::spawn(poll_source(client, state, 0));
-    eventually(|| exporter.requests.load(Ordering::SeqCst) == 1).await;
-    if !snapshot_limited {
-        exporter.set_response("429 Too Many Requests", "Retry-After: 3\r\n", b"");
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while exporter.requests.load(Ordering::SeqCst) < 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-    }
-    let limited_index = usize::from(!snapshot_limited);
+    let snapshot = serde_json::to_vec(&ExportSnapshot {
+        v: 2,
+        node: node.clone(),
+        scope: "a".repeat(64),
+        observed_at: 1000,
+        endpoints: vec![],
+        truncated: false,
+        available: SnapshotAvailability::Available,
+        activity: crate::activity::SnapshotActivity {
+            status: crate::activity::ActivityStatus::Disabled,
+            complete: true,
+        },
+    })
+    .unwrap();
     let mut empty = page;
     empty.events.clear();
-    exporter.set_response("200 OK", "", &serde_json::to_vec(&empty).unwrap());
-    let previous = exporter.starts.lock().unwrap()[limited_index];
-    let limit = std::time::Instant::now() + Duration::from_secs(4);
-    loop {
-        if exporter.requests.load(Ordering::SeqCst) > limited_index + 1
-            || std::time::Instant::now() >= limit
-        {
-            break;
-        }
-        tokio::task::yield_now().await;
+    let retry = serde_json::to_vec(&empty).unwrap();
+    let mut responses: Vec<(&str, &str, &[u8])> = Vec::new();
+    if !snapshot_limited {
+        responses.push(("200 OK", "", &snapshot));
     }
+    let limited_index = responses.len();
+    responses.push(("429 Too Many Requests", "Retry-After: 3\r\n", b""));
+    responses.push(("200 OK", "", &retry));
+    exporter.set_responses(&responses);
+
+    let client = Arc::new(Client::new(&config).unwrap());
+    let task = tokio::spawn(poll_source(client, state, 0));
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        exporter.wait_for_requests(responses.len()),
+    )
+    .await
+    .expect("scheduler did not retry the rate-limited source");
     task.abort();
     let _ = task.await;
     let starts = exporter.starts.lock().unwrap();
@@ -883,7 +868,7 @@ async fn backoff_case(snapshot_limited: bool) {
         "rate limited node stopped retrying"
     );
     assert!(
-        starts[limited_index + 1].duration_since(previous) >= Duration::from_secs(3),
+        starts[limited_index + 1].duration_since(starts[limited_index]) >= Duration::from_secs(3),
         "rate-limit backoff was not applied: snapshot={snapshot_limited}"
     );
     assert_eq!(
