@@ -267,7 +267,7 @@ impl ViewerPolicy {
                 if current.scope == grant.scope
                     && current.rules == grant.rules
                     && current.groups_claim == grant.groups_claim
-                    && current.expires_at == grant.expires_at
+                    && current.expires_at >= grant.expires_at
         )
     }
 }
@@ -695,6 +695,14 @@ pub(super) fn persist_viewer_policy(
     let mut revoked = Vec::new();
     for entry in records.values() {
         if entry.record.class != Class::Viewer || entry.record.revoked {
+            continue;
+        }
+        let has_general_provenance: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM general_records WHERE record_id=?1)",
+            [&entry.record.record_id],
+            |row| row.get(0),
+        )?;
+        if has_general_provenance {
             continue;
         }
         let grant: Option<String> = tx

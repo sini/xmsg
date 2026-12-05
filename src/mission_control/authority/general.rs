@@ -2,11 +2,17 @@ use super::grant_policy::{GrantDecision, GrantEntry, GrantSelector};
 use super::*;
 use crate::enroll_ca::VerifiedClaims;
 
+#[cfg(test)]
+mod selection_tests;
 #[derive(Clone, Deserialize, Serialize)]
 struct SelectorProof {
     issuer: String,
     subject: String,
     email: Option<String>,
+    #[serde(default)]
+    bound_emails: Vec<String>,
+    #[serde(default)]
+    email_conflicted: bool,
     viewer_claim: Option<String>,
     viewer_groups: Vec<String>,
     grant_claim: Option<String>,
@@ -57,6 +63,35 @@ pub(super) fn log_policy(config: &AuthorityConfig, viewer: &ViewerPolicy, policy
 }
 
 impl SelectorProof {
+    fn refresh_email_bindings(&mut self, conn: &Connection) -> Result<()> {
+        let mut query = conn.prepare(
+            "SELECT e.email FROM general_emails e JOIN general_principals p USING(principal)
+             WHERE p.issuer = ?1 AND p.subject = ?2
+             UNION SELECT email FROM owners WHERE issuer = ?1 AND subject = ?2
+             UNION SELECT e.email FROM owner_email_aliases e JOIN owners o USING(principal)
+             WHERE o.issuer = ?1 AND o.subject = ?2
+             UNION SELECT e.email FROM viewer_emails e JOIN viewers v USING(principal)
+             WHERE v.issuer = ?1 AND v.subject = ?2
+             ORDER BY email",
+        )?;
+        self.bound_emails = query
+            .query_map(params![self.issuer, self.subject], |row| row.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        self.email_conflicted = match self.email.as_deref() {
+            Some(email) => !email_available(conn, self, email)?,
+            None => false,
+        };
+        Ok(())
+    }
+
+    fn emails(&self) -> impl Iterator<Item = &str> {
+        self.email
+            .as_deref()
+            .filter(|_| !self.email_conflicted)
+            .into_iter()
+            .chain(self.bound_emails.iter().map(String::as_str))
+    }
+
     fn resolve(
         &self,
         config: &AuthorityConfig,
@@ -83,13 +118,13 @@ impl SelectorProof {
             &self.viewer_groups,
         );
         let legacy = legacy_entries(config, viewer);
-        let mut matches = policy.matching(self.email.as_deref(), &group_values, at);
+        let mut matches = policy.matching(self.emails(), &group_values, at);
         matches.extend(legacy.iter().filter(|entry| {
             entry.is_active(at)
                 && match &entry.selector {
                     GrantSelector::Email(email) => {
                         (!entry.legacy_viewer || current_issuer)
-                            && self.email.as_deref() == Some(email)
+                            && self.emails().any(|candidate| candidate == email)
                     }
                     GrantSelector::Group(group) => viewer_values.contains(group),
                 }
@@ -126,9 +161,11 @@ fn audit_decision(
     Ok(())
 }
 
-fn email_available(tx: &Transaction<'_>, proof: &SelectorProof, email: &str) -> Result<bool> {
-    let occupied: bool = tx.query_row(
+fn email_available(conn: &Connection, proof: &SelectorProof, email: &str) -> Result<bool> {
+    let occupied: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM owners WHERE email = ?1 AND (issuer <> ?2 OR subject <> ?3))
+         OR EXISTS(SELECT 1 FROM owner_email_aliases e JOIN owners o USING(principal)
+                   WHERE e.email = ?1 AND (o.issuer <> ?2 OR o.subject <> ?3))
          OR EXISTS(SELECT 1 FROM viewer_emails e JOIN viewers v USING(principal)
                    WHERE e.email = ?1 AND (v.issuer <> ?2 OR v.subject <> ?3))
          OR EXISTS(SELECT 1 FROM general_emails e JOIN general_principals g USING(principal)
@@ -192,24 +229,45 @@ fn bind_principal(
         }
         principal
     };
-    if let Some(email) = email {
-        match grant.preset {
-            GrantPreset::Viewer => {
-                tx.execute(
-                    "INSERT OR IGNORE INTO viewer_emails(email, principal) VALUES (?1, ?2)",
-                    params![email, principal],
-                )?;
+    Ok(principal)
+}
+
+fn bind_winning_emails<'a>(
+    tx: &Transaction<'_>,
+    principal: &str,
+    decision: &GrantDecision,
+    proof: &SelectorProof,
+    entries: impl Iterator<Item = &'a GrantEntry>,
+    at: i64,
+) -> Result<()> {
+    let chosen = &decision.chosen;
+    let statement = match chosen.preset {
+        GrantPreset::Owner => {
+            "INSERT OR IGNORE INTO owner_email_aliases(email, principal) VALUES (?1, ?2)"
+        }
+        GrantPreset::Viewer => {
+            "INSERT OR IGNORE INTO viewer_emails(email, principal) VALUES (?1, ?2)"
+        }
+        GrantPreset::Operator => {
+            "INSERT OR IGNORE INTO general_emails(email, principal) VALUES (?1, ?2)"
+        }
+    };
+    if let GrantSelector::Email(email) = &chosen.selector {
+        tx.execute(statement, params![email, principal])?;
+    }
+    for entry in entries.filter(|entry| {
+        decision.coalesced.contains(&entry.name)
+            && entry.is_active(at)
+            && entry.same_power(chosen)
+            && (!entry.legacy_viewer || proof.issuer == proof.configured_issuer)
+    }) {
+        if let GrantSelector::Email(email) = &entry.selector {
+            if proof.emails().any(|candidate| candidate == email) {
+                tx.execute(statement, params![email, principal])?;
             }
-            GrantPreset::Operator => {
-                tx.execute(
-                    "INSERT OR IGNORE INTO general_emails(email, principal) VALUES (?1, ?2)",
-                    params![email, principal],
-                )?;
-            }
-            GrantPreset::Owner => {}
         }
     }
-    Ok(principal)
+    Ok(())
 }
 
 impl Authority {
@@ -254,6 +312,8 @@ impl Authority {
                 .as_ref()
                 .filter(|email| claims.email_verified && bounded(email, 320))
                 .cloned(),
+            bound_emails: Vec::new(),
+            email_conflicted: false,
             viewer_claim: viewer_claim.map(str::to_owned),
             viewer_groups: claims.groups.clone(),
             grant_claim: grant_claim.map(str::to_owned),
@@ -280,28 +340,35 @@ impl Authority {
             return Err(AuthorityError::Denied);
         }
         let tx = state.conn.transaction()?;
-        let bound_email: Option<String> = tx
-            .query_row(
-                "SELECT e.email FROM general_emails e JOIN general_principals p USING(principal)
-                 WHERE p.issuer = ?1 AND p.subject = ?2
-                 UNION SELECT email FROM owners WHERE issuer = ?1 AND subject = ?2
-                 UNION SELECT e.email FROM viewer_emails e JOIN viewers v USING(principal)
-                 WHERE v.issuer = ?1 AND v.subject = ?2
-                 ORDER BY email LIMIT 1",
-                params![proof.issuer, proof.subject],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(email) = bound_email {
-            proof.email = Some(email);
-        }
+        proof.refresh_email_bindings(&tx)?;
         let existing = tx
             .query_row(
-                "SELECT principal FROM general_principals WHERE issuer = ?1 AND subject = ?2",
+                "SELECT principal FROM general_principals WHERE issuer = ?1 AND subject = ?2
+                 UNION ALL SELECT principal FROM owners WHERE issuer = ?1 AND subject = ?2
+                 UNION ALL SELECT principal FROM viewers WHERE issuer = ?1 AND subject = ?2
+                 LIMIT 1",
                 params![proof.issuer, proof.subject],
                 |row| row.get::<_, String>(0),
             )
             .optional()?;
+        let legacy = legacy_entries(&self.config, &viewer);
+        if let Some(email) = proof.email.as_deref().filter(|_| proof.email_conflicted) {
+            for entry in policy.entries.iter().chain(&legacy).filter(|entry| {
+                entry.is_active(at)
+                    && (!entry.legacy_viewer || proof.issuer == configured_issuer)
+                    && matches!(&entry.selector, GrantSelector::Email(selector) if selector == email)
+            }) {
+                audit_decision(
+                    &tx,
+                    at,
+                    "grant_binding_refused",
+                    existing.as_deref(),
+                    None,
+                    Some(entry),
+                    None,
+                )?;
+            }
+        }
         let decision = match proof.resolve(&self.config, &viewer, &policy, at) {
             Ok(Some(decision)) => decision,
             Ok(None) => {
@@ -341,30 +408,10 @@ impl Authority {
                 });
             }
         };
-        let GrantDecision {
-            chosen,
-            coalesced,
-            shadowed,
-        } = decision;
-        if let GrantSelector::Email(email) = &chosen.selector {
-            if !email_available(&tx, &proof, email)? {
-                audit_decision(
-                    &tx,
-                    at,
-                    "grant_binding_refused",
-                    existing.as_deref(),
-                    None,
-                    Some(&chosen),
-                    None,
-                )?;
-                tx.commit()?;
-                return Err(AuthorityError::Denied);
-            }
-        }
+        let chosen = &decision.chosen;
         if chosen.preset == GrantPreset::Owner {
-            let legacy_viewer: bool = tx.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM records r
+            let legacy_viewer: Option<String> = tx.query_row(
+                "SELECT v.principal FROM records r
                     JOIN viewers v ON v.principal = json_extract(r.record, '$.principal')
                     LEFT JOIN viewer_records vr ON vr.record_id = r.id
                     LEFT JOIN general_records g ON g.record_id = r.id
@@ -373,25 +420,34 @@ impl Authority {
                       AND NOT json_extract(r.record, '$.revoked')
                       AND json_extract(r.record, '$.absolute_expires_at') > ?3
                       AND json_extract(r.record, '$.idle_expires_at') > ?3
-                )",
+                LIMIT 1",
                 params![proof.issuer, proof.subject, at],
                 |row| row.get(0),
-            )?;
-            if legacy_viewer {
+            ).optional()?;
+            if let Some(principal) = legacy_viewer {
                 audit_decision(
                     &tx,
                     at,
                     "role_conflict",
-                    existing.as_deref(),
+                    Some(&principal),
                     None,
-                    Some(&chosen),
+                    Some(chosen),
                     None,
                 )?;
                 tx.commit()?;
                 return Err(AuthorityError::RoleConflict);
             }
         }
-        let principal = bind_principal(&tx, &proof, &chosen)?;
+        let principal = bind_principal(&tx, &proof, chosen)?;
+        bind_winning_emails(
+            &tx,
+            &principal,
+            &decision,
+            &proof,
+            policy.entries.iter().chain(&legacy),
+            at,
+        )?;
+        proof.refresh_email_bindings(&tx)?;
         let (class, grants) = match chosen.preset {
             GrantPreset::Owner => (Class::Browser, Grants::Owner),
             GrantPreset::Operator => (
@@ -449,14 +505,17 @@ impl Authority {
                 })?
             ],
         )?;
-        let detail = serde_json::json!({"coalesced": coalesced, "shadowed": shadowed});
+        let detail = serde_json::json!({
+            "coalesced": decision.coalesced,
+            "shadowed": decision.shadowed
+        });
         audit_decision(
             &tx,
             at,
             "grant_login",
             Some(&principal),
             Some(&issued.0.record.record_id),
-            Some(&chosen),
+            Some(chosen),
             Some(detail.to_string()),
         )?;
         tx.commit()?;
@@ -517,7 +576,8 @@ impl State {
                     parent.record.class == Class::Browser
                         && parent.record.principal == record.principal
                         && parent.record.grants == record.grants
-                        && fresh(&parent.record, at)
+                        && !parent.record.revoked
+                        && at < parent.record.absolute_expires_at
                 })
         {
             return Ok(false);
@@ -544,24 +604,10 @@ impl State {
         }
         match record.class {
             Class::Viewer => Ok(true),
-            Class::Machine | Class::Delegated => match &record.parent_record {
-                Some(id) => {
-                    let Some(parent) = self.records.get(id).map(|stored| &stored.record) else {
-                        return Ok(false);
-                    };
-                    if parent.class != Class::Browser
-                        || parent.grants != Grants::Owner
-                        || parent.principal != owner_for(record)
-                        || !fresh(parent, at)
-                        || self.general_grant(id)?.is_none()
-                    {
-                        return Ok(false);
-                    }
-                    self.record_entitled(parent, at)
-                }
-                None => legacy_admin(&self.conn, owner_for(record)),
-            },
-            _ => entitled(&self.conn, owner_for(record)),
+            Class::Machine | Class::Delegated => {
+                Ok(self.machine_admin_expiry(record, at)?.is_some())
+            }
+            _ => Ok(self.email_owner_expiry(owner_for(record), at)?.is_some()),
         }
     }
 }
@@ -583,22 +629,87 @@ pub(super) fn legacy_admin(conn: &Connection, principal: &str) -> Result<bool> {
     .map_err(Into::into)
 }
 
-pub(super) fn admin_record(conn: &Connection, principal: &str, at: i64) -> Result<Option<Record>> {
-    let serialized: Option<String> = conn
-        .query_row(
-            "SELECT r.record FROM general_records g JOIN records r ON r.id = g.record_id
-         WHERE json_extract(r.record, '$.principal') = ?1
-           AND json_extract(r.record, '$.class') = 'browser'
-           AND json_extract(g.decision, '$.chosen.preset') = 'owner'
-           AND json_extract(r.record, '$.revoked') = 0
-           AND json_extract(r.record, '$.absolute_expires_at') > ?2
-           AND json_extract(r.record, '$.idle_expires_at') > ?2
-         ORDER BY json_extract(r.record, '$.created_at') DESC, r.id LIMIT 1",
-            params![principal, at],
-            |row| row.get(0),
-        )
-        .optional()?;
-    serialized.as_deref().map(decode).transpose()
+impl State {
+    pub(super) fn machine_admin_expiry(&self, record: &Record, at: i64) -> Result<Option<i64>> {
+        let principal = owner_for(record);
+        if record.parent_record.is_some() {
+            return Ok(self
+                .admin_record(principal, at)?
+                .map(|admin| admin.absolute_expires_at));
+        }
+        self.email_owner_expiry(principal, at)
+    }
+
+    pub(super) fn email_owner_expiry(&self, principal: &str, at: i64) -> Result<Option<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT email FROM owners WHERE principal=?1 AND entitled=1
+             UNION SELECT a.email FROM owner_email_aliases a JOIN owners o USING(principal)
+             WHERE o.principal=?1 AND o.entitled=1",
+        )?;
+        let emails: HashSet<String> = stmt
+            .query_map([principal], |row| row.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        let allowlist: String =
+            self.conn
+                .query_row("SELECT allowlist FROM metadata WHERE id=1", [], |row| {
+                    row.get(0)
+                })?;
+        let config = AuthorityConfig {
+            allowlist: decode(&allowlist)?,
+            ..AuthorityConfig::default()
+        };
+        let legacy = legacy_entries(&config, &self.viewer_policy);
+        let matched = self.grant_policy.entries.iter().chain(&legacy)
+            .filter(|entry| entry.is_active(at)
+                && matches!(&entry.selector, GrantSelector::Email(value) if emails.contains(value)))
+            .collect::<Vec<_>>();
+        Ok(match GrantPolicy::resolve(&matched) {
+            Ok(Some(decision)) if decision.chosen.preset == GrantPreset::Owner => {
+                Some(decision.chosen.expiry_limit())
+            }
+            _ => None,
+        })
+    }
+
+    pub(super) fn admin_record(&self, principal: &str, at: i64) -> Result<Option<Record>> {
+        let allowlist: String =
+            self.conn
+                .query_row("SELECT allowlist FROM metadata WHERE id=1", [], |row| {
+                    row.get(0)
+                })?;
+        let config = AuthorityConfig {
+            allowlist: decode(&allowlist)?,
+            ..AuthorityConfig::default()
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT r.id, g.decision FROM general_records g JOIN records r ON r.id = g.record_id
+             WHERE json_extract(r.record, '$.principal') = ?1
+               AND json_extract(r.record, '$.class') = 'browser'
+               AND json_extract(g.decision, '$.chosen.preset') = 'owner'
+               AND json_extract(r.record, '$.revoked') = 0
+               AND json_extract(r.record, '$.absolute_expires_at') > ?2
+             ORDER BY json_extract(r.record, '$.absolute_expires_at') DESC, r.id",
+        )?;
+        let mut rows = stmt.query(params![principal, at])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let Some(record) = self.records.get(&id).map(|entry| &entry.record) else {
+                continue;
+            };
+            if record.revoked || record.absolute_expires_at <= at {
+                continue;
+            }
+            let decision: String = row.get(1)?;
+            let mut saved: RecordGrant = decode(&decision)?;
+            saved.proof.refresh_email_bindings(&self.conn)?;
+            if matches!(saved.proof.resolve(&config, &self.viewer_policy, &self.grant_policy, at),
+                Ok(Some(current)) if current.chosen == saved.chosen)
+            {
+                return Ok(Some(record.clone()));
+            }
+        }
+        Ok(None)
+    }
 }
 
 pub(super) fn persist_general_policy(
@@ -633,11 +744,23 @@ pub(super) fn persist_general_policy(
         let Some(saved) = saved else {
             continue;
         };
-        let saved: RecordGrant = decode(&saved)?;
-        let matches = matches!(
-            saved.proof.resolve(config, viewer, policy, at),
-            Ok(Some(decision)) if decision.chosen == saved.chosen
-        );
+        let mut saved: RecordGrant = decode(&saved)?;
+        saved.proof.refresh_email_bindings(tx)?;
+        let matches = saved
+            .proof
+            .resolve(config, viewer, policy, at)
+            .is_ok_and(|decision| {
+                decision.is_some_and(|decision| {
+                    let mut current = decision.chosen;
+                    if current.legacy_viewer
+                        && saved.chosen.legacy_viewer
+                        && current.expiry_limit() >= saved.chosen.expiry_limit()
+                    {
+                        current.expires_at = saved.chosen.expires_at;
+                    }
+                    current == saved.chosen
+                })
+            });
         if !matches {
             revoke.push(entry);
         }
@@ -876,14 +999,19 @@ mod tests {
             ),
             Err(AuthorityError::RoleConflict)
         ));
+        let second = login(
+            &authority,
+            Some("owner@example.test"),
+            "second-subject",
+            &["operate"],
+        )
+        .unwrap();
         assert!(matches!(
-            login(
-                &authority,
-                Some("owner@example.test"),
-                "second-subject",
-                &["operate"]
-            ),
-            Err(AuthorityError::Denied)
+            second.record.grants,
+            Grants::Granted {
+                preset: GrantPreset::Operator,
+                ..
+            }
         ));
     }
 
@@ -1049,19 +1177,29 @@ pub(super) fn reconcile_email_owners(
     at: i64,
 ) -> Result<(i64, Vec<Record>)> {
     let owners = {
-        let mut select = tx.prepare("SELECT principal, email FROM owners WHERE entitled = 1")?;
+        let mut select = tx.prepare(
+            "SELECT principal, email FROM owners WHERE entitled=1
+             UNION SELECT a.principal, a.email FROM owner_email_aliases a
+             JOIN owners o USING(principal) WHERE o.entitled=1",
+        )?;
         let rows = select.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()?
     };
-    let removed: Vec<_> = owners
-        .into_iter()
-        .filter(|(_, email)| {
-            !config.allowlist.contains(email) && !policy.entries.iter().any(|entry| {
+    let retained: HashSet<_> = owners
+        .iter()
+        .filter_map(|(principal, email)| {
+            (config.allowlist.contains(email) || policy.entries.iter().any(|entry| {
             entry.preset == GrantPreset::Owner && entry.is_active(at)
                 && matches!(&entry.selector, GrantSelector::Email(selector) if selector == email)
+        })).then_some(principal.as_str())
         })
+        .collect();
+    let removed: HashSet<_> = owners
+        .iter()
+        .filter_map(|(principal, _)| {
+            (!retained.contains(principal.as_str())).then_some(principal.as_str())
         })
         .collect();
     if removed.is_empty() {
@@ -1070,7 +1208,7 @@ pub(super) fn reconcile_email_owners(
     generation = generation_after(generation)?;
     set_generation(tx, generation)?;
     let mut revoked = Vec::new();
-    for (principal, _) in removed {
+    for principal in removed {
         tx.execute(
             "UPDATE owners SET entitled=0 WHERE principal=?1",
             [&principal],
@@ -1078,7 +1216,7 @@ pub(super) fn reconcile_email_owners(
         tx.execute("DELETE FROM refresh_tokens WHERE owner=?1", [&principal])?;
         for entry in records
             .values()
-            .filter(|entry| !entry.record.revoked && affected(&entry.record, &principal))
+            .filter(|entry| !entry.record.revoked && affected(&entry.record, principal))
         {
             let mut record = entry.record.clone();
             record.revoked = true;
@@ -1086,7 +1224,7 @@ pub(super) fn reconcile_email_owners(
             persist_record(tx, &entry.digest, &record)?;
             revoked.push(record);
         }
-        audit(tx, at, "owner_removed", Some(&principal), None)?;
+        audit(tx, at, "owner_removed", Some(principal), None)?;
     }
     Ok((generation, revoked))
 }
@@ -1140,3 +1278,112 @@ mod expiry_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod lifetime_gate_probes {
+    use super::tests::{fixture, login, policy};
+    use super::*;
+    use serde_json::json;
+
+    // GP2: a pre-grants owner record must not outlive its only owner entry's finite expires_at.
+    #[test]
+    fn gp_pre_grants_owner_record_ends_at_finite_owner_entry_expiry() {
+        let (dir, mut config) = fixture(GrantPolicy::default());
+        let authority = Authority::open(dir.path(), config.clone()).unwrap();
+        let legacy = login(&authority, Some("owner@example.test"), "owner", &[]).unwrap();
+        assert_eq!(legacy.record.grants, Grants::Owner);
+        drop(authority);
+        let t = now() + 60;
+        config.allowlist = Vec::new();
+        config.grant_policy = policy(json!([{
+            "name":"owner", "match":{"email":"owner@example.test"}, "preset":"owner", "expires_at":t
+        }]));
+        let authority = Authority::open(dir.path(), config).unwrap();
+        assert!(
+            authority
+                .admit_at(&legacy.handle, Carrier::Cookie, t - 1)
+                .is_ok(),
+            "control"
+        );
+        let claims = VerifiedClaims {
+            provider: "https://identity.example.test".into(),
+            iss: "https://identity.example.test".into(),
+            sub: "owner".into(),
+            email: Some("owner@example.test".into()),
+            email_verified: true,
+            hd: None,
+            groups: Vec::new(),
+            preferred_username: None,
+        };
+        let fresh_login = authority
+            .login_with_grants(
+                &claims,
+                "https://identity.example.test",
+                None,
+                None,
+                &[],
+                None,
+            )
+            .unwrap();
+        assert!(
+            authority
+                .admit_at(&fresh_login.handle, Carrier::Cookie, t + 1)
+                .is_err(),
+            "control: grants record ends at T"
+        );
+        assert!(
+            authority
+                .admit_at(&legacy.handle, Carrier::Cookie, t + 1)
+                .is_err(),
+            "GP2: owners row admits a legacy owner record past the entry's expires_at"
+        );
+    }
+
+    // GP4: F19 — a machine minted by a grants owner stays valid while the principal holds admin.
+    #[test]
+    fn gp_grants_owner_machine_survives_minting_session_idle_while_principal_holds_admin() {
+        let (dir, config) = fixture(policy(json!([{
+            "name":"group-owner", "match":{"group":"owners"}, "preset":"owner", "expires_at":"never"
+        }])));
+        let authority = Authority::open(dir.path(), config).unwrap();
+        let first = login(&authority, None, "go", &["owners"]).unwrap();
+        let machine = authority
+            .mint_machine(&first.record.principal, "m", vec![Scope::Fleet], None, 10)
+            .unwrap();
+        let after = first.record.idle_expires_at + 1;
+        assert!(
+            authority
+                .admit_at(&machine.handle, Carrier::Bearer, after - 2)
+                .is_ok(),
+            "control"
+        );
+        let second = login(&authority, None, "go", &["owners"]).unwrap();
+        assert_eq!(second.record.principal, first.record.principal);
+        assert!(
+            authority
+                .admit_at(&second.handle, Carrier::Cookie, after - 2)
+                .is_ok(),
+            "control: extend second session"
+        );
+        assert!(
+            authority
+                .admit_at(&second.handle, Carrier::Cookie, after)
+                .is_ok(),
+            "control: principal still owner"
+        );
+        assert!(
+            authority.admit_at(&machine.handle, Carrier::Bearer, after).is_ok(),
+            "GP4: machine dies with the minting browser session's idle although the principal holds admin"
+        );
+        authority.revoke(&first.record.record_id).unwrap();
+        assert!(
+            authority
+                .admit_at(&machine.handle, Carrier::Bearer, after)
+                .is_ok(),
+            "revoking one browser must not revoke a machine whose principal still holds admin"
+        );
+    }
+}
+
+#[cfg(test)]
+mod native_tests;

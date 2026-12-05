@@ -512,6 +512,8 @@ subcommand.
 
 Set `grants` under `mission_control` to configure email and group admissions.
 Each entry has one `match` selector, one preset, and an explicit expiry.
+Email selectors depend on the provider returning `email_verified: true`.
+Check this claim before relying on an email entry to narrow a group grant.
 An `expires_at` value of `"never"` keeps the grant eligible between sessions.
 Browser and native session deadlines still apply. Provide a scope for
 `operator` and `viewer`. The `owner` preset has fleet scope.
@@ -541,8 +543,21 @@ Keep the existing `allowlist` or `allowlist_file` for the collector owner,
 or spell the owner grant explicitly. Legacy viewer keys retain their expiry
 limits and conflict rules. The collector independently reads the configured
 `grants_groups_claim` and `viewer_groups_claim` keys in the verified ID token.
-Both default to `groups`. Configure Kanidm to send the claim and permit the
-`groups` scope for this client before adding a group grant.
+Both default to `groups`. A group grant delegates access to the people who
+manage that group's membership at the identity provider.
+
+For Kanidm, add `groups` to the Mission Control OAuth client's scope mapping
+before or with the collector's first group grant. For example, a Nix
+configuration can map the `admins` group as follows.
+
+```nix
+scopeMaps.admins = [ "openid" "email" "profile" "groups" ];
+```
+
+Verify the exact value Kanidm emits in the signed `groups` claim. If it emits
+`admins@idm.example.org`, use that value in `match.group`, as in the example
+above. To give that group administrative access, set its preset to `owner`
+and omit the scope.
 
 Use `xmsg observe-collector admin --state-dir /path/to/state apply-grant-policy`
 to apply grant changes. The collector re-resolves verified selector inputs
@@ -550,13 +565,29 @@ held with general grants. A changed effective grant revokes the corresponding
 session and its derived native credentials. Existing legacy owner credentials
 keep their original binding. Their next login checks fresh group claims.
 
+Enable [upstream revalidation](#upstream-re-validation) before enabling a
+group grant. Set `request_offline_access` and `upstream_token_key_file`, and
+test that removing a test user from the mapped group causes the provider to
+refuse a refresh. The collector revokes the principal's credentials on
+`invalid_grant`. If the provider continues to accept refreshes after group
+removal, use a shorter session lifetime.
+
 Group membership is checked at login. Without upstream refresh checks, an
 existing browser session can last up to `session_absolute_secs` (30 days by
-default), and a native session ends by the parent's deadline. Configure the
+default), and a native session ends by the parent's absolute deadline. Configure the
 session lifetime to suit how quickly group removal needs to take effect.
 Machine credentials minted under a general owner grant keep the requested
-read scope, end by that owner's credential deadline, and require the minting
-grant to remain valid when used.
+read scope. Their expiry is bounded by the minting grant. Admission checks
+that the minting principal still has owner authority.
+
+#### Collector downgrade
+
+Before enabling general grants, stop the collector and back up its state
+directory and configuration. Once the collector writes a general operator
+record, a version without general-grant support cannot read that authority
+database, even if the record has been revoked. To downgrade, restore the
+pre-upgrade state and configuration together, or point the downgraded
+collector at a fresh state directory and enroll its users again.
 
 ### Native and machine access
 

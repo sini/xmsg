@@ -20,7 +20,6 @@ use tokio::sync::watch;
 mod general;
 mod grant_policy;
 mod viewer;
-use general::{admin_record, legacy_admin};
 pub(crate) use grant_policy::{GrantConfigEntry, GrantPolicy, GrantPreset};
 pub(crate) use viewer::{AllowlistEntry, GroupEntry, ViewerPolicy};
 
@@ -398,6 +397,10 @@ CREATE TABLE IF NOT EXISTS owners (
     principal TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, issuer TEXT NOT NULL,
     subject TEXT NOT NULL, entitled INTEGER NOT NULL, UNIQUE(issuer, subject)
 );
+CREATE TABLE IF NOT EXISTS owner_email_aliases (
+    email TEXT PRIMARY KEY, principal TEXT NOT NULL REFERENCES owners(principal)
+);
+CREATE INDEX IF NOT EXISTS owner_email_aliases_principal ON owner_email_aliases(principal);
 CREATE TABLE IF NOT EXISTS records (
     id TEXT PRIMARY KEY, digest BLOB UNIQUE NOT NULL, record TEXT NOT NULL
 );
@@ -521,15 +524,6 @@ fn affected(record: &Record, principal: &str) -> bool {
 
 fn owner_for(record: &Record) -> &str {
     record.on_behalf_of.as_deref().unwrap_or(&record.principal)
-}
-
-fn entitled(conn: &Connection, owner: &str) -> Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM owners WHERE principal = ?1 AND entitled = 1)",
-        [owner],
-        |row| row.get(0),
-    )
-    .map_err(Into::into)
 }
 
 impl State {
@@ -1086,13 +1080,17 @@ impl Authority {
         mut new: NewRecord,
     ) -> Result<Issued> {
         let generation = state.generation;
-        let tx = state.conn.transaction()?;
-        if !legacy_admin(&tx, owner)? {
-            let parent = admin_record(&tx, owner, at)?.ok_or(AuthorityError::Denied)?;
+        if let Some(parent) = state.admin_record(owner, at)? {
             new.parent_record = Some(parent.record_id);
             new.absolute = new.absolute.min(parent.absolute_expires_at);
             new.idle = new.idle.min(new.absolute);
+        } else if let Some(expiry) = state.email_owner_expiry(owner, at)? {
+            new.absolute = new.absolute.min(expiry);
+            new.idle = new.idle.min(new.absolute);
+        } else {
+            return Err(AuthorityError::Denied);
         }
+        let tx = state.conn.transaction()?;
         let issued = issue(&tx, owner, generation, at, new)?;
         tx.commit()?;
         Ok(state.install(issued))
@@ -1248,8 +1246,8 @@ impl Authority {
             for entry in state.records.values().filter(|entry| {
                 entry.record.parent_record.as_deref() == Some(id) && !entry.record.revoked
             }) {
-                if entry.record.class == Class::Native
-                    && !state.native_parent_lease(&entry.record.record_id)?
+                if entry.record.class != Class::Native
+                    || !state.native_parent_lease(&entry.record.record_id)?
                 {
                     continue;
                 }
@@ -1697,9 +1695,8 @@ impl Authority {
             .record
             .absolute_expires_at
             .min(current.record.idle_expires_at);
-        if matches!(current.record.class, Class::Machine | Class::Delegated)
-            || (current.record.class == Class::Native
-                && state.native_parent_lease(&current.record.record_id)?)
+        if current.record.class == Class::Native
+            && state.native_parent_lease(&current.record.record_id)?
         {
             if let Some(parent) = current
                 .record
@@ -1707,8 +1704,26 @@ impl Authority {
                 .as_ref()
                 .and_then(|id| state.records.get(id))
             {
-                wall_expiry = wall_expiry.min(parent.record.idle_expires_at);
+                wall_expiry = wall_expiry.min(parent.record.absolute_expires_at);
             }
+        }
+        let wall_at = wall_since_epoch.as_secs() as i64;
+        match current.record.class {
+            Class::Browser | Class::Native
+                if state.general_grant(&current.record.record_id)?.is_none() =>
+            {
+                if let Some(deadline) =
+                    state.email_owner_expiry(&current.record.principal, wall_at)?
+                {
+                    wall_expiry = wall_expiry.min(deadline);
+                }
+            }
+            Class::Machine | Class::Delegated => {
+                if let Some(deadline) = state.machine_admin_expiry(&current.record, wall_at)? {
+                    wall_expiry = wall_expiry.min(deadline);
+                }
+            }
+            _ => {}
         }
         let wall_remaining =
             Duration::from_secs(wall_expiry as u64).saturating_sub(wall_since_epoch);
@@ -1857,6 +1872,13 @@ impl Live {
         #[cfg(test)]
         let mut state = state;
         let reg = state.live.get(&self.id).ok_or(AuthorityError::Denied)?;
+        if let Some(entry) = state.records.get(&reg.record_id) {
+            if matches!(entry.record.class, Class::Machine | Class::Delegated)
+                && !state.record_entitled(&entry.record, now())?
+            {
+                return Err(AuthorityError::Denied);
+            }
+        }
         if reg.invalidation.is_some()
             || Instant::now() >= reg.lease
             || !state.records.get(&reg.record_id).is_some_and(|entry| {

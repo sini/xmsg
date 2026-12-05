@@ -101,10 +101,19 @@ async fn snapshot_cursor(socket: &mut ClientSocket) -> String {
 
 #[tokio::test]
 async fn vr3_viewer_shell_and_socket_share_the_scoped_projection() {
+    assert_viewer_projection(tests::ViewerEntry::Legacy).await;
+}
+
+#[tokio::test]
+async fn grants_viewer_shell_and_socket_share_the_scoped_projection() {
+    assert_viewer_projection(tests::ViewerEntry::Grant).await;
+}
+
+async fn assert_viewer_projection(entry: tests::ViewerEntry) {
     let oidc = Oidc::new_at(crate::storage::now_epoch_secs()).await;
     let directory = tempfile::tempdir().unwrap();
-    let (issuer, cookie) = tests::viewer_fixture(&oidc, &directory).await;
-    let fixture = Fixture::command_fixture(issuer).await;
+    let (issuer, cookie) = tests::viewer_fixture(&oidc, &directory, entry).await;
+    let fixture = Fixture::command_fixture(issuer.clone()).await;
     let hub = fixture.command_read_hub();
     let node = |name: &str, revision: u64| {
         serde_json::from_value(json!({
@@ -151,6 +160,8 @@ async fn vr3_viewer_shell_and_socket_share_the_scoped_projection() {
     assert_eq!(page.status(), StatusCode::OK);
     let html = page.text().await.unwrap();
     assert!(html.contains("runner@fixture.node"));
+    assert!(html.contains("data-viewer=\"true\""));
+    assert!(!html.contains("href=\"/device\""));
     safe(&html);
 
     let mut socket = connect(&fixture, &cookie).await.unwrap();
@@ -205,50 +216,68 @@ async fn vr3_viewer_shell_and_socket_share_the_scoped_projection() {
     assert!(live.get("replayed").is_none());
     assert_eq!(live["delta"]["descriptor"]["id"], "runner@fixture.node");
     safe(&live.to_string());
+
+    if matches!(entry, tests::ViewerEntry::Grant) {
+        let rows = issuer.authority.audit_records().unwrap();
+        assert!(rows.iter().any(|row| row.action == "grant_login"
+            && row.grant_name.as_deref() == Some("alice@example.org")));
+        assert!(rows.iter().any(|row| row.action == "grant_subscribe"
+            && row.grant_name.as_deref() == Some("alice@example.org")
+            && row.read_scope.as_deref() == Some(&[authority::Scope::Fleet])));
+    }
 }
 
 #[tokio::test]
 async fn vr4_viewer_shrink_and_removal_close_transport_and_refuse_old_replay() {
+    assert_viewer_policy_revokes_scoped_replay(tests::ViewerEntry::Legacy).await;
+}
+
+#[tokio::test]
+async fn grants_viewer_shrink_and_removal_close_transport_and_refuse_old_replay() {
+    assert_viewer_policy_revokes_scoped_replay(tests::ViewerEntry::Grant).await;
+}
+
+async fn assert_viewer_policy_revokes_scoped_replay(entry: tests::ViewerEntry) {
     for shrink in [true, false] {
         let oidc = Oidc::new_at(crate::storage::now_epoch_secs()).await;
         let directory = tempfile::tempdir().unwrap();
-        let (issuer, cookie) = tests::viewer_fixture(&oidc, &directory).await;
+        let (issuer, cookie) = tests::viewer_fixture(&oidc, &directory, entry).await;
         let expires_at = crate::storage::now_epoch_secs() + 300;
-        let retained_policy: authority::ViewerPolicy =
-            serde_json::from_value(json!({"viewer_allowlist":[{
-                "email":"bob@example.org",
-                "scope":[{"kind":"node","node":"fixture.node"}],
-                "expires_at":expires_at
-            }]}))
-            .unwrap();
-        let mut initial_policy = retained_policy.clone();
-        initial_policy
-            .viewer_allowlist
-            .extend(issuer.config.viewer_allowlist.iter().cloned());
-        issuer
-            .authority
-            .apply_viewer_policy(initial_policy)
-            .unwrap();
+        let retained = json!({
+            "email":"bob@example.org",
+            "scope":[{"kind":"node","node":"fixture.node"}],
+            "expires_at":expires_at,
+        });
+        // Merely adding an unrelated viewer leaves Alice's effective grant unchanged.
+        let initial_expiry = issuer.authority.list().unwrap()[0].absolute_expires_at;
+        apply_viewer_entries(
+            &issuer,
+            entry,
+            vec![
+                retained.clone(),
+                json!({
+                    "email":"alice@example.org",
+                    "scope":[{"kind":"node","node":"fixture.node"}],
+                    "expires_at":initial_expiry,
+                }),
+            ],
+        );
         let iss = &issuer.config.issuer;
-        let retained = issuer
+        let claims = VerifiedClaims {
+            provider: iss.clone(),
+            iss: iss.clone(),
+            sub: "independent-viewer".into(),
+            email: Some("bob@example.org".into()),
+            email_verified: true,
+            hd: None,
+            groups: vec![],
+            preferred_username: None,
+        };
+        let retained_grant = issuer
             .authority
-            .login_verified(
-                &VerifiedClaims {
-                    provider: iss.clone(),
-                    iss: iss.clone(),
-                    sub: "independent-viewer".into(),
-                    email: Some("bob@example.org".into()),
-                    email_verified: true,
-                    hd: None,
-                    groups: vec![],
-                    preferred_username: None,
-                },
-                iss,
-                None,
-                None,
-            )
+            .login_with_grants(&claims, iss, None, None, &[], None)
             .unwrap();
-        let retained_cookie = format!("{SESSION_COOKIE}={}", retained.handle);
+        let retained_cookie = format!("{SESSION_COOKIE}={}", retained_grant.handle);
         let fixture = Fixture::command_fixture(issuer.clone()).await;
         let mut retained_socket = connect(&fixture, &retained_cookie).await.unwrap();
         hello(&mut retained_socket).await;
@@ -271,19 +300,15 @@ async fn vr4_viewer_shrink_and_removal_close_transport_and_refuse_old_replay() {
         );
         control.close(None).await.unwrap();
 
-        let mut next_policy = retained_policy;
+        let mut next_policy = vec![retained];
         if shrink {
-            let narrowed: authority::ViewerPolicy = serde_json::from_value(json!({"viewer_allowlist":[{
+            next_policy.push(json!({
                 "email":"alice@example.org",
                 "scope":[{"kind":"session","node":"fixture.node","endpoint":"runner@fixture.node"}],
-                "expires_at":expires_at
-            }]}))
-            .unwrap();
-            next_policy
-                .viewer_allowlist
-                .extend(narrowed.viewer_allowlist);
+                "expires_at":initial_expiry,
+            }));
         }
-        issuer.authority.apply_viewer_policy(next_policy).unwrap();
+        apply_viewer_entries(&issuer, entry, next_policy);
         let close = tokio::time::timeout(
             Duration::from_millis(issuer.config.revocation_slo_ms),
             async {
@@ -345,6 +370,37 @@ async fn vr4_viewer_shrink_and_removal_close_transport_and_refuse_old_replay() {
         assert_eq!(gap["type"], "gap");
         assert_eq!(gap["reason"], "cursor_invalid");
         snapshot_cursor(&mut socket).await;
+    }
+}
+
+fn apply_viewer_entries(issuer: &Issuer, spelling: tests::ViewerEntry, entries: Vec<Value>) {
+    match spelling {
+        tests::ViewerEntry::Legacy => {
+            let policy = serde_json::from_value(json!({"viewer_allowlist": entries})).unwrap();
+            issuer.authority.apply_viewer_policy(policy).unwrap();
+        }
+        tests::ViewerEntry::Grant => {
+            let entries = entries
+                .iter()
+                .map(|entry| {
+                    tests::viewer_grant_entry(
+                        entry["email"].as_str().unwrap(),
+                        entry["scope"][0].clone(),
+                        entry["expires_at"].as_i64().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let grants = authority::GrantPolicy::new(
+                serde_json::from_value(json!(entries)).unwrap(),
+                "groups".into(),
+                &["fixture.node".into()],
+            )
+            .unwrap();
+            issuer
+                .authority
+                .apply_login_policy(authority::ViewerPolicy::default(), Some(grants))
+                .unwrap();
+        }
     }
 }
 
@@ -498,4 +554,91 @@ async fn g8_added_narrowing_grant_closes_operator_and_preserves_owner_replay() {
     let gap = receive(&mut viewer_socket).await;
     assert_eq!(gap["type"], "gap");
     assert_eq!(gap["reason"], "cursor_invalid");
+}
+
+#[tokio::test]
+async fn g7b_parent_admin_revoke_closes_native_live_socket() {
+    let oidc = Oidc::new_at(crate::storage::now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let iss = oidc.issuer();
+    let config = serde_json::from_value(json!({
+        "public_origin":"https://collector.example",
+        "issuer":iss,
+        "client_id":"web-client",
+        "redirect_uri":"https://collector.example/login/callback",
+        "native_client_id":"tui-client",
+        "grants":[{
+            "name":"operator",
+            "match":{"email":"operator@example.test"},
+            "preset":"operator",
+            "scope":[{"kind":"fleet"}],
+            "expires_at":"never"
+        }]
+    }))
+    .unwrap();
+    let (issuer, _) =
+        tests::exact_command_transport_fixture_with_config(&oidc, &directory, config).await;
+    let parent = issuer
+        .authority
+        .login_with_grants(
+            &VerifiedClaims {
+                provider: iss.clone(),
+                iss: iss.clone(),
+                sub: "operator".into(),
+                email: Some("operator@example.test".into()),
+                email_verified: true,
+                hd: None,
+                groups: vec![],
+                preferred_username: None,
+            },
+            &iss,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+    let native = issuer
+        .authority
+        .issue_native(&parent.record.record_id)
+        .unwrap();
+    let bearer = format!("Bearer {}", native.handle);
+    let fixture = Fixture::command_fixture(issuer.clone()).await;
+    let mut socket = connect_with_credential(&fixture, header::AUTHORIZATION, &bearer)
+        .await
+        .unwrap();
+    hello(&mut socket).await;
+    assert_eq!(subscribe(&mut socket, None).await["mode"], "snapshot");
+    snapshot_cursor(&mut socket).await;
+
+    let listener = super::super::admin::bind(directory.path(), &issuer.authority).unwrap();
+    let admin = tokio::spawn(super::super::admin::serve(
+        listener,
+        issuer.authority.clone(),
+        None,
+    ));
+    super::super::admin::revoke_fixture(directory.path(), &parent.record.record_id).await;
+    admin.abort();
+    let close = tokio::time::timeout(
+        Duration::from_millis(issuer.config.revocation_slo_ms),
+        async {
+            loop {
+                match socket.next().await.unwrap().unwrap() {
+                    Message::Close(Some(close)) => return close,
+                    Message::Ping(payload) => socket.send(Message::Pong(payload)).await.unwrap(),
+                    Message::Text(frame) => {
+                        let frame: Value = serde_json::from_str(&frame).unwrap();
+                        assert_eq!(frame["type"], "tick");
+                    }
+                    other => {
+                        panic!("unexpected frame while waiting for native revocation: {other:?}")
+                    }
+                }
+            }
+        },
+    )
+    .await
+    .expect("admin revoke must close the native's live socket");
+    assert_eq!(u16::from(close.code), 4403);
+    assert_eq!(close.reason, "revoked");
 }

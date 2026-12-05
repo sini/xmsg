@@ -186,18 +186,19 @@ impl GrantPolicy {
         Ok(())
     }
 
-    pub(crate) fn matching<'a>(
+    pub(crate) fn matching<'a, 'email>(
         &'a self,
-        email: Option<&str>,
+        emails: impl IntoIterator<Item = &'email str>,
         groups: &[String],
         at: i64,
     ) -> Vec<&'a GrantEntry> {
+        let emails: Vec<_> = emails.into_iter().collect();
         self.entries
             .iter()
             .filter(|entry| {
                 entry.is_active(at)
                     && match &entry.selector {
-                        GrantSelector::Email(key) => Some(key.as_str()) == email,
+                        GrantSelector::Email(key) => emails.contains(&key.as_str()),
                         GrantSelector::Group(key) => groups.contains(key),
                     }
             })

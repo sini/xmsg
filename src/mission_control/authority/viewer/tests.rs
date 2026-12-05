@@ -388,3 +388,26 @@ fn g10_fresh_legacy_viewer_cannot_switch_to_owner_before_its_lease_ends() {
         Class::Browser
     );
 }
+
+#[test]
+fn g10_legacy_viewer_retains_original_expiry_on_extension() {
+    let (directory, config, expiry) = fixture();
+    let authority = Authority::open(directory.path(), config.clone()).unwrap();
+    let viewer = login(&authority, &claims(VIEWER, &[])).unwrap();
+
+    let mut extended = config.viewer_policy.clone();
+    extended.viewer_allowlist[0].expires_at = expiry + 100;
+    authority.apply_viewer_policy(extended).unwrap();
+    let admitted = authority
+        .admit(&viewer.handle, Carrier::Cookie)
+        .expect("extending a legacy viewer entry must retain its session");
+    assert_eq!(
+        admitted.absolute_expires_at,
+        viewer.record.absolute_expires_at
+    );
+
+    let mut shortened = config.viewer_policy;
+    shortened.viewer_allowlist[0].expires_at = expiry - 100;
+    authority.apply_viewer_policy(shortened).unwrap();
+    assert!(authority.admit(&viewer.handle, Carrier::Cookie).is_err());
+}
