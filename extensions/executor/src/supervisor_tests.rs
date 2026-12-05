@@ -1569,7 +1569,11 @@ fn real_acp_fixture(scenario: AcpScenario) {
             generation: started.identity.generation,
         });
         let fallback = kind == CloseFixture::IgnoreEof;
-        let timeout_ms = if fallback { 500 } else { 5_000 };
+        let timeout_ms = if fallback || kind == CloseFixture::ActiveTurn {
+            500
+        } else {
+            5_000
+        };
         let bound = std::time::Instant::now() + Duration::from_secs(12);
 
         if kind != CloseFixture::ActiveTurn {
@@ -1632,6 +1636,7 @@ fn real_acp_fixture(scenario: AcpScenario) {
                 );
                 std::thread::sleep(Duration::from_millis(10));
             }
+            std::thread::sleep(Duration::from_millis(timeout_ms + 100));
             assert_eq!(
                 session_report(&service).0.turn_id.as_deref(),
                 Some("turn-1")
@@ -1641,6 +1646,18 @@ fn real_acp_fixture(scenario: AcpScenario) {
                 "ACP input closed during the active prompt"
             );
             prompt.write_all(b"R").unwrap();
+        }
+
+        if fallback {
+            while !trace.with_extension("close-eof").exists() {
+                assert!(std::time::Instant::now() < bound, "adapter never got EOF");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let writer = rusqlite::Connection::open(&configuration.paths.journal).unwrap();
+            writer.busy_timeout(Duration::from_secs(2)).unwrap();
+            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            std::thread::sleep(Duration::from_millis(timeout_ms + 100));
+            writer.execute_batch("ROLLBACK").unwrap();
         }
 
         let expected = if fallback {

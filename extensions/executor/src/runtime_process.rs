@@ -798,6 +798,36 @@ impl Session {
             .is_some_and(|close| matches!(close.stage, CloseStage::Eof | CloseStage::Fallback))
     }
 
+    fn close_metadata<T>(
+        &mut self,
+        mut action: impl FnMut(
+            &mut Journal,
+            &crate::execution::ExecutionIdentity,
+        ) -> Result<T, ErrorCode>,
+    ) -> Result<T, SupervisorError> {
+        let identity = &self.binding.identity;
+        retry_metadata(
+            &mut self.journal,
+            self.expires.min(Instant::now() + Duration::from_secs(2)),
+            |journal| action(journal, identity),
+        )
+    }
+
+    fn authorize_close(&mut self, admission: i64) -> Result<(), SupervisorError> {
+        let claimed =
+            self.close_metadata(|journal, _| journal.authorize_stop(admission, unix_now()?))?;
+        if claimed != self.binding.identity {
+            return Err(SupervisorError::Protocol);
+        }
+        Ok(())
+    }
+
+    fn fallback_close(&mut self, close: &mut GracefulClose) -> Result<(), SupervisorError> {
+        self.close_metadata(|journal, identity| journal.close_fallback(close.admission, identity))?;
+        close.stage = CloseStage::Fallback;
+        Ok(())
+    }
+
     fn begin_admitted_close(&mut self) -> Result<Option<GracefulClose>, SupervisorError> {
         let identity = &self.binding.identity;
         let next: Option<(i64, String)> = retry_metadata(
@@ -823,8 +853,8 @@ impl Session {
         let crate::protocol::Action::GracefulStop(args) = request.action else {
             return Err(SupervisorError::Protocol);
         };
-        match self.journal.authorize_stop(admission, unix_now()?) {
-            Ok(claimed) if claimed == *identity => Ok(Some(GracefulClose {
+        match self.authorize_close(admission) {
+            Ok(()) => Ok(Some(GracefulClose {
                 admission,
                 deadline: self
                     .expires
@@ -832,28 +862,26 @@ impl Session {
                 exit_timeout: Duration::from_millis(args.timeout_ms()),
                 stage: CloseStage::Turn,
             })),
-            Ok(_) => Err(SupervisorError::Protocol),
-            Err(
+            Err(SupervisorError::Journal(
                 ErrorCode::GrantDenied
                 | ErrorCode::ProfileDenied
                 | ErrorCode::DeadlineExpired
                 | ErrorCode::StaleGeneration
                 | ErrorCode::UnknownTarget,
-            ) => {
+            )) => {
                 self.refuse_close(admission)?;
                 Ok(None)
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error),
         }
     }
 
     fn refuse_close(&mut self, admission: i64) -> Result<(), SupervisorError> {
-        self.journal.db.execute(
+        self.close_metadata(|journal, _| journal.db.execute(
             "INSERT INTO execution_effects(admission_id,operation,identity) VALUES(?1,'close_refused','')
              ON CONFLICT(admission_id) DO UPDATE SET operation='close_refused' WHERE execution_effects.operation='close'",
             [admission],
-        ).map_err(crate::journal::metadata_error)?;
-        Ok(())
+        ).map(drop).map_err(crate::journal::metadata_error))
     }
 
     fn advance_close(&mut self) -> Result<bool, SupervisorError> {
@@ -871,7 +899,9 @@ impl Session {
         if let Some(status) = self.backend.try_wait()? {
             if matches!(close.stage, CloseStage::Reply | CloseStage::Eof) {
                 if let Some(code) = status.code().filter(|code| *code != 143) {
-                    self.journal.close_finished(&self.binding.identity, code)?;
+                    self.close_metadata(|journal, identity| {
+                        journal.close_finished(identity, code)
+                    })?;
                     return Ok(true);
                 }
             }
@@ -879,24 +909,21 @@ impl Session {
             return Err(SupervisorError::Unknown);
         }
         if Instant::now() >= close.deadline {
-            self.journal
-                .close_fallback(close.admission, &self.binding.identity)?;
-            close.stage = CloseStage::Fallback;
+            self.fallback_close(&mut close)?;
         } else if close.stage == CloseStage::Turn && self.driver.active_turn_id().is_none() {
-            match self.journal.authorize_stop(close.admission, unix_now()?) {
-                Ok(identity) if identity == self.binding.identity => {}
-                Ok(_) => return Err(SupervisorError::Protocol),
-                Err(
+            match self.authorize_close(close.admission) {
+                Ok(()) => {}
+                Err(SupervisorError::Journal(
                     ErrorCode::GrantDenied
                     | ErrorCode::ProfileDenied
                     | ErrorCode::DeadlineExpired
                     | ErrorCode::StaleGeneration
                     | ErrorCode::UnknownTarget,
-                ) => {
+                )) => {
                     self.refuse_close(close.admission)?;
                     return Ok(false);
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(error),
             }
             match self.driver.begin_close() {
                 Ok(frame) => {
@@ -906,9 +933,7 @@ impl Session {
                         if write_native(input, &frame, close.deadline).is_ok() {
                             close.stage = CloseStage::Reply;
                         } else {
-                            self.journal
-                                .close_fallback(close.admission, &self.binding.identity)?;
-                            close.stage = CloseStage::Fallback;
+                            self.fallback_close(&mut close)?;
                         }
                     } else {
                         self.input.take();
@@ -917,9 +942,7 @@ impl Session {
                 }
                 Err(crate::acp::Error::Turn) => {}
                 Err(_) => {
-                    self.journal
-                        .close_fallback(close.admission, &self.binding.identity)?;
-                    close.stage = CloseStage::Fallback;
+                    self.fallback_close(&mut close)?;
                 }
             }
         } else if close.stage == CloseStage::Reply && self.driver.close_result().is_some() {
@@ -1029,10 +1052,9 @@ impl Session {
                     .as_ref()
                     .is_some_and(|close| close.stage == CloseStage::Reply) =>
             {
-                let close = self.closing.as_mut().unwrap();
-                self.journal
-                    .close_fallback(close.admission, &self.binding.identity)?;
-                close.stage = CloseStage::Fallback;
+                let mut close = self.closing.take().unwrap();
+                self.fallback_close(&mut close)?;
+                self.closing = Some(close);
                 return Ok(());
             }
             Err(_) => {

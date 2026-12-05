@@ -1106,7 +1106,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(journal::metadata_error)?;
         let expected_verb = if for_replace {
             "\"replace\""
         } else {
@@ -1178,7 +1178,7 @@ impl Journal {
             )
             .map_err(storage)?;
         }
-        tx.commit().map_err(storage)?;
+        tx.commit().map_err(journal::metadata_error)?;
         serde_json::from_str(&identity).map_err(storage)
     }
 }
@@ -1192,11 +1192,11 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(journal::metadata_error)?;
         let changed = tx.execute(
             "UPDATE execution_effects SET operation='close_fallback_pending' WHERE admission_id=?1 AND identity=?2 AND operation='close'",
             params![admission, serde_json::to_string(identity).map_err(storage)?],
-        ).map_err(storage)?;
+        ).map_err(journal::metadata_error)?;
         if changed != 1 {
             return Err(ErrorCode::RequestConflict);
         }
@@ -1204,8 +1204,8 @@ impl Journal {
             "INSERT INTO execution_closes VALUES(?1,?2,NULL,1)",
             params![identity.session_id, integer(identity.generation)?],
         )
-        .map_err(storage)?;
-        tx.commit().map_err(storage)
+        .map_err(journal::metadata_error)?;
+        tx.commit().map_err(journal::metadata_error)
     }
 
     pub(crate) fn close_finished(
@@ -1216,12 +1216,12 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(journal::metadata_error)?;
         let generation = integer(identity.generation)?;
         let changed = tx.execute(
             "UPDATE executions SET state='stopped' WHERE session_id=?1 AND generation=?2 AND identity=?3 AND state='running'",
             params![identity.session_id, generation, serde_json::to_string(identity).map_err(storage)?],
-        ).map_err(storage)?;
+        ).map_err(journal::metadata_error)?;
         if changed != 1 {
             return Err(ErrorCode::RequestConflict);
         }
@@ -1234,8 +1234,8 @@ impl Journal {
             "INSERT INTO execution_closes VALUES(?1,?2,?3,0)",
             params![identity.session_id, generation, exit_code],
         )
-        .map_err(storage)?;
-        tx.commit().map_err(storage)
+        .map_err(journal::metadata_error)?;
+        tx.commit().map_err(journal::metadata_error)
     }
 
     pub(crate) fn administrative_stop_needed(
