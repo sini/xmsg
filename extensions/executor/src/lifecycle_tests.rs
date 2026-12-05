@@ -5331,6 +5331,7 @@ fn u2_list_carries_coarse_pending_approval_and_clears_on_expiry_or_decide() {
 #[test]
 fn lc10_list_reply_with_a_startup_failure_matches_its_vector() {
     let f = fixture_with_turn_budget_in(false, i64::MAX, Some(4), None);
+    stabilize_wire_template(&f);
     let failure = crate::protocol::StartupFailure {
         code: crate::protocol::StartupFailureCode::StartupTimeout,
         exit_status: None,
