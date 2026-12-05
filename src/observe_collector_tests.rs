@@ -3485,7 +3485,7 @@ async fn mission_control_queued_cross_node_counterpart_is_fenced() {
         crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs()).await;
     let directory = tempfile::tempdir().unwrap();
     let (issuer, machine) =
-        crate::mission_control::tests::transport_fixture(&oidc, &directory).await;
+        crate::mission_control::tests::cross_node_transport_fixture(&oidc, &directory).await;
     let gate = crate::mission_control::tests::arm_projection(&issuer, false);
     let fixture = Fixture::with_issuer(false, true, Some(issuer.clone()), None).await;
     let mut socket = VectorSocket::open(&fixture, &machine.handle).await;
@@ -3511,7 +3511,7 @@ async fn mission_control_queued_cross_node_counterpart_is_fenced() {
     tokio::time::timeout(Duration::from_secs(3), gate.ready.notified())
         .await
         .expect("cross-node exchange never reached handoff");
-    issuer.set_node_masked("remote.node", true);
+    crate::mission_control::tests::set_mask_checked(&issuer, "remote.node");
     gate.release.notify_one();
     let reset = socket.json().await;
     assert_eq!(reset["reason"], "scope_changed", "{reset}");

@@ -142,6 +142,16 @@ async fn prepared_fixture(
     refresh: bool,
     config: Config,
 ) -> (Prepared, Arc<Authority>) {
+    prepared_fixture_for_nodes(oidc, directory, refresh, config, &["fixture.node"]).await
+}
+
+async fn prepared_fixture_for_nodes(
+    oidc: &Fixture,
+    directory: &TempDir,
+    refresh: bool,
+    config: Config,
+    nodes: &[&str],
+) -> (Prepared, Arc<Authority>) {
     let provider = Provider::discover_with_client(
         config.oidc(),
         &config.public_origin,
@@ -155,7 +165,7 @@ async fn prepared_fixture(
     let authority = Authority::open(
         directory.path(),
         config
-            .authority_config(vec!["fixture.node".to_owned()])
+            .authority_config(nodes.iter().map(|node| (*node).to_owned()).collect())
             .unwrap(),
     )
     .unwrap();
@@ -252,7 +262,7 @@ pub(crate) async fn transport_with_lease(
     directory: &TempDir,
     lease_secs: u64,
 ) -> (Arc<Issuer>, authority::Issued) {
-    transport_with_settings(oidc, directory, lease_secs, None, None).await
+    transport_with_settings(oidc, directory, lease_secs, None, None, &["fixture.node"]).await
 }
 
 pub(crate) async fn transport_with_slo(
@@ -260,7 +270,15 @@ pub(crate) async fn transport_with_slo(
     directory: &TempDir,
     revocation_slo_ms: u64,
 ) -> (Arc<Issuer>, authority::Issued) {
-    transport_with_settings(oidc, directory, 900, Some(revocation_slo_ms), None).await
+    transport_with_settings(
+        oidc,
+        directory,
+        900,
+        Some(revocation_slo_ms),
+        None,
+        &["fixture.node"],
+    )
+    .await
 }
 
 pub(crate) async fn transport_with_handshake_timeout(
@@ -268,7 +286,34 @@ pub(crate) async fn transport_with_handshake_timeout(
     directory: &TempDir,
     handshake_timeout_ms: u64,
 ) -> (Arc<Issuer>, authority::Issued) {
-    transport_with_settings(oidc, directory, 900, None, Some(handshake_timeout_ms)).await
+    transport_with_settings(
+        oidc,
+        directory,
+        900,
+        None,
+        Some(handshake_timeout_ms),
+        &["fixture.node"],
+    )
+    .await
+}
+
+pub(crate) async fn cross_node_transport_fixture(
+    oidc: &Fixture,
+    directory: &TempDir,
+) -> (Arc<Issuer>, authority::Issued) {
+    transport_with_settings(
+        oidc,
+        directory,
+        900,
+        None,
+        None,
+        &["fixture.node", "remote.node"],
+    )
+    .await
+}
+
+pub(crate) fn set_mask_checked(issuer: &Issuer, node: &str) {
+    issuer.authority.set_node_masked(node, true).unwrap();
 }
 
 async fn transport_with_settings(
@@ -277,6 +322,7 @@ async fn transport_with_settings(
     lease_secs: u64,
     revocation_slo_ms: Option<u64>,
     handshake_timeout_ms: Option<u64>,
+    nodes: &[&str],
 ) -> (Arc<Issuer>, authority::Issued) {
     let mut settings = config(&oidc.issuer());
     settings.session_limits.lease_max_secs = lease_secs;
@@ -286,7 +332,9 @@ async fn transport_with_settings(
     if let Some(handshake) = handshake_timeout_ms {
         settings.handshake_timeout_ms = handshake;
     }
-    let issuer = issuer_with_config(oidc, directory, false, settings).await;
+    let (prepared, authority) =
+        prepared_fixture_for_nodes(oidc, directory, false, settings, nodes).await;
+    let issuer = Issuer::start(prepared, authority);
     let browser = issuer
         .authority
         .login("alice@example.org", &oidc.issuer(), "transport-owner", None)
