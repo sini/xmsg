@@ -902,6 +902,10 @@ pub struct StatusReport {
     /// Why the running teammate is not registered on the bus, while its last attempt failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration: Option<RegistrationReport>,
+    /// How many informational native events this generation's runtime dropped because the
+    /// journal stayed busy; absent when none were dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observe_drops: Option<u64>,
 }
 
 /// A launch that spawned its runtime but never got its ready report, recorded by the journal.
