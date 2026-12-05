@@ -1421,3 +1421,35 @@ async fn ca_relay_source_yields_leaf_descriptor() {
     assert_eq!(view.node, leaf_node);
     assert_eq!(view.origin_hub.as_deref(), Some(SERVER_IDENTITY));
 }
+
+#[tokio::test]
+async fn gate431_reply_text_exempt_from_poll_gate() {
+    let client = Client {
+        sources: vec![Source {
+            node: "n1".into(),
+            labels: false,
+            supported: true,
+            server_name: "n1".into(),
+            relay: None,
+            peer: None,
+            connector: None,
+            slot: Arc::new(Semaphore::new(1)),
+            last_start: Mutex::new(None),
+        }],
+        slots: Arc::new(Semaphore::new(8)),
+    };
+
+    // 1. reply_text must not populate last_start.
+    let err = client.reply_text("n1", "m-1").await.unwrap_err();
+    assert!(matches!(err, Error::Configuration));
+    assert!(client.sources[0].last_start.lock().unwrap().is_none());
+
+    // 2. When poll gate is active, events_decoded returns Pending, while reply_text bypasses it.
+    *client.sources[0].last_start.lock().unwrap() = Some(Instant::now());
+    let Err(poll_err) = client.events_decoded(0, None, None, 0).await else {
+        panic!("expected Pending from 2s poll gate");
+    };
+    assert!(matches!(poll_err, Error::Pending));
+    let reply_err = client.reply_text("n1", "m-1").await.unwrap_err();
+    assert!(matches!(reply_err, Error::Configuration));
+}

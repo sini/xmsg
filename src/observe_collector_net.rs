@@ -431,11 +431,20 @@ impl Client {
             .append_pair("v", "2")
             .append_pair("message_id", message_id);
         let path = format!("{}?{}", url.path(), url.query().unwrap_or_default());
-        let bytes = self.get(index, path).await?;
+        let bytes = self.get_with_gate(index, path, false).await?;
         serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)
     }
 
     async fn get(&self, index: usize, path: String) -> Result<Vec<u8>, Error> {
+        self.get_with_gate(index, path, true).await
+    }
+
+    async fn get_with_gate(
+        &self,
+        index: usize,
+        path: String,
+        enforce_poll_gate: bool,
+    ) -> Result<Vec<u8>, Error> {
         let source = self.sources.get(index).ok_or(Error::Configuration)?;
         if !source.supported {
             return Err(Error::Unsupported);
@@ -461,7 +470,7 @@ impl Client {
                 .try_acquire_owned()
                 .map_err(|_| Error::Pending)?,
         };
-        {
+        if enforce_poll_gate {
             let mut last = source.last_start.lock().map_err(|_| Error::Unavailable)?;
             let now = Instant::now();
             if last.is_some_and(|last| now.duration_since(last) < Duration::from_secs(2)) {

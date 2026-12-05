@@ -1072,3 +1072,94 @@ async fn snapshot_bounds_source_work_before_projecting_the_catalog() {
         "stored registration metadata was promoted to current liveness"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gate431_node_opt_in_off_refuses_on_returns() {
+    let fixture = Fixture::new(&["observe"]).await;
+    let (status_off, _) = fixture
+        .request("/fed/v2/observe/reply?v=2&message_id=message-canary")
+        .await;
+    assert_eq!(
+        status_off, 403,
+        "reply export must refuse when observe_transcript is off"
+    );
+    fixture.configure(|c| {
+        c["observe_transcript"] = json!(true);
+    });
+    let (status_on, body_on) = fixture
+        .request("/fed/v2/observe/reply?v=2&message_id=message-canary")
+        .await;
+    assert_eq!(status_on, 200);
+    let replies = body_on["replies"].as_array().unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["text"], BODY_CANARY);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gate431_targets_hide_event_but_reply_text_leaks() {
+    let fixture = Fixture::new(&["observe"]).await;
+    fixture.configure(|c| {
+        c["observe_transcript"] = json!(true);
+        c["targets"] = json!(["sender"]);
+    });
+    let (ev_status, ev_body) = fixture.request("/fed/v2/observe/events?v=2").await;
+    assert_eq!(ev_status, 200);
+    assert!(
+        !ev_body["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ev| ev["message_id"] == "message-canary"),
+        "event view hides message-canary when receiver is not in targets"
+    );
+    let (rep_status, rep_body) = fixture
+        .request("/fed/v2/observe/reply?v=2&message_id=message-canary")
+        .await;
+    assert_eq!(rep_status, 200);
+    assert!(
+        rep_body["replies"].as_array().unwrap().is_empty(),
+        "reply export must also hide replies when original message endpoint is outside targets"
+    );
+    assert!(!rep_body.to_string().contains(BODY_CANARY));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gate431_reply_response_total_bytes_vs_collector_cap() {
+    let fixture = Fixture::new(&["observe"]).await;
+    fixture.configure(|c| {
+        c["observe_transcript"] = json!(true);
+    });
+    {
+        let connection = fixture.state.db.lock().unwrap();
+        connection
+            .execute(
+                "INSERT INTO messages(id,created_at,session_id,from_name,bytes,outcome) VALUES('message-bulk',?1,'receiver','sender',1,'queued')",
+                [xmsg::storage::now_epoch_secs()],
+            )
+            .unwrap();
+        let big = "x".repeat(16 * 1024);
+        for _ in 0..21 {
+            xmsg::storage::insert_reply(
+                &connection,
+                "message-bulk",
+                "sender",
+                &big,
+                Some("stored"),
+                None,
+            )
+            .unwrap();
+        }
+    }
+    let (status, body) = fixture
+        .request("/fed/v2/observe/reply?v=2&message_id=message-bulk")
+        .await;
+    assert_eq!(status, 200);
+    let encoded = serde_json::to_vec(&body).unwrap();
+    assert!(
+        encoded.len() <= 192 * 1024,
+        "encoded reply response {} exceeded 192 KiB cap",
+        encoded.len()
+    );
+    assert_eq!(body["has_more"], true);
+    assert!(body["replies"].as_array().unwrap().len() < 21);
+}

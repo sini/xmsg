@@ -249,8 +249,18 @@ async fn reply_inner(state: Arc<ExportState>, request: Request) -> Result<Respon
                 records.push(pushed);
             }
         }
+        let lookup_id = if records.len() == 1 && records[0].message_id != msg_id {
+            records[0].message_id.as_str()
+        } else {
+            msg_id.as_str()
+        };
+        let endpoints =
+            crate::storage::get_message_endpoints(&db, lookup_id).map_err(|_| unavailable())?;
         Ok::<_, AppError>(crate::observe_export::project_replies(
-            &scope, &msg_id, records,
+            &scope,
+            &msg_id,
+            endpoints.as_ref(),
+            records,
         ))
     })
     .await

@@ -1417,8 +1417,17 @@ async fn leaf_read(
                         records.push(pushed);
                     }
                 }
-                let payload =
-                    crate::observe_export::project_replies(&scope, &query.message_id, records);
+                let lookup_id = records
+                    .first()
+                    .map_or(query.message_id.as_str(), |r| r.message_id.as_str());
+                let endpoints = crate::storage::get_message_endpoints(&db, lookup_id)
+                    .map_err(|_| Failure::Unreachable)?;
+                let payload = crate::observe_export::project_replies(
+                    &scope,
+                    &query.message_id,
+                    endpoints.as_ref(),
+                    records,
+                );
                 tracing::info!(
                     peer = %leaf_admission.config.name,
                     message_id = %query.message_id,
@@ -1569,4 +1578,20 @@ async fn post_answer(
 
 pub(crate) fn keep_scheduler(fs: &Arc<FedState>) -> impl Send {
     shared(fs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate431_relay_requires_observe_transcript_on_both_hub_and_leaf() {
+        let mut config = PeerConfig {
+            allow: vec!["observe".into()],
+            ..Default::default()
+        };
+        assert!(matches!(grant(&config, false, true), Err(Failure::Denied)));
+        config.observe_transcript = true;
+        assert!(grant(&config, false, true).is_ok());
+    }
 }

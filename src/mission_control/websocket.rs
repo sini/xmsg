@@ -215,6 +215,9 @@ async fn session(
     let transcript = record.class != super::authority::Class::Viewer
         && record
             .grants
+            .has_permission(super::authority::Permission::ObserveFull)
+        && record
+            .grants
             .has_permission(super::authority::Permission::Transcript);
     let pane_config = super::pane_view::configured(&issuer, &record);
     let capabilities: Vec<_> = [
@@ -463,12 +466,24 @@ async fn session(
                                 }
                                 match hub.fetch_transcript(grants(&record), &node, &message_id, &masked).await {
                                     Ok(resp) => {
-                                        let _ = issuer.authority.audit_transcript_fetch(
-                                            &record,
-                                            &node,
-                                            &message_id,
-                                            "ok",
-                                        );
+                                        if issuer
+                                            .authority
+                                            .audit_transcript_fetch(
+                                                &record,
+                                                &node,
+                                                &message_id,
+                                                "ok",
+                                            )
+                                            .is_err()
+                                        {
+                                            if send_error(&mut socket, Some(id), Code::Internal, false)
+                                                .await
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                            continue;
+                                        }
                                         if send_value(
                                             &mut socket,
                                             &writer,

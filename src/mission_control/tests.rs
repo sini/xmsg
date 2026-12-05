@@ -2040,6 +2040,14 @@ fn x7_transcript_permission_matrix_rate_limit_audit_and_no_collector_storage() {
     };
     assert!(!granted_no_perm.allows_transcript_node("n1"));
 
+    let granted_no_observe_full = Grants::Granted {
+        grant_name: "g1b".into(),
+        preset: None,
+        permissions: vec![Permission::Transcript],
+        scope: vec![Scope::Node { node: "n1".into() }],
+    };
+    assert!(!granted_no_observe_full.allows_transcript_node("n1"));
+
     let granted_scoped = Grants::Granted {
         grant_name: "g2".into(),
         preset: None,
@@ -2082,8 +2090,10 @@ fn x7_transcript_permission_matrix_rate_limit_audit_and_no_collector_storage() {
 
     // 3. Per-record rate limit via Budgets::take(Mode::Transcript).
     let budgets = std::sync::Arc::new(Budgets::default());
-    let mut limits = ReadLimits::default();
-    limits.transcript_requests_per_token_per_min = 2;
+    let limits = ReadLimits {
+        transcript_requests_per_token_per_min: 2,
+        ..Default::default()
+    };
     let rec = super::authority::Record {
         record_id: "rec-x7".into(),
         class: super::authority::Class::Browser,
@@ -2110,6 +2120,7 @@ fn x7_transcript_permission_matrix_rate_limit_audit_and_no_collector_storage() {
     let projected = project_replies(
         &export_scope,
         "m-1",
+        Some(&("a@n1".to_string(), "a@n1".to_string())),
         vec![
             ReplyRecord {
                 seq: 1,
@@ -2196,4 +2207,303 @@ fn x7_transcript_permission_matrix_rate_limit_audit_and_no_collector_storage() {
     std::fs::create_dir_all(&control_dir).unwrap();
     std::fs::write(control_dir.join("probe.txt"), canary.as_bytes()).unwrap();
     assert_eq!(count_canary(&control_dir), 1);
+}
+
+#[test]
+fn gate431_ws_transcript_end_to_end_and_canary_scan() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::io::Write;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::{header, HeaderValue};
+    use tokio_tungstenite::tungstenite::Message;
+
+    struct StubTranscriptFetcher {
+        canary: String,
+    }
+
+    impl super::upstream::TranscriptFetcher for StubTranscriptFetcher {
+        fn fetch_replies<'a>(
+            &'a self,
+            node: &'a str,
+            message_id: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            crate::observe_export::ExportRepliesResponse,
+                            crate::observe_collector_net::Error,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            let node = node.to_string();
+            let message_id = message_id.to_string();
+            let canary = self.canary.clone();
+            Box::pin(async move {
+                Ok(crate::observe_export::ExportRepliesResponse {
+                    v: 2,
+                    node,
+                    message_id: message_id.clone(),
+                    replies: vec![crate::observe_export::ExportReplyItem {
+                        seq: 1,
+                        message_id,
+                        created_at: 1000,
+                        replier_session_id: "a".into(),
+                        text: canary,
+                        truncated: false,
+                    }],
+                    has_more: false,
+                })
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let log_bytes = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer({
+            let b = log_bytes.clone();
+            move || LogBuf(b.clone())
+        })
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+
+    let canary = "CANARY_WS_TRANSCRIPT_X7_NEVER_LOGGED_OR_STORED";
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    tracing::subscriber::with_default(subscriber, || {
+        rt.block_on(async {
+            let oidc = crate::enroll_oidc::signed_fixture::Fixture::new_at(
+                crate::storage::now_epoch_secs(),
+            )
+            .await;
+            let directory = tempfile::tempdir().unwrap();
+            let (issuer, _owner) = transport_fixture(&oidc, &directory).await;
+            let collector =
+                crate::observe_collector::tests::Fixture::command_fixture(issuer.clone()).await;
+            collector
+                .command_read_hub()
+                .set_transcript_fetcher(Arc::new(StubTranscriptFetcher {
+                    canary: canary.into(),
+                }));
+            let (browser, native, _) = transport_owner_records(&issuer, &oidc.issuer());
+
+            let mut url = reqwest::Url::parse(&collector.url).unwrap();
+            url.set_scheme("ws").unwrap();
+            url.set_path("/v1/mission-control/session");
+            let mut req = url.as_str().into_client_request().unwrap();
+            req.headers_mut().insert(
+                header::SEC_WEBSOCKET_PROTOCOL,
+                HeaderValue::from_static("xmsg.mission-control.v1"),
+            );
+            req.headers_mut().insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {}", native.handle)).unwrap(),
+            );
+            let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "v": 1, "type": "hello", "id": 1, "protocol": 1,
+                    "capabilities": ["observe", "transcript"]
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let hello: Value = loop {
+                if let Some(Ok(Message::Text(t))) = ws.next().await {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    if v["type"] != "tick" {
+                        break v;
+                    }
+                }
+            };
+            assert_eq!(hello["type"], "hello");
+            assert!(hello["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == "transcript"));
+
+            // Real transcript fetch via WS.
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "v": 1, "type": "transcript", "id": 2,
+                    "node": "fixture.node", "message_id": "m-canary"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let resp: Value = loop {
+                if let Some(Ok(Message::Text(t))) = ws.next().await {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    if v["type"] != "tick" {
+                        break v;
+                    }
+                }
+            };
+            assert_eq!(resp["type"], "transcript");
+            assert_eq!(resp["replies"][0]["text"], canary);
+
+            // Audit row written with outcome "ok".
+            let audits = issuer.authority.audit_records().unwrap();
+            assert!(audits.iter().any(|a| {
+                a.action == "transcript_fetch"
+                    && a.node.as_deref() == Some("fixture.node")
+                    && a.request_id.as_deref() == Some("m-canary")
+                    && a.outcome.as_deref() == Some("ok")
+            }));
+
+            // Scan authority DB dir, collector DB dir, and captured tracing logs for canary.
+            let scan_dir = |root: &std::path::Path| -> usize {
+                let mut hits = 0usize;
+                for entry in std::fs::read_dir(root).unwrap() {
+                    let p = entry.unwrap().path();
+                    if p.is_file() {
+                        let bytes = std::fs::read(&p).unwrap();
+                        if bytes.windows(canary.len()).any(|w| w == canary.as_bytes()) {
+                            hits += 1;
+                        }
+                    }
+                }
+                hits
+            };
+            assert_eq!(
+                scan_dir(directory.path()),
+                0,
+                "canary found in authority/db dir"
+            );
+            assert_eq!(
+                scan_dir(collector.files_path()),
+                0,
+                "canary found in collector/db dir"
+            );
+            {
+                let captured = log_bytes.lock().unwrap();
+                assert!(
+                    !captured
+                        .windows(canary.len())
+                        .any(|w| w == canary.as_bytes()),
+                    "canary leaked into tracing logs"
+                );
+            }
+            // Positive control for tracing log scanner.
+            tracing::info!("positive control {canary}");
+            {
+                let captured = log_bytes.lock().unwrap();
+                assert!(
+                    captured
+                        .windows(canary.len())
+                        .any(|w| w == canary.as_bytes()),
+                    "log scanner positive control failed"
+                );
+            }
+
+            // Rate-limit arm via WS on remaining quota (default 30/min).
+            let mut saw_rate_limited = false;
+            for req_id in 10..50 {
+                ws.send(Message::Text(
+                    serde_json::json!({
+                        "v": 1, "type": "transcript", "id": req_id,
+                        "node": "fixture.node", "message_id": "m-canary"
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                let r: Value = loop {
+                    if let Some(Ok(Message::Text(t))) = ws.next().await {
+                        let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                        if v["type"] != "tick" {
+                            break v;
+                        }
+                    }
+                };
+                if r["type"] == "error" && r["code"] == "rate_limited" {
+                    saw_rate_limited = true;
+                    break;
+                }
+            }
+            assert!(saw_rate_limited, "expected rate_limited response");
+
+            // Fail-closed audit (C3): drop audit table and issue a fresh native token -> Internal, no text.
+            let native2 = issuer
+                .authority
+                .issue_native(&browser.record.record_id)
+                .unwrap();
+            let auth_db =
+                rusqlite::Connection::open(directory.path().join("authority.sqlite")).unwrap();
+            auth_db.execute_batch("DROP TABLE audit").unwrap();
+            drop(auth_db);
+
+            let mut req2 = url.as_str().into_client_request().unwrap();
+            req2.headers_mut().insert(
+                header::SEC_WEBSOCKET_PROTOCOL,
+                HeaderValue::from_static("xmsg.mission-control.v1"),
+            );
+            req2.headers_mut().insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {}", native2.handle)).unwrap(),
+            );
+            let (mut ws2, _) = tokio_tungstenite::connect_async(req2).await.unwrap();
+            ws2.send(Message::Text(
+                serde_json::json!({
+                    "v": 1, "type": "hello", "id": 1, "protocol": 1,
+                    "capabilities": ["observe", "transcript"]
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let _hello2: Value = loop {
+                if let Some(Ok(Message::Text(t))) = ws2.next().await {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    if v["type"] != "tick" {
+                        break v;
+                    }
+                }
+            };
+            ws2.send(Message::Text(
+                serde_json::json!({
+                    "v": 1, "type": "transcript", "id": 3,
+                    "node": "fixture.node", "message_id": "m-canary"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let err_resp: Value = loop {
+                if let Some(Ok(Message::Text(t))) = ws2.next().await {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    if v["type"] != "tick" {
+                        break v;
+                    }
+                }
+            };
+            assert_eq!(err_resp["type"], "error");
+            assert_eq!(err_resp["code"], "internal");
+            assert!(!err_resp.to_string().contains(canary));
+        });
+    });
 }

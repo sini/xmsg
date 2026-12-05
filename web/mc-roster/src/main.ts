@@ -669,16 +669,6 @@ class MissionControlClient {
             this.renderNow();
             return;
           }
-          const tKey = this.pendingTranscripts.get(msg.re);
-          if (tKey) {
-            this.pendingTranscripts.delete(msg.re);
-            this.store.transcripts.set(tKey, { loading: false, error: msg.code });
-            this.renderNow();
-            return;
-          }
-        }
-        if (msg.type === "transcript") {
-          this.pendingTranscripts.delete(msg.re);
         } else if (msg.type === "receipt") {
           const fromId = msg.re !== undefined ? this.pendingCommands.get(msg.re) : undefined;
           if (msg.re !== undefined) this.pendingCommands.delete(msg.re);
@@ -716,15 +706,7 @@ class MissionControlClient {
             this.renderNow();
             return;
           }
-          const tKey = this.pendingTranscripts.get(msg.re);
-          if (tKey) {
-            this.pendingTranscripts.delete(msg.re);
-            this.store.transcripts.set(tKey, { loading: false, error: msg.code });
-            this.renderNow();
-            return;
-          }
-        }
-        if (msg.type === "transcript") {
+        } else if (msg.type === "transcript") {
           this.pendingTranscripts.delete(msg.re);
         } else if (msg.type === "error" && msg.re !== undefined) {
           const pending = this.pendingCommands.get(msg.re);
@@ -747,9 +729,6 @@ class MissionControlClient {
             this.renderNow();
             return;
           }
-        }
-        if (msg.type === "transcript") {
-          this.pendingTranscripts.delete(msg.re);
         }
         const subscriptionChanged = this.receiveSubscription(msg);
         const commandChanged = this.receiveCommand(msg);

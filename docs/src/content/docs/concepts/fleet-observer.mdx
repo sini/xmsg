@@ -69,9 +69,10 @@ Labels are off by default. A label appears only when the grant has
 `observe_labels: true` **and** the request has `labels=true`. Even an explicit
 `observe_labels: false` field requires the `observe` right. On-demand reply
 text (`observe_transcript: true`, also off by default and requiring `observe`)
-reads only existing `replies.text` directly from the node on demand (for relayed
-leaves, only when their hub path already carries `observe`); the collector
-never stores message or reply bodies. IDs and opted-in
+reads only existing `replies.text` directly from the holding node on demand
+(for relayed leaves, requiring `observe_transcript: true` on **both** the leaf's
+and the hub's collector rules, in addition to `observe` on the hub path); the
+collector never stores message or reply bodies. IDs and opted-in
 labels are metadata entrusted to the collector; a compromised trusted node or
 collector can disclose them. See the [grant example](/operations/fleet-observer/#grant-a-collector-access).
 
