@@ -869,3 +869,29 @@ fn terminal_exec_removes_a_hand_off_it_cannot_read() {
     assert!(!status.success());
     assert!(!handoff.exists(), "an unreadable hand-off was left on disk");
 }
+
+#[test]
+fn multiplexer_exit_is_recorded_through_a_busy_journal() {
+    let Some(f) = start(&[]) else { return };
+    let status = f.dispatch();
+    let pid = status["attach"]["pid"].as_u64().unwrap();
+    // Another writer holds the journal past the runtime's per-round bound while the TUI exits.
+    let held = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+    held.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(
+        f.tmux(&[
+            "send-keys",
+            "-t",
+            "=xmsg-team-session-1-g1:",
+            "/quit7",
+            "Enter"
+        ])
+        .0
+    );
+    assert!(wait_gone(pid));
+    std::thread::sleep(Duration::from_secs(5));
+    held.execute_batch("COMMIT").unwrap();
+    drop(held);
+    let settled = f.status_until("settled", |s| s["state"] == "stopped");
+    assert!(settled.get("attach").is_none(), "{settled}");
+}

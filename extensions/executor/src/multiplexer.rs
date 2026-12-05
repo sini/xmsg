@@ -33,6 +33,8 @@ const TERMINAL_EXEC: &str = "terminal-exec.json";
 const TERMINAL_ENV: [&str; 4] = ["TERM", "COLORTERM", "TMUX", "TMUX_PANE"];
 /// How long one multiplexer command may take.
 const COMMAND_BOUND: Duration = Duration::from_secs(3);
+/// How long recording a pane's exit waits out a busy journal.
+const SETTLE_BOUND: Duration = Duration::from_secs(30);
 /// How long a stop waits for the pane's process group after each signal.
 const STOP_BOUND: Duration = Duration::from_secs(2);
 
@@ -473,18 +475,32 @@ fn supervise(
             return Ok(Ended::Settled);
         }
         let deadline = expires.min(Instant::now() + Duration::from_secs(2));
-        if retry_metadata(journal, deadline, |j| {
+        // A journal busy past this round's bound is read again next round: ending the runtime
+        // over it would take the owner's TUI with it.
+        if busy_later(retry_metadata(journal, deadline, |j| {
             j.administrative_stop_needed(identity)
-        })? {
+        }))?
+        .unwrap_or(false)
+        {
             return Ok(Ended::Abandoned);
         }
         match &mut close {
-            None => close = begin_close(journal, identity, adapter, attach, quit_keys, expires)?,
+            None => {
+                close = busy_later(begin_close(
+                    journal, identity, adapter, attach, quit_keys, expires,
+                ))?
+                .flatten()
+            }
             Some(c) if !c.fallback && Instant::now() >= c.deadline => {
                 // The TUI did not quit in time: serve's stop takes over through this socket.
                 let admission = c.admission;
-                retry_metadata(journal, deadline, |j| j.close_fallback(admission, identity))?;
-                c.fallback = true;
+                if busy_later(retry_metadata(journal, deadline, |j| {
+                    j.close_fallback(admission, identity)
+                }))?
+                .is_some()
+                {
+                    c.fallback = true;
+                }
             }
             Some(_) => {}
         }
@@ -506,6 +522,15 @@ fn supervise(
                 }
             }
         }
+    }
+}
+
+/// `None` for a journal that stayed busy past its bound; the caller tries again later.
+fn busy_later<T>(result: Result<T, SupervisorError>) -> Result<Option<T>, SupervisorError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(SupervisorError::Journal(ErrorCode::JournalBusy)) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -556,8 +581,12 @@ fn control(
             return Err(ErrorCode::NotSupported.into())
         }
     };
-    crate::supervisor::frame_until(&mut stream, &reply, deadline)?;
-    Ok(stopped)
+    // A stop has happened whether or not its caller is still there to read the reply.
+    let replied = crate::supervisor::frame_until(&mut stream, &reply, deadline);
+    if stopped {
+        return Ok(true);
+    }
+    replied.map(|()| false)
 }
 
 fn hello(
@@ -666,10 +695,11 @@ fn settle(
     ready_by: Instant,
 ) -> Result<(), SupervisorError> {
     let generation = i64::try_from(identity.generation).map_err(|_| ErrorCode::Storage)?;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // The exit must reach the journal: a busy journal is waited out, not given up on.
+    let deadline = Instant::now() + SETTLE_BOUND;
     // A pane that exits at once can beat serve's running record; settle after it.
     loop {
-        let state: String = retry_metadata(journal, deadline, |j| {
+        let state: String = persist(journal, deadline, |j| {
             j.db.query_row(
                 "SELECT state FROM executions WHERE session_id=?1 AND generation=?2",
                 rusqlite::params![identity.session_id, generation],
@@ -683,13 +713,13 @@ fn settle(
         std::thread::sleep(Duration::from_millis(20));
     }
     if let (Some(code), Some(_)) = (status, close.filter(|c| !c.fallback)) {
-        return retry_metadata(journal, deadline, |j| j.close_finished(identity, code));
+        return persist(journal, deadline, |j| j.close_finished(identity, code));
     }
     let reason = match status {
         Some(code) => format!("terminal_exited: exit status {code}"),
         None => "terminal_exited".into(),
     };
-    retry_metadata(journal, deadline, |j| {
+    persist(journal, deadline, |j| {
         let cursor: i64 =
             j.db.query_row(
                 "SELECT cursor FROM executions WHERE session_id=?1 AND generation=?2",
@@ -708,6 +738,23 @@ fn settle(
         .map(drop)
         .map_err(crate::journal::metadata_error)
     })
+}
+
+/// Runs a journal write until it lands or `deadline` passes. Some writes report a busy journal
+/// as `storage` when their transaction cannot begin, so both are waited out.
+fn persist<T>(
+    journal: &mut Journal,
+    deadline: Instant,
+    mut write: impl FnMut(&mut Journal) -> Result<T, ErrorCode>,
+) -> Result<T, SupervisorError> {
+    loop {
+        match write(journal) {
+            Err(ErrorCode::JournalBusy | ErrorCode::Storage) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            result => return result.map_err(Into::into),
+        }
+    }
 }
 
 /// `terminal-exec --manifest <file>`: the pane's first process. It reads and removes the
