@@ -115,6 +115,17 @@ mode in a send envelope with `v: 3` on `/fed/v2/messages`. Existing send and rep
 keep `v: 2`. An older destination or forwarding hub refuses the newer envelope. Strict service
 sends through a leaf mailbox are refused while that transport lacks a service-only mode.
 
+For an alert that should expire in the queue, call
+`send_service_until(to, text, key, expires_at)`. The absolute Unix-seconds deadline is
+exclusive and must be at most 3600 seconds ahead. Compute it once and reuse it on keyed
+retries. A different deadline with the same key is a conflict. The deadline can shorten
+delivery eligibility within the daemon's existing retention TTL. It does not extend it.
+
+The agent action carries the optional `expires_at`, and strict federated sends carry it in
+`to.expires_at`; forwarding preserves the original value. A pending alert past its deadline
+is skipped at poll. An alert already polled can still be acknowledged. Unacknowledged
+rows count toward the queue cap until ordinary retention purges them.
+
 ### Nonblocking registration health (`health()`)
 
 `RegisteredService::health()` and `AgentClient::health()` both return a snapshot of the

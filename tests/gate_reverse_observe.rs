@@ -2735,6 +2735,7 @@ async fn refusal_budget_survives_worker_restart_and_full_lane_keeps_controls_pro
             id: "ordinary-positive".into(),
             origin: xmsg::storage::Origin::service("source", &f.hub.node),
             to: xmsg::fed::FedTarget {
+                expires_at: None,
                 r#ref: "demo".into(),
             },
             body: "ordinary-positive-body".into(),
