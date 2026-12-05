@@ -71,6 +71,11 @@ pub enum SvcFrame {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentFrame {
+    ExecutorLaunchLookup {
+        schema_version: u32,
+        nonce: String,
+        pane_pid: u32,
+    },
     UpdateContext {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schema_version: Option<u32>,
@@ -151,6 +156,8 @@ pub enum AgentFrame {
         label: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         registered_at: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        executor_launch: Option<String>,
     },
     List {
         #[serde(default, skip_serializing_if = "Option::is_none")]

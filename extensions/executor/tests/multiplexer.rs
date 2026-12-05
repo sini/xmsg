@@ -1259,3 +1259,153 @@ fn multiplexer_records_exit_after_a_reader_blocks_commit() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[test]
+fn multiplexer_submits_the_brief_after_its_own_bus_registration() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    struct ScratchDaemon(Child);
+    impl Drop for ScratchDaemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn start_daemon(binary: &Path, root: &Path) -> ScratchDaemon {
+        ScratchDaemon(
+            Command::new(binary)
+                .env_clear()
+                .env("HOME", root)
+                .env("XDG_RUNTIME_DIR", root)
+                .args(["serve", "--db-path"])
+                .arg(root.join("bus.db"))
+                .arg("--sessions-dir")
+                .arg(root.join("sessions"))
+                .arg("--http-sock")
+                .arg(root.join("http.sock"))
+                .arg("--register-sock")
+                .arg(root.join("register.sock"))
+                .arg("--agent-sock")
+                .arg(root.join("agent.sock"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    if tmux().is_none() {
+        return;
+    }
+    let daemon_bin = PathBuf::from(
+        std::env::var_os("XMSG_EXECUTOR_FIXTURE_DAEMON")
+            .expect("run extensions/executor/scripts/check.sh to provide the candidate daemon"),
+    );
+    assert_eq!(
+        hex(&std::fs::read(&daemon_bin).unwrap()),
+        std::env::var("XMSG_EXECUTOR_FIXTURE_DAEMON_SHA256").unwrap()
+    );
+    let mut daemon = None;
+    let mut inbox = None;
+    let mut address = String::new();
+    const SESSION: &str = "0199cecf-6000-7000-8000-000000006000";
+    let f = start_with(&[], |_, socket, configuration| {
+        let root = socket.parent().unwrap();
+        let sessions = root.join("sessions");
+        let register_socket = root.join("register.sock");
+        let agent_socket = root.join("agent.sock");
+        private_dir(&sessions);
+        let inbox_socket = root.join("claude.sock");
+        inbox = Some(UnixListener::bind(&inbox_socket).unwrap());
+        daemon = Some(start_daemon(&daemon_bin, root));
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut stream = loop {
+            if let Ok(stream) = UnixStream::connect(&agent_socket) {
+                break stream;
+            }
+            assert!(Instant::now() < until, "scratch agent socket never opened");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        writeln!(stream, "{}", json!({
+            "action": "executor_launch_lookup",
+            "schema_version": xmsg::client::SCHEMA_VERSION,
+            "nonce": "00000000000000000000000000000000",
+            "pane_pid": std::process::id()
+        })).unwrap();
+        let mut response = String::new();
+        BufReader::new(stream).read_line(&mut response).unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["status"], "ok", "{response}");
+        let node = response["node"].as_str().unwrap();
+        address = format!("{SESSION}@{node}");
+        configuration.bus = Some(xmsg_executor::content::BusConfig {
+            node: node.into(),
+            register_socket,
+            agent_socket: agent_socket.clone(),
+            auto_input: false,
+        });
+
+        let script = format!(r#"#!/bin/sh
+printf 'waiting to register\n'
+IFS= read -r register
+[ "$register" = register ] || exit 7
+[ "${{#XMSG_EXECUTOR_LAUNCH}}" = 32 ] || exit 8
+IFS= read -r stat < /proc/$$/stat
+set -- ${{stat##*) }}
+printf '{{"pid":%s,"sessionId":"{SESSION}","name":"fake TUI","cwd":"/tmp","kind":"interactive","status":"idle","startedAt":1000,"updatedAt":1000,"procStart":"%s","messagingSocketPath":"{}"}}\n' "$$" "${{20}}" > '{}/'$$.json
+'{}' mcp --agent-sock '{}' </dev/null
+while IFS= read -r line; do
+  printf 'received: %s\n' "$line"
+done
+"#, inbox_socket.display(), sessions.display(), daemon_bin.display(), agent_socket.display());
+        let native = &mut configuration.programs[0].native;
+        std::fs::write(&native.path, script).unwrap();
+        *native = pinned(native.path.clone());
+    }).unwrap();
+
+    let initial = f.dispatch();
+    assert_eq!(initial["ready"], false, "{initial}");
+    assert!(initial["address"].is_null(), "{initial}");
+    let pane = initial["attach"]["pane"].as_str().unwrap();
+    let session = initial["attach"]["session"].as_str().unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !f.screen(session).contains("waiting to register") {
+        assert!(Instant::now() < until, "fake TUI did not reach its gate");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!f.screen(session).contains("attachable teammate"));
+    assert!(f.tmux(&["send-keys", "-t", pane, "register", "Enter"]).0);
+    let ready = f.status_until("bus registration", |s| s["ready"] == true);
+    assert_eq!(ready["address"], address);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let screen = f.screen(session);
+        if screen.contains("received: attachable teammate") {
+            assert_eq!(screen.matches("received: attachable teammate").count(), 1);
+            break;
+        }
+        assert!(Instant::now() < deadline, "brief missing: {screen}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    drop(daemon.take());
+    let withdrawn = f.status_until("bus withdrawal", |s| s["ready"] == false);
+    assert!(withdrawn["address"].is_null(), "{withdrawn}");
+    let _restarted = start_daemon(&daemon_bin, f.socket.parent().unwrap());
+    let restored = f.status_until("bus registration restored", |s| s["ready"] == true);
+    assert_eq!(restored["address"], address);
+    assert_eq!(
+        f.screen(session)
+            .matches("received: attachable teammate")
+            .count(),
+        1
+    );
+    drop(inbox);
+    f.stop(json!({}));
+}

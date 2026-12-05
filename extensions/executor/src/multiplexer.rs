@@ -6,7 +6,7 @@ use crate::{
     control::ErrorCode,
     execution::ExecutionIdentity,
     journal::Journal,
-    protocol::{MultiplexerKind, TerminalAttach},
+    protocol::{Harness, MultiplexerKind, TerminalAttach},
     runtime_config::{MultiplexerConfig, PinnedExecutable, ProgramConfig, RuntimeConfig},
     runtime_process::{retry_metadata, unix_now},
     supervisor::{
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     os::{
         fd::AsRawFd,
         unix::{fs::OpenOptionsExt, net::UnixStream, process::CommandExt},
@@ -64,6 +64,13 @@ pub(crate) trait MultiplexerAdapter {
     /// The exit status of a pane whose process has exited, when the multiplexer kept it.
     fn exit_status(&self, attach: &TerminalAttach) -> Option<i32>;
     fn send_keys(&self, attach: &TerminalAttach, keys: &[String]) -> Result<(), SupervisorError>;
+    fn submit_brief(
+        &self,
+        attach: &TerminalAttach,
+        directory: &Path,
+        nonce: &str,
+        brief: &str,
+    ) -> Result<(), SupervisorError>;
     /// Ends the pane's process group, then the session, and confirms the pane's process is gone.
     fn stop(&self, attach: &TerminalAttach) -> Result<(), SupervisorError>;
     /// Removes session `name` after a launch whose outcome this runtime could not read.
@@ -272,6 +279,62 @@ impl MultiplexerAdapter for Tmux {
         self.run(&args).map(drop)
     }
 
+    fn submit_brief(
+        &self,
+        attach: &TerminalAttach,
+        directory: &Path,
+        nonce: &str,
+        brief: &str,
+    ) -> Result<(), SupervisorError> {
+        let path = directory.join("terminal-brief");
+        let mut input = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        std::fs::remove_file(&path)?;
+        // A single line prevents embedded terminal keys from submitting or editing the prompt.
+        let line: String = brief
+            .chars()
+            .map(|character| {
+                if character.is_control() {
+                    ' '
+                } else {
+                    character
+                }
+            })
+            .collect();
+        input.write_all(line.as_bytes())?;
+        input.rewind()?;
+        let mut command = self.command();
+        command.stdin(Stdio::from(input)).args([
+            "load-buffer",
+            "-b",
+            nonce,
+            "-",
+            ";",
+            "paste-buffer",
+            "-d",
+            "-p",
+            "-b",
+            nonce,
+            "-t",
+            attach.pane.as_str(),
+            ";",
+            "send-keys",
+            "-t",
+            attach.pane.as_str(),
+            "Enter",
+        ]);
+        let child = xmsg::client::caller_attribution::with_fd_inheritance_gate(|| command.spawn())?;
+        if finish(child, Instant::now() + Duration::from_millis(750))?.0 {
+            Ok(())
+        } else {
+            Err(SupervisorError::BackendUnavailable)
+        }
+    }
+
     fn abandon(&self, name: &str) {
         // Exact match only; a duplicate name fails at once, so this never meets another session.
         let _ = self.run(&["kill-session", "-t", &format!("={name}")]);
@@ -372,6 +435,89 @@ fn end_group(pid: u32) -> Result<(), SupervisorError> {
     Ok(())
 }
 
+struct TerminalBus {
+    options: xmsg::client::ClientOptions,
+    runtime: tokio::runtime::Runtime,
+    nonce: String,
+    brief: Option<String>,
+    next_check: Instant,
+    address: Option<String>,
+}
+
+impl TerminalBus {
+    fn new(
+        config: &crate::content::BusConfig,
+        brief: Option<String>,
+    ) -> Result<Self, SupervisorError> {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
+        let mut options = config
+            .client_options()
+            .map_err(|_| ErrorCode::InvalidConfiguration)?;
+        options.operation_timeout = Duration::from_millis(250);
+        Ok(Self {
+            options,
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?,
+            nonce: hex::encode(bytes),
+            brief,
+            next_check: Instant::now(),
+            address: None,
+        })
+    }
+
+    fn refresh(
+        &mut self,
+        journal: &mut Journal,
+        identity: &ExecutionIdentity,
+        adapter: &dyn MultiplexerAdapter,
+        attach: &TerminalAttach,
+        directory: &Path,
+        busy: &mut BusyJournal,
+    ) -> Result<(), SupervisorError> {
+        let now = Instant::now();
+        if now < self.next_check {
+            return Ok(());
+        }
+        self.next_check = now + Duration::from_secs(1);
+        let address = self
+            .runtime
+            .block_on(xmsg::client::lookup_executor_launch(
+                &self.options,
+                &self.nonce,
+                attach.pid,
+            ))
+            .ok()
+            .flatten();
+        if self.address != address {
+            let deadline = Instant::now() + JOURNAL_ROUND;
+            if busy
+                .later(retry_metadata(journal, deadline, |journal| {
+                    journal.set_bus_address(identity, address.as_deref())
+                }))?
+                .is_none()
+            {
+                return Ok(());
+            }
+            self.address = address;
+        }
+        if self.address.is_some() {
+            if let Some(brief) = self.brief.take() {
+                if adapter
+                    .submit_brief(attach, directory, &self.nonce, &brief)
+                    .is_err()
+                {
+                    eprintln!(
+                        "executor: terminal dispatch brief submission could not be confirmed"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// What the runtime hands over once the admitted dispatch selects a multiplexer environment.
 pub(crate) struct Launch<'a> {
     pub(crate) journal: Journal,
@@ -379,6 +525,7 @@ pub(crate) struct Launch<'a> {
     pub(crate) configuration: &'a RuntimeConfig,
     pub(crate) program: &'a ProgramConfig,
     pub(crate) kind: MultiplexerKind,
+    pub(crate) harness: Harness,
     pub(crate) admission: i64,
     pub(crate) startup: UnixStream,
     pub(crate) lock: File,
@@ -394,6 +541,7 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         configuration,
         program,
         kind,
+        harness,
         admission,
         mut startup,
         lock: _lock,
@@ -423,19 +571,41 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         identity.generation,
     )?;
     let directory = manifest.socket.parent().ok_or(SupervisorError::Directory)?;
-    let environment = configuration.launch_environment.snapshot()?;
+    let mut environment = configuration.launch_environment.snapshot()?;
+    // The reserved variable cannot be inherited or overridden through pass_env.
+    environment.retain(|(name, _)| name != "XMSG_EXECUTOR_LAUNCH");
+    let terminal_bus = if let Some(bus) = configuration.bus.as_ref() {
+        let (_, request, _) = crate::lifecycle::effect_request(&journal.db, admission)?;
+        let brief = match request.action {
+            crate::protocol::Action::Dispatch(args) => Some(args.brief),
+            _ => None,
+        };
+        Some(TerminalBus::new(bus, brief)?)
+    } else {
+        None
+    };
     let passed: Vec<String> = environment
         .iter()
         .filter_map(|(name, _)| name.to_str())
         .filter(|name| !matches!(*name, "PATH" | "HOME"))
         .map(str::to_owned)
         .collect();
+    if let Some(bus) = &terminal_bus {
+        environment.push(("XMSG_EXECUTOR_LAUNCH".into(), bus.nonce.clone().into()));
+    }
+    let mut arguments = terminal.arguments.clone();
+    if terminal_bus.is_some()
+        && harness == Harness::Codex
+        && !arguments.iter().any(|arg| arg == "--no-daemon")
+    {
+        arguments.insert(0, "--no-daemon".into());
+    }
     let handoff = directory.join(TERMINAL_EXEC);
     write_handoff(
         &handoff,
         &TerminalExec {
             program: program.native.clone(),
-            arguments: terminal.arguments.clone(),
+            arguments,
             workspace: manifest.workspace.clone(),
             environment: environment
                 .into_iter()
@@ -504,6 +674,8 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
             adapter.as_ref(),
             &attach,
             &terminal.quit_keys,
+            terminal_bus,
+            directory,
             expires,
             ready_by,
         )
@@ -552,6 +724,8 @@ fn supervise(
     adapter: &dyn MultiplexerAdapter,
     attach: &TerminalAttach,
     quit_keys: &[String],
+    mut terminal_bus: Option<TerminalBus>,
+    directory: &Path,
     expires: Instant,
     ready_by: Instant,
 ) -> Result<Ended, SupervisorError> {
@@ -622,6 +796,11 @@ fn supervise(
                 }
             }
             Some(_) => {}
+        }
+        if exited.is_none() && close.is_none() {
+            if let Some(bus) = &mut terminal_bus {
+                bus.refresh(journal, identity, adapter, attach, directory, &mut busy)?;
+            }
         }
         let mut ready = libc::pollfd {
             fd: listener.as_raw_fd(),

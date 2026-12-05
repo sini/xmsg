@@ -592,12 +592,27 @@ What `status` cannot see in this mode. There is no ACP channel to the TUI, so:
 - `send`, `steer`, `interrupt` and `resume` have no ACP session to reach: each
   is denied at authorization with `not_supported`, whatever turn or generation
   it names, and nothing is admitted;
-- `ready` stays `false` and `address` stays `null`. The harness registers on the
-  bus through its own xmsg hooks or MCP server, under its own address, and the
-  bus listing carries no process ID the executor could match against the pane.
+- With `bus` configured, Status reports `ready` and the harness's own xmsg
+  address when it has a live registration. The executor passes a fresh
+  `XMSG_EXECUTOR_LAUNCH` value to the pane. A compatible harness hook or MCP
+  startup reports it during registration. The match is available on the
+  same-UID local agent socket and must identify the pane's own process.
+  Use a direct executable or a wrapper that replaces itself with the harness.
+  Ordinary rosters and federation omit the match. Status clears the address when the registration or bus is lost and reports
+  it again when the registration returns. Without a compatible registration,
+  `ready` remains false and `address` remains empty. A bus-enabled Codex
+  launch uses `--no-daemon` so the hooks inherit this pane's environment.
+  This mode refuses `--remote` because a shared app-server's hooks cannot
+  identify this pane by its launch environment.
+- On the first matching registration, the executor pastes the dispatch
+  brief as literal text and submits it with Enter. It replaces control
+  characters, including line breaks, with spaces. Registration is the
+  submission signal, so configure the TUI to start at its composer and leave
+  it untouched until the brief is sent. An unconfirmed submission is logged
+  locally and never retried automatically.
 
-Nothing is inferred from the screen, and no keys are sent except a graceful
-stop's configured `quit_keys`.
+Nothing is inferred from the screen. The harness retains responsibility for
+its own approval prompts.
 
 ## Native request approval
 

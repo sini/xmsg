@@ -325,6 +325,18 @@ impl RuntimeConfig {
                         d.resolved.qualification.pin_id
                     ))
                 }
+                Some(t)
+                    if self.bus.is_some()
+                        && d.resolved.harness == crate::protocol::Harness::Codex
+                        && t.arguments
+                            .iter()
+                            .any(|arg| arg == "--remote" || arg.starts_with("--remote=")) =>
+                {
+                    return Some(format!(
+                        "team {} cannot use --remote for a bus-enabled Codex multiplexer",
+                        d.team_id
+                    ));
+                }
                 Some(_) => {}
             }
         }
