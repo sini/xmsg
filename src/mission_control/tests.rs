@@ -1224,3 +1224,234 @@ async fn populated_ssr_escaping_assets_and_fetch_metadata_edges() {
     .await;
     assert_eq!(miss_status, StatusCode::NOT_FOUND);
 }
+
+/// The quoted strings in the first `[...]` list after `marker` in `source`.
+fn quoted_list_after(source: &str, marker: &str) -> std::collections::BTreeSet<String> {
+    let start = source
+        .find(marker)
+        .unwrap_or_else(|| panic!("marker {marker:?} not found"))
+        + marker.len();
+    let body = &source[start..];
+    let body = &body[..body.find(']').expect("unterminated list")];
+    let values: std::collections::BTreeSet<String> = body
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect();
+    assert!(!values.is_empty(), "empty list after {marker:?}");
+    values
+}
+
+fn wire_names<T: serde::Serialize>(variants: &[T]) -> std::collections::BTreeSet<String> {
+    variants
+        .iter()
+        .map(|variant| match serde_json::to_value(variant).unwrap() {
+            Value::String(name) => name,
+            other => panic!("non-string enum encoding {other}"),
+        })
+        .collect()
+}
+
+/// The web client decodes the export enums the hub passes through unchanged (`descriptor.state`,
+/// `descriptor.kind`, `event.kind`/`outcome`/`reason`/`available`, `source_gaps[].reason`) as
+/// closed enums. Each list below is an exhaustive match, so a new export variant fails to compile
+/// here until the client's set (and the client's collector-shaped test) carries it too.
+#[test]
+fn web_client_closed_enums_match_export_vocabulary() {
+    use crate::observe_export::{
+        Availability, EndpointKind, EventKind, Outcome, Reason, RegistrationState,
+    };
+
+    fn registration(value: RegistrationState) -> RegistrationState {
+        match value {
+            RegistrationState::Registered
+            | RegistrationState::Released
+            | RegistrationState::Seen
+            | RegistrationState::Unknown => value,
+        }
+    }
+    fn endpoint_kind(value: EndpointKind) -> EndpointKind {
+        match value {
+            EndpointKind::Instance
+            | EndpointKind::Subagent
+            | EndpointKind::Service
+            | EndpointKind::Unknown => value,
+        }
+    }
+    fn event_kind(value: EventKind) -> EventKind {
+        match value {
+            EventKind::MessageRecorded
+            | EventKind::RecipientResolved
+            | EventKind::Arrival
+            | EventKind::OutcomeChanged
+            | EventKind::ReplyRecorded
+            | EventKind::ReplyPushOutcomeChanged
+            | EventKind::RecordRemoved
+            | EventKind::RecordTransferred
+            | EventKind::ActivityChanged
+            | EventKind::Gap
+            | EventKind::Unknown => value,
+        }
+    }
+    fn outcome(value: Outcome) -> Outcome {
+        match value {
+            Outcome::Delivered
+            | Outcome::Queued
+            | Outcome::Pending
+            | Outcome::Failed
+            | Outcome::Done
+            | Outcome::Accepted
+            | Outcome::Relayed
+            | Outcome::Stored
+            | Outcome::Pushed
+            | Outcome::PushFailed
+            | Outcome::SenderGone
+            | Outcome::Expired
+            | Outcome::Unknown => value,
+        }
+    }
+    fn reason(value: Reason) -> Reason {
+        match value {
+            Reason::EpochChanged
+            | Reason::CursorAhead
+            | Reason::CursorEvicted
+            | Reason::QueueLoss
+            | Reason::SequenceGap
+            | Reason::WriterRestart
+            | Reason::WriterUnavailable
+            | Reason::ScopeChanged
+            | Reason::PolicyFiltered
+            | Reason::SourceFiltered
+            | Reason::Expired
+            | Reason::CaptureUnavailable
+            | Reason::CaptureOverflow
+            | Reason::Outbound
+            | Reason::QueueTransfer
+            | Reason::Unknown => value,
+        }
+    }
+    fn availability(value: Availability) -> Availability {
+        match value {
+            Availability::NotRecorded | Availability::RetainedAtCapture => value,
+        }
+    }
+
+    let export = [
+        (
+            "REG_STATE",
+            "registrationState",
+            wire_names(
+                &[
+                    RegistrationState::Registered,
+                    RegistrationState::Released,
+                    RegistrationState::Seen,
+                    RegistrationState::Unknown,
+                ]
+                .map(registration),
+            ),
+        ),
+        (
+            "ENDPOINT_KIND",
+            "endpointKind",
+            wire_names(
+                &[
+                    EndpointKind::Instance,
+                    EndpointKind::Subagent,
+                    EndpointKind::Service,
+                    EndpointKind::Unknown,
+                ]
+                .map(endpoint_kind),
+            ),
+        ),
+        (
+            "EVENT_KIND",
+            "eventKind",
+            wire_names(
+                &[
+                    EventKind::MessageRecorded,
+                    EventKind::RecipientResolved,
+                    EventKind::Arrival,
+                    EventKind::OutcomeChanged,
+                    EventKind::ReplyRecorded,
+                    EventKind::ReplyPushOutcomeChanged,
+                    EventKind::RecordRemoved,
+                    EventKind::RecordTransferred,
+                    EventKind::ActivityChanged,
+                    EventKind::Gap,
+                    EventKind::Unknown,
+                ]
+                .map(event_kind),
+            ),
+        ),
+        (
+            "OUTCOME",
+            "outcome",
+            wire_names(
+                &[
+                    Outcome::Delivered,
+                    Outcome::Queued,
+                    Outcome::Pending,
+                    Outcome::Failed,
+                    Outcome::Done,
+                    Outcome::Accepted,
+                    Outcome::Relayed,
+                    Outcome::Stored,
+                    Outcome::Pushed,
+                    Outcome::PushFailed,
+                    Outcome::SenderGone,
+                    Outcome::Expired,
+                    Outcome::Unknown,
+                ]
+                .map(outcome),
+            ),
+        ),
+        (
+            "GAP_REASON",
+            "reason",
+            wire_names(
+                &[
+                    Reason::EpochChanged,
+                    Reason::CursorAhead,
+                    Reason::CursorEvicted,
+                    Reason::QueueLoss,
+                    Reason::SequenceGap,
+                    Reason::WriterRestart,
+                    Reason::WriterUnavailable,
+                    Reason::ScopeChanged,
+                    Reason::PolicyFiltered,
+                    Reason::SourceFiltered,
+                    Reason::Expired,
+                    Reason::CaptureUnavailable,
+                    Reason::CaptureOverflow,
+                    Reason::Outbound,
+                    Reason::QueueTransfer,
+                    Reason::Unknown,
+                ]
+                .map(reason),
+            ),
+        ),
+        (
+            "AVAILABILITY",
+            "availability",
+            wire_names(
+                &[Availability::NotRecorded, Availability::RetainedAtCapture].map(availability),
+            ),
+        ),
+    ];
+
+    let client = include_str!("../../web/mc-roster/src/protocol.ts");
+    let client_test = include_str!("../../tests/mc_roster_unit.mjs");
+    for (client_set, test_list, names) in export {
+        assert_eq!(
+            quoted_list_after(client, &format!("const {client_set} = new Set([")),
+            names,
+            "web client {client_set} differs from the export vocabulary"
+        );
+        assert_eq!(
+            quoted_list_after(client_test, &format!("  {test_list}: [")),
+            names,
+            "mc_roster_unit.mjs EXPORT_VOCAB.{test_list} differs from the export vocabulary"
+        );
+    }
+}

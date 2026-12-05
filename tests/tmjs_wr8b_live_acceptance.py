@@ -160,7 +160,8 @@ def start_source_node(pki: dict, state: SourceNodeState) -> tuple[socketserver.T
                             "node": "live-j5",
                             "kind": "instance",
                             "harness": "claude",
-                            "state": "seen",
+                            # A registered session, as a real collector exports it.
+                            "state": "registered",
                             "source_at": now,
                             "label": HOSTILE_LABEL,
                             "activity": {
