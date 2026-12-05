@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::authority::Scope;
+use super::authority::{valid_endpoint, Scope};
 use crate::activity::{ActivityDescriptor, ActivityReason};
 use crate::observe_export::{
     EndpointDescriptor, ExportEvent, ExportGap, Harness, RegistrationState,
@@ -267,19 +267,70 @@ impl Projection<'_> {
             && self.endpoint_granted(node, id)
     }
 
-    pub(super) fn event_allowed(&self, node: &str, event: &ExportEvent) -> bool {
-        let endpoints = [event.from.as_deref(), event.to.as_deref()];
+    fn event_in_scope(&self, node: &str, event: &ExportEvent) -> bool {
         self.node_allowed(node)
             && !(self.masked)(node)
-            && endpoints
+            && match self.scope {
+                Scope::Session { endpoint, .. } => {
+                    [event.from.as_deref(), event.to.as_deref()].contains(&Some(endpoint.as_str()))
+                }
+                Scope::Attention | Scope::Executor { .. } | Scope::LiveView { .. } => false,
+                Scope::Fleet | Scope::Node { .. } => true,
+            }
+    }
+
+    fn event_allowed(&self, node: &str, event: &ExportEvent) -> bool {
+        self.event_in_scope(node, event)
+            && [event.from.as_deref(), event.to.as_deref()]
                 .into_iter()
                 .flatten()
                 .all(|id| self.endpoint_granted(node, id))
-            && match self.scope {
-                Scope::Session { endpoint, .. } => endpoints.contains(&Some(endpoint.as_str())),
-                Scope::Attention | Scope::LiveView { .. } => false,
-                Scope::Fleet | Scope::Node { .. } | Scope::Executor { .. } => true,
+    }
+
+    fn project_exchange(&self, node: &str, event: &ExportEvent) -> Option<ExportEvent> {
+        if self.viewer || !self.event_in_scope(node, event) {
+            return None;
+        }
+        let mut projected = event.clone();
+        let mut visible = false;
+        let mut local = false;
+        let mut redacted = false;
+        for endpoint in [&mut projected.from, &mut projected.to] {
+            let Some(id) = endpoint.as_deref() else {
+                continue;
+            };
+            let (_, origin) = id.rsplit_once('@')?;
+            if !valid_endpoint(origin, id) {
+                return None;
             }
+            let allowed = !(self.masked)(origin)
+                && self.grants.iter().any(|grant| {
+                    matches!(
+                        grant,
+                        Scope::Fleet | Scope::Node { .. } | Scope::Session { .. }
+                    ) && allows_endpoint(grant, origin, id)
+                });
+            if allowed {
+                visible = true;
+                local |= origin == node;
+            } else if origin == node {
+                return None;
+            } else {
+                *endpoint = Some("other node".into());
+                redacted = true;
+            }
+        }
+
+        // A session grant on the reporting node requires that session's participation.
+        let reporting_granted = self.grants.iter().any(|grant| match grant {
+            Scope::Fleet => true,
+            Scope::Node { node: granted } => granted == node,
+            Scope::Session { node: granted, .. } => {
+                granted == node && (local || (event.from.is_none() && event.to.is_none()))
+            }
+            _ => false,
+        });
+        (reporting_granted && (!redacted || visible)).then_some(projected)
     }
 
     pub(super) fn project_delta(&self, delta: &Delta) -> Option<Delta> {
@@ -340,8 +391,12 @@ impl Projection<'_> {
             Delta::EndpointRemoved { node, id } if self.endpoint_allowed(node, id) => {
                 Some(delta.clone())
             }
-            Delta::Exchange { node, event } if !self.viewer && self.event_allowed(node, event) => {
-                Some(delta.clone())
+            Delta::Exchange { node, event } => {
+                self.project_exchange(node, event)
+                    .map(|event| Delta::Exchange {
+                        node: node.clone(),
+                        event,
+                    })
             }
             Delta::ActivityChanged { node, event }
                 if !self.viewer && self.activity && self.event_allowed(node, event) =>
@@ -488,9 +543,13 @@ impl Projection<'_> {
         if matches!(self.scope, Scope::Fleet) {
             projected.exchanges.clear();
         } else {
-            projected
-                .exchanges
-                .retain(|exchange| self.event_allowed(name, &exchange.event));
+            projected.exchanges.retain_mut(|exchange| {
+                let Some(event) = self.project_exchange(name, &exchange.event) else {
+                    return false;
+                };
+                exchange.event = event;
+                true
+            });
         }
         if !self.activity {
             projected.activity_authority = None;
@@ -506,6 +565,195 @@ impl Projection<'_> {
 mod tests {
     use super::*;
     use crate::observe_export::{Availability, EventKind};
+
+    #[test]
+    fn cross_node_counterparts_follow_grants_in_deltas_and_snapshots() {
+        use crate::mission_control::authority::{Class, GrantPreset, Grants, Record};
+        use crate::mission_control::transport::grants;
+
+        let a = Scope::Node { node: "n1".into() };
+        let b = Scope::Node { node: "n2".into() };
+        let record = |class, grants| Record {
+            record_id: "record".into(),
+            class,
+            session_id: "session".into(),
+            principal: "principal".into(),
+            on_behalf_of: None,
+            parent_record: None,
+            grants,
+            policy_generation: 1,
+            created_at: 0,
+            last_used_at: 0,
+            idle_expires_at: 100,
+            absolute_expires_at: 100,
+            revoked: false,
+        };
+        let scoped = |scope| {
+            record(
+                Class::Browser,
+                Grants::Granted {
+                    preset: GrantPreset::Operator,
+                    scope,
+                    grant_name: "scoped-operator".into(),
+                },
+            )
+        };
+        let event = ExportEvent {
+            sequence: 1,
+            source_at: None,
+            observed_at: 1,
+            persisted_at: 1,
+            kind: EventKind::MessageRecorded,
+            from: Some("a@n1".into()),
+            to: Some("private@n2".into()),
+            message_id: Some("m1".into()),
+            reply_id: None,
+            thread_id: Some("m1".into()),
+            outcome: None,
+            reason: None,
+            available: Availability::NotRecorded,
+            activity: None,
+        };
+        let node = Node {
+            node: "n1".into(),
+            status: Status::Healthy,
+            delivery: Delivery::Live,
+            last_success_at: None,
+            last_source_at: None,
+            via_hub: None,
+            history_hidden: false,
+            last_activity_at: None,
+            activity_authority: None,
+            endpoints: vec![],
+            endpoints_truncated: false,
+            exchanges: vec![Exchange {
+                event: event.clone(),
+            }],
+            source_gaps: vec![],
+        };
+        let owner = record(Class::Browser, Grants::Owner);
+        let operator = scoped(vec![a.clone()]);
+        let both = scoped(vec![a.clone(), b.clone()]);
+        let executor_only_there = scoped(vec![a.clone(), Scope::Executor { node: "n2".into() }]);
+        let viewer = record(
+            Class::Viewer,
+            Grants::Granted {
+                preset: GrantPreset::Viewer,
+                scope: vec![a.clone()],
+                grant_name: "viewer".into(),
+            },
+        );
+
+        for (label, principal, scope, masked, expected) in [
+            (
+                "fleet owner",
+                &owner,
+                &Scope::Fleet,
+                false,
+                Some("private@n2"),
+            ),
+            (
+                "owner node subscription",
+                &owner,
+                &a,
+                false,
+                Some("private@n2"),
+            ),
+            (
+                "single-node operator",
+                &operator,
+                &a,
+                false,
+                Some("other node"),
+            ),
+            ("two-node operator", &both, &a, false, Some("private@n2")),
+            ("masked counterpart", &both, &a, true, Some("other node")),
+            (
+                "executor-only counterpart grant",
+                &executor_only_there,
+                &a,
+                false,
+                Some("other node"),
+            ),
+            ("viewer embargo", &viewer, &a, false, None),
+        ] {
+            let projection = Projection {
+                viewer: principal.class == Class::Viewer,
+                scope,
+                grants: grants(principal),
+                masked: &|node| masked && node == "n2",
+                activity: true,
+            };
+            let projected = projection.project_delta(&Delta::Exchange {
+                node: node.node.clone(),
+                event: event.clone(),
+            });
+            if let Some(expected) = expected {
+                let Some(Delta::Exchange {
+                    event: projected, ..
+                }) = projected
+                else {
+                    panic!("{label}: missing exchange");
+                };
+                assert_eq!(projected.from.as_deref(), Some("a@n1"), "{label}");
+                assert_eq!(projected.to.as_deref(), Some(expected), "{label}");
+                if scope == &a {
+                    let snapshot = projection.project_node(&node).unwrap();
+                    assert_eq!(snapshot.exchanges.len(), 1, "{label}");
+                    assert_eq!(
+                        snapshot.exchanges[0].event.to.as_deref(),
+                        Some(expected),
+                        "{label}"
+                    );
+                }
+            } else {
+                assert!(projected.is_none(), "{label}");
+                assert!(
+                    projection
+                        .project_node(&node)
+                        .is_none_or(|snapshot| snapshot.exchanges.is_empty()),
+                    "{label}"
+                );
+            }
+        }
+
+        let projection = Projection {
+            viewer: false,
+            scope: &a,
+            grants: grants(&operator),
+            masked: &|_| false,
+            activity: true,
+        };
+        let arrival = ExportEvent {
+            kind: EventKind::Arrival,
+            from: event.to.clone(),
+            to: event.from.clone(),
+            ..event.clone()
+        };
+        let Some(Delta::Exchange {
+            event: incoming, ..
+        }) = projection.project_delta(&Delta::Exchange {
+            node: node.node.clone(),
+            event: arrival,
+        })
+        else {
+            panic!("missing incoming exchange");
+        };
+        assert_eq!(incoming.from.as_deref(), Some("other node"));
+        assert_eq!(incoming.to.as_deref(), Some("a@n1"));
+
+        // Reporting from a permitted node does not make an entirely hidden exchange visible.
+        let foreign = ExportEvent {
+            from: Some("other@n3".into()),
+            ..event
+        };
+        assert!(projection
+            .project_delta(&Delta::Exchange {
+                node: node.node,
+                event: foreign
+            })
+            .is_none());
+    }
 
     #[test]
     fn all_event_paths_mask_nested_counterpart() {

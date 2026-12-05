@@ -101,6 +101,13 @@ Grant presets select the available controls. An owner has fleet access and
 administration. An operator has full observation and device approval within
 the configured scope. A viewer has scoped, coarse observation.
 
+Cross-node exchange metadata identifies each counterpart only when the
+observer's grants cover that endpoint at its own node. When a counterpart
+is outside those grants or its node is masked, a visible exchange can show
+it as **other node**. Viewer sessions receive roster and request data
+within their scope. Exchange metadata remains available to eligible
+observers.
+
 A verified email grant takes precedence over group grants. For example, an
 email grant that gives a reviewer access to one node narrows the fleet operator
 access that reviewer would otherwise receive through an administrator group.

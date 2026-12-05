@@ -750,6 +750,20 @@ mod tests {
             machine.events.is_empty(),
             "replay disclosed an out-of-scope exchange counterpart"
         );
+        let mut cross_node = exchange(3);
+        if let Delta::Exchange { event, .. } = &mut cross_node {
+            event.to = Some("private@remote".into());
+        }
+        hub.append(cross_node, 100, now).unwrap();
+        let replay = hub.project_after(552, &scoped, 8, true, now).unwrap();
+        assert_eq!(replay.events.len(), 1);
+        let wire = serde_json::to_string(&replay.events[0].delta).unwrap();
+        assert!(wire.contains("other node"));
+        assert!(!wire.contains("private@remote"));
+        let owner_replay = hub.project_after(552, &projection, 8, true, now).unwrap();
+        assert!(serde_json::to_string(&owner_replay.events[0].delta)
+            .unwrap()
+            .contains("private@remote"));
         for seq in 0..1024 {
             hub.append(exchange(seq), 100, now).unwrap();
         }
