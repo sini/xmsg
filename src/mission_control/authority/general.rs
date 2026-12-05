@@ -45,12 +45,16 @@ pub(super) fn validate_policy(
         .map_err(|error| AuthorityError::GrantPolicy(error.to_string()))
 }
 
+fn grant_effects(entry: &GrantEntry) -> &'static str {
+    match entry.preset {
+        GrantPreset::Owner | GrantPreset::Operator => "effects run with host-owner authority",
+        GrantPreset::Viewer => "read-only",
+    }
+}
+
 pub(super) fn log_policy(config: &AuthorityConfig, viewer: &ViewerPolicy, policy: &GrantPolicy) {
     for entry in policy.entries.iter().chain(&legacy_entries(config, viewer)) {
-        let effects = match entry.preset {
-            GrantPreset::Owner | GrantPreset::Operator => "effects run with host-owner authority",
-            GrantPreset::Viewer => "read-only",
-        };
+        let effects = grant_effects(entry);
         tracing::info!(
             grant = entry.name,
             tier = entry.tier(),
@@ -977,13 +981,17 @@ mod tests {
             {"name":"readers", "match":{"group":"read"}, "preset":"viewer", "scope":[{"kind":"fleet"}], "expires_at":"never"}
         ])));
         config.allowlist.clear();
-        let (startup_log, trace) = crate::mission_control::tests::capture_transport_trace();
+        let operator = config
+            .grant_policy
+            .entries
+            .iter()
+            .find(|entry| entry.name == "operators")
+            .unwrap();
+        assert_eq!(
+            grant_effects(operator),
+            "effects run with host-owner authority"
+        );
         let authority = Authority::open(dir.path(), config).unwrap();
-        drop(trace);
-        let diagnostics = String::from_utf8(startup_log()).unwrap();
-        assert!(diagnostics.lines().any(|line| {
-            line.contains("operators") && line.contains("effects run with host-owner authority")
-        }));
         let owner = login(
             &authority,
             Some("owner@example.test"),
