@@ -3992,7 +3992,7 @@ fn a_running_supervisor_reads_working_and_is_ready_only_with_its_journaled_bus_a
         .journal
         .lock()
         .unwrap()
-        .record_bus_address(&stale, "team_stale@node")
+        .set_bus_address(&stale, Some("team_stale@node"))
         .unwrap();
     assert!(
         !attention_status(&f).ready,
@@ -4002,11 +4002,24 @@ fn a_running_supervisor_reads_working_and_is_ready_only_with_its_journaled_bus_a
         .journal
         .lock()
         .unwrap()
-        .record_bus_address(&identity, "team_a@node")
+        .set_bus_address(&identity, Some("team_a@node"))
         .unwrap();
     let status = attention_status(&f);
     assert!(status.ready);
     assert_eq!(status.address.as_deref(), Some("team_a@node"));
+    {
+        let mut journal = f.service.journal.lock().unwrap();
+        journal.set_bus_address(&stale, None).unwrap();
+        journal
+            .set_bus_address(&identity, Some("team_b@node"))
+            .unwrap();
+        journal
+            .set_bus_address(&stale, Some("team_stale@node"))
+            .unwrap();
+    }
+    let status = attention_status(&f);
+    assert!(status.ready);
+    assert_eq!(status.address.as_deref(), Some("team_b@node"));
     f.service
         .journal
         .lock()

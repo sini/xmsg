@@ -453,7 +453,7 @@ enum AcpScenario {
     ExplicitBase,
 }
 #[test]
-fn a_launched_teammate_is_ready_only_once_running_and_registered_on_the_bus() {
+fn a_launched_teammate_withdraws_and_restores_readiness_across_bus_restart() {
     real_acp_fixture(AcpScenario::Readiness);
 }
 #[test]
@@ -1174,7 +1174,7 @@ fn real_acp_fixture(scenario: AcpScenario) {
         )
         .unwrap()
     };
-    let _bus_daemon = live_bus.then(|| {
+    let mut bus_daemon = live_bus.then(|| {
         let starting = session_report(&service).0;
         assert_eq!(starting.state, crate::protocol::SessionState::Starting);
         assert!(!starting.ready && starting.address.is_none());
@@ -1192,51 +1192,7 @@ fn real_acp_fixture(scenario: AcpScenario) {
         fs::create_dir(&sessions).unwrap();
         fs::set_permissions(&sessions, fs::Permissions::from_mode(0o700)).unwrap();
         let bus = configuration.bus.as_ref().unwrap();
-        let mut daemon = FixtureDaemon::new(
-            Command::new(fixture_daemon_binary())
-                .env_clear()
-                .env("HOME", root)
-                .env("XDG_RUNTIME_DIR", &bus_dir)
-                .args(["serve", "--db-path"])
-                .arg(root.join("bus.db"))
-                .arg("--sessions-dir")
-                .arg(&sessions)
-                .arg("--http-sock")
-                .arg(bus_dir.join("http.sock"))
-                .arg("--register-sock")
-                .arg(&bus.register_socket)
-                .arg("--agent-sock")
-                .arg(&bus.agent_socket)
-                .arg("--svc-exe")
-                .arg(format!(
-                    "{name}={}",
-                    std::env::current_exe().unwrap().display()
-                ))
-                .arg("--svc-exe")
-                .arg(format!(
-                    "approval_watcher={}",
-                    std::env::current_exe().unwrap().display()
-                ))
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while UnixStream::connect(&bus.register_socket).is_err()
-            || UnixStream::connect(&bus.agent_socket).is_err()
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "scratch daemon readiness bound"
-            );
-            assert!(
-                daemon.0.try_wait().unwrap().is_none(),
-                "scratch daemon exited"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let daemon = start_readiness_daemon(root, bus, &name);
         (daemon, name)
     });
     // The notify address: a real service on the scratch bus, registered before any request parks.
@@ -1459,7 +1415,7 @@ fn real_acp_fixture(scenario: AcpScenario) {
     let mut reached = [0];
     prompt.read_exact(&mut reached).unwrap();
     assert_eq!(reached, [b'P']);
-    if let Some((_, name)) = &_bus_daemon {
+    if let Some((daemon, name)) = bus_daemon.as_mut().filter(|_| readiness) {
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let status = loop {
             let status = session_report(&service).0;
@@ -1479,6 +1435,43 @@ fn real_acp_fixture(scenario: AcpScenario) {
                 .is_some_and(|address| address.starts_with(name.as_str())),
             "ready without the registered address of {name}: {status:?}"
         );
+
+        daemon.kill().unwrap();
+        daemon.wait().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let status = session_report(&service).0;
+            if !status.ready {
+                assert!(
+                    status.address.is_none(),
+                    "lost registration still has an address"
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "teammate stayed ready after the bus disconnected: {status:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        *daemon = start_readiness_daemon(root, configuration.bus.as_ref().unwrap(), name);
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        loop {
+            let status = session_report(&service).0;
+            if status.ready {
+                assert_eq!(
+                    status.address.as_deref(),
+                    Some(format!("{name}@{}", local_node_name()).as_str())
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "teammate failed to re-register after bus restart: {status:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
     if let Some((base, _)) = &explicit {
         let (destination, recorded): (String, String) = service
@@ -2974,6 +2967,60 @@ impl std::ops::DerefMut for FixtureDaemon {
     fn deref_mut(&mut self) -> &mut Child {
         &mut self.0
     }
+}
+fn start_readiness_daemon(
+    root: &Path,
+    bus: &crate::content::BusConfig,
+    name: &str,
+) -> FixtureDaemon {
+    let sessions = root.join("bus-sessions");
+    let bus_dir = bus.register_socket.parent().unwrap();
+    let mut daemon = FixtureDaemon::new(
+        Command::new(fixture_daemon_binary())
+            .env_clear()
+            .env("HOME", root)
+            .env("XDG_RUNTIME_DIR", &bus_dir)
+            .args(["serve", "--db-path"])
+            .arg(root.join("bus.db"))
+            .arg("--sessions-dir")
+            .arg(&sessions)
+            .arg("--http-sock")
+            .arg(bus_dir.join("http.sock"))
+            .arg("--register-sock")
+            .arg(&bus.register_socket)
+            .arg("--agent-sock")
+            .arg(&bus.agent_socket)
+            .arg("--svc-exe")
+            .arg(format!(
+                "{name}={}",
+                std::env::current_exe().unwrap().display()
+            ))
+            .arg("--svc-exe")
+            .arg(format!(
+                "approval_watcher={}",
+                std::env::current_exe().unwrap().display()
+            ))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while UnixStream::connect(&bus.register_socket).is_err()
+        || UnixStream::connect(&bus.agent_socket).is_err()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "scratch daemon readiness bound"
+        );
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "scratch daemon exited"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    daemon
 }
 fn accept_fixture(listener: &UnixListener, phase: &str) -> std::io::Result<UnixStream> {
     listener.set_nonblocking(true)?;

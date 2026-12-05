@@ -654,7 +654,7 @@ pub(crate) struct RuntimeContent {
     config: crate::content::BusConfig,
     listener: Option<std::os::unix::net::UnixListener>,
     service: Option<crate::content::ContentServiceHandle>,
-    address_recorded: bool,
+    recorded_address: Option<String>,
     journal: std::path::PathBuf,
     descriptor: serde_json::Value,
 }
@@ -682,7 +682,7 @@ impl RuntimeContent {
             config: config.clone(),
             listener: Some(listener),
             service: None,
-            address_recorded: false,
+            recorded_address: None,
             journal: configuration.paths.journal.clone(),
             descriptor: serde_json::json!({"name":"xmsg","command":command,"args":["content-mcp","--socket",socket_name],"env":[]}),
         }))
@@ -708,15 +708,14 @@ impl Session {
         let Some(content) = &mut self.content else {
             return Ok(());
         };
-        if let Some(service) = &mut content.service {
-            if let crate::content::ContentStatus::Ready { address } = service.status() {
-                if !content.address_recorded {
-                    let identity = &self.binding.identity;
-                    retry_metadata(&mut self.journal, deadline, |journal| {
-                        journal.record_bus_address(identity, &address)
-                    })?;
-                    content.address_recorded = true;
-                }
+        if let Some(service) = &content.service {
+            let address = service.registered_address();
+            if content.recorded_address != address {
+                let identity = &self.binding.identity;
+                retry_metadata(&mut self.journal, deadline, |journal| {
+                    journal.set_bus_address(identity, address.as_deref())
+                })?;
+                content.recorded_address = address;
             }
             return Ok(());
         }
@@ -1570,7 +1569,7 @@ mod tests {
                     config: f.configuration.bus.clone().unwrap(),
                     listener: None,
                     service: None,
-                    address_recorded: false,
+                    recorded_address: None,
                     journal: f.configuration.paths.journal.clone(),
                     descriptor: serde_json::Value::Null,
                 }),

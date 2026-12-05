@@ -380,18 +380,20 @@ derived from message text.
 
 A `StatusReport` also carries `ready` and `address`. With `bus` configured, the
 supervisor registers the teammate as an ordinary service named
-`team_<id>`, then journals the address the daemon assigned. `address` is that
-journaled address, or `null` until registration. `ready` is `true` only while
-the execution is `running` and its address is journaled: a started process
-alone is not ready, nor is an execution that has stopped or become `unknown`.
-Without `bus` no address is ever recorded, so `ready` stays `false`. A
-supervisor that is running before its first turn reports state `working`.
+`team_<id>`, then journals the address the daemon assigned. `ready` is `true`
+while the execution is running and its registration is active. When the
+registration connection drops, the supervisor clears `address` and reports
+`ready: false`. It retries registration and records the address returned by the
+daemon before reporting ready again. A supervisor that is running before its
+first turn reports state `working`.
 
 | Moment | `state` | `ready` | `address` |
 |---|---|---|---|
 | Admitted, launching | `starting` | `false` | `null` |
 | Running, not yet registered on the bus | `working` | `false` | `null` |
 | Running and registered | `working` (or the turn's state) | `true` | `team_…` address |
+| Running while the bus reconnects | `working` (or the turn's state) | `false` | `null` |
+| Running without a configured bus | `working` (or the turn's state) | `false` | `null` |
 | Stopped | `stopped` | `false` | the recorded address |
 
 ## Managed content tools
