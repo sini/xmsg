@@ -5410,7 +5410,7 @@ fn mission_control_human_decision_keeps_carrier_in_journal_and_status() {
         "kind": "mission_control",
         "issuer": "https://identity.example.test",
         "subject": "human-subject",
-        "actor": "mission-control-principal",
+        "actor": "owner-admin",
     });
     let mut wire = serde_json::to_value(&pending).unwrap();
     wire["carrier"] = carrier.clone();
@@ -5435,17 +5435,19 @@ fn mission_control_human_decision_keeps_carrier_in_journal_and_status() {
 
     let decider = serde_json::json!({"kind":"human","door":"human","carrier":carrier});
     let journal = f.service.journal.lock().unwrap();
-    let (recorded, audit_actor): (String, String) = journal.db.query_row(
+    let (recorded, audit_principal, asserted_actor): (String, String, String) = journal.db.query_row(
         "SELECT (SELECT decider FROM decisions WHERE approval_id=?1),
-                (SELECT principal FROM audit WHERE request_id=?1 AND event='native_decision_recorded')",
-        [&pending.confirmation.approval_id], |row| Ok((row.get(0)?, row.get(1)?)),
+                (SELECT principal FROM audit WHERE request_id=?1 AND event='native_decision_recorded'),
+                (SELECT carrier_asserted_actor FROM audit WHERE request_id=?1 AND event='native_decision_recorded')",
+        [&pending.confirmation.approval_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).unwrap();
     drop(journal);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&recorded).unwrap(),
         decider
     );
-    assert_eq!(audit_actor, "mission-control-principal");
+    assert_eq!(audit_principal, "human-channel");
+    assert_eq!(asserted_actor, "owner-admin");
     assert_eq!(
         serde_json::to_value(
             attention_status(&f)
@@ -5457,4 +5459,35 @@ fn mission_control_human_decision_keeps_carrier_in_journal_and_status() {
         .unwrap(),
         decider
     );
+}
+
+#[test]
+fn mission_control_human_door_refuses_oversize_control_and_format_fields() {
+    let mut f = fixture();
+    let pending = pending_decision(&mut f);
+    let mut wire = serde_json::to_value(pending).unwrap();
+    let carrier = serde_json::json!({
+        "kind":"mission_control", "issuer":"https://identity.example.test",
+        "subject":"human-subject", "actor":"principal"
+    });
+    for (field, limit) in [("issuer", 2048), ("subject", 512), ("actor", 512)] {
+        for bad in [
+            "x".repeat(limit + 1),
+            "x\u{0007}".to_owned(),
+            "x\u{202e}".to_owned(),
+            "x\u{200d}".to_owned(),
+        ] {
+            wire["carrier"] = carrier.clone();
+            wire["carrier"][field] = serde_json::json!(bad);
+            let call = serde_json::from_value(wire.clone()).unwrap();
+            assert!(
+                matches!(
+                    f.service.native_human(peer(), HUMAN, call),
+                    Err(ErrorCode::MalformedFrame)
+                ),
+                "accepted malformed {field}: {bad:?}"
+            );
+            assert_eq!(decision_count(&f), 0);
+        }
+    }
 }

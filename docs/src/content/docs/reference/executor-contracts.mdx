@@ -449,10 +449,11 @@ shows the newest as [`last_decision`](#status-attention).
 <Status id="teams.human-carrier" />
 
 A human decision call can include a typed `carrier` object with
-`kind: "mission_control"`, the verified OIDC `issuer` and `subject`,
-and the Mission Control principal in `actor`. The executor accepts
+`kind: "mission_control"`, the OIDC `issuer` and `subject` verified by
+Mission Control, and the Mission Control principal in `actor`. The executor accepts
 this provenance only on the authenticated human socket, records it in
-the journal's human decider, and records the actor on the audit event.
+the journal's human decider, and keeps `human-channel` as the audit
+principal with the actor in `carrier_asserted_actor`.
 It trusts the carrier's identity assertion after checking the human
 credential. The same request ID can replay only with the same carrier
 identity. Legacy calls can omit `carrier` and retain the existing
