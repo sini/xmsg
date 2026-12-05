@@ -283,6 +283,7 @@
   "owner_trust_tests::owner_trust_admits_and_rechecks_at_a_later_policy_revision",
   "owner_trust_tests::owner_trust_admits_the_cli_call_shape_through_the_lifecycle_handler",
   "owner_trust_tests::owner_trust_attests_a_same_uid_lifecycle_stream_without_a_daemon",
+  "owner_trust_tests::owner_trust_lifecycle_socket_list_returns_list_without_journal_writes",
   "owner_trust_tests::owner_trust_qualifies_a_same_uid_owner_caller",
   "owner_trust_tests::owner_trust_qualifies_configured_adapters_from_their_pins",
   "owner_trust_tests::owner_trust_refuses_a_program_whose_bytes_do_not_match_its_pin",

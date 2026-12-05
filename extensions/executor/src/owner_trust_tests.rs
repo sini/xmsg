@@ -1029,3 +1029,37 @@ fn a_pre_launch_failure_detail_is_capped_on_a_character_boundary() {
     assert_eq!(detail.len(), 255);
     assert_eq!(detail, format!("a{}", "\u{e9}".repeat(127)));
 }
+
+#[test]
+fn owner_trust_lifecycle_socket_list_returns_list_without_journal_writes() {
+    use std::io::{BufRead, Write};
+    let f = base();
+    let service = service(&configuration(&f, true));
+    let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let poll_bytes = br#"{"request":{"version":1,"request_id":"mc-poll-1","target":null,"verb":"list","args":{"max_sessions":64},"deadline":null}}
+"#;
+    theirs.write_all(poll_bytes).unwrap();
+    service.handle_lifecycle_connection(ours).unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(theirs)
+        .read_line(&mut line)
+        .unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["status"], "ok", "{reply}");
+    assert_eq!(
+        reply["result"]["receipt"]["authorization"]["state"], "allowed",
+        "{reply}"
+    );
+    assert!(reply["result"]["list"].is_object(), "{reply}");
+    let journal = service.journal.lock().unwrap();
+    let requests: i64 = journal
+        .db
+        .query_row("SELECT COUNT(*) FROM requests", [], |r| r.get(0))
+        .unwrap();
+    let audit: i64 = journal
+        .db
+        .query_row("SELECT COUNT(*) FROM audit", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(requests, 0, "list poll must not write requests rows");
+    assert_eq!(audit, 0, "list poll must not write audit rows");
+}
