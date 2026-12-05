@@ -1530,7 +1530,354 @@ let
       ;
   };
 
-  allChecks = libChecks ++ goldenChecks ++ faults ++ routeChecks ++ noBypassChecks ++ u2Checks;
+  serviceAndLeafObserveFleet = {
+    trustDomain = "example.org";
+    ca = "/etc/xmsg/ca/root.crt";
+    nodes = {
+      "sini.cortex" = {
+        address = "cortex.example.net:7788";
+      };
+      "matrix-xmsg.bitstream" = {
+        address = "bitstream.example.net:7788";
+        owner = "sini";
+      };
+      "xmsg-gateway.leaves" = {
+        kind = "leaf";
+        owner = "sini";
+      };
+      "genie-guard.leaves" = {
+        kind = "leaf";
+        owner = "sini";
+      };
+      "sini.collector" = {
+        kind = "collector";
+      };
+      "other.node" = {
+        address = "other.example.net:7788";
+      };
+    };
+    grants = {
+      "sini.cortex"."xmsg-gateway.leaves" = {
+        mailbox = true;
+        allow = [
+          "send"
+          "reply"
+          "list"
+        ];
+      };
+      "sini.cortex"."genie-guard.leaves" = {
+        mailbox = true;
+        allow = [
+          "send"
+          "reply"
+          "list"
+        ];
+      };
+      "xmsg-gateway.leaves"."sini.cortex" = {
+        allow = [
+          "send"
+          "reply"
+          "list"
+        ];
+      };
+      "genie-guard.leaves"."sini.cortex" = {
+        allow = [
+          "send"
+          "reply"
+          "list"
+        ];
+      };
+      "matrix-xmsg.bitstream"."sini.collector" = {
+        allow = [ "observe" ];
+      };
+      "xmsg-gateway.leaves"."sini.collector" = {
+        allow = [ "observe" ];
+      };
+      "genie-guard.leaves"."sini.collector" = {
+        allow = [ "observe" ];
+        observeLabels = true;
+      };
+    };
+    relays = {
+      "xmsg-gateway.leaves" = {
+        via = "sini.cortex";
+        to = [ ];
+      };
+      "genie-guard.leaves" = {
+        via = "sini.cortex";
+        to = [ ];
+      };
+    };
+  };
+
+  serviceAndLeafObserveChecks = [
+    {
+      name = "F5 owner-of-service and leaf observe grants pass fleet.check";
+      ok = fleet.check serviceAndLeafObserveFleet == [ ];
+    }
+    (expectFault "F5 foreign-owner service node refused"
+      "F5: grant 'other-svc.bitstream' -> collector 'sini.collector' must be from a node of 'sini'"
+      (
+        serviceAndLeafObserveFleet
+        // {
+          nodes = serviceAndLeafObserveFleet.nodes // {
+            "other-svc.bitstream" = {
+              address = "other-svc.example.net:7788";
+              owner = "other";
+            };
+          };
+          grants = serviceAndLeafObserveFleet.grants // {
+            "other-svc.bitstream"."sini.collector".allow = [ "observe" ];
+          };
+        }
+      )
+    )
+    (expectFault "F5 unowned service node refused"
+      "F5: grant 'matrix-xmsg.bitstream' -> collector 'sini.collector' must be from a node of 'sini'"
+      (
+        serviceAndLeafObserveFleet
+        // {
+          nodes = serviceAndLeafObserveFleet.nodes // {
+            "matrix-xmsg.bitstream" = {
+              address = "bitstream.example.net:7788";
+            };
+          };
+        }
+      )
+    )
+    (expectFault "F5 foreign-owner leaf refused"
+      "F5: grant 'xmsg-gateway.leaves' -> collector 'sini.collector' must be from a node of 'sini'"
+      (
+        serviceAndLeafObserveFleet
+        // {
+          nodes = serviceAndLeafObserveFleet.nodes // {
+            "xmsg-gateway.leaves" = {
+              kind = "leaf";
+              owner = "other";
+            };
+          };
+        }
+      )
+    )
+    (expectFault "F5 foreign-hub relaying sini-owned leaf refused"
+      "F5: grant 'xmsg-gateway.leaves' -> collector 'sini.collector' is relayed via 'other.node' which is not owned by 'sini'"
+      (
+        serviceAndLeafObserveFleet
+        // {
+          grants = serviceAndLeafObserveFleet.grants // {
+            "other.node"."xmsg-gateway.leaves" = {
+              mailbox = true;
+              allow = [
+                "send"
+                "reply"
+                "list"
+              ];
+            };
+            "xmsg-gateway.leaves" = {
+              "other.node".allow = [
+                "send"
+                "reply"
+                "list"
+              ];
+              "sini.collector".allow = [ "observe" ];
+            };
+          };
+          relays = serviceAndLeafObserveFleet.relays // {
+            "xmsg-gateway.leaves" = {
+              via = "other.node";
+              to = [ ];
+            };
+          };
+        }
+      )
+    )
+    (expectFault "F5 alice-owned hub relaying unowned leaf refused"
+      "F5: grant 'alice-leaf.leaves' -> collector 'sini.collector' must be from a node of 'sini'"
+      (
+        serviceAndLeafObserveFleet
+        // {
+          nodes = serviceAndLeafObserveFleet.nodes // {
+            "alice.hub".address = "alice.example.net:7788";
+            "alice-leaf.leaves".kind = "leaf";
+          };
+          grants = serviceAndLeafObserveFleet.grants // {
+            "alice.hub"."alice-leaf.leaves" = {
+              mailbox = true;
+              allow = [
+                "send"
+                "reply"
+                "list"
+              ];
+            };
+            "alice-leaf.leaves" = {
+              "alice.hub".allow = [
+                "send"
+                "reply"
+                "list"
+              ];
+              "sini.collector".allow = [ "observe" ];
+            };
+          };
+          relays = serviceAndLeafObserveFleet.relays // {
+            "alice-leaf.leaves" = {
+              via = "alice.hub";
+              to = [ ];
+            };
+          };
+        }
+      )
+    )
+    {
+      name = "F5 unowned leaf behind same-owner hub accepted";
+      ok =
+        fleet.check (
+          serviceAndLeafObserveFleet
+          // {
+            nodes = serviceAndLeafObserveFleet.nodes // {
+              "unowned-leaf.leaves".kind = "leaf";
+            };
+            grants = serviceAndLeafObserveFleet.grants // {
+              "sini.cortex" = serviceAndLeafObserveFleet.grants."sini.cortex" // {
+                "unowned-leaf.leaves" = {
+                  mailbox = true;
+                  allow = [
+                    "send"
+                    "reply"
+                    "list"
+                  ];
+                };
+              };
+              "unowned-leaf.leaves" = {
+                "sini.cortex".allow = [
+                  "send"
+                  "reply"
+                  "list"
+                ];
+                "sini.collector".allow = [ "observe" ];
+              };
+            };
+            relays = serviceAndLeafObserveFleet.relays // {
+              "unowned-leaf.leaves" = {
+                via = "sini.cortex";
+                to = [ ];
+              };
+            };
+          }
+        ) == [ ];
+    }
+    {
+      name = "leaf observe grant derives hub reverse_observe";
+      ok =
+        fleet.reverseObserveFor {
+          fleet = serviceAndLeafObserveFleet;
+          self = "sini.cortex";
+        } == {
+          hub_enabled = true;
+          routes = [
+            {
+              hub = "spiffe://example.org/host/cortex/user/sini";
+              leaf = "spiffe://example.org/ns/leaves/sa/genie-guard";
+              collector = "spiffe://example.org/host/collector/user/sini";
+            }
+            {
+              hub = "spiffe://example.org/host/cortex/user/sini";
+              leaf = "spiffe://example.org/ns/leaves/sa/xmsg-gateway";
+              collector = "spiffe://example.org/host/collector/user/sini";
+            }
+          ];
+        };
+    }
+    {
+      name = "leaf observe grant derives leaf reverse_observe";
+      ok =
+        fleet.reverseObserveFor {
+          fleet = serviceAndLeafObserveFleet;
+          self = "xmsg-gateway.leaves";
+        } == {
+          leaf_enabled = true;
+          routes = [
+            {
+              hub = "spiffe://example.org/host/cortex/user/sini";
+              leaf = "spiffe://example.org/ns/leaves/sa/xmsg-gateway";
+              collector = "spiffe://example.org/host/collector/user/sini";
+            }
+          ];
+        };
+    }
+    {
+      name = "leaf observe grant derives collector peer entry on hub";
+      ok =
+        let
+          hubPeers = fleet.peersRenderedFor {
+            fleet = serviceAndLeafObserveFleet;
+            self = "sini.cortex";
+          };
+        in
+        builtins.hasAttr "sini.collector" hubPeers
+        && hubPeers."sini.collector".allow == [ "observe" ]
+        && (hubPeers."sini.collector".observe_labels or false) == true;
+    }
+    {
+      name = "leaf observe grant derives wrapped peersJsonFor on hub";
+      ok =
+        let
+          hubWrapped = builtins.fromJSON (
+            fleet.peersJsonFor {
+              fleet = serviceAndLeafObserveFleet;
+              self = "sini.cortex";
+            }
+          );
+        in
+        builtins.hasAttr "peers" hubWrapped
+        && builtins.hasAttr "reverse_observe" hubWrapped
+        && hubWrapped.reverse_observe.hub_enabled == true
+        && builtins.length hubWrapped.reverse_observe.routes == 2;
+    }
+    {
+      name = "leaf and service observe grants derive collectorSourcesFor";
+      ok =
+        fleet.collectorSourcesFor {
+          fleet = serviceAndLeafObserveFleet;
+          self = "sini.collector";
+        } == [
+          {
+            node = "genie-guard.leaves";
+            outbound_only = true;
+            relay = {
+              hub = "spiffe://example.org/host/cortex/user/sini";
+              leaf = "spiffe://example.org/ns/leaves/sa/genie-guard";
+              address = "cortex.example.net:7788";
+              ca = "/etc/xmsg/ca/root.crt";
+            };
+          }
+          {
+            node = "matrix-xmsg.bitstream";
+            address = "bitstream.example.net:7788";
+            identity = "spiffe://example.org/host/bitstream/user/matrix-xmsg";
+            ca = "/etc/xmsg/ca/root.crt";
+          }
+          {
+            node = "xmsg-gateway.leaves";
+            outbound_only = true;
+            relay = {
+              hub = "spiffe://example.org/host/cortex/user/sini";
+              leaf = "spiffe://example.org/ns/leaves/sa/xmsg-gateway";
+              address = "cortex.example.net:7788";
+              ca = "/etc/xmsg/ca/root.crt";
+            };
+          }
+        ];
+    }
+  ];
+
+  allChecks =
+    libChecks
+    ++ goldenChecks
+    ++ faults
+    ++ routeChecks
+    ++ noBypassChecks
+    ++ u2Checks
+    ++ serviceAndLeafObserveChecks;
   failures = lib.filter (c: !c.ok) allChecks;
 in
 if failures == [ ] then

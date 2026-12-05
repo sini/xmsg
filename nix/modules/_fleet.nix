@@ -34,6 +34,13 @@ let
 
   userOf = name: builtins.head (lib.splitString "." name);
 
+  ownerOf =
+    fleet: name:
+    let
+      n = fleet.nodes.${name};
+    in
+    if n.owner != null then n.owner else userOf name;
+
   defaultIdentityFor =
     fleet: name: n:
     let
@@ -155,6 +162,10 @@ let
       acceptRelayed = mkOption {
         type = types.listOf types.str;
         default = [ ];
+      };
+      owner = mkOption {
+        type = types.nullOr types.str;
+        default = null;
       };
     };
   };
@@ -452,8 +463,16 @@ let
               ) "F4a: node '${name}' has invalid address '${toString n.address}'"
             else if n.kind == "leaf" then
               let
+                isLeafObserveCollector =
+                  p:
+                  isDeclared p
+                  && nodes.${p}.kind == "collector"
+                  && builtins.hasAttr name fleet.relays
+                  && (fleet.grants.${name}.${p}.allow or [ ]) == [ "observe" ];
                 partners = lib.unique (
-                  (if builtins.hasAttr name fleet.grants then builtins.attrNames fleet.grants.${name} else [ ])
+                  (lib.filter (p: !(isLeafObserveCollector p)) (
+                    if builtins.hasAttr name fleet.grants then builtins.attrNames fleet.grants.${name} else [ ]
+                  ))
                   ++ lib.filter (g: builtins.hasAttr name (fleet.grants.${g} or { })) (
                     builtins.attrNames fleet.grants
                   )
@@ -515,6 +534,23 @@ let
                 let
                   eIsCollector = isDeclared e && nodes.${e}.kind == "collector";
                   gIsNode = isDeclared g && nodes.${g}.kind == "node";
+                  gIsLeaf = isDeclared g && nodes.${g}.kind == "leaf";
+                  relayHub =
+                    if gIsLeaf && builtins.hasAttr g fleet.relays && isDeclared fleet.relays.${g}.via then
+                      fleet.relays.${g}.via
+                    else
+                      null;
+                  hubOwner = if relayHub != null then ownerOf fleet relayHub else null;
+                  grantorOwner =
+                    if !isDeclared g then
+                      null
+                    else if nodes.${g}.owner != null then
+                      nodes.${g}.owner
+                    else if gIsLeaf then
+                      hubOwner
+                    else
+                      userOf g;
+                  collectorOwner = if eIsCollector then ownerOf fleet e else userOf e;
                   extraOps = lib.filter (op: op != "observe") gr.allow;
                   badRights =
                     if gr.allow == [ ] then
@@ -526,8 +562,11 @@ let
                 in
                 if eIsCollector then
                   lib.optional (
-                    !gIsNode || userOf g != userOf e
-                  ) "F5: grant '${g}' -> collector '${e}' must be from a node of '${userOf e}'"
+                    (!gIsNode && !gIsLeaf) || grantorOwner != collectorOwner
+                  ) "F5: grant '${g}' -> collector '${e}' must be from a node of '${collectorOwner}'"
+                  ++
+                    lib.optional (gIsLeaf && hubOwner != null && hubOwner != collectorOwner)
+                      "F5: grant '${g}' -> collector '${e}' is relayed via '${relayHub}' which is not owned by '${collectorOwner}'"
                   ++
                     lib.optional (!(builtins.elem "observe" gr.allow) || extraOps != [ ])
                       "F5: grant '${g}' -> collector '${e}' must have allow = [ \"observe\" ] (offending rights: ${badRights})"
@@ -880,17 +919,41 @@ let
           # G(self, nName) is what nName may do at self; G(nName, self) is what self may do at nName.
           gIn = effectiveGrant f self nName;
           gOut = effectiveGrant f nName self;
+          relayedLeafGrants =
+            if viewer.kind == "node" && n.kind == "collector" then
+              lib.filter (g: g != null) (
+                map (l: if (f.relays.${l}.via or null) == self then effectiveGrant f l nName else null) (
+                  builtins.attrNames f.relays
+                )
+              )
+            else
+              [ ];
+          hasRelayedObserve = relayedLeafGrants != [ ];
           isDefaultRoute = viewer.kind == "leaf" && (f.relays.${self}.via or null) == nName;
           ownRoute = f.routes.${nName} or { members = [ ]; };
         in
-        if gIn == null && gOut == null then
+        if gIn == null && gOut == null && !hasRelayedObserve then
           null
         else
           let
-            allow = if gIn != null then gIn.allow else [ ];
-            targets = if gIn != null then gIn.targets else [ ];
+            allow =
+              if gIn != null then
+                gIn.allow
+              else if hasRelayedObserve then
+                [ "observe" ]
+              else
+                [ ];
+            targets =
+              if gIn != null then
+                gIn.targets
+              else if hasRelayedObserve then
+                null
+              else
+                [ ];
             principals = if gIn != null then gIn.principals else [ ];
-            observeLabels = if gIn != null then gIn.observeLabels else false;
+            observeLabels =
+              (if gIn != null then gIn.observeLabels else false)
+              || lib.any (g: g.observeLabels) relayedLeafGrants;
           in
           {
             address = addressFor viewer nName n;
@@ -924,7 +987,75 @@ let
 
   peersRenderedFor = args: lib.mapAttrs xmsgLib.renderPeer (peersFor args);
 
-  peersJsonFor = args: builtins.toJSON (peersRenderedFor args);
+  reverseObserveFor =
+    {
+      fleet,
+      self,
+    }:
+    let
+      f = assertFleet fleet;
+      viewer = f.nodes.${self};
+      collectors = lib.sort builtins.lessThan (
+        lib.filter (c: f.nodes.${c}.kind == "collector") (builtins.attrNames f.nodes)
+      );
+      relayedLeaves = lib.sort builtins.lessThan (builtins.attrNames f.relays);
+      routesForLeaf =
+        l:
+        map
+          (c: {
+            hub = identityOf f f.relays.${l}.via;
+            leaf = identityOf f l;
+            collector = identityOf f c;
+          })
+          (
+            lib.filter (
+              c:
+              let
+                g = effectiveGrant f l c;
+              in
+              g != null && builtins.elem "observe" g.allow
+            ) collectors
+          );
+    in
+    if viewer.kind == "node" then
+      let
+        hubLeaves = lib.filter (l: f.relays.${l}.via == self) relayedLeaves;
+        routes = lib.concatMap routesForLeaf hubLeaves;
+      in
+      if routes == [ ] then
+        null
+      else
+        {
+          hub_enabled = true;
+          inherit routes;
+        }
+    else if viewer.kind == "leaf" && builtins.hasAttr self f.relays then
+      let
+        routes = routesForLeaf self;
+      in
+      if routes == [ ] then
+        null
+      else
+        {
+          leaf_enabled = true;
+          inherit routes;
+        }
+    else
+      null;
+
+  peersJsonFor =
+    args:
+    let
+      rendered = peersRenderedFor args;
+      rev = reverseObserveFor args;
+    in
+    if rev == null then
+      builtins.toJSON rendered
+    else
+      builtins.toJSON {
+        peers = rendered;
+        reverse_observe = rev;
+      };
 
   collectorSourcesFor =
     {
@@ -947,12 +1078,33 @@ let
     if viewer.kind != "collector" then
       builtins.throw "collectorSourcesFor: '${self}' is not a collector"
     else
-      map (nName: {
-        node = nName;
-        address = addressFor viewer nName f.nodes.${nName};
-        identity = identityOf f nName;
-        ca = viewerCa;
-      }) sources;
+      map (
+        nName:
+        let
+          n = f.nodes.${nName};
+        in
+        if n.kind == "leaf" then
+          let
+            hubName = f.relays.${nName}.via;
+          in
+          {
+            node = nName;
+            outbound_only = true;
+            relay = {
+              hub = identityOf f hubName;
+              leaf = identityOf f nName;
+              address = addressFor viewer hubName f.nodes.${hubName};
+              ca = viewerCa;
+            };
+          }
+        else
+          {
+            node = nName;
+            address = addressFor viewer nName n;
+            identity = identityOf f nName;
+            ca = viewerCa;
+          }
+      ) sources;
 
   reachableFor =
     {
@@ -1243,6 +1395,23 @@ let
         ) strippedMembers
       );
 
+      # R1: reverse_observe matches fleet-derived reverse_observe when derivedRev != null.
+      derivedRev = reverseObserveFor {
+        fleet = value;
+        inherit self;
+      };
+      revFailures =
+        if derivedRev == null then
+          [ ]
+        else if !isWrapped || !(builtins.hasAttr "reverse_observe" file) then
+          [
+            "checkFinal R1: fleet derives reverse_observe for '${self}', so peers file must be wrapped with 'reverse_observe'."
+          ]
+        else if file.reverse_observe != derivedRev then
+          [ "checkFinal R1: 'reverse_observe' differs from fleet-derived reverse_observe." ]
+        else
+          [ ];
+
       allMessages =
         sTopFailures
         ++ sMemberFailures
@@ -1254,7 +1423,8 @@ let
         ++ v4Failures
         ++ v6Failures
         ++ v7Failures
-        ++ v8Failures;
+        ++ v8Failures
+        ++ revFailures;
     in
     (map (message: {
       assertion = false;
@@ -1270,6 +1440,7 @@ in
     peersFor
     peersRenderedFor
     peersJsonFor
+    reverseObserveFor
     collectorSourcesFor
     reachableFor
     ;

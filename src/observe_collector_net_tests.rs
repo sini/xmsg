@@ -1309,3 +1309,66 @@ async fn direct_400_and_501_remain_unavailable() {
         "direct status controls did not each reach exporter once"
     );
 }
+
+#[tokio::test]
+async fn ca_relay_source_yields_leaf_descriptor() {
+    use crate::observe_collector_store::{NodePolicy, RelayOrigin, Store};
+    let fixture = CaFixture::new(&[SERVER_IDENTITY], "valid").await;
+    let leaf_node = "xmsg-gateway.leaves";
+    let leaf_identity = "spiffe://example.org/ns/leaves/sa/xmsg-gateway";
+    let mut config = fixture.net.config.clone();
+    config["sources"] = json!([{
+        "node": leaf_node,
+        "outbound_only": true,
+        "relay": {
+            "hub": SERVER_IDENTITY,
+            "leaf": leaf_identity,
+            "address": fixture.net.config["sources"][0]["address"],
+            "ca": fixture.ca_file
+        }
+    }]);
+    std::fs::write(&fixture.net.config_file, config.to_string()).unwrap();
+    let loaded = Config::load(&fixture.net.config_file).unwrap();
+    let client = Client::new(&loaded).unwrap();
+    assert_eq!(client.sources.len(), 1);
+    assert_eq!(client.sources[0].node, leaf_node);
+    assert!(client.sources[0].supported);
+    assert_eq!(
+        client.sources[0].relay,
+        Some(RelayOrigin {
+            hub: SERVER_IDENTITY.to_string(),
+            leaf: leaf_identity.to_string(),
+        })
+    );
+
+    let snapshot = json!({
+        "v": 2,
+        "node": leaf_node,
+        "scope": "a".repeat(64),
+        "observed_at": 1000,
+        "endpoints": [],
+        "truncated": false,
+        "available": "available",
+        "activity": { "status": "disabled", "complete": true }
+    });
+    fixture
+        .net
+        .set_response("200 OK", "", &serde_json::to_vec(&snapshot).unwrap());
+    let store = Store::open(
+        &fixture.net._directory.path().join("ca-relay-state"),
+        vec![NodePolicy {
+            node: leaf_node.into(),
+            relay: client.sources[0].relay.clone(),
+            labels: false,
+            supported: true,
+        }],
+        Arc::new(|| 1000),
+    )
+    .unwrap();
+    let fetched = client.snapshot(0).await.unwrap();
+    assert_eq!(fetched.node, leaf_node);
+    store.ingest_snapshot(leaf_node, fetched).unwrap();
+    let view = store.view(Some(leaf_node), 200).unwrap().pop().unwrap();
+    assert_eq!(view.node, leaf_node);
+    assert_eq!(view.origin_hub.as_deref(), Some(SERVER_IDENTITY));
+}

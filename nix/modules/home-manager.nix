@@ -20,7 +20,7 @@ let
     ;
   inherit (import ./_lib.nix { inherit lib; })
     peerType
-    mkPeersFile
+    mkPeersFileWithReverseObserve
     peerAssertions
     renderPeer
     ;
@@ -433,7 +433,16 @@ let
       fi
     '';
 
-  peersFile = mkPeersFile pkgs fed.peers;
+  fleetReverseObserve =
+    if fed.fleet == null then
+      null
+    else
+      fleetLib.reverseObserveFor {
+        fleet = fed.fleet.value;
+        self = fed.fleet.self;
+      };
+
+  peersFile = mkPeersFileWithReverseObserve pkgs fed.peers fleetReverseObserve;
 
   execServices = lib.filterAttrs (_: s: s.enable) srv.execServices;
   execArgs =
@@ -961,7 +970,17 @@ in
             ++ fleetLib.checkFinal {
               value = fed.fleet.value;
               self = fed.fleet.self;
-              file = lib.mapAttrs renderPeer fed.peers;
+              file =
+                let
+                  rendered = lib.mapAttrs renderPeer fed.peers;
+                in
+                if fleetReverseObserve == null then
+                  rendered
+                else
+                  {
+                    peers = rendered;
+                    reverse_observe = fleetReverseObserve;
+                  };
               hostOwned = fed.fleet.hostOwned;
             }
             ++ lib.optional isNode (
