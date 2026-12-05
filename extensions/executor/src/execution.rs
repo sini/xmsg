@@ -251,7 +251,7 @@ pub(crate) fn journal_reports(
             "verify task outcome and artifacts",
         ),
         "failed" => (
-            SessionState::Unknown,
+            SessionState::Failed,
             Outcome::Failed,
             "journal records a terminal pre-launch failure",
             "resolve configuration before a deliberately new request",
