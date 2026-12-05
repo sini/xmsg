@@ -228,13 +228,16 @@ retaining quota until owned absence is proved. It never replays an uncertain
 submission or launches an implicit replacement.
 
 A known failure before any execution row/spawn intent becomes a durable typed
-`pre_launch_failure` with `failed` / `not_attempted`, audit and result. Its
+`pre_launch_failure` with `failed` / `not_attempted`, audit and result, and the
+session's status reads state `failed`. Its
 `detail`, when recorded, is the failure's fixed reason text, at most 256 bytes and
 never file contents: for example `workspace dirty: 1 uncommitted changes`,
 `base revision not found in the repository`, or `repository identity, HEAD or
 worktree inventory changed`. The `code` stays `invalid_configuration` for a
 workspace or runtime-configuration refusal and `attestation_unavailable` for a
-supervisor refusal. It is
+supervisor refusal. A workspace that cannot be prepared after the launch was
+reserved (for example an approved root git cannot write to) is a workspace
+refusal too. It is
 excluded from broker selection and direct launch leases, so later work can
 proceed without automatically retrying it. Post-spawn uncertainty remains
 `unknown` and consumes its slot; a saved PID is not proof of ownership or death.
@@ -611,6 +614,7 @@ unreadable stored report is left out of status rather than failing it.
 | Running, registration refused | `working` (or the turn's state) | `false` | `null`, with `registration` |
 | Stopped | `stopped` | `false` | the recorded address |
 | Gracefully closed | `closed` | `false` | the recorded address |
+| Launch failed before any process ran | `failed` (the reply carries `pre_launch_failure`) | `false` | `null` |
 
 ### Lane replacement
 

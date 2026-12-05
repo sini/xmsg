@@ -860,6 +860,8 @@ pub enum SessionState {
     NeedsHuman,
     Stopped,
     Closed,
+    /// The launch failed before any process ran; `pre_launch_failure` names why.
+    Failed,
     Unknown,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

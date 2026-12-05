@@ -457,6 +457,7 @@ pub(crate) enum SessionState {
     Unknown,
     Stopped,
     Closed,
+    Failed,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1074,6 +1075,16 @@ mod tests {
         assert!(
             reply.is_ok_and(|reply| reply.list.unwrap().sessions.len() == 1),
             "a session's refused registration made the whole list unreadable"
+        );
+        let mut failed: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let session = &mut failed["list"]["sessions"][0];
+        session["status"]["state"] = serde_json::json!("failed");
+        session["pre_launch_failure"] = serde_json::json!({"state":"failed","admission_id":1,"code":"invalid_configuration","submission":"not_attempted","detail":"workspace refused execution: Git operation failed or exceeded its bound"});
+        let reply: ControlReply = serde_json::from_value(failed)
+            .expect("a launch that failed before any process ran made the list unreadable");
+        assert_eq!(
+            reply.list.unwrap().sessions[0].status.state,
+            SessionState::Failed
         );
 
         let dir = tempfile::tempdir().unwrap();
