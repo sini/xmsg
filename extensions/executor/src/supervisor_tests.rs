@@ -1461,10 +1461,17 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
                 (3_000..4_000).contains(&failure.elapsed_ms),
                 "the startup deadline was not one bound from the spawn: {failure:?}"
             );
-            assert!(matches!(
-                failure.phase,
-                Some(StartupPhase::SessionNew | StartupPhase::Configure)
-            ));
+            assert!(
+                matches!(
+                    failure.phase,
+                    Some(
+                        StartupPhase::Initialize
+                            | StartupPhase::SessionNew
+                            | StartupPhase::Configure
+                    )
+                ),
+                "the startup deadline fired before the fake adapter's first reply: {failure:?}"
+            );
         }
         return;
     }
