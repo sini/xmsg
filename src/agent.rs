@@ -1501,6 +1501,38 @@ pub async fn handle_agent_frame(
                 Err(e) => Err(e),
             }
         }
+        AgentFrame::SendService {
+            to,
+            text,
+            idempotency_key,
+            ..
+        } => {
+            let caller = match caller_trace {
+                Ok(CallerTrace::Session(caller) | CallerTrace::SessionWithReg(caller, _)) => caller,
+                Ok(_) => {
+                    return Err(AppError::NotRecipient(
+                        "send_service requires an attested session".into(),
+                    ))
+                }
+                Err(error) => return Err(error),
+            };
+            surface::send_service(
+                state,
+                &surface::Sender::Session(caller),
+                &to,
+                &text,
+                idempotency_key.as_deref(),
+            )
+            .await
+            .map(|r| {
+                serde_json::json!({
+                    "status": "ok",
+                    "message_id": r.message_id,
+                    "address": r.address,
+                    "outcome": r.outcome,
+                })
+            })
+        }
         AgentFrame::Reply {
             message_id,
             text,
