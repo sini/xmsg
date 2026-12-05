@@ -40,6 +40,12 @@ pub(super) fn grants(record: &Record) -> &[Scope] {
         Grants::Owner => &[Scope::Fleet],
         Grants::Machine { scope, .. } => scope,
         Grants::Delegated { grant } => grant.read_scope.as_deref().unwrap_or_default(),
+        Grants::Granted {
+            preset: super::authority::GrantPreset::Operator,
+            scope,
+            ..
+        } => scope,
+        Grants::Granted { .. } => &[],
     }
 }
 
@@ -113,6 +119,9 @@ async fn snapshot_response(
         .snapshot(&projection)
         .map_err(|_| Refusal::UNAVAILABLE)?
         .ok_or(Refusal::NOT_FOUND)?;
+    issuer
+        .authority
+        .audit_grant_use(&record, "grant_snapshot", Some(&scope))?;
     let key = partition(&scope, &record)?;
     let cursor = hub
         .cursor(snapshot.watermark, &key)

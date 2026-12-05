@@ -8,16 +8,26 @@ use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest, M
 type ClientSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn connect(fixture: &Fixture, cookie: &str) -> Result<ClientSocket, Error> {
+    connect_with_credential(fixture, header::COOKIE, cookie).await
+}
+
+async fn connect_with_credential(
+    fixture: &Fixture,
+    header: header::HeaderName,
+    credential: &str,
+) -> Result<ClientSocket, Error> {
     let mut url = reqwest::Url::parse(&fixture.url).unwrap();
     url.set_scheme("ws").unwrap();
     url.set_path(PATH);
     let mut request = url.as_str().into_client_request().unwrap();
     request
         .headers_mut()
-        .insert(header::COOKIE, cookie.parse().unwrap());
-    request
-        .headers_mut()
-        .insert(header::ORIGIN, "https://collector.example".parse().unwrap());
+        .insert(header.clone(), credential.parse().unwrap());
+    if header == header::COOKIE {
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, "https://collector.example".parse().unwrap());
+    }
     request
         .headers_mut()
         .insert(header::SEC_WEBSOCKET_PROTOCOL, PROTOCOL.parse().unwrap());
@@ -336,4 +346,156 @@ async fn vr4_viewer_shrink_and_removal_close_transport_and_refuse_old_replay() {
         assert_eq!(gap["reason"], "cursor_invalid");
         snapshot_cursor(&mut socket).await;
     }
+}
+
+#[tokio::test]
+async fn g8_added_narrowing_grant_closes_operator_and_preserves_owner_replay() {
+    let oidc = Oidc::new_at(crate::storage::now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let broad = json!({"name":"operators","match":{"group":"operators"},"preset":"operator",
+        "scope":[{"kind":"fleet"}],"expires_at":"never"});
+    let config = serde_json::from_value(json!({
+        "public_origin":"https://collector.example",
+        "issuer":oidc.issuer(),
+        "client_id":"web-client",
+        "redirect_uri":"https://collector.example/login/callback",
+        "allowlist":["alice@example.org"],
+        "native_client_id":"tui-client",
+        "grants":[broad.clone()]
+    }))
+    .unwrap();
+    let (issuer, _) =
+        tests::exact_command_transport_fixture_with_config(&oidc, &directory, config).await;
+    let owner = issuer
+        .authority
+        .login("alice@example.org", &oidc.issuer(), "owner", None)
+        .unwrap();
+    let operator_claims = VerifiedClaims {
+        provider: oidc.issuer(),
+        iss: oidc.issuer(),
+        sub: "operator".into(),
+        email: Some("operator@example.test".into()),
+        email_verified: true,
+        hd: None,
+        groups: vec![],
+        preferred_username: None,
+    };
+    let operator = issuer
+        .authority
+        .login_with_grants(
+            &operator_claims,
+            &oidc.issuer(),
+            None,
+            Some("groups"),
+            &["operators".into()],
+            None,
+        )
+        .unwrap();
+    let native = issuer
+        .authority
+        .issue_native(&operator.record.record_id)
+        .unwrap();
+    let native_bearer = format!("Bearer {}", native.handle);
+    let owner_cookie = format!("{SESSION_COOKIE}={}", owner.handle);
+    let operator_cookie = format!("{SESSION_COOKIE}={}", operator.handle);
+    let fixture = Fixture::command_fixture(issuer.clone()).await;
+    let mut owner_socket = connect(&fixture, &owner_cookie).await.unwrap();
+    hello(&mut owner_socket).await;
+    assert_eq!(subscribe(&mut owner_socket, None).await["mode"], "snapshot");
+    let owner_cursor = snapshot_cursor(&mut owner_socket).await;
+    let mut operator_socket = connect(&fixture, &operator_cookie).await.unwrap();
+    hello(&mut operator_socket).await;
+    assert_eq!(
+        subscribe(&mut operator_socket, None).await["mode"],
+        "snapshot"
+    );
+    let operator_cursor = snapshot_cursor(&mut operator_socket).await;
+
+    let mut native_socket =
+        connect_with_credential(&fixture, header::AUTHORIZATION, &native_bearer)
+            .await
+            .unwrap();
+    hello(&mut native_socket).await;
+    assert_eq!(
+        subscribe(&mut native_socket, None).await["mode"],
+        "snapshot"
+    );
+    snapshot_cursor(&mut native_socket).await;
+
+    let grants = authority::GrantPolicy::new(
+        serde_json::from_value(json!([broad, {
+            "name":"narrow","match":{"email":"operator@example.test"},"preset":"viewer",
+            "scope":[{"kind":"node","node":"fixture.node"}],"expires_at":"never"
+        }]))
+        .unwrap(),
+        "groups".into(),
+        &["fixture.node".into()],
+    )
+    .unwrap();
+    issuer
+        .authority
+        .apply_login_policy(authority::ViewerPolicy::default(), Some(grants))
+        .unwrap();
+    async fn policy_close(socket: &mut ClientSocket) -> u16 {
+        loop {
+            match socket.next().await.unwrap().unwrap() {
+                Message::Close(Some(close)) => return u16::from(close.code),
+                Message::Text(frame) => {
+                    let frame: Value = serde_json::from_str(&frame).unwrap();
+                    assert_ne!(frame["type"], "event");
+                }
+                other => panic!("unexpected invalidation frame {other:?}"),
+            }
+        }
+    }
+    let close_codes = tokio::time::timeout(
+        Duration::from_millis(issuer.config.revocation_slo_ms),
+        async {
+            tokio::join!(
+                policy_close(&mut operator_socket),
+                policy_close(&mut native_socket)
+            )
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(close_codes, (4403, 4403));
+    assert!(matches!(
+        connect_with_credential(&fixture, header::AUTHORIZATION, &native_bearer).await,
+        Err(Error::Http(response)) if response.status() == StatusCode::UNAUTHORIZED
+    ));
+    assert!(
+        matches!(connect(&fixture, &operator_cookie).await, Err(Error::Http(response))
+        if response.status() == StatusCode::UNAUTHORIZED)
+    );
+    send_json(
+        &mut owner_socket,
+        json!({"v":1,"id":6,"type":"unsubscribe","sub":"fleet"}),
+    )
+    .await;
+    assert_eq!(receive(&mut owner_socket).await["type"], "unsubscribed");
+    assert_eq!(
+        subscribe(&mut owner_socket, Some(&owner_cursor)).await["mode"],
+        "resume"
+    );
+
+    let viewer = issuer
+        .authority
+        .login_with_grants(
+            &operator_claims,
+            &oidc.issuer(),
+            None,
+            Some("groups"),
+            &["operators".into()],
+            None,
+        )
+        .unwrap();
+    let viewer_cookie = format!("{SESSION_COOKIE}={}", viewer.handle);
+    let mut viewer_socket = connect(&fixture, &viewer_cookie).await.unwrap();
+    hello(&mut viewer_socket).await;
+    let reply = subscribe(&mut viewer_socket, Some(&operator_cursor)).await;
+    assert_eq!(reply["mode"], "snapshot");
+    let gap = receive(&mut viewer_socket).await;
+    assert_eq!(gap["type"], "gap");
+    assert_eq!(gap["reason"], "cursor_invalid");
 }

@@ -738,6 +738,19 @@ coarse roster and attention metadata. Device review and commands refuse a
 viewer cookie. Viewer sessions have no `commands` or `executor` capability.
 The history request is reserved for a later release.
 
+### General grant presets
+
+| Preset | Observation | Device review | Authority administration |
+| --- | --- | --- | --- |
+| `owner` | Fleet, full detail | Allowed | Owner CLI |
+| `operator` | Scoped, full detail | Allowed | Refused |
+| `viewer` | Scoped, coarse metadata | Refused | Refused |
+
+Native credentials issued from general grants inherit the parent grant and
+expire by the parent deadline. The operator's scope also bounds command targets
+when command effects are enabled. Explicit permission sets and subject selectors
+are planned for a later unit.
+
 ### Issuer defaults
 
 | Setting under `mission_control` | Default |

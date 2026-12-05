@@ -10,8 +10,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
 use super::authority::{
-    Audit, Authority, AuthorityConfig, AuthorityError, Class, DelegatedGrant, Record, Scope,
-    ViewerPolicy,
+    Audit, Authority, AuthorityConfig, AuthorityError, Class, DelegatedGrant, GrantPolicy, Record,
+    Scope, ViewerPolicy,
 };
 
 const SOCKET: &str = "admin.sock";
@@ -47,6 +47,7 @@ enum Action {
         subject: String,
     },
     Audit,
+    #[command(alias = "apply-grant-policy")]
     ApplyViewerPolicy,
 }
 
@@ -213,7 +214,7 @@ fn apply(authority: &Authority, operation: Operation) -> Reply {
     apply_with_viewer_policy(authority, operation, None)
 }
 
-type LoadViewerPolicy = dyn Fn() -> Result<ViewerPolicy, String> + Send + Sync;
+type LoadViewerPolicy = dyn Fn() -> Result<(ViewerPolicy, GrantPolicy), String> + Send + Sync;
 
 fn apply_with_viewer_policy(
     authority: &Authority,
@@ -265,9 +266,9 @@ fn apply_with_viewer_policy(
                 let result = load_viewer_policy
                     .ok_or_else(|| "start the collector with a configuration file".to_owned())
                     .and_then(|load| load())
-                    .and_then(|policy| {
+                    .and_then(|(viewer, grants)| {
                         authority
-                            .apply_viewer_policy(policy)
+                            .apply_login_policy(viewer, Some(grants))
                             .map_err(|error| error.to_string())
                     });
                 return match result {
@@ -512,7 +513,7 @@ mod tests {
             if attempt == 0 {
                 return Err("invalid viewer fixture".into());
             }
-            Ok(ViewerPolicy::default())
+            Ok((ViewerPolicy::default(), GrantPolicy::default()))
         });
         let server = tokio::spawn(serve(listener, authority, Some(load)));
 

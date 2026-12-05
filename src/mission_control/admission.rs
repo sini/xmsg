@@ -38,7 +38,7 @@ impl From<AuthorityError> for Refusal {
         match error {
             AuthorityError::Invalid | AuthorityError::Denied => Self::UNAUTHENTICATED,
             AuthorityError::Forbidden | AuthorityError::RoleConflict => Self::FORBIDDEN,
-            AuthorityError::ViewerPolicy(_) => Self::INVALID,
+            AuthorityError::ViewerPolicy(_) | AuthorityError::GrantPolicy(_) => Self::INVALID,
             AuthorityError::Busy | AuthorityError::Storage => Self::UNAVAILABLE,
         }
     }

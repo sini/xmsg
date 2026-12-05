@@ -66,6 +66,7 @@ pub struct Pending {
     provider: Arc<Keys>,
     metadata: CoreProviderMetadata,
     groups_claim: Option<String>,
+    grants_groups_claim: Option<String>,
 }
 
 impl Pending {
@@ -77,6 +78,8 @@ impl Pending {
 pub struct Login {
     pub claims: VerifiedClaims,
     pub groups_claim: Option<String>,
+    pub grants_groups_claim: Option<String>,
+    pub grants_groups: Vec<String>,
     pub refresh_token: Option<String>,
 }
 
@@ -265,6 +268,14 @@ impl Provider {
     }
 
     pub fn begin(&self, groups_claim: Option<String>) -> Result<Pending, Error> {
+        self.begin_with_grants(groups_claim, None)
+    }
+
+    pub fn begin_with_grants(
+        &self,
+        groups_claim: Option<String>,
+        grants_groups_claim: Option<String>,
+    ) -> Result<Pending, Error> {
         let metadata = self.keys.snapshot()?;
         let client = OidcClient::from_provider_metadata(
             metadata.clone(),
@@ -282,7 +293,7 @@ impl Provider {
             .set_pkce_challenge(challenge)
             .add_scope(Scope::new("email".into()))
             .add_extra_param("response_mode", "query");
-        if groups_claim.is_some() {
+        if groups_claim.is_some() || grants_groups_claim.is_some() {
             request = request.add_scope(Scope::new("groups".into()));
         }
         if self.offline {
@@ -306,6 +317,7 @@ impl Provider {
             provider: Arc::clone(&self.keys),
             metadata,
             groups_claim,
+            grants_groups_claim,
         })
     }
 
@@ -342,15 +354,18 @@ impl Provider {
             verified = signed.verify(&updated, &self.config.signing_algorithms);
         }
         verified.map_err(|_| Error::Signature)?;
-        let claims = self.claims(
+        let (claims, grants_groups) = self.claims(
             signed.payload,
             pending.nonce.secret(),
             now,
             pending.groups_claim.as_deref(),
+            pending.grants_groups_claim.as_deref(),
         )?;
         Ok(Login {
             claims,
             groups_claim: pending.groups_claim,
+            grants_groups_claim: pending.grants_groups_claim,
+            grants_groups,
             refresh_token: response
                 .refresh_token
                 .filter(|value| self.offline && !value.is_empty()),
@@ -438,7 +453,8 @@ impl Provider {
         nonce: &str,
         now: i64,
         groups_claim: Option<&str>,
-    ) -> Result<VerifiedClaims, Error> {
+        grants_groups_claim: Option<&str>,
+    ) -> Result<(VerifiedClaims, Vec<String>), Error> {
         let bytes = URL_SAFE_NO_PAD.decode(payload).map_err(|_| Error::Token)?;
         let claims: Claims = serde_json::from_slice(&bytes).map_err(|_| Error::Token)?;
         if claims.iss != self.config.issuer && !self.config.accepted_iss.contains(&claims.iss) {
@@ -469,23 +485,29 @@ impl Provider {
         let email = claims
             .email
             .filter(|email| claims.email_verified && !email.is_empty());
-        let groups = groups_claim
-            .and_then(|name| claims.extra.get(name))
-            .and_then(|value| Vec::<String>::deserialize(value).ok())
-            .unwrap_or_default();
-        if email.is_none() && groups.is_empty() {
+        let read_groups = |key: Option<&str>| {
+            key.and_then(|name| claims.extra.get(name))
+                .and_then(|value| Vec::<String>::deserialize(value).ok())
+                .unwrap_or_default()
+        };
+        let groups = read_groups(groups_claim);
+        let grants_groups = read_groups(grants_groups_claim);
+        if email.is_none() && groups.is_empty() && grants_groups.is_empty() {
             return Err(Error::Token);
         }
-        Ok(VerifiedClaims {
-            provider: self.config.issuer.clone(),
-            iss: claims.iss,
-            sub: claims.sub,
-            email_verified: email.is_some(),
-            email,
-            hd: None,
-            groups,
-            preferred_username: None,
-        })
+        Ok((
+            VerifiedClaims {
+                provider: self.config.issuer.clone(),
+                iss: claims.iss,
+                sub: claims.sub,
+                email_verified: email.is_some(),
+                email,
+                hd: None,
+                groups,
+                preferred_username: None,
+            },
+            grants_groups,
+        ))
     }
 }
 

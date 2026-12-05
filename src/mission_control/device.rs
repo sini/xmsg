@@ -269,11 +269,19 @@ impl Issuer {
     }
 
     pub(super) async fn device_page(&self, headers: &header::HeaderMap) -> WebResponse {
-        let handle = match self.browser(headers).await {
-            Ok((handle, _)) => handle,
+        let (handle, record) = match self.browser(headers).await {
+            Ok(session) if session.1.grants.allows_device() => session,
+            Ok(_) => return forbidden(),
             Err(StatusCode::FORBIDDEN) => return forbidden(),
             Err(_) => return redirect("/login"),
         };
+        if self
+            .authority
+            .audit_grant_use(&record, "grant_device_page", None)
+            .is_err()
+        {
+            return unavailable();
+        }
         response(StatusCode::OK, "text/html; charset=utf-8", format!(
             "<!doctype html><title>Connect a device</title><h1>Connect a device</h1>\
              <form method=\"post\" action=\"/device\"><label>Device code <input name=\"user_code\" required maxlength=\"8\"></label>\
@@ -287,7 +295,8 @@ impl Issuer {
             return forbidden();
         }
         let (handle, record) = match self.browser(request.headers()).await {
-            Ok(session) => session,
+            Ok(session) if session.1.grants.allows_device() => session,
+            Ok(_) => return forbidden(),
             Err(StatusCode::FORBIDDEN) => return forbidden(),
             Err(_) => return denied(),
         };
@@ -296,6 +305,13 @@ impl Issuer {
         };
         if !self.synchronizer(&handle, &payload.csrf) {
             return forbidden();
+        }
+        if self
+            .authority
+            .audit_grant_use(&record, "grant_device_review", None)
+            .is_err()
+        {
+            return unavailable();
         }
         self.review_device(&record.record_id, payload, now_epoch_secs())
             .unwrap_or_else(|_| unavailable())

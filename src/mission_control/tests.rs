@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use tempfile::TempDir;
 
-fn config(issuer: &str) -> Config {
+pub(super) fn config(issuer: &str) -> Config {
     serde_json::from_value(json!({
         "public_origin": "https://collector.example",
         "issuer": issuer,
@@ -78,7 +78,11 @@ fn runtime_allowlist_uses_private_owned_file_only() {
     assert!(settings.authority_config(vec![]).is_err(), "invalid UTF-8");
 
     settings.allowlist_file = None;
-    assert!(settings.authority_config(vec![]).is_err(), "no allowlist");
+    settings.viewer_allowlist.clear();
+    assert!(
+        settings.authority_config(vec![]).is_err(),
+        "no admission rules"
+    );
 }
 
 #[test]
@@ -169,8 +173,15 @@ pub(crate) async fn exact_command_transport_fixture(
     oidc: &Fixture,
     directory: &TempDir,
 ) -> (Arc<Issuer>, Arc<command::ExactCommandAuthorityFixture>) {
-    let (prepared, authority) =
-        prepared_fixture(oidc, directory, false, config(&oidc.issuer())).await;
+    exact_command_transport_fixture_with_config(oidc, directory, config(&oidc.issuer())).await
+}
+
+pub(super) async fn exact_command_transport_fixture_with_config(
+    oidc: &Fixture,
+    directory: &TempDir,
+    config: Config,
+) -> (Arc<Issuer>, Arc<command::ExactCommandAuthorityFixture>) {
+    let (prepared, authority) = prepared_fixture(oidc, directory, false, config).await;
     let fixture = Arc::new(command::ExactCommandAuthorityFixture::default());
     let issuer =
         Issuer::start_with_command_authority_for_test(prepared, authority, fixture.clone());
@@ -1651,4 +1662,60 @@ fn web_client_closed_enums_match_export_vocabulary() {
             "mc_roster_unit.mjs EXPORT_VOCAB.{test_list} differs from the export vocabulary"
         );
     }
+}
+
+#[tokio::test]
+async fn g3_g6_signed_group_grants_keep_conflict_names_in_owner_audit() {
+    let oidc = Fixture::new_at(now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let config: Config = serde_json::from_value(json!({
+        "public_origin":"https://collector.example",
+        "issuer":oidc.issuer(),
+        "client_id":"web-client",
+        "redirect_uri":"https://collector.example/login/callback",
+        "native_client_id":"tui-client",
+        "grants_groups_claim":"memberships",
+        "grants":[
+            {"name":"private-owner-rule","match":{"group":"owners"},"preset":"owner","expires_at":"never"},
+            {"name":"private-operator-rule","match":{"group":"operators"},"preset":"operator",
+             "scope":[{"kind":"fleet"}],"expires_at":"never"}
+        ]
+    })).unwrap();
+    let issuer = issuer_with_config(&oidc, &directory, false, config).await;
+    let denied = login_with_claims(&issuer, &oidc, &[]).await;
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+    let conflict = login_with_claims(
+        &issuer,
+        &oidc,
+        &[("memberships", json!(["owners", "operators"]))],
+    )
+    .await;
+    assert_eq!(conflict.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        conflict.into_body().collect().await.unwrap().to_bytes(),
+        "role_conflict\n"
+    );
+    assert!(issuer.authority.list().unwrap().is_empty());
+    let rows = issuer.authority.audit_records().unwrap();
+    let conflict = rows
+        .iter()
+        .find(|row| row.action == "role_conflict")
+        .unwrap();
+    let detail: Value = serde_json::from_str(conflict.outcome.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        detail["conflicting"],
+        json!(["private-owner-rule", "private-operator-rule"])
+    );
+
+    let owner = login_with_claims(
+        &issuer,
+        &oidc,
+        &[("memberships", json!(["owners"])), ("email", Value::Null)],
+    )
+    .await;
+    assert_eq!(owner.status(), StatusCode::OK);
+    let headers = request_cookie(&owner, SESSION_COOKIE);
+    let (_, owner) = issuer.browser(&headers).await.unwrap();
+    assert_eq!(owner.grants, authority::Grants::Owner);
 }

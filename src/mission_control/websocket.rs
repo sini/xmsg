@@ -414,6 +414,7 @@ fn display(record: &Record) -> &str {
         super::authority::Grants::Owner => "owner",
         super::authority::Grants::Machine { name, .. } => name,
         super::authority::Grants::Delegated { grant } => &grant.holder,
+        super::authority::Grants::Granted { .. } => "operator",
     }
 }
 
@@ -665,10 +666,17 @@ async fn begin_subscription(
         }
         return Ok(None);
     };
-    issuer
-        .authority
-        .audit_viewer_subscription(record, &scope)
-        .map_err(|_| ())?;
+    if projection.viewer {
+        issuer
+            .authority
+            .audit_viewer_subscription(record, &scope)
+            .map_err(|_| ())?;
+    } else {
+        issuer
+            .authority
+            .audit_grant_use(record, "grant_subscribe", Some(&scope))
+            .map_err(|_| ())?;
+    }
     let partition = partition(&scope, record).map_err(|_| ())?;
     let resume = cursor
         .as_deref()

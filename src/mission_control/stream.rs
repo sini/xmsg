@@ -332,6 +332,9 @@ async fn open(
         abort.ok_or(Refusal::UNAVAILABLE)?,
         Duration::from_secs(issuer.config.session_limits.lease_max_secs),
     )?;
+    issuer
+        .authority
+        .audit_grant_use(&record, "grant_stream", Some(&scope))?;
     let partition = partition(&scope, &record)?;
     let resume = supplied
         .as_deref()

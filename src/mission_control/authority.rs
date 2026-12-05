@@ -17,7 +17,11 @@ use std::{
 };
 use tokio::sync::watch;
 
+mod general;
+mod grant_policy;
 mod viewer;
+use general::{admin_record, legacy_admin};
+pub(crate) use grant_policy::{GrantConfigEntry, GrantPolicy, GrantPreset};
 pub(crate) use viewer::{AllowlistEntry, GroupEntry, ViewerPolicy};
 
 #[derive(Debug, thiserror::Error)]
@@ -32,6 +36,8 @@ pub(crate) enum AuthorityError {
     RoleConflict,
     #[error("{0}")]
     ViewerPolicy(&'static str),
+    #[error("{0}")]
+    GrantPolicy(String),
     #[error("authority lock held")]
     Busy,
     #[error("authority storage unavailable")]
@@ -51,6 +57,7 @@ type Result<T> = std::result::Result<T, AuthorityError>;
 pub(crate) struct AuthorityConfig {
     pub allowlist: Vec<String>,
     pub viewer_policy: ViewerPolicy,
+    pub grant_policy: GrantPolicy,
     pub nodes: Vec<String>,
     pub session_idle_secs: u64,
     pub session_absolute_secs: u64,
@@ -68,6 +75,7 @@ impl Default for AuthorityConfig {
         Self {
             allowlist: Vec::new(),
             viewer_policy: ViewerPolicy::default(),
+            grant_policy: GrantPolicy::default(),
             nodes: Vec::new(),
             session_idle_secs: 604_800,
             session_absolute_secs: 2_592_000,
@@ -171,6 +179,11 @@ pub(crate) struct DelegatedGrant {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Grants {
     Owner,
+    Granted {
+        preset: GrantPreset,
+        scope: Vec<Scope>,
+        grant_name: String,
+    },
     Machine {
         name: String,
         scope: Vec<Scope>,
@@ -179,6 +192,19 @@ pub(crate) enum Grants {
     Delegated {
         grant: DelegatedGrant,
     },
+}
+
+impl Grants {
+    pub(super) fn allows_device(&self) -> bool {
+        matches!(
+            self,
+            Self::Owner
+                | Self::Granted {
+                    preset: GrantPreset::Operator,
+                    ..
+                }
+        )
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -230,6 +256,19 @@ pub(crate) struct Audit {
     pub outcome: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_scope: Option<Vec<Scope>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity: Option<AuditIdentity>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct AuditIdentity {
+    pub iss: String,
+    pub sub: String,
+    pub email: Option<String>,
 }
 
 pub(crate) struct Refresh {
@@ -375,6 +414,27 @@ CREATE TABLE IF NOT EXISTS viewer_emails (
 CREATE TABLE IF NOT EXISTS viewer_records (
     record_id TEXT PRIMARY KEY REFERENCES records(id), grant TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS general_policy (
+    id INTEGER PRIMARY KEY CHECK(id = 1), policy TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS general_principals (
+    principal TEXT PRIMARY KEY, issuer TEXT NOT NULL, subject TEXT NOT NULL,
+    email TEXT, UNIQUE(issuer, subject)
+);
+CREATE TABLE IF NOT EXISTS general_emails (
+    email TEXT PRIMARY KEY, principal TEXT NOT NULL REFERENCES general_principals(principal)
+);
+CREATE TABLE IF NOT EXISTS general_refresh_tokens (
+    principal TEXT PRIMARY KEY REFERENCES general_principals(principal),
+    ciphertext BLOB NOT NULL, checked_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS general_records (
+    record_id TEXT PRIMARY KEY REFERENCES records(id), grant_name TEXT NOT NULL,
+    decision TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS native_parent_leases (
+    record_id TEXT PRIMARY KEY REFERENCES records(id)
+);
 CREATE TABLE IF NOT EXISTS refresh_tokens (
     owner TEXT PRIMARY KEY REFERENCES owners(principal), ciphertext BLOB NOT NULL,
     checked_at INTEGER NOT NULL
@@ -399,6 +459,7 @@ pub(super) struct State {
     records: HashMap<String, Stored>,
     by_digest: HashMap<[u8; 32], String>,
     viewer_policy: ViewerPolicy,
+    grant_policy: GrantPolicy,
     #[cfg(test)]
     suppress_push: bool,
     #[cfg(test)]
@@ -472,6 +533,21 @@ fn entitled(conn: &Connection, owner: &str) -> Result<bool> {
 }
 
 impl State {
+    pub(super) fn grant_name(&self, record_id: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT grant_name FROM general_records WHERE record_id = ?1
+                 UNION ALL
+                 SELECT g.grant_name FROM records r JOIN general_records g
+                     ON g.record_id = json_extract(r.record, '$.parent_record')
+                 WHERE r.id = ?1 LIMIT 1",
+                [record_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     fn record_generation(&self, record: &Record) -> i64 {
         self.generation.max(record.policy_generation)
     }
@@ -492,7 +568,7 @@ impl State {
         let record = &self.records.get(id).ok_or(AuthorityError::Denied)?.record;
         if record.class == Class::Viewer
             || !fresh(record, now())
-            || !entitled(&self.conn, owner_for(record))?
+            || !self.record_entitled(record, now())?
         {
             return Err(AuthorityError::Denied);
         }
@@ -534,6 +610,8 @@ impl Authority {
         config.validate()?;
         let at = now();
         let viewer_policy = std::mem::take(&mut config.viewer_policy).normalized(&config, at)?;
+        general::validate_policy(&config, &viewer_policy, &config.grant_policy)?;
+        general::log_policy(&config, &viewer_policy, &config.grant_policy);
         config.allowlist.sort_unstable();
         config.allowlist.dedup();
         config.nodes.sort_unstable();
@@ -571,6 +649,8 @@ impl Authority {
                 "executor_request_id",
                 "outcome",
                 "read_scope",
+                "grant_name",
+                "receipt_id",
             ] {
                 let present: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('audit') WHERE name = ?)",
@@ -615,7 +695,7 @@ impl Authority {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        let mut generation = match existing {
+        let generation = match existing {
             None => {
                 tx.execute(
                     "INSERT INTO metadata VALUES (1, 0, ?1, ?2)",
@@ -636,40 +716,37 @@ impl Authority {
             }
             Some((value, _, _)) => value,
         };
-        let removed = {
-            let mut stmt = tx.prepare("SELECT principal, email FROM owners WHERE entitled = 1")?;
-            let mut rows = stmt.query([])?;
-            let mut removed = Vec::new();
-            while let Some(row) = rows.next()? {
-                let email: String = row.get(1)?;
-                if !allowlist.contains(&email) {
-                    removed.push(row.get::<_, String>(0)?);
-                }
-            }
-            removed
-        };
-        if !removed.is_empty() {
-            generation = generation_after(generation)?;
-            set_generation(&tx, generation)?;
-        }
-        for principal in removed {
-            tx.execute(
-                "UPDATE owners SET entitled=0 WHERE principal=?1",
-                [&principal],
-            )?;
-            tx.execute("DELETE FROM refresh_tokens WHERE owner=?1", [&principal])?;
-            for entry in records.values_mut() {
-                if affected(&entry.record, &principal) && !entry.record.revoked {
-                    entry.record.revoked = true;
-                    persist_record(&tx, &entry.digest, &entry.record)?;
-                }
-            }
-            audit(&tx, now(), "owner_removed", Some(&principal), None)?;
-        }
+        let (generation, revoked_owners) = general::reconcile_email_owners(
+            &tx,
+            &records,
+            &config,
+            &config.grant_policy,
+            generation,
+            at,
+        )?;
         let (generation, revoked_viewers) =
             viewer::persist_viewer_policy(&tx, &records, &viewer_policy, generation, at)?;
+        let (generation, revoked_grants) = general::persist_general_policy(
+            &tx,
+            &records,
+            &config,
+            &viewer_policy,
+            &config.grant_policy,
+            generation,
+            at,
+        )?;
+        for record in &revoked_owners {
+            let entry = records
+                .get(&record.record_id)
+                .ok_or(AuthorityError::Storage)?;
+            persist_record(&tx, &entry.digest, record)?;
+        }
         tx.commit()?;
-        for record in revoked_viewers {
+        for record in revoked_viewers
+            .into_iter()
+            .chain(revoked_grants)
+            .chain(revoked_owners)
+        {
             let entry = records
                 .get_mut(&record.record_id)
                 .expect("record was loaded");
@@ -683,6 +760,7 @@ impl Authority {
                 records,
                 by_digest,
                 viewer_policy,
+                grant_policy: config.grant_policy.clone(),
                 #[cfg(test)]
                 suppress_push: false,
                 #[cfg(test)]
@@ -878,19 +956,43 @@ impl Authority {
     pub(crate) fn issue_native(&self, parent: &str) -> Result<Issued> {
         let at = now();
         let mut state = self.locked()?;
-        let owner = state.native_parent(parent, at)?.principal.clone();
-        self.issue_for_owner(
-            &mut state,
-            &owner,
+        let parent_record = state.native_parent(parent, at)?.clone();
+        if !parent_record.grants.allows_device() || !state.record_entitled(&parent_record, at)? {
+            return Err(AuthorityError::Denied);
+        }
+        let general_grant = state.general_grant(parent)?;
+        let absolute = at
+            .saturating_add(self.config.native_absolute_secs as i64)
+            .min(parent_record.absolute_expires_at);
+        let generation = state.record_generation(&parent_record);
+        let tx = state.conn.transaction()?;
+        let issued = issue(
+            &tx,
+            &parent_record.principal,
+            generation,
             at,
             NewRecord {
                 class: Class::Native,
                 parent_record: Some(parent.into()),
-                grants: Grants::Owner,
-                idle: at.saturating_add(self.config.native_idle_secs as i64),
-                absolute: at.saturating_add(self.config.native_absolute_secs as i64),
+                grants: parent_record.grants,
+                idle: at
+                    .saturating_add(self.config.native_idle_secs as i64)
+                    .min(absolute),
+                absolute,
             },
-        )
+        )?;
+        tx.execute(
+            "INSERT INTO native_parent_leases(record_id) VALUES (?1)",
+            [&issued.0.record.record_id],
+        )?;
+        if let Some((name, decision)) = general_grant {
+            tx.execute(
+                "INSERT INTO general_records(record_id, grant_name, decision) VALUES (?1, ?2, ?3)",
+                params![issued.0.record.record_id, name, decision],
+            )?;
+        }
+        tx.commit()?;
+        Ok(state.install(issued))
     }
 
     pub(crate) fn mint_machine(
@@ -981,12 +1083,15 @@ impl Authority {
         state: &mut State,
         owner: &str,
         at: i64,
-        new: NewRecord,
+        mut new: NewRecord,
     ) -> Result<Issued> {
         let generation = state.generation;
         let tx = state.conn.transaction()?;
-        if !entitled(&tx, owner)? {
-            return Err(AuthorityError::Denied);
+        if !legacy_admin(&tx, owner)? {
+            let parent = admin_record(&tx, owner, at)?.ok_or(AuthorityError::Denied)?;
+            new.parent_record = Some(parent.record_id);
+            new.absolute = new.absolute.min(parent.absolute_expires_at);
+            new.idle = new.idle.min(new.absolute);
         }
         let issued = issue(&tx, owner, generation, at, new)?;
         tx.commit()?;
@@ -1020,7 +1125,7 @@ impl Authority {
         if !fresh(&record, at) || !record.class.matches_carrier(carrier) || delegated_disabled {
             return Err(AuthorityError::Denied);
         }
-        if record.class != Class::Viewer && !entitled(&state.conn, owner_for(&record))? {
+        if !state.record_entitled(&record, at)? {
             return Err(match record.class {
                 Class::Browser | Class::Native => AuthorityError::Forbidden,
                 Class::Viewer | Class::Machine | Class::Delegated => AuthorityError::Denied,
@@ -1069,7 +1174,16 @@ impl Authority {
         audit(&tx, now(), "audit_list", None, None)?;
         let rows = {
             let mut stmt = tx.prepare(
-                "SELECT at, action, principal, record_id, actor, on_behalf_of, via, node, endpoint, verb, request_id, outcome, read_scope, executor_request_id FROM audit ORDER BY sequence DESC LIMIT 1000",
+                "SELECT a.at, a.action, a.principal, a.record_id, a.actor, a.on_behalf_of,
+                        a.via, a.node, a.endpoint, a.verb, a.request_id, a.outcome, a.read_scope,
+                        a.grant_name, a.receipt_id, COALESCE(g.issuer, o.issuer, v.issuer),
+                        COALESCE(g.subject, o.subject, v.subject), COALESCE(g.email, o.email),
+                        a.executor_request_id
+                 FROM audit a
+                 LEFT JOIN general_principals g ON g.principal = COALESCE(a.on_behalf_of, a.principal)
+                 LEFT JOIN owners o ON o.principal = COALESCE(a.on_behalf_of, a.principal)
+                 LEFT JOIN viewers v ON v.principal = COALESCE(a.on_behalf_of, a.principal)
+                 ORDER BY a.sequence DESC LIMIT 1000",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok(Audit {
@@ -1084,8 +1198,18 @@ impl Authority {
                     endpoint: row.get(8)?,
                     verb: row.get(9)?,
                     request_id: row.get(10)?,
-                    executor_request_id: row.get(13)?,
+                    executor_request_id: row.get(18)?,
                     outcome: row.get(11)?,
+                    grant_name: row.get(13)?,
+                    receipt_id: row.get(14)?,
+                    identity: match (row.get(15)?, row.get(16)?) {
+                        (Some(iss), Some(sub)) => Some(AuditIdentity {
+                            iss,
+                            sub,
+                            email: row.get(17)?,
+                        }),
+                        _ => None,
+                    },
                     read_scope: row
                         .get::<_, Option<String>>(12)?
                         .map(|scope| serde_json::from_str(&scope))
@@ -1119,8 +1243,26 @@ impl Authority {
         let mut record = entry.record.clone();
         let digest = entry.digest;
         record.revoked = true;
+        let mut children = Vec::new();
+        if record.class == Class::Browser {
+            for entry in state.records.values().filter(|entry| {
+                entry.record.parent_record.as_deref() == Some(id) && !entry.record.revoked
+            }) {
+                if entry.record.class == Class::Native
+                    && !state.native_parent_lease(&entry.record.record_id)?
+                {
+                    continue;
+                }
+                let mut child = entry.record.clone();
+                child.revoked = true;
+                children.push((entry.digest, child));
+            }
+        }
         let tx = state.conn.transaction()?;
         persist_record(&tx, &digest, &record)?;
+        for (digest, child) in &children {
+            persist_record(&tx, digest, child)?;
+        }
         audit(&tx, now(), "revoke", Some(owner_for(&record)), Some(id))?;
         tx.commit()?;
         let change = Instant::now();
@@ -1133,8 +1275,21 @@ impl Authority {
             .get_mut(id)
             .ok_or(AuthorityError::Storage)?
             .record = record;
+        let mut revoked = HashSet::from([id.to_owned()]);
+        for (_, child) in children {
+            revoked.insert(child.record_id.clone());
+            let entry = state
+                .records
+                .get_mut(&child.record_id)
+                .ok_or(AuthorityError::Storage)?;
+            entry.record = child;
+        }
         state.invalidate(
-            |registration| (registration.record_id == id).then_some(InvalidationReason::Revoked),
+            |registration| {
+                revoked
+                    .contains(&registration.record_id)
+                    .then_some(InvalidationReason::Revoked)
+            },
             change,
             self.cutoff(),
         );
@@ -1279,13 +1434,17 @@ impl Authority {
                 "owner_rebound"
             }
             RevokeOwner::Upstream(expected) => {
-                if !entitled(&tx, owner)? || !refresh_matches(&tx, owner, expected)? {
+                if !refresh_matches(&tx, owner, expected)? {
                     return Err(AuthorityError::Denied);
                 }
                 "upstream_refused"
             }
         };
         tx.execute("DELETE FROM refresh_tokens WHERE owner=?1", [owner])?;
+        tx.execute(
+            "DELETE FROM general_refresh_tokens WHERE principal=?1",
+            [owner],
+        )?;
         for (digest, record) in &changed {
             persist_record(&tx, digest, record)?;
         }
@@ -1319,7 +1478,17 @@ impl Authority {
         if !refresh_matches(&tx, owner, expected)? {
             return Err(AuthorityError::Denied);
         }
-        save_refresh(&tx, owner, encrypted.unwrap_or(&expected.encrypted), now())?;
+        let general: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM general_refresh_tokens WHERE principal=?1)",
+            [owner],
+            |row| row.get(0),
+        )?;
+        let ciphertext = encrypted.unwrap_or(&expected.encrypted);
+        if general {
+            save_general_refresh(&tx, owner, ciphertext, now())?;
+        } else {
+            save_refresh(&tx, owner, ciphertext, now())?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1350,10 +1519,28 @@ fn save_refresh(tx: &Transaction<'_>, owner: &str, ciphertext: &[u8], at: i64) -
     Ok(())
 }
 
+fn save_general_refresh(
+    tx: &Transaction<'_>,
+    principal: &str,
+    ciphertext: &[u8],
+    at: i64,
+) -> Result<()> {
+    if ciphertext.is_empty() || ciphertext.len() > 32 * 1024 {
+        return Err(AuthorityError::Invalid);
+    }
+    tx.execute(
+        "INSERT INTO general_refresh_tokens VALUES (?1, ?2, ?3)
+         ON CONFLICT(principal) DO UPDATE SET ciphertext=excluded.ciphertext, checked_at=excluded.checked_at",
+        params![principal, ciphertext, at],
+    )?;
+    Ok(())
+}
+
 fn read_refresh(conn: &Connection, owner: &str) -> Result<Option<Refresh>> {
     Ok(conn
         .query_row(
-            "SELECT ciphertext, checked_at FROM refresh_tokens WHERE owner=?1",
+            "SELECT ciphertext, checked_at FROM refresh_tokens WHERE owner=?1
+             UNION ALL SELECT ciphertext, checked_at FROM general_refresh_tokens WHERE principal=?1",
             [owner],
             |row| {
                 Ok(Refresh {
@@ -1501,14 +1688,28 @@ impl Authority {
         let monotonic = Instant::now();
         if record.policy_generation != state.record_generation(&current.record)
             || !fresh(&current.record, wall_since_epoch.as_secs() as i64)
+            || !state.record_entitled(&current.record, wall_since_epoch.as_secs() as i64)?
             || lease <= monotonic
         {
             return Err(AuthorityError::Denied);
         }
-        let wall_expiry = current
+        let mut wall_expiry = current
             .record
             .absolute_expires_at
             .min(current.record.idle_expires_at);
+        if matches!(current.record.class, Class::Machine | Class::Delegated)
+            || (current.record.class == Class::Native
+                && state.native_parent_lease(&current.record.record_id)?)
+        {
+            if let Some(parent) = current
+                .record
+                .parent_record
+                .as_ref()
+                .and_then(|id| state.records.get(id))
+            {
+                wall_expiry = wall_expiry.min(parent.record.idle_expires_at);
+            }
+        }
         let wall_remaining =
             Duration::from_secs(wall_expiry as u64).saturating_sub(wall_since_epoch);
         let lease = monotonic

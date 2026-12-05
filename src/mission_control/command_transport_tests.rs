@@ -18,7 +18,8 @@ use crate::observe_collector::tests::Fixture;
 use crate::storage::now_epoch_secs;
 
 use super::authority::{
-    AuthorityError, DelegatedGrant, Grants, Issued, Scope, Target as GrantTarget,
+    AuthorityError, Class, DelegatedGrant, GrantPreset, Grants, Issued, Scope,
+    Target as GrantTarget,
 };
 use super::command::{CommandDouble, DoubleOutcome, ExactCommandAuthorityFixture};
 use super::tests::{
@@ -34,6 +35,199 @@ const WS_PROTOCOL: &str = "xmsg.mission-control.v1";
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+#[tokio::test]
+async fn g2_g7_operator_reads_and_commands_within_the_grant_after_device_approval() {
+    use http_body_util::BodyExt;
+
+    let oidc = Oidc::new_at(now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let settings = serde_json::from_value(json!({
+        "public_origin":"https://collector.example",
+        "issuer":oidc.issuer(),
+        "client_id":"web-client",
+        "redirect_uri":"https://collector.example/login/callback",
+        "native_client_id":"tui-client",
+        "grants":[{
+            "name":"fixture-operator",
+            "match":{"email":"alice@example.org"},
+            "preset":"operator",
+            "scope":[{"kind":"node","node":"fixture.node"}],
+            "expires_at":"never"
+        }]
+    }))
+    .unwrap();
+    let (issuer, commands) =
+        super::tests::exact_command_transport_fixture_with_config(&oidc, &directory, settings)
+            .await;
+    let signin = super::tests::login(&issuer, &oidc).await;
+    assert_eq!(signin.status(), StatusCode::OK);
+    let browser_cookie = signin
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok()?.split(';').next())
+        .find(|value| value.starts_with("__Host-mc_session="))
+        .unwrap();
+    let (_, handle) = browser_cookie.split_once('=').unwrap();
+    let browser = issuer
+        .admit(handle, super::authority::Carrier::Cookie)
+        .await
+        .unwrap();
+    assert_eq!(browser.class, Class::Browser);
+    assert!(matches!(
+        &browser.grants,
+        Grants::Granted { preset: GrantPreset::Operator, scope, .. }
+            if scope == &[Scope::Node { node: "fixture.node".into() }]
+    ));
+
+    let collector = Fixture::command_fixture(issuer.clone()).await;
+    let http = Client::builder().timeout(RESPONSE_TIMEOUT).build().unwrap();
+    let now = now_epoch_secs();
+    let pending = issuer
+        .begin_device(now, "fixture".into(), "operator".into())
+        .unwrap();
+    let pending: Value =
+        serde_json::from_slice(&pending.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let csrf = super::csrf(handle);
+    for action in ["review", "approve"] {
+        let response = http
+            .post(format!("{}/device", collector.url))
+            .header(header::COOKIE, browser_cookie)
+            .header(header::ORIGIN, "https://collector.example")
+            .form(&[
+                ("action", action),
+                ("user_code", pending["user_code"].as_str().unwrap()),
+                ("csrf", &csrf),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let device = issuer
+        .poll_device(pending["device_code"].as_str().unwrap(), now + 60)
+        .unwrap();
+    assert_eq!(device.status(), StatusCode::OK);
+    let device: Value =
+        serde_json::from_slice(&device.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let native_handle = device["access_token"].as_str().unwrap();
+    let native = issuer
+        .authority
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|row| {
+            row.class == Class::Native
+                && row.parent_record.as_deref() == Some(browser.record_id.as_str())
+        })
+        .expect("device approval must issue a native credential");
+    assert_eq!(native.principal, browser.principal);
+    assert_eq!(
+        native.grants, browser.grants,
+        "native device widened the source grant"
+    );
+    assert!(native.absolute_expires_at <= browser.absolute_expires_at);
+    assert_eq!(
+        issuer
+            .admit(native_handle, super::authority::Carrier::Bearer)
+            .await
+            .unwrap()
+            .record_id,
+        native.record_id
+    );
+
+    let node = |name: &str| {
+        serde_json::from_value(json!({
+            "node":name,"status":"healthy","delivery":"live","history_hidden":false,
+            "endpoints_truncated":false,
+            "endpoints":[{
+                "descriptor":{"id":format!("claude-1@{name}"),"node":name,
+                    "kind":"instance","harness":"claude","state":"registered"},
+                "activity":{"state":"working","reason":"contradictory",
+                    "state_epoch":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "incarnation":1,"revision":1,"changed_at":1,"fresh_at":1}
+            }],
+            "exchanges":[],"source_gaps":[]
+        }))
+        .unwrap()
+    };
+    collector
+        .command_read_hub()
+        .seed_nodes_for_test(vec![node("fixture.node"), node("outside.node")]);
+    let snapshot = http
+        .get(format!(
+            "{}/v1/mission-control/snapshot/fleet",
+            collector.url
+        ))
+        .header(header::COOKIE, browser_cookie)
+        .header(header::ORIGIN, "https://collector.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(snapshot.status(), StatusCode::OK);
+    let snapshot = snapshot.text().await.unwrap();
+    assert!(
+        snapshot.contains("contradictory"),
+        "operator lost full activity detail"
+    );
+    assert!(snapshot.contains("claude-1@fixture.node"));
+    assert!(
+        !snapshot.contains("outside.node"),
+        "operator received out-of-scope node"
+    );
+
+    let inside = target();
+    let mut outside = target();
+    outside["node"] = json!("outside.node");
+    outside["endpoint"] = json!("claude-1@outside.node");
+    commands.grant(&native.principal, inside.clone());
+    commands.grant(&native.principal, outside.clone());
+    let at = now_epoch_secs() * 1_000;
+    commands.freeze_clock(at);
+    for (target, request_id, expected_status, expected_type) in [
+        (inside, REQUEST_ID, StatusCode::OK, "prepared"),
+        (outside, STALE_ID, StatusCode::NOT_FOUND, "error"),
+    ] {
+        let response = http
+            .post(format!(
+                "{}/v1/mission-control/commands/prepare",
+                collector.url
+            ))
+            .bearer_auth(native_handle)
+            .json(&prepare(request_id, at, &target))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected_status);
+        let response: Value = response.json().await.unwrap();
+        assert_eq!(response["type"], expected_type);
+        if expected_status == StatusCode::NOT_FOUND {
+            assert_eq!(response["code"], "not_found_or_denied");
+        } else {
+            let receipt = http
+                .post(format!(
+                    "{}/v1/mission-control/commands/commit",
+                    collector.url
+                ))
+                .bearer_auth(native_handle)
+                .json(&commit(&response))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(receipt.status(), StatusCode::OK);
+            let receipt: Value = receipt.json().await.unwrap();
+            let receipt_id = receipt["receipt_id"].as_str().unwrap();
+            assert!(issuer.authority.audit_records().unwrap().iter().any(|row| {
+                row.action == "command_commit"
+                    && row.principal.as_deref() == Some(native.principal.as_str())
+                    && row.grant_name.as_deref() == Some("fixture-operator")
+                    && row.request_id.as_deref() == Some(REQUEST_ID)
+                    && row.receipt_id.as_deref() == Some(receipt_id)
+            }));
+        }
+    }
+}
 
 #[tokio::test]
 async fn viewer_cookie_cannot_command_or_read_receipts() {
