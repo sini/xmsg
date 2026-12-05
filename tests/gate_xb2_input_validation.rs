@@ -475,6 +475,8 @@ async fn f5_hub_pull_and_handoff_step_enforce_check_origin_and_control_chars() {
         body: "hello".to_string(),
         to: Some(VALID_UUID_2.to_string()),
         in_reply_to: None,
+        v: None,
+        expires_at: None,
     };
     assert!(
         xmsg::fed::validate_pulled_message(&valid_pulled).is_ok(),
@@ -1042,4 +1044,31 @@ async fn f6_run_leaf_register_server_enforces_byte_cap_and_timeout() {
     );
 
     srv_handle.abort();
+}
+
+#[test]
+fn gate427d_probe_f2_pulled_strict_skips_ceiling() {
+    let now = xmsg::storage::now_epoch_secs();
+    let mk = |exp: i64| FedInboxMessage {
+        attachments: vec![],
+        id: "01M6DNYSJF6YTHXYEAGY6GNX07".to_string(),
+        origin: Origin::instance(VALID_UUID_1, "sini.hub", Some("worker")),
+        body: "hello".to_string(),
+        to: Some("guard".to_string()),
+        in_reply_to: None,
+        v: Some(3),
+        expires_at: Some(exp),
+    };
+    // Lagging leaf: the hub accepted now_hub+3600, which is beyond now_leaf+3600.
+    let lag = xmsg::fed::validate_pulled_message(&mk(now + 3605));
+    let past = xmsg::fed::validate_pulled_message(&mk(now - 1));
+    eprintln!("GATE427D F2 lag={lag:?} past={past:?}");
+    assert!(
+        lag.is_ok(),
+        "skewed-but-live deadline must pass on the pulled leg"
+    );
+    assert!(
+        past.is_err(),
+        "control: an expired deadline must be refused"
+    );
 }
