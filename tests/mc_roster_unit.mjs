@@ -600,3 +600,145 @@ test("WR-5 connection-state precedence truth table and monotonic silence origin"
   assert.equal(shouldResetBackoff(true, true, 59_999), false);
   assert.equal(shouldResetBackoff(true, true, 60_000), true);
 });
+
+// The export enums the hub carries unchanged inside descriptor, event and source_gaps, as the
+// collector serializes them (src/observe_export.rs). src/mission_control/tests.rs checks these
+// lists against the Rust variants, so this cell tracks the producer, not the client's own sets.
+const EXPORT_VOCAB = {
+  registrationState: ["registered", "released", "seen", "unknown"],
+  endpointKind: ["instance", "subagent", "service", "unknown"],
+  eventKind: [
+    "message_recorded",
+    "recipient_resolved",
+    "arrival",
+    "outcome_changed",
+    "reply_recorded",
+    "reply_push_outcome_changed",
+    "record_removed",
+    "record_transferred",
+    "activity_changed",
+    "gap",
+    "unknown",
+  ],
+  outcome: [
+    "delivered",
+    "queued",
+    "pending",
+    "failed",
+    "done",
+    "accepted",
+    "relayed",
+    "stored",
+    "pushed",
+    "push_failed",
+    "sender_gone",
+    "expired",
+    "unknown",
+  ],
+  reason: [
+    "epoch_changed",
+    "cursor_ahead",
+    "cursor_evicted",
+    "queue_loss",
+    "sequence_gap",
+    "writer_restart",
+    "writer_unavailable",
+    "scope_changed",
+    "policy_filtered",
+    "source_filtered",
+    "expired",
+    "capture_unavailable",
+    "capture_overflow",
+    "outbound",
+    "queue_transfer",
+    "unknown",
+  ],
+  availability: ["not_recorded", "retained_at_capture"],
+};
+
+function collectorShapedNodeSnapshot(sub, overrides = {}) {
+  const v = { ...EXPORT_VOCAB, ...overrides };
+  const endpoints = [];
+  for (const state of v.registrationState) {
+    for (const kind of v.endpointKind) {
+      endpoints.push({
+        descriptor: { id: `${state}-${kind}@live-j5`, node: "live-j5", kind, harness: "claude", state, source_at: 1795000000 },
+      });
+    }
+  }
+  const exchanges = v.eventKind.map((kind, i) => ({
+    event: {
+      sequence: i + 1,
+      observed_at: 1795000000,
+      persisted_at: 1795000000,
+      kind,
+      from: "a@live-j5",
+      to: "b@live-j5",
+      outcome: v.outcome[i % v.outcome.length],
+      reason: v.reason[i % v.reason.length],
+      available: v.availability[i % v.availability.length],
+    },
+  }));
+  // Every remaining outcome and reason also appears on some event.
+  for (const [i, outcome] of v.outcome.entries()) {
+    exchanges.push({ event: { sequence: 100 + i, observed_at: 1, persisted_at: 1, kind: "outcome_changed", outcome, available: "not_recorded" } });
+  }
+  for (const [i, reason] of v.reason.entries()) {
+    exchanges.push({ event: { sequence: 200 + i, observed_at: 1, persisted_at: 1, kind: "gap", reason, available: "not_recorded" } });
+  }
+  return JSON.stringify({
+    v: 1,
+    type: "snapshot",
+    sub,
+    part: 0,
+    final: true,
+    stream_epoch: "9f1c0e5a7b3d2c4e8f6a1b0c9d8e7f6a",
+    cursor: "c_vocab",
+    server_at: 1795000000100,
+    truncated: false,
+    nodes: [
+      {
+        node: "live-j5",
+        status: "healthy",
+        delivery: "delayed",
+        last_success_at: 1795000000000,
+        history_hidden: false,
+        endpoints,
+        endpoints_truncated: false,
+        exchanges,
+        source_gaps: v.reason.map((reason) => ({ reason, unknown_loss: false })),
+      },
+    ],
+  });
+}
+
+test("export vocabulary: a collector-shaped snapshot with every export enum value decodes and applies", () => {
+  const store = new RosterStore();
+  const n = store.allocSub("node", "live-j5");
+  const raw = collectorShapedNodeSnapshot(n.sub);
+  store.applyMessage(decodeServerMessage(raw), Buffer.byteLength(raw), 1000);
+  assert.equal(n.synced, true);
+  const nv = store.nodes.get("live-j5");
+  const states = new Set(nv.endpoints.map((e) => e.descriptor.state));
+  assert.deepEqual([...states].sort(), [...EXPORT_VOCAB.registrationState].sort());
+  assert.equal(nv.endpoints.length, EXPORT_VOCAB.registrationState.length * EXPORT_VOCAB.endpointKind.length);
+  assert.equal(nv.source_gaps.length, EXPORT_VOCAB.reason.length);
+
+  // The decoder still fails closed on anything outside the export vocabulary.
+  for (const [field, bad] of [
+    ["registrationState", ["live"]],
+    ["registrationState", ["parked"]],
+    ["registrationState", ["closed"]],
+    ["endpointKind", ["agent"]],
+    ["eventKind", ["send"]],
+    ["outcome", ["rate_limited"]],
+    ["reason", ["slow_consumer"]],
+    ["availability", ["masked"]],
+  ]) {
+    assert.throws(
+      () => decodeServerMessage(collectorShapedNodeSnapshot("n9", { [field]: bad })),
+      DecodeError,
+      `${field}=${bad[0]} must be refused`,
+    );
+  }
+});

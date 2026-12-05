@@ -212,41 +212,56 @@ const ACTIVITY_REASON = new Set([
   "unreported",
   "incarnation_ended",
 ]);
-const ENDPOINT_KIND = new Set(["instance", "service", "subagent"]);
-const REG_STATE = new Set(["live", "parked", "closed", "seen"]);
+// Export enums carried unchanged inside descriptor, event and source_gaps (§2.5.4): these sets
+// are the collector's serde vocabulary, checked against the Rust variants by
+// src/mission_control/tests.rs.
+const ENDPOINT_KIND = new Set(["instance", "subagent", "service", "unknown"]);
+const REG_STATE = new Set(["registered", "released", "seen", "unknown"]);
 const EVENT_KIND = new Set([
-  "send",
-  "reply",
-  "deliver",
-  "ack",
-  "expired",
-  "register",
-  "unregister",
+  "message_recorded",
+  "recipient_resolved",
+  "arrival",
+  "outcome_changed",
+  "reply_recorded",
+  "reply_push_outcome_changed",
+  "record_removed",
+  "record_transferred",
   "activity_changed",
+  "gap",
   "unknown",
 ]);
-const AVAILABILITY = new Set(["available", "not_recorded", "masked"]);
+const AVAILABILITY = new Set(["not_recorded", "retained_at_capture"]);
 const OUTCOME = new Set([
   "delivered",
   "queued",
+  "pending",
+  "failed",
+  "done",
+  "accepted",
+  "relayed",
+  "stored",
   "pushed",
-  "gone",
-  "denied",
-  "rate_limited",
-  "payload_too_large",
   "push_failed",
+  "sender_gone",
+  "expired",
   "unknown",
 ]);
 const GAP_REASON = new Set([
-  "cursor_invalid",
-  "cursor_expired",
   "epoch_changed",
-  "scope_changed",
-  "slow_consumer",
-  "coalesced",
+  "cursor_ahead",
+  "cursor_evicted",
+  "queue_loss",
+  "sequence_gap",
   "writer_restart",
-  "retention_evicted",
-  "corrupt_tail",
+  "writer_unavailable",
+  "scope_changed",
+  "policy_filtered",
+  "source_filtered",
+  "expired",
+  "capture_unavailable",
+  "capture_overflow",
+  "outbound",
+  "queue_transfer",
   "unknown",
 ]);
 const STREAM_GAP_REASON = new Set([
@@ -349,9 +364,9 @@ export interface ActivityDescriptor {
 export interface EndpointDescriptor {
   id: string;
   node: string;
-  kind: "instance" | "service" | "subagent";
+  kind: "instance" | "subagent" | "service" | "unknown";
   harness: string;
-  state: "live" | "parked" | "closed" | "seen";
+  state: "registered" | "released" | "seen" | "unknown";
   source_at?: number;
   label?: string;
   context?: SessionContext;
