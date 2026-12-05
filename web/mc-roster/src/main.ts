@@ -99,6 +99,9 @@ class MissionControlClient {
       onStopLive: () => {
         window.location.hash = "";
       },
+      onWatchLive: (nodeName, sessionId, generation) => {
+        window.location.hash = `#live/${nodeName}/${sessionId}/${generation}`;
+      },
     });
   }
 
@@ -316,7 +319,7 @@ class MissionControlClient {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const url = `${proto}//${window.location.host}/v1/mission-control/session`;
     this.openedThisAttempt = false;
-    this.offeredLive = liveHash() !== null;
+    this.offeredLive = !this.viewer || liveHash() !== null;
     this.store.noteDialAttempt(Date.now());
     const ws = new WebSocket(url, "xmsg.mission-control.v1");
     this.ws = ws;
@@ -335,10 +338,10 @@ class MissionControlClient {
         type: "hello",
         id: this.nextId++,
         protocol: 1,
-        // live_view is requested only while a live view is asked for, so it stays opt-in.
+        // live_view is offered for owner browsers so "Watch live" knows if the server granted it.
         capabilities: this.viewer
           ? ["observe", "activity"]
-          : ["observe", "activity", "executor", "commands", ...(liveHash() ? ["live_view"] : [])],
+          : ["observe", "activity", "executor", "commands", ...(this.offeredLive ? ["live_view"] : [])],
         require: ["observe"],
         client: { name: "mc-web", version: "0.1.0" },
       });
