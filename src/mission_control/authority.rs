@@ -1080,12 +1080,12 @@ impl Authority {
         mut new: NewRecord,
     ) -> Result<Issued> {
         let generation = state.generation;
-        if let Some(parent) = state.admin_record(owner, at)? {
+        if let Some(expiry) = state.email_owner_expiry(owner, at)? {
+            new.absolute = new.absolute.min(expiry);
+            new.idle = new.idle.min(new.absolute);
+        } else if let Some(parent) = state.admin_record(owner, at)? {
             new.parent_record = Some(parent.record_id);
             new.absolute = new.absolute.min(parent.absolute_expires_at);
-            new.idle = new.idle.min(new.absolute);
-        } else if let Some(expiry) = state.email_owner_expiry(owner, at)? {
-            new.absolute = new.absolute.min(expiry);
             new.idle = new.idle.min(new.absolute);
         } else {
             return Err(AuthorityError::Denied);
