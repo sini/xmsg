@@ -1307,9 +1307,8 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
     }
     let mut good = ControlRequest::dispatch("real-acp".into(), "only fake brief".into());
     if expired_permission {
-        // The parked request expires at the prompt's deadline, a few seconds out.
-        // A live scratch bus first has to start and register the teammate, so allow longer.
-        good.deadline = Some(now + if notified { 20 } else { 5 });
+        // Leave bootstrap time independent of the synthetic expiration below.
+        good.deadline = Some(now + if notified { 20 } else { 90 });
     }
     if prelaunch_failure {
         good.target = Some(Target::Team {
@@ -2601,15 +2600,60 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             "an unrecorded refusal was swallowed and the session kept serving"
         );
     } else if refused_permission {
-        // An expiring request is answered only once its deadline passes, so allow several phases.
-        let mut denied = (0..if notified { 10 } else { 4 })
-            .find_map(|_| accept_fixture(&buffer_barrier, "native permission answer").ok())
-            .unwrap_or_else(|| {
-                panic!(
-                    "the runtime never answered the permission request (runtime result: {:?})",
-                    fs::read_to_string(trace.with_extension("runtime-result")).ok()
-                )
-            });
+        if expired_permission && !notified {
+            let generation = i64::try_from(started.identity.generation).unwrap();
+            let bound = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let changed = {
+                    let mut journal = service.journal.lock().unwrap();
+                    let tx = journal
+                        .db
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                        .unwrap();
+                    let changed = tx
+                        .execute(
+                            "UPDATE native_pending SET record=json_set(record,'$.expires_at',0)
+                         WHERE session_id=?1 AND generation=?2 AND state='pending'",
+                            rusqlite::params![started.identity.session_id, generation],
+                        )
+                        .unwrap();
+                    if changed != 0 {
+                        assert_eq!(changed, 1);
+                        assert_eq!(
+                            tx.execute(
+                                "UPDATE approvals SET expires_at=0 WHERE id IN
+                             (SELECT approval_id FROM native_pending WHERE session_id=?1
+                              AND generation=?2 AND state='pending')",
+                                rusqlite::params![started.identity.session_id, generation],
+                            )
+                            .unwrap(),
+                            1
+                        );
+                    }
+                    tx.commit().unwrap();
+                    changed
+                };
+                if changed != 0 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < bound,
+                    "native permission did not park"
+                );
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+        let mut denied = accept_fixture_within(
+            &buffer_barrier,
+            "native permission answer",
+            Duration::from_secs(30),
+        )
+        .unwrap_or_else(|_| {
+            panic!(
+                "the runtime never answered the permission request (runtime result: {:?})",
+                fs::read_to_string(trace.with_extension("runtime-result")).ok()
+            )
+        });
         let mut notice = [0];
         denied.read_exact(&mut notice).unwrap();
         assert_eq!(notice, [b'D']);
