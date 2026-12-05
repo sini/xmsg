@@ -149,6 +149,10 @@ pub struct Config {
     pub machine_token_max_secs: u64,
     #[serde(default = "quarter")]
     pub delegated_grant_max_secs: u64,
+    #[serde(default = "five_u32")]
+    pub delegated_rate_ceiling: u32,
+    #[serde(default)]
+    pub delegated_wildcards: bool,
     #[serde(default = "slo")]
     pub revocation_slo_ms: u64,
     #[serde(default = "watchdog")]
@@ -261,6 +265,9 @@ fn five() -> u64 {
 fn five_usize() -> usize {
     5
 }
+fn five_u32() -> u32 {
+    5
+}
 fn sixteen() -> usize {
     16
 }
@@ -360,6 +367,8 @@ impl Config {
             machine_token_default_secs: self.machine_token_default_secs,
             machine_token_max_secs: self.machine_token_max_secs,
             delegated_grant_max_secs: self.delegated_grant_max_secs,
+            delegated_rate_ceiling: self.delegated_rate_ceiling,
+            delegated_wildcards: self.delegated_wildcards,
             revocation_slo_ms: self.revocation_slo_ms,
             authority_watchdog_ms: self.authority_watchdog_ms,
         })
@@ -1129,14 +1138,14 @@ impl Issuer {
                                 grants,
                                 masked: &|node| masked.contains(node),
                                 activity: true,
-                                viewer: record.class == Class::Viewer,
+                                viewer: record.grants.is_coarse_projection(record.class),
                             };
                             h.snapshot(&projection).ok().flatten().map(|(s, _)| s)
                         });
                         response(
                             StatusCode::OK,
                             "text/html; charset=utf-8",
-                            if record.class == Class::Viewer {
+                            if record.grants.is_coarse_projection(record.class) {
                                 web_shell::authenticated_shell_for_viewer(
                                     &csrf(&handle),
                                     snapshot.as_ref(),
