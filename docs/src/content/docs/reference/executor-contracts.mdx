@@ -481,7 +481,8 @@ itself: only the owner's template selects one.
       "adapter": "tmux",
       "executable": { "path": "/run/current-system/sw/bin/tmux", "sha256": "<sha256 of that file>" },
       "socket": "/run/user/1000/xmsg-tmux",
-      "session_prefix": "xmsg"
+      "session_prefix": "xmsg",
+      "systemd_run": { "path": "/run/current-system/sw/bin/systemd-run", "sha256": "<sha256 of that file>" }
     }
   ],
   "programs": [
@@ -531,9 +532,26 @@ adds the TUI's arguments and the keys a graceful stop sends. The template's
   on its own (the owner typed its quit command, or it crashed), the generation
   is recorded `stopped`, the audit names the exit (`terminal_exited: exit status
   7`), and the session is removed.
+- **Restarts.** With `systemd_run` set (pinned like any program), each
+  teammate's runtime starts in its own transient user scope,
+  `xmsg-teammate-<root hash>-a<admission>`, through `systemd-run --user --scope`.
+  The runtime and a tmux server it starts then live outside the executor
+  service's cgroup, so restarting or stopping the service ends neither,
+  whatever the unit's `KillMode`. The restarted `serve` re-adopts each runtime
+  that answers, so `status` keeps its attach point and `stop` still removes
+  the session. `systemd-run` needs `XDG_RUNTIME_DIR`; the executor passes its
+  own, or `/run/user/<uid>`. Without `systemd_run` (a host without systemd, or
+  the option unset) the runtime is part of the service: a restart that kills
+  the whole cgroup ends the runtime, and a tmux server the executor started,
+  with it, and the restarted `serve` records the generation `stopped`. A
+  server the owner runs (`socket` pointing at it) keeps its sessions, but a
+  session whose runtime died is no longer managed; attach to it and quit it
+  yourself.
 - **Stop.** An immediate `stop` ends the pane's process group (SIGTERM, then
-  SIGKILL), then the tmux session, and confirms the process is gone before the
-  generation is recorded `stopped`. A graceful stop sends the program's
+  SIGKILL), then the tmux session (`kill-session -t =<name>`, the exact name;
+  the session is the executor's, so anything the owner adds to it goes with
+  it), and confirms the process is gone before the generation is recorded
+  `stopped`. A graceful stop sends the program's
   `quit_keys` to the pane as `tmux send-keys` arguments (`C-c` is a key, `/exit`
   is typed text, `Enter` presses Enter). If the TUI exits within the stop's
   `timeout_ms`, the generation is `closed` with its exit status; otherwise the

@@ -227,9 +227,21 @@ impl OwnerRuntimeConfig {
         if policy.configuration.paths.runtime_root.canonicalize()? != self.root {
             return Err(SupervisorError::Directory);
         }
+        let mut environment = environment;
+        let (executable, args) = match self.scope(&policy.configuration, &selected, admission)? {
+            Some((scope, args)) => {
+                // systemd-run reaches the user manager through the runtime directory.
+                let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+                    .unwrap_or_else(|| format!("/run/user/{}", xmsg::client::current_uid()).into());
+                environment.retain(|(name, _)| name != "XDG_RUNTIME_DIR");
+                environment.push(("XDG_RUNTIME_DIR".into(), runtime_dir));
+                (scope, args)
+            }
+            None => (std::env::current_exe()?, vec!["runtime".into()]),
+        };
         Ok(TrustedProgram {
-            executable: std::env::current_exe()?,
-            args: vec!["runtime".into()],
+            executable,
+            args,
             backend: crate::runtime_process::Backend::Acp {
                 configuration: Box::new(policy.configuration.clone()),
                 admission_id: admission,
@@ -242,6 +254,50 @@ impl OwnerRuntimeConfig {
             accept_probe: None,
             environment: Some(environment),
         })
+    }
+}
+impl OwnerRuntimeConfig {
+    /// For a multiplexer teammate with `systemd_run` configured: the pinned `systemd-run` and
+    /// the arguments that start the runtime in its own transient user scope, so a restart of
+    /// the executor service ends neither the runtime nor a tmux server it starts.
+    fn scope(
+        &self,
+        configuration: &crate::runtime_config::RuntimeConfig,
+        selected: &crate::capability::ResolvedDispatch,
+        admission: i64,
+    ) -> Result<Option<(PathBuf, Vec<String>)>, SupervisorError> {
+        use sha2::{Digest, Sha256};
+        let crate::protocol::EnvironmentBackend::Multiplexer { adapter } =
+            selected.environment.backend
+        else {
+            return Ok(None);
+        };
+        let Some(scope) = &configuration.multiplexer(adapter)?.systemd_run else {
+            return Ok(None);
+        };
+        scope.verify()?;
+        let executor = std::env::current_exe()?;
+        // One unit per runtime root and admission: two executors never share a name.
+        let unit = format!(
+            "--unit=xmsg-teammate-{}-a{admission}",
+            hex::encode(&Sha256::digest(self.root.as_os_str().as_bytes())[..6])
+        );
+        Ok(Some((
+            scope.path.clone(),
+            vec![
+                "--user".into(),
+                "--scope".into(),
+                "--quiet".into(),
+                "--collect".into(),
+                unit,
+                "--".into(),
+                executor
+                    .to_str()
+                    .ok_or(ErrorCode::InvalidConfiguration)?
+                    .into(),
+                "runtime".into(),
+            ],
+        )))
     }
 }
 fn user_runtime_parent() -> Result<PathBuf, SupervisorError> {
