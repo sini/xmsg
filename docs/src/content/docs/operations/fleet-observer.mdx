@@ -388,7 +388,7 @@ When Home Manager renders the collector config, use
 to keep the email addresses out of the Nix store. Supply a UTF-8 file with one
 email address per line. The collector trims surrounding whitespace and skips
 blank lines. It reads the file at startup. The file must be a regular file
-owned by the collector's service user with mode `0600`. Home Manager requires
+owned by the collector's service user with an owner-only mode (`0400` or `0600`). Home Manager requires
 an absolute runtime path. Set exactly one of `allowlist_file` and `allowlist`.
 
 Discovery is pinned to `issuer`. Entries in `accepted_iss` are exact
@@ -428,7 +428,7 @@ commands until it verifies an allowed executor observation.
 
 An unset `upstream_token_key_file` disables offline access and upstream
 re-validation. The collector records this mode at startup. To enable the
-daily re-validation path, configure a separate owner-readable 0600 file
+daily re-validation path, configure a separate owner-only (`0400` or `0600`) file
 containing 32 random bytes. Store the file apart from the authority database.
 With `request_offline_access` enabled, the issuer stores any returned refresh
 token encrypted under that key. Providers that use extra authorization

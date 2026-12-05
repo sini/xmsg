@@ -59,14 +59,59 @@ fn runtime_allowlist_uses_private_owned_file_only() {
     assert!(settings.authority_config(vec![]).is_err(), "symlink");
 
     settings.allowlist_file = Some(path.clone());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    assert_eq!(
+        settings.authority_config(vec![]).unwrap().allowlist,
+        ["runtime@example.org", "second@example.org"]
+    );
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(settings.authority_config(vec![]).is_err(), "loose mode");
+    let loose_err = match settings.authority_config(vec![]) {
+        Ok(_) => panic!("0644 allowlist file must be rejected"),
+        Err(err) => err.to_string(),
+    };
+    assert!(
+        loose_err.contains("mission_control.allowlist_file") && loose_err.contains("0644"),
+        "unexpected loose mode error: {loose_err}"
+    );
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     std::fs::write(&path, [0xff]).unwrap();
     assert!(settings.authority_config(vec![]).is_err(), "invalid UTF-8");
 
     settings.allowlist_file = None;
     assert!(settings.authority_config(vec![]).is_err(), "no allowlist");
+}
+
+#[test]
+fn upstream_token_key_file_accepts_owner_only_0400_and_0600_and_names_errors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TempDir::new().unwrap();
+    let key_path = directory.path().join("upstream-token.key");
+    std::fs::write(&key_path, [7u8; 32]).unwrap();
+
+    // Owner-only 0400 (e.g. agenix) and 0600 must both be accepted.
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(
+        key_file(&key_path).is_ok(),
+        "0400 owner-only key file must be accepted"
+    );
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        key_file(&key_path).is_ok(),
+        "0600 owner-only key file must be accepted"
+    );
+
+    // Group/other bits must be refused with field name + mode + reason.
+    for (mode, mode_str) in [(0o640, "0640"), (0o644, "0644")] {
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let err = key_file(&key_path).unwrap_err().to_string();
+        assert!(
+            err.contains("mission_control.upstream_token_key_file")
+                && err.contains(mode_str)
+                && err.contains("owner-only (0400 or 0600)"),
+            "unexpected error for mode {mode_str}: {err}"
+        );
+    }
 }
 
 fn token_key() -> LessSafeKey {

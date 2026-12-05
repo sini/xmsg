@@ -279,8 +279,8 @@ fn watchdog() -> u64 {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("invalid Mission Control configuration")]
-    Configuration,
+    #[error("invalid Mission Control configuration: {0}")]
+    Configuration(String),
     #[error("Mission Control issuer unavailable")]
     Unavailable,
 }
@@ -314,7 +314,11 @@ impl Config {
         let allowlist = match (&self.allowlist, &self.allowlist_file) {
             (Some(inline), None) => inline.clone(),
             (None, Some(file)) => allowlist_file(file)?,
-            _ => return Err(Error::Configuration),
+            _ => {
+                return Err(Error::Configuration(
+                    "mission_control: set exactly one of allowlist or allowlist_file".into(),
+                ))
+            }
         };
         Ok(AuthorityConfig {
             allowlist,
@@ -348,21 +352,35 @@ impl Config {
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
-        let public = url::Url::parse(&self.public_origin).map_err(|_| Error::Configuration)?;
-        if public.scheme() != "https"
-            || public.origin().ascii_serialization() != self.public_origin
-            || self.native_client_id.is_empty()
-            || self.native_client_id.len() > 256
-            || self.redirect_uri != format!("{}/login/callback", self.public_origin)
-            || [
-                self.login_flow_ttl_secs,
-                self.device_code_ttl_secs,
-                self.device_poll_secs,
-                self.upstream_revalidate_secs,
-                self.jwks_refresh_secs,
-            ]
-            .into_iter()
-            .any(|value| value == 0 || value > i64::MAX as u64)
+        let public = url::Url::parse(&self.public_origin).map_err(|error| {
+            Error::Configuration(format!("mission_control.public_origin: {error}"))
+        })?;
+        if public.scheme() != "https" || public.origin().ascii_serialization() != self.public_origin
+        {
+            return Err(Error::Configuration(
+                "mission_control.public_origin: must be an https origin without path or query"
+                    .into(),
+            ));
+        }
+        if self.native_client_id.is_empty() || self.native_client_id.len() > 256 {
+            return Err(Error::Configuration(
+                "mission_control.native_client_id: must be 1..=256 bytes".into(),
+            ));
+        }
+        if self.redirect_uri != format!("{}/login/callback", self.public_origin) {
+            return Err(Error::Configuration(
+                "mission_control.redirect_uri: must equal '<public_origin>/login/callback'".into(),
+            ));
+        }
+        if [
+            self.login_flow_ttl_secs,
+            self.device_code_ttl_secs,
+            self.device_poll_secs,
+            self.upstream_revalidate_secs,
+            self.jwks_refresh_secs,
+        ]
+        .into_iter()
+        .any(|value| value == 0 || value > i64::MAX as u64)
             || self.max_handshake_header_bytes == 0
             || self.pending_handshakes_global == 0
             || self.pending_handshakes_global > tokio::sync::Semaphore::MAX_PERMITS
@@ -405,12 +423,14 @@ impl Config {
             || self.clock_skew_secs > i64::MAX as u64 / 1_000
             || self.receipt_retention_secs <= self.request_max_age_secs
         {
-            return Err(Error::Configuration);
+            return Err(Error::Configuration(
+                "mission_control: invalid numeric limit, TTL, or session limit".into(),
+            ));
         }
         if let Some(executor) = &self.executor {
             if let Err(message) = executor.validate(None) {
                 tracing::error!("{message}");
-                return Err(Error::Configuration);
+                return Err(Error::Configuration(message));
             }
         }
         Ok(())
@@ -454,19 +474,48 @@ fn opaque() -> Result<String, Error> {
     Ok(hex::encode(random::<32>()?))
 }
 
-fn private_config_file(file: &Path) -> Result<std::fs::File, Error> {
+fn private_config_file(file: &Path, field: &str) -> Result<std::fs::File, Error> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let input = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(file)
-        .map_err(|_| Error::Configuration)?;
-    let metadata = input.metadata().map_err(|_| Error::Configuration)?;
-    if !metadata.is_file()
-        || metadata.mode() & 0o7777 != 0o600
-        || metadata.uid() != crate::agent::current_uid()
-    {
-        return Err(Error::Configuration);
+        .map_err(|error| {
+            Error::Configuration(format!(
+                "{field}: cannot open '{}': {error}",
+                file.display()
+            ))
+        })?;
+    let metadata = input.metadata().map_err(|error| {
+        Error::Configuration(format!(
+            "{field}: cannot stat '{}': {error}",
+            file.display()
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(Error::Configuration(format!(
+            "{field}: '{}' is not a regular file",
+            file.display()
+        )));
+    }
+    let expected_uid = crate::agent::current_uid();
+    if metadata.uid() != expected_uid {
+        return Err(Error::Configuration(format!(
+            "{field}: '{}' is owned by uid {}, expected {expected_uid}",
+            file.display(),
+            metadata.uid()
+        )));
+    }
+    let mode = metadata.mode() & 0o7777;
+    if mode & 0o077 != 0 {
+        return Err(Error::Configuration(format!(
+            "{field}: mode {mode:04o} allows group/other access; need owner-only (0400 or 0600)"
+        )));
+    }
+    if mode & !0o600 != 0 || mode & 0o400 == 0 {
+        return Err(Error::Configuration(format!(
+            "{field}: mode {mode:04o} is not owner-only readable; need owner-only (0400 or 0600)"
+        )));
     }
     Ok(input)
 }
@@ -474,12 +523,19 @@ fn private_config_file(file: &Path) -> Result<std::fs::File, Error> {
 fn allowlist_file(file: &Path) -> Result<Vec<String>, Error> {
     const MAX_BYTES: u64 = 1024 * 1024;
     let mut text = String::new();
-    private_config_file(file)?
+    private_config_file(file, "mission_control.allowlist_file")?
         .take(MAX_BYTES + 1)
         .read_to_string(&mut text)
-        .map_err(|_| Error::Configuration)?;
+        .map_err(|error| {
+            Error::Configuration(format!(
+                "mission_control.allowlist_file: cannot read '{}': {error}",
+                file.display()
+            ))
+        })?;
     if text.len() as u64 > MAX_BYTES {
-        return Err(Error::Configuration);
+        return Err(Error::Configuration(
+            "mission_control.allowlist_file: exceeds 1 MiB limit".into(),
+        ));
     }
     Ok(text
         .lines()
@@ -491,11 +547,21 @@ fn allowlist_file(file: &Path) -> Result<Vec<String>, Error> {
 
 fn key_file(file: &Path) -> Result<LessSafeKey, Error> {
     let mut bytes = Vec::new();
-    private_config_file(file)?
+    private_config_file(file, "mission_control.upstream_token_key_file")?
         .take(33)
         .read_to_end(&mut bytes)
-        .map_err(|_| Error::Configuration)?;
-    let key = UnboundKey::new(&aead::AES_256_GCM, &bytes).map_err(|_| Error::Configuration)?;
+        .map_err(|error| {
+            Error::Configuration(format!(
+                "mission_control.upstream_token_key_file: cannot read '{}': {error}",
+                file.display()
+            ))
+        })?;
+    let key = UnboundKey::new(&aead::AES_256_GCM, &bytes).map_err(|_| {
+        Error::Configuration(format!(
+            "mission_control.upstream_token_key_file: expected 32-byte key (got {} bytes)",
+            bytes.len()
+        ))
+    })?;
     Ok(LessSafeKey::new(key))
 }
 
@@ -637,7 +703,11 @@ impl Issuer {
             .transpose()?;
         let provider = Provider::discover(config.oidc(), &config.public_origin, key.is_some())
             .await
-            .map_err(|_| Error::Configuration)?;
+            .map_err(|error| {
+                Error::Configuration(format!(
+                    "mission_control.issuer: OIDC discovery failed: {error:?}"
+                ))
+            })?;
         if key.is_none() {
             tracing::info!("Mission Control upstream revalidation disabled");
         }

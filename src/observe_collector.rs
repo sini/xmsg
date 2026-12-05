@@ -37,8 +37,8 @@ pub enum Action {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("invalid collector configuration")]
-    Configuration,
+    #[error("invalid collector configuration: {0}")]
+    Configuration(String),
     #[error("invalid Mission Control viewer policy: {0}")]
     ViewerPolicy(&'static str),
     #[error("collector storage unavailable")]
@@ -394,18 +394,21 @@ fn tls_config(
 ) -> Result<Option<tokio_rustls::TlsAcceptor>, Error> {
     let Some(tls) = &config.web_tls else {
         if !listen.ip().is_loopback() {
-            return Err(Error::Configuration);
+            return Err(Error::Configuration(
+                "web_tls: required when listen address is not loopback".into(),
+            ));
         }
         return Ok(None);
     };
-    let (chain, key) = net::credentials(&tls.cert, &tls.key).map_err(|_| Error::Configuration)?;
+    let (chain, key) = net::credentials(&tls.cert, &tls.key)
+        .map_err(|_| Error::Configuration("web_tls: invalid cert or key file".into()))?;
     let config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(
             chain,
             rustls::pki_types::PrivatePkcs8KeyDer::from(key).into(),
         )
-        .map_err(|_| Error::Configuration)?;
+        .map_err(|error| Error::Configuration(format!("web_tls: {error}")))?;
     Ok(Some(tokio_rustls::TlsAcceptor::from(Arc::new(config))))
 }
 
@@ -1098,23 +1101,32 @@ pub async fn run(args: Args) -> Result<(), Error> {
         .await
         .map_err(Error::Admin);
     }
-    let config_file = args.config.ok_or(Error::Configuration)?;
-    let mut config = Config::load(&config_file).map_err(|_| Error::Configuration)?;
+    let config_file = args
+        .config
+        .ok_or_else(|| Error::Configuration("--config is required".into()))?;
+    let mut config = Config::load(&config_file).map_err(|error| {
+        Error::Configuration(format!("config '{}': {error:?}", config_file.display()))
+    })?;
     let tls = tls_config(&config, args.listen)?;
     let clock: crate::observe_collector_store::EpochClock =
         Arc::new(crate::storage::now_epoch_secs);
     let verifier = if config.mission_control.is_none() {
         Some(
             Verifier::new(
-                config.auth.clone().ok_or(Error::Configuration)?,
+                config.auth.clone().ok_or_else(|| {
+                    Error::Configuration("auth: required when mission_control is unset".into())
+                })?,
                 clock.clone(),
             )
-            .map_err(|_| Error::Configuration)?,
+            .map_err(|error| Error::Configuration(format!("auth: {error:?}")))?,
         )
     } else {
         None
     };
-    let client = Arc::new(Client::new(&config).map_err(|_| Error::Configuration)?);
+    let client = Arc::new(
+        Client::new(&config)
+            .map_err(|error| Error::Configuration(format!("sources: {error:?}")))?,
+    );
     let policies = client
         .sources
         .iter()
@@ -1125,13 +1137,15 @@ pub async fn run(args: Args) -> Result<(), Error> {
             relay: s.relay.clone(),
         })
         .collect();
-    let directory = args.state_dir.ok_or(Error::Configuration)?;
+    let directory = args
+        .state_dir
+        .ok_or_else(|| Error::Configuration("--state-dir is required".into()))?;
     let mut issuer_tasks = tokio::task::JoinSet::new();
     let issuer = if let Some(settings) = config.mission_control.take() {
         use crate::mission_control::{
             admin,
             authority::{Authority, AuthorityError},
-            Issuer,
+            Error as McError, Issuer,
         };
         let nodes = config
             .sources
@@ -1140,10 +1154,16 @@ pub async fn run(args: Args) -> Result<(), Error> {
             .collect();
         let authority_config = settings
             .authority_config(nodes)
-            .map_err(|_| Error::Configuration)?;
+            .map_err(|error| match error {
+                McError::Configuration(reason) => Error::Configuration(reason),
+                other => Error::Configuration(other.to_string()),
+            })?;
         let prepared = Issuer::prepare(settings)
             .await
-            .map_err(|_| Error::Configuration)?;
+            .map_err(|error| match error {
+                McError::Configuration(reason) => Error::Configuration(reason),
+                other => Error::Configuration(other.to_string()),
+            })?;
         let authority =
             Authority::open(&directory, authority_config).map_err(|error| match error {
                 AuthorityError::ViewerPolicy(reason) => Error::ViewerPolicy(reason),
