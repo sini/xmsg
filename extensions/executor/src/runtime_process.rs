@@ -2309,7 +2309,12 @@ mod tests {
 
     /// A Claude ACP `available_commands_update` of about 73 KB, the size seen in the field.
     fn command_inventory(variant: usize) -> Frame {
-        let commands: Vec<_> = (0..600)
+        sized_command_inventory(variant, 600)
+    }
+
+    /// An otherwise valid inventory of `count` commands, about 122 bytes each.
+    fn sized_command_inventory(variant: usize, count: usize) -> Frame {
+        let commands: Vec<_> = (0..count)
             .map(|i| {
                 serde_json::json!({
                     "name": format!("skill-{variant}-{i}"),
@@ -2394,6 +2399,54 @@ mod tests {
             inventory_rows(&f.service),
             first,
             "identical repeats were stored"
+        );
+        assert!(
+            session.backend.try_wait().unwrap().is_none(),
+            "runtime ended"
+        );
+        status_answers(&f.service);
+        let _ = session.backend.kill();
+        let _ = session.backend.wait();
+    }
+
+    #[test]
+    fn an_oversize_command_inventory_is_omitted_and_the_last_valid_list_kept() {
+        const INVENTORY_BOUND: i64 = 256 * 1024;
+        let f = idle_fixture(1_048_576);
+        let mut session = runtime_session(&f.service, &f.configuration.paths.journal, f.driver);
+        session.observe(command_inventory(0)).unwrap();
+        let valid = inventory_rows(&f.service);
+        let oversize = sized_command_inventory(1, 2_500);
+        let Frame::Notification(n) = &oversize else {
+            unreachable!()
+        };
+        assert!(serde_json::to_vec(&n.params).unwrap().len() > INVENTORY_BOUND as usize);
+        for i in 0..3 {
+            if let Err(err) = session.observe(oversize.clone()) {
+                panic!("oversize inventory {i} ended the runtime: {err:?}");
+            }
+        }
+        assert_eq!(
+            inventory_rows(&f.service),
+            valid,
+            "an oversize inventory replaced the last valid list"
+        );
+        let omitted: (i64, i64) = f
+            .service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT count,bytes FROM command_inventory_omissions WHERE session_id='session-1' AND generation=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(omitted.0, 3, "omissions were not recorded");
+        assert!(
+            omitted.1 > INVENTORY_BOUND,
+            "omitted size not recorded: {omitted:?}"
         );
         assert!(
             session.backend.try_wait().unwrap().is_none(),

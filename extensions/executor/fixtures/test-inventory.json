@@ -384,6 +384,7 @@
   "runtime_process::descriptor_tests::native_descriptor_unsupported_limit_is_a_named_refusal",
   "runtime_process::descriptor_tests::native_exec_excludes_a_high_inheritable_unowned_socket",
   "runtime_process::metadata_tests::short_metadata_busy_retries_after_writer_release",
+  "runtime_process::tests::an_oversize_command_inventory_is_omitted_and_the_last_valid_list_kept",
   "runtime_process::tests::changed_command_inventory_is_recorded_within_its_own_bound",
   "runtime_process::tests::content_limit_ends_generation",
   "runtime_process::tests::content_overflow_is_terminal",

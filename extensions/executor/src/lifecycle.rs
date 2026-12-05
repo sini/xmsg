@@ -14,7 +14,9 @@ const MAX_QUEUED: i64 = 32;
 /// Stored bytes of command-inventory updates (`available_commands_update`) per generation. The
 /// inventory is adapter state that agents re-announce while idle, so it is charged here instead of
 /// against `max_content_bytes`: an identical repeat is not stored, and a changed list that would
-/// cross this bound replaces the earlier lists, so only the latest is kept.
+/// cross this bound replaces the earlier lists, so only the latest is kept. A list larger than the
+/// bound on its own is not stored: the last valid list stays, and the omission is counted in
+/// `command_inventory_omissions`.
 pub(crate) const MAX_COMMAND_INVENTORY_BYTES: i64 = 256 * 1024;
 const COMMAND_INVENTORY_ROW: &str = "COALESCE(json_extract(event,'$.native_event.event') IN('unknown_notification','native_child_observed') AND json_extract(event,'$.native_event.raw.update.sessionUpdate')='available_commands_update',0)";
 
@@ -246,16 +248,20 @@ impl Journal {
         }
         let at = clock()?;
         let encoded=serde_json::to_string(&serde_json::json!({"observed_at":at,"transport_epoch":native.transport_epoch,"native_event":event})).map_err(storage)?;
+        let size = i64::try_from(encoded.len()).map_err(storage)?;
+        if inventory && size > MAX_COMMAND_INVENTORY_BYTES {
+            // A list that alone exceeds its bound is not stored; the last valid list stays.
+            tx.execute("INSERT INTO command_inventory_omissions VALUES(?1,?2,1,?3,?4) ON CONFLICT(session_id,generation) DO UPDATE SET count=count+1,bytes=excluded.bytes,last_at=excluded.last_at",params![native.identity.session_id,generation,size,at]).map_err(storage)?;
+            tx.commit().map_err(journal::metadata_error)?;
+            return Ok(None);
+        }
         let bytes:i64=tx.query_row(&format!("SELECT COALESCE(SUM(length(CAST(event AS BLOB))),0) FROM execution_events WHERE session_id=?1 AND generation=?2 AND {COMMAND_INVENTORY_ROW}=?3"),params![native.identity.session_id,generation,inventory],|r|r.get(0)).map_err(storage)?;
         let limit = if inventory {
             MAX_COMMAND_INVENTORY_BYTES
         } else {
             i64::from(selected.budget.max_content_bytes)
         };
-        if bytes
-            .checked_add(i64::try_from(encoded.len()).map_err(storage)?)
-            .is_none_or(|n| n > limit)
-        {
+        if bytes.checked_add(size).is_none_or(|n| n > limit) {
             if !inventory {
                 return Err(ErrorCode::ResourceLimit);
             }
