@@ -446,6 +446,18 @@ Each kind has its own record shape. Decisions recorded before the
 field existed read as human, since the human door was the only one. Status
 shows the newest as [`last_decision`](#status-attention).
 
+<Status id="teams.human-carrier" />
+
+A human decision call can include a typed `carrier` object with
+`kind: "mission_control"`, the verified OIDC `issuer` and `subject`,
+and the Mission Control principal in `actor`. The executor accepts
+this provenance only on the authenticated human socket, records it in
+the journal's human decider, and records the actor on the audit event.
+It trusts the carrier's identity assertion after checking the human
+credential. The same request ID can replay only with the same carrier
+identity. Legacy calls can omit `carrier` and retain the existing
+wire shape and replay behavior.
+
 ### Telling the approver
 
 After a request parks, the teammate's bus client sends one message to each

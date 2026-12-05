@@ -693,16 +693,24 @@ impl Journal {
         now: i64,
         confirmation: Option<crate::approval::HumanConfirmation>,
     ) -> Result<ControlReply, ErrorCode> {
-        self.human_at(request, confirmation, &|| Ok(now))
+        self.human_at(request, confirmation, None, &|| Ok(now))
     }
     pub(crate) fn human_at(
         &mut self,
         request: ControlRequest,
         confirmation: Option<crate::approval::HumanConfirmation>,
+        carrier: Option<crate::approval::HumanCarrier>,
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
     ) -> Result<ControlReply, ErrorCode> {
         request.validate().map_err(|_| ErrorCode::MalformedFrame)?;
-        let input = input_digest(&request)?;
+        let (input, audit_actor) = match &carrier {
+            None => (input_digest(&request)?, "human-channel"),
+            Some(carrier) => {
+                let actor = carrier.validate()?;
+                let bytes = serde_json::to_vec(&(&request, carrier)).map_err(storage)?;
+                (hex::encode(Sha256::digest(bytes)), actor)
+            }
+        };
         let runtime_policy = self.runtime_policy.clone();
         let tx = self
             .db
@@ -712,7 +720,7 @@ impl Journal {
         if let Some(reply) = replay(&tx, "human-channel", &request.request_id, &input)? {
             audit(
                 &tx,
-                "human-channel",
+                audit_actor,
                 &request.request_id,
                 "historical_replay",
                 now,
@@ -808,18 +816,23 @@ impl Journal {
                     serde_json::to_string(&crate::approval::HumanDecisionCall {
                         request: request.clone(),
                         confirmation: confirmation.clone().ok_or(ErrorCode::HumanRequired)?,
+                        carrier: carrier.clone(),
                     })
                     .map_err(storage)?
                 } else {
                     serde_json::to_string(&request).map_err(storage)?
                 },
-                serde_json::to_string(&crate::approval::HUMAN_DECIDER).map_err(storage)?
+                serde_json::to_string(&crate::approval::DecisionAuthority::Human {
+                    door: crate::approval::DecisionDoor::Human,
+                    carrier: carrier.clone(),
+                })
+                .map_err(storage)?
             ],
         )
         .map_err(storage)?;
         audit(
             &tx,
-            "human-channel",
+            audit_actor,
             &args.approval_id,
             "native_decision_recorded",
             at,
@@ -862,7 +875,7 @@ impl Journal {
         .map_err(storage)?;
         audit(
             &tx,
-            "human-channel",
+            audit_actor,
             &request.request_id,
             if native {
                 "native_pending_decision_consumed"
