@@ -256,7 +256,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(metadata_error)?;
         let now = clock()?;
         if let Some(reply) = replay(&tx, principal, &request.request_id, input)? {
             audit(
@@ -266,7 +266,7 @@ impl Journal {
                 "historical_replay",
                 now,
             )?;
-            tx.commit().map_err(storage)?;
+            tx.commit().map_err(metadata_error)?;
             return Ok(reply);
         }
         if let Some(tp) = attested_principal {
@@ -633,10 +633,10 @@ impl Journal {
             policy.callers.bind(id, caller)?;
             if let Err(error) = tx.commit() {
                 policy.callers.discard(id);
-                return Err(storage(error));
+                return Err(metadata_error(error));
             }
         } else {
-            tx.commit().map_err(storage)?;
+            tx.commit().map_err(metadata_error)?;
         }
         Ok(reply)
     }
