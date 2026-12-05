@@ -6,6 +6,24 @@ import re
 import tomllib
 
 
+def expected_platform_counts(expected, platform):
+    platform_expected = dict(expected["platforms"][platform])
+    baseline = expected.get("baseline")
+    if isinstance(baseline, dict) and "base" in baseline:
+        derived = baseline["base"][platform] + sum(
+            entry["tests"]
+            for entry in baseline.get("additions", [])
+            if platform in entry.get("platforms", ("linux", "darwin"))
+        )
+        if "passed" in platform_expected and platform_expected["passed"] != derived:
+            raise ValueError(
+                f"ordinary expected passed count for {platform} is stale: "
+                f"got {platform_expected['passed']}, expected {derived}"
+            )
+        platform_expected["passed"] = derived
+    return platform_expected
+
+
 def check(expected, platform, cargo, log):
     targets = [row["path"] for row in cargo["test"]]
     required = expected["integration_targets"]
@@ -18,7 +36,7 @@ def check(expected, platform, cargo, log):
         r"^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", log, re.MULTILINE)]
     actual = dict(zip(("passed", "failed", "ignored"), (sum(row[i] for row in rows) for i in range(3))))
     actual["summaries"] = len(rows)
-    if actual != expected["platforms"][platform]:
+    if actual != expected_platform_counts(expected, platform):
         raise ValueError(f"ordinary result counts mismatch: {actual}")
     print("ordinary-suite-complete " + json.dumps({"platform": platform, "targets": len(targets), **actual}, sort_keys=True))
     return actual

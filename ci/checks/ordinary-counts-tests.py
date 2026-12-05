@@ -36,6 +36,32 @@ class CountTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "result counts mismatch"):
                 CHECK(EXPECTED, "linux", CARGO, wrong)
 
+    def test_derived_passed_and_stale_check(self):
+        derived_expected = {
+            "baseline": {
+                "base": {"linux": 1, "darwin": 2},
+                "additions": [
+                    {"tests": 1, "desc": "shared addition"},
+                    {"tests": 3, "desc": "darwin-only addition", "platforms": ["darwin"]},
+                ],
+            },
+            "integration_targets": ["tests/example.rs"],
+            "platforms": {
+                "linux": {"failed": 0, "ignored": 1, "summaries": 4},
+                "darwin": {"passed": 5, "failed": 0, "ignored": 1, "summaries": 4},
+            },
+        }
+        self.assertEqual(CHECK(derived_expected, "linux", CARGO, LOG)["passed"], 2)
+        stale_expected = {
+            **derived_expected,
+            "platforms": {
+                **derived_expected["platforms"],
+                "linux": {"passed": 99, "failed": 0, "ignored": 1, "summaries": 4},
+            },
+        }
+        with self.assertRaisesRegex(ValueError, r"stale: got 99, expected 2"):
+            CHECK(stale_expected, "linux", CARGO, LOG)
+
 
 if __name__ == "__main__":
     unittest.main()
