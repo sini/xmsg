@@ -516,7 +516,8 @@ Email selectors depend on the provider returning `email_verified: true`.
 Check this claim before relying on an email entry to narrow a group grant.
 An `expires_at` value of `"never"` keeps the grant eligible between sessions.
 Browser and native session deadlines still apply. Provide a scope for
-`operator` and `viewer`. The `owner` preset has fleet scope.
+`operator`, `approver`, and `viewer`. The `owner` preset defaults to fleet
+scope.
 
 ```json
 {
@@ -532,6 +533,13 @@ Browser and native session deadlines still apply. Provide a scope for
       "name": "reviewer",
       "match": { "email": "reviewer@example.org" },
       "preset": "viewer",
+      "scope": [{ "kind": "node", "node": "build.example.org" }],
+      "expires_at": 1799107200
+    },
+    {
+      "name": "build-approvals",
+      "match": { "email": "approver@example.org" },
+      "preset": "approver",
       "scope": [{ "kind": "node", "node": "build.example.org" }],
       "expires_at": 1799107200
     }
@@ -969,8 +977,11 @@ local node:
 time. `commands` accepts `"dispatch"`, `"stop"`, and `"decide"` (requiring
 `observe: true`). Adding `"decide"` also requires both `human_socket` and
 `human_credential_file` (both absolute, pointing to the executor's private
-human door socket and credential file on the same host/UID); Mission Control
-must run under the same UID (or with access to those private paths) and never
-forwards raw approval options or tool arguments to the browser. The collector
+human door socket and credential file on the same host/UID). Use the
+`approver` preset or add the explicit `approve` permission to authorize
+the browser principal for the target scope. Configure observation permissions
+if the principal needs to review pending approvals in Requests. Mission
+Control uses the private human door and forwards only the opaque reference,
+coarse label, and expiry to the browser. The collector
 must run under the same UID as the executor with `owner_trust: true` (or a
 configured caller bridge) and `status` grants on the sessions to observe.

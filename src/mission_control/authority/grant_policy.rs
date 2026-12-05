@@ -28,12 +28,14 @@ pub(crate) enum Permission {
     Resume,
     Stop,
     Decide,
+    Approve,
     Device,
     Admin,
 }
 
 impl Permission {
-    pub(crate) const ALL: &'static [Self] = &[
+    // Preserve the previously persisted owner and operator preset expansions.
+    const LEGACY_PRESET: &'static [Self] = &[
         Self::Observe,
         Self::ObserveFull,
         Self::History,
@@ -68,6 +70,7 @@ impl Permission {
                 | Self::Resume
                 | Self::Stop
                 | Self::Decide
+                | Self::Approve
         )
     }
 }
@@ -78,6 +81,7 @@ pub(crate) enum GrantPreset {
     Owner,
     Operator,
     Viewer,
+    Approver,
 }
 
 impl GrantPreset {
@@ -86,18 +90,24 @@ impl GrantPreset {
             Self::Owner => "owner",
             Self::Operator => "operator",
             Self::Viewer => "viewer",
+            Self::Approver => "approver",
         }
     }
 
     pub(crate) fn permissions(self) -> Vec<Permission> {
         let mut perms = match self {
-            Self::Owner => Permission::ALL.to_vec(),
-            Self::Operator => Permission::ALL
+            Self::Owner => Permission::LEGACY_PRESET.to_vec(),
+            Self::Operator => Permission::LEGACY_PRESET
                 .iter()
                 .copied()
                 .filter(|p| *p != Permission::Admin)
                 .collect(),
             Self::Viewer => vec![Permission::Observe],
+            Self::Approver => vec![
+                Permission::ObserveFull,
+                Permission::ExecutorObserve,
+                Permission::Approve,
+            ],
         };
         perms.sort_unstable();
         perms.dedup();
@@ -177,7 +187,8 @@ impl GrantEntry {
             Some(GrantPreset::Owner) => 0,
             Some(GrantPreset::Operator) => 1,
             Some(GrantPreset::Viewer) => 2,
-            None => 3,
+            Some(GrantPreset::Approver) => 3,
+            None => 4,
         }
     }
 
@@ -236,7 +247,6 @@ pub(crate) struct GrantConflict {
 
 fn deferred_unit(key: &str) -> Option<&'static str> {
     match key {
-        "approver" | "decide" => Some("G3"),
         "shared_uid" | "allow_same_lineage" => Some("G4"),
         "machine_approvals" | "delegated_approvals" | "delegated_decide" => Some("G5"),
         "per_principal_attribution" => Some("G6"),
@@ -459,8 +469,8 @@ fn parse_entry(
                 Some("owner") => GrantPreset::Owner,
                 Some("operator") => GrantPreset::Operator,
                 Some("viewer") => GrantPreset::Viewer,
-                Some("approver") => return Err(unknown_entry_value(&name, "approver")),
-                _ => return Err(error("preset requires owner, operator or viewer")),
+                Some("approver") => GrantPreset::Approver,
+                _ => return Err(error("preset requires owner, operator, viewer or approver")),
             };
             (Some(preset), preset.permissions())
         }

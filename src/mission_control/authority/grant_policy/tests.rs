@@ -97,19 +97,12 @@ fn winning_tier_conflicts_never_fall_through_and_identical_entries_coalesce() {
 
 #[test]
 fn config_refuses_unsupported_units_and_names_conflicting_emails() {
-    for (entry, unit) in [
-        (
-            json!({"match":{"email":"e"}, "preset":"approver", "expires_at":"never"}),
-            "G3",
-        ),
-        (
-            json!({"match":{"email":"e"}, "preset":"owner", "expires_at":"never","allow_same_lineage":true}),
-            "G4",
-        ),
-    ] {
-        let error = policy(json!([entry])).unwrap_err().to_string();
-        assert!(error.contains(&format!("requires unit {unit}")), "{error}");
-    }
+    let error = policy(json!([{
+        "match":{"email":"e"}, "preset":"owner", "expires_at":"never", "allow_same_lineage":true
+    }]))
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("requires unit G4"), "{error}");
 
     assert!(policy(json!([
         {"match":{"email":"e"}, "preset":"owner", "permissions":["observe"], "expires_at":"never"}
@@ -238,7 +231,8 @@ fn g2_subject_selector_beats_email_and_group_and_arbitrary_permissions_parse() {
 
 #[test]
 fn g2_coalescing_prefers_owner_preset_over_custom_regardless_of_name() {
-    let all_perms: Vec<String> = Permission::ALL
+    let owner_permissions: Vec<String> = GrantPreset::Owner
+        .permissions()
         .iter()
         .map(|p| {
             serde_json::to_value(p)
@@ -250,7 +244,7 @@ fn g2_coalescing_prefers_owner_preset_over_custom_regardless_of_name() {
         .collect();
     let policy = policy(json!([
         { "name":"a-custom", "match":{"group":"ops"},
-          "permissions":all_perms, "scope":[{"kind":"fleet"}], "expires_at":"never" },
+          "permissions":owner_permissions, "scope":[{"kind":"fleet"}], "expires_at":"never" },
         { "name":"z-owner", "match":{"group":"admin"},
           "preset":"owner", "expires_at":"never" }
     ]))
@@ -264,4 +258,47 @@ fn g2_coalescing_prefers_owner_preset_over_custom_regardless_of_name() {
     let decision = GrantPolicy::resolve(&matches).unwrap().unwrap();
     assert_eq!(decision.chosen.name, "z-owner");
     assert_eq!(decision.chosen.preset, Some(GrantPreset::Owner));
+}
+
+#[test]
+fn g3_approver_preset_has_scoped_review_and_approval_permissions() {
+    let parsed = policy(json!([{
+        "match": {"email": "approver@example.test"},
+        "preset": "approver",
+        "scope": [{"kind": "node", "node": "here"}],
+        "expires_at": 200
+    }]))
+    .unwrap();
+    let entry = &parsed.entries[0];
+    assert_eq!(entry.preset.unwrap().name(), "approver");
+    assert_eq!(
+        entry.scope,
+        vec![Scope::Node {
+            node: "here".into()
+        }]
+    );
+    assert_eq!(entry.expires_at, Some(200));
+    assert!(policy(json!([{
+        "match": {"email": "approver@example.test"},
+        "preset": "approver",
+        "expires_at": "never"
+    }]))
+    .is_err());
+    assert_eq!(
+        serde_json::to_value(&entry.permissions).unwrap(),
+        json!(["observe_full", "executor_observe", "approve"])
+    );
+}
+
+#[test]
+fn g3_explicit_approval_is_distinct_from_send_operate_and_decide() {
+    let policy = policy(json!([
+        {"match":{"email":"e"}, "permissions":["approve"], "scope":[{"kind":"fleet"}], "expires_at":"never"},
+        {"match":{"email":"o"}, "permissions":["send","operate","decide"], "scope":[{"kind":"fleet"}], "expires_at":"never"}
+    ]))
+    .unwrap();
+    let approve = Permission::Approve;
+    assert!(policy.entries[0].has_permission(approve));
+    assert!(!policy.entries[1].has_permission(approve));
+    assert!(!GrantPreset::Operator.permissions().contains(&approve));
 }
