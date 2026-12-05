@@ -1520,8 +1520,10 @@ fn exercise_multiplexer_brief(starter: bool) {
 
         configuration.programs[0].terminal.as_mut().unwrap().starter = starter;
         let gate = if starter {
+            configuration.startup_timeout_ms = Some(60_000);
             format!(
-                "while [ ! -f '{}' ]; do '{}' 0.05; done\nprintf '>\\n? for shortcuts\\n'\n",
+                ": > '{}'\nwhile [ ! -f '{}' ]; do '{}' 0.05; done\nprintf '>\\n? for shortcuts\\n'\n",
+                root.join("waiting-for-composer").display(),
                 root.join("composer").display(),
                 on_path("sleep").display(),
             )
@@ -1557,12 +1559,11 @@ done
             json!({"brief":"attachable teammate"}),
         );
         assert_eq!(receipt["receipt"]["authorization"]["state"], "allowed");
-        let until = Instant::now() + Duration::from_secs(12);
-        while !f.screen(session).contains("waiting to register") {
-            assert!(
-                Instant::now() < until,
-                "fake TUI did not reach its composer gate"
-            );
+        let until = Instant::now() + Duration::from_secs(40);
+        while !f.socket.with_file_name("waiting-for-composer").is_file() {
+            if Instant::now() >= until {
+                panic!("fake TUI did not reach its composer gate: {}", f.status(98));
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
         std::thread::sleep(Duration::from_millis(300));

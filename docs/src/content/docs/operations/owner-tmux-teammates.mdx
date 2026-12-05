@@ -7,7 +7,7 @@ import Status from '../../../components/Status.astro';
 
 Use this configuration to launch Codex, Claude and Antigravity as interactive tmux sessions from Mission Control. Each session starts in an executor-owned worktree. Its TUI handles approval prompts, and the owner can attach to its pane from a shell.
 
-The [executor fixture](https://github.com/sini/xmsg/blob/main/extensions/executor/fixtures/owner-tmux-executor.json) contains prompting and full-access templates for Codex and Claude, plus Antigravity. The [renderer](https://github.com/sini/xmsg/blob/main/extensions/executor/scripts/render-owner-tmux-config.py) fills its host-specific fields and hashes the canonical executables once per harness. When adding these teams to an existing configuration, keep team and profile IDs unique. Keep one program entry per pin and merge the named modes into its `modes` map. Each template's `resolved.program_mode` selects its terminal arguments, quit keys, native mode and profile under that pin.
+The [executor fixture](https://github.com/sini/xmsg/blob/main/extensions/executor/fixtures/owner-tmux-executor.json) contains prompting and full-access templates for Codex, Claude and Antigravity. The [renderer](https://github.com/sini/xmsg/blob/main/extensions/executor/scripts/render-owner-tmux-config.py) fills its host-specific fields and hashes the canonical executables once per harness. When adding these teams to an existing configuration, keep team and profile IDs unique. Keep one program entry per pin and merge the named modes into its `modes` map. Each template's `resolved.program_mode` selects its terminal arguments, quit keys, native mode and profile under that pin.
 
 <Status id="teams.program-modes" />
 
@@ -18,6 +18,7 @@ The [executor fixture](https://github.com/sini/xmsg/blob/main/extensions/executo
 | `claude-tmux` | `--model opus --permission-mode manual` | `C-c`, `C-c` |
 | `claude-tmux-full` | `--model opus --permission-mode bypassPermissions` | `C-c`, `C-c` |
 | `agy-tmux` | `--model gemini-4-hydrogen-medium --sandbox` | `/exit`, `Enter` |
+| `agy-tmux-full` | `--model gemini-4-hydrogen-medium --dangerously-skip-permissions` | `/exit`, `Enter` |
 
 The fixture uses Codex CLI 0.169.1 with codex-acp 2.7.0 and Claude Code 2.1.327 with claude-agent-acp 0.108.0, and Antigravity 1.5.10. With `owner_trust: true`, same-UID local callers act as the executor owner.
 
@@ -56,11 +57,12 @@ Set `mission_control.executor.lifecycle_socket` to the rendered `paths.lifecycle
 
 The session reports `ready` once its own harness registration is visible on the local bus. The executor submits the brief once as literal text followed by Enter. Registration loss clears readiness and the bus address. A later registration restores them without sending the brief again.
 
-Antigravity 1.5.10 starts its xmsg registration after the first prompt. The
-`agy-tmux` program sets `terminal.starter: true` to send one short starter
+Antigravity 1.5.10 starts its xmsg registration after the first prompt. Both
+Antigravity templates set `terminal.starter: true` to send one short starter
 turn and establish that registration. The executor trusts the exact owned
-worktree through that launch's Antigravity settings and selects the default
-agent mode, tool review, and the terminal sandbox. It waits for the empty composer and shortcuts
+worktree through that launch's Antigravity settings. The prompting template
+selects default agent mode, tool review, and the terminal sandbox. The
+owner-selected full-access mode skips native tool prompts. It waits for the empty composer and shortcuts
 footer before typing the starter. A composer that never appears is reported
 as a startup timeout. Once the pane process registers, the original brief
 goes into that TUI once. The starter is off by default for Codex and Claude.

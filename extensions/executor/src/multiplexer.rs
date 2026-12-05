@@ -571,6 +571,7 @@ pub(crate) struct Launch<'a> {
     pub(crate) program: &'a ProgramConfig,
     pub(crate) kind: MultiplexerKind,
     pub(crate) harness: Harness,
+    pub(crate) profile: crate::capability::TrustProfile,
     pub(crate) admission: i64,
     pub(crate) startup: UnixStream,
     pub(crate) lock: File,
@@ -588,6 +589,7 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         program,
         kind,
         harness,
+        profile,
         admission,
         mut startup,
         lock: _lock,
@@ -648,10 +650,14 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         arguments.insert(0, "--no-daemon".into());
     }
     if terminal.starter && harness == Harness::Agy {
+        let full_access = profile == crate::capability::TrustProfile::Unsafe
+            && arguments
+                .iter()
+                .any(|arg| arg == "--dangerously-skip-permissions");
         let settings = serde_json::json!({
             "trustedWorkspaces": [&manifest.workspace],
             "agentMode": "",
-            "toolPermission": "request-review",
+            "toolPermission": if full_access { "always-proceed" } else { "request-review" },
         });
         arguments.splice(0..0, ["--settings".into(), settings.to_string()]);
     }

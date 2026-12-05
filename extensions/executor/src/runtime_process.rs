@@ -217,6 +217,7 @@ pub(crate) fn run_until(
             program: &program,
             kind: adapter,
             harness: selected.harness,
+            profile: selected.profile.mode,
             admission,
             startup,
             lock: _lock,

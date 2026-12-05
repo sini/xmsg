@@ -174,6 +174,38 @@
           "kind": "team",
           "team_id": "agy-tmux"
         }
+      },
+      {
+        "principal": "owner",
+        "verb": "dispatch",
+        "target": {
+          "kind": "team",
+          "team_id": "agy-tmux-full"
+        }
+      },
+      {
+        "principal": "owner",
+        "verb": "stop",
+        "target": {
+          "kind": "team",
+          "team_id": "agy-tmux-full"
+        }
+      },
+      {
+        "principal": "owner",
+        "verb": "status",
+        "target": {
+          "kind": "team",
+          "team_id": "agy-tmux-full"
+        }
+      },
+      {
+        "principal": "owner",
+        "verb": "result",
+        "target": {
+          "kind": "team",
+          "team_id": "agy-tmux-full"
+        }
       }
     ],
     "profiles": [
@@ -224,6 +256,16 @@
         "harness": "agy",
         "environment": "agy-tmux",
         "mode": "safe",
+        "enabled": true,
+        "owner_selected": true
+      },
+      {
+        "id": "agy-tmux-full-owner",
+        "revision": "1",
+        "project": "@repo_id@",
+        "harness": "agy",
+        "environment": "agy-tmux-full",
+        "mode": "unsafe",
         "enabled": true,
         "owner_selected": true
       }
@@ -592,6 +634,79 @@
             "max_prompt_turns": 16
           }
         }
+      },
+      {
+        "team_id": "agy-tmux-full",
+        "profile_id": "agy-tmux-full-owner",
+        "lifecycle_verbs": [
+          "stop",
+          "status",
+          "result"
+        ],
+        "resolved": {
+          "harness": "agy",
+          "model": {
+            "provider": "google",
+            "name": "gemini-4-hydrogen-medium"
+          },
+          "environment": {
+            "id": "agy-tmux-full",
+            "executor": "local",
+            "host": "@host@",
+            "project": "@repo_id@",
+            "profile": "agy-tmux-full-owner",
+            "backend": {
+              "multiplexer": {
+                "adapter": "tmux"
+              }
+            }
+          },
+          "profile": {
+            "mode": "unsafe",
+            "owner_selection_required": true,
+            "protections": {
+              "hard_denials": {
+                "state": "unknown",
+                "reason": "native TUI protections are not qualified by check-config"
+              },
+              "approval_checkpoints": {
+                "state": "unknown",
+                "reason": "native TUI protections are not qualified by check-config"
+              }
+            }
+          },
+          "qualification": {
+            "pin_id": "agy-acp-v1",
+            "adapter_version": "1.5.10",
+            "runtime_version": "1.5.10",
+            "protocol_version": 1,
+            "profile": "unsafe",
+            "native_mode": "default",
+            "review_mode": "approval_channel_only",
+            "protocol_schema": "acp-v1",
+            "model": {
+              "provider": "google",
+              "name": "gemini-4-hydrogen-medium"
+            },
+            "effective_config_digest": "0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "workspace": {
+            "repo_identity": "@repo_id@",
+            "base_revision": "@base@",
+            "destination_selector": "owned",
+            "context_refs": [],
+            "patch_ref": null
+          },
+          "required_capabilities": [],
+          "budget": {
+            "worker_slots": 2,
+            "reviewer_slots": 0,
+            "max_wall_ms": 3600000,
+            "max_content_bytes": 1048576,
+            "max_prompt_turns": 16
+          },
+          "program_mode": "full-access"
+        }
       }
     ]
   },
@@ -745,6 +860,24 @@
           "Enter"
         ],
         "starter": true
+      },
+      "modes": {
+        "full-access": {
+          "native_mode": "default",
+          "profile": "unsafe",
+          "terminal": {
+            "arguments": [
+              "--model",
+              "gemini-4-hydrogen-medium",
+              "--dangerously-skip-permissions"
+            ],
+            "quit_keys": [
+              "/exit",
+              "Enter"
+            ],
+            "starter": true
+          }
+        }
       }
     }
   ],

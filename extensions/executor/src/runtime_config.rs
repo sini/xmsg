@@ -523,6 +523,18 @@ impl RuntimeConfig {
                         d.team_id
                     ));
                 }
+                Some(t)
+                    if d.resolved.harness == crate::protocol::Harness::Agy
+                        && d.resolved.profile.mode != crate::capability::TrustProfile::Unsafe
+                        && t.arguments.iter().any(|arg| {
+                            arg.split('=').next() == Some("--dangerously-skip-permissions")
+                        }) =>
+                {
+                    return Some(format!(
+                        "team {} needs an owner-selected unsafe profile to skip agy permissions",
+                        d.team_id
+                    ));
+                }
                 Some(_) => {}
             }
         }
