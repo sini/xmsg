@@ -19,6 +19,10 @@ const BANNED_SINK_PATTERNS = [
   /\beval\s*\(/,
   /\bnew\s+Function\b/,
   /javascript:/i,
+  /\bcreateContextualFragment\b/,
+  /\bsetHTMLUnsafe\b/,
+  /\bparseHTMLUnsafe\b/,
+  /\bDOMParser\b/,
   /\bsetAttribute\s*\(\s*["'](?:href|src)["']\s*,\s*(?=\S)(?!["'])/,
   /\.(?:href|src)\s*=\s*(?=\S)(?!["'])/,
 ];

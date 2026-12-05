@@ -175,6 +175,19 @@ pub(super) fn valid_scope(scope: &Scope) -> bool {
         Scope::Fleet | Scope::Attention => true,
         Scope::Node { node } | Scope::Executor { node } => super::authority::valid_node(node),
         Scope::Session { node, endpoint } => super::authority::valid_endpoint(node, endpoint),
+        Scope::LiveView {
+            node,
+            session_id,
+            generation,
+        } => {
+            super::authority::valid_node(node)
+                && !session_id.is_empty()
+                && session_id.len() <= 128
+                && session_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                && (1..=SAFE_INTEGER).contains(generation)
+        }
     }
 }
 

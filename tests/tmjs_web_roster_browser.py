@@ -91,6 +91,7 @@ class FixtureState:
         self.login_hits = 0
         self.records = {}  # cookie -> {"revoked": bool}
         self.idp_auto_approve = False
+        self.live_rows = []
         self.idp_origin = ""
         self.app_origin = ""
         self.grant_executor = False
@@ -311,7 +312,8 @@ def make_handler(state: FixtureState):
                                     "protocol": 1,
                                     "capabilities": ["observe", "activity"]
                                     + (["executor"] if state.grant_executor else [])
-                                    + (["commands"] if state.grant_commands else []),
+                                    + (["commands"] if state.grant_commands else [])
+                                    + (["live_view"] if "live_view" in msg["capabilities"] else []),
                                     "connection": f"c_{state.ws_attempts}",
                                     "actor": {"principal": "p_1", "display": "owner", "class": "browser"},
                                     "lease_expires_at": 1795000010000,
@@ -365,6 +367,10 @@ def make_handler(state: FixtureState):
                             ws_send_text(conn, json.dumps({
                                 **receipt, "outcome": "admitted", "executor": executor,
                             }))
+                        elif msg.get("type") == "subscribe" and msg["scope"]["kind"] == "live_view":
+                            ws_send_text(conn, json.dumps({"v": 1, "type": "subscribed", "re": msg["id"], "sub": msg["sub"], "mode": "snapshot", "stream_epoch": "live"}))
+                            ws_send_text(conn, json.dumps({"v": 1, "type": "live_rows", "sub": msg["sub"], "generation": msg["scope"]["generation"],
+                                                           "cursor": len(state.live_rows), "available": "ok", "rows": state.live_rows}))
                         elif msg.get("type") == "subscribe":
                             sub = msg["sub"]
                             kind = msg["scope"]["kind"]
@@ -1209,7 +1215,65 @@ def main():
                     ctx.close()
                     state.grant_executor = False
 
-                    print("WR-1..WR-8a + LC-11 + U2 browser gate PASS")
+                    # NV-1, NV-5, NV-6, NV-7: the owner live view renders rows literally, in cursor order.
+                    seen_token, never_token = secrets.token_hex(12), secrets.token_hex(12)
+                    hostile = [
+                        "<script>window.__pwn=9</script>",
+                        "<img src=x onerror=\"window.__pwn=10\">",
+                        "\x1b]52;c;" + base64.b64encode(b"clipboard-attack").decode() + "\x07",
+                        "\x1b]8;;https://attacker.invalid/\x07click\x1b]8;;\x07",
+                        "\x1b]0;PWNED-TITLE\x07",
+                    ]
+                    state.scenario = "auth_ssr_fixture"
+                    state.client_frames.clear()
+                    state.live_rows = [{"cursor": 1, "kind": "message", "text": f"{seen_token} first"},
+                                       {"cursor": 2, "kind": "tool", "text": "execute · completed"}] + [
+                        {"cursor": 3 + i, "kind": "message", "text": text} for i, text in enumerate(hostile)]
+                    ctx = browser.new_context()
+                    page = ctx.new_page()
+                    page.add_init_script("""window.__clip = 0;
+                        try { navigator.clipboard.writeText = () => { window.__clip++; return Promise.resolve(); }; } catch (e) {}
+                        document.addEventListener('copy', () => { window.__clip++; }, true);""")
+                    page_errors = []
+                    page.on("pageerror", lambda e: page_errors.append(str(e)))
+                    resp = page.goto(f"{origin}/#live/laptop-a/session-7/1", wait_until="domcontentloaded")
+                    assert resp.headers.get("content-security-policy") == CANONICAL_CSP
+                    live_rows = page.locator("[data-live-session='session-7'] .mc-live-row")
+                    expect(live_rows).to_have_count(len(state.live_rows), timeout=5000)
+                    hello = state.client_hellos[-1]
+                    assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "live_view"], hello
+                    cursors = [int(live_rows.nth(i).get_attribute("data-cursor")) for i in range(live_rows.count())]
+                    assert cursors == sorted(cursors) == list(range(1, len(state.live_rows) + 1)), cursors
+                    panel = page.locator("[data-live-session='session-7']")
+                    texts = [live_rows.nth(i).locator(".mc-live-text").text_content() for i in range(live_rows.count())]
+                    assert texts == [row["text"] for row in state.live_rows], texts
+                    panel_text = panel.text_content() or ""
+                    assert panel_text.count(seen_token) == 1, panel_text
+                    assert (page.content()).count(never_token) == 0
+                    assert panel.locator("script, img, a, iframe, object, embed, input, textarea, select, form").count() == 0
+                    assert panel.locator("*").count() == 1 + 2 + 1 + 3 * len(state.live_rows), panel.locator("*").count()
+                    assert page.evaluate("window.__pwn === undefined")
+                    assert page.evaluate("document.title") == "Mission Control"
+                    assert page.evaluate("window.__clip") == 0
+                    assert not page_errors, page_errors
+                    sent = {f.get("type") for f in state.client_frames}
+                    assert sent <= {"hello", "subscribe", "unsubscribe"}, sent
+                    live_subs = [f for f in state.client_frames if f.get("type") == "subscribe" and f["scope"]["kind"] == "live_view"]
+                    assert [f["scope"] for f in live_subs] == [{"kind": "live_view", "node": "laptop-a", "session_id": "session-7", "generation": 1}]
+                    live_sub = live_subs[0]["sub"]
+                    assert live_sub.startswith("live-") and live_sub != "live", live_sub
+                    # NV-6: a new generation ends the view; later rows under the old subscription never render.
+                    ws_send_text(state.ws_conns[-1], json.dumps({"v": 1, "type": "gap", "sub": live_sub, "reason": "generation_changed", "unknown_loss": False, "reset": True}))
+                    expect(panel.locator(".mc-warn")).to_have_text("ended: the session moved to a new generation", timeout=5000)
+                    ws_send_text(state.ws_conns[-1], json.dumps({"v": 1, "type": "live_rows", "sub": live_sub, "generation": 2, "cursor": 99, "available": "ok",
+                                                                 "rows": [{"cursor": 99, "kind": "message", "text": never_token}]}))
+                    page.wait_for_timeout(300)
+                    assert (page.content()).count(never_token) == 0, "a row arrived after the generation fence"
+                    assert live_rows.count() == len(state.live_rows)
+                    ctx.close()
+                    state.live_rows = []
+
+                    print("WR-1..WR-8a + LC-11 + U2 + NV browser gate PASS")
                 finally:
                     browser.close()
         except Exception:

@@ -181,6 +181,9 @@ impl Journal {
         request: &ControlRequest,
         now: i64,
     ) -> Result<ControlReply, ErrorCode> {
+        if let Action::Events(args) = &request.action {
+            return self.live_events(principal.id(), request, args);
+        }
         let caller = self
             .runtime_policy
             .is_some()
@@ -202,6 +205,9 @@ impl Journal {
         clock: &dyn Fn() -> i64,
         deadline: std::time::Instant,
     ) -> Result<ControlReply, ErrorCode> {
+        if let Action::Events(args) = &request.action {
+            return self.live_events(principal.id(), request, args);
+        }
         let caller = self
             .runtime_policy
             .is_some()
@@ -580,6 +586,7 @@ impl Journal {
             replayed: false,
             historical: false,
             turn_budget_refusal,
+            events: None,
             receipt,
             dispatch,
             decision: recorded_decision,
@@ -873,6 +880,7 @@ impl Journal {
             reconnect: None,
             turn_budget_refusal: None,
             list: None,
+            events: None,
             receipt: OperationReceipt {
                 request_id: request.request_id.clone(),
                 target: request.target.clone(),
@@ -1032,6 +1040,7 @@ impl Journal {
             result: None,
             reconnect: None,
             turn_budget_refusal: None,
+            events: None,
             list: Some(crate::protocol::ListReport {
                 observed_at: now,
                 truncated,
@@ -1626,7 +1635,10 @@ fn human_audit(
     Ok(())
 }
 
-fn session(tx: &Transaction<'_>, id: &str) -> Result<(u64, Option<String>, String), ErrorCode> {
+pub(crate) fn session(
+    tx: &Transaction<'_>,
+    id: &str,
+) -> Result<(u64, Option<String>, String), ErrorCode> {
     tx.query_row(
         "SELECT generation,active_turn,profile_id FROM sessions WHERE id=?1",
         [id],

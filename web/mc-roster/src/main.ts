@@ -10,6 +10,11 @@ const RECONNECT_BASE_MS = CLIENT_DEFAULTS.reconnect_base_ms;
 const RECONNECT_CAP_MS = CLIENT_DEFAULTS.reconnect_cap_ms;
 const RECONNECT_MAX_ATTEMPTS = CLIENT_DEFAULTS.reconnect_max_attempts;
 
+/** `#live/<node>/<session_id>/<generation>` */
+function liveHash(): RegExpExecArray | null {
+  return /^#live\/([A-Za-z0-9._-]{1,128})\/([A-Za-z0-9._-]{1,128})\/([1-9][0-9]{0,15})$/.exec(window.location.hash);
+}
+
 class MissionControlClient {
   private readonly store = new RosterStore();
   private readonly renderer: RosterRenderer;
@@ -33,6 +38,7 @@ class MissionControlClient {
   private readonly hiddenHosts = new Set<string>();
   private subscriptionLimit = 16;
   private treeSelection: { key: string; label: string } | null = null;
+  private offeredLive = false;
 
   constructor(liveRoot: HTMLElement, ssrRoot: HTMLElement | null) {
     this.viewer = liveRoot.dataset.viewer === "true";
@@ -40,6 +46,7 @@ class MissionControlClient {
   }
 
   start(): void {
+    window.addEventListener("hashchange", () => this.followHash());
     this.renderNow();
     this.connect();
     this.uiTickTimer = window.setInterval(() => {
@@ -89,6 +96,9 @@ class MissionControlClient {
         this.view = view;
         this.syncExecutorSubs();
       },
+      onStopLive: () => {
+        window.location.hash = "";
+      },
     });
   }
 
@@ -111,6 +121,62 @@ class MissionControlClient {
       this.sendSubscribe(rec.sub, { kind: "executor", node }, rec.cursor);
     }
     this.store.selectedExecutorSub = this.executorSubs.get(this.store.selectedNode ?? "") ?? null;
+  }
+
+  /** `#live/<node>/<session_id>/<generation>` opens that executor session's live view. */
+  private followHash(): void {
+    const m = liveHash();
+    if (m && this.ws && this.store.wsOpen && !this.offeredLive) {
+      // Renegotiate once so hello can offer live_view; an owner without it stays refused.
+      const old = this.ws;
+      this.ws = null;
+      this.store.wsOpen = false;
+      old.close(1000, "renegotiate");
+      this.connect();
+      return;
+    }
+    const old = this.store.live;
+    if (old && !(m && old.node === m[1] && old.sessionId === m[2] && old.generation === Number(m[3]))) {
+      this.sendJson({ v: 1, type: "unsubscribe", id: this.nextId++, sub: old.sub });
+      this.store.live = null;
+    }
+    if (m && !this.store.live && this.store.capabilities.includes("live_view")) {
+      const id = this.nextId++;
+      // A fresh sub id per view, so a frame still in flight for an earlier view never matches.
+      const sub = `live-${id}`;
+      this.store.live = {
+        sub,
+        node: m[1],
+        sessionId: m[2],
+        generation: Number(m[3]),
+        subscribeId: id,
+        rows: [],
+        available: null,
+        ended: null,
+      };
+      this.sendJson({
+        v: 1,
+        type: "subscribe",
+        id,
+        sub,
+        scope: { kind: "live_view", node: m[1], session_id: m[2], generation: Number(m[3]) },
+      });
+      if (this.store.selectedNode !== m[1]) this.selectNode(m[1]);
+    } else if (m && !this.store.live && this.store.wsOpen) {
+      // Not offered: this record does not hold live_view, or the node has it switched off.
+      this.store.live = {
+        sub: "live-none",
+        node: m[1],
+        sessionId: m[2],
+        generation: Number(m[3]),
+        subscribeId: -1,
+        rows: [],
+        available: null,
+        ended: "not available",
+      };
+      if (this.store.selectedNode !== m[1]) this.selectNode(m[1]);
+    }
+    this.renderNow();
   }
 
   private manualReconnect(): void {
@@ -250,6 +316,7 @@ class MissionControlClient {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const url = `${proto}//${window.location.host}/v1/mission-control/session`;
     this.openedThisAttempt = false;
+    this.offeredLive = liveHash() !== null;
     this.store.noteDialAttempt(Date.now());
     const ws = new WebSocket(url, "xmsg.mission-control.v1");
     this.ws = ws;
@@ -268,7 +335,10 @@ class MissionControlClient {
         type: "hello",
         id: this.nextId++,
         protocol: 1,
-        capabilities: this.viewer ? ["observe", "activity"] : ["observe", "activity", "executor", "commands"],
+        // live_view is requested only while a live view is asked for, so it stays opt-in.
+        capabilities: this.viewer
+          ? ["observe", "activity"]
+          : ["observe", "activity", "executor", "commands", ...(liveHash() ? ["live_view"] : [])],
         require: ["observe"],
         client: { name: "mc-web", version: "0.1.0" },
       });
@@ -331,6 +401,10 @@ class MissionControlClient {
           this.treeSelection = null;
         }
         this.syncExecutorSubs();
+        if (msg.type === "hello") {
+          this.store.live = null;
+          this.followHash();
+        }
         if (changed || subscriptionChanged || commandChanged || msg.type === "hello") {
           this.renderNow();
         }

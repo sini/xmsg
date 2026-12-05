@@ -38,6 +38,7 @@ pub mod content;
 mod content_admission;
 pub mod control;
 mod journal;
+mod live_events;
 pub mod unix;
 pub mod workspace;
 // Host effects stay disabled until caller and adapter qualification is verified.
