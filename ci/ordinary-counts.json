@@ -6,154 +6,44 @@
       "darwin": 1935
     },
     "additions": [
-      {
-        "tests": 53,
-        "desc": "platform-independent Mission Control command tests"
-      },
-      {
-        "tests": 24,
-        "desc": "platform-independent tailnet discovery tests"
-      },
-      {
-        "tests": 18,
-        "desc": "platform-independent tailnet review tests"
-      },
-      {
-        "tests": 12,
-        "desc": "standalone adapter tests"
-      },
-      {
-        "tests": 11,
-        "desc": "standalone extension adapter tests"
-      },
-      {
-        "tests": 3,
-        "desc": "doctor LaunchAgent tests"
-      },
-      {
-        "tests": 9,
-        "desc": "harness usage parser tests"
-      },
-      {
-        "tests": 7,
-        "desc": "transparent routing tests"
-      },
-      {
-        "tests": 8,
-        "desc": "routed list tests"
-      },
-      {
-        "tests": 2,
-        "desc": "collector snapshot retry tests"
-      },
-      {
-        "tests": 13,
-        "desc": "bounded federated list tests"
-      },
-      {
-        "tests": 1,
-        "desc": "web client export vocabulary test"
-      },
-      {
-        "tests": 16,
-        "desc": "platform-independent Mission Control viewer and Requests tests"
-      },
-      {
-        "tests": 1,
-        "desc": "Mission Control owner-only key mode test"
-      },
-      {
-        "tests": 1,
-        "desc": "collector recovered-gap test"
-      },
-      {
-        "tests": 2,
-        "desc": "strict service delivery tests"
-      },
-      {
-        "tests": 1,
-        "desc": "strict service expiry test"
-      },
-      {
-        "tests": 13,
-        "desc": "owner notifier tests"
-      },
-      {
-        "tests": 33,
-        "desc": "platform-independent Mission Control general grant tests"
-      },
-      {
-        "tests": 10,
-        "desc": "svc-exe prefix registration tests"
-      },
-      {
-        "tests": 1,
-        "desc": "CA relay leaf descriptor test"
-      },
-      {
-        "tests": 1,
-        "desc": "activity-export serve regression test"
-      },
-      {
-        "tests": 12,
-        "desc": "platform-independent Mission Control live view tests (plus 1 ignored real-executor probe)"
-      },
-      {
-        "tests": 1,
-        "desc": "cross-node counterpart projection test"
-      },
-      {
-        "tests": 18,
-        "desc": "platform-independent Mission Control decide tests"
-      },
-      {
-        "tests": 16,
-        "desc": "Mission Control G2 permission, subject selector, machine command, operate/send, upgrade, and delegated wildcard/rate tests"
-      },
-      {
-        "tests": 6,
-        "desc": "Mission Control G3 approval tests"
-      },
-      {
-        "tests": 1,
-        "desc": "private executor launch lookup test"
-      },
-      {
-        "tests": 1,
-        "desc": "Mission Control exchange history projection test"
-      },
-      {
-        "tests": 1,
-        "desc": "approval-channel configuration compatibility test"
-      },
-      {
-        "tests": 1,
-        "desc": "outbound pull attachment-ref retry test"
-      },
-      {
-        "tests": 4,
-        "desc": "Codex transcript reader tests"
-      },
-      {
-        "tests": 7,
-        "desc": "strict leaf service delivery tests"
-      },
-      {
-        "tests": 1,
-        "desc": "remote strict leaf rejection notice test"
-      },
-      {
-        "tests": 4,
-        "desc": "Claude Code transcript reader tests"
-      },
-      {
-        "tests": 1,
-        "desc": "owner notifier open_thread deadline test"
-      },
-      {
-        "tests": 4,
-        "desc": "online state-only backup and verify tests"
-      }
+      {"tests": 53, "desc": "platform-independent Mission Control command tests"},
+      {"tests": 24, "desc": "platform-independent tailnet discovery tests"},
+      {"tests": 18, "desc": "platform-independent tailnet review tests"},
+      {"tests": 12, "desc": "standalone adapter tests"},
+      {"tests": 11, "desc": "standalone extension adapter tests"},
+      {"tests": 3, "desc": "doctor LaunchAgent tests"},
+      {"tests": 9, "desc": "harness usage parser tests"},
+      {"tests": 7, "desc": "transparent routing tests"},
+      {"tests": 8, "desc": "routed list tests"},
+      {"tests": 2, "desc": "collector snapshot retry tests"},
+      {"tests": 13, "desc": "bounded federated list tests"},
+      {"tests": 1, "desc": "web client export vocabulary test"},
+      {"tests": 16, "desc": "platform-independent Mission Control viewer and Requests tests"},
+      {"tests": 1, "desc": "Mission Control owner-only key mode test"},
+      {"tests": 1, "desc": "collector recovered-gap test"},
+      {"tests": 2, "desc": "strict service delivery tests"},
+      {"tests": 1, "desc": "strict service expiry test"},
+      {"tests": 13, "desc": "owner notifier tests"},
+      {"tests": 33, "desc": "platform-independent Mission Control general grant tests"},
+      {"tests": 10, "desc": "svc-exe prefix registration tests"},
+      {"tests": 1, "desc": "CA relay leaf descriptor test"},
+      {"tests": 1, "desc": "activity-export serve regression test"},
+      {"tests": 12, "desc": "platform-independent Mission Control live view tests (plus 1 ignored real-executor probe)"},
+      {"tests": 1, "desc": "cross-node counterpart projection test"},
+      {"tests": 18, "desc": "platform-independent Mission Control decide tests"},
+      {"tests": 16, "desc": "Mission Control G2 permission, subject selector, machine command, operate/send, upgrade, and delegated wildcard/rate tests"},
+      {"tests": 6, "desc": "Mission Control G3 approval tests"},
+      {"tests": 1, "desc": "private executor launch lookup test"},
+      {"tests": 1, "desc": "Mission Control exchange history projection test"},
+      {"tests": 1, "desc": "approval-channel configuration compatibility test"},
+      {"tests": 1, "desc": "outbound pull attachment-ref retry test"},
+      {"tests": 4, "desc": "Codex transcript reader tests"},
+      {"tests": 7, "desc": "strict leaf service delivery tests"},
+      {"tests": 1, "desc": "remote strict leaf rejection notice test"},
+      {"tests": 4, "desc": "Claude Code transcript reader tests"},
+      {"tests": 1, "desc": "owner notifier open_thread deadline test"},
+      {"tests": 4, "desc": "online state-only backup and verify tests"},
+      {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
   "integration_targets": [
