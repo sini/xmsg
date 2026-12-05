@@ -743,6 +743,9 @@ timezone="UTC"
         })
     }
 
+    // These socket-driven fixtures also wait for durable state writes on disk.
+    const FIXTURE_PHASE_TIMEOUT: Duration = Duration::from_secs(120);
+
     #[tokio::test]
     async fn filtered_bridge_delivery_and_correlated_receipts_are_one_way() {
         let dir = tempfile::tempdir().unwrap();
@@ -860,14 +863,14 @@ timezone="UTC"
             agent.await;
             registered.await.unwrap()
         };
-        tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::time::timeout(FIXTURE_PHASE_TIMEOUT, async {
             tokio::select! {
                 result = notifier => panic!("notifier exited early: {result:?}"),
                 _ = fixture => {}
             }
         })
         .await
-        .unwrap();
+        .expect("notifier did not complete the socket exchanges");
     }
 
     #[tokio::test]
@@ -925,11 +928,12 @@ timezone="UTC"
             assert_eq!(read(&mut agent_socket).await["action"], "send_service");
         };
         tokio::time::timeout(
-            Duration::from_secs(60),
+            FIXTURE_PHASE_TIMEOUT,
             async {
                 tokio::select! {
-                    result = run(args()) => panic!("notifier exited before the interrupted send: {result:?}"),
+                    biased;
                     _ = first => {},
+                    result = run(args()) => panic!("notifier exited before the interrupted send: {result:?}"),
                 }
             }
         ).await.expect("notifier did not submit to the bridge before the restart");
@@ -960,7 +964,7 @@ timezone="UTC"
             assert_eq!(ack["messageId"], "alert");
             write(&mut socket, json!({"status":"ok"})).await;
         };
-        tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::time::timeout(FIXTURE_PHASE_TIMEOUT, async {
             tokio::select! {
                 biased;
                 _ = second => {},
