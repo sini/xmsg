@@ -303,7 +303,7 @@ jobs:
             ./ci#checks.x86_64-linux.tests.cargoArtifacts \
             ./ci#checks.x86_64-linux.shared-client.cargoArtifacts | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
       - name: Cargo deny (advisories, bans, licenses, sources)
-        run: nix shell --inputs-from . nixpkgs#cargo-deny -c cargo deny check advisories bans licenses sources
+        run: nix shell --inputs-from . nixpkgs#cargo-deny nixpkgs#cargo -c cargo deny check advisories bans licenses sources
       - name: Push to Attic cache
         id: attic_publish
         timeout-minutes: 10
