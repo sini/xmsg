@@ -1365,6 +1365,28 @@ pub(crate) fn runtime_disabled(db: &Connection) -> Result<bool, ErrorCode> {
     .map_err(storage)
 }
 
+/// Whether the session's dispatch selected a multiplexer environment; a session with no
+/// recorded dispatch did not.
+fn multiplexer_session(db: &Connection, session: &str) -> Result<bool, ErrorCode> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT resolved FROM admissions WHERE session_id=?1 AND verb='\"dispatch\"' ORDER BY id DESC LIMIT 1",
+            [session],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(storage)?;
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    let resolved: crate::capability::ResolvedDispatch =
+        serde_json::from_str(&raw).map_err(storage)?;
+    Ok(matches!(
+        resolved.environment.backend,
+        crate::protocol::EnvironmentBackend::Multiplexer { .. }
+    ))
+}
+
 pub(crate) fn resolved_for_target(
     db: &Connection,
     target: &Target,
@@ -1792,6 +1814,15 @@ pub(crate) fn admit_new(
         };
         let current = session(tx, id)?;
         profile(config, &current.2)?;
+        // A multiplexer pane runs the harness's own TUI: there is no ACP session for a prompt,
+        // a turn or a reconnect, whatever the turn or generation named.
+        if matches!(
+            request.action,
+            Action::Send(_) | Action::Steer(_) | Action::Interrupt(_) | Action::Resume(_)
+        ) && multiplexer_session(tx, id)?
+        {
+            return Err(ErrorCode::NotSupported);
+        }
         if let Target::Execution { generation, .. } | Target::Turn { generation, .. } = target {
             if *generation != current.0 {
                 return Err(ErrorCode::StaleGeneration);
