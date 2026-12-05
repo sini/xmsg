@@ -10,8 +10,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
 use super::authority::{
-    Audit, Authority, AuthorityConfig, AuthorityError, Class, DelegatedGrant, GrantPolicy, Record,
-    Scope, ViewerPolicy,
+    Audit, Authority, AuthorityConfig, AuthorityError, Class, DelegatedGrant, GrantPolicy,
+    Permission, Record, Scope, ViewerPolicy,
 };
 
 const SOCKET: &str = "admin.sock";
@@ -64,6 +64,8 @@ enum Mint {
         expires_at: Option<i64>,
         #[arg(long)]
         rate: u32,
+        #[arg(long)]
+        permission: Vec<String>,
     },
     Delegated {
         #[arg(long)]
@@ -82,6 +84,8 @@ enum Operation {
         scope: Vec<Scope>,
         expires_at: Option<i64>,
         rate: u32,
+        #[serde(default)]
+        permissions: Option<Vec<Permission>>,
     },
     MintDelegated {
         owner: String,
@@ -164,6 +168,7 @@ impl TryFrom<Action> for Operation {
                         scope,
                         expires_at,
                         rate,
+                        permission,
                     },
             } => Self::MintMachine {
                 owner,
@@ -174,6 +179,19 @@ impl TryFrom<Action> for Operation {
                     .collect::<Result<_, _>>()?,
                 expires_at,
                 rate,
+                permissions: if permission.is_empty() {
+                    None
+                } else {
+                    Some(
+                        permission
+                            .iter()
+                            .map(|value| {
+                                serde_json::from_value(serde_json::Value::String(value.clone()))
+                                    .map_err(|_| AdminError::Configuration)
+                            })
+                            .collect::<Result<_, _>>()?,
+                    )
+                },
             },
             Action::Mint {
                 class: Mint::Delegated { owner, grant_file },
@@ -238,8 +256,9 @@ fn apply_with_viewer_policy(
                 scope,
                 expires_at,
                 rate,
+                permissions,
             } => authority
-                .mint_machine(&owner, &name, scope, expires_at, rate)
+                .mint_machine_with_permissions(&owner, &name, scope, expires_at, rate, permissions)
                 .map(|issued| Reply::Issued {
                     handle: issued.handle,
                 }),
@@ -638,6 +657,7 @@ mod tests {
                 scope: vec![Scope::Fleet],
                 expires_at: None,
                 rate: 2,
+                permissions: None,
             },
             || panic!("live CLI must not reload config"),
         )

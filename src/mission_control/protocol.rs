@@ -637,7 +637,8 @@ mod tests {
             record(
                 Class::Browser,
                 Grants::Granted {
-                    preset: GrantPreset::Operator,
+                    preset: Some(GrantPreset::Operator),
+                    permissions: GrantPreset::Operator.permissions(),
                     scope,
                     grant_name: "scoped-operator".into(),
                 },
@@ -683,7 +684,8 @@ mod tests {
         let viewer = record(
             Class::Viewer,
             Grants::Granted {
-                preset: GrantPreset::Viewer,
+                preset: Some(GrantPreset::Viewer),
+                permissions: GrantPreset::Viewer.permissions(),
                 scope: vec![a.clone()],
                 grant_name: "viewer".into(),
             },

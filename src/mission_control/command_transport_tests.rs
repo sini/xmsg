@@ -18,7 +18,7 @@ use crate::observe_collector::tests::Fixture;
 use crate::storage::now_epoch_secs;
 
 use super::authority::{
-    AuthorityError, Class, DelegatedGrant, GrantPreset, Grants, Issued, Scope,
+    AuthorityError, Class, DelegatedGrant, GrantPreset, Grants, Issued, Permission, Scope,
     Target as GrantTarget,
 };
 use super::command::{CommandDouble, DoubleOutcome, ExactCommandAuthorityFixture};
@@ -77,7 +77,7 @@ async fn g2_g7_operator_reads_and_commands_within_the_grant_after_device_approva
     assert_eq!(browser.class, Class::Browser);
     assert!(matches!(
         &browser.grants,
-        Grants::Granted { preset: GrantPreset::Operator, scope, .. }
+        Grants::Granted { preset: Some(GrantPreset::Operator), scope, .. }
             if scope == &[Scope::Node { node: "fixture.node".into() }]
     ));
 
@@ -998,7 +998,7 @@ async fn sc8_lookup_is_reauthorized_and_read_only_past_the_ring() {
     let store = tempfile::tempdir().unwrap();
     let (issuer, fixture) = exact_command_transport_fixture(&oidc, &store).await;
     let (browser, native, _) = transport_owner_records(&issuer, &oidc.issuer());
-    let owner = browser.record.principal;
+    let owner = browser.record.principal.clone();
     let target = target();
     let foreign = delegated(&issuer, &owner, grant("foreign-holder", &[&target]));
     fixture.grant(&native.record.principal, target.clone());
@@ -1066,7 +1066,7 @@ async fn sc10_sc16_command_only_holder_recovers_without_an_owner_session() {
         let store = tempfile::tempdir().unwrap();
         let (issuer, fixture, double) = command_double_transport_fixture(&oidc, &store).await;
         let (browser, native, _) = transport_owner_records(&issuer, &oidc.issuer());
-        let owner = browser.record.principal;
+        let owner = browser.record.principal.clone();
         let target = target();
         let actor = delegated(&issuer, &owner, grant("command-only-holder", &[&target]));
         fixture.grant(&actor.record.principal, target.clone());
@@ -1167,7 +1167,7 @@ async fn sc11_delegated_command_bounds_refuse_without_submission() {
     let store = tempfile::tempdir().unwrap();
     let (issuer, fixture, double) = command_double_transport_fixture(&oidc, &store).await;
     let (browser, _, production_delegate) = transport_owner_records(&issuer, &oidc.issuer());
-    let owner = browser.record.principal;
+    let owner = browser.record.principal.clone();
     let target = target();
     let mut other_target = target.clone();
     other_target["endpoint"] = json!("claude-2@fixture.node");
@@ -1434,7 +1434,7 @@ async fn sc16_new_grant_cannot_recover_or_redrive_prior_grant() {
     let store = tempfile::tempdir().unwrap();
     let (issuer, fixture, double) = command_double_transport_fixture(&oidc, &store).await;
     let (browser, _, _) = transport_owner_records(&issuer, &oidc.issuer());
-    let owner = browser.record.principal;
+    let owner = browser.record.principal.clone();
     let target = target();
     let actor = delegated(&issuer, &owner, grant("same-holder", &[&target]));
     let original_record = actor.record.record_id.clone();
@@ -1889,7 +1889,7 @@ async fn grant_rate_cell1_mint_bound_enforces_one_to_five() {
     let store = tempfile::tempdir().unwrap();
     let (issuer, _, _) = command_double_transport_fixture(&oidc, &store).await;
     let (browser, _, _) = transport_owner_records(&issuer, &oidc.issuer());
-    let owner = browser.record.principal;
+    let owner = browser.record.principal.clone();
     let target = target();
 
     for bad_rate in [0, 6] {
@@ -2209,4 +2209,371 @@ async fn grant_rate_cell6_respects_principal_four_outstanding_cap() {
         "5th prepare hits 4-outstanding cap while grant has 1 prepare left",
     )
     .await;
+}
+
+#[tokio::test]
+async fn g2_machine_token_with_send_permission_executes_command_within_scope() {
+    let oidc = Oidc::new_at(now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let settings = serde_json::from_value(json!({
+        "public_origin": "https://collector.example",
+        "issuer": oidc.issuer(),
+        "client_id": "mc",
+        "redirect_uri": "https://collector.example/login/callback",
+        "native_client_id": "mc-native",
+        "allowlist": ["alice@example.org"],
+    }))
+    .unwrap();
+    let (issuer, commands) =
+        super::tests::exact_command_transport_fixture_with_config(&oidc, &directory, settings)
+            .await;
+    let target_a = target();
+    let mut target_b = target();
+    target_b["node"] = json!("outside.node");
+    target_b["endpoint"] = json!("claude-1@outside.node");
+    let (browser, _, _) = transport_owner_records(&issuer, &oidc.issuer());
+    let owner = browser.record.principal.clone();
+    let at = now_epoch_secs() * 1_000;
+    commands.freeze_clock(at);
+
+    let read_only = issuer
+        .authority
+        .mint_machine(&owner, "ro", vec![Scope::Fleet], None, 2)
+        .unwrap();
+    let ro_carrier = Carrier::with_issued(issuer.clone(), read_only).await;
+    let (status, denied) = ro_carrier
+        .post("prepare", prepare(REQUEST_ID, at, &target_a))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+
+    let scoped_send = issuer
+        .authority
+        .mint_machine_with_permissions(
+            &owner,
+            "sender",
+            vec![Scope::Node {
+                node: "fixture.node".into(),
+            }],
+            None,
+            2,
+            Some(vec![Permission::Send]),
+        )
+        .unwrap();
+    commands.grant(&scoped_send.record.principal, target_a.clone());
+    commands.grant(&scoped_send.record.principal, target_b.clone());
+    let send_carrier = Carrier::with_issued(issuer.clone(), scoped_send).await;
+    let (status_a, ok_a) = send_carrier
+        .post("prepare", prepare(REQUEST_ID, at, &target_a))
+        .await;
+    assert_eq!(status_a, StatusCode::OK, "{ok_a}");
+    assert_eq!(ok_a["type"], "prepared", "{ok_a}");
+    let (status_b, denied_b) = send_carrier
+        .post("prepare", prepare(STALE_ID, at, &target_b))
+        .await;
+    assert_eq!(status_b, StatusCode::NOT_FOUND, "{denied_b}");
+}
+
+#[tokio::test]
+async fn g2_delegated_wildcards_and_rate_ceiling() {
+    let oidc = Oidc::new_at(now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let settings = serde_json::from_value(json!({
+        "public_origin": "https://collector.example",
+        "issuer": oidc.issuer(),
+        "client_id": "mc",
+        "redirect_uri": "https://collector.example/login/callback",
+        "native_client_id": "mc-native",
+        "allowlist": ["alice@example.org"],
+        "delegated_wildcards": true,
+        "delegated_rate_ceiling": 8,
+    }))
+    .unwrap();
+    let (issuer, commands) =
+        super::tests::exact_command_transport_fixture_with_config(&oidc, &directory, settings)
+            .await;
+    let target_a = target();
+    let mut target_b = target();
+    target_b["node"] = json!("outside.node");
+    target_b["endpoint"] = json!("claude-1@outside.node");
+    let (browser, _, _) = transport_owner_records(&issuer, &oidc.issuer());
+    let owner = browser.record.principal.clone();
+    let at = now_epoch_secs() * 1_000;
+    commands.freeze_clock(at);
+
+    let bad_rate = DelegatedGrant {
+        holder: "helper".into(),
+        verbs: vec!["*".into()],
+        targets: vec![GrantTarget {
+            node: "fixture.node".into(),
+            endpoint: "*".into(),
+        }],
+        presenter: None,
+        expires_at: now_epoch_secs() + 300,
+        rate: 9,
+        read_scope: None,
+        confirm_verbs: Vec::new(),
+    };
+    assert!(matches!(
+        issuer.authority.mint_delegated(&owner, bad_rate),
+        Err(AuthorityError::Invalid)
+    ));
+
+    let wild = DelegatedGrant {
+        holder: "helper".into(),
+        verbs: vec!["*".into()],
+        targets: vec![GrantTarget {
+            node: "fixture.node".into(),
+            endpoint: "*".into(),
+        }],
+        presenter: None,
+        expires_at: now_epoch_secs() + 300,
+        rate: 8,
+        read_scope: None,
+        confirm_verbs: Vec::new(),
+    };
+    let issued = delegated(&issuer, &owner, wild);
+    commands.grant(&issued.record.principal, target_a.clone());
+    commands.grant(&issued.record.principal, target_b.clone());
+    let carrier = Carrier::with_issued(issuer.clone(), issued).await;
+    let (status_a, ok_a) = carrier
+        .post("prepare", prepare(REQUEST_ID, at, &target_a))
+        .await;
+    assert_eq!(status_a, StatusCode::OK, "{ok_a}");
+    assert_eq!(ok_a["type"], "prepared", "{ok_a}");
+    let (status_b, denied_b) = carrier
+        .post("prepare", prepare(STALE_ID, at, &target_b))
+        .await;
+    assert_eq!(status_b, StatusCode::NOT_FOUND, "{denied_b}");
+}
+
+#[tokio::test]
+async fn g2_machine_without_observe_reads_zero_scope() {
+    let oidc = Oidc::new_at(now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (issuer, _commands) = exact_command_transport_fixture(&oidc, &directory).await;
+    let (browser, _, _) = transport_owner_records(&issuer, &oidc.issuer());
+    let send_only = issuer
+        .authority
+        .mint_machine_with_permissions(
+            &browser.record.principal,
+            "send-only",
+            vec![Scope::Node {
+                node: "fixture.node".into(),
+            }],
+            None,
+            2,
+            Some(vec![Permission::Send]),
+        )
+        .unwrap();
+    assert!(super::transport::grants(&send_only.record).is_empty());
+}
+
+#[tokio::test]
+async fn g2_delegated_wildcards_off_refuses_at_mint_and_use() {
+    let oidc = Oidc::new_at(now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (issuer, _commands) = exact_command_transport_fixture(&oidc, &directory).await;
+    let (browser, _, _) = transport_owner_records(&issuer, &oidc.issuer());
+    let owner = browser.record.principal.clone();
+
+    for bad in [
+        DelegatedGrant {
+            holder: "wild-verb".into(),
+            verbs: vec!["*".into()],
+            targets: vec![GrantTarget {
+                node: "fixture.node".into(),
+                endpoint: "claude-1@fixture.node".into(),
+            }],
+            presenter: None,
+            expires_at: now_epoch_secs() + 300,
+            rate: 1,
+            read_scope: None,
+            confirm_verbs: Vec::new(),
+        },
+        DelegatedGrant {
+            holder: "wild-endpoint".into(),
+            verbs: vec!["send".into()],
+            targets: vec![GrantTarget {
+                node: "fixture.node".into(),
+                endpoint: "*".into(),
+            }],
+            presenter: None,
+            expires_at: now_epoch_secs() + 300,
+            rate: 1,
+            read_scope: None,
+            confirm_verbs: Vec::new(),
+        },
+        DelegatedGrant {
+            holder: "wild-node".into(),
+            verbs: vec!["send".into()],
+            targets: vec![GrantTarget {
+                node: "*".into(),
+                endpoint: "*".into(),
+            }],
+            presenter: None,
+            expires_at: now_epoch_secs() + 300,
+            rate: 1,
+            read_scope: None,
+            confirm_verbs: Vec::new(),
+        },
+    ] {
+        assert!(matches!(
+            issuer.authority.mint_delegated(&owner, bad),
+            Err(AuthorityError::Invalid)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn g2_operate_and_send_are_distinct_permissions() {
+    let oidc = Oidc::new_at(now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (mut issuer, _commands) = exact_command_transport_fixture(&oidc, &directory).await;
+    let (browser, _, _) = transport_owner_records(&issuer, &oidc.issuer());
+    let owner = browser.record.principal.clone();
+    Arc::get_mut(&mut issuer).unwrap().commands =
+        super::command::Commands::configured(Some(super::executor_wire::ExecutorConfig {
+            lifecycle_socket: directory.path().join("executor.sock"),
+            node: "fixture.node".into(),
+            observe: true,
+            commands: vec!["dispatch".into()],
+            poll_ms: 5000,
+            human_socket: None,
+            human_credential_file: None,
+        }));
+    issuer.observe_executor(&mut super::command::tests::attested_view());
+
+    let send_only = issuer
+        .authority
+        .mint_machine_with_permissions(
+            &owner,
+            "m-send",
+            vec![Scope::Fleet],
+            None,
+            2,
+            Some(vec![Permission::Send]),
+        )
+        .unwrap();
+    assert!(!issuer.commands.advertises_to(&send_only.record));
+
+    let operate_only = issuer
+        .authority
+        .mint_machine_with_permissions(
+            &owner,
+            "m-operate",
+            vec![Scope::Node {
+                node: "fixture.node".into(),
+            }],
+            None,
+            2,
+            Some(vec![Permission::Operate]),
+        )
+        .unwrap();
+    assert!(issuer.commands.advertises_to(&operate_only.record));
+    assert!(operate_only
+        .record
+        .grants
+        .allows_executor_node("fixture.node"));
+    assert!(!operate_only
+        .record
+        .grants
+        .allows_executor_node("outside.node"));
+
+    let operator_record = super::authority::Record {
+        grants: Grants::Granted {
+            preset: Some(GrantPreset::Operator),
+            permissions: GrantPreset::Operator.permissions(),
+            scope: vec![Scope::Node {
+                node: "fixture.node".into(),
+            }],
+            grant_name: "ops".into(),
+        },
+        ..browser.record.clone()
+    };
+    assert!(issuer.commands.advertises_to(&operator_record));
+    assert!(operator_record.grants.allows_executor_node("fixture.node"));
+    assert!(!operator_record.grants.allows_executor_node("outside.node"));
+
+    let viewer_record = super::authority::Record {
+        class: Class::Viewer,
+        grants: Grants::Granted {
+            preset: Some(GrantPreset::Viewer),
+            permissions: GrantPreset::Viewer.permissions(),
+            scope: vec![Scope::Fleet],
+            grant_name: "view".into(),
+        },
+        ..browser.record
+    };
+    assert!(!issuer.commands.advertises_to(&viewer_record));
+}
+
+#[tokio::test]
+async fn g2_delegated_wildcards_off_refuses_previously_minted_wildcard_at_use() {
+    previously_minted_wildcard_refused_at_use("*").await;
+}
+
+/// A concrete endpoint passes the target check, so only the wildcard verb can refuse the use.
+#[tokio::test]
+async fn g2_delegated_wildcards_off_refuses_wildcard_verb_at_use_on_a_concrete_endpoint() {
+    previously_minted_wildcard_refused_at_use("claude-1@fixture.node").await;
+}
+
+async fn previously_minted_wildcard_refused_at_use(endpoint: &str) {
+    let oidc = Oidc::new_at(now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let on_settings = serde_json::from_value(json!({
+        "public_origin": "https://collector.example",
+        "issuer": oidc.issuer(),
+        "client_id": "mc",
+        "redirect_uri": "https://collector.example/login/callback",
+        "native_client_id": "mc-native",
+        "allowlist": ["alice@example.org"],
+        "delegated_wildcards": true,
+    }))
+    .unwrap();
+    let (issuer, commands) =
+        super::tests::exact_command_transport_fixture_with_config(&oidc, &directory, on_settings)
+            .await;
+    let target_a = target();
+    let (browser, _, _) = transport_owner_records(&issuer, &oidc.issuer());
+    let at = now_epoch_secs() * 1_000;
+    commands.freeze_clock(at);
+    let wild = DelegatedGrant {
+        holder: "helper".into(),
+        verbs: vec!["*".into()],
+        targets: vec![GrantTarget {
+            node: "fixture.node".into(),
+            endpoint: endpoint.into(),
+        }],
+        presenter: None,
+        expires_at: now_epoch_secs() + 300,
+        rate: 2,
+        read_scope: None,
+        confirm_verbs: Vec::new(),
+    };
+    let issued = delegated(&issuer, &browser.record.principal, wild);
+    drop(commands);
+    drop(issuer);
+
+    let off_settings = serde_json::from_value(json!({
+        "public_origin": "https://collector.example",
+        "issuer": oidc.issuer(),
+        "client_id": "mc",
+        "redirect_uri": "https://collector.example/login/callback",
+        "native_client_id": "mc-native",
+        "allowlist": ["alice@example.org"],
+        "delegated_wildcards": false,
+    }))
+    .unwrap();
+    let (issuer, commands) =
+        super::tests::exact_command_transport_fixture_with_config(&oidc, &directory, off_settings)
+            .await;
+    issuer.authority.allow_synthetic_for_test(&issued.handle);
+    commands.freeze_clock(at);
+    commands.grant(&issued.record.principal, target_a.clone());
+    let carrier = Carrier::with_issued(issuer, issued).await;
+    let (status, denied) = carrier
+        .post("prepare", prepare(REQUEST_ID, at, &target_a))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{denied}");
 }

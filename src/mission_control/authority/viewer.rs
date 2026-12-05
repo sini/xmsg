@@ -162,7 +162,8 @@ impl ViewerPolicy {
             .map(|entry| GrantEntry {
                 name: format!("viewer_allowlist[{}]", entry.email),
                 selector: GrantSelector::Email(entry.email.clone()),
-                preset: GrantPreset::Viewer,
+                preset: Some(GrantPreset::Viewer),
+                permissions: GrantPreset::Viewer.permissions(),
                 scope: entry.scope.clone(),
                 expires_at: Some(entry.expires_at),
                 legacy_viewer: true,
@@ -170,7 +171,8 @@ impl ViewerPolicy {
             .chain(self.viewer_groups.iter().map(|entry| GrantEntry {
                 name: format!("viewer_groups[{}]", entry.group),
                 selector: GrantSelector::Group(entry.group.clone()),
-                preset: GrantPreset::Viewer,
+                preset: Some(GrantPreset::Viewer),
+                permissions: GrantPreset::Viewer.permissions(),
                 scope: entry.scope.clone(),
                 expires_at: Some(entry.expires_at),
                 legacy_viewer: true,
@@ -534,6 +536,7 @@ impl Authority {
                     name: "viewer".into(),
                     scope: grant.scope.clone(),
                     rate: u32::MAX,
+                    permissions: Vec::new(),
                 },
                 idle: at
                     .saturating_add(self.config.session_idle_secs as i64)

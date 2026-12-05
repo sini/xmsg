@@ -36,16 +36,16 @@ fn email_grants_win_without_union_including_when_they_narrow_access() {
             "narrow",
         ),
     ] {
-        let matches = policy.matching(Some(email), &groups, 100);
+        let matches = policy.matching(None, Some(email), &groups, 100);
         let decision = GrantPolicy::resolve(&matches).unwrap().unwrap();
-        assert_eq!(decision.chosen.preset, preset);
+        assert_eq!(decision.chosen.preset, Some(preset));
         assert_eq!(decision.chosen.scope, [scope]);
         assert_eq!(decision.chosen.name, name);
         assert_eq!(decision.shadowed, ["wide"]);
     }
-    let matches = policy.matching(Some("someone@example.test"), &groups, 100);
+    let matches = policy.matching(None, Some("someone@example.test"), &groups, 100);
     let decision = GrantPolicy::resolve(&matches).unwrap().unwrap();
-    assert_eq!(decision.chosen.preset, GrantPreset::Operator);
+    assert_eq!(decision.chosen.preset, Some(GrantPreset::Operator));
     assert_eq!(decision.chosen.expiry_limit(), i64::MAX);
     assert_eq!(policy.groups_claim(), Some("memberships"));
 }
@@ -61,19 +61,19 @@ fn winning_tier_conflicts_never_fall_through_and_identical_entries_coalesce() {
           "scope":[{"kind":"node","node":"here"}], "expires_at":125 }
     ]))
     .unwrap();
-    let matches = policy.matching(None, &["a".into(), "b".into()], 100);
+    let matches = policy.matching(None, None, &["a".into(), "b".into()], 100);
     assert_eq!(
         GrantPolicy::resolve(&matches).unwrap_err().entries,
         ["left", "right"]
     );
-    let matches = policy.matching(None, &["a".into(), "c".into()], 100);
+    let matches = policy.matching(None, None, &["a".into(), "c".into()], 100);
     let decision = GrantPolicy::resolve(&matches).unwrap().unwrap();
     assert_eq!(decision.chosen.name, "left");
     assert_eq!(decision.chosen.expires_at, Some(125));
     assert_eq!(decision.coalesced, ["same"]);
     let reversed = [&policy.entries[2], &policy.entries[0]];
     assert_eq!(GrantPolicy::resolve(&reversed).unwrap().unwrap(), decision);
-    assert!(policy.matching(None, &["c".into()], 125).is_empty());
+    assert!(policy.matching(None, None, &["c".into()], 125).is_empty());
 
     let legacy_owner = GrantEntry::legacy_owner("owner@example.test");
     let mut email_grant = policy.entries[0].clone();
@@ -99,18 +99,6 @@ fn winning_tier_conflicts_never_fall_through_and_identical_entries_coalesce() {
 fn config_refuses_unsupported_units_and_names_conflicting_emails() {
     for (entry, unit) in [
         (
-            json!({"match":{"email":"e"}, "preset":"owner", "permissions":["observe"], "expires_at":"never"}),
-            "G2",
-        ),
-        (
-            json!({"match":{"email":"e"}, "permissions":["observe"], "expires_at":"never"}),
-            "G2",
-        ),
-        (
-            json!({"match":{"subject":{"iss":"i","sub":"s"}}, "preset":"owner", "expires_at":"never"}),
-            "G2",
-        ),
-        (
             json!({"match":{"email":"e"}, "preset":"approver", "expires_at":"never"}),
             "G3",
         ),
@@ -122,6 +110,15 @@ fn config_refuses_unsupported_units_and_names_conflicting_emails() {
         let error = policy(json!([entry])).unwrap_err().to_string();
         assert!(error.contains(&format!("requires unit {unit}")), "{error}");
     }
+
+    assert!(policy(json!([
+        {"match":{"email":"e"}, "preset":"owner", "permissions":["observe"], "expires_at":"never"}
+    ]))
+    .is_err());
+    assert!(policy(json!([
+        {"match":{"email":"e"}, "permissions":["observe"], "expires_at":"never"}
+    ]))
+    .is_err());
 
     let error = policy(json!([
         { "name":"first", "match":{"email":"e"}, "preset":"owner", "expires_at":"never" },
@@ -165,7 +162,7 @@ fn parse_requires_nonempty_scope_and_expiry_without_a_legacy_ceiling() {
         json!([{"kind":"node","node":"here"}]),
         json!([{"kind":"fleet"},{"kind":"fleet"}]),
     ] {
-        let error = GrantPolicy::new(
+        assert!(GrantPolicy::new(
             serde_json::from_value(json!([{
                 "name":"owner", "match":{"email":"e"}, "preset":"owner",
                 "scope":scope, "expires_at":"never"
@@ -174,11 +171,97 @@ fn parse_requires_nonempty_scope_and_expiry_without_a_legacy_ceiling() {
             "groups".into(),
             &["here".into()],
         )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains("owner:") && error.contains("unit G2"),
-            "{error}"
-        );
+        .is_ok());
     }
+}
+
+#[test]
+fn g2_subject_selector_beats_email_and_group_and_arbitrary_permissions_parse() {
+    let gp = policy(json!([
+        { "name":"wide", "match":{"group":"admins"}, "preset":"operator",
+          "scope":[{"kind":"fleet"}], "expires_at":"never" },
+        { "name":"email-owner", "match":{"email":"owner@example.test"}, "preset":"owner",
+          "expires_at":"never" },
+        { "name":"sub-narrow", "match":{"subject":{"iss":"https://idp.test","sub":"sub-1"}},
+          "permissions":["send","observe","send"],
+          "scope":[{"kind":"node","node":"here"}], "expires_at":"never" }
+    ]))
+    .unwrap();
+    let groups = ["admins".into()];
+
+    let narrowed = gp.matching(
+        Some(("https://idp.test", "sub-1")),
+        Some("owner@example.test"),
+        &groups,
+        100,
+    );
+    let decision = GrantPolicy::resolve(&narrowed).unwrap().unwrap();
+    assert_eq!(decision.chosen.name, "sub-narrow");
+    assert_eq!(decision.chosen.preset, None);
+    assert_eq!(
+        decision.chosen.permissions,
+        vec![Permission::Observe, Permission::Send]
+    );
+    assert_eq!(decision.shadowed, ["wide", "email-owner"]);
+
+    let other_sub = gp.matching(
+        Some(("https://idp.test", "sub-2")),
+        Some("owner@example.test"),
+        &groups,
+        100,
+    );
+    let decision = GrantPolicy::resolve(&other_sub).unwrap().unwrap();
+    assert_eq!(decision.chosen.name, "email-owner");
+    assert_eq!(decision.shadowed, ["wide"]);
+
+    let conflict = policy(json!([
+        { "name":"s1", "match":{"subject":{"iss":"https://idp.test","sub":"sub-1"}},
+          "permissions":["observe"], "scope":[{"kind":"node","node":"here"}], "expires_at":"never" },
+        { "name":"s2", "match":{"subject":{"iss":"https://idp.test","sub":"sub-1"}},
+          "permissions":["observe","send"], "scope":[{"kind":"node","node":"here"}], "expires_at":"never" }
+    ]))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        conflict.contains("s1") && conflict.contains("s2"),
+        "{conflict}"
+    );
+
+    for bad in [
+        json!({"match":{"email":"e"}, "permissions":[], "scope":[{"kind":"fleet"}], "expires_at":"never"}),
+        json!({"match":{"email":"e"}, "permissions":["unknown_perm"], "scope":[{"kind":"fleet"}], "expires_at":"never"}),
+        json!({"match":{"subject":{"iss":"","sub":"s"}}, "permissions":["observe"], "scope":[{"kind":"fleet"}], "expires_at":"never"}),
+    ] {
+        assert!(policy(json!([bad])).is_err());
+    }
+}
+
+#[test]
+fn g2_coalescing_prefers_owner_preset_over_custom_regardless_of_name() {
+    let all_perms: Vec<String> = Permission::ALL
+        .iter()
+        .map(|p| {
+            serde_json::to_value(p)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    let policy = policy(json!([
+        { "name":"a-custom", "match":{"group":"ops"},
+          "permissions":all_perms, "scope":[{"kind":"fleet"}], "expires_at":"never" },
+        { "name":"z-owner", "match":{"group":"admin"},
+          "preset":"owner", "expires_at":"never" }
+    ]))
+    .unwrap();
+    let matches = policy.matching(
+        Some(("https://idp.test", "sub")),
+        [],
+        &["ops".into(), "admin".into()],
+        0,
+    );
+    let decision = GrantPolicy::resolve(&matches).unwrap().unwrap();
+    assert_eq!(decision.chosen.name, "z-owner");
+    assert_eq!(decision.chosen.preset, Some(GrantPreset::Owner));
 }

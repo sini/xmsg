@@ -748,8 +748,16 @@ The history request is reserved for a later release.
 
 Native credentials issued from general grants inherit the parent grant and
 expire by the parent deadline. The operator's scope also bounds command targets
-when command effects are enabled. Explicit permission sets and subject selectors
-are planned for a later unit.
+when command effects are enabled. Grant entries may also use a tier-1 `subject`
+selector (`{ "iss": "...", "sub": "..." }`, matching both `iss` and `sub`
+exactly) or an explicit `permissions` array. Enforced permissions are
+`observe`, `observe_full`, `send` (bus messaging), `operate` (executor
+lifecycle commands), `device`, and `admin` (token minting bounded by the
+minter's own `scope` and `permissions`); other parsed permission names are
+reserved for planned surfaces. Machine tokens may carry explicit `permissions`
+(via `--permission` on `mint machine`), and `delegated_wildcards` (default
+`false`) gates wildcard verbs (`*`) and wildcard targets (`*`) on delegated
+grants at both mint and use.
 
 ### Issuer defaults
 
@@ -763,6 +771,7 @@ are planned for a later unit.
 | `native_idle_secs`, `native_absolute_secs` | 30 days and 90 days |
 | `clock_skew_secs`, `jwks_refresh_secs` | 60 seconds and 3,600 seconds |
 | `revocation_slo_ms`, `authority_watchdog_ms` | 1,000 ms and 250 ms |
+| `delegated_rate_ceiling`, `delegated_wildcards` | `5` and `false` |
 
 ### Planned Mission Control read transports
 

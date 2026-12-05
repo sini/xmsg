@@ -26,6 +26,12 @@ struct RecordGrant {
     chosen: GrantEntry,
 }
 
+fn decode_record_grant(raw: &str) -> Result<RecordGrant> {
+    let mut decoded: RecordGrant = decode(raw)?;
+    decoded.chosen.backfill_permissions();
+    Ok(decoded)
+}
+
 fn legacy_entries(config: &AuthorityConfig, viewer: &ViewerPolicy) -> Vec<GrantEntry> {
     config
         .allowlist
@@ -46,9 +52,10 @@ pub(super) fn validate_policy(
 }
 
 fn grant_effects(entry: &GrantEntry) -> &'static str {
-    match entry.preset {
-        GrantPreset::Owner | GrantPreset::Operator => "effects run with host-owner authority",
-        GrantPreset::Viewer => "read-only",
+    if entry.permissions.iter().any(|p| p.is_host_owner_effect()) {
+        "effects run with host-owner authority"
+    } else {
+        "read-only"
     }
 }
 
@@ -58,7 +65,8 @@ pub(super) fn log_policy(config: &AuthorityConfig, viewer: &ViewerPolicy, policy
         tracing::info!(
             grant = entry.name,
             tier = entry.tier(),
-            preset = entry.preset.name(),
+            preset = entry.preset.map_or("custom", GrantPreset::name),
+            permissions = ?entry.permissions,
             scope = ?entry.scope,
             effects,
             "Mission Control grant configured"
@@ -122,10 +130,18 @@ impl SelectorProof {
             &self.viewer_groups,
         );
         let legacy = legacy_entries(config, viewer);
-        let mut matches = policy.matching(self.emails(), &group_values, at);
+        let mut matches = policy.matching(
+            Some((self.issuer.as_str(), self.subject.as_str())),
+            self.emails(),
+            &group_values,
+            at,
+        );
         matches.extend(legacy.iter().filter(|entry| {
             entry.is_active(at)
                 && match &entry.selector {
+                    GrantSelector::Subject { iss, sub } => {
+                        iss == &self.issuer && sub == &self.subject
+                    }
                     GrantSelector::Email(email) => {
                         (!entry.legacy_viewer || current_issuer)
                             && self.emails().any(|candidate| candidate == email)
@@ -150,6 +166,7 @@ fn audit_decision(
         Some(grant) => (
             Some(grant.name.as_str()),
             Some(match grant.selector {
+                GrantSelector::Subject { .. } => "subject",
                 GrantSelector::Email(_) => "email",
                 GrantSelector::Group(_) => "group",
             }),
@@ -187,14 +204,14 @@ fn bind_principal(
 ) -> Result<String> {
     let email = match &grant.selector {
         GrantSelector::Email(email) => Some(email.as_str()),
-        GrantSelector::Group(_) => None,
+        GrantSelector::Subject { .. } | GrantSelector::Group(_) => None,
     };
     let (lookup, insert) = match (grant.preset, email) {
-        (GrantPreset::Owner, Some(_)) => (
+        (Some(GrantPreset::Owner), Some(_)) => (
             "SELECT principal FROM owners WHERE issuer=?1 AND subject=?2",
             "INSERT INTO owners(principal, issuer, subject, email, entitled) VALUES (?1, ?2, ?3, ?4, 1)",
         ),
-        (GrantPreset::Viewer, _) => (
+        (Some(GrantPreset::Viewer), _) => (
             "SELECT principal FROM viewers WHERE issuer=?1 AND subject=?2",
             "INSERT INTO viewers(principal, issuer, subject) VALUES (?1, ?2, ?3)",
         ),
@@ -209,7 +226,7 @@ fn bind_principal(
         })
         .optional()?;
     let principal = if let Some(principal) = bound {
-        if grant.preset == GrantPreset::Owner && email.is_some() {
+        if grant.preset == Some(GrantPreset::Owner) && email.is_some() {
             tx.execute(
                 "UPDATE owners SET entitled=1 WHERE principal=?1",
                 [&principal],
@@ -218,7 +235,7 @@ fn bind_principal(
         principal
     } else {
         let principal = opaque()?;
-        if grant.preset == GrantPreset::Viewer {
+        if grant.preset == Some(GrantPreset::Viewer) {
             tx.execute(insert, params![principal, proof.issuer, proof.subject])?;
         } else {
             tx.execute(
@@ -246,15 +263,13 @@ fn bind_winning_emails<'a>(
 ) -> Result<()> {
     let chosen = &decision.chosen;
     let statement = match chosen.preset {
-        GrantPreset::Owner => {
+        Some(GrantPreset::Owner) if matches!(chosen.selector, GrantSelector::Email(_)) => {
             "INSERT OR IGNORE INTO owner_email_aliases(email, principal) VALUES (?1, ?2)"
         }
-        GrantPreset::Viewer => {
+        Some(GrantPreset::Viewer) => {
             "INSERT OR IGNORE INTO viewer_emails(email, principal) VALUES (?1, ?2)"
         }
-        GrantPreset::Operator => {
-            "INSERT OR IGNORE INTO general_emails(email, principal) VALUES (?1, ?2)"
-        }
+        _ => "INSERT OR IGNORE INTO general_emails(email, principal) VALUES (?1, ?2)",
     };
     if let GrantSelector::Email(email) = &chosen.selector {
         tx.execute(statement, params![email, principal])?;
@@ -413,7 +428,7 @@ impl Authority {
             }
         };
         let chosen = &decision.chosen;
-        if chosen.preset == GrantPreset::Owner {
+        if chosen.preset == Some(GrantPreset::Owner) {
             let legacy_viewer: Option<String> = tx.query_row(
                 "SELECT v.principal FROM records r
                     JOIN viewers v ON v.principal = json_extract(r.record, '$.principal')
@@ -453,26 +468,30 @@ impl Authority {
         )?;
         proof.refresh_email_bindings(&tx)?;
         let (class, grants) = match chosen.preset {
-            GrantPreset::Owner => (Class::Browser, Grants::Owner),
-            GrantPreset::Operator => (
-                Class::Browser,
-                Grants::Granted {
-                    preset: chosen.preset,
-                    scope: chosen.scope.clone(),
-                    grant_name: chosen.name.clone(),
-                },
-            ),
-            GrantPreset::Viewer => (
+            Some(GrantPreset::Owner) if chosen.scope == [Scope::Fleet] => {
+                (Class::Browser, Grants::Owner)
+            }
+            Some(GrantPreset::Viewer) => (
                 Class::Viewer,
                 Grants::Machine {
                     name: "viewer".into(),
                     scope: chosen.scope.clone(),
                     rate: u32::MAX,
+                    permissions: Vec::new(),
+                },
+            ),
+            _ => (
+                Class::Browser,
+                Grants::Granted {
+                    preset: chosen.preset,
+                    permissions: chosen.permissions.clone(),
+                    scope: chosen.scope.clone(),
+                    grant_name: chosen.name.clone(),
                 },
             ),
         };
         if let Some(refresh) = refresh.filter(|_| class != Class::Viewer) {
-            if chosen.preset == GrantPreset::Owner
+            if chosen.preset == Some(GrantPreset::Owner)
                 && matches!(chosen.selector, GrantSelector::Email(_))
             {
                 save_refresh(&tx, &principal, refresh, at)?;
@@ -587,14 +606,17 @@ impl State {
             return Ok(false);
         }
         if let Some((_, saved)) = self.general_grant(&record.record_id)? {
-            let saved: RecordGrant = decode(&saved)?;
+            let saved = decode_record_grant(&saved)?;
             let sql = match (&saved.chosen.preset, &saved.chosen.selector) {
-                (GrantPreset::Viewer, _) =>
-                    "SELECT EXISTS(SELECT 1 FROM viewers WHERE principal=?1 AND issuer=?2 AND subject=?3)",
-                (GrantPreset::Owner, GrantSelector::Email(_)) =>
-                    "SELECT EXISTS(SELECT 1 FROM owners WHERE principal=?1 AND issuer=?2 AND subject=?3 AND entitled=1)",
-                _ =>
-                    "SELECT EXISTS(SELECT 1 FROM general_principals WHERE principal=?1 AND issuer=?2 AND subject=?3)",
+                (Some(GrantPreset::Viewer), _) => {
+                    "SELECT EXISTS(SELECT 1 FROM viewers WHERE principal=?1 AND issuer=?2 AND subject=?3)"
+                }
+                (Some(GrantPreset::Owner), GrantSelector::Email(_)) => {
+                    "SELECT EXISTS(SELECT 1 FROM owners WHERE principal=?1 AND issuer=?2 AND subject=?3 AND entitled=1)"
+                }
+                _ => {
+                    "SELECT EXISTS(SELECT 1 FROM general_principals WHERE principal=?1 AND issuer=?2 AND subject=?3)"
+                }
             };
             let present: bool = self.conn.query_row(
                 sql,
@@ -619,13 +641,34 @@ impl State {
 impl State {
     pub(super) fn machine_admin_expiry(&self, record: &Record, at: i64) -> Result<Option<i64>> {
         let principal = owner_for(record);
-        let expiry = self.email_owner_expiry(principal, at)?;
-        if expiry.is_some() || record.parent_record.is_none() {
-            return Ok(expiry);
+        let allowlist: String =
+            self.conn
+                .query_row("SELECT allowlist FROM metadata WHERE id=1", [], |row| {
+                    row.get(0)
+                })?;
+        let config = AuthorityConfig {
+            allowlist: decode(&allowlist)?,
+            ..AuthorityConfig::default()
+        };
+        if let Some(decision) = resolve_email_owner_decision(
+            &self.conn,
+            &config,
+            &self.viewer_policy,
+            &self.grant_policy,
+            principal,
+            at,
+        )? {
+            return Ok(machine_within_minter(record, &decision.chosen)
+                .then_some(decision.chosen.expiry_limit()));
+        }
+        if record.parent_record.is_none() {
+            return Ok(None);
         }
         Ok(self
-            .admin_record(principal, at)?
-            .map(|admin| admin.absolute_expires_at))
+            .admin_record_grant(principal, at)?
+            .and_then(|(admin, minter)| {
+                machine_within_minter(record, &minter).then_some(admin.absolute_expires_at)
+            }))
     }
 
     pub(super) fn email_owner_expiry(&self, principal: &str, at: i64) -> Result<Option<i64>> {
@@ -648,7 +691,38 @@ impl State {
         )
     }
 
+    pub(super) fn minter_grant(&self, principal: &str, at: i64) -> Result<Option<GrantEntry>> {
+        let allowlist: String =
+            self.conn
+                .query_row("SELECT allowlist FROM metadata WHERE id=1", [], |row| {
+                    row.get(0)
+                })?;
+        let config = AuthorityConfig {
+            allowlist: decode(&allowlist)?,
+            ..AuthorityConfig::default()
+        };
+        if let Some(decision) = resolve_email_owner_decision(
+            &self.conn,
+            &config,
+            &self.viewer_policy,
+            &self.grant_policy,
+            principal,
+            at,
+        )? {
+            return Ok(Some(decision.chosen));
+        }
+        Ok(self
+            .admin_record_grant(principal, at)?
+            .map(|(_, entry)| entry))
+    }
+
     pub(super) fn admin_record(&self, principal: &str, at: i64) -> Result<Option<Record>> {
+        Ok(self
+            .admin_record_grant(principal, at)?
+            .map(|(record, _)| record))
+    }
+
+    fn admin_record_grant(&self, principal: &str, at: i64) -> Result<Option<(Record, GrantEntry)>> {
         let allowlist: String =
             self.conn
                 .query_row("SELECT allowlist FROM metadata WHERE id=1", [], |row| {
@@ -662,7 +736,6 @@ impl State {
             "SELECT r.id, g.decision FROM general_records g JOIN records r ON r.id = g.record_id
              WHERE json_extract(r.record, '$.principal') = ?1
                AND json_extract(r.record, '$.class') = 'browser'
-               AND json_extract(g.decision, '$.chosen.preset') = 'owner'
                AND json_extract(r.record, '$.revoked') = 0
                AND json_extract(r.record, '$.absolute_expires_at') > ?2
              ORDER BY json_extract(r.record, '$.absolute_expires_at') DESC, r.id",
@@ -677,15 +750,98 @@ impl State {
                 continue;
             }
             let decision: String = row.get(1)?;
-            let mut saved: RecordGrant = decode(&decision)?;
+            let mut saved = decode_record_grant(&decision)?;
+            if !saved.chosen.has_permission(Permission::Admin) {
+                continue;
+            }
             saved.proof.refresh_email_bindings(&self.conn)?;
             if matches!(saved.proof.resolve(&config, &self.viewer_policy, &self.grant_policy, at),
                 Ok(Some(current)) if current.chosen == saved.chosen)
             {
-                return Ok(Some(record.clone()));
+                return Ok(Some((record.clone(), saved.chosen)));
             }
         }
         Ok(None)
+    }
+}
+
+fn resolve_email_owner_decision(
+    conn: &Connection,
+    config: &AuthorityConfig,
+    viewer: &ViewerPolicy,
+    policy: &GrantPolicy,
+    principal: &str,
+    at: i64,
+) -> Result<Option<GrantDecision>> {
+    let mut owner_stmt = conn
+        .prepare("SELECT issuer, subject, email FROM owners WHERE principal=?1 AND entitled=1")?;
+    let owner_rows = owner_stmt
+        .query_map([principal], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if owner_rows.is_empty() {
+        return Ok(None);
+    }
+    let mut alias_stmt = conn.prepare(
+        "SELECT a.email FROM owner_email_aliases a JOIN owners o USING(principal)
+         WHERE o.principal=?1 AND o.entitled=1",
+    )?;
+    let mut emails: HashSet<String> = owner_rows
+        .iter()
+        .map(|(_, _, email)| email.clone())
+        .collect();
+    for alias in alias_stmt.query_map([principal], |row| row.get::<_, String>(0))? {
+        emails.insert(alias?);
+    }
+    let subjects: HashSet<(String, String)> = owner_rows
+        .into_iter()
+        .map(|(issuer, subject, _)| (issuer, subject))
+        .collect();
+    let legacy = legacy_entries(config, viewer);
+    let matched = policy
+        .entries
+        .iter()
+        .chain(&legacy)
+        .filter(|entry| {
+            entry.is_active(at)
+                && match &entry.selector {
+                    GrantSelector::Subject { iss, sub } => {
+                        subjects.contains(&(iss.clone(), sub.clone()))
+                    }
+                    GrantSelector::Email(value) => emails.contains(value),
+                    GrantSelector::Group(_) => false,
+                }
+        })
+        .collect::<Vec<_>>();
+    Ok(match GrantPolicy::resolve(&matched) {
+        Ok(Some(decision)) if decision.chosen.has_permission(Permission::Admin) => Some(decision),
+        _ => None,
+    })
+}
+
+fn machine_within_minter(record: &Record, minter: &GrantEntry) -> bool {
+    let Grants::Machine {
+        scope, permissions, ..
+    } = &record.grants
+    else {
+        return true;
+    };
+    if !scope
+        .iter()
+        .all(|requested| super::scope_contained(requested, &minter.scope))
+    {
+        return false;
+    }
+    let minter_perms = minter.effective_permissions();
+    if permissions.is_empty() {
+        minter_perms.contains(&Permission::ObserveFull)
+    } else {
+        permissions.iter().all(|perm| minter_perms.contains(perm))
     }
 }
 
@@ -697,30 +853,10 @@ fn email_owner_expiry(
     principal: &str,
     at: i64,
 ) -> Result<Option<i64>> {
-    let mut stmt = conn.prepare(
-        "SELECT email FROM owners WHERE principal=?1 AND entitled=1
-             UNION SELECT a.email FROM owner_email_aliases a JOIN owners o USING(principal)
-             WHERE o.principal=?1 AND o.entitled=1",
-    )?;
-    let emails: HashSet<String> = stmt
-        .query_map([principal], |row| row.get(0))?
-        .collect::<std::result::Result<_, _>>()?;
-    let legacy = legacy_entries(config, viewer);
-    let matched = policy
-        .entries
-        .iter()
-        .chain(&legacy)
-        .filter(|entry| {
-            entry.is_active(at)
-                && matches!(&entry.selector, GrantSelector::Email(value) if emails.contains(value))
-        })
-        .collect::<Vec<_>>();
-    Ok(match GrantPolicy::resolve(&matched) {
-        Ok(Some(decision)) if decision.chosen.preset == GrantPreset::Owner => {
-            Some(decision.chosen.expiry_limit())
-        }
-        _ => None,
-    })
+    Ok(
+        resolve_email_owner_decision(conn, config, viewer, policy, principal, at)?
+            .map(|decision| decision.chosen.expiry_limit()),
+    )
 }
 
 pub(super) fn persist_general_policy(
@@ -755,7 +891,7 @@ pub(super) fn persist_general_policy(
         let Some(saved) = saved else {
             continue;
         };
-        let mut saved: RecordGrant = decode(&saved)?;
+        let mut saved = decode_record_grant(&saved)?;
         saved.proof.refresh_email_bindings(tx)?;
         let matches = saved
             .proof
@@ -804,9 +940,18 @@ pub(super) fn persist_general_policy(
                 && matches!(entry.record.class, Class::Machine | Class::Delegated)
                 && entry.record.parent_record.is_none()
         }) {
-            if email_owner_expiry(tx, config, viewer, policy, owner_for(&entry.record), at)?
-                .is_none_or(|deadline| deadline < entry.record.absolute_expires_at)
-            {
+            if resolve_email_owner_decision(
+                tx,
+                config,
+                viewer,
+                policy,
+                owner_for(&entry.record),
+                at,
+            )?
+            .is_none_or(|decision| {
+                decision.chosen.expiry_limit() < entry.record.absolute_expires_at
+                    || !machine_within_minter(&entry.record, &decision.chosen)
+            }) {
                 revoke.push(entry);
             }
         }
@@ -1026,7 +1171,7 @@ mod tests {
         assert!(matches!(
             second.record.grants,
             Grants::Granted {
-                preset: GrantPreset::Operator,
+                preset: Some(GrantPreset::Operator),
                 ..
             }
         ));
@@ -1194,31 +1339,17 @@ pub(super) fn reconcile_email_owners(
     at: i64,
 ) -> Result<(i64, Vec<Record>)> {
     let owners = {
-        let mut select = tx.prepare(
-            "SELECT principal, email FROM owners WHERE entitled=1
-             UNION SELECT a.principal, a.email FROM owner_email_aliases a
-             JOIN owners o USING(principal) WHERE o.entitled=1",
-        )?;
-        let rows = select.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
+        let mut select = tx.prepare("SELECT DISTINCT principal FROM owners WHERE entitled=1")?;
+        let rows = select.query_map([], |row| row.get::<_, String>(0))?;
         rows.collect::<std::result::Result<Vec<_>, _>>()?
     };
-    let retained: HashSet<_> = owners
-        .iter()
-        .filter_map(|(principal, email)| {
-            (config.allowlist.contains(email) || policy.entries.iter().any(|entry| {
-            entry.preset == GrantPreset::Owner && entry.is_active(at)
-                && matches!(&entry.selector, GrantSelector::Email(selector) if selector == email)
-        })).then_some(principal.as_str())
-        })
-        .collect();
-    let removed: HashSet<_> = owners
-        .iter()
-        .filter_map(|(principal, _)| {
-            (!retained.contains(principal.as_str())).then_some(principal.as_str())
-        })
-        .collect();
+    let viewer = ViewerPolicy::default();
+    let mut removed = Vec::new();
+    for principal in &owners {
+        if resolve_email_owner_decision(tx, config, &viewer, policy, principal, at)?.is_none() {
+            removed.push(principal.as_str());
+        }
+    }
     if removed.is_empty() {
         return Ok((generation, Vec::new()));
     }

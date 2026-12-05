@@ -197,7 +197,7 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		id: 'mission-control.grant-permissions',
 		title: 'Explicit permissions and subject selectors',
 		owner: 'sini',
-		evidence: [],
+		evidence: [{ path: 'src/mission_control/authority/grant_policy.rs', anchor: 'pub(crate) enum Permission' }],
 		plannedSince: '2026-12-04',
 	},
 	'mission-control.grant-approvals': {
