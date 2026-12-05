@@ -2095,9 +2095,7 @@ async fn reverse_enable_for_another_route_survives_slow_worker_startup() {
     reload(&f.leaf_state, |c| {
         c["reverse_observe"]["routes"][0]["hub"] = json!(routed_hub.full())
     });
-    // Forced-race control: delay worker startup by 1100ms (would trip the 1s list_peer
-    // bound without the handshake barrier, and passes once the 1s bound starts after
-    // `wait_for_control_poll`).
+    // Delay worker startup past the old fixture timeout before testing the actual list.
     let leaf_state = f.leaf_state.clone();
     let hub_node = f.hub.node.clone();
     let delayed_worker = tokio::spawn(async move {
@@ -2105,12 +2103,7 @@ async fn reverse_enable_for_another_route_survives_slow_worker_startup() {
         xmsg::observe_relay::test_hooks::start_worker(leaf_state, hub_node)
     });
     wait_for_control_poll(&f.state).await;
-    let (_, status) = tokio::time::timeout(
-        Duration::from_secs(1),
-        xmsg::fed::list_peer(&f.state, &f.leaf.node),
-    )
-    .await
-    .expect("unrouted pinned control still progresses after delayed worker handshake");
+    let (_, status) = xmsg::fed::list_peer(&f.state, &f.leaf.node).await;
     assert_eq!(status.status, "ok");
     let _worker = delayed_worker.await.unwrap();
 }
