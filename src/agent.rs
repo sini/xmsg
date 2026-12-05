@@ -1504,6 +1504,7 @@ pub async fn handle_agent_frame(
         AgentFrame::SendService {
             to,
             text,
+            expires_at,
             idempotency_key,
             ..
         } => {
@@ -1522,6 +1523,7 @@ pub async fn handle_agent_frame(
                 &to,
                 &text,
                 idempotency_key.as_deref(),
+                expires_at,
             )
             .await
             .map(|r| {
