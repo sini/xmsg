@@ -29,11 +29,13 @@ use xmsg_executor::{
 };
 
 const EXECUTOR: &str = env!("CARGO_BIN_EXE_xmsg-executor");
-/// A TUI stand-in: it prints a ready line with a token from its launch environment, echoes what
+/// A TUI stand-in: it prints a ready line with a token from its launch environment and whether
+/// it inherited `XMSG_TEST_MARKER` (it never should), echoes what
 /// is typed, and exits on `/exit` (status 0) or `/quit7` (status 7). Shell builtins only, so it
 /// runs with the launch environment's empty search path.
 const FAKE_TUI: &str = r#"#!/bin/sh
 printf 'fake-tui ready %s\n' "$FAKE_TUI_TOKEN"
+printf 'marker=%s\n' "${XMSG_TEST_MARKER:-absent}"
 while IFS= read -r line; do
   case "$line" in
     /exit) exit 0 ;;
@@ -243,7 +245,14 @@ fn configuration(root: &Path, tmux: PinnedExecutable, quit_keys: Vec<String>) ->
                 team_id: "team".into(),
                 profile_id: "safe".into(),
                 resolved,
-                lifecycle_verbs: vec![Verb::Stop, Verb::Status],
+                lifecycle_verbs: vec![
+                    Verb::Send,
+                    Verb::Steer,
+                    Verb::Interrupt,
+                    Verb::Resume,
+                    Verb::Stop,
+                    Verb::Status,
+                ],
             }],
         },
         paths: ServicePaths {
@@ -307,6 +316,15 @@ fn write_config(dir: &Path, configuration: &RuntimeConfig) -> PathBuf {
 
 /// Starts `serve` on a fresh configuration and waits until its lifecycle socket answers.
 fn start(quit_keys: &[&str]) -> Option<Fixture> {
+    start_with(quit_keys, |_, _| None)
+}
+
+/// [`start`], where `prepare` runs with the real tmux and the configured socket before `serve`
+/// starts and may return a different program to pin as tmux.
+fn start_with(
+    quit_keys: &[&str],
+    prepare: impl FnOnce(&Path, &Path) -> Option<PathBuf>,
+) -> Option<Fixture> {
     let tmux = tmux()?;
     // /tmp keeps every socket path inside sun_path.
     let dir = tempfile::Builder::new()
@@ -315,11 +333,15 @@ fn start(quit_keys: &[&str]) -> Option<Fixture> {
         .unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let root = dir.path().canonicalize().unwrap();
-    let configuration = configuration(
+    let mut configuration = configuration(
         &root,
         pinned(tmux.clone()),
         quit_keys.iter().map(|k| (*k).into()).collect(),
     );
+    let socket = configuration.multiplexers[0].socket.clone().unwrap();
+    if let Some(program) = prepare(&tmux, &socket) {
+        configuration.multiplexers[0].executable = pinned(program);
+    }
     write_private(&configuration.paths.owner_credential_file, &[b'o'; 40]);
     write_private(&configuration.paths.human_credential_file, &[b'h'; 40]);
     let config = write_config(&root, &configuration);
@@ -334,7 +356,7 @@ fn start(quit_keys: &[&str]) -> Option<Fixture> {
         .spawn()
         .unwrap();
     let mut fixture = Fixture {
-        socket: configuration.multiplexers[0].socket.clone().unwrap(),
+        socket,
         _dir: dir,
         config,
         configuration,
@@ -363,24 +385,33 @@ fn start(quit_keys: &[&str]) -> Option<Fixture> {
 }
 
 impl Fixture {
+    /// One lifecycle call. A loaded host can miss the CLI's reply bound (`outcome_unknown`);
+    /// the call is then sent again with the same `request_id`, as the CLI advises.
     fn call(&self, id: &str, verb: &str, target: Value, args: Value) -> Value {
         let request = json!({"request":{"version":1,"request_id":id,"verb":verb,"target":target,"args":args}});
-        let mut child = Command::new(EXECUTOR)
-            .args(["call", "--config"])
-            .arg(&self.config)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(&serde_json::to_vec(&request).unwrap())
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success(), "{verb}: {output:?}");
-        serde_json::from_slice(&output.stdout).unwrap()
+        for _ in 0..10 {
+            let mut child = Command::new(EXECUTOR)
+                .args(["call", "--config"])
+                .arg(&self.config)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&serde_json::to_vec(&request).unwrap())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            if output.status.success() {
+                return serde_json::from_slice(&output.stdout).unwrap();
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("outcome_unknown"), "{verb}: {output:?}");
+        }
+        panic!("{verb}: no reply after 10 attempts")
     }
 
     fn status(&self, n: usize) -> Value {
@@ -533,6 +564,11 @@ fn multiplexer_launch_reports_attach_and_stop_removes_the_session() {
         !f.handoff_left(),
         "the environment hand-off was left on disk"
     );
+    // The server this launch started holds none of the launch environment.
+    let (ok, global) = f.tmux(&["show-environment", "-g"]);
+    assert!(ok);
+    assert_eq!(global.matches(&f.token).count(), 0, "{global}");
+    assert_eq!(global.matches("PATH=").count(), 0, "{global}");
     f.stop(json!({}));
     let stopped = f.status_until("stopped", |s| s["state"] == "stopped");
     assert!(stopped.get("attach").is_none(), "{stopped}");
@@ -659,4 +695,177 @@ fn check_config_requires_the_pinned_multiplexer_and_names_unimplemented_adapters
     let (ok, stderr) = check(&write_config(&root, &unconfigured));
     assert!(!ok);
     assert!(stderr.contains("which is not configured"), "{stderr}");
+}
+
+fn denial(reply: &Value) -> Option<&str> {
+    (reply["receipt"]["authorization"]["state"] == "denied")
+        .then(|| reply["receipt"]["authorization"]["code"].as_str())
+        .flatten()
+}
+
+#[test]
+fn multiplexer_prompt_verbs_are_refused_not_supported() {
+    let Some(f) = start(&[]) else { return };
+    f.dispatch();
+    let exec = json!({"kind":"execution","session_id":"session-1","generation":1});
+    let turn = json!({"kind":"turn","session_id":"session-1","generation":1,"turn_id":"t1"});
+    for (verb, target, args) in [
+        ("send", exec, json!({"text":"hi","prefer_live":null})),
+        ("steer", turn.clone(), json!({"text":"hi"})),
+        ("interrupt", turn, json!({})),
+        (
+            "resume",
+            json!({"kind":"session","session_id":"session-1"}),
+            json!({"kind":"reconnect"}),
+        ),
+    ] {
+        let reply = f.call(&format!("verb-{verb}"), verb, target, args);
+        assert_eq!(denial(&reply), Some("not_supported"), "{verb}: {reply}");
+    }
+}
+
+#[test]
+fn multiplexer_pane_does_not_inherit_the_tmux_server_environment() {
+    let session = "xmsg-team-session-1-g1";
+    // The owner's server is already running, with a variable of its own.
+    let Some(f) = start_with(&[], |tmux, socket| {
+        let status = Command::new(tmux)
+            .arg("-S")
+            .arg(socket)
+            .args(["new-session", "-d", "-s", "owner-shell"])
+            .env("XMSG_TEST_MARKER", "inherited")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        None
+    }) else {
+        return;
+    };
+    f.dispatch();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !f.screen(session).contains("marker=") {
+        assert!(Instant::now() < until, "screen: {}", f.screen(session));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let screen = f.screen(session);
+    assert!(screen.contains("marker=absent"), "{screen}");
+    assert!(
+        screen.contains(&format!("fake-tui ready {}", f.token)),
+        "{screen}"
+    );
+}
+
+/// Polls Status until the launch records a startup failure.
+fn startup_failure(f: &Fixture) -> Value {
+    let until = Instant::now() + Duration::from_secs(30);
+    for n in 0.. {
+        let status = f.status(1000 + n);
+        if status["startup_failure"].is_object() {
+            return status;
+        }
+        assert!(Instant::now() < until, "no startup failure: {status}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    unreachable!()
+}
+
+#[test]
+fn multiplexer_late_launch_removes_the_session_it_could_not_supervise() {
+    let session = "xmsg-team-session-1-g1";
+    let Some(f) = start_with(&[], |tmux, socket| {
+        // tmux that creates the session, then answers after the launch bound.
+        let wrapper = socket.with_file_name("slow-tmux");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\n\"{}\" \"$@\"\nrc=$?\ncase \"$*\" in *new-session*) \"{}\" 6 ;; esac\nexit $rc\n",
+                tmux.display(),
+                // Not canonicalized: coreutils' sleep is often a link to a multi-call binary.
+                find("sleep").expect("sleep on PATH").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Some(wrapper)
+    }) else {
+        return;
+    };
+    let reply = f.call(
+        "dispatch",
+        "dispatch",
+        json!({"kind":"team","team_id":"team"}),
+        json!({"brief":"slow launch"}),
+    );
+    assert_eq!(
+        reply["receipt"]["authorization"]["state"], "allowed",
+        "{reply}"
+    );
+    let failed = startup_failure(&f);
+    assert!(failed.get("attach").is_none(), "{failed}");
+    let until = Instant::now() + Duration::from_secs(5);
+    while f.tmux(&["has-session", "-t", &format!("={session}")]).0 {
+        assert!(
+            Instant::now() < until,
+            "an unsupervised session outlived the failed launch: {}",
+            f.screen(session)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!f.handoff_left());
+}
+
+#[test]
+fn multiplexer_launch_onto_a_taken_name_fails_and_leaves_that_session() {
+    let session = "xmsg-team-session-1-g1";
+    let Some(f) = start_with(&[], |tmux, socket| {
+        let status = Command::new(tmux)
+            .arg("-S")
+            .arg(socket)
+            .args(["new-session", "-d", "-s", session])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        None
+    }) else {
+        return;
+    };
+    let reply = f.call(
+        "dispatch",
+        "dispatch",
+        json!({"kind":"team","team_id":"team"}),
+        json!({"brief":"taken name"}),
+    );
+    assert_eq!(
+        reply["receipt"]["authorization"]["state"], "allowed",
+        "{reply}"
+    );
+    let failed = startup_failure(&f);
+    assert!(failed.get("attach").is_none(), "{failed}");
+    // The launch never ran a pane: its hand-off is removed, and the owner's session stays.
+    assert!(
+        !f.handoff_left(),
+        "the hand-off of a launch that never ran was left on disk"
+    );
+    assert!(f.tmux(&["has-session", "-t", &format!("={session}")]).0);
+}
+
+#[test]
+fn terminal_exec_removes_a_hand_off_it_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let handoff = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("terminal-exec.json");
+    // One byte over the read bound.
+    write_private(&handoff, &vec![b' '; 1024 * 1024 + 1]);
+    let status = Command::new(EXECUTOR)
+        .args(["terminal-exec", "--manifest"])
+        .arg(&handoff)
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success());
+    assert!(!handoff.exists(), "an unreadable hand-off was left on disk");
 }

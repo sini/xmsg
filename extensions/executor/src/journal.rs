@@ -1792,6 +1792,17 @@ pub(crate) fn admit_new(
         };
         let current = session(tx, id)?;
         profile(config, &current.2)?;
+        // A multiplexer pane runs the harness's own TUI: there is no ACP session for a prompt,
+        // a turn or a reconnect, whatever the turn or generation named.
+        if matches!(
+            request.action,
+            Action::Send(_) | Action::Steer(_) | Action::Interrupt(_) | Action::Resume(_)
+        ) && matches!(
+            resolved_for_target(tx, target)?.environment.backend,
+            crate::protocol::EnvironmentBackend::Multiplexer { .. }
+        ) {
+            return Err(ErrorCode::NotSupported);
+        }
         if let Target::Execution { generation, .. } | Target::Turn { generation, .. } = target {
             if *generation != current.0 {
                 return Err(ErrorCode::StaleGeneration);
