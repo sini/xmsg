@@ -1761,7 +1761,10 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
         );
         return;
     }
-    let prompt_result = accept_fixture(&barrier, "real ACP prompt effect");
+    // The first prompt follows a full runtime startup (initialize, session/new, mode and config),
+    // which took over 3 s on a loaded host; the wait still ends the moment the prompt arrives.
+    let prompt_result =
+        accept_fixture_within(&barrier, "real ACP prompt effect", Duration::from_secs(30));
     assert!(
         prompt_result.is_ok(),
         "first prompt failed: {:?}; snapshot={}",
@@ -3737,8 +3740,17 @@ fn start_readiness_daemon(
     daemon
 }
 fn accept_fixture(listener: &UnixListener, phase: &str) -> std::io::Result<UnixStream> {
+    accept_fixture_within(listener, phase, Duration::from_secs(3))
+}
+/// Waits for the fixture's connection, returning as soon as it arrives; `bound` only caps a
+/// fixture that never connects.
+fn accept_fixture_within(
+    listener: &UnixListener,
+    phase: &str,
+    bound: Duration,
+) -> std::io::Result<UnixStream> {
     listener.set_nonblocking(true)?;
-    let expires = std::time::Instant::now() + Duration::from_secs(3);
+    let expires = std::time::Instant::now() + bound;
     loop {
         match listener.accept() {
             Ok((stream, _)) => return blocking_fixture_stream(stream),
