@@ -152,6 +152,32 @@ generation, and launches the replacement in the same worktree with the
 replacement record rendered as its first prompt. Once `status` reports
 `ready: true`, continue messaging the lane at the new `address`.
 
+## Launch a teammate you can attach to
+
+<Status id="teams.multiplexer" />
+
+An executor teammate normally runs headless. When you want to watch it work, or
+answer its questions yourself, give its team a template with the `multiplexer`
+environment. The executor then starts the harness's own TUI (`codex`,
+`claude`, …) in a named tmux session, and you attach to it like any other.
+
+1. Add a `multiplexers` entry for tmux to the executor configuration, give the
+   program a `terminal` command line, and set the team template's
+   `resolved.environment.backend` to `{"multiplexer": {"adapter": "tmux"}}`. See
+   [multiplexer environments](/reference/executor-contracts/#multiplexer-environments).
+2. Run `xmsg-executor check-config --config <file>`. It refuses a missing tmux, an
+   unimplemented adapter or a team ID that cannot name a session.
+3. Dispatch to the team as usual, then read `status`. Its `attach.command` is
+   the command to run, for example
+   `tmux -S /run/user/1000/xmsg-tmux attach -t xmsg-reviewers-session-4-g1`.
+4. Work in the TUI. Its permission prompts are yours to answer there; the
+   executor does not relay them.
+5. `stop` ends the TUI and removes the session. If you quit the TUI yourself,
+   the executor records the generation as stopped.
+
+`status` shows no turns, events or readiness for these sessions; see what it
+[cannot see in this mode](/reference/executor-contracts/#multiplexer-environments).
+
 ## Let a hosted model talk to your local agents
 
 A hosted model, such as one running in ChatGPT, cannot reach the Unix sockets on your machine. The
