@@ -480,6 +480,12 @@ fn a_parked_permission_request_sends_one_pointer_over_a_live_bus() {
 fn a_permission_request_in_an_unknown_turn_is_cancelled_and_recorded() {
     real_acp_fixture(AcpScenario::AutoCancelledPermission);
 }
+/// A reader holding the journal's read lock (a Status call, a Mission Control list or live-view
+/// poll) delays the runtime's refusal record; it must not fail the write and end the session.
+#[test]
+fn a_concurrent_journal_reader_delays_a_refusal_record_instead_of_ending_the_session() {
+    real_acp_fixture_with(AcpScenario::AutoCancelledPermission, true);
+}
 #[test]
 fn a_refusal_that_cannot_be_recorded_ends_the_session_loop() {
     real_acp_fixture(AcpScenario::UnrecordedRefusal);
@@ -571,6 +577,9 @@ fn acp_failure_snapshot(
         "bindings":rows("SELECT session_id||':'||generation||':'||json_extract(binding,'$.expires_at') FROM native_bindings ORDER BY session_id")})
 }
 fn real_acp_fixture(scenario: AcpScenario) {
+    real_acp_fixture_with(scenario, false);
+}
+fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
     let codex_environment = matches!(scenario, AcpScenario::CodexEnvironment);
     let fairness = matches!(scenario, AcpScenario::Fairness);
     let prelaunch_failure = matches!(scenario, AcpScenario::PrelaunchFailure);
@@ -1843,6 +1852,40 @@ fn real_acp_fixture(scenario: AcpScenario) {
             .execute_batch("DROP TABLE permission_refusals")
             .unwrap();
     }
+    // Holds the journal's read lock for 200 ms at a time, well under the runtime's busy timeout,
+    // with 1 ms gaps, so the runtime's commits for the released turn land inside a held window.
+    let reader_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader = contended_reader.then(|| {
+        let path = service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .path()
+            .unwrap()
+            .to_owned();
+        let stop = reader_stop.clone();
+        let (locked, first) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let reader = rusqlite::Connection::open(&path).unwrap();
+            let mut held = 0u32;
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                reader.execute_batch("BEGIN").unwrap();
+                let _: i64 = reader
+                    .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+                    .unwrap();
+                let _ = locked.send(());
+                std::thread::sleep(Duration::from_millis(200));
+                reader.execute_batch("COMMIT").unwrap();
+                held += 1;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            held
+        });
+        // The turn is released only once the reader holds the lock.
+        first.recv().unwrap();
+        handle
+    });
     if short_writer || !writer_probe {
         prompt.write_all(b"R").unwrap();
     }
@@ -1917,7 +1960,12 @@ fn real_acp_fixture(scenario: AcpScenario) {
         // An expiring request is answered only once its deadline passes, so allow several phases.
         let mut denied = (0..if notified { 10 } else { 4 })
             .find_map(|_| accept_fixture(&buffer_barrier, "native permission answer").ok())
-            .unwrap();
+            .unwrap_or_else(|| {
+                panic!(
+                    "the runtime never answered the permission request (runtime result: {:?})",
+                    fs::read_to_string(trace.with_extension("runtime-result")).ok()
+                )
+            });
         let mut notice = [0];
         denied.read_exact(&mut notice).unwrap();
         assert_eq!(notice, [b'D']);
@@ -1947,9 +1995,18 @@ fn real_acp_fixture(scenario: AcpScenario) {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
+        if let Some(reader) = reader {
+            reader_stop.store(true, std::sync::atomic::Ordering::Release);
+            assert!(
+                reader.join().unwrap() > 0,
+                "the contending reader never held the lock"
+            );
+        }
         assert_eq!(
-            status.attention.refused_permissions, 1,
-            "a cancelled native permission request left no record in Status"
+            status.attention.refused_permissions,
+            1,
+            "a cancelled native permission request left no record in Status (runtime result: {:?})",
+            fs::read_to_string(trace.with_extension("runtime-result")).ok()
         );
         let last = status.attention.last_refused_permission.unwrap();
         let (tool, reason) = match scenario {
