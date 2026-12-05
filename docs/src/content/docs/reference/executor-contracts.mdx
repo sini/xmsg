@@ -512,6 +512,19 @@ registration connection drops, the supervisor clears `address` and reports
 daemon before reporting ready again. A supervisor that is running before its
 first turn reports state `working`.
 
+The daemon admits the registration only from an executable it trusts for the
+name, for example with a prefix entry `--svc-exe 'team_*=<path of xmsg-executor>'`
+(the runtime process, which is the `xmsg-executor` binary, registers). While the
+last attempt failed, a running teammate's status carries `registration`:
+
+| Field | Meaning |
+|---|---|
+| `state` | `refused` (the daemon answered and refused) or `unavailable` (it could not be asked) |
+| `code` | The daemon's error code for `refused`, `bad_request` when it trusts no executable for the name or a different one; `timeout`, `untrusted_socket`, `protocol` or `transport` for `unavailable` |
+
+`registration` is absent once the teammate registers, and for a stopped one. An
+unreadable stored report is left out of status rather than failing it.
+
 | Moment | `state` | `ready` | `address` |
 |---|---|---|---|
 | Admitted, launching | `starting` | `false` | `null` |
@@ -519,6 +532,7 @@ first turn reports state `working`.
 | Running and registered | `working` (or the turn's state) | `true` | `team_…` address |
 | Running while the bus reconnects | `working` (or the turn's state) | `false` | `null` |
 | Running without a configured bus | `working` (or the turn's state) | `false` | `null` |
+| Running, registration refused | `working` (or the turn's state) | `false` | `null`, with `registration` |
 | Stopped | `stopped` | `false` | the recorded address |
 | Gracefully closed | `closed` | `false` | the recorded address |
 

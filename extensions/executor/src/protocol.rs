@@ -856,6 +856,9 @@ pub struct StatusReport {
     /// Why the runtime never reported ready, when its launch failed after the spawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_failure: Option<StartupFailure>,
+    /// Why the running teammate is not registered on the bus, while its last attempt failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration: Option<RegistrationReport>,
 }
 
 /// A launch that spawned its runtime but never got its ready report, recorded by the journal.
@@ -897,6 +900,25 @@ pub enum StartupPhase {
     SessionNew,
     /// Mode and model selection.
     Configure,
+}
+
+/// A failed bus registration attempt; the supervisor keeps retrying.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationReport {
+    pub state: RegistrationState,
+    /// The daemon's error code for `refused` (`bad_request` when it trusts no executable for the
+    /// name); `timeout`, `untrusted_socket`, `protocol` or `transport` for `unavailable`.
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistrationState {
+    /// The daemon answered and refused the registration.
+    Refused,
+    /// The daemon could not be asked.
+    Unavailable,
 }
 
 /// Why a teammate is or is not waiting, derived from the journal only.
