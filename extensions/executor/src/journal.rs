@@ -343,7 +343,14 @@ impl Journal {
                 else {
                     return Err(ErrorCode::PendingMismatch);
                 };
-                if same_lineage(&tx, session_id, *generation, tp.id(), tp.binding().peer.pid)? {
+                if same_lineage(
+                    &tx,
+                    session_id,
+                    *generation,
+                    tp.id(),
+                    tp.binding().peer.pid,
+                    Some((stamp.matched_pid, stamp.matched_start.as_str())),
+                )? {
                     audit(&tx, tp.id(), &request.request_id, "same_lineage", now)?;
                     return Err(ErrorCode::GrantDenied);
                 }
@@ -1193,10 +1200,11 @@ fn record_approval_decision(
     Ok((args.clone(), native, at))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct ProcStat {
     pub(crate) ppid: u32,
     pub(crate) pgrp: i64,
+    pub(crate) starttime: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1206,7 +1214,7 @@ pub(crate) enum ProcStatError {
 }
 
 #[cfg(target_os = "linux")]
-fn read_proc_stat(pid: u32) -> Result<ProcStat, ProcStatError> {
+pub(crate) fn read_proc_stat(pid: u32) -> Result<ProcStat, ProcStatError> {
     if pid == 0 {
         return Err(ProcStatError::NotFound);
     }
@@ -1225,11 +1233,12 @@ fn read_proc_stat(pid: u32) -> Result<ProcStat, ProcStatError> {
     Ok(ProcStat {
         ppid: fields[1].parse().map_err(|_| ProcStatError::Unreadable)?,
         pgrp: fields[2].parse().map_err(|_| ProcStatError::Unreadable)?,
+        starttime: fields.get(19).map(|s| (*s).to_owned()),
     })
 }
 
 #[cfg(not(target_os = "linux"))]
-fn read_proc_stat(_pid: u32) -> Result<ProcStat, ProcStatError> {
+pub(crate) fn read_proc_stat(_pid: u32) -> Result<ProcStat, ProcStatError> {
     Err(ProcStatError::Unreadable)
 }
 
@@ -1274,10 +1283,11 @@ fn same_lineage(
     generation: u64,
     principal: &str,
     caller_pid: Option<u32>,
+    matched: Option<(u32, &str)>,
 ) -> Result<bool, ErrorCode> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (tx, session_id, generation, principal, caller_pid);
+        let _ = (tx, session_id, generation, principal, caller_pid, matched);
         return Err(ErrorCode::AttestationUnavailable);
     }
     let mut stmt = tx
@@ -1308,10 +1318,30 @@ fn same_lineage(
         .map_err(storage)?;
     if !exec_pids.is_empty() {
         let pid = caller_pid.ok_or(ErrorCode::AttestationUnavailable)?;
-        for raw_pid in exec_pids {
-            let exec_pid = u32::try_from(raw_pid).map_err(|_| ErrorCode::AttestationUnavailable)?;
+        for raw_pid in &exec_pids {
+            let exec_pid =
+                u32::try_from(*raw_pid).map_err(|_| ErrorCode::AttestationUnavailable)?;
             if pid_in_execution_lineage(pid, exec_pid)? {
                 return Ok(true);
+            }
+        }
+        if let Some((matched_pid, matched_start)) = matched {
+            if matched_pid > 0 && !matched_start.is_empty() {
+                match read_proc_stat(matched_pid) {
+                    Ok(stat) if stat.starttime.as_deref() == Some(matched_start) => {
+                        for raw_pid in &exec_pids {
+                            let exec_pid = u32::try_from(*raw_pid)
+                                .map_err(|_| ErrorCode::AttestationUnavailable)?;
+                            if pid_in_execution_lineage(matched_pid, exec_pid)? {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    Ok(_) | Err(ProcStatError::NotFound) => {}
+                    Err(ProcStatError::Unreadable) => {
+                        return Err(ErrorCode::AttestationUnavailable);
+                    }
+                }
             }
         }
     }

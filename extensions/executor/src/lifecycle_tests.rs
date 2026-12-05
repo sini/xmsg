@@ -6307,10 +6307,15 @@ fn n1_dead_prior_generation_pid_does_not_block_target_generation_approval() {
 fn ruling_c_unreadable_proc_mid_ancestry_walk_returns_attestation_unavailable() {
     use crate::journal::{pid_in_execution_lineage_with, ProcStat, ProcStatError};
     let err = pid_in_execution_lineage_with(300, 100, |pid| match pid {
-        100 => Ok(ProcStat { ppid: 1, pgrp: 100 }),
+        100 => Ok(ProcStat {
+            ppid: 1,
+            pgrp: 100,
+            starttime: None,
+        }),
         300 => Ok(ProcStat {
             ppid: 200,
             pgrp: 300,
+            starttime: None,
         }),
         200 => Err(ProcStatError::Unreadable),
         other => panic!("unexpected pid {other}"),
@@ -6318,16 +6323,144 @@ fn ruling_c_unreadable_proc_mid_ancestry_walk_returns_attestation_unavailable() 
     .unwrap_err();
     assert_eq!(err, ErrorCode::AttestationUnavailable);
 
-    // Namespace/missing-parent boundary (NotFound mid-walk) ends the walk as not-in-lineage.
+    // Racing exit (NotFound mid-walk) ends the walk as not-in-lineage.
     let not_in_lineage = pid_in_execution_lineage_with(300, 100, |pid| match pid {
-        100 => Ok(ProcStat { ppid: 1, pgrp: 100 }),
+        100 => Ok(ProcStat {
+            ppid: 1,
+            pgrp: 100,
+            starttime: None,
+        }),
         300 => Ok(ProcStat {
             ppid: 200,
             pgrp: 300,
+            starttime: None,
         }),
         200 => Err(ProcStatError::NotFound),
         other => panic!("unexpected pid {other}"),
     })
     .unwrap();
     assert!(!not_in_lineage);
+}
+
+#[test]
+fn kill_a_orphaned_setsid_descendant_refused_via_matched_pid() {
+    let mut f = fixture();
+    set_approvers(&f, &["descendant-alias@node"]);
+    let call = pending_decision(&mut f);
+    let identity = binding(&f.service.journal.lock().unwrap().db, "session-1", 1)
+        .unwrap()
+        .identity;
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .set_bus_address(&identity, Some("team_1@node"))
+        .unwrap();
+
+    // Runtime R (own process group) -> intermediate A -> setsid descendant C.
+    use std::io::BufRead as _;
+    use std::os::unix::process::CommandExt as _;
+    let mut runtime_child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(
+            "sh -c \"python3 -c 'import os, time; os.setsid(); print(os.getpid(), flush=True); time.sleep(30)' >/dev/null 2>&1 & echo \\$!; sleep 30\" & echo $!; wait",
+        )
+        .process_group(0)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = std::io::BufReader::new(runtime_child.stdout.take().unwrap());
+    let mut a_line = String::new();
+    let mut c_line = String::new();
+    out.read_line(&mut a_line).unwrap();
+    out.read_line(&mut c_line).unwrap();
+    let a_pid: u32 = a_line.trim().parse().unwrap();
+    let c_pid: u32 = c_line.trim().parse().unwrap();
+    let exec_pid = runtime_child.id();
+    let exec_start = crate::journal::read_proc_stat(exec_pid)
+        .unwrap()
+        .starttime
+        .unwrap();
+
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE executions SET diagnostic_pid=?1 WHERE session_id='session-1' AND generation=1",
+            [i64::from(exec_pid)],
+        )
+        .unwrap();
+
+    // Wait for C to enter its own session/pgrp (setsid) before killing A.
+    let setsid_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Ok(st) = crate::journal::read_proc_stat(c_pid) {
+            if st.pgrp == i64::from(c_pid) {
+                break;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < setsid_deadline,
+            "C did not enter setsid"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // Kill A so C reparents out of R's ancestry (setsid + vanished intermediate).
+    unsafe {
+        libc::kill(a_pid as libc::pid_t, libc::SIGKILL);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::path::Path::new(&format!("/proc/{a_pid}/stat")).exists()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        !std::path::Path::new(&format!("/proc/{a_pid}/stat")).exists(),
+        "intermediate A did not exit"
+    );
+
+    // C was attested through registered harness R (matched_pid = exec_pid, matched_start = exec_start).
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .runtime_policy
+        .as_ref()
+        .unwrap()
+        .callers
+        .fixture_add_principal_with_scope("descendant-alias@node", exec_pid, &exec_start)
+        .unwrap();
+    let caller = crate::auth::TrustedPrincipal::fixture_attested_with_pid(
+        "descendant-alias@node",
+        &hex::encode(Sha256::digest(b"descendant-alias@node")),
+        &"a".repeat(32),
+        c_pid,
+    )
+    .with_matched_scope(exec_pid, &exec_start);
+    let mut req = call.request.clone();
+    req.request_id = "approve-kill-a".into();
+    let reply = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .admit_attested(&caller, &serde_json::to_string(&req).unwrap(), &req, 103)
+        .unwrap();
+
+    unsafe {
+        libc::kill(c_pid as libc::pid_t, libc::SIGKILL);
+    }
+    let _ = runtime_child.kill();
+    let _ = runtime_child.wait();
+
+    assert_eq!(
+        reply.receipt.authorization,
+        crate::protocol::Authorization::Denied {
+            code: "grant_denied".into()
+        }
+    );
 }

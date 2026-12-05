@@ -499,6 +499,22 @@ impl CallerEligibility {
         Ok(())
     }
     #[cfg(test)]
+    pub(crate) fn fixture_add_principal_with_scope(
+        &mut self,
+        principal: &str,
+        runtime: CallerRuntimeFacts,
+        matched_pid: u32,
+        matched_start: &str,
+    ) -> Result<(), MissingTrustProperty> {
+        let (mut other, _, _) = Self::fixture_integration(principal, runtime)?;
+        let mut record = other.records.remove(0);
+        record.id = format!("fixture-{principal}");
+        record.scope.matched_pid = matched_pid;
+        record.scope.matched_start = matched_start.to_owned();
+        self.records.push(record);
+        Ok(())
+    }
+    #[cfg(test)]
     pub(crate) fn fixture_policy_revision(
         &mut self,
         reference: &mut CallerRecordReference,

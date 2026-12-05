@@ -197,6 +197,23 @@ impl CallerAuthority {
             .map_err(error)
     }
     #[cfg(test)]
+    pub(crate) fn fixture_add_principal_with_scope(
+        &self,
+        principal: &str,
+        matched_pid: u32,
+        matched_start: &str,
+    ) -> Result<(), ErrorCode> {
+        let mut state = self.state.lock().map_err(storage)?;
+        let facts = state
+            .facts
+            .clone()
+            .ok_or(ErrorCode::CallerArtifactUnproven)?;
+        state
+            .provider
+            .fixture_add_principal_with_scope(principal, facts, matched_pid, matched_start)
+            .map_err(error)
+    }
+    #[cfg(test)]
     pub(crate) fn fixture_policy_revision(
         &self,
         db: &rusqlite::Connection,

@@ -429,13 +429,14 @@ Absent, it is the default:
   human door (`human_required`). Missing or unverified attribution is refused
   (`attestation_unavailable`, or `attestation_binding` on binding mismatch).
   The parked execution itself (`bus_addresses` or sub-address `addr/...`) and
-  callers inside its recorded runtime process group or `/proc` ancestry on
-  Linux are refused (`grant_denied`, audited as `same_lineage`), returning
+  callers whose peer PID or attested harness `matched_pid` sits inside its
+  recorded runtime process group or `/proc` ancestry on Linux are refused
+  (`grant_denied`, audited as `same_lineage`), returning
   `attestation_unavailable` if a `/proc` read fails during the ancestry walk.
-  Residual: a double-fork + `setsid` process escapes the `/proc` ancestry check;
-  that sits inside the same-UID trust model because an orphan has no
-  registration to attest as a listed principal without forging a same-UID
-  registration. At point of effect, the executor re-checks policy listing,
+  Residual: a descendant that leaves the runtime's process group and whose
+  intermediate parent exits between attestation and the lineage check (when the
+  attested `matched_pid` is also gone or outside the runtime's lineage) is not
+  recognised as same-lineage; that sits inside the same-UID trust model. At point of effect, the executor re-checks policy listing,
   revocations by the admitting caller-qualification record id and revision,
   `attestor_epoch`, and `registration_digest`, recording the refused decision
   and resetting the ask to `pending` if the caller is no longer valid.
