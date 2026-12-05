@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::{civil::Date, Timestamp};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use xmsg::client::{ClientError, ClientOptions, Delivery, Origin, RegisteredService};
@@ -80,7 +80,7 @@ struct State {
     flight: Option<Flight>,
     posts: VecDeque<Post>,
     bucket: Option<(i64, u64)>,
-    daily: Option<(NaiveDate, u32)>,
+    daily: Option<(Date, u32)>,
 }
 
 fn digest(value: impl AsRef<[u8]>) -> String {
@@ -109,9 +109,9 @@ fn sender(origin: &Origin) -> String {
 }
 
 impl State {
-    fn prune(&mut self, config: &Config, now: DateTime<Utc>, horizon: u64) -> bool {
+    fn prune(&mut self, config: &Config, now: Timestamp, horizon: u64) -> bool {
         let before = (self.pending.len(), self.receipts.len(), self.posts.len());
-        let at = now.timestamp();
+        let at = now.as_second();
         while self
             .pending
             .front()
@@ -141,10 +141,10 @@ impl State {
         })
     }
 
-    fn can_post(&self, config: &Config, now: DateTime<Utc>) -> bool {
+    fn can_post(&self, config: &Config, now: Timestamp) -> bool {
         let day = config.owner_date(now);
         !config.is_quiet(now)
-            && self.credits(config, now.timestamp()) >= 60
+            && self.credits(config, now.as_second()) >= 60
             && self.daily.is_none_or(|(date, count)| {
                 day > date || (day == date && count < config.limits.daily)
             })
@@ -163,7 +163,7 @@ impl State {
     fn accept(
         &mut self,
         config: &Config,
-        now: DateTime<Utc>,
+        now: Timestamp,
         id: &str,
         sender: String,
         preview: Option<String>,
@@ -174,7 +174,7 @@ impl State {
         if self.receipts.len() >= MAX_RECEIPTS {
             return Some(Outcome::Suppressed);
         }
-        let at = now.timestamp();
+        let at = now.as_second();
         let group = digest(serde_json::to_vec(&(&sender, &preview)).expect("strings serialize"));
         let mut outcome = None;
         let immediate = self.flight.is_none()
@@ -215,13 +215,13 @@ impl State {
     fn prepare(
         &mut self,
         config: &Config,
-        now: DateTime<Utc>,
+        now: Timestamp,
         immediate_preview: Option<(&str, &str)>,
     ) -> Option<String> {
         if self.flight.is_some() || !self.can_post(config, now) {
             return None;
         }
-        let at = now.timestamp();
+        let at = now.as_second();
         let mut selected = Vec::new();
         let mut keep = VecDeque::new();
         let mut senders = Vec::new();
@@ -399,12 +399,8 @@ impl Notifier {
         Ok(())
     }
 
-    async fn tick(
-        &mut self,
-        service: &mut RegisteredService,
-        now: DateTime<Utc>,
-    ) -> Result<(), Error> {
-        let at = now.timestamp();
+    async fn tick(&mut self, service: &mut RegisteredService, now: Timestamp) -> Result<(), Error> {
+        let at = now.as_second();
         let horizon = service
             .reply_ttl_secs()
             .unwrap_or(604_800)
@@ -502,7 +498,7 @@ impl Notifier {
             service.ack(id).await?;
             return Ok(());
         }
-        let now = Utc::now();
+        let now = Timestamp::now();
         let preview = self.config.preview(delivery.text());
         let outcome = self.state.accept(
             &self.config,
@@ -592,7 +588,7 @@ pub(crate) async fn run(args: Args) -> Result<(), Error> {
     };
     loop {
         let exchange = async {
-            notifier.tick(&mut service, Utc::now()).await?;
+            notifier.tick(&mut service, Timestamp::now()).await?;
             if let Some(delivery) = service.poll(1).await? {
                 notifier.delivery(&mut service, delivery).await?;
             }
@@ -659,7 +655,7 @@ timezone="UTC"
         .unwrap()
         .unwrap();
         let mut state = State::default();
-        let now: DateTime<Utc> = "2026-01-01T23:00:00Z".parse().unwrap();
+        let now: Timestamp = "2026-01-01T23:00:00Z".parse().unwrap();
         let origin = "worker@peer.node".to_owned();
         let msg = Some("SHAREABLE_CANARY".to_owned());
         assert_eq!(
@@ -683,7 +679,11 @@ timezone="UTC"
         assert!(!serde_json::to_string(&state)
             .unwrap()
             .contains("SHAREABLE_CANARY"));
-        assert!(state.prune(&config, now + chrono::Duration::seconds(60), 604_800));
+        assert!(state.prune(
+            &config,
+            Timestamp::from_second(now.as_second() + 60).unwrap(),
+            604_800
+        ));
         assert!(state.pending.is_empty());
     }
 
@@ -692,7 +692,7 @@ timezone="UTC"
         let dir = tempfile::tempdir().unwrap();
         let path = config_path(dir.path(), "quiet_enabled=false\n[limits]\ndaily=4");
         let config = Config::load(&path).unwrap().unwrap();
-        let now: DateTime<Utc> = "2026-01-01T12:00:00Z".parse().unwrap();
+        let now: Timestamp = "2026-01-01T12:00:00Z".parse().unwrap();
         let mut state = State::default();
         for (id, sender) in [("a", "a"), ("b", "b"), ("c", "c")] {
             assert_eq!(state.accept(&config, now, id, sender.into(), None), None);
@@ -700,17 +700,23 @@ timezone="UTC"
             assert_eq!(state.finish(Outcome::Forwarded), [id]);
         }
         assert!(!state.can_post(&config, now));
-        let replenished = now + chrono::Duration::seconds(20);
+        let replenished = Timestamp::from_second(now.as_second() + 20).unwrap();
         assert!(state.can_post(&config, replenished));
-        assert!(!state.sender_ready(&config, replenished.timestamp(), "a"));
-        assert!(state.sender_ready(&config, replenished.timestamp(), "d"));
+        assert!(!state.sender_ready(&config, replenished.as_second(), "a"));
+        assert!(state.sender_ready(&config, replenished.as_second(), "d"));
         assert_eq!(
             state.accept(&config, replenished, "d", "d".into(), None),
             None
         );
         assert!(state.prepare(&config, replenished, None).is_some());
-        assert!(!state.can_post(&config, now + chrono::Duration::hours(1)));
-        assert!(state.can_post(&config, now + chrono::Duration::days(1)));
+        assert!(!state.can_post(
+            &config,
+            Timestamp::from_second(now.as_second() + 3_600).unwrap()
+        ));
+        assert!(state.can_post(
+            &config,
+            Timestamp::from_second(now.as_second() + 86_400).unwrap()
+        ));
     }
 
     async fn read(stream: &mut BufReader<UnixStream>) -> Value {
@@ -825,8 +831,8 @@ timezone="UTC"
                 assert_eq!(send["action"], "send_service");
                 assert_eq!(send["to"], "matrix-xmsg@bridge.node");
                 let expiry = send["expires_at"].as_i64().unwrap();
-                assert!(expiry > Utc::now().timestamp());
-                assert!(expiry <= Utc::now().timestamp() + 180);
+                assert!(expiry > Timestamp::now().as_second());
+                assert!(expiry <= Timestamp::now().as_second() + 180);
                 let text: Value = serde_json::from_str(send["text"].as_str().unwrap()).unwrap();
                 assert_eq!(text["open_thread"]["room"], "!private:example.org");
                 let body = text["open_thread"]["text"].as_str().unwrap();
