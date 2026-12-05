@@ -1361,9 +1361,12 @@ fn exit_reason(status: Option<i32>) -> String {
     }
 }
 
+/// How long a runtime exit waits for the rest of its process group to be gone.
+const RUNTIME_EXIT_GRACE: Duration = Duration::from_secs(1);
 /// Records an execution whose supervisor (`pid`) has exited. With its whole process group gone
-/// it is `stopped`, so its session reads ended and never ready; with members left it is
-/// `unknown`. Either way the reason is audited. An execution already settled is left as it is.
+/// within [`RUNTIME_EXIT_GRACE`] it is `stopped`, so its session reads ended and never ready;
+/// with members left it is `unknown`. Either way the reason is audited. An execution already
+/// settled is left as it is.
 pub(crate) fn settle_runtime_exit(
     service: &ControlService,
     pid: u32,
@@ -1393,7 +1396,9 @@ pub(crate) fn settle_runtime_exit(
             .ok_or(ErrorCode::UnknownTarget)?
     };
     let reason = exit_reason(status);
-    if !owned_group_gone(pid, Duration::ZERO)? {
+    // Members killed with the leader can still be present a moment after it is reaped (not yet
+    // reaped by their new parent, slower under load), so absence gets a short bound.
+    if !owned_group_gone(pid, RUNTIME_EXIT_GRACE)? {
         let unknown = record_unknown(
             service,
             observed,

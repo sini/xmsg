@@ -7427,6 +7427,45 @@ fn serve_restart_never_readopts_an_answer_from_an_unrecorded_pid() {
         "an answer from an unrecorded pid was re-adopted or signalled"
     );
 }
+/// A group member that outlives its leader only briefly (killed with it, not yet reaped, as
+/// under load) does not leave the execution `unknown`: it settles `stopped` once it is gone.
+#[test]
+fn a_runtime_exit_whose_group_member_lingers_briefly_settles_stopped() {
+    use std::os::unix::process::CommandExt;
+    let f = fixture();
+    let pid = launched_then_serve_exited(&f);
+    let service = restarted_serve(&f);
+    crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
+    let member = Command::new("sleep")
+        .arg("0.2")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE executions SET diagnostic_pid=?1",
+            [i64::from(member.id())],
+        )
+        .unwrap();
+    let settled = crate::supervisor::settle_runtime_exit(&service, member.id(), None, 300).unwrap();
+    unsafe { libc::kill(-i32::try_from(pid).unwrap(), libc::SIGKILL) };
+    assert_eq!(
+        (
+            settled.map(|s| s.state),
+            audited(&service, "runtime_exited"),
+            audited(
+                &service,
+                "reconciled_unknown: runtime_exited; process group still present"
+            )
+        ),
+        (Some(ExecutionState::Stopped), 1, 0),
+        "a briefly lingering group member left the execution unknown"
+    );
+}
 /// A supervisor that exits leaving members of its process group is recorded `unknown`, not
 /// `stopped`.
 #[test]
