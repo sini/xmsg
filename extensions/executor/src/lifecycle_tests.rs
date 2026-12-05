@@ -6539,3 +6539,45 @@ fn lc10_list_reply_with_a_refused_registration_matches_its_vector() {
         .registration
         .is_none());
 }
+
+#[test]
+fn fail_before_launch_settles_reserved_execution_as_failed() {
+    let f = fixture();
+    f.service
+        .lifecycle(
+            peer(),
+            ControlRequest::dispatch("req-prelaunch-fail".into(), "brief".into()),
+            105,
+        )
+        .unwrap();
+    let (session_state, exec_state): (String, String) = {
+        let mut journal = f.service.journal.lock().unwrap();
+        let admission_id: i64 = journal
+            .db
+            .query_row(
+                "SELECT id FROM admissions WHERE request_id='req-prelaunch-fail'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        journal.reserve_launch(admission_id, 106).unwrap();
+        journal
+            .fail_before_launch(
+                admission_id,
+                ErrorCode::InvalidConfiguration,
+                Some("bad repo"),
+                107,
+            )
+            .unwrap();
+        journal
+            .db
+            .query_row(
+                "SELECT s.state, e.state FROM sessions s JOIN executions e ON e.session_id=s.id WHERE e.admission_id=?1",
+                [admission_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(session_state, "failed");
+    assert_eq!(exec_state, "failed");
+}

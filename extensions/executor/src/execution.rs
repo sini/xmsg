@@ -137,8 +137,8 @@ impl Journal {
             if changed == 1 {
                 tx.execute("INSERT INTO audit(principal,request_id,event,at) SELECT principal,request_id,'pre_launch_failed',?2 FROM admissions WHERE id=?1",params![admission,now]).map_err(storage)?;
                 tx.execute("UPDATE sessions SET state='failed' WHERE id=(SELECT session_id FROM admissions WHERE id=?1)",[admission]).map_err(storage)?;
-                // Never spawned: a restarted serve must not read it as a launch interrupted.
-                tx.execute("UPDATE executions SET state='unknown' WHERE admission_id=?1 AND state='reserved'",[admission]).map_err(storage)?;
+                // Never spawned: settle the reserved execution row as failed so it matches sessions.
+                tx.execute("UPDATE executions SET state='failed' WHERE admission_id=?1 AND state='reserved'",[admission]).map_err(storage)?;
             }
         }
         tx.commit().map_err(storage)
