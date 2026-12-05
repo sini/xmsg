@@ -291,14 +291,21 @@ fn g3_approver_preset_has_scoped_review_and_approval_permissions() {
 }
 
 #[test]
-fn g3_explicit_approval_is_distinct_from_send_operate_and_decide() {
-    let policy = policy(json!([
+fn g3_explicit_approval_is_distinct_and_replaces_decide_config() {
+    let parsed = policy(json!([
         {"match":{"email":"e"}, "permissions":["approve"], "scope":[{"kind":"fleet"}], "expires_at":"never"},
-        {"match":{"email":"o"}, "permissions":["send","operate","decide"], "scope":[{"kind":"fleet"}], "expires_at":"never"}
+        {"match":{"email":"o"}, "permissions":["send","operate"], "scope":[{"kind":"fleet"}], "expires_at":"never"}
     ]))
     .unwrap();
     let approve = Permission::Approve;
-    assert!(policy.entries[0].has_permission(approve));
-    assert!(!policy.entries[1].has_permission(approve));
+    assert!(parsed.entries[0].has_permission(approve));
+    assert!(!parsed.entries[1].has_permission(approve));
+    let retired = policy(json!([{
+        "match":{"email":"old"}, "permissions":["decide"],
+        "scope":[{"kind":"fleet"}], "expires_at":"never"
+    }]))
+    .unwrap_err();
+    assert!(retired.to_string().contains("use approve"));
+    assert!(GrantPreset::Owner.permissions().contains(&approve));
     assert!(!GrantPreset::Operator.permissions().contains(&approve));
 }

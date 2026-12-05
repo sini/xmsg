@@ -27,15 +27,15 @@ pub(crate) enum Permission {
     Interrupt,
     Resume,
     Stop,
-    Decide,
+    #[serde(rename = "decide")]
+    RetiredDecide,
     Approve,
     Device,
     Admin,
 }
 
 impl Permission {
-    // Preserve the previously persisted owner and operator preset expansions.
-    const LEGACY_PRESET: &'static [Self] = &[
+    const OWNER_PERMISSIONS: &'static [Self] = &[
         Self::Observe,
         Self::ObserveFull,
         Self::History,
@@ -51,7 +51,7 @@ impl Permission {
         Self::Interrupt,
         Self::Resume,
         Self::Stop,
-        Self::Decide,
+        Self::Approve,
         Self::Device,
         Self::Admin,
     ];
@@ -69,7 +69,6 @@ impl Permission {
                 | Self::Interrupt
                 | Self::Resume
                 | Self::Stop
-                | Self::Decide
                 | Self::Approve
         )
     }
@@ -96,11 +95,11 @@ impl GrantPreset {
 
     pub(crate) fn permissions(self) -> Vec<Permission> {
         let mut perms = match self {
-            Self::Owner => Permission::LEGACY_PRESET.to_vec(),
-            Self::Operator => Permission::LEGACY_PRESET
+            Self::Owner => Permission::OWNER_PERMISSIONS.to_vec(),
+            Self::Operator => Permission::OWNER_PERMISSIONS
                 .iter()
                 .copied()
-                .filter(|p| *p != Permission::Admin)
+                .filter(|p| !matches!(p, Permission::Admin | Permission::Approve))
                 .collect(),
             Self::Viewer => vec![Permission::Observe],
             Self::Approver => vec![
@@ -479,6 +478,9 @@ fn parse_entry(
                 .map_err(|_| error("permissions must be an array of valid permission names"))?;
             if perms.is_empty() {
                 return Err(error("permissions must be non-empty"));
+            }
+            if perms.contains(&Permission::RetiredDecide) {
+                return Err(error("permission decide was removed; use approve"));
             }
             perms.sort_unstable();
             perms.dedup();
