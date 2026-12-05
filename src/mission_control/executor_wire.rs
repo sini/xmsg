@@ -326,6 +326,8 @@ pub(crate) struct AdmittedDispatch {
     reason = "strict mirror of the executor's dispatch envelope"
 )]
 struct ResolvedDispatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    program_mode: Option<String>,
     harness: String,
     model: Model,
     environment: serde_json::Value,

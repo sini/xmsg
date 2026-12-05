@@ -119,26 +119,43 @@ impl OwnerConfig {
         self.validate_with_bridge(false)
     }
     pub(crate) fn validate_with_bridge(&self, bridge_configured: bool) -> Result<(), ErrorCode> {
-        if self.revision == 0
-            || self.local_host.is_empty()
-            || self
-                .approval
-                .as_ref()
-                .is_some_and(|a| a.refusal_with_bridge(bridge_configured).is_some())
+        self.validate_config(bridge_configured)
+            .map_err(|_| ErrorCode::InvalidConfiguration)
+    }
+
+    pub(crate) fn validate_config(&self, bridge_configured: bool) -> Result<(), String> {
+        if self.revision == 0 {
+            return Err("control.revision: expected a positive revision".into());
+        }
+        if self.local_host.is_empty() {
+            return Err("control.local_host: expected a nonempty host".into());
+        }
+        if let Some(reason) = self
+            .approval
+            .as_ref()
+            .and_then(|a| a.refusal_with_bridge(bridge_configured))
         {
-            return Err(ErrorCode::InvalidConfiguration);
+            return Err(format!("control.approval: {reason}"));
         }
         let mut ids = std::collections::HashSet::new();
-        for p in &self.profiles {
-            if p.id.is_empty()
-                || p.revision.is_empty()
-                || !ids.insert(&p.id)
-                || p.mode == TrustProfile::Unsafe && !p.owner_selected
-            {
-                return Err(ErrorCode::InvalidConfiguration);
+        for (index, p) in self.profiles.iter().enumerate() {
+            if p.id.is_empty() || !ids.insert(&p.id) {
+                return Err(format!(
+                    "control.profiles[{index}].id: expected a unique nonempty ID"
+                ));
+            }
+            if p.revision.is_empty() {
+                return Err(format!(
+                    "control.profiles[{index}].revision: expected a nonempty revision"
+                ));
+            }
+            if p.mode == TrustProfile::Unsafe && !p.owner_selected {
+                return Err(format!(
+                    "control.profiles[{index}].owner_selected: must be true for an unsafe profile"
+                ));
             }
         }
-        for d in &self.defaults {
+        for (template, d) in self.defaults.iter().enumerate() {
             for (index, verb) in d.lifecycle_verbs.iter().enumerate() {
                 if !matches!(
                     verb,
@@ -152,25 +169,35 @@ impl OwnerConfig {
                         | crate::protocol::Verb::Result
                 ) || d.lifecycle_verbs[..index].contains(verb)
                 {
-                    return Err(ErrorCode::InvalidConfiguration);
+                    return Err(format!("control.defaults[{template}].lifecycle_verbs[{index}]: unsupported or repeated lifecycle verb"));
                 }
             }
             let p = self
                 .profiles
                 .iter()
                 .find(|p| p.id == d.profile_id)
-                .ok_or(ErrorCode::InvalidConfiguration)?;
+                .ok_or_else(|| {
+                    format!(
+                        "control.defaults[{template}].profile_id: no profile with the selected ID"
+                    )
+                })?;
             if d.resolved.environment.host != self.local_host
                 || p.project != d.resolved.environment.project
                 || p.harness != d.resolved.harness
                 || p.environment != d.resolved.environment.id
                 || p.id != d.resolved.environment.profile
                 || p.mode != d.resolved.profile.mode
-                || d.resolved.profile.validate_metadata().is_err()
-                || d.resolved.budget.worker_slots == 0
-                || !d.resolved.budget.valid_turn_cap()
             {
-                return Err(ErrorCode::InvalidConfiguration);
+                return Err(format!("control.defaults[{template}].resolved: host, project, harness, environment or trust profile does not match"));
+            }
+            d.resolved.profile.validate_metadata().map_err(|reason| {
+                format!("control.defaults[{template}].resolved.profile: {reason}")
+            })?;
+            if d.resolved.budget.worker_slots == 0 {
+                return Err(format!("control.defaults[{template}].resolved.budget.worker_slots: expected a positive worker count"));
+            }
+            if !d.resolved.budget.valid_turn_cap() {
+                return Err(format!("control.defaults[{template}].resolved.budget.max_prompt_turns: turn cap is outside the supported bounds"));
             }
         }
         Ok(())

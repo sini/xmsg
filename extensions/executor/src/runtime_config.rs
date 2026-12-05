@@ -6,6 +6,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
+    collections::BTreeMap,
     fs::{File, OpenOptions},
     io::Read,
     os::unix::{
@@ -31,6 +33,8 @@ pub struct PinnedExecutable {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProgramConfig {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub modes: BTreeMap<String, ProgramMode>,
     pub pin_id: String,
     pub adapter: PinnedExecutable,
     pub native: PinnedExecutable,
@@ -41,6 +45,14 @@ pub struct ProgramConfig {
     /// How the native program runs as an interactive TUI; required by a multiplexer template.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<TerminalProgram>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgramMode {
+    pub native_mode: String,
+    pub profile: crate::capability::TrustProfile,
+    pub terminal: TerminalProgram,
 }
 
 /// The native program's own interactive command line, launched in a multiplexer pane.
@@ -272,14 +284,116 @@ impl ExecutableArtifact {
 }
 
 impl RuntimeConfig {
+    fn program_mode_refusal(&self) -> Option<String> {
+        use crate::protocol::Harness;
+        let pins = builtin_pins().ok()?;
+        for (index, program) in self.programs.iter().enumerate() {
+            let Some(pin) = pins.pins.iter().find(|pin| pin.pin.id == program.pin_id) else {
+                return Some(format!(
+                    "programs[{index}].pin_id: expected a qualified pin"
+                ));
+            };
+            let foreign: &[&str] = match pin.pin.harness {
+                Harness::Codex => &[
+                    "--permission-mode",
+                    "--dangerously-skip-permissions",
+                    "--allow-dangerously-skip-permissions",
+                ],
+                Harness::Claude => &[
+                    "--sandbox",
+                    "-s",
+                    "--ask-for-approval",
+                    "-a",
+                    "--no-daemon",
+                    "--full-auto",
+                    "--dangerously-bypass-approvals-and-sandbox",
+                ],
+                Harness::Agy => &[],
+            };
+            for (name, mode) in &program.modes {
+                if !session_name_part(name) {
+                    return Some(format!("programs[{index}].modes: invalid mode name"));
+                }
+                let field = format!("programs[{index}].modes.{name}");
+                if mode.native_mode.is_empty()
+                    || mode.native_mode.len() > 128
+                    || mode.native_mode.chars().any(char::is_control)
+                {
+                    return Some(format!(
+                        "{field}.native_mode: expected 1 to 128 bytes without control characters"
+                    ));
+                }
+                if mode.terminal.arguments.len() > 256
+                    || mode.terminal.arguments.iter().any(|arg| arg.contains('\0'))
+                    || mode
+                        .terminal
+                        .arguments
+                        .iter()
+                        .map(String::len)
+                        .sum::<usize>()
+                        > 16384
+                {
+                    return Some(format!(
+                        "{field}.terminal.arguments: exceeds bounds or contains a NUL"
+                    ));
+                }
+                if mode.terminal.quit_keys.len() > 16
+                    || mode
+                        .terminal
+                        .quit_keys
+                        .iter()
+                        .any(|key| key.is_empty() || key.len() > 256 || key.contains('\0'))
+                {
+                    return Some(format!("{field}.terminal.quit_keys: expected at most 16 nonempty keys of up to 256 bytes without NUL"));
+                }
+                if mode
+                    .terminal
+                    .arguments
+                    .iter()
+                    .any(|arg| foreign.contains(&arg.split('=').next().unwrap_or(arg)))
+                {
+                    return Some(format!(
+                        "{field}.terminal.arguments: contains a flag for another harness"
+                    ));
+                }
+            }
+        }
+        for (index, template) in self.control.defaults.iter().enumerate() {
+            if template.resolved.program_mode.is_some()
+                && self.program_for(&template.resolved).is_err()
+            {
+                return Some(format!("control.defaults[{index}].resolved.program_mode: expected a configured pin and a mode matching the selected profile"));
+            }
+        }
+        None
+    }
+
     pub(crate) fn program_for(
         &self,
         resolved: &crate::capability::ResolvedDispatch,
-    ) -> Result<&ProgramConfig, ErrorCode> {
-        self.programs
+    ) -> Result<Cow<'_, ProgramConfig>, ErrorCode> {
+        let program = self
+            .programs
             .iter()
             .find(|p| p.pin_id == resolved.qualification.pin_id)
-            .ok_or(ErrorCode::InvalidConfiguration)
+            .ok_or(ErrorCode::InvalidConfiguration)?;
+        if program.modes.is_empty() && resolved.program_mode.is_none() {
+            return Ok(Cow::Borrowed(program));
+        }
+        let mut selected = program.clone();
+        selected.modes.clear();
+        if let Some(name) = &resolved.program_mode {
+            let mode = program
+                .modes
+                .get(name)
+                .ok_or(ErrorCode::InvalidConfiguration)?;
+            if mode.profile != resolved.profile.mode {
+                return Err(ErrorCode::InvalidConfiguration);
+            }
+            selected.native_mode.clone_from(&mode.native_mode);
+            selected.terminal = Some(mode.terminal.clone());
+        }
+        Ok(Cow::Owned(selected))
     }
 
     pub(crate) fn multiplexer(
@@ -353,11 +467,8 @@ impl RuntimeConfig {
                     d.team_id
                 ));
             }
-            let terminal = self
-                .programs
-                .iter()
-                .find(|p| p.pin_id == d.resolved.qualification.pin_id)
-                .and_then(|p| p.terminal.as_ref());
+            let program = self.program_for(&d.resolved).ok();
+            let terminal = program.as_ref().and_then(|p| p.terminal.as_ref());
             match terminal {
                 None => {
                     return Some(format!(
@@ -448,7 +559,7 @@ impl RuntimeConfig {
             &self.paths,
             &self.launch_environment,
             &self.bus,
-            program,
+            &*program,
             workspace,
             &resolved.harness,
             &resolved.model,
@@ -467,6 +578,10 @@ impl RuntimeConfig {
         .replace("\"approval_checkpoints\":", "\"human_checkpoints\":");
         let mut digest = Sha256::new();
         digest.update(preimage);
+        if let Some(name) = &resolved.program_mode {
+            digest.update(b"program_mode=");
+            digest.update(serde_json::to_vec(name).map_err(invalid)?);
+        }
         // A multiplexer launch also binds its multiplexer; headless digests are unchanged.
         if let crate::protocol::EnvironmentBackend::Multiplexer { adapter } =
             resolved.environment.backend
@@ -501,42 +616,54 @@ impl RuntimeConfig {
     }
 
     pub fn validate(&self) -> Result<(), ErrorCode> {
-        self.launch_environment.validate()?;
-        if self.multiplexer_refusal().is_some() {
-            return Err(ErrorCode::InvalidConfiguration);
+        self.validate_detailed().map_err(invalid)
+    }
+
+    fn validate_detailed(&self) -> Result<(), String> {
+        self.launch_environment.validate_config()?;
+        if let Some(reason) = self.program_mode_refusal() {
+            return Err(reason);
+        }
+        if let Some(reason) = self.multiplexer_refusal() {
+            return Err(format!("multiplexers / control.defaults: {reason}"));
         }
         if self
             .startup_timeout_ms
             .is_some_and(|ms| !STARTUP_TIMEOUT_MS.contains(&ms))
         {
-            return Err(ErrorCode::InvalidConfiguration);
+            return Err("startup_timeout_ms: expected 1000 through 600000".into());
         }
         if let Some(bus) = &self.bus {
-            bus.validate().map_err(invalid)?;
+            bus.validate()
+                .map_err(|_| "bus: invalid node or socket paths")?;
         }
-        self.control.validate_with_bridge(!self.owner_trust)?;
+        self.control.validate_config(!self.owner_trust)?;
         if self.version != 1 {
-            return Err(ErrorCode::InvalidConfiguration);
+            return Err("version: expected 1".into());
         }
         let paths = [
-            &self.paths.journal,
-            &self.paths.lifecycle_socket,
-            &self.paths.owner_socket,
-            &self.paths.approval_socket,
-            &self.paths.attribution_socket,
-            &self.paths.runtime_root,
-            &self.paths.owner_credential_file,
-            &self.paths.approval_credential_file,
+            ("journal", &self.paths.journal),
+            ("lifecycle_socket", &self.paths.lifecycle_socket),
+            ("owner_socket", &self.paths.owner_socket),
+            ("approval_socket", &self.paths.approval_socket),
+            ("attribution_socket", &self.paths.attribution_socket),
+            ("runtime_root", &self.paths.runtime_root),
+            ("owner_credential_file", &self.paths.owner_credential_file),
+            (
+                "approval_credential_file",
+                &self.paths.approval_credential_file,
+            ),
         ];
         let mut distinct = std::collections::HashSet::new();
-        for path in paths {
+        for (field, path) in paths {
             if !path.is_absolute() || !distinct.insert(path) {
-                return Err(ErrorCode::InvalidConfiguration);
+                return Err(format!("paths.{field}: expected a distinct absolute path"));
             }
         }
-        let pins = builtin_pins().map_err(invalid)?;
+        let pins =
+            builtin_pins().map_err(|_| "programs: bundled qualification manifest is invalid")?;
         let mut programs = std::collections::HashSet::new();
-        for p in &self.programs {
+        for (index, p) in self.programs.iter().enumerate() {
             if !programs.insert(&p.pin_id)
                 || !pins.pins.iter().any(|pin| pin.pin.id == p.pin_id)
                 || p.native_mode.is_empty()
@@ -551,9 +678,11 @@ impl RuntimeConfig {
                 || p.arguments.iter().any(|s| s.contains('\0'))
                 || p.arguments.iter().map(String::len).sum::<usize>() > 16384
             {
-                return Err(ErrorCode::InvalidConfiguration);
+                return Err(format!(
+                    "programs[{index}]: invalid pin, native mode, model or adapter arguments"
+                ));
             }
-            for executable in [&p.adapter, &p.native] {
+            for (field, executable) in [("adapter", &p.adapter), ("native", &p.native)] {
                 if !executable.path.is_absolute()
                     || executable.sha256.len() != 64
                     || !executable
@@ -561,12 +690,12 @@ impl RuntimeConfig {
                         .bytes()
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                 {
-                    return Err(ErrorCode::InvalidConfiguration);
+                    return Err(format!("programs[{index}].{field}: expected an absolute path and lowercase SHA-256"));
                 }
             }
         }
         let mut workspaces = std::collections::HashSet::new();
-        for w in &self.workspaces {
+        for (index, w) in self.workspaces.iter().enumerate() {
             if w.repo_id.is_empty()
                 || w.destination_selector.is_empty()
                 || !w.repository.is_absolute()
@@ -575,21 +704,19 @@ impl RuntimeConfig {
                 || !w.base_revision.bytes().all(|b| b.is_ascii_hexdigit())
                 || !workspaces.insert((&w.repo_id, &w.destination_selector))
             {
-                return Err(ErrorCode::InvalidConfiguration);
+                return Err(format!(
+                    "workspaces[{index}]: invalid identity, destination, path, or base revision"
+                ));
             }
         }
-        for d in &self.control.defaults {
+        for (index, d) in self.control.defaults.iter().enumerate() {
             let q = &d.resolved.qualification;
-            let p = self
-                .programs
-                .iter()
-                .find(|p| p.pin_id == q.pin_id)
-                .ok_or(ErrorCode::InvalidConfiguration)?;
+            let p = self.program_for(&d.resolved).map_err(|_| format!("control.defaults[{index}].resolved.qualification.pin_id: no configured program for the selected pin"))?;
             let pin = &pins
                 .pins
                 .iter()
                 .find(|pin| pin.pin.id == p.pin_id)
-                .ok_or(ErrorCode::InvalidConfiguration)?
+                .ok_or_else(|| format!("control.defaults[{index}].resolved.qualification.pin_id: expected a qualified pin"))?
                 .pin;
             if pin.harness != d.resolved.harness
                 || pin.adapter_version != q.adapter_version
@@ -606,22 +733,43 @@ impl RuntimeConfig {
                         && w.destination_selector == d.resolved.workspace.destination_selector
                 })
             {
-                return Err(ErrorCode::InvalidConfiguration);
+                return Err(format!("control.defaults[{index}].resolved: qualification, program, profile, or workspace do not match"));
             }
         }
         Ok(())
     }
 
     pub fn read(path: &Path) -> Result<Self, ErrorCode> {
-        let bytes = private_bytes(path, MAX_CONFIG)?;
-        let raw = serde_json::from_slice(&bytes).map_err(|_| ErrorCode::InvalidConfiguration)?;
+        let bytes = private_bytes(path, MAX_CONFIG).inspect_err(|_| {
+            eprintln!("xmsg-executor: --config: expected a readable private regular file within the size limit");
+        })?;
+        let raw = serde_json::from_slice(&bytes).map_err(|error| {
+            eprintln!(
+                "xmsg-executor: --config: invalid JSON at line {} column {}",
+                error.line(),
+                error.column()
+            );
+            ErrorCode::InvalidConfiguration
+        })?;
         if let Some((old, new)) = retired_approval_setting(&raw) {
             eprintln!("xmsg-executor: {old} was replaced by {new}");
             return Err(ErrorCode::InvalidConfiguration);
         }
         let config: Self =
-            serde_json::from_slice(&bytes).map_err(|_| ErrorCode::InvalidConfiguration)?;
-        config.validate()?;
+            serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&bytes))
+                .map_err(|error| {
+                    eprintln!(
+                "xmsg-executor: {}: missing, unknown, or invalid field at line {} column {}",
+                error.path(),
+                error.inner().line(),
+                error.inner().column()
+            );
+                    ErrorCode::InvalidConfiguration
+                })?;
+        config.validate_detailed().map_err(|reason| {
+            eprintln!("xmsg-executor: {reason}");
+            ErrorCode::InvalidConfiguration
+        })?;
         // serve and check-config refuse up front a root whose runtime sockets cannot be bound.
         if let Err(error) = crate::supervisor::check_runtime_root(&config.paths.runtime_root) {
             eprintln!(
@@ -762,6 +910,7 @@ mod tests {
     fn minimal(root: &Path) -> RuntimeConfig {
         let path = |name: &str| root.join(name);
         let program = ProgramConfig {
+            modes: Default::default(),
             pin_id: "claude-acp-v1".into(),
             adapter: artifact(root, "adapter"),
             native: artifact(root, "native"),

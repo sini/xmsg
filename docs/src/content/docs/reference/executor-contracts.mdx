@@ -88,6 +88,12 @@ twice. `call` says so on stderr.
 - `multiplexers` and `programs[].terminal`: optional; the terminal multiplexers a
   template's `multiplexer` environment launches into, and each program's
   interactive command line. See [multiplexer environments](#multiplexer-environments).
+- `programs[].modes` and `control.defaults[].resolved.program_mode` <Status id="teams.program-modes" />:
+  optionally name variants under a single qualified pin. Each variant specifies
+  `native_mode`, `profile` (`safe` or `unsafe`), and `terminal` with
+  `arguments` and optional `quit_keys`. The selected mode must match the
+  template's qualification and profile. The variants share executable paths
+  and digests. A template that omits `program_mode` uses the program's original settings.
 
 <Status id="teams.pass-env" />
 

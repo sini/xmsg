@@ -263,6 +263,7 @@ fn fixture() -> Fixture {
         name: "fake".into(),
     };
     let resolved = ResolvedDispatch {
+        program_mode: None,
         harness: Harness::Claude,
         model: model.clone(),
         environment: EnvironmentDescriptor {
@@ -859,6 +860,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             approval_credential_file: root.join("approval-proof"),
         },
         programs: vec![ProgramConfig {
+            modes: Default::default(),
             pin_id: pin.id,
             adapter: pinned.clone(),
             native: pinned.clone(),
@@ -5233,6 +5235,7 @@ fn replace_harness(delegated: bool) -> ReplaceHarness {
             approval_credential_file: root.join("approval-proof"),
         },
         programs: vec![ProgramConfig {
+            modes: Default::default(),
             pin_id: pin.id,
             adapter: pinned.clone(),
             native: pinned.clone(),

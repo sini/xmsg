@@ -914,6 +914,7 @@ fn template() -> DispatchTemplate {
         team_id: "team-a".into(),
         profile_id: "safe".into(),
         resolved: ResolvedDispatch {
+            program_mode: None,
             harness: Harness::Claude,
             model: Model {
                 provider: "fake".into(),
@@ -2001,6 +2002,7 @@ fn configured_runtime_with_empty_registry_has_zero_dispatch_effects() {
             approval_credential_file: path("approval-proof"),
         },
         programs: vec![ProgramConfig {
+            modes: Default::default(),
             pin_id: pin.id,
             adapter: PinnedExecutable {
                 path: path("uncreated-adapter"),

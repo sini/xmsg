@@ -151,16 +151,7 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> Result<(), ErrorCod
             Ok(())
         }
         Invocation::Check(file) => {
-            let configuration = RuntimeConfig::read(&file).inspect_err(|_| {
-                // Name a multiplexer refusal; the code alone does not say which setting.
-                if let Some(reason) = std::fs::read(&file)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<RuntimeConfig>(&bytes).ok())
-                    .and_then(|c| c.multiplexer_refusal())
-                {
-                    eprintln!("xmsg-executor check-config: {reason}");
-                }
-            })?;
+            let configuration = RuntimeConfig::read(&file)?;
             if let Err(reason) = configuration.check_multiplexers() {
                 eprintln!("xmsg-executor check-config: {reason}");
                 return Err(ErrorCode::InvalidConfiguration);

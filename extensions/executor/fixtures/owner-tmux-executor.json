@@ -78,6 +78,70 @@
           "kind": "team",
           "team_id": "claude-tmux"
         }
+      },
+      {
+        "principal": "owner",
+        "verb": "dispatch",
+        "target": {
+          "kind": "team",
+          "team_id": "codex-tmux-full"
+        }
+      },
+      {
+        "principal": "owner",
+        "verb": "stop",
+        "target": {
+          "kind": "team",
+          "team_id": "codex-tmux-full"
+        }
+      },
+      {
+        "principal": "owner",
+        "verb": "status",
+        "target": {
+          "kind": "team",
+          "team_id": "codex-tmux-full"
+        }
+      },
+      {
+        "principal": "owner",
+        "verb": "result",
+        "target": {
+          "kind": "team",
+          "team_id": "codex-tmux-full"
+        }
+      },
+      {
+        "principal": "owner",
+        "verb": "dispatch",
+        "target": {
+          "kind": "team",
+          "team_id": "claude-tmux-full"
+        }
+      },
+      {
+        "principal": "owner",
+        "verb": "stop",
+        "target": {
+          "kind": "team",
+          "team_id": "claude-tmux-full"
+        }
+      },
+      {
+        "principal": "owner",
+        "verb": "status",
+        "target": {
+          "kind": "team",
+          "team_id": "claude-tmux-full"
+        }
+      },
+      {
+        "principal": "owner",
+        "verb": "result",
+        "target": {
+          "kind": "team",
+          "team_id": "claude-tmux-full"
+        }
       }
     ],
     "profiles": [
@@ -98,6 +162,26 @@
         "harness": "claude",
         "environment": "claude-tmux",
         "mode": "safe",
+        "enabled": true,
+        "owner_selected": true
+      },
+      {
+        "id": "codex-tmux-full-owner",
+        "revision": "1",
+        "project": "@repo_id@",
+        "harness": "codex",
+        "environment": "codex-tmux-full",
+        "mode": "unsafe",
+        "enabled": true,
+        "owner_selected": true
+      },
+      {
+        "id": "claude-tmux-full-owner",
+        "revision": "1",
+        "project": "@repo_id@",
+        "harness": "claude",
+        "environment": "claude-tmux-full",
+        "mode": "unsafe",
         "enabled": true,
         "owner_selected": true
       }
@@ -172,7 +256,8 @@
             "max_wall_ms": 3600000,
             "max_content_bytes": 1048576,
             "max_prompt_turns": 16
-          }
+          },
+          "program_mode": "prompting"
         }
       },
       {
@@ -244,7 +329,154 @@
             "max_wall_ms": 3600000,
             "max_content_bytes": 1048576,
             "max_prompt_turns": 16
-          }
+          },
+          "program_mode": "prompting"
+        }
+      },
+      {
+        "team_id": "codex-tmux-full",
+        "profile_id": "codex-tmux-full-owner",
+        "lifecycle_verbs": [
+          "stop",
+          "status",
+          "result"
+        ],
+        "resolved": {
+          "harness": "codex",
+          "model": {
+            "provider": "openai",
+            "name": "gpt-6.2-sol"
+          },
+          "environment": {
+            "id": "codex-tmux-full",
+            "executor": "local",
+            "host": "@host@",
+            "project": "@repo_id@",
+            "profile": "codex-tmux-full-owner",
+            "backend": {
+              "multiplexer": {
+                "adapter": "tmux"
+              }
+            }
+          },
+          "profile": {
+            "mode": "unsafe",
+            "owner_selection_required": true,
+            "protections": {
+              "hard_denials": {
+                "state": "unknown",
+                "reason": "native TUI protections are not qualified by check-config"
+              },
+              "approval_checkpoints": {
+                "state": "unknown",
+                "reason": "native TUI protections are not qualified by check-config"
+              }
+            }
+          },
+          "qualification": {
+            "pin_id": "codex-acp-v1",
+            "adapter_version": "2.7.0",
+            "runtime_version": "0.169.1",
+            "protocol_version": 1,
+            "profile": "unsafe",
+            "native_mode": "agent-full-access",
+            "review_mode": "approval_channel_only",
+            "protocol_schema": "acp-v1",
+            "model": {
+              "provider": "openai",
+              "name": "gpt-6.2-sol"
+            },
+            "effective_config_digest": "0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "workspace": {
+            "repo_identity": "@repo_id@",
+            "base_revision": "@base@",
+            "destination_selector": "owned",
+            "context_refs": [],
+            "patch_ref": null
+          },
+          "required_capabilities": [],
+          "budget": {
+            "worker_slots": 2,
+            "reviewer_slots": 0,
+            "max_wall_ms": 3600000,
+            "max_content_bytes": 1048576,
+            "max_prompt_turns": 16
+          },
+          "program_mode": "full-access"
+        }
+      },
+      {
+        "team_id": "claude-tmux-full",
+        "profile_id": "claude-tmux-full-owner",
+        "lifecycle_verbs": [
+          "stop",
+          "status",
+          "result"
+        ],
+        "resolved": {
+          "harness": "claude",
+          "model": {
+            "provider": "anthropic",
+            "name": "claude-opus-5-5"
+          },
+          "environment": {
+            "id": "claude-tmux-full",
+            "executor": "local",
+            "host": "@host@",
+            "project": "@repo_id@",
+            "profile": "claude-tmux-full-owner",
+            "backend": {
+              "multiplexer": {
+                "adapter": "tmux"
+              }
+            }
+          },
+          "profile": {
+            "mode": "unsafe",
+            "owner_selection_required": true,
+            "protections": {
+              "hard_denials": {
+                "state": "unknown",
+                "reason": "native TUI protections are not qualified by check-config"
+              },
+              "approval_checkpoints": {
+                "state": "unknown",
+                "reason": "native TUI protections are not qualified by check-config"
+              }
+            }
+          },
+          "qualification": {
+            "pin_id": "claude-acp-v1",
+            "adapter_version": "0.108.0",
+            "runtime_version": "2.1.327",
+            "protocol_version": 1,
+            "profile": "unsafe",
+            "native_mode": "bypassPermissions",
+            "review_mode": "approval_channel_only",
+            "protocol_schema": "acp-v1",
+            "model": {
+              "provider": "anthropic",
+              "name": "claude-opus-5-5"
+            },
+            "effective_config_digest": "0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "workspace": {
+            "repo_identity": "@repo_id@",
+            "base_revision": "@base@",
+            "destination_selector": "owned",
+            "context_refs": [],
+            "patch_ref": null
+          },
+          "required_capabilities": [],
+          "budget": {
+            "worker_slots": 2,
+            "reviewer_slots": 0,
+            "max_wall_ms": 3600000,
+            "max_content_bytes": 1048576,
+            "max_prompt_turns": 16
+          },
+          "program_mode": "full-access"
         }
       }
     ]
@@ -275,6 +507,46 @@
           "C-c",
           "C-c"
         ]
+      },
+      "modes": {
+        "prompting": {
+          "native_mode": "agent",
+          "profile": "safe",
+          "terminal": {
+            "arguments": [
+              "--no-daemon",
+              "--model",
+              "gpt-6.2-sol",
+              "--sandbox",
+              "workspace-write",
+              "--ask-for-approval",
+              "on-request"
+            ],
+            "quit_keys": [
+              "C-c",
+              "C-c"
+            ]
+          }
+        },
+        "full-access": {
+          "native_mode": "agent-full-access",
+          "profile": "unsafe",
+          "terminal": {
+            "arguments": [
+              "--no-daemon",
+              "--model",
+              "gpt-6.2-sol",
+              "--sandbox",
+              "danger-full-access",
+              "--ask-for-approval",
+              "never"
+            ],
+            "quit_keys": [
+              "C-c",
+              "C-c"
+            ]
+          }
+        }
       }
     },
     {
@@ -299,6 +571,40 @@
           "C-c",
           "C-c"
         ]
+      },
+      "modes": {
+        "prompting": {
+          "native_mode": "manual",
+          "profile": "safe",
+          "terminal": {
+            "arguments": [
+              "--model",
+              "opus",
+              "--permission-mode",
+              "manual"
+            ],
+            "quit_keys": [
+              "C-c",
+              "C-c"
+            ]
+          }
+        },
+        "full-access": {
+          "native_mode": "bypassPermissions",
+          "profile": "unsafe",
+          "terminal": {
+            "arguments": [
+              "--model",
+              "opus",
+              "--permission-mode",
+              "bypassPermissions"
+            ],
+            "quit_keys": [
+              "C-c",
+              "C-c"
+            ]
+          }
+        }
       }
     }
   ],

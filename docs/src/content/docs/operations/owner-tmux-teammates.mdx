@@ -3,18 +3,24 @@ title: Owner-attachable tmux teammates
 description: Configure approved Codex and Claude tmux templates for Mission Control.
 ---
 
+import Status from '../../../components/Status.astro';
+
 Use this configuration to launch Codex and Claude as interactive tmux sessions from Mission Control. Each session starts in an executor-owned worktree. Its TUI handles approval prompts, and the owner can attach to its pane from a shell.
 
-The [executor fixture](https://github.com/sini/xmsg/blob/main/extensions/executor/fixtures/owner-tmux-executor.json) contains both complete templates. The [renderer](https://github.com/sini/xmsg/blob/main/extensions/executor/scripts/render-owner-tmux-config.py) fills its host-specific fields and hashes the canonical executables. A deployment can use the same fixture and replace the `@…@` values with its own resolved inputs. When adding these teams to an existing configuration, keep team and profile IDs unique. Each harness program pin has one entry. Merge that program's terminal settings into it and keep the template's model and native-mode metadata aligned with the program.
+The [executor fixture](https://github.com/sini/xmsg/blob/main/extensions/executor/fixtures/owner-tmux-executor.json) contains the prompting and full-access templates for each harness. The [renderer](https://github.com/sini/xmsg/blob/main/extensions/executor/scripts/render-owner-tmux-config.py) fills its host-specific fields and hashes the canonical executables once per harness. When adding these teams to an existing configuration, keep team and profile IDs unique. Keep one program entry per pin and merge the named modes into its `modes` map. Each template's `resolved.program_mode` selects its terminal arguments, quit keys, native mode and profile under that pin.
+
+<Status id="teams.program-modes" />
 
 | Launch template | Native arguments | Quit keys |
 | --- | --- | --- |
 | `codex-tmux` | `--no-daemon --model gpt-6.2-sol --sandbox workspace-write --ask-for-approval on-request` | `C-c`, `C-c` |
+| `codex-tmux-full` | `--no-daemon --model gpt-6.2-sol --sandbox danger-full-access --ask-for-approval never` | `C-c`, `C-c` |
 | `claude-tmux` | `--model opus --permission-mode manual` | `C-c`, `C-c` |
+| `claude-tmux-full` | `--model opus --permission-mode bypassPermissions` | `C-c`, `C-c` |
 
 The fixture uses Codex CLI 0.169.1 with codex-acp 2.7.0 and Claude Code 2.1.327 with claude-agent-acp 0.108.0. With `owner_trust: true`, same-UID local callers act as the executor owner.
 
-Both templates use `"backend": {"multiplexer": {"adapter": "tmux"}}` and have `stop`, `status`, and `result` as lifecycle verbs. The owner grant includes `dispatch` for each team. The fixture uses `approval_socket`, `approval_credential_file`, `"approvers": [{"kind": "operator"}]`, and `review_mode: approval_channel_only` for the executor configuration. The native TUI handles this workload's approval prompts in the pane.
+All four templates use `"backend": {"multiplexer": {"adapter": "tmux"}}` and have `stop`, `status`, and `result` as lifecycle verbs. The owner grant includes `dispatch` for each team. The prompting templates handle native approval prompts in the pane. The `-full` templates use owner-selected `unsafe` profiles and configure the harness to skip its native permission prompts.
 
 ## Render and validate
 
@@ -33,7 +39,7 @@ python3 extensions/executor/scripts/render-owner-tmux-config.py \
 xmsg-executor check-config --config "$candidate_config"
 ```
 
-The renderer writes a new mode-`0600` file and resolves the base to a full Git commit. Keep that file and its parent private. `check-config` validates the configuration and the tmux and systemd-run pins. This check does not start the executor or establish that a TUI has registered.
+The renderer writes a new mode-`0600` file and resolves the base to a full Git commit. Keep that file and its parent private. `check-config` validates the configuration and the tmux and systemd-run pins and writes refusal details to stderr.
 
 The fixture passes `LANG`, `XDG_RUNTIME_DIR`, `XMSG_AGENT_SOCK`, and `XMSG_HTTP_SOCK` from the executor's service environment when those variables are set. Set the socket overrides to match the local daemon when the harness's xmsg setup needs them. Install the [Codex](/harnesses/codex/) and [Claude Code](/harnesses/claude-code/) xmsg integrations for the executor user. Configure each TUI to start at its composer.
 

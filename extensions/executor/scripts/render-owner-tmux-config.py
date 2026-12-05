@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resolve a worked executor config's host inputs and write a new private file."""
+"""Render the owner tmux teams, sharing each executable pin across its modes."""
 
 import argparse
 import hashlib

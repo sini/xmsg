@@ -157,6 +157,8 @@ pub fn builtin_pins() -> Result<PinManifest, serde_json::Error> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ResolvedDispatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_mode: Option<String>,
     pub harness: Harness,
     pub model: Model,
     pub environment: EnvironmentDescriptor,

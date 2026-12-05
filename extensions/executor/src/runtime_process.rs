@@ -214,7 +214,7 @@ pub(crate) fn run_until(
             journal,
             manifest: &manifest,
             configuration,
-            program,
+            program: &program,
             kind: adapter,
             harness: selected.harness,
             admission,
@@ -279,7 +279,7 @@ pub(crate) fn run_until(
             .find(|p| p.pin.id == selected.qualification.pin_id)
             .ok_or(ErrorCode::NotSupported)?
             .pin;
-        let adapter = launch_adapter(&pin, configuration, &selected, program)?;
+        let adapter = launch_adapter(&pin, configuration, &selected, &program)?;
         let model_declared = adapter.declared_model().is_some();
         let mut driver = Driver::new(adapter);
         marker.phase = StartupPhase::Initialize;

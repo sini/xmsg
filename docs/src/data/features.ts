@@ -277,6 +277,14 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-12-05',
 		note: 'tmux adapter only; zellij and herdr are named and refused by check-config.',
 	},
+	'teams.program-modes': {
+		id: 'teams.program-modes',
+		title: 'Named executor program modes',
+		owner: 'sini',
+		evidence: [{ path: 'extensions/executor/src/runtime_config.rs', anchor: 'pub struct ProgramMode' }],
+		plannedSince: '2026-12-05',
+		note: 'Templates select prompting and full-access terminal modes under the same qualified executable pin.',
+	},
 	'teams.owner-trust': {
 		id: 'teams.owner-trust',
 		title: 'Default-off owner trust for same-UID teammate launches',

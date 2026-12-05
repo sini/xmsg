@@ -19,7 +19,13 @@ pub struct LaunchEnvironment {
 }
 impl LaunchEnvironment {
     pub fn validate(&self) -> Result<(), ErrorCode> {
-        self.validate_paths()?;
+        self.validate_config()
+            .map_err(|_| ErrorCode::InvalidConfiguration)
+    }
+    pub(crate) fn validate_config(&self) -> Result<(), &'static str> {
+        self.validate_paths().map_err(|_| {
+            "launch_environment.search_path: expected at most 32 absolute existing directories"
+        })?;
         let mut seen = BTreeSet::new();
         if self.pass_env.len() > 32
             || self
@@ -27,10 +33,17 @@ impl LaunchEnvironment {
                 .iter()
                 .any(|name| !valid_pass_env(name) || !seen.insert(name))
         {
-            return Err(ErrorCode::InvalidConfiguration);
+            return Err(
+                "launch_environment.pass_env: expected at most 32 unique permitted variable names",
+            );
         }
         if let Some(home) = &self.account_home {
-            validate_home(home, &passwd_home()?)?;
+            let account = passwd_home().map_err(|_| {
+                "launch_environment.account_home: no passwd home for the executor UID"
+            })?;
+            validate_home(home, &account).map_err(|_| {
+                "launch_environment.account_home: expected the executor UID's canonical passwd home"
+            })?;
         }
         Ok(())
     }

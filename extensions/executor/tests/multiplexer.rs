@@ -170,6 +170,7 @@ fn configuration(root: &Path, tmux: PinnedExecutable, quit_keys: Vec<String>) ->
         reason: "fixture".into(),
     };
     let resolved = ResolvedDispatch {
+        program_mode: None,
         harness: Harness::Claude,
         model: model.clone(),
         environment: EnvironmentDescriptor {
@@ -266,6 +267,7 @@ fn configuration(root: &Path, tmux: PinnedExecutable, quit_keys: Vec<String>) ->
             approval_credential_file: root.join("approval-proof"),
         },
         programs: vec![ProgramConfig {
+            modes: Default::default(),
             pin_id: pin.id,
             adapter: pinned(adapter),
             native: pinned(tui),
@@ -698,6 +700,99 @@ fn check(config: &Path) -> (bool, String) {
         output.status.success(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
     )
+}
+
+#[test]
+fn check_config_selects_two_codex_modes_under_one_pin() {
+    use xmsg_executor::runtime_config::ProgramMode;
+    let dir = tempfile::tempdir().unwrap();
+    private_dir(dir.path());
+    let root = dir.path().canonicalize().unwrap();
+    let stand_in = root.join("tmux-stand-in");
+    std::fs::write(&stand_in, b"stand-in").unwrap();
+    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = configuration(&root, pinned(stand_in), vec![]);
+    let pin = builtin_pins()
+        .unwrap()
+        .pins
+        .into_iter()
+        .find(|p| p.pin.harness == Harness::Codex)
+        .unwrap()
+        .pin;
+    config.programs[0].pin_id = pin.id.clone();
+    for (name, native_mode, sandbox, profile) in [
+        ("prompting", "agent", "workspace-write", TrustProfile::Safe),
+        (
+            "full-access",
+            "agent-full-access",
+            "danger-full-access",
+            TrustProfile::Unsafe,
+        ),
+    ] {
+        config.programs[0].modes.insert(
+            name.into(),
+            ProgramMode {
+                native_mode: native_mode.into(),
+                profile,
+                terminal: TerminalProgram {
+                    arguments: vec!["--sandbox".into(), sandbox.into()],
+                    quit_keys: vec![],
+                },
+            },
+        );
+    }
+    let template = &mut config.control.defaults[0];
+    template.resolved.harness = Harness::Codex;
+    template.resolved.program_mode = Some("prompting".into());
+    let q = &mut template.resolved.qualification;
+    q.pin_id = pin.id;
+    q.adapter_version = pin.adapter_version;
+    q.runtime_version = pin.runtime_version;
+    q.protocol_version = pin.protocol_version;
+    q.native_mode = "agent".into();
+    config.control.profiles[0].harness = Harness::Codex;
+    let mut full = template.clone();
+    full.team_id = "full".into();
+    full.profile_id = "unsafe".into();
+    full.resolved.environment.profile = "unsafe".into();
+    full.resolved.program_mode = Some("full-access".into());
+    full.resolved.profile.mode = TrustProfile::Unsafe;
+    full.resolved.profile.owner_selection_required = true;
+    full.resolved.qualification.profile = TrustProfile::Unsafe;
+    full.resolved.qualification.native_mode = "agent-full-access".into();
+    config.control.defaults.push(full);
+    let mut profile = config.control.profiles[0].clone();
+    profile.id = "unsafe".into();
+    profile.mode = TrustProfile::Unsafe;
+    profile.owner_selected = true;
+    config.control.profiles.push(profile);
+    let (ok, stderr) = check(&write_config(&root, &config));
+    assert!(ok, "{stderr}");
+
+    let mut wrong_metadata = config.clone();
+    wrong_metadata.control.defaults[1]
+        .resolved
+        .qualification
+        .native_mode = "agent".into();
+    let (ok, stderr) = check(&write_config(&root, &wrong_metadata));
+    assert!(!ok);
+    assert!(stderr.contains("control.defaults[1].resolved"), "{stderr}");
+
+    config.programs[0]
+        .modes
+        .get_mut("full-access")
+        .unwrap()
+        .terminal
+        .arguments
+        .push("--permission-mode=manual".into());
+    let (ok, stderr) = check(&write_config(&root, &config));
+    assert!(!ok);
+    assert!(
+        stderr.contains(
+            "programs[0].modes.full-access.terminal.arguments: contains a flag for another harness"
+        ),
+        "{stderr}"
+    );
 }
 
 #[test]

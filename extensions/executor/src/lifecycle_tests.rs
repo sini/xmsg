@@ -159,6 +159,7 @@ pub(crate) fn fixture_with_turn_budget_at(
         name: "no-model".into(),
     };
     let resolved = ResolvedDispatch {
+        program_mode: None,
         harness: Harness::Claude,
         model: model.clone(),
         environment: EnvironmentDescriptor {
@@ -264,6 +265,7 @@ pub(crate) fn fixture_with_turn_budget_at(
             approval_credential_file: path("approval-proof"),
         },
         programs: vec![ProgramConfig {
+            modes: Default::default(),
             pin_id: pin.id.clone(),
             adapter: executable.clone(),
             native: native_executable,
