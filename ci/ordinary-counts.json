@@ -145,6 +145,10 @@
       {
         "tests": 4,
         "desc": "Claude Code transcript reader tests"
+      },
+      {
+        "tests": 1,
+        "desc": "owner notifier open_thread deadline test"
       }
     ]
   },
