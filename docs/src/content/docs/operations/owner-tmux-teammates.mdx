@@ -44,7 +44,7 @@ Set `mission_control.executor.lifecycle_socket` to the rendered `paths.lifecycle
 | Mission Control action | Executor operation |
 | --- | --- |
 | **Launch a teammate** | Prepare and commit `dispatch` to the selected tmux template with the base and brief. |
-| **Copy attach command** | Copy the command from the running pane's status. |
+| **Copy attach command** | Copy the command already present in the List status. This button issues no lifecycle call. |
 | **Stop** | Prepare and commit `stop` for that generation with `{"mode":"graceful"}`. The executor sends the quit keys and stops the pane if it reaches the close deadline. |
 
 The session reports `ready` once its own harness registration is visible on the local bus. The executor submits the brief once as literal text followed by Enter. Registration loss clears readiness and the bus address. A later registration restores them without sending the brief again.
