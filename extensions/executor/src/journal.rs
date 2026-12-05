@@ -1199,42 +1199,47 @@ pub(crate) struct ProcStat {
     pub(crate) pgrp: i64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProcStatError {
+    NotFound,
+    Unreadable,
+}
+
 #[cfg(target_os = "linux")]
-fn read_proc_stat(pid: u32) -> Result<ProcStat, ErrorCode> {
+fn read_proc_stat(pid: u32) -> Result<ProcStat, ProcStatError> {
     if pid == 0 {
-        return Err(ErrorCode::AttestationUnavailable);
+        return Err(ProcStatError::NotFound);
     }
-    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .map_err(|_| ErrorCode::AttestationUnavailable)?;
-    let (_, rest) = raw
-        .rsplit_once(") ")
-        .ok_or(ErrorCode::AttestationUnavailable)?;
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ProcStatError::NotFound
+        } else {
+            ProcStatError::Unreadable
+        }
+    })?;
+    let (_, rest) = raw.rsplit_once(") ").ok_or(ProcStatError::Unreadable)?;
     let fields: Vec<&str> = rest.split_whitespace().collect();
     if fields.len() <= 2 {
-        return Err(ErrorCode::AttestationUnavailable);
+        return Err(ProcStatError::Unreadable);
     }
     Ok(ProcStat {
-        ppid: fields[1]
-            .parse()
-            .map_err(|_| ErrorCode::AttestationUnavailable)?,
-        pgrp: fields[2]
-            .parse()
-            .map_err(|_| ErrorCode::AttestationUnavailable)?,
+        ppid: fields[1].parse().map_err(|_| ProcStatError::Unreadable)?,
+        pgrp: fields[2].parse().map_err(|_| ProcStatError::Unreadable)?,
     })
 }
 
 #[cfg(not(target_os = "linux"))]
-fn read_proc_stat(_pid: u32) -> Result<ProcStat, ErrorCode> {
-    Err(ErrorCode::AttestationUnavailable)
+fn read_proc_stat(_pid: u32) -> Result<ProcStat, ProcStatError> {
+    Err(ProcStatError::Unreadable)
 }
 
 pub(crate) fn pid_in_execution_lineage_with(
     caller_pid: u32,
     exec_pid: u32,
-    mut stat_fn: impl FnMut(u32) -> Result<ProcStat, ErrorCode>,
+    mut stat_fn: impl FnMut(u32) -> Result<ProcStat, ProcStatError>,
 ) -> Result<bool, ErrorCode> {
-    let exec_stat = stat_fn(exec_pid)?;
-    let caller_stat = stat_fn(caller_pid)?;
+    let exec_stat = stat_fn(exec_pid).map_err(|_| ErrorCode::AttestationUnavailable)?;
+    let caller_stat = stat_fn(caller_pid).map_err(|_| ErrorCode::AttestationUnavailable)?;
     if caller_pid == exec_pid || (exec_stat.pgrp > 0 && caller_stat.pgrp == exec_stat.pgrp) {
         return Ok(true);
     }
@@ -1246,7 +1251,11 @@ pub(crate) fn pid_in_execution_lineage_with(
         if cur == exec_pid {
             return Ok(true);
         }
-        let cur_stat = stat_fn(cur)?;
+        let cur_stat = match stat_fn(cur) {
+            Ok(stat) => stat,
+            Err(ProcStatError::NotFound) => break,
+            Err(ProcStatError::Unreadable) => return Err(ErrorCode::AttestationUnavailable),
+        };
         if cur_stat.ppid == cur {
             break;
         }
