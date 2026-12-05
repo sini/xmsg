@@ -321,8 +321,9 @@ with a reason, or `reconciled_stopped`). If the journal cannot be read,
 While `serve` runs, it also notices a supervisor that exits on its own: one it
 launched when it reaps the process, and one it re-adopted within about a second.
 The execution is recorded `stopped` once no member of its process group
-remains, so its session reads `stopped` and never `ready`; with members left it
-is recorded `unknown`. The audit event names the exit, for example
+remains, so its session reads `stopped` and never `ready`. Members killed with
+the supervisor get up to a second to be gone; with members still left after that
+it is recorded `unknown`. The audit event names the exit, for example
 `runtime_exited: exit status 1`, `runtime_exited: signal 9`, or plain
 `runtime_exited` for a re-adopted supervisor whose status this `serve` cannot
 read. A stop admitted after the supervisor died settles `stopped` the same way,
