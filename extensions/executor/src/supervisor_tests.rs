@@ -2454,6 +2454,29 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
         let mut notice = [0];
         idle.read_exact(&mut notice).unwrap();
         assert_eq!(notice, [b'I']);
+        // The adapter signals once it has sent the turn's end, which the runtime may not have
+        // journaled yet. A turn end changes the session, so a hold that caught it would end the
+        // session by design; take the hold only once the ended turn is recorded.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT state FROM sessions WHERE id=?1",
+                [&started.identity.session_id],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+            != "background"
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the ended turn was never journaled"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         // A second writer holds the journal's write lock (readers still proceed) for longer
         // than the runtime's busy window while the adapter emits an idle notification.
         let writer = rusqlite::Connection::open(&configuration.paths.journal).unwrap();
@@ -2482,13 +2505,24 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             std::thread::sleep(Duration::from_millis(50));
         };
         let result = fs::read_to_string(trace.with_extension("runtime-result")).ok();
+        let shown = crate::execution::journal_reports(
+            &service.journal.lock().unwrap().db,
+            &Target::Session {
+                session_id: started.identity.session_id.clone(),
+            },
+            now,
+        )
+        .unwrap()
+        .0
+        .observe_drops;
         assert_eq!(
             (
                 dropped,
+                shown,
                 acp_lease_state(&runtime.root, &started.identity),
                 result.clone()
             ),
-            (Some(1), "held:WouldBlock".to_owned(), None),
+            (Some(1), Some(1), "held:WouldBlock".to_owned(), None),
             "a busy journal ended the session over an idle notification (runtime result {result:?})"
         );
         let leader = i32::try_from(started.diagnostic_pid.unwrap()).unwrap();

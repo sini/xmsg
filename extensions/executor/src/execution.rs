@@ -318,6 +318,16 @@ pub(crate) fn journal_reports(
     } else {
         None
     };
+    let observe_drops = db
+        .query_row(
+            "SELECT count FROM observe_drops WHERE session_id=?1 AND generation=?2",
+            params![session, integer(generation)?],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(storage)?
+        .and_then(|count| u64::try_from(count).ok())
+        .filter(|count| *count > 0);
     let replacement_status: Option<(i64, i64, String, String)> = db
         .query_row(
             "SELECT admission_id,from_generation,state,reason FROM replacements WHERE session_id=?1 ORDER BY admission_id DESC LIMIT 1",
@@ -439,6 +449,7 @@ pub(crate) fn journal_reports(
             close_fallback: fallback.then_some(crate::protocol::CloseFallback::Stop),
             startup_failure,
             registration,
+            observe_drops,
         },
         NormalizedResult {
             session_id: session.clone(),

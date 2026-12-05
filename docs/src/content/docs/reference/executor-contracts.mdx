@@ -338,9 +338,12 @@ sends. When another process holds the journal, a write is retried for up to two
 seconds. An event that only reports activity (message and tool updates, child
 session notices, notifications the executor does not model) is then dropped
 rather than ending the session, and the count of dropped events is recorded per
-generation in the journal's `observe_drops` table once the journal frees. Events
-that change the session (a turn end, a steering outcome, a failure) and real
-storage faults still end it.
+generation in the journal's `observe_drops` table once the journal frees. Status
+reports it as `observe_drops` (absent while nothing was dropped), and Mission
+Control accepts the field. Events that change the session (a turn end, a
+steering outcome, a failure) and real storage faults still end it: a turn end
+that cannot be journaled within those two seconds ends the session with
+`Journal(JournalBusy)`.
 
 Before effects, current caller and adapter qualification, grant/profile,
 generation/turn, policy, expiry, epoch and disable state are rechecked. Losing
