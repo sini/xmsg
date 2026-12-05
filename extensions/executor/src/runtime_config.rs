@@ -444,7 +444,7 @@ impl RuntimeConfig {
                     && w.destination_selector == resolved.workspace.destination_selector
             })
             .ok_or(ErrorCode::InvalidConfiguration)?;
-        let bytes = serde_json::to_vec(&(
+        let preimage = serde_json::to_string(&(
             &self.paths,
             &self.launch_environment,
             &self.bus,
@@ -457,9 +457,16 @@ impl RuntimeConfig {
             &resolved.workspace,
             &resolved.budget,
         ))
-        .map_err(invalid)?;
+        .map_err(invalid)?
+        // The stored qualification hashes the original key spellings.
+        .replace("\"approval_socket\":", "\"human_socket\":")
+        .replace(
+            "\"approval_credential_file\":",
+            "\"human_credential_file\":",
+        )
+        .replace("\"approval_checkpoints\":", "\"human_checkpoints\":");
         let mut digest = Sha256::new();
-        digest.update(bytes);
+        digest.update(preimage);
         // A multiplexer launch also binds its multiplexer; headless digests are unchanged.
         if let crate::protocol::EnvironmentBackend::Multiplexer { adapter } =
             resolved.environment.backend
