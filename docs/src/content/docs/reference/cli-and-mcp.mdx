@@ -747,10 +747,12 @@ xmsg locate --label LABEL [--detail] [--locate-config FILE] [--json]
 
 The local locator reads registrations without delivering messages or
 reconciling claims. It returns every matching label, including matches beyond the normal
-`list` display limit, and reports unreachable nodes separately from no match. A peer is asked
-only for the located ID or label (planned: on the main branch, not yet released), and its answer
-is never cut, so a peer with a large history still answers the entry whole: a match on a reachable
-peer is found, and a peer whose answer cannot be read shows `status: "error"` rather than no match.
+`list` display limit, and reports unreachable nodes separately from no match. When an address or
+`--label` is given, a peer is asked only for that ID or label (planned: on the main branch, not
+yet released), and its answer is never cut so a large peer still answers the entry whole; a
+`locate` with neither still asks every peer for its whole catalogue, which can exceed the read
+cap and show `status: "error"` on a large peer (and any peer whose answer cannot be read shows
+`status: "error"` rather than no match).
 Only the CLI and local Unix HTTP API expose this feature; there is no locator
 MCP tool or collector action.
 
