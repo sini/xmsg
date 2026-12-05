@@ -188,13 +188,6 @@ impl Commands {
         }
     }
 
-    pub(super) fn from_executor(human_door: Option<HumanDoorConfig>) -> Self {
-        Self {
-            human_door,
-            ..Self::withheld()
-        }
-    }
-
     #[cfg(test)]
     pub(super) fn exact(fixture: Arc<ExactCommandAuthorityFixture>) -> Self {
         Self {
@@ -391,7 +384,11 @@ impl Commands {
         })
     }
 
-    fn bind_executor(&self, request: &mut SendPreparedRequest, verb: &str) -> Result<Value, &'static str> {
+    fn bind_executor(
+        &self,
+        request: &mut SendPreparedRequest,
+        verb: &str,
+    ) -> Result<Value, &'static str> {
         let executor = request.executor.as_mut().ok_or("denied")?;
         let current = self
             .executor_view
@@ -803,7 +800,9 @@ impl Issuer {
             .or_else(|| {
                 supplied
                     .as_ref()
-                    .filter(|r| matches!(r, PreparedRequest::Dispatch(_) | PreparedRequest::Stop(_)))
+                    .filter(|r| {
+                        matches!(r, PreparedRequest::Dispatch(_) | PreparedRequest::Stop(_))
+                    })
                     .map(|r| executor_request_id(&record.principal, r.request_id()))
             });
         let grant_name = state.grant_name(&record.record_id)?;
@@ -899,7 +898,9 @@ impl Issuer {
                     PreparedRequest::Send(mut send) => {
                         if send.executor.is_some() {
                             match self.commands.bind_executor(&mut send, "send") {
-                                Ok(presentation) => (StoredCommandRequest::Send(send), presentation),
+                                Ok(presentation) => {
+                                    (StoredCommandRequest::Send(send), presentation)
+                                }
                                 Err(code @ ("target_changed" | "unattested")) => {
                                     return refused(
                                         &self.commands,
@@ -1022,6 +1023,8 @@ impl Issuer {
                         if pending.binding.identity.session_id != decide.target.selector.session_id
                             || pending.binding.identity.generation
                                 != decide.target.selector.generation
+                            || pending.expires_at != decide.params.expires_at
+                            || pending.tool_label() != decide.params.tool_label
                         {
                             return refused(
                                 &self.commands,
@@ -1032,12 +1035,20 @@ impl Issuer {
                                 None,
                             );
                         }
-                        let wanted_kind = match decide.params.decision {
-                            DecideChoice::Approve => "allow_once",
-                            DecideChoice::Deny => "reject_once",
+                        let option_id = match decide.params.decision {
+                            DecideChoice::Approve => pending
+                                .options
+                                .iter()
+                                .find(|o| o.kind == "allow_once")
+                                .map(|o| o.option_id.clone()),
+                            DecideChoice::Deny => pending
+                                .options
+                                .iter()
+                                .find(|o| o.kind == "reject_once")
+                                .map(|o| o.option_id.clone())
+                                .or_else(|| Some("@cancel".to_owned())),
                         };
-                        let Some(opt) = pending.options.iter().find(|o| o.kind == wanted_kind)
-                        else {
+                        let Some(option_id) = option_id else {
                             return refused(
                                 &self.commands,
                                 id,
@@ -1053,13 +1064,15 @@ impl Issuer {
                             DecideChoice::Approve => "approve",
                             DecideChoice::Deny => "deny",
                         };
+                        let tool_label = decide.params.tool_label.clone();
+                        let shown_expires_at = decide.params.expires_at;
                         let frozen = FrozenDecide {
                             approval: FrozenApproval {
                                 approval_id: pending.approval_id,
                                 expires_at: pending.expires_at,
                                 generation: pending.binding.identity.generation,
                                 operation_digest: pending.operation_digest,
-                                option_id: opt.option_id.clone(),
+                                option_id,
                                 policy_revision: pending.policy_revision.to_string(),
                                 session_id: pending.binding.identity.session_id,
                                 turn_id: pending.turn_id,
@@ -1069,7 +1082,11 @@ impl Issuer {
                         let presentation = json!({
                             "verb":"decide","node":target_node,
                             "selector":target_selector,
-                            "params":[{"name":"decision","value":decision_str}]
+                            "params":[
+                                {"name":"decision","value":decision_str},
+                                {"name":"tool_label","value":tool_label},
+                                {"name":"expires_at","value":shown_expires_at}
+                            ]
                         });
                         (StoredCommandRequest::Decide(frozen), presentation)
                     }
@@ -1458,7 +1475,11 @@ impl Issuer {
         record: &Record,
         reply: Reply,
     ) -> Result<Reply, Refusal> {
-        let Some(request) = reply.request.as_ref().filter(|request| request.is_executor()) else {
+        let Some(request) = reply
+            .request
+            .as_ref()
+            .filter(|request| request.is_executor())
+        else {
             return Ok(reply);
         };
         if reply.body["outcome"] != "effect_unknown" {
@@ -1717,7 +1738,19 @@ impl Issuer {
 
             let (to, code) = match outcome {
                 Ok(Ok(())) => (Phase::Admitted, None),
-                Ok(Err(HumanDoorError::Refused(code))) => (Phase::Refused, Some(code)),
+                Ok(Err(HumanDoorError::Refused(code))) => {
+                    let now_secs = issuer
+                        .upgrade()
+                        .map_or_else(now_ms, |i| i.commands.now())
+                        / 1_000;
+                    let code = if code == "stale_approval" && frozen.approval.expires_at <= now_secs
+                    {
+                        "expired"
+                    } else {
+                        code
+                    };
+                    (Phase::Refused, Some(code))
+                }
                 Ok(Err(HumanDoorError::Unreachable)) => (Phase::Refused, Some("executor_unreachable")),
                 Ok(Err(HumanDoorError::EffectUnknown)) | Err(_) => (Phase::EffectUnknown, None),
             };
@@ -3057,6 +3090,8 @@ pub(super) mod tests {
         received: Arc<Mutex<Vec<Value>>>,
         next_decide_error: Arc<Mutex<Option<&'static str>>>,
         pending_expires_at: Arc<std::sync::atomic::AtomicI64>,
+        pending_override: Arc<Mutex<Option<Value>>>,
+        decide_reply_override: Arc<Mutex<Option<String>>>,
     }
 
     fn spawn_fake_human_door(node: &str) -> FakeHumanDoor {
@@ -3078,9 +3113,13 @@ pub(super) mod tests {
         let pending_expires_at = Arc::new(std::sync::atomic::AtomicI64::new(
             crate::storage::now_epoch_secs() + 300,
         ));
+        let pending_override = Arc::new(Mutex::new(None::<Value>));
+        let decide_reply_override = Arc::new(Mutex::new(None::<String>));
         let rec = received.clone();
         let err_slot = next_decide_error.clone();
         let exp_slot = pending_expires_at.clone();
+        let pend_slot = pending_override.clone();
+        let dec_raw_slot = decide_reply_override.clone();
 
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -3097,9 +3136,8 @@ pub(super) mod tests {
                 let val: Value = serde_json::from_str(&body).unwrap();
                 if val.get("operation").and_then(|v| v.as_str()) == Some("pending") {
                     let exp = exp_slot.load(std::sync::atomic::Ordering::SeqCst);
-                    let reply = json!({
-                        "ok": true,
-                        "result": {
+                    let result = pend_slot.lock().unwrap().clone().unwrap_or_else(|| {
+                        json!({
                             "approval_id": "appr-u5-1",
                             "binding": { "identity": { "session_id": "session-1", "generation": 1 } },
                             "turn_id": "turn-1",
@@ -3110,19 +3148,31 @@ pub(super) mod tests {
                                 { "option_id": "opt-allow", "kind": "allow_once", "name": "Allow once" },
                                 { "option_id": "opt-deny", "kind": "reject_once", "name": "Deny once" }
                             ],
-                            "raw": { "tool": "bash", "secret_arg": "should-never-reach-browser" }
-                        }
+                            "raw": { "toolCall": { "kind": "execute" }, "secret_arg": "should-never-reach-browser" }
+                        })
+                    });
+                    let reply = json!({
+                        "status": "ok",
+                        "result": result,
                     });
                     let mut out = serde_json::to_vec(&reply).unwrap();
                     out.push(b'\n');
                     let _ = stream.write_all(&out);
                 } else {
                     rec.lock().unwrap().push(val);
+                    if let Some(raw_reply) = dec_raw_slot.lock().unwrap().take() {
+                        let mut out = raw_reply.into_bytes();
+                        if !out.ends_with(b"\n") {
+                            out.push(b'\n');
+                        }
+                        let _ = stream.write_all(&out);
+                        continue;
+                    }
                     let maybe_err = err_slot.lock().unwrap().take();
                     let reply = match maybe_err {
-                        Some(code) => json!({ "ok": false, "error": code }),
+                        Some(code) => json!({ "status": "error", "code": code }),
                         None => json!({
-                            "ok": true,
+                            "status": "ok",
                             "result": {
                                 "receipt": { "authorization": { "state": "allowed", "policy_revision": "1" } }
                             }
@@ -3145,6 +3195,8 @@ pub(super) mod tests {
             received,
             next_decide_error,
             pending_expires_at,
+            pending_override,
+            decide_reply_override,
         }
     }
 
@@ -3166,7 +3218,14 @@ pub(super) mod tests {
         super::super::tests::issuer_with_config(oidc, dir, false, cfg).await
     }
 
-    fn decide_req(id: u128, at: i64, node: &str, decision: &str) -> PreparedRequest {
+    fn decide_req_with(
+        id: u128,
+        at: i64,
+        node: &str,
+        decision: &str,
+        tool_label: &str,
+        expires_at: i64,
+    ) -> PreparedRequest {
         serde_json::from_value(json!({
             "request_id": format!("{id:032x}"),
             "requested_at": at,
@@ -3175,9 +3234,23 @@ pub(super) mod tests {
                 "node": node,
                 "selector": { "kind": "execution", "session_id": "session-1", "generation": 1 }
             },
-            "params": { "decision": decision }
+            "params": {
+                "decision": decision,
+                "tool_label": tool_label,
+                "expires_at": expires_at,
+            }
         }))
         .unwrap()
+    }
+
+    fn decide_req(
+        id: u128,
+        at: i64,
+        node: &str,
+        decision: &str,
+        expires_at: i64,
+    ) -> PreparedRequest {
+        decide_req_with(id, at, node, decision, "execute", expires_at)
     }
 
     #[tokio::test]
@@ -3192,12 +3265,15 @@ pub(super) mod tests {
         assert!(issuer.commands.advertises_to(&owner_browser.record));
 
         let at = now_ms();
+        let exp = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
         let req_id = format!("{:032x}", 1001_u128);
         let prepared = prepare(
             &issuer,
             &owner_browser.record,
             "ws",
-            decide_req(1001, at, "laptop-a", "approve"),
+            decide_req(1001, at, "laptop-a", "approve", exp),
         )
         .unwrap();
         let serialized_prepared = serde_json::to_string(&prepared.body).unwrap();
@@ -3211,7 +3287,7 @@ pub(super) mod tests {
             &issuer,
             &owner_browser.record,
             "ws",
-            decide_req(1001, at, "laptop-a", "approve"),
+            decide_req(1001, at, "laptop-a", "approve", exp),
         )
         .unwrap();
         assert_eq!(prepared.body["digest"], prepared_again.body["digest"]);
@@ -3272,6 +3348,9 @@ pub(super) mod tests {
         assert!(!issuer.commands.advertises_to(&delegated.record));
 
         let at = now_ms();
+        let exp = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
         for (label, record) in [
             ("native", &native_owner.record),
             ("delegated", &delegated.record),
@@ -3280,7 +3359,7 @@ pub(super) mod tests {
                 &issuer,
                 record,
                 "ws",
-                decide_req(2001, at, "laptop-a", "approve"),
+                decide_req(2001, at, "laptop-a", "approve", exp),
             )
             .err()
             .expect(label);
@@ -3301,6 +3380,9 @@ pub(super) mod tests {
         let probe = executor_wire::human_pending(&fake.door, "session-1", 1);
         assert!(probe.is_ok(), "human_pending probe failed: {probe:?}");
         let at = now_ms();
+        let exp = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
 
         // 1. Point-of-effect refusal: already_consumed -> already_decided.
         *fake.next_decide_error.lock().unwrap() = Some("already_consumed");
@@ -3309,7 +3391,7 @@ pub(super) mod tests {
             &issuer,
             &owner_browser.record,
             "ws",
-            decide_req(3001, at, "laptop-a", "deny"),
+            decide_req(3001, at, "laptop-a", "deny", exp),
         )
         .unwrap();
         commit(&issuer, &owner_browser.record, "ws", &p1).unwrap();
@@ -3333,7 +3415,7 @@ pub(super) mod tests {
             &issuer,
             &owner_browser.record,
             "ws",
-            decide_req(3002, at, "laptop-a", "approve"),
+            decide_req(3002, at, "laptop-a", "approve", exp),
         )
         .unwrap();
         commit(&issuer, &owner_browser.record, "ws", &p2).unwrap();
@@ -3359,10 +3441,394 @@ pub(super) mod tests {
             &issuer,
             &owner_browser.record,
             "ws",
-            decide_req(3003, at, "laptop-a", "approve"),
+            decide_req(3003, at, "laptop-a", "approve", exp),
         )
         .unwrap();
         assert_eq!(p3.body["outcome"], "refused");
         assert_eq!(p3.body["code"], "expired");
+    }
+
+    async fn settle_decide(
+        issuer: &Arc<Issuer>,
+        record: &crate::mission_control::authority::Record,
+        req_id: &str,
+    ) -> Value {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let s = lookup(issuer, record, "ws", req_id).unwrap();
+                if s.body["outcome"] != "effect_unknown" {
+                    return s.body;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    // F1: feed real executor WireReply bytes from handle_native_human_connection.
+    #[tokio::test]
+    async fn f1_real_executor_human_door_reply_bytes_parse_and_settle() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_human_door("laptop-a");
+        let future_exp = crate::storage::now_epoch_secs() + 300;
+        let real_pending = json!({
+            "approval_id": "d4c655b0e2002fabf79c5d5c297c97b7",
+            "admission_id": 2,
+            "request_id": 77,
+            "binding": {
+                "identity": {
+                    "session_id": "session-1",
+                    "generation": 1,
+                    "launch_nonce": "be9088f6cf869e7df8081932496a3218",
+                    "policy_revision": 1,
+                    "protocol_version": 2,
+                    "build_version": "0.1.0"
+                },
+                "native_session_id": "native",
+                "transport_epoch": "a".repeat(32),
+                "native_mode": "default",
+                "native_model_id": "fixture-native-model",
+                "expires_at": future_exp + 10
+            },
+            "turn_id": "turn-2",
+            "tool_call_id": "tool",
+            "operation_digest": "278cc0124896a12fed2a3d10f75917d7322a1694e1de39a5d128faebeb2a83dc",
+            "policy_revision": 1,
+            "expires_at": future_exp,
+            "options": [
+                {"option_id": "once", "kind": "allow_once", "name": "Once"},
+                {"option_id": "always", "kind": "allow_always", "name": "Persistent"}
+            ],
+            "raw": {
+                "options": [
+                    {"kind": "allow_once", "name": "Once", "optionId": "once"},
+                    {"kind": "allow_always", "name": "Persistent", "optionId": "always"}
+                ],
+                "sessionId": "native",
+                "toolCall": {
+                    "rawInput": {"command": "untrusted data"},
+                    "title": "untrusted tool title",
+                    "toolCallId": "tool"
+                }
+            },
+            "human_mandatory_provenance": "unproven"
+        });
+        *fake.pending_override.lock().unwrap() = Some(real_pending);
+        let req_id = format!("{:032x}", 4101_u128);
+        *fake.decide_reply_override.lock().unwrap() = Some(format!(
+            r#"{{"status":"ok","result":{{"request_id":"{req_id}","replayed":false,"historical":false,"receipt":{{"request_id":"{req_id}","target":{{"kind":"turn","session_id":"session-1","generation":1,"turn_id":"turn-2"}},"authorization":{{"state":"allowed","policy_revision":"1"}},"admission":{{"state":"durable","admission_id":"decision-d4c655b0e2002fabf79c5d5c297c97b7","generation":1}},"submission":"not_attempted","observed_effect":{{"state":"not_observed"}}}},"dispatch":null,"decision":{{"approval_id":"d4c655b0e2002fabf79c5d5c297c97b7","operation_digest":"278cc0124896a12fed2a3d10f75917d7322a1694e1de39a5d128faebeb2a83dc","policy_revision":"1","expires_at":{future_exp},"option_id":"once","decision":"allow_once"}}}}}}"#
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let p = prepare(
+            &issuer,
+            &owner.record,
+            "ws",
+            decide_req_with(
+                4101,
+                now_ms(),
+                "laptop-a",
+                "approve",
+                "permission",
+                future_exp,
+            ),
+        )
+        .unwrap();
+        assert_eq!(p.body["type"], "prepared");
+        commit(&issuer, &owner.record, "ws", &p).unwrap();
+        let s = settle_decide(&issuer, &owner.record, &req_id).await;
+        assert_eq!(s["outcome"], "admitted");
+    }
+
+    // F2 / G2: shown approval replaced by a different approval on same session/generation -> stale_approval, 0 executor calls.
+    #[tokio::test]
+    async fn g2_shown_approval_mismatch_refused_stale_approval() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_human_door("laptop-a");
+        let shown_exp = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
+        // Simulate A1 replaced by A2 with a different expiry before prepare.
+        fake.pending_expires_at
+            .store(shown_exp - 10, std::sync::atomic::Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let p = prepare(
+            &issuer,
+            &owner.record,
+            "ws",
+            decide_req_with(4201, now_ms(), "laptop-a", "approve", "execute", shown_exp),
+        )
+        .unwrap();
+        assert_eq!(p.body["outcome"], "refused");
+        assert_eq!(p.body["code"], "stale_approval");
+        assert!(fake.received.lock().unwrap().is_empty());
+    }
+
+    // F3 / G4: configuring human_socket + human_credential_file without "decide" in commands keeps door disabled.
+    #[tokio::test]
+    async fn g4_decide_disabled_unless_commands_lists_decide() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_human_door("laptop-a");
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = super::super::tests::config(&oidc.issuer());
+        cfg.executor = Some(executor_wire::ExecutorConfig {
+            lifecycle_socket: fake.door.human_socket.with_file_name("lifecycle.sock"),
+            node: "laptop-a".into(),
+            observe: false,
+            commands: vec![],
+            poll_ms: 5000,
+            human_socket: Some(fake.door.human_socket.clone()),
+            human_credential_file: Some(fake.door.human_credential_file.clone()),
+        });
+        assert!(cfg
+            .executor
+            .as_ref()
+            .unwrap()
+            .validate(Some("laptop-a"))
+            .is_ok());
+        assert!(cfg.executor.as_ref().unwrap().human_door().is_none());
+        let issuer = super::super::tests::issuer_with_config(&oidc, &dir, false, cfg).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        assert!(!issuer.commands.advertises_to(&owner.record));
+        let exp = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let res = prepare(
+            &issuer,
+            &owner.record,
+            "ws",
+            decide_req(4401, now_ms(), "laptop-a", "approve", exp),
+        );
+        assert_eq!(res.err(), Some(Refusal::UNAVAILABLE));
+        assert!(fake.received.lock().unwrap().is_empty());
+    }
+
+    // F4 / G5: Deny without reject_once option falls back to "@cancel".
+    #[tokio::test]
+    async fn g5_deny_without_reject_once_falls_back_to_cancel() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_human_door("laptop-a");
+        let exp = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
+        *fake.pending_override.lock().unwrap() = Some(json!({
+            "approval_id": "appr-no-reject",
+            "binding": { "identity": { "session_id": "session-1", "generation": 1 } },
+            "turn_id": "turn-1",
+            "operation_digest": "a".repeat(64),
+            "policy_revision": 1,
+            "expires_at": exp,
+            "options": [
+                { "option_id": "once", "kind": "allow_once", "name": "Once" },
+                { "option_id": "always", "kind": "allow_always", "name": "Always" }
+            ],
+            "raw": { "toolCall": { "kind": "execute" } }
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let req_id = format!("{:032x}", 4501_u128);
+        let p = prepare(
+            &issuer,
+            &owner.record,
+            "ws",
+            decide_req(4501, now_ms(), "laptop-a", "deny", exp),
+        )
+        .unwrap();
+        assert_eq!(p.body["type"], "prepared");
+        commit(&issuer, &owner.record, "ws", &p).unwrap();
+        let s = settle_decide(&issuer, &owner.record, &req_id).await;
+        assert_eq!(s["outcome"], "admitted");
+        assert_eq!(
+            fake.received.lock().unwrap()[0]["request"]["args"]["option_id"],
+            "@cancel"
+        );
+    }
+
+    // P2: pending_mismatch from executor after expiry maps to "expired", not "stale_approval".
+    #[tokio::test]
+    async fn p2_expiry_race_at_commit_maps_to_expired() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_human_door("laptop-a");
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let exp = crate::storage::now_epoch_secs() + 1;
+        fake.pending_expires_at
+            .store(exp, std::sync::atomic::Ordering::SeqCst);
+        let req_id = format!("{:032x}", 4601_u128);
+        let p = prepare(
+            &issuer,
+            &owner.record,
+            "ws",
+            decide_req(4601, now_ms(), "laptop-a", "approve", exp),
+        )
+        .unwrap();
+        // Wait for exp to pass, then have executor return pending_mismatch.
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        *fake.next_decide_error.lock().unwrap() = Some("pending_mismatch");
+        commit(&issuer, &owner.record, "ws", &p).unwrap();
+        let s = settle_decide(&issuer, &owner.record, &req_id).await;
+        assert_eq!(s["outcome"], "refused");
+        assert_eq!(s["code"], "expired");
+    }
+
+    // Adopted gate401 asserting probes (M3, M5, M6, M10, M12, M13).
+    #[tokio::test]
+    async fn gate401_a3_other_node_refused() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_human_door("laptop-a");
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let exp = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let r = prepare(
+            &issuer,
+            &owner.record,
+            "ws",
+            decide_req(4701, now_ms(), "laptop-b", "approve", exp),
+        );
+        assert_eq!(r.err(), Some(Refusal::NOT_FOUND));
+    }
+
+    #[tokio::test]
+    async fn gate401_a5_pending_for_other_session_refused() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_human_door("laptop-a");
+        let exp = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
+        *fake.pending_override.lock().unwrap() = Some(json!({
+            "approval_id": "appr-other",
+            "binding": { "identity": { "session_id": "session-OTHER", "generation": 1 } },
+            "turn_id": "turn-1",
+            "operation_digest": "a".repeat(64),
+            "policy_revision": 1,
+            "expires_at": exp,
+            "options": [
+                { "option_id": "opt-allow", "kind": "allow_once", "name": "Once" },
+                { "option_id": "opt-deny", "kind": "reject_once", "name": "Deny" }
+            ],
+            "raw": { "toolCall": { "kind": "execute" } }
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let r = prepare(
+            &issuer,
+            &owner.record,
+            "ws",
+            decide_req(4702, now_ms(), "laptop-a", "approve", exp),
+        )
+        .unwrap();
+        assert_eq!(r.body["code"], "stale_approval");
+    }
+
+    #[tokio::test]
+    async fn gate401_a6_deny_carries_reject_option() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_human_door("laptop-a");
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let exp = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let p = prepare(
+            &issuer,
+            &owner.record,
+            "ws",
+            decide_req(4703, now_ms(), "laptop-a", "deny", exp),
+        )
+        .unwrap();
+        commit(&issuer, &owner.record, "ws", &p).unwrap();
+        let _ = settle_decide(&issuer, &owner.record, &format!("{:032x}", 4703_u128)).await;
+        assert_eq!(
+            fake.received.lock().unwrap()[0]["request"]["args"]["option_id"],
+            "opt-deny"
+        );
+    }
+
+    #[tokio::test]
+    async fn gate401_a10_replay_with_other_decision_conflicts() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_human_door("laptop-a");
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let at = now_ms();
+        let exp = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let p = prepare(
+            &issuer,
+            &owner.record,
+            "ws",
+            decide_req(4704, at, "laptop-a", "approve", exp),
+        )
+        .unwrap();
+        commit(&issuer, &owner.record, "ws", &p).unwrap();
+        let _ = settle_decide(&issuer, &owner.record, &format!("{:032x}", 4704_u128)).await;
+        let r = prepare(
+            &issuer,
+            &owner.record,
+            "ws",
+            decide_req(4704, at, "laptop-a", "deny", exp),
+        )
+        .unwrap();
+        assert_eq!(r.body["code"], "conflict");
+    }
+
+    #[tokio::test]
+    async fn gate401_a12_unreachable_not_admitted() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_human_door("laptop-a");
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let exp = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let p = prepare(
+            &issuer,
+            &owner.record,
+            "ws",
+            decide_req(4705, now_ms(), "laptop-a", "approve", exp),
+        )
+        .unwrap();
+        std::fs::remove_file(&fake.door.human_socket).unwrap();
+        commit(&issuer, &owner.record, "ws", &p).unwrap();
+        let s = settle_decide(&issuer, &owner.record, &format!("{:032x}", 4705_u128)).await;
+        assert_eq!(s["code"], "executor_unreachable");
+    }
+
+    #[tokio::test]
+    async fn gate401_a13_revoked_at_commit_never_reaches_door() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_human_door("laptop-a");
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let exp = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let p = prepare(
+            &issuer,
+            &owner.record,
+            "ws",
+            decide_req(4706, now_ms(), "laptop-a", "approve", exp),
+        )
+        .unwrap();
+        issuer.authority.revoke(&owner.record.record_id).unwrap();
+        let _ = commit(&issuer, &owner.record, "ws", &p);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(fake.received.lock().unwrap().len(), 0);
     }
 }

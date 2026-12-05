@@ -46,16 +46,6 @@ pub(super) enum Verb {
     Stop,
 }
 
-impl Verb {
-    pub(super) fn name(self) -> &'static str {
-        match self {
-            Self::Send => "send",
-            Self::Dispatch => "dispatch",
-            Self::Stop => "stop",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum SelectorKind {
@@ -304,6 +294,9 @@ impl PreparedRequest {
                 valid_request_id(&r.request_id)
                     && authority::valid_node(&r.target.node)
                     && valid_selector(&r.target.selector)
+                    && !r.params.tool_label.is_empty()
+                    && r.params.tool_label.len() <= 32
+                    && r.params.expires_at >= 0
             }
         }
     }
@@ -324,6 +317,8 @@ pub(super) struct SendPreparedRequest {
 #[serde(deny_unknown_fields)]
 pub(super) struct DecideParams {
     pub decision: DecideChoice,
+    pub expires_at: i64,
+    pub tool_label: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -411,15 +406,17 @@ impl StoredCommandRequest {
             verb: &'static str,
         }
         match self {
-            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) => serde_json::to_vec(&CanonicalSend {
-                executor: &s.executor,
-                params: &s.params,
-                request_id: &s.request_id,
-                requested_at: s.requested_at,
-                target: &s.target,
-                verb: self.verb_str(),
-            })
-            .expect("canonical send request contains only safe JSON"),
+            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) => {
+                serde_json::to_vec(&CanonicalSend {
+                    executor: &s.executor,
+                    params: &s.params,
+                    request_id: &s.request_id,
+                    requested_at: s.requested_at,
+                    target: &s.target,
+                    verb: self.verb_str(),
+                })
+                .expect("canonical send request contains only safe JSON")
+            }
             Self::Decide(f) => serde_json::to_vec(&CanonicalDecide {
                 approval: &f.approval,
                 request: &f.request,
@@ -493,16 +490,6 @@ impl StoredCommandRequest {
 
     pub(super) fn is_executor(&self) -> bool {
         matches!(self, Self::Dispatch(_) | Self::Stop(_))
-    }
-
-    pub(super) fn executor_id(&self) -> Option<&str> {
-        match self {
-            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) => s.executor.as_ref().map(|ex| match &ex.target.selector {
-                ExecutorSelector::Team { team_id } => team_id.as_str(),
-                ExecutorSelector::Execution { session_id, .. } => session_id.as_str(),
-            }),
-            Self::Decide(_) => None,
-        }
     }
 }
 

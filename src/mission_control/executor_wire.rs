@@ -43,6 +43,9 @@ pub(crate) struct HumanDoorConfig {
 
 impl ExecutorConfig {
     pub(crate) fn human_door(&self) -> Option<HumanDoorConfig> {
+        if !self.observe || !self.commands.iter().any(|v| v == "decide") {
+            return None;
+        }
         Some(HumanDoorConfig {
             node: self.node.clone(),
             human_socket: self.human_socket.clone()?,
@@ -749,6 +752,20 @@ pub(crate) struct NativePendingView {
     pub policy_revision: u64,
     pub expires_at: i64,
     pub options: Vec<PendingOptionView>,
+    #[serde(default)]
+    pub raw: serde_json::Value,
+}
+
+impl NativePendingView {
+    pub(crate) fn tool_label(&self) -> &'static str {
+        allow_tool_label(
+            self.raw
+                .get("toolCall")
+                .and_then(|c| c.get("kind"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("permission"),
+        )
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -826,20 +843,18 @@ fn exchange_human<B: Serialize, R: serde::de::DeserializeOwned>(
         return Err(HumanDoorError::EffectUnknown);
     }
     #[derive(Deserialize)]
-    #[serde(untagged)]
+    #[serde(tag = "status", rename_all = "snake_case")]
     enum HumanWireReply<T> {
-        Ok { ok: bool, result: T },
-        Err { ok: bool, error: String },
+        Ok { result: T },
+        Error { code: String },
     }
     match serde_json::from_slice::<HumanWireReply<R>>(&line)
         .map_err(|_| HumanDoorError::EffectUnknown)?
     {
-        HumanWireReply::Ok { ok: true, result } => Ok(result),
-        HumanWireReply::Ok { ok: false, .. } => Err(HumanDoorError::EffectUnknown),
-        HumanWireReply::Err { ok: false, error } => {
-            Err(HumanDoorError::Refused(map_executor_error_code(&error)))
+        HumanWireReply::Ok { result } => Ok(result),
+        HumanWireReply::Error { code } => {
+            Err(HumanDoorError::Refused(map_executor_error_code(&code)))
         }
-        HumanWireReply::Err { ok: true, .. } => Err(HumanDoorError::EffectUnknown),
     }
 }
 

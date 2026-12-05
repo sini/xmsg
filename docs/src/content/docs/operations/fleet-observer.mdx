@@ -966,7 +966,11 @@ local node:
 ```
 
 `lifecycle_socket` must be absolute and pass the private-socket check at connect
-time. `commands` accepts only `"dispatch"` and `"stop"` (requiring
-`observe: true`); production command execution remains withheld. The collector
+time. `commands` accepts `"dispatch"`, `"stop"`, and `"decide"` (requiring
+`observe: true`). Adding `"decide"` also requires both `human_socket` and
+`human_credential_file` (both absolute, pointing to the executor's private
+human door socket and credential file on the same host/UID); Mission Control
+must run under the same UID (or with access to those private paths) and never
+forwards raw approval options or tool arguments to the browser. The collector
 must run under the same UID as the executor with `owner_trust: true` (or a
 configured caller bridge) and `status` grants on the sessions to observe.

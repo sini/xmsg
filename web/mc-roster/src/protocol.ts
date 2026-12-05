@@ -299,7 +299,7 @@ const ERROR_CODE = new Set([
   "unavailable",
   "internal",
 ]);
-const EXECUTOR_VERBS = new Set(["dispatch", "stop"]);
+const EXECUTOR_VERBS = new Set(["dispatch", "stop", "decide"]);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "live_view"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
@@ -479,7 +479,7 @@ export interface ExecutorTemplateRow {
   profile_id?: string;
 }
 
-export type ExecutorVerb = "dispatch" | "stop";
+export type ExecutorVerb = "dispatch" | "stop" | "decide";
 
 export interface ExecutorView {
   node: string;

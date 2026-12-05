@@ -339,6 +339,8 @@ def make_handler(state: FixtureState):
                             request_id = msg["request_id"]
                             state.prepared_commands[request_id] = msg
                             if msg["verb"] == "decide":
+                                assert msg["params"]["tool_label"] == "execute", msg["params"]
+                                assert msg["params"]["expires_at"] == 1795000060, msg["params"]
                                 review = {
                                     "verb": msg["verb"], "node": msg["target"]["node"],
                                     "selector": msg["target"]["selector"],
