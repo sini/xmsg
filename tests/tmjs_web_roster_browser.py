@@ -94,6 +94,7 @@ class FixtureState:
         self.idp_origin = ""
         self.app_origin = ""
         self.grant_executor = False
+        self.grant_live_view = False
         self.executor_view = None
 
     def wait_for_ws_conns(self, expected: int, timeout: float = 5.0) -> None:
@@ -306,7 +307,7 @@ def make_handler(state: FixtureState):
                                     "type": "hello",
                                     "re": msg["id"],
                                     "protocol": 1,
-                                    "capabilities": (["observe", "activity", "executor"] if state.grant_executor else ["observe", "activity"]) + (["live_view"] if "live_view" in msg["capabilities"] else []),
+                                    "capabilities": (["observe", "activity", "executor"] if state.grant_executor else ["observe", "activity"]) + (["live_view"] if (state.grant_live_view and "live_view" in msg["capabilities"]) else []),
                                     "connection": f"c_{state.ws_attempts}",
                                     "actor": {"principal": "p_1", "display": "owner", "class": "browser"},
                                     "lease_expires_at": 1795000010000,
@@ -600,7 +601,7 @@ def main():
                             for u in ws_urls:
                                 assert u in ws_allowlist, f"off-allowlist ws: {u}"
                             hello = state.client_hellos[-1]
-                            assert hello["capabilities"] == ["observe", "activity", "executor"]
+                            assert hello["capabilities"] == ["observe", "activity", "executor", "live_view"]
                             assert hello["require"] == ["observe"]
                             rows = page.locator("[data-node='laptop-a'] tbody tr")
                             assert rows.nth(0).get_attribute("data-endpoint") == "b-input@laptop-a"
@@ -909,7 +910,53 @@ def main():
                     page.wait_for_selector("text=Executor refused: peer_uid", timeout=5000)
                     assert page.locator("[data-executor-sessions='laptop-a']").count() == 0
                     ctx.close()
+
+                    # LC-11 + Watch live: hidden without live_view, visible & clickable for owner with live_view, hidden for viewer.
+                    state.grant_live_view = False
+                    ctx = browser.new_context()
+                    page = ctx.new_page()
+                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.locator("a[href='/login']").click()
+                    page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
+                    page.locator("[data-node='laptop-a'] button:has-text('Detail')").click()
+                    page.wait_for_selector("[data-executor-sessions='laptop-a']", timeout=5000)
+                    assert page.locator("[data-executor-sessions='laptop-a'] [data-watch-live]").count() == 0
+                    ctx.close()
+
+                    state.grant_live_view = True
+                    state.live_rows = [{"cursor": 1, "kind": "message", "text": "watch-live-row"}]
+                    state.client_frames.clear()
+                    ctx = browser.new_context()
+                    page = ctx.new_page()
+                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.locator("a[href='/login']").click()
+                    page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
+                    page.locator("[data-node='laptop-a'] button:has-text('Detail')").click()
+                    page.wait_for_selector("[data-executor-sessions='laptop-a'] [data-watch-live]", timeout=5000)
+                    watch_btns = page.locator("[data-executor-sessions='laptop-a'] [data-watch-live]")
+                    assert watch_btns.count() == 6
+                    assert watch_btns.first.text_content() == "Watch live"
+                    page.locator("[data-watch-live='s-1#1']").click()
+                    expect(page.locator("[data-live-session='s-1'] .mc-live-row")).to_have_count(1, timeout=5000)
+                    assert page.url.endswith("#live/laptop-a/s-1/1"), page.url
+                    assert page.locator("[data-live-session='s-1'] .mc-live-text").text_content() == "watch-live-row"
+                    live_subs = [f for f in state.client_frames if f.get("type") == "subscribe" and f["scope"]["kind"] == "live_view"]
+                    assert [f["scope"] for f in live_subs] == [{"kind": "live_view", "node": "laptop-a", "session_id": "s-1", "generation": 1}]
+                    ctx.close()
+
+                    # Viewer never sees Watch live even when grant_live_view is True.
+                    state.scenario = "requests_viewer"
+                    ctx = browser.new_context()
+                    page = ctx.new_page()
+                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
+                    page.locator("[data-node='laptop-a'] button:has-text('Detail')").click()
+                    page.wait_for_selector("[data-executor-sessions='laptop-a']", timeout=5000)
+                    assert page.locator("[data-executor-sessions='laptop-a'] [data-watch-live]").count() == 0
+                    ctx.close()
+
                     state.grant_executor = False
+                    state.grant_live_view = True
 
                     # NV-1, NV-5, NV-6, NV-7: the owner live view renders rows literally, in cursor order.
                     seen_token, never_token = secrets.token_hex(12), secrets.token_hex(12)
@@ -966,6 +1013,7 @@ def main():
                     assert live_rows.count() == len(state.live_rows)
                     ctx.close()
                     state.live_rows = []
+                    state.grant_live_view = False
 
                     print("WR-1..WR-8a + LC-11 browser gate PASS")
                 finally:

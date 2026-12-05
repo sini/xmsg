@@ -23,6 +23,7 @@ export interface RenderCallbacks {
   onSelectNode: (nodeName: string | null) => void;
   onReconnect: () => void;
   onStopLive: () => void;
+  onWatchLive: (nodeName: string, sessionId: string, generation: number) => void;
 }
 
 export class RosterRenderer {
@@ -476,12 +477,18 @@ export class RosterRenderer {
     }
 
     if (store.capabilities.includes("executor")) {
-      panel.appendChild(this.renderExecutorSessions(store, nv.node, serverNowMs));
+      panel.appendChild(this.renderExecutorSessions(store, nv.node, serverNowMs, cb));
     }
     return panel;
   }
 
-  private renderExecutorSessions(store: RosterStore, nodeName: string, serverNowMs: number): HTMLElement {
+  private renderExecutorSessions(
+    store: RosterStore,
+    nodeName: string,
+    serverNowMs: number,
+    cb: RenderCallbacks,
+  ): HTMLElement {
+    const canWatchLive = !this.viewer && store.capabilities.includes("live_view");
     const box = el("section", "mc-executor-section");
     box.appendChild(el("h4", undefined, "Executor sessions"));
     const ev = store.executors.get(nodeName);
@@ -503,7 +510,9 @@ export class RosterRenderer {
     table.setAttribute("data-executor-sessions", nodeName);
     const thead = el("thead");
     const hr = el("tr");
-    for (const c of ["Team", "Harness", "Repository", "Base", "Session / Gen", "State", "Attention", "Ready", "Changed"]) {
+    const cols = ["Team", "Harness", "Repository", "Base", "Session / Gen", "State", "Attention", "Ready", "Changed"];
+    if (canWatchLive) cols.push("Live");
+    for (const c of cols) {
       const th = el("th", undefined, c);
       th.setAttribute("scope", "col");
       hr.appendChild(th);
@@ -558,6 +567,15 @@ export class RosterRenderer {
       const readyText = row.ready ? (row.address ? `ready (${row.address})` : "ready") : "not ready";
       tr.appendChild(el("td", "mc-mono", readyText));
       tr.appendChild(el("td", "mc-mono", formatAgeMs(serverNowMs - row.observed_at)));
+      if (canWatchLive) {
+        const liveTd = el("td");
+        const watchBtn = el("button", "mc-btn mc-btn-secondary", "Watch live");
+        watchBtn.type = "button";
+        watchBtn.setAttribute("data-watch-live", `${row.session_id}#${row.generation}`);
+        watchBtn.addEventListener("click", () => cb.onWatchLive(nodeName, row.session_id, row.generation));
+        liveTd.appendChild(watchBtn);
+        tr.appendChild(liveTd);
+      }
       tbody.appendChild(tr);
     }
     table.appendChild(tbody);
