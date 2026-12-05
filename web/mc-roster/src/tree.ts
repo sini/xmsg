@@ -57,6 +57,7 @@ export function executorTargets(
 ): string[] {
   const targets = [...store.nodes.values()].filter((node) =>
     node.status !== "removed_retained" && !node.history_hidden &&
+    !store.executorRejections.has(node.node) &&
     (requests || (expanded.has(node.node) && !hiddenHosts.has(hostGroup(node.node).key)))
   ).map((node) => node.node);
   targets.sort((a, b) => Number(b === store.selectedNode) - Number(a === store.selectedNode) || a.localeCompare(b));

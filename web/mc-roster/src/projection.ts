@@ -125,6 +125,7 @@ export class RosterStore {
   nodes = new Map<string, NodeView>();
   attention = new Map<string, AttentionItem>();
   executors = new Map<string, ExecutorView>();
+  executorRejections = new Map<string, string>();
   selectedNode: string | null = null;
   selectedDetailSub: string | null = null;
   selectedExecutorSub: string | null = null;
@@ -185,6 +186,7 @@ export class RosterStore {
     this.nodeOrder = [];
     this.attention.clear();
     this.executors.clear();
+    this.executorRejections.clear();
     this.selectedNode = null;
     this.selectedDetailSub = null;
     this.selectedExecutorSub = null;
@@ -322,18 +324,7 @@ export class RosterStore {
         this.retireSub(msg.sub);
         return false;
       }
-      case "error": {
-        if (msg.code === "not_found_or_denied" && msg.re !== undefined) {
-          // If node detail sub failed, close detail.
-          if (this.selectedDetailSub) {
-            this.retireSub(this.selectedDetailSub);
-            this.selectedDetailSub = null;
-            this.selectedNode = null;
-          }
-          return true;
-        }
-        return false;
-      }
+      case "error": return false;
       case "gap": {
         const rec = this.subs.get(msg.sub);
         if (!rec || !rec.active) return false;

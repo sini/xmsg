@@ -94,6 +94,7 @@ class FixtureState:
         self.idp_origin = ""
         self.app_origin = ""
         self.grant_executor = False
+        self.executor_only_node = None
         self.grant_commands = False
         self.prepared_commands = {}
         self.executor_view = None
@@ -367,6 +368,10 @@ def make_handler(state: FixtureState):
                         elif msg.get("type") == "subscribe":
                             sub = msg["sub"]
                             kind = msg["scope"]["kind"]
+                            if kind == "executor" and state.executor_only_node and msg["scope"]["node"] != state.executor_only_node:
+                                ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"],
+                                             "code": "not_found_or_denied", "fatal": False}))
+                                continue
                             has_cursor = "cursor" in msg
                             ws_send_text(
                                 conn,
@@ -537,13 +542,73 @@ def check_requests(browser, origin, state):
                 expect(page.locator('a[href="/device"]')).to_have_count(0)
             requests.first.get_by_role("button", name="Node detail").click()
             expect(page.locator("[data-detail-node='laptop-a']")).to_be_visible()
-            expect(page.get_by_role("button", name="Manage", exact=True)).to_have_count(0 if viewer else 1)
+            expect(page.get_by_role("button", name="Manage", exact=True)).to_have_count(0)
+            if viewer:
+                expect(page.locator("[data-detail-node='laptop-a']")).to_contain_text("Executor controls require an owner session.")
             if viewer:
                 expect(page.locator("[data-detail-node='laptop-a']")).to_contain_text("ended")
             expect(page.get_by_role("button", name="Terminal", exact=True)).to_have_count(0)
         finally:
             ctx.close()
     print("VR-6 Requests browser gate PASS")
+
+
+def check_control_states(browser, origin, state):
+    state.scenario = "auth_ssr_fixture"
+    state.grant_commands = state.grant_executor = True
+    state.executor_only_node = "laptop-a"
+    state.executor_view = {
+        "node": "laptop-a", "delivery": "delayed", "observed_at": 1795000000000,
+        "available": {"state": "ok"}, "truncated": False, "commands": ["dispatch", "stop"],
+        "sessions": [{
+            "session_id": "control-fixture", "generation": 1, "team_id": "fixture", "harness": "codex",
+            "repo_identity": "repo", "base_revision": "a" * 40, "state": "needs_human",
+            "attention": {"state": "awaiting_approval", "stop_reason": None, "not_supported": [],
+                          "refused_permissions": 0},
+            "ready": True, "address": "svc:control@laptop-a", "observed_at": 1795000000000,
+        }],
+        "templates": [{
+            "team_id": "fixture", "harness": "codex", "model": {"provider": "fixture", "name": "model"},
+            "repo_identity": "repo", "base_revision": "a" * 40, "profile_mode": "manual",
+        }],
+    }
+    failed = []
+    for case in ("roster guidance", "reuse Requests subscription", "no executor stays inspectable"):
+        ctx = browser.new_context()
+        try:
+            page = ctx.new_page()
+            frame_start = len(state.client_frames)
+            page.goto(f"{origin}/", wait_until="domcontentloaded")
+            page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
+            if case == "roster guidance":
+                assert page.get_by_text("Disabled: inspect-only rollout").count() == 0
+                page.locator("[data-node='laptop-a']").get_by_role("button", name="Node detail").click()
+                expect(page.locator("[data-detail-node='laptop-a']")).to_contain_text("not executor-managed")
+            elif case == "reuse Requests subscription":
+                page.get_by_role("button", name="Requests", exact=True).click()
+                request = page.locator("[data-executor-request='laptop-a:control-fixture:1']")
+                request.wait_for(timeout=5000)
+                frames = lambda: [f for f in state.client_frames[frame_start:] if
+                                  f.get("scope") == {"kind": "executor", "node": "laptop-a"}]
+                original = frames()[0]["sub"]
+                request.get_by_role("button", name="Node detail").click()
+                expect(page.get_by_role("form", name="Prepare launch")).to_be_visible()
+                expect(page.get_by_role("button", name="Stop control-fixture generation 1")).to_be_visible()
+                assert [f["sub"] for f in frames()] == [original], "Requests executor subscription was replaced"
+            else:
+                page.locator("[data-node='laptop-stale']").get_by_role("button", name="Node detail").click()
+                detail = page.locator("[data-detail-node='laptop-stale']")
+                expect(detail).to_contain_text("No executor on this node", timeout=3000)
+                expect(detail.get_by_role("form", name="Prepare launch")).to_have_count(0)
+            print(f"MC control states: {case} PASS")
+        except Exception as exc:
+            print(f"MC control states: {case} FAIL: {exc}")
+            failed.append(case)
+        finally:
+            ctx.close()
+    state.grant_commands = state.grant_executor = False
+    state.executor_only_node = None
+    assert not failed, failed
 
 
 def main():
@@ -615,6 +680,7 @@ def main():
                     # WR-1 positive controls
                     check_positive_controls(browser, origin)
 
+                    check_control_states(browser, origin, state)
                     check_requests(browser, origin, state)
 
                     # WR-1, WR-2, WR-6, WR-7 under bypass_csp=False and True
@@ -653,9 +719,9 @@ def main():
                             # WR-6: history_hidden immediate deletion + detail teardown
                             page.locator("[data-node='laptop-a'] button", has_text="Node detail").click()
                             page.wait_for_selector("[data-detail-node='laptop-a']", timeout=5000)
-                            manage_btn = page.locator("[data-detail-node='laptop-a'] button", has_text="Manage")
-                            assert manage_btn.is_disabled()
-                            assert manage_btn.evaluate("el => el.disabled") is True
+                            detail = page.locator("[data-detail-node='laptop-a']")
+                            expect(detail.get_by_role("button", name="Manage", exact=True)).to_have_count(0)
+                            expect(detail).to_contain_text("No executor on this node")
                             ws_send_text(
                                 state.ws_conns[-1],
                                 json.dumps({"v": 1, "type": "event", "sub": "fleet", "seq": 100, "cursor": "c_mask", "at": 1795000002000,

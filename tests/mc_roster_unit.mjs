@@ -786,4 +786,6 @@ test("X1 executor subscriptions fit the cap and follow visible expansions", asyn
   assert.ok(!executorTargets(store, expanded, hosts, false, 16).includes(store.selectedNode));
   assert.equal(executorTargets(store, new Set(), hosts, false, 16).length, 0);
   assert.equal(executorTargets(store, expanded, hosts, false, 5).length, 2);
+  store.executorRejections.set("agent.host1", "not_found_or_denied");
+  assert.ok(!executorTargets(store, expanded, hosts, true, 16).includes("agent.host1"));
 });

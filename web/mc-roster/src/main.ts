@@ -28,6 +28,7 @@ class MissionControlClient {
   private launchDraft: LaunchDraft = { team: "", base: "", brief: "" };
   private view: "roster" | "requests" = "roster";
   private readonly executorSubs = new Map<string, string>();
+  private readonly pendingSubscriptions = new Map<number, string>();
   private readonly expandedNodes = new Set<string>();
   private readonly hiddenHosts = new Set<string>();
   private subscriptionLimit = 16;
@@ -140,24 +141,40 @@ class MissionControlClient {
       this.sendJson({ v: 1, type: "unsubscribe", id: this.nextId++, sub: oldSub });
     }
     this.store.selectedNode = nodeName;
-    if (nodeName) {
+    if (nodeName && this.store.wsOpen) {
       const nv = this.store.nodes.get(nodeName);
       if (nv && nv.status !== "removed_retained") {
         const rec = this.store.allocSub("node", nodeName);
         this.store.selectedDetailSub = rec.sub;
-        const msg: Record<string, unknown> = {
-          v: 1,
-          type: "subscribe",
-          id: this.nextId++,
-          sub: rec.sub,
-          scope: { kind: "node", node: nodeName },
-        };
-        if (rec.cursor) msg.cursor = rec.cursor;
-        this.sendJson(msg);
+        this.sendSubscribe(rec.sub, { kind: "node", node: nodeName }, rec.cursor);
       }
     }
     this.syncExecutorSubs();
     this.renderNow();
+  }
+
+  private receiveSubscription(msg: ServerMessage): boolean {
+    if ((msg.type !== "subscribed" && msg.type !== "error") || msg.re === undefined) return false;
+    const sub = this.pendingSubscriptions.get(msg.re);
+    if (!sub) return false;
+    this.pendingSubscriptions.delete(msg.re);
+    const record = this.store.subs.get(sub);
+    if (!record?.node) return false;
+    if (msg.type === "subscribed") {
+      if (record.kind === "executor") this.store.executorRejections.delete(record.node);
+      return false;
+    }
+    this.store.subs.delete(sub);
+    if (record.kind === "executor" && this.executorSubs.get(record.node) === sub) {
+      this.executorSubs.delete(record.node);
+      this.store.executors.delete(record.node);
+      this.store.executorRejections.set(record.node, msg.code);
+    } else if (this.store.selectedDetailSub === sub) {
+      this.store.selectedDetailSub = null;
+      this.store.selectedNode = null;
+      this.treeSelection = null;
+    }
+    return true;
   }
 
   private sendJson(obj: Record<string, unknown>): void {
@@ -301,19 +318,20 @@ class MissionControlClient {
           this.subscriptionLimit = Math.min(16, msg.limits.subscriptions_per_connection);
         }
         const detailBefore = this.store.selectedDetailSub;
+        const subscriptionChanged = this.receiveSubscription(msg);
         const commandChanged = this.receiveCommand(msg);
         const changed = this.store.applyMessage(msg, rawBytes, Date.now());
         if (msg.type === "snapshot" && msg.final && msg.sub === "fleet") {
           this.readmit4401Active = false;
           this.readmit4403Active = false;
         }
-        if (detailBefore && !this.store.selectedDetailSub) {
+        if (detailBefore && !this.store.selectedDetailSub && !subscriptionChanged) {
           this.store.subs.delete(detailBefore);
           this.sendJson({ v: 1, type: "unsubscribe", id: this.nextId++, sub: detailBefore });
           this.treeSelection = null;
         }
         this.syncExecutorSubs();
-        if (changed || commandChanged || msg.type === "hello") {
+        if (changed || subscriptionChanged || commandChanged || msg.type === "hello") {
           this.renderNow();
         }
       } catch (err) {
@@ -329,7 +347,9 @@ class MissionControlClient {
       this.store.wsOpen = false;
       for (const sub of this.executorSubs.values()) this.store.subs.delete(sub);
       this.executorSubs.clear();
+      this.pendingSubscriptions.clear();
       this.store.executors.clear();
+      this.store.executorRejections.clear();
       this.store.selectedExecutorSub = null;
       if (this.store.selectedDetailSub) this.store.subs.delete(this.store.selectedDetailSub);
       this.store.selectedDetailSub = null;
@@ -356,7 +376,9 @@ class MissionControlClient {
   }
 
   private sendSubscribe(sub: string, scope: Record<string, unknown>, cursor?: string): void {
-    const msg: Record<string, unknown> = { v: 1, type: "subscribe", id: this.nextId++, sub, scope };
+    const id = this.nextId++;
+    const msg: Record<string, unknown> = { v: 1, type: "subscribe", id, sub, scope };
+    if (scope.kind === "node" || scope.kind === "executor") this.pendingSubscriptions.set(id, sub);
     if (cursor) msg.cursor = cursor;
     this.sendJson(msg);
   }

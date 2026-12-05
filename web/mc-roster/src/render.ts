@@ -343,6 +343,7 @@ export class RosterRenderer {
           detail.addEventListener("click", () => {
             this.view = "roster";
             cb.onSelectNode(item.node);
+            cb.onSelectView("roster");
           });
           row.appendChild(detail);
         }
@@ -385,8 +386,8 @@ export class RosterRenderer {
           detail.type = "button";
           detail.addEventListener("click", () => {
             this.view = "roster";
-            cb.onSelectView("roster");
             cb.onSelectNode(nodeName);
+            cb.onSelectView("roster");
           });
           row.appendChild(detail);
           const decide = el("button", "mc-btn mc-btn-small", "Decisions: not yet available");
@@ -484,7 +485,6 @@ export class RosterRenderer {
     const headRow = el("tr");
     const cols = ["Agent", "Harness", "Activity", "Changed"];
     if (showEvidenceCol) cols.push("Evidence");
-    if (!this.viewer) cols.push("Manage");
     for (const c of cols) {
       const th = el("th", undefined, c);
       th.setAttribute("scope", "col");
@@ -556,7 +556,6 @@ export class RosterRenderer {
       tr.appendChild(el("td", "mc-mono", evText));
     }
 
-    if (!this.viewer) tr.appendChild(el("td", "mc-muted", "Disabled: inspect-only rollout"));
     return tr;
   }
 
@@ -577,23 +576,15 @@ export class RosterRenderer {
     head.appendChild(closeBtn);
     panel.appendChild(head);
 
-    if (!this.viewer &&
-        !executorCommandEnabled(store, nv.node, "dispatch") && !executorCommandEnabled(store, nv.node, "stop")) {
-      const manageBox = el("div", "mc-manage-box");
-      const manageBtn = el("button", "mc-btn", "Manage");
-      manageBtn.type = "button";
-      manageBtn.disabled = true;
-      manageBtn.setAttribute("aria-disabled", "true");
-      manageBox.appendChild(manageBtn);
-      manageBox.appendChild(el("span", "mc-muted", "Disabled: inspect-only rollout"));
-      panel.appendChild(manageBox);
-    }
-
     if (nv.history_hidden) {
       panel.appendChild(el("p", "mc-muted", "History masked."));
       return panel;
     }
 
+    if (nv.endpoints.length > 0) {
+      panel.appendChild(el("p", "mc-muted",
+        "Sessions listed only as bus endpoints are not executor-managed. Mission Control can observe them. Launch and Stop apply to executor sessions."));
+    }
     const unreachable = store.isNodeUnreachable(nv.node);
     const sorted = sortEndpoints(nv.endpoints, nv.status === "stale" || unreachable);
     const table = el("table", "mc-table");
@@ -636,24 +627,34 @@ export class RosterRenderer {
       panel.appendChild(ul);
     }
 
-    if (store.capabilities.includes("executor")) {
-      panel.appendChild(this.renderExecutorSessions(store, nv.node, serverNowMs, cb));
-    }
+    panel.appendChild(this.renderExecutorSessions(store, nv.node, serverNowMs, cb));
     return panel;
   }
 
   private renderExecutorSessions(store: RosterStore, nodeName: string, serverNowMs: number, cb: RenderCallbacks): HTMLElement {
     const box = el("section", "mc-executor-section");
     box.appendChild(el("h4", undefined, "Executor sessions"));
+    if (this.viewer) {
+      box.appendChild(el("p", "mc-muted", "Executor controls require an owner session."));
+      return box;
+    }
     const ev = store.executors.get(nodeName);
     if (!ev) {
-      box.appendChild(el("p", "mc-muted", cb.expandedNodes.has(nodeName)
-        ? "Waiting for executor poll or a free subscription slot."
-        : "Expand this node in the fleet tree to load its executor sessions."));
+      const rejection = store.executorRejections.get(nodeName);
+      const reason = !store.capabilities.includes("executor") || rejection === "not_found_or_denied"
+        ? "No executor on this node in the current view."
+        : rejection
+          ? `Executor view unavailable: ${rejection}`
+          : cb.expandedNodes.has(nodeName)
+            ? "Executor view is not ready."
+            : "Expand this node in the fleet tree to load its executor sessions.";
+      box.appendChild(el("p", "mc-muted", reason));
       return box;
     }
     if (ev.available.state === "unreachable") {
-      box.appendChild(el("p", "mc-muted", "Executor unreachable (showing stale rows)."));
+      box.appendChild(el("p", "mc-muted", ev.sessions.length
+        ? "Executor unreachable (showing stale rows)."
+        : "Executor unreachable. The executor view is not ready."));
     } else if (ev.available.state === "refused") {
       const code = ev.available.code;
       const label = ["malformed_frame", "attestation_unavailable", "attestation_binding", "unattested"].includes(code)
@@ -669,6 +670,15 @@ export class RosterRenderer {
     }
     if (canDispatch && ev.templates.length > 0) {
       box.appendChild(this.renderLaunchForm(ev, cb));
+    } else if (ev.available.state === "ok") {
+      const reason = !store.capabilities.includes("commands")
+        ? "Executor commands are disabled for this connection."
+        : !store.selectedExecutorSub || !store.subs.get(store.selectedExecutorSub)?.synced
+          ? "Executor view is not ready."
+          : !canDispatch
+            ? "Launch is unavailable for this executor view."
+            : "No executor launch templates are available.";
+      box.appendChild(el("p", "mc-muted", reason));
     }
     if (ev.sessions.length === 0) {
       box.appendChild(el("p", "mc-muted", "No executor sessions."));
