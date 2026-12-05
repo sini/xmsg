@@ -30,6 +30,8 @@ test("WR-2 static banned-sink check on web/mc-roster/src", () => {
     /\bsetHTMLUnsafe\b/,
     /\bparseHTMLUnsafe\b/,
     /\bDOMParser\b/,
+    /\bsetAttribute\s*\(\s*["']style["']/i,
+    /\.style\./,
     /\bsetAttribute\s*\(\s*["'](?:href|src)["']\s*,\s*(?=\S)(?!["'])/,
     /\bsetAttribute\s*\(\s*["']style["']/,
     /\.(?:href|src)\s*=\s*(?=\S)(?!["'])/,
@@ -749,7 +751,7 @@ test("export vocabulary: a collector-shaped snapshot with every export enum valu
   }
 });
 
-test("X4 / G-3: channel merges fleet exchanges by message_id, keeps source_gap, dedups replay, caps at MAX_CHANNEL_ROWS", () => {
+test("X4 / G-3: channel merges fleet exchanges by message_id, keeps source_gap, dedups replay, caps at MAX_CHANNEL_ROWS", async () => {
   const store = new RosterStore();
   store.allocSub("fleet");
   const fleetSnap = JSON.stringify({
@@ -827,6 +829,15 @@ test("X4 / G-3: channel merges fleet exchanges by message_id, keeps source_gap, 
     store.channelRows[0].stages.map((s) => `${s.node}:${s.kind}`),
     ["n1:message_recorded", "n2:arrival"],
   );
+
+  // G-4 uses the channel's merged row with production ExportEvent units (Unix seconds).
+  const { trafficEdges } = await import("../web/mc-roster/src/traffic-graph.ts");
+  const channel = store.channelRows.map((row) => ({ ...row, first_at: row.first_at / 1000 }));
+  const edges = trafficEdges(channel, 1795000002000, 900000);
+  assert.equal(edges.length, 1);
+  assert.deepEqual([edges[0].from, edges[0].to, edges[0].count], ["a@n1", "c@n2", 1]);
+  assert.deepEqual([...edges[0].kinds].sort(), [["arrival", 1], ["message_recorded", 1]]);
+  assert.deepEqual(trafficEdges(channel, 1795000002000, 999), []);
 
   // Replay of same (node, sequence, kind) does not duplicate stages.
   sendEx(2, "n2", "arrival", "msg-1", "a@n1", "c@n2", "t-1", true);

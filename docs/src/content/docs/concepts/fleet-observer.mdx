@@ -116,6 +116,12 @@ Once validated in this process, retained metadata may remain visible as stale
 during a temporary outage. Denial and scope changes mask old history before purge. For owners, Mission Control's **Channel** tab merges live fleet exchange metadata (`from`, `to`, `message_id`, `reply_id`, `thread_id`, `kind`, `outcome`, and timestamps) by `message_id` and surfaces `source_gap` rows explicitly; it never shows message bodies (`body: not_recorded` or `retained at node`). Body detail and transcript views (<Status id="fleet-observer.body-transcript-views" />) remain unimplemented. See [operations](/operations/fleet-observer/) and the
 [wire reference](/reference/http-and-sockets/#node-observation-export).
 
+The planned **Graph** tab uses the same owner-visible live exchange
+metadata to count directed endpoint traffic in the most recent 15 minutes.
+A merged exchange counts once. The graph and its text table show counts
+and endpoint addresses. Reported counterparts can appear before they have
+a roster entry.
+
 ## New event kinds
 
 <Status id="fleet-observer.unknown-event-kind" />

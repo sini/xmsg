@@ -377,3 +377,26 @@ h1, h2, h3, h4, th {
   background: var(--sl-color-gray-6);
   font-size: 0.8rem;
 }
+.mc-traffic-scroll { overflow-x: auto; }
+.mc-traffic svg { display: block; width: 100%; min-width: 38rem; height: auto; }
+.mc-traffic svg text { fill: currentColor; font-size: 10px; }
+.mc-traffic-host { fill: var(--sl-color-gray-6); stroke: var(--sl-color-gray-4); }
+.mc-traffic-node { fill: var(--sl-color-gray-7); stroke: var(--sl-color-gray-4); }
+.mc-traffic-endpoint, .mc-traffic-arrow { fill: var(--sl-color-accent); }
+.mc-traffic-edge { fill: none; stroke: var(--sl-color-accent); }
+.mc-traffic-hub { stroke: currentColor; stroke-dasharray: 5 4; }
+.mc-traffic-pulse { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .mc-traffic-pulse {
+    display: inline;
+    fill: none;
+    stroke: var(--sl-color-white);
+    stroke-width: 3;
+    stroke-dasharray: .12 1;
+    animation: mc-traffic-travel 650ms linear forwards;
+  }
+}
+@keyframes mc-traffic-travel {
+  from { stroke-dashoffset: 1; }
+  to { stroke-dashoffset: 0; opacity: 0; }
+}

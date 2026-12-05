@@ -73,6 +73,17 @@ view. Viewers see activity and requests within their existing projection.
 The panel has places for Live and Decide controls when the corresponding
 features are available to the connection.
 
+### Planned traffic graph
+
+The owner-only **Graph** tab shows reported exchanges from the last 15
+minutes as directed edges between endpoints. Each merged channel row
+counts once, even if both nodes report it. Edge titles show counts by
+stage, and the table lists the sender, recipient, and count for each edge.
+
+Dashed links show reported hub routes. The graph uses live exchange
+metadata and respects reduced-motion preferences. Missing reports and
+coverage gaps can leave an edge absent from the current view.
+
 ## Planned Mission Control command protocol
 
 The command protocol is planned. The production collector keeps the command

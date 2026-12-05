@@ -32,7 +32,7 @@ class MissionControlClient {
   private readmit4403Active = false;
   private command: CommandState | null = null;
   private launchDraft: LaunchDraft = { team: "", base: "", brief: "" };
-  private view: "roster" | "channel" | "requests" = "roster";
+  private view: "roster" | "channel" | "graph" | "requests" = "roster";
   private readonly executorSubs = new Map<string, string>();
   private readonly pendingSubscriptions = new Map<number, string>();
   private readonly expandedNodes = new Set<string>();

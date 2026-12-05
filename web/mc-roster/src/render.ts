@@ -1,3 +1,4 @@
+import { TrafficGraphRenderer } from "./traffic-graph.ts";
 import { executorCommandEnabled, reviewText } from "./commands.ts";
 import type { CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import {
@@ -43,7 +44,7 @@ export interface RenderCallbacks {
   onPrepare: (command: ExecutorCommand) => void;
   onCommit: () => void;
   onDismissCommand: () => void;
-  onSelectView: (view: "roster" | "channel" | "requests") => void;
+  onSelectView: (view: "roster" | "channel" | "graph" | "requests") => void;
   onStopLive: () => void;
   onWatchLive: (nodeName: string, sessionId: string, generation: number) => void;
 }
@@ -53,11 +54,12 @@ export class RosterRenderer {
   private readonly ssrRoot: HTMLElement | null;
   private readonly liveRegion: HTMLElement;
   private readonly viewer: boolean;
-  private view: "roster" | "channel" | "requests" = "roster";
+  private view: "roster" | "channel" | "graph" | "requests" = "roster";
   private treeFocus: string | null = null;
   private typeahead = "";
   private typedAt = 0;
   private announceTimer: number | null = null;
+  private readonly trafficGraph = new TrafficGraphRenderer();
   private channelFilterAgent = "";
   private channelFilterNode = "";
   private channelFilterThread = "";
@@ -85,6 +87,7 @@ export class RosterRenderer {
       this.ssrRoot.replaceChildren();
     }
 
+    if (this.view !== "graph" || !hasSynced || store.stoppedAuth) this.trafficGraph.reset();
     const frag = document.createDocumentFragment();
     const badge = store.connectionBadge(nowClientMs);
     const serverNow = store.nowServerMs(nowClientMs);
@@ -149,6 +152,8 @@ export class RosterRenderer {
       const main = el("div", "mc-tree-main");
       if (this.view === "requests") {
         main.appendChild(this.renderRequests(store, serverNow, cb));
+      } else if (this.view === "graph" && !this.viewer) {
+        main.appendChild(this.trafficGraph.render(store, serverNow));
       } else if (this.view === "channel" && !this.viewer) {
         main.appendChild(this.renderChannel(store, cb));
       } else if (allNodes.length === 0) {
@@ -331,9 +336,9 @@ export class RosterRenderer {
   private renderViewPicker(store: RosterStore, cb: RenderCallbacks): HTMLElement {
     const nav = el("nav", "mc-shell-actions mc-views");
     nav.setAttribute("aria-label", "Mission Control views");
-    const views: readonly (readonly ["roster" | "channel" | "requests", string])[] = this.viewer
+    const views: readonly (readonly ["roster" | "channel" | "graph" | "requests", string])[] = this.viewer
       ? [["roster", "Table"], ["requests", "Requests"]]
-      : [["roster", "Table"], ["channel", "Channel"], ["requests", "Requests"]];
+      : [["roster", "Table"], ["channel", "Channel"], ["graph", "Graph"], ["requests", "Requests"]];
     for (const [view, label] of views) {
       const button = el("button", "mc-btn", label);
       button.type = "button";
