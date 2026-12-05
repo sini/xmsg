@@ -223,6 +223,7 @@
   "lifecycle::tests::durable_interrupt_prevents_late_permission_from_reopening_human_approval",
   "lifecycle::tests::emergency_disable_blocks_queued_native_output_even_with_current_qualification",
   "lifecycle::tests::executor_artifact_record_cannot_carry_to_another_build",
+  "lifecycle::tests::fail_before_launch_settles_reserved_execution_as_failed",
   "lifecycle::tests::failed_or_denied_native_method_with_permission_shaped_data_cannot_create_review",
   "lifecycle::tests::failed_tool_update_never_creates_pending_human_authority",
   "lifecycle::tests::genuine_content_prompt_permission_uses_original_dispatch_not_bus_identity",
