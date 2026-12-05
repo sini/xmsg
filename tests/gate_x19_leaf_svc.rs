@@ -3460,6 +3460,7 @@ async fn strict_service_delivery_through_leaf_mailbox_succeeds_and_enforces_expi
         "hub",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "leaf".to_string(),
             address: "127.0.0.1:0".to_string(),
             pin: Some(creds_leaf.2.clone()),
@@ -3480,6 +3481,7 @@ async fn strict_service_delivery_through_leaf_mailbox_succeeds_and_enforces_expi
         "leaf",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "hub".to_string(),
             address: hub.fed_addr.to_string(),
             pin: Some(creds_hub.2.clone()),
@@ -3561,6 +3563,7 @@ async fn strict_service_delivery_to_leaf_label_refused_without_fallback() {
         "hub",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "leaf".to_string(),
             address: "127.0.0.1:0".to_string(),
             pin: Some(creds_leaf.2.clone()),
@@ -3582,6 +3585,7 @@ async fn strict_service_delivery_to_leaf_label_refused_without_fallback() {
         "leaf",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "hub".to_string(),
             address: hub.fed_addr.to_string(),
             pin: Some(creds_hub.2.clone()),
@@ -3643,6 +3647,7 @@ async fn strict_service_delivery_refuses_old_leaf_without_downgrade() {
         "hub",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "leaf".to_string(),
             address: "127.0.0.1:0".to_string(),
             pin: Some(creds_leaf.2.clone()),
@@ -3682,6 +3687,7 @@ async fn strict_service_delivery_refuses_old_leaf_without_downgrade() {
     old_peers
         .insert(PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "hub".to_string(),
             address: hub.fed_addr.to_string(),
             pin: Some(creds_hub.2.clone()),
@@ -3899,6 +3905,7 @@ async fn gate427_probe_leaf_expiry_after_store() {
         "hub",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "leaf".to_string(),
             address: "127.0.0.1:0".to_string(),
             pin: Some(creds_leaf.2.clone()),
@@ -3919,6 +3926,7 @@ async fn gate427_probe_leaf_expiry_after_store() {
         "leaf",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "hub".to_string(),
             address: hub.fed_addr.to_string(),
             pin: Some(creds_hub.2.clone()),
@@ -3999,6 +4007,7 @@ async fn strict_service_dial_out_refuses_label_fallback_and_enforces_expiry() {
         "hub",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "dial".to_string(),
             address: "127.0.0.1:0".to_string(),
             pin: Some(creds_dial.2.clone()),
@@ -4019,6 +4028,7 @@ async fn strict_service_dial_out_refuses_label_fallback_and_enforces_expiry() {
         "dial",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "hub".to_string(),
             address: hub.fed_addr.to_string(),
             pin: Some(creds_hub.2.clone()),
@@ -4147,6 +4157,7 @@ async fn hub_mailbox_expiry_emits_expired_rejection_reply() {
         "hub",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "leaf".to_string(),
             address: "127.0.0.1:0".to_string(),
             pin: Some(creds_leaf.2.clone()),
@@ -4170,6 +4181,7 @@ async fn hub_mailbox_expiry_emits_expired_rejection_reply() {
     leaf_peers
         .insert(PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "hub".to_string(),
             address: hub.fed_addr.to_string(),
             pin: Some(creds_hub.2.clone()),
