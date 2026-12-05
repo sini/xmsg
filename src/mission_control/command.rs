@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::admission::Refusal;
-use super::authority::{Class, GrantPreset, Grants, Record, Scope, State};
+use super::authority::{Class, Grants, Record, Scope, State};
 use super::command_store::{self as store, Intent, Reservation, State as Phase};
 use super::command_wire::{
     CommandRequest, ExecutorParams, ExecutorSelector, PreparedRequest, Target,
@@ -347,18 +347,31 @@ impl Commands {
     pub(super) fn advertises_to(&self, record: &Record) -> bool {
         #[cfg(test)]
         if self.fixture.is_some() {
-            return !matches!(record.class, Class::Machine | Class::Viewer);
+            return record.class != Class::Viewer
+                && (record.class == Class::Delegated
+                    || record
+                        .grants
+                        .has_permission(super::authority::Permission::Operate)
+                    || record
+                        .grants
+                        .has_permission(super::authority::Permission::Send));
         }
-        self.executor.is_some() && Self::executor_command_entitled(record)
+        self.executor
+            .as_ref()
+            .is_some_and(|config| Self::executor_command_entitled(record, &config.node))
     }
 
-    fn executor_command_entitled(record: &Record) -> bool {
-        matches!(record.grants, Grants::Owner)
-            && matches!(record.class, Class::Browser | Class::Native)
+    /// `operate` on the executor's node entitles a non-viewer record to executor commands.
+    fn executor_command_entitled(record: &Record, node: &str) -> bool {
+        record.class != Class::Viewer
+            && record
+                .grants
+                .has_permission(super::authority::Permission::Operate)
+            && record.grants.allows_executor_node(node)
     }
 
-    fn executor_command_allowed(&self, record: &Record, verb: &str, node: &str) -> bool {
-        Self::executor_command_entitled(record)
+    pub(super) fn executor_command_allowed(&self, record: &Record, verb: &str, node: &str) -> bool {
+        Self::executor_command_entitled(record, node)
             && self.executor.as_ref().is_some_and(|config| {
                 config.node == node && config.commands.iter().any(|configured| configured == verb)
             })
@@ -657,27 +670,45 @@ impl Issuer {
                 Err(Refusal::NOT_FOUND)
             };
         }
-        let in_grant = match &record.grants {
-            Grants::Owner => true,
-            Grants::Delegated { grant } => {
-                grant.expires_at > crate::storage::now_epoch_secs()
-                    && grant.verbs.iter().any(|verb| verb == "send")
-                    && grant.targets.iter().any(|allowed| {
-                        allowed.node == target.node && allowed.endpoint == target.endpoint
-                    })
-            }
-            Grants::Granted {
-                preset: GrantPreset::Operator,
-                scope,
-                ..
-            } => scope.iter().any(|allowed| match allowed {
+        let scope_allows = |scope: &[Scope]| {
+            scope.iter().any(|allowed| match allowed {
                 Scope::Fleet => true,
                 Scope::Node { node } => node == &target.node,
                 Scope::Session { node, endpoint } => {
                     node == &target.node && endpoint == &target.endpoint
                 }
                 Scope::Attention | Scope::Executor { .. } | Scope::LiveView { .. } => false,
-            }),
+            })
+        };
+        let wildcards = self.authority.delegated_wildcards();
+        let in_grant = match &record.grants {
+            Grants::Owner => true,
+            Grants::Delegated { grant } => {
+                grant.expires_at > crate::storage::now_epoch_secs()
+                    && grant
+                        .verbs
+                        .iter()
+                        .any(|verb| verb == "send" || (wildcards && verb == "*"))
+                    && grant.targets.iter().any(|allowed| {
+                        (allowed.node == target.node || (wildcards && allowed.node == "*"))
+                            && (allowed.endpoint == target.endpoint
+                                || (wildcards && allowed.endpoint == "*"))
+                    })
+            }
+            Grants::Granted { scope, .. }
+                if record
+                    .grants
+                    .has_permission(super::authority::Permission::Send) =>
+            {
+                scope_allows(scope)
+            }
+            Grants::Machine { scope, .. }
+                if record
+                    .grants
+                    .has_permission(super::authority::Permission::Send) =>
+            {
+                scope_allows(scope)
+            }
             Grants::Machine { .. } | Grants::Granted { .. } => false,
         };
         if !in_grant || !self.commands.allows(&record, target) {
