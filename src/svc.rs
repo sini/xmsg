@@ -1089,11 +1089,18 @@ pub async fn run_leaf_inbox_task(
                 .await;
             }
             Ok(Some(crate::fed::FedInboxItem::Message(msg))) => {
-                backoff_millis = 100;
-
                 if let Err(e) = crate::fed::validate_pulled_message(&msg).and_then(|()| {
                     crate::fed::check_received_refs(&fed_state, &msg.id, &msg.attachments)
                 }) {
+                    if matches!(e, AppError::Internal(_)) {
+                        tracing::warn!(
+                            peer = %peer_name,
+                            "could not check pulled attachment refs: {e}; backing off without acking hub"
+                        );
+                        tokio::time::sleep(Duration::from_millis(backoff_millis)).await;
+                        backoff_millis = (backoff_millis * 2).min(max_backoff_millis);
+                        continue;
+                    }
                     tracing::warn!(
                         peer = %peer_name,
                         "rejecting malformed message pulled from hub on leaf: {e}"
@@ -1109,6 +1116,8 @@ pub async fn run_leaf_inbox_task(
                     }
                     continue;
                 }
+
+                backoff_millis = 100;
 
                 let leaf_name = crate::surface::leaf_service_name(&leaf_principal);
                 let target_session_id = msg.to.clone().unwrap_or_else(|| leaf_name.to_string());

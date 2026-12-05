@@ -389,6 +389,9 @@ separate bucket of 120 requests per minute (burst 120, refill two per second), w
 current-peer and `leaf: true` admission as mailbox reads. `control=false` selects only durable
 messages under the ordinary peer/inbox quotas. Omitting `control` retains the legacy combined
 response and ordinary quota behavior. ACK uses the existing route and follows service ACK.
+A pull that encounters an internal error while checking attachment references
+retries without calling the ACK route. A permanent validation error still uses
+the ACK route to discard the invalid item.
 
 For mailbox pulls and ACKs, the authenticated peer must have `leaf: true` on the hub. Each peer
 can access only its own mailbox. xmsg accepts the `inbox` string in `allow` and ignores it. Thus

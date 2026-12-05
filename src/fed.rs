@@ -7443,8 +7443,6 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                 .await;
             }
             Ok(Some(FedInboxItem::Message(msg))) => {
-                backoff_millis = 100;
-
                 if let Err(e) = validate_pulled_message(&msg) {
                     tracing::warn!(
                         peer = %peer_name,
@@ -7462,10 +7460,21 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                 }
 
                 if let Err(error) = check_received_refs(&fed_state, &msg.id, &msg.attachments) {
+                    if matches!(error, AppError::Internal(_)) {
+                        tracing::warn!(
+                            peer = %peer_name,
+                            "could not check pulled attachment refs: {error}; backing off without acking hub"
+                        );
+                        tokio::time::sleep(Duration::from_millis(backoff_millis)).await;
+                        backoff_millis = (backoff_millis * 2).min(max_backoff_millis);
+                        continue;
+                    }
                     tracing::warn!(peer=%peer_name,"refusing pulled attachment refs: {error}");
                     let _ = ack_federated_inbox(&fed_state, &peer_name, &msg.id).await;
                     continue;
                 }
+                backoff_millis = 100;
+
                 let target_ref = msg.to.as_deref().unwrap_or("");
                 let authorization = authorize_pulled_relay(&pull_peers, &peer_name, &msg);
                 // A12: one render, from the origin the hub attests.
