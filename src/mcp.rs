@@ -148,7 +148,7 @@ fn connect_and_register(
     }
 
     let snapshot = cached.lock().unwrap().clone();
-    let payload = if let Some(escrow) = snapshot {
+    let mut payload = if let Some(escrow) = snapshot {
         let mut p = json!({
             "action": "mcp_start",
             "schema_version": crate::surface::MCP_SCHEMA_VERSION,
@@ -166,6 +166,9 @@ fn connect_and_register(
             "schema_version": crate::surface::MCP_SCHEMA_VERSION,
         })
     };
+    if let Some(nonce) = crate::agent::own_executor_launch() {
+        payload["executor_launch"] = Value::String(nonce);
+    }
     let line = format!("{payload}\n");
     let mut writer = &stream;
     if writer.write_all(line.as_bytes()).is_err() || writer.flush().is_err() {
@@ -310,13 +313,14 @@ pub fn run_mcp_loop<R: BufRead, W: Write>(
     mut writer: W,
 ) -> io::Result<()> {
     // Attempt to register caller identity with agent server at MCP startup
-    let _ = call_agent_sock(
-        &config.agent_sock,
-        &json!({
-            "action": "mcp_start",
-            "schema_version": crate::surface::MCP_SCHEMA_VERSION,
-        }),
-    );
+    let mut start = json!({
+        "action": "mcp_start",
+        "schema_version": crate::surface::MCP_SCHEMA_VERSION,
+    });
+    if let Some(nonce) = crate::agent::own_executor_launch() {
+        start["executor_launch"] = Value::String(nonce);
+    }
+    let _ = call_agent_sock(&config.agent_sock, &start);
 
     // Spawn background worker to hold connection and re-register if server restarts
     let stop = Arc::new(AtomicBool::new(false));

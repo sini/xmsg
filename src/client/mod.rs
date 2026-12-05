@@ -251,6 +251,57 @@ impl Connection {
     }
 }
 
+/// Resolves a private launch tag through the local daemon without registering a service.
+pub async fn lookup_executor_launch(
+    options: &ClientOptions,
+    nonce: &str,
+    pane_pid: u32,
+) -> Result<Option<String>, ClientError> {
+    let expected_node = options
+        .expected_node
+        .as_deref()
+        .ok_or(ClientError::Configuration)?;
+    if !valid_executor_launch_nonce(nonce) || pane_pid <= 1 || !options.agent_socket.is_absolute() {
+        return Err(ClientError::Configuration);
+    }
+    timeout(options.operation_timeout, async {
+        let mut connection =
+            Connection::connect(&options.agent_socket, options, options.daemon_uid).await?;
+        let response = connection
+            .exchange(&AgentFrame::ExecutorLaunchLookup {
+                schema_version: SCHEMA_VERSION,
+                nonce: nonce.to_owned(),
+                pane_pid,
+            })
+            .await?;
+        if response.get("status").and_then(Value::as_str) != Some("ok")
+            || response.get("node").and_then(Value::as_str) != Some(expected_node)
+        {
+            return Err(ClientError::Protocol);
+        }
+        match response.get("address") {
+            Some(Value::Null) => Ok(None),
+            Some(Value::String(address))
+                if address
+                    .split_once('@')
+                    .is_some_and(|(id, node)| is_instance_ref(id) && node == expected_node) =>
+            {
+                Ok(Some(address.clone()))
+            }
+            _ => Err(ClientError::Protocol),
+        }
+    })
+    .await
+    .map_err(|_| ClientError::Timeout)?
+}
+
+pub(crate) fn valid_executor_launch_nonce(nonce: &str) -> bool {
+    nonce.len() == 32
+        && nonce
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 pub struct RegisteredService {
     connection: Option<Connection>,
     options: ClientOptions,
