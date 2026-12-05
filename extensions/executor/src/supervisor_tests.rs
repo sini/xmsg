@@ -3385,6 +3385,42 @@ fn launched_then_serve_exited(f: &Fixture) -> u32 {
     assert_eq!(supervisor_starts(f), [pid]);
     pid
 }
+fn stop_supervisor_fixture(pid: i32) {
+    use std::time::Instant;
+
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !supervisor_fixture_is_stopped(pid) {
+        assert!(Instant::now() < deadline, "supervisor fixture did not stop");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn supervisor_fixture_is_stopped(pid: i32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit_once(')')
+            .is_some_and(|(_, fields)| fields.split_whitespace().next() == Some("T"))
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn supervisor_fixture_is_stopped(pid: i32) -> bool {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    let bytes = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    // A full reply initializes the whole proc_bsdinfo structure.
+    bytes == size && unsafe { info.assume_init() }.pbi_status == libc::SSTOP
+}
+
 #[test]
 fn serve_restart_records_launch_interrupted_at_reserved_unknown_without_relaunch() {
     let f = fixture();
@@ -7189,7 +7225,7 @@ fn serve_restart_fences_a_live_supervisor_that_does_not_answer() {
     let f = fixture();
     let pid = launched_then_serve_exited(&f);
     let leader = i32::try_from(pid).unwrap();
-    assert_eq!(unsafe { libc::kill(leader, libc::SIGSTOP) }, 0);
+    stop_supervisor_fixture(leader);
     let service = restarted_serve(&f);
     let observed = crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
     let gone = unsafe { libc::kill(-leader, 0) } != 0;
@@ -7219,7 +7255,7 @@ fn serve_restart_never_fences_a_group_it_cannot_verify() {
     let f = fixture();
     let pid = launched_then_serve_exited(&f);
     let leader = i32::try_from(pid).unwrap();
-    assert_eq!(unsafe { libc::kill(leader, libc::SIGSTOP) }, 0);
+    stop_supervisor_fixture(leader);
     restarted_serve(&f)
         .journal
         .lock()
@@ -7459,7 +7495,7 @@ fn stalled_supervisor_after_restart(
     let f = fixture();
     let pid = launched_then_serve_exited(&f);
     let leader = i32::try_from(pid).unwrap();
-    assert_eq!(unsafe { libc::kill(leader, libc::SIGSTOP) }, 0);
+    stop_supervisor_fixture(leader);
     if !plant.is_empty() {
         restarted_serve(&f)
             .journal
