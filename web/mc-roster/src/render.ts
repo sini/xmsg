@@ -1,4 +1,4 @@
-import { TrafficGraphRenderer } from "./traffic-graph.ts";
+import { TrafficGraphRenderer, TRAFFIC_WINDOW_MS } from "./traffic-graph.ts";
 import { executorCommandEnabled, reviewText } from "./commands.ts";
 import type { CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import {
@@ -56,6 +56,7 @@ export interface RenderCallbacks {
     expiresAt: number,
     approvalRef: string,
   ) => void;
+  onLoadHistory?: () => void;
 }
 
 export class RosterRenderer {
@@ -73,6 +74,7 @@ export class RosterRenderer {
   private channelFilterNode = "";
   private channelFilterThread = "";
   private channelGroupByThread = true;
+  private graphWindowMs = TRAFFIC_WINDOW_MS;
 
   constructor(liveRoot: HTMLElement, ssrRoot: HTMLElement | null) {
     this.liveRoot = liveRoot;
@@ -162,7 +164,7 @@ export class RosterRenderer {
       if (this.view === "requests") {
         main.appendChild(this.renderRequests(store, serverNow, cb));
       } else if (this.view === "graph" && !this.viewer) {
-        main.appendChild(this.trafficGraph.render(store, serverNow));
+        main.appendChild(this.renderGraphWithControls(store, serverNow, cb));
       } else if (this.view === "channel" && !this.viewer) {
         main.appendChild(this.renderChannel(store, cb));
       } else if (allNodes.length === 0) {
@@ -436,6 +438,56 @@ export class RosterRenderer {
     return li;
   }
 
+  private appendHistoryControls(panel: HTMLElement, store: RosterStore, cb: RenderCallbacks): void {
+    const bar = el("div", "mc-channel-filters");
+    if (store.historyCursor && cb.onLoadHistory) {
+      const btn = el("button", "mc-btn mc-btn-small", store.historyLoading ? "Loading history..." : "Load older");
+      btn.type = "button";
+      btn.disabled = store.historyLoading;
+      btn.setAttribute("data-history-load", "true");
+      btn.addEventListener("click", () => cb.onLoadHistory?.());
+      bar.appendChild(btn);
+    }
+    if (store.historyLoaded && !store.historyCursor && store.historyRetainedFrom !== undefined) {
+      const ret = el(
+        "span",
+        "mc-muted",
+        `history before ${new Date(store.historyRetainedFrom).toISOString()} is not retained`,
+      );
+      ret.setAttribute("data-history-retained", "true");
+      bar.appendChild(ret);
+    }
+    if (bar.childElementCount > 0) {
+      panel.appendChild(bar);
+    }
+  }
+
+  private renderGraphWithControls(store: RosterStore, serverNow: number, cb: RenderCallbacks): HTMLElement {
+    const panel = this.trafficGraph.render(store, serverNow, this.graphWindowMs);
+    const controls = el("div", "mc-channel-filters");
+    const windows: readonly (readonly [number, string])[] = [
+      [15 * 60 * 1000, "15m"],
+      [60 * 60 * 1000, "1h"],
+      [6 * 60 * 60 * 1000, "6h"],
+      [24 * 60 * 60 * 1000, "24h"],
+      [7 * 24 * 60 * 60 * 1000, "7d"],
+    ];
+    for (const [ms, label] of windows) {
+      const btn = el("button", "mc-btn mc-btn-small", label);
+      btn.type = "button";
+      btn.setAttribute("data-graph-window", label);
+      btn.setAttribute("aria-pressed", String(this.graphWindowMs === ms));
+      btn.addEventListener("click", () => {
+        this.graphWindowMs = ms;
+        this.render(store, Date.now(), cb);
+      });
+      controls.appendChild(btn);
+    }
+    panel.insertBefore(controls, panel.children[1] ?? null);
+    this.appendHistoryControls(panel, store, cb);
+    return panel;
+  }
+
   private renderChannel(store: RosterStore, cb: RenderCallbacks): HTMLElement {
     const panel = el("section", "mc-node");
     panel.setAttribute("data-mc-channel", "true");
@@ -452,6 +504,7 @@ export class RosterRenderer {
       trunc.setAttribute("data-channel-truncated", "true");
       panel.appendChild(trunc);
     }
+    this.appendHistoryControls(panel, store, cb);
 
     // Filter controls
     const filters = el("div", "mc-channel-filters");

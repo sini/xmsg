@@ -200,6 +200,7 @@ impl Fixture {
             let hub =
                 crate::mission_control::upstream::ReadHub::new(&issuer.config().session_limits)
                     .unwrap();
+            hub.set_history_store(store.clone());
             for view in store.view(None, 200).unwrap() {
                 hub.accept_poll(view, Some(store.epoch_now()), false, store.epoch_now())
                     .unwrap();

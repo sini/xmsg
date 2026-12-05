@@ -401,6 +401,42 @@ def make_handler(state: FixtureState):
                                 ws_send_text(conn, json.dumps({
                                     **receipt, "outcome": "admitted", "executor": executor,
                                 }))
+                        elif msg.get("type") == "history":
+                            before = msg.get("before")
+                            if before is None:
+                                ws_send_text(conn, json.dumps({
+                                    "v": 1, "type": "history_page", "re": msg["id"],
+                                    "before": "hist-cur-1", "retained_from": 1794990000000, "truncated": True,
+                                    "items": [
+                                        {
+                                            "kind": "exchange", "node": "laptop-a",
+                                            "event": {
+                                                "sequence": 1, "source_at": 1794996400, "observed_at": 1794996400,
+                                                "persisted_at": 1794996400, "kind": "message_recorded",
+                                                "from": "a@laptop-a", "to": "c@desktop-b",
+                                                "message_id": "msg-hist-1", "thread_id": "t-hist",
+                                                "outcome": "delivered", "available": "not_recorded",
+                                            },
+                                        },
+                                    ],
+                                }))
+                            else:
+                                ws_send_text(conn, json.dumps({
+                                    "v": 1, "type": "history_page", "re": msg["id"],
+                                    "retained_from": 1794990000000, "truncated": False,
+                                    "items": [
+                                        {
+                                            "kind": "exchange", "node": "laptop-a",
+                                            "event": {
+                                                "sequence": 0, "source_at": 1794990000, "observed_at": 1794990000,
+                                                "persisted_at": 1794990000, "kind": "message_recorded",
+                                                "from": "a@laptop-a", "to": "other node",
+                                                "message_id": "msg-hist-0", "thread_id": "t-hist",
+                                                "available": "not_recorded",
+                                            },
+                                        },
+                                    ],
+                                }))
                         elif msg.get("type") == "subscribe" and msg["scope"]["kind"] == "live_view":
                             ws_send_text(conn, json.dumps({"v": 1, "type": "subscribed", "re": msg["id"], "sub": msg["sub"], "mode": "snapshot", "stream_epoch": "live"}))
                             ws_send_text(conn, json.dumps({"v": 1, "type": "live_rows", "sub": msg["sub"], "generation": msg["scope"]["generation"],
@@ -1372,7 +1408,7 @@ def main():
                     assert page.evaluate("window.__clip") == 0
                     assert not page_errors, page_errors
                     sent = {f.get("type") for f in state.client_frames}
-                    assert sent <= {"hello", "subscribe", "unsubscribe"}, sent
+                    assert sent <= {"hello", "history", "subscribe", "unsubscribe"}, sent
                     live_subs = [f for f in state.client_frames if f.get("type") == "subscribe" and f["scope"]["kind"] == "live_view"]
                     assert [f["scope"] for f in live_subs] == [{"kind": "live_view", "node": "laptop-a", "session_id": "session-7", "generation": 1}]
                     live_sub = live_subs[0]["sub"]
@@ -1578,6 +1614,26 @@ def main():
 
                     print("G3 withdrawn approval reference blocks stale Decide control PASS")
                     print("WR-1..WR-8a + LC-11 + U2 + NV + X4 + U5 browser gate PASS")
+
+                    # X6: History backfill on load, Load older paging, retained_from notice, and Graph window selector.
+                    state.scenario = "auth_ssr_fixture"
+                    ctx = browser.new_context()
+                    page = ctx.new_page()
+                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
+                    page.locator("button[data-mc-view='channel']").click()
+                    page.wait_for_selector("[data-mc-channel='true']", timeout=5000)
+                    expect(page.locator("[data-channel-message='msg-hist-1']")).to_have_count(1, timeout=5000)
+                    page.locator("[data-history-load='true']").click()
+                    expect(page.locator("[data-channel-message='msg-hist-0']")).to_have_count(1, timeout=5000)
+                    expect(page.locator("[data-history-retained='true']")).to_contain_text("is not retained", timeout=5000)
+                    page.locator("button[data-mc-view='graph']").click()
+                    page.wait_for_selector("[data-mc-graph='true']", timeout=5000)
+                    page.locator("[data-graph-window='24h']").click()
+                    expect(page.locator("[data-mc-graph='true'] table").get_by_role("row", name="a@laptop-a c@desktop-b 1")).to_have_count(1, timeout=5000)
+                    ctx.close()
+
+                    print("WR-1..WR-8a + LC-11 + U2 + NV + X4 + X5 + X6 browser gate PASS")
                 finally:
                     browser.close()
         except Exception:

@@ -579,6 +579,15 @@ export type ServerMessage =
       available: string;
       rows: LiveRow[];
     }
+  | {
+      v: 1;
+      type: "history_page";
+      re: number;
+      items: { kind: "exchange"; node: string; event: ExportEvent }[];
+      before?: string;
+      retained_from?: number;
+      truncated: boolean;
+    }
   | { v: 1; type: "error"; re?: number; code: string; fatal: boolean };
 
 const SESSION_CTX_KEYS = new Set(["repo", "branch", "worktree", "task", "pr", "updated_at", "generation", "stale"]);
@@ -1172,6 +1181,27 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         cursor: asInt(o.cursor, "live_rows.cursor", 0),
         available,
         rows,
+      };
+    }
+    case "history_page": {
+      asObject(o, "history_page", new Set(["v", "type", "re", "items", "before", "retained_from", "truncated"]));
+      const items = asArray(o.items, "history_page.items").map((raw) => {
+        const item = asObject(raw, "history_page.items[]", new Set(["kind", "node", "event"]));
+        if (item.kind !== "exchange") throw new DecodeError(`history_page.items[].kind invalid: ${String(item.kind)}`);
+        return {
+          kind: "exchange" as const,
+          node: asString(item.node, "history_page.items[].node"),
+          event: decodeExportEvent(item.event),
+        };
+      });
+      return {
+        v: 1,
+        type: "history_page",
+        re: asInt(o.re, "history_page.re", 1),
+        items,
+        before: o.before === undefined ? undefined : asString(o.before, "history_page.before"),
+        retained_from: o.retained_from === undefined ? undefined : asInt(o.retained_from, "history_page.retained_from", 0),
+        truncated: asBool(o.truncated, "history_page.truncated"),
       };
     }
     case "tick": {
