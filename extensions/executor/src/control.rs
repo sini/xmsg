@@ -568,7 +568,7 @@ impl ControlService {
     ) -> Result<ControlReply, ErrorCode> {
         self.authorize_role(peer, credential, CredentialRole::Human)?;
         let mut journal = self.journal.lock().map_err(|_| ErrorCode::Storage)?;
-        journal.human_at(call.request, Some(call.confirmation), &|| {
+        journal.human_at(call.request, Some(call.confirmation), call.carrier, &|| {
             let at = self.clock.now();
             if at <= 0 {
                 Err(ErrorCode::DeadlineExpired)

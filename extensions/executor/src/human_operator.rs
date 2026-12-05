@@ -218,6 +218,7 @@ pub(crate) fn confirm(
     let mut nonce = [0; 16];
     getrandom::fill(&mut nonce).map_err(failure)?;
     Ok(HumanDecisionCall {
+        carrier: None,
         request: ControlRequest {
             version: 1,
             request_id: format!("human-{}", hex::encode(nonce)),

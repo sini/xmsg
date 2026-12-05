@@ -465,6 +465,7 @@ fn pending_decision_titled(f: &mut Fixture, title: &str) -> crate::approval::Hum
         .unwrap();
     let digest = pending.operation_digest.clone();
     crate::approval::HumanDecisionCall {
+        carrier: None,
         request: ControlRequest {
             version: 1,
             request_id: "decision-native".into(),
@@ -4401,7 +4402,8 @@ fn a_human_door_decision_records_a_human_decider_and_status_shows_it() {
             approval_id: call.confirmation.approval_id.clone(),
             decision: crate::protocol::Decision::AllowOnce,
             decider: crate::approval::DecisionAuthority::Human {
-                door: crate::approval::DecisionDoor::Human
+                door: crate::approval::DecisionDoor::Human,
+                carrier: None,
             },
             decided_at: Some(103),
         })
@@ -5398,4 +5400,61 @@ fn lc10_list_reply_with_a_startup_failure_matches_its_vector() {
         .status
         .startup_failure
         .is_none());
+}
+
+#[test]
+fn mission_control_human_decision_keeps_carrier_in_journal_and_status() {
+    let mut f = fixture();
+    let pending = pending_decision(&mut f);
+    let carrier = serde_json::json!({
+        "kind": "mission_control",
+        "issuer": "https://identity.example.test",
+        "subject": "human-subject",
+        "actor": "mission-control-principal",
+    });
+    let mut wire = serde_json::to_value(&pending).unwrap();
+    wire["carrier"] = carrier.clone();
+    let call: crate::approval::HumanDecisionCall =
+        serde_json::from_value(wire.clone()).expect("human wire must accept typed carrier");
+    assert!(f.service.native_human(peer(), OWNER, call.clone()).is_err());
+    let mut malformed = wire.clone();
+    malformed["carrier"]["subject"] = serde_json::json!("");
+    let malformed = serde_json::from_value(malformed).unwrap();
+    assert!(matches!(
+        f.service.native_human(peer(), HUMAN, malformed),
+        Err(ErrorCode::MalformedFrame)
+    ));
+    assert_eq!(decision_count(&f), 0);
+
+    f.service.native_human(peer(), HUMAN, call.clone()).unwrap();
+    let replay = f.service.native_human(peer(), HUMAN, call).unwrap();
+    assert!(replay.replayed);
+    wire["carrier"]["actor"] = serde_json::json!("different-principal");
+    let other = serde_json::from_value(wire).unwrap();
+    assert!(f.service.native_human(peer(), HUMAN, other).is_err());
+
+    let decider = serde_json::json!({"kind":"human","door":"human","carrier":carrier});
+    let journal = f.service.journal.lock().unwrap();
+    let (recorded, audit_actor): (String, String) = journal.db.query_row(
+        "SELECT (SELECT decider FROM decisions WHERE approval_id=?1),
+                (SELECT principal FROM audit WHERE request_id=?1 AND event='native_decision_recorded')",
+        [&pending.confirmation.approval_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    drop(journal);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&recorded).unwrap(),
+        decider
+    );
+    assert_eq!(audit_actor, "mission-control-principal");
+    assert_eq!(
+        serde_json::to_value(
+            attention_status(&f)
+                .attention
+                .last_decision
+                .unwrap()
+                .decider
+        )
+        .unwrap(),
+        decider
+    );
 }

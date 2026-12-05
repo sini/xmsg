@@ -114,6 +114,8 @@ impl ApprovalPolicy {
 pub enum DecisionAuthority {
     Human {
         door: DecisionDoor,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        carrier: Option<HumanCarrier>,
     },
     Agent {
         door: DecisionDoor,
@@ -129,6 +131,7 @@ pub enum DecisionDoor {
 }
 pub(crate) const HUMAN_DECIDER: DecisionAuthority = DecisionAuthority::Human {
     door: DecisionDoor::Human,
+    carrier: None,
 };
 /// The newest recorded decision of a generation, as Status shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +171,34 @@ pub(crate) fn notice_text(pending: &NativePending) -> String {
 pub struct HumanDecisionCall {
     pub request: ControlRequest,
     pub confirmation: HumanConfirmation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier: Option<HumanCarrier>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HumanCarrier {
+    MissionControl {
+        issuer: String,
+        subject: String,
+        actor: String,
+    },
+}
+
+impl HumanCarrier {
+    pub(crate) fn validate(&self) -> Result<&str, ErrorCode> {
+        let Self::MissionControl {
+            issuer,
+            subject,
+            actor,
+        } = self;
+        for (value, max) in [(issuer, 2048), (subject, 512), (actor, 512)] {
+            if value.trim().is_empty() || value.len() > max || value.chars().any(char::is_control) {
+                return Err(ErrorCode::MalformedFrame);
+            }
+        }
+        Ok(actor)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
