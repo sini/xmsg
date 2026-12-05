@@ -5628,21 +5628,7 @@ fn replacement_records_do_not_nest_across_generations() {
         rep1.receipt.authorization,
         crate::protocol::Authorization::Allowed { .. }
     ));
-    crate::operator::serve_pass_with_fixture(
-        &h.service,
-        &h.configuration,
-        &mut h.launched,
-        Some(h.fixture.clone()),
-    );
-    crate::operator::serve_pass_with_fixture(
-        &h.service,
-        &h.configuration,
-        &mut h.launched,
-        Some(h.fixture.clone()),
-    );
-    let mut prompt2 = accept_fixture(&h.barrier, "gen2 prompt").unwrap();
-    let mut reached2 = [0];
-    let _ = std::io::Read::read(&mut prompt2, &mut reached2);
+    let _prompt2 = serve_until_replacement_prompt(&mut h, "gen2 prompt");
 
     // Gen 2 -> Gen 3
     let rep2 = h
@@ -5657,21 +5643,7 @@ fn replacement_records_do_not_nest_across_generations() {
         rep2.receipt.authorization,
         crate::protocol::Authorization::Allowed { .. }
     ));
-    crate::operator::serve_pass_with_fixture(
-        &h.service,
-        &h.configuration,
-        &mut h.launched,
-        Some(h.fixture.clone()),
-    );
-    crate::operator::serve_pass_with_fixture(
-        &h.service,
-        &h.configuration,
-        &mut h.launched,
-        Some(h.fixture.clone()),
-    );
-    let mut prompt3 = accept_fixture(&h.barrier, "gen3 prompt").unwrap();
-    let mut reached3 = [0];
-    let _ = std::io::Read::read(&mut prompt3, &mut reached3);
+    let _prompt3 = serve_until_replacement_prompt(&mut h, "gen3 prompt");
 
     let res3 = read_result(
         &h,
@@ -5691,6 +5663,32 @@ fn replacement_records_do_not_nest_across_generations() {
     );
 
     cleanup_launched(&mut h);
+}
+
+fn serve_until_replacement_prompt(h: &mut ReplaceHarness, phase: &str) -> UnixStream {
+    // Recording the replacement and dispatching it can take separate serve passes.
+    let deadline = std::time::Instant::now() + h.configuration.startup_timeout();
+    loop {
+        crate::operator::serve_pass_with_fixture(
+            &h.service,
+            &h.configuration,
+            &mut h.launched,
+            Some(h.fixture.clone()),
+        );
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match accept_fixture_within(&h.barrier, phase, remaining.min(Duration::from_millis(20))) {
+            Ok(mut prompt) => {
+                let mut reached = [0];
+                prompt.read_exact(&mut reached).unwrap();
+                assert_eq!(reached, [b'P'], "{phase}");
+                return prompt;
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    && std::time::Instant::now() < deadline => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
 }
 
 #[test]
