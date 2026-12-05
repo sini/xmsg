@@ -217,6 +217,11 @@ default, or once per reply-TTL period when that is shorter, with a minimum inter
 The existing cleanup after a local delivery remains. Expired rows can remain until the next
 cleanup tick; an ACK removes its row immediately.
 
+If the receiving node cannot verify a pulled attachment reference because its
+local database is busy, it backs off and retries the pull. The item stays in
+the hub mailbox until it can be processed or expires. An invalid item is still
+acknowledged so it cannot block later delivery.
+
 Each leaf has a separate budget. The defaults allow 10,000 rows and 67,108,864 bytes (64 MiB),
 intended as an offline-week budget that operators can resize for their traffic. These are two
 independent limits, not a promise that every workload fits a week. Configure the per-leaf budget

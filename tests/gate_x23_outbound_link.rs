@@ -54,23 +54,22 @@ async fn read_json_line(reader: &mut BufReader<OwnedReadHalf>) -> Value {
 }
 
 async fn send_via_agent_sock(agent_sock: &Path, target_ref: &str, text: &str) -> Value {
+    request_via_agent_sock(
+        agent_sock,
+        serde_json::json!({"action":"send","to":target_ref,"text":text}),
+    )
+    .await
+}
+
+async fn request_via_agent_sock(agent_sock: &Path, request: Value) -> Value {
     let stream = UnixStream::connect(agent_sock).await.unwrap();
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
-
-    let send_req = serde_json::json!({
-        "action": "send",
-        "to": target_ref,
-        "text": text,
-    });
     writer
-        .write_all(format!("{send_req}\n").as_bytes())
+        .write_all(format!("{request}\n").as_bytes())
         .await
         .unwrap();
-
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).await.unwrap();
-    serde_json::from_str(&resp_line).expect("valid json response from agent.sock")
+    read_json_line(&mut reader).await
 }
 
 async fn reply_via_agent_sock(agent_sock: &Path, message_id: &str, text: &str) -> Value {
@@ -161,6 +160,7 @@ struct NodeFixture {
     sessions_dir: PathBuf,
     db_path: PathBuf,
     http_sock: PathBuf,
+    output: short_sock::StdoutCapture,
     #[allow(dead_code)]
     child: ChildGuard,
 }
@@ -298,6 +298,7 @@ async fn spawn_hub_node_observer(
             sessions_dir,
             db_path,
             http_sock,
+            output: stdout,
             child: guard,
         },
         fed_port,
@@ -313,13 +314,17 @@ async fn spawn_client_node(
     hub_pin: &str,
     extra_svc_exe: Option<String>,
 ) -> NodeFixture {
+    let mut extra_args = Vec::new();
+    if let Some(svc_exe) = extra_svc_exe.as_deref() {
+        extra_args.extend(["--svc-exe", svc_exe]);
+    }
     spawn_client_node_observer(
         cert_pem,
         key_pem,
         hub_name,
         hub_port,
         hub_pin,
-        extra_svc_exe,
+        &extra_args,
         false,
     )
     .await
@@ -331,7 +336,7 @@ async fn spawn_client_node_observer(
     hub_name: &str,
     hub_port: u16,
     hub_pin: &str,
-    extra_svc_exe: Option<String>,
+    extra_args: &[&str],
     unavailable: bool,
 ) -> NodeFixture {
     let tmp = tempdir().unwrap();
@@ -374,7 +379,8 @@ async fn spawn_client_node_observer(
     let mut cmd = spawn::tokio_command(bin);
     cmd.scrub_agy_env()
         .env("XDG_RUNTIME_DIR", &run_dir)
-        .env("HOME", &run_dir);
+        .env("HOME", &run_dir)
+        .env("RUST_LOG", "info");
     cmd.args([
         "serve",
         "--listen",
@@ -397,14 +403,13 @@ async fn spawn_client_node_observer(
         http_sock.to_str().unwrap(),
     ]);
 
-    if let Some(svc_exe) = extra_svc_exe {
-        cmd.args(["--svc-exe", &svc_exe]);
-    }
+    cmd.args(extra_args);
 
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
 
-    let child = cmd.spawn().expect("spawn client node");
+    let mut child = cmd.spawn().expect("spawn client node");
+    let output = short_sock::StdoutCapture::from_tokio(child.stdout.take().unwrap());
     let mut guard = ChildGuard::new(child);
 
     let mut ready = false;
@@ -440,6 +445,7 @@ async fn spawn_client_node_observer(
         sessions_dir,
         db_path,
         http_sock,
+        output,
         child: guard,
     }
 }
@@ -478,7 +484,7 @@ async fn exercise_outbound_observer_1(unavailable: bool) {
         "hub",
         hub_port,
         &pin_hub,
-        None,
+        &[],
         unavailable,
     )
     .await;
@@ -585,7 +591,7 @@ async fn exercise_outbound_observer_2(unavailable: bool) {
         "hub",
         hub_port,
         &pin_hub,
-        None,
+        &[],
         unavailable,
     )
     .await;
@@ -693,7 +699,7 @@ async fn exercise_outbound_observer_3(unavailable: bool) {
         "hub",
         hub_port,
         &pin_hub,
-        Some(svc_exe_arg),
+        &["--svc-exe", &svc_exe_arg],
         unavailable,
     )
     .await;
@@ -1067,4 +1073,134 @@ async fn test_oracle_6_an_ack_during_delivery_is_kept() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(outcome.as_deref(), Some("delivered"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outbound_pull_keeps_busy_mail_and_acks_permanently_invalid_refs() {
+    const TARGET: &str = "b8110187-e017-573c-a03b-abdc22a07b86";
+    let (cert_hub, key_hub, pin_hub) = generate_self_signed_ed25519_pem("hub").unwrap();
+    let (cert_client, key_client, pin_client) = generate_self_signed_ed25519_pem("client").unwrap();
+    let (hub, hub_port) = spawn_hub_node("hub", &cert_hub, &key_hub, "client", &pin_client).await;
+    let (_alice, _) = create_claude_session_fixture(
+        &hub.sessions_dir,
+        "c30386d2-5a5b-5831-9948-06e077643f3a",
+        "alice",
+    );
+    let client = spawn_client_node_observer(
+        &cert_client,
+        &key_client,
+        "hub",
+        hub_port,
+        &pin_hub,
+        &["--max-attachment-bytes", "8"],
+        false,
+    )
+    .await;
+    let (_bob, received) = create_claude_session_fixture(&client.sessions_dir, TARGET, "bob");
+    let target = format!("{TARGET}@client");
+    let hub_db = rusqlite::Connection::open(&hub.db_path).unwrap();
+    let mailbox_has = |id: &str| {
+        hub_db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM peer_mailbox WHERE peer='client' AND id=?1)",
+                [id],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+    };
+    let client_db = rusqlite::Connection::open(&client.db_path).unwrap();
+    client_db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let busy = send_via_agent_sock(
+        &hub.agent_sock,
+        &target,
+        "mail delayed by database contention",
+    )
+    .await;
+    assert_eq!(busy["outcome"], "queued", "{busy}");
+    let busy_id = busy["message_id"].as_str().unwrap();
+    let hold_until = tokio::time::Instant::now() + Duration::from_secs(7);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            assert!(
+                mailbox_has(busy_id),
+                "client ACKed undelivered mail while its DB was locked: {}",
+                client.output.snapshot()
+            );
+            if tokio::time::Instant::now() >= hold_until
+                && client.output.snapshot().lines().any(|line| {
+                    line.contains("pulled attachment refs") && line.contains("database is locked")
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the client never attempted to handle the item during contention: {}",
+            client.output.snapshot()
+        )
+    });
+    assert!(received.lock().unwrap().is_empty());
+    client_db.execute_batch("ROLLBACK").unwrap();
+
+    let wait_delivery_and_ack = |id: String| {
+        let received = received.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let delivered = received
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|line| line.contains(&id));
+                    if delivered && !mailbox_has(&id) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{id} was not delivered locally and ACKed at the hub"));
+        }
+    };
+    wait_delivery_and_ack(busy_id.to_owned()).await;
+
+    let stage = request_via_agent_sock(
+        &hub.agent_sock,
+        serde_json::json!({
+            "action":"attach","name":"nine.txt","media_type":"text/plain","data":"MTIzNDU2Nzg5"
+        }),
+    )
+    .await;
+    assert_eq!(stage["status"], "ok", "{stage}");
+    let rejected = request_via_agent_sock(
+        &hub.agent_sock,
+        serde_json::json!({
+            "action":"send","to":target,"text":"invalid on this client","attachments":[stage["attachment"]]
+        }),
+    ).await;
+    assert_eq!(rejected["outcome"], "queued", "{rejected}");
+    let rejected_id = rejected["message_id"].as_str().unwrap();
+    let next = send_via_agent_sock(&hub.agent_sock, &target, "next valid message").await;
+    assert_eq!(next["outcome"], "queued", "{next}");
+    wait_delivery_and_ack(next["message_id"].as_str().unwrap().to_owned()).await;
+    assert!(
+        !mailbox_has(rejected_id),
+        "permanently invalid refs must be ACKed"
+    );
+    assert_eq!(
+        client
+            .output
+            .line_count_containing("refusing pulled attachment refs"),
+        1,
+        "permanent invalid refs must reach the rejection path once"
+    );
+    assert!(!received
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|line| line.contains(rejected_id)));
 }

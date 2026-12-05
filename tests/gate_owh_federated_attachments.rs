@@ -242,10 +242,19 @@ impl Node {
     }
 
     async fn read(&self, id: &str) -> Value {
-        self.agent(
-            json!({"action":"read_attachment","message_id":id,"index":0,"offset":0,"length":65536}),
-        )
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let answer = self
+                    .agent(json!({"action":"read_attachment","message_id":id,"index":0,"offset":0,"length":65536}))
+                    .await;
+                if answer["status"] != "pending" {
+                    return answer;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
         .await
+        .unwrap_or_else(|_| panic!("attachment read for {id} remained pending"))
     }
 
     async fn wait_delivery(&self, id: &str) {
@@ -876,14 +885,14 @@ impl HeldLeafReply {
     }
 
     fn count(&self, table: &str) -> i64 {
-        rusqlite::Connection::open(&self.leaf.db)
-            .unwrap()
-            .query_row(
-                &format!("SELECT count(*) FROM {table} WHERE id=?1"),
-                [&self.pushed],
-                |r| r.get(0),
-            )
-            .unwrap()
+        let db = rusqlite::Connection::open(&self.leaf.db).unwrap();
+        db.busy_timeout(WAIT).unwrap();
+        db.query_row(
+            &format!("SELECT count(*) FROM {table} WHERE id=?1"),
+            [&self.pushed],
+            |r| r.get(0),
+        )
+        .unwrap()
     }
 
     fn queued(&self) -> bool {
@@ -891,14 +900,14 @@ impl HeldLeafReply {
     }
 
     fn in_mailbox(&self) -> bool {
-        rusqlite::Connection::open(&self.hub.db)
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM peer_mailbox WHERE id=?1",
-                [&self.pushed],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap()
+        let db = rusqlite::Connection::open(&self.hub.db).unwrap();
+        db.busy_timeout(WAIT).unwrap();
+        db.query_row(
+            "SELECT count(*) FROM peer_mailbox WHERE id=?1",
+            [&self.pushed],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
             == 1
     }
 
@@ -968,7 +977,39 @@ async fn leaf_pull_takes_over_reply_from_orphaned_poller_record() {
         )
         .unwrap();
     drop(leaf_db);
+    let writer = rusqlite::Connection::open(&held.leaf.db).unwrap();
+    writer.busy_timeout(WAIT).unwrap();
+    writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let locked_until = tokio::time::Instant::now() + Duration::from_secs(7);
+    let busy = "database is locked";
+    let old_busy = held.leaf.output.line_count_containing(busy);
     held.release("leaf-pull");
+    tokio::time::timeout(WAIT, async {
+        while held.leaf.output.line_count_containing(busy) == old_busy {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "pull must encounter the held leaf lock\nleaf:\n{}",
+            held.leaf.output.snapshot()
+        )
+    });
+    tokio::time::sleep_until(locked_until).await;
+    assert!(
+        held.in_mailbox(),
+        "the pull must leave the hub mailbox row unacknowledged while the leaf is locked\nleaf:\n{}",
+        held.leaf.output.snapshot()
+    );
+    assert_eq!(
+        held.leaf
+            .output
+            .line_count_containing("rejecting malformed message pulled from hub on leaf"),
+        0,
+        "a transient database error is not malformed data"
+    );
+    writer.execute_batch("ROLLBACK").unwrap();
     held.wait_queued("pull must take over a reply whose poller record is orphaned")
         .await;
     let outcome: String = rusqlite::Connection::open(&held.leaf.db)
