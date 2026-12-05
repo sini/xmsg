@@ -203,19 +203,29 @@ async fn snapshot(State(state): State<Arc<ExportState>>, request: Request) -> Re
 
 async fn reply(State(state): State<Arc<ExportState>>, request: Request) -> Response {
     match tokio::time::timeout(REQUEST_BUDGET, reply_inner(state, request)).await {
-        Ok(result) => result.unwrap_or_else(IntoResponse::into_response),
-        Err(_) => unavailable().into_response(),
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => {
+            let outcome = match &err {
+                AppError::Denied(_) | AppError::BadRequest(_) | AppError::NotFound(_) => "refused",
+                AppError::RateLimited(_) => "limited",
+                _ => "unavailable",
+            };
+            tracing::info!(outcome, "observe transcript reply failed");
+            err.into_response()
+        }
+        Err(_) => {
+            tracing::info!(
+                outcome = "unavailable",
+                "observe transcript reply timed out"
+            );
+            unavailable().into_response()
+        }
     }
 }
 
 async fn reply_inner(state: Arc<ExportState>, request: Request) -> Result<Response, AppError> {
     let admission = admit(&state, &request)?;
     if !admission.config.observe_transcript {
-        tracing::info!(
-            peer = %admission.peer,
-            outcome = "denied",
-            "observe transcript reply refused: observe_transcript disabled"
-        );
         return Err(AppError::Denied(
             "transcript export is not enabled for this peer".into(),
         ));
@@ -237,12 +247,13 @@ async fn reply_inner(state: Arc<ExportState>, request: Request) -> Result<Respon
         .map_err(|_| AppError::RateLimited("observation export busy".into()))?;
     let reader = state.fed.clone();
     let msg_id = query.message_id.clone();
+    let after = query.after;
     let payload = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let db = reader.db.lock().map_err(|_| unavailable())?;
-        let mut records =
-            crate::storage::get_all_replies(&db, &msg_id).map_err(|_| unavailable())?;
-        if records.is_empty() {
+        let mut records = crate::storage::get_replies_after(&db, &msg_id, after.unwrap_or(0))
+            .map_err(|_| unavailable())?;
+        if records.is_empty() && after.is_none() {
             if let Some(pushed) =
                 crate::storage::get_reply_by_pushed_id(&db, &msg_id).map_err(|_| unavailable())?
             {
@@ -268,6 +279,7 @@ async fn reply_inner(state: Arc<ExportState>, request: Request) -> Result<Respon
     tracing::info!(
         peer = %admission.peer,
         message_id = %query.message_id,
+        outcome = "ok",
         count = payload.replies.len(),
         has_more = payload.has_more,
         "observe transcript reply read"

@@ -2211,6 +2211,7 @@ fn x7_transcript_permission_matrix_rate_limit_audit_and_no_collector_storage() {
 
 #[test]
 fn gate431_ws_transcript_end_to_end_and_canary_scan() {
+    use super::authority::{Permission, Scope};
     use futures_util::{SinkExt, StreamExt};
     use std::io::Write;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -2254,6 +2255,7 @@ fn gate431_ws_transcript_end_to_end_and_canary_scan() {
                         truncated: false,
                     }],
                     has_more: false,
+                    endpoints: None,
                 })
             })
         }
@@ -2340,6 +2342,102 @@ fn gate431_ws_transcript_end_to_end_and_canary_scan() {
                 .unwrap()
                 .iter()
                 .any(|c| c == "transcript"));
+
+            // D1: Three WS forbidden permission cases (no transcript, no observe_full, wrong node).
+            for (name, perms, scope, req_node, expect_cap) in [
+                (
+                    "d1-no-transcript",
+                    vec![Permission::ObserveFull],
+                    vec![Scope::Fleet],
+                    "fixture.node",
+                    false,
+                ),
+                (
+                    "d1-no-observe-full",
+                    vec![Permission::Transcript],
+                    vec![Scope::Fleet],
+                    "fixture.node",
+                    false,
+                ),
+                (
+                    "d1-wrong-node",
+                    vec![Permission::ObserveFull, Permission::Transcript],
+                    vec![Scope::Node {
+                        node: "fixture.node".into(),
+                    }],
+                    "other.node",
+                    true,
+                ),
+            ] {
+                let issued = issuer
+                    .authority
+                    .mint_machine_with_permissions(
+                        &browser.record.principal,
+                        name,
+                        scope,
+                        None,
+                        60,
+                        Some(perms),
+                    )
+                    .unwrap();
+                let mut r_ws = url.as_str().into_client_request().unwrap();
+                r_ws.headers_mut().insert(
+                    header::SEC_WEBSOCKET_PROTOCOL,
+                    HeaderValue::from_static("xmsg.mission-control.v1"),
+                );
+                r_ws.headers_mut().insert(
+                    header::AUTHORIZATION,
+                    HeaderValue::from_str(&format!("Bearer {}", issued.handle)).unwrap(),
+                );
+                let (mut m_ws, _) = tokio_tungstenite::connect_async(r_ws).await.unwrap();
+                m_ws.send(Message::Text(
+                    serde_json::json!({
+                        "v": 1, "type": "hello", "id": 1, "protocol": 1,
+                        "capabilities": ["observe", "transcript"]
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                let m_hello: Value = loop {
+                    if let Some(Ok(Message::Text(t))) = m_ws.next().await {
+                        let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                        if v["type"] != "tick" {
+                            break v;
+                        }
+                    }
+                };
+                assert_eq!(
+                    m_hello["capabilities"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|c| c == "transcript"),
+                    expect_cap,
+                    "{name}"
+                );
+                m_ws.send(Message::Text(
+                    serde_json::json!({
+                        "v": 1, "type": "transcript", "id": 2,
+                        "node": req_node, "message_id": "m-canary"
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                let m_err: Value = loop {
+                    if let Some(Ok(Message::Text(t))) = m_ws.next().await {
+                        let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                        if v["type"] != "tick" {
+                            break v;
+                        }
+                    }
+                };
+                assert_eq!(m_err["type"], "error", "{name}");
+                assert_eq!(m_err["code"], "forbidden", "{name}");
+            }
 
             // Real transcript fetch via WS.
             ws.send(Message::Text(

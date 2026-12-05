@@ -145,6 +145,8 @@ pub struct ReplyQuery {
     #[serde(default = "version")]
     pub v: u8,
     pub message_id: String,
+    #[serde(default)]
+    pub after: Option<i64>,
 }
 
 impl ReplyQuery {
@@ -153,6 +155,7 @@ impl ReplyQuery {
             || self.message_id.is_empty()
             || self.message_id.len() > 256
             || !self.message_id.bytes().all(|b| b.is_ascii_graphic())
+            || self.after.is_some_and(|after| after < 0)
         {
             return Err(Error::BadQuery);
         }
@@ -179,6 +182,12 @@ pub struct ExportRepliesResponse {
     pub message_id: String,
     pub replies: Vec<ExportReplyItem>,
     pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoints: Option<(String, String)>,
+}
+
+fn normalize_message_endpoint(raw: &str) -> &str {
+    raw.rsplit_once(" · ").map_or(raw, |(_, addr)| addr)
 }
 
 fn truncate_reply_text(text: &str) -> (String, bool) {
@@ -198,8 +207,16 @@ pub fn project_replies(
     endpoints: Option<&(String, String)>,
     records: Vec<crate::storage::ReplyRecord>,
 ) -> ExportRepliesResponse {
+    let normalized_endpoints = endpoints.map(|(from, to)| {
+        (
+            normalize_message_endpoint(from).to_owned(),
+            normalize_message_endpoint(to).to_owned(),
+        )
+    });
     let endpoints_ok = if scope.has_targets() {
-        endpoints.is_some_and(|(from, to)| scope.allows(from) && scope.allows(to))
+        normalized_endpoints
+            .as_ref()
+            .is_some_and(|(from, to)| scope.allows(from) && scope.allows(to))
     } else {
         true
     };
@@ -212,6 +229,7 @@ pub fn project_replies(
             message_id: message_id.to_owned(),
             replies,
             has_more,
+            endpoints: None,
         };
     }
     let mut total_bytes = 256usize;
@@ -249,6 +267,7 @@ pub fn project_replies(
         message_id: message_id.to_owned(),
         replies,
         has_more,
+        endpoints: normalized_endpoints,
     }
 }
 #[derive(Clone, Debug, Deserialize)]
