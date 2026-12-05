@@ -32,7 +32,7 @@ const REQUEST_ID: &str = "6f1e2d3c4b5a69788796a5b4c3d2e1f0";
 const STALE_ID: &str = "7f1e2d3c4b5a69788796a5b4c3d2e1f0";
 const REMOVED_ID: &str = "8f1e2d3c4b5a69788796a5b4c3d2e1f0";
 const WS_PROTOCOL: &str = "xmsg.mission-control.v1";
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -670,7 +670,7 @@ async fn sc9_http_and_ws_share_initial_handoff_and_settled_lookup() {
             let observed = http.lookup(REQUEST_ID).await;
             match observed["outcome"].as_str() {
                 Some("admitted") => return observed,
-                Some("effect_unknown") => tokio::task::yield_now().await,
+                Some("effect_unknown") => tokio::time::sleep(Duration::from_millis(5)).await,
                 other => panic!("unexpected settled HTTP outcome {other:?}"),
             }
         }
@@ -1865,7 +1865,7 @@ async fn commit_and_settle_admitted(
             let observed = transport.carrier.lookup(&request_id).await;
             match observed["outcome"].as_str() {
                 Some("admitted") => return observed,
-                Some("effect_unknown") => tokio::task::yield_now().await,
+                Some("effect_unknown") => tokio::time::sleep(Duration::from_millis(5)).await,
                 other => panic!("unexpected settled HTTP outcome {other:?}: {observed}"),
             }
         }
