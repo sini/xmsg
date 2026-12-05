@@ -1365,6 +1365,28 @@ pub(crate) fn runtime_disabled(db: &Connection) -> Result<bool, ErrorCode> {
     .map_err(storage)
 }
 
+/// Whether the session's dispatch selected a multiplexer environment; a session with no
+/// recorded dispatch did not.
+fn multiplexer_session(db: &Connection, session: &str) -> Result<bool, ErrorCode> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT resolved FROM admissions WHERE session_id=?1 AND verb='\"dispatch\"' ORDER BY id DESC LIMIT 1",
+            [session],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(storage)?;
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    let resolved: crate::capability::ResolvedDispatch =
+        serde_json::from_str(&raw).map_err(storage)?;
+    Ok(matches!(
+        resolved.environment.backend,
+        crate::protocol::EnvironmentBackend::Multiplexer { .. }
+    ))
+}
+
 pub(crate) fn resolved_for_target(
     db: &Connection,
     target: &Target,
@@ -1797,10 +1819,8 @@ pub(crate) fn admit_new(
         if matches!(
             request.action,
             Action::Send(_) | Action::Steer(_) | Action::Interrupt(_) | Action::Resume(_)
-        ) && matches!(
-            resolved_for_target(tx, target)?.environment.backend,
-            crate::protocol::EnvironmentBackend::Multiplexer { .. }
-        ) {
+        ) && multiplexer_session(tx, id)?
+        {
             return Err(ErrorCode::NotSupported);
         }
         if let Target::Execution { generation, .. } | Target::Turn { generation, .. } = target {
