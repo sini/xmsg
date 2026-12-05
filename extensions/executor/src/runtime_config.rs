@@ -8,7 +8,10 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
     io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -35,6 +38,59 @@ pub struct ProgramConfig {
     pub native_mode: String,
     pub model: crate::protocol::Model,
     pub native_model_id: String,
+    /// How the native program runs as an interactive TUI; required by a multiplexer template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<TerminalProgram>,
+}
+
+/// The native program's own interactive command line, launched in a multiplexer pane.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalProgram {
+    pub arguments: Vec<String>,
+    /// Keys a graceful stop sends to the pane, in the multiplexer's key syntax (for tmux,
+    /// `send-keys` names such as `C-c`, or literal text such as `/exit` followed by `Enter`).
+    /// Empty means a graceful stop falls back to the hard stop at once.
+    #[serde(default)]
+    pub quit_keys: Vec<String>,
+}
+
+/// A terminal multiplexer this executor launches sessions into.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MultiplexerConfig {
+    pub adapter: crate::protocol::MultiplexerKind,
+    pub executable: PinnedExecutable,
+    /// The server socket; absent means the owner's default server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<PathBuf>,
+    /// The first part of every session name, `<prefix>-<team>-<session>-g<generation>`.
+    #[serde(default = "default_session_prefix")]
+    pub session_prefix: String,
+}
+
+fn default_session_prefix() -> String {
+    "xmsg".into()
+}
+
+/// A session-name part: ASCII letters, digits, `_` and `-`, 1 to 64 bytes, so the name needs
+/// no quoting in an attach command and holds none of the separators tmux targets use.
+pub(crate) fn session_name_part(part: &str) -> bool {
+    (1..=64).contains(&part.len())
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// A socket path shown in an attach command must need no quoting either.
+fn plain_socket_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.as_os_str().len() < 100
+        && path
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(b))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +137,9 @@ pub struct RuntimeConfig {
     /// [`DEFAULT_STARTUP_TIMEOUT_MS`]; a cold native start can take several seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_timeout_ms: Option<u64>,
+    /// Multiplexers a template's `multiplexer` environment launches into.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multiplexers: Vec<MultiplexerConfig>,
 }
 
 impl PinnedExecutable {
@@ -164,6 +223,117 @@ impl RuntimeConfig {
             .ok_or(ErrorCode::InvalidConfiguration)
     }
 
+    pub(crate) fn multiplexer(
+        &self,
+        adapter: crate::protocol::MultiplexerKind,
+    ) -> Result<&MultiplexerConfig, ErrorCode> {
+        self.multiplexers
+            .iter()
+            .find(|m| m.adapter == adapter)
+            .ok_or(ErrorCode::InvalidConfiguration)
+    }
+
+    /// Why the multiplexer settings are refused, named for `check-config`; `None` when valid.
+    pub fn multiplexer_refusal(&self) -> Option<String> {
+        use crate::protocol::{EnvironmentBackend, MultiplexerKind};
+        let mut seen = std::collections::HashSet::new();
+        for m in &self.multiplexers {
+            let name = m.adapter.name();
+            if !seen.insert(m.adapter) {
+                return Some(format!("multiplexer {name} is configured twice"));
+            }
+            if m.adapter != MultiplexerKind::Tmux {
+                return Some(format!(
+                    "multiplexer adapter {name} is not implemented; only tmux is"
+                ));
+            }
+            if !m.executable.path.is_absolute() || !valid_sha256(&m.executable.sha256) {
+                return Some(format!(
+                    "multiplexer {name} needs an absolute executable path and its sha256"
+                ));
+            }
+            if m.socket.as_deref().is_some_and(|s| !plain_socket_path(s)) {
+                return Some(format!(
+                    "multiplexer {name} socket must be an absolute path under 100 bytes of letters, digits and /._-"
+                ));
+            }
+            if !session_name_part(&m.session_prefix) {
+                return Some(format!(
+                    "multiplexer {name} session_prefix must be 1 to 64 letters, digits, _ or -"
+                ));
+            }
+        }
+        for d in &self.control.defaults {
+            let EnvironmentBackend::Multiplexer { adapter } = d.resolved.environment.backend else {
+                continue;
+            };
+            let name = adapter.name();
+            if adapter != MultiplexerKind::Tmux {
+                return Some(format!(
+                    "team {} selects multiplexer adapter {name}, which is not implemented; only tmux is",
+                    d.team_id
+                ));
+            }
+            if self.multiplexer(adapter).is_err() {
+                return Some(format!(
+                    "team {} selects multiplexer {name}, which is not configured",
+                    d.team_id
+                ));
+            }
+            if !session_name_part(&d.team_id) {
+                return Some(format!(
+                    "team {} cannot name a multiplexer session: use 1 to 64 letters, digits, _ or -",
+                    d.team_id
+                ));
+            }
+            let terminal = self
+                .programs
+                .iter()
+                .find(|p| p.pin_id == d.resolved.qualification.pin_id)
+                .and_then(|p| p.terminal.as_ref());
+            match terminal {
+                None => {
+                    return Some(format!(
+                        "team {} selects a multiplexer but program {} has no terminal command",
+                        d.team_id, d.resolved.qualification.pin_id
+                    ))
+                }
+                Some(t)
+                    if t.arguments.len() > 256
+                        || t.quit_keys.len() > 16
+                        || t.arguments
+                            .iter()
+                            .chain(&t.quit_keys)
+                            .any(|a| a.contains('\0'))
+                        || t.arguments.iter().map(String::len).sum::<usize>() > 16384
+                        || t.quit_keys.iter().any(|k| k.is_empty() || k.len() > 256) =>
+                {
+                    return Some(format!(
+                        "program {} terminal command or quit keys are out of bounds",
+                        d.resolved.qualification.pin_id
+                    ))
+                }
+                Some(_) => {}
+            }
+        }
+        None
+    }
+
+    /// What `check-config` adds to [`Self::validate`]: each configured multiplexer is present
+    /// at its pinned path with its pinned bytes.
+    pub fn check_multiplexers(&self) -> Result<(), String> {
+        for m in &self.multiplexers {
+            m.executable.verify().map_err(|_| {
+                format!(
+                    "multiplexer {} is unavailable: {} is missing, not executable or not the pinned sha256",
+                    m.adapter.name(),
+                    m.executable.path.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn startup_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_millis(
             self.startup_timeout_ms
@@ -200,7 +370,15 @@ impl RuntimeConfig {
             &resolved.budget,
         ))
         .map_err(invalid)?;
-        Ok(hex::encode(Sha256::digest(bytes)))
+        let mut digest = Sha256::new();
+        digest.update(bytes);
+        // A multiplexer launch also binds its multiplexer; headless digests are unchanged.
+        if let crate::protocol::EnvironmentBackend::Multiplexer { adapter } =
+            resolved.environment.backend
+        {
+            digest.update(serde_json::to_vec(&self.multiplexer(adapter)?).map_err(invalid)?);
+        }
+        Ok(hex::encode(digest.finalize()))
     }
 
     /// A dispatch's own base must be a commit in the configured repository, checked as the launch will.
@@ -229,6 +407,9 @@ impl RuntimeConfig {
 
     pub fn validate(&self) -> Result<(), ErrorCode> {
         self.launch_environment.validate()?;
+        if self.multiplexer_refusal().is_some() {
+            return Err(ErrorCode::InvalidConfiguration);
+        }
         if self
             .startup_timeout_ms
             .is_some_and(|ms| !STARTUP_TIMEOUT_MS.contains(&ms))
@@ -374,7 +555,7 @@ fn credential_proof(path: &Path) -> Result<Vec<u8>, ErrorCode> {
     Ok(proof)
 }
 
-fn private_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, ErrorCode> {
+pub(crate) fn private_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, ErrorCode> {
     let mut file = regular_file(path)?;
     let before = file.metadata().map_err(invalid)?;
     if before.uid() != xmsg::client::current_uid()
@@ -393,6 +574,13 @@ fn private_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, ErrorCode> {
         return Err(ErrorCode::InvalidConfiguration);
     }
     Ok(bytes)
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn invalid(_: impl std::fmt::Debug) -> ErrorCode {
@@ -484,6 +672,7 @@ mod tests {
                 name: "no-model".into(),
             },
             native_model_id: "fixture-native-model".into(),
+            terminal: None,
         };
         RuntimeConfig {
             bus: None,
@@ -511,6 +700,7 @@ mod tests {
             launch_environment: Default::default(),
             owner_trust: false,
             startup_timeout_ms: None,
+            multiplexers: vec![],
         }
     }
 

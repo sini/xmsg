@@ -46,5 +46,6 @@ pub mod workspace;
 mod execution;
 #[allow(dead_code)]
 mod membership;
+mod multiplexer;
 #[allow(dead_code)]
 mod supervisor;

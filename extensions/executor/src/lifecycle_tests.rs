@@ -243,6 +243,7 @@ pub(crate) fn fixture_with_turn_budget_at(
     let mut configuration = RuntimeConfig {
         owner_trust: false,
         startup_timeout_ms: None,
+        multiplexers: vec![],
         bus: auto_input.then(|| crate::content::BusConfig {
             node: "fixture".into(),
             register_socket: path("register"),
@@ -270,6 +271,7 @@ pub(crate) fn fixture_with_turn_budget_at(
             native_mode: "default".into(),
             model: program_model,
             native_model_id: "fixture-native-model".into(),
+            terminal: None,
         }],
         workspaces: vec![WorkspaceConfig {
             repo_id: "repo".into(),

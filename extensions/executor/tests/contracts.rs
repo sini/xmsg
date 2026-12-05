@@ -639,6 +639,7 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
         startup_failure: None,
         registration: None,
         observe_drops: None,
+        attach: None,
     };
     let closed = serde_json::to_value(StatusReport {
         state: SessionState::Closed,
@@ -670,6 +671,7 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
     assert_eq!(value["observed_at"], 100);
     assert!(value.get("exit_code").is_none());
     assert!(value.get("close_fallback").is_none());
+    assert!(value.get("attach").is_none());
     assert_eq!(
         value["attention"],
         json!({"state":"turn_ended","stop_reason":"end_turn","not_supported":["awaiting_answer","scheduled_wake"],"refused_permissions":0,"last_refused_permission":null,"last_decision":null})

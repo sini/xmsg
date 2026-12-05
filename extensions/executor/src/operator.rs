@@ -22,6 +22,7 @@ enum Invocation {
         max_wall_ms: u64,
     },
     ContentMcp(PathBuf),
+    TerminalExec(PathBuf),
     Human {
         config: PathBuf,
         session: String,
@@ -97,6 +98,13 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation, Er
         }
         return Ok(Invocation::ContentMcp(socket));
     }
+    if args.len() == 3 && args[0] == "terminal-exec" && args[1] == "--manifest" {
+        let manifest = PathBuf::from(&args[2]);
+        if !manifest.is_absolute() {
+            return Err(ErrorCode::InvalidConfiguration);
+        }
+        return Ok(Invocation::TerminalExec(manifest));
+    }
     if args.len() == 3
         && args[1] == "--config"
         && matches!(args[0].to_str(), Some("serve" | "check-config"))
@@ -139,13 +147,28 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> Result<(), ErrorCod
             Ok(())
         }
         Invocation::Check(file) => {
-            if RuntimeConfig::read(&file)?.owner_trust {
+            let configuration = RuntimeConfig::read(&file).inspect_err(|_| {
+                // Name a multiplexer refusal; the code alone does not say which setting.
+                if let Some(reason) = std::fs::read(&file)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<RuntimeConfig>(&bytes).ok())
+                    .and_then(|c| c.multiplexer_refusal())
+                {
+                    eprintln!("xmsg-executor check-config: {reason}");
+                }
+            })?;
+            if let Err(reason) = configuration.check_multiplexers() {
+                eprintln!("xmsg-executor check-config: {reason}");
+                return Err(ErrorCode::InvalidConfiguration);
+            }
+            if configuration.owner_trust {
                 println!("configuration valid; owner trust enabled");
             } else {
                 println!("configuration valid; runtime activation unavailable");
             }
             Ok(())
         }
+        Invocation::TerminalExec(manifest) => Err(crate::multiplexer::exec(&manifest)),
         Invocation::ContentMcp(socket) => {
             crate::content::run_stdio(&socket).map_err(|_| ErrorCode::Storage)
         }

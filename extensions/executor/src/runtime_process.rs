@@ -202,6 +202,22 @@ pub(crate) fn run_until(
         return Err(SupervisorError::Protocol);
     }
     let program = configuration.program_for(&selected)?;
+    if let crate::protocol::EnvironmentBackend::Multiplexer { adapter } =
+        selected.environment.backend
+    {
+        return crate::multiplexer::run(crate::multiplexer::Launch {
+            journal,
+            manifest: &manifest,
+            configuration,
+            program,
+            kind: adapter,
+            admission,
+            startup,
+            lock: _lock,
+            expires,
+            ready_by,
+        });
+    }
     let mut command = ProcessCommand::new(&program.adapter.path);
     let passed_env_names = configuration.launch_environment.apply(&mut command)?;
     command
@@ -1613,7 +1629,7 @@ fn native_descriptor_flags(use_close_range: bool, maximum: libc::c_int) -> std::
     Ok(())
 }
 
-fn retry_metadata<T>(
+pub(crate) fn retry_metadata<T>(
     journal: &mut Journal,
     deadline: Instant,
     mut read: impl FnMut(&mut Journal) -> Result<T, ErrorCode>,

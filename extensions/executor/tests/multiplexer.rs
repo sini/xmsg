@@ -1,0 +1,662 @@
+//! The multiplexer environment end to end through the built executor: `serve` launches a fake
+//! TUI into a tmux session on a private socket, `call` reads Status and stops it, and tmux itself
+//! is asked what exists. The cases that need tmux skip where it is not installed, unless
+//! `XMSG_EXECUTOR_REQUIRE_TMUX` is set (the nix check sets it), when a missing tmux fails them.
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    io::Write,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+use xmsg_executor::{
+    auth::{Grant, GrantTarget},
+    capability::{
+        builtin_pins, ProfileContract, ProtectionReport, ProtectionState, QualificationKey,
+        ResolvedDispatch, ReviewMode, TrustProfile,
+    },
+    control::{DispatchTemplate, OwnerConfig, OwnerProfile},
+    protocol::{
+        EnvironmentBackend, EnvironmentDescriptor, Harness, Model, MultiplexerKind, ResourceBudget,
+        Verb, WorkspaceSpec,
+    },
+    runtime_config::{
+        MultiplexerConfig, PinnedExecutable, ProgramConfig, RuntimeConfig, ServicePaths,
+        TerminalProgram, WorkspaceConfig,
+    },
+};
+
+const EXECUTOR: &str = env!("CARGO_BIN_EXE_xmsg-executor");
+/// A TUI stand-in: it prints a ready line with a token from its launch environment, echoes what
+/// is typed, and exits on `/exit` (status 0) or `/quit7` (status 7). Shell builtins only, so it
+/// runs with the launch environment's empty search path.
+const FAKE_TUI: &str = r#"#!/bin/sh
+printf 'fake-tui ready %s\n' "$FAKE_TUI_TOKEN"
+while IFS= read -r line; do
+  case "$line" in
+    /exit) exit 0 ;;
+    /quit7) exit 7 ;;
+  esac
+  printf 'echo: %s\n' "$line"
+done
+"#;
+
+fn find(program: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(program))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+fn on_path(program: &str) -> PathBuf {
+    find(program)
+        .unwrap_or_else(|| panic!("{program} is not on PATH"))
+        .canonicalize()
+        .unwrap()
+}
+
+fn tmux() -> Option<PathBuf> {
+    match find("tmux") {
+        Some(path) => Some(path.canonicalize().unwrap()),
+        None if std::env::var_os("XMSG_EXECUTOR_REQUIRE_TMUX").is_some() => {
+            panic!("tmux is required here (XMSG_EXECUTOR_REQUIRE_TMUX) but is not on PATH")
+        }
+        None => {
+            eprintln!("skipped: tmux is not on PATH");
+            None
+        }
+    }
+}
+
+fn pinned(path: PathBuf) -> PinnedExecutable {
+    PinnedExecutable {
+        sha256: hex(&std::fs::read(&path).unwrap()),
+        path,
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn private_dir(path: &Path) {
+    std::fs::create_dir_all(path).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().into()
+}
+
+struct Fixture {
+    // Held so the scratch directory outlives the serve and the tmux server.
+    _dir: tempfile::TempDir,
+    config: PathBuf,
+    configuration: RuntimeConfig,
+    tmux: PathBuf,
+    socket: PathBuf,
+    token: String,
+    serve: Option<Child>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Some(mut serve) = self.serve.take() {
+            let _ = serve.kill();
+            let _ = serve.wait();
+        }
+        let _ = Command::new(&self.tmux)
+            .arg("-S")
+            .arg(&self.socket)
+            .arg("kill-server")
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// A configuration whose one team launches the fake TUI into tmux on a private socket.
+fn configuration(root: &Path, tmux: PinnedExecutable, quit_keys: Vec<String>) -> RuntimeConfig {
+    let pin = builtin_pins().unwrap().pins.remove(0).pin;
+    let repo = root.join("repo");
+    let worktrees = root.join("worktrees");
+    for dir in [&repo, &worktrees, &root.join("runtime")] {
+        private_dir(dir);
+    }
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("tracked.txt"), b"base\n").unwrap();
+    git(&repo, &["add", "tracked.txt"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@invalid",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    );
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let tui = root.join("fake-tui");
+    std::fs::write(&tui, FAKE_TUI).unwrap();
+    std::fs::set_permissions(&tui, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Never run: a multiplexer launch starts the native TUI, not the ACP adapter.
+    let adapter = root.join("adapter-not-run");
+    std::fs::write(&adapter, b"not run").unwrap();
+    std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let model = Model {
+        provider: "fixture".into(),
+        name: "no-model".into(),
+    };
+    let unknown = ProtectionState::Unknown {
+        reason: "fixture".into(),
+    };
+    let resolved = ResolvedDispatch {
+        harness: Harness::Claude,
+        model: model.clone(),
+        environment: EnvironmentDescriptor {
+            id: "terminal".into(),
+            executor: "local".into(),
+            host: "fixture-host".into(),
+            backend: EnvironmentBackend::Multiplexer {
+                adapter: MultiplexerKind::Tmux,
+            },
+            project: "project".into(),
+            profile: "safe".into(),
+        },
+        profile: ProfileContract {
+            mode: TrustProfile::Safe,
+            owner_selection_required: false,
+            protections: ProtectionReport {
+                hard_denials: unknown.clone(),
+                human_checkpoints: unknown,
+            },
+        },
+        qualification: QualificationKey {
+            pin_id: pin.id.clone(),
+            adapter_version: pin.adapter_version.clone(),
+            runtime_version: pin.runtime_version.clone(),
+            protocol_version: 1,
+            profile: TrustProfile::Safe,
+            native_mode: "default".into(),
+            review_mode: ReviewMode::HumanOnly,
+            protocol_schema: "fixture-schema".into(),
+            model: model.clone(),
+            effective_config_digest: "a".repeat(64),
+        },
+        workspace: WorkspaceSpec {
+            repo_identity: "repo".into(),
+            base_revision: base.clone(),
+            destination_selector: "owned".into(),
+            context_refs: vec![],
+            patch_ref: None,
+        },
+        required_capabilities: vec![],
+        budget: ResourceBudget {
+            worker_slots: 1,
+            reviewer_slots: 0,
+            max_wall_ms: 600_000,
+            max_content_bytes: 65536,
+            max_prompt_turns: None,
+        },
+    };
+    RuntimeConfig {
+        version: 1,
+        control: OwnerConfig {
+            approval: None,
+            revision: 1,
+            local_host: "fixture-host".into(),
+            grants: vec![Grant {
+                principal: "owner".into(),
+                verb: Verb::Dispatch,
+                target: GrantTarget::Team {
+                    team_id: "team".into(),
+                },
+            }],
+            profiles: vec![OwnerProfile {
+                id: "safe".into(),
+                revision: "1".into(),
+                project: "project".into(),
+                harness: Harness::Claude,
+                environment: "terminal".into(),
+                mode: TrustProfile::Safe,
+                enabled: true,
+                owner_selected: false,
+            }],
+            defaults: vec![DispatchTemplate {
+                team_id: "team".into(),
+                profile_id: "safe".into(),
+                resolved,
+                lifecycle_verbs: vec![Verb::Stop, Verb::Status],
+            }],
+        },
+        paths: ServicePaths {
+            journal: root.join("journal"),
+            lifecycle_socket: root.join("life.sock"),
+            owner_socket: root.join("owner.sock"),
+            human_socket: root.join("human.sock"),
+            attribution_socket: root.join("attribution.sock"),
+            runtime_root: root.join("runtime"),
+            owner_credential_file: root.join("owner-proof"),
+            human_credential_file: root.join("human-proof"),
+        },
+        programs: vec![ProgramConfig {
+            pin_id: pin.id,
+            adapter: pinned(adapter),
+            native: pinned(tui),
+            arguments: vec![],
+            native_mode: "default".into(),
+            model,
+            native_model_id: "fixture-native-model".into(),
+            terminal: Some(TerminalProgram {
+                arguments: vec![],
+                quit_keys,
+            }),
+        }],
+        workspaces: vec![WorkspaceConfig {
+            repo_id: "repo".into(),
+            repository: repo,
+            approved_root: worktrees,
+            base_revision: base,
+            destination_selector: "owned".into(),
+        }],
+        // The runtime recovers its worktree with git, found on this search path.
+        launch_environment: serde_json::from_value(json!({
+            "search_path": [on_path("git").parent().unwrap()],
+            "pass_env": ["FAKE_TUI_TOKEN"],
+        }))
+        .unwrap(),
+        bus: None,
+        owner_trust: true,
+        startup_timeout_ms: None,
+        multiplexers: vec![MultiplexerConfig {
+            adapter: MultiplexerKind::Tmux,
+            executable: tmux,
+            socket: Some(root.join("tmux.sock")),
+            session_prefix: "xmsg".into(),
+        }],
+    }
+}
+
+fn write_private(path: &Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn write_config(dir: &Path, configuration: &RuntimeConfig) -> PathBuf {
+    let config = dir.join("config.json");
+    write_private(&config, &serde_json::to_vec(configuration).unwrap());
+    config
+}
+
+/// Starts `serve` on a fresh configuration and waits until its lifecycle socket answers.
+fn start(quit_keys: &[&str]) -> Option<Fixture> {
+    let tmux = tmux()?;
+    // /tmp keeps every socket path inside sun_path.
+    let dir = tempfile::Builder::new()
+        .prefix("xm-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let configuration = configuration(
+        &root,
+        pinned(tmux.clone()),
+        quit_keys.iter().map(|k| (*k).into()).collect(),
+    );
+    write_private(&configuration.paths.owner_credential_file, &[b'o'; 40]);
+    write_private(&configuration.paths.human_credential_file, &[b'h'; 40]);
+    let config = write_config(&root, &configuration);
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).unwrap();
+    let token = format!("tok{}", &hex(&nonce)[..16]);
+    let serve = Command::new(EXECUTOR)
+        .args(["serve", "--config"])
+        .arg(&config)
+        .env("FAKE_TUI_TOKEN", &token)
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut fixture = Fixture {
+        socket: configuration.multiplexers[0].socket.clone().unwrap(),
+        _dir: dir,
+        config,
+        configuration,
+        tmux,
+        token,
+        serve: Some(serve),
+    };
+    let until = Instant::now() + Duration::from_secs(20);
+    while std::os::unix::net::UnixStream::connect(&fixture.configuration.paths.lifecycle_socket)
+        .is_err()
+    {
+        assert!(Instant::now() < until, "serve did not start");
+        assert!(
+            fixture
+                .serve
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .is_none(),
+            "serve exited"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Some(fixture)
+}
+
+impl Fixture {
+    fn call(&self, id: &str, verb: &str, target: Value, args: Value) -> Value {
+        let request = json!({"request":{"version":1,"request_id":id,"verb":verb,"target":target,"args":args}});
+        let mut child = Command::new(EXECUTOR)
+            .args(["call", "--config"])
+            .arg(&self.config)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&request).unwrap())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{verb}: {output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn status(&self, n: usize) -> Value {
+        self.call(
+            &format!("status-{n}"),
+            "status",
+            json!({"kind":"session","session_id":"session-1"}),
+            json!({"max_events":1,"max_text_bytes":1024}),
+        )["status"]
+            .clone()
+    }
+
+    /// Polls Status until `done` holds, and returns that Status.
+    fn status_until(&self, what: &str, done: impl Fn(&Value) -> bool) -> Value {
+        let until = Instant::now() + Duration::from_secs(30);
+        for n in 0.. {
+            let status = self.status(n);
+            if done(&status) {
+                return status;
+            }
+            if Instant::now() >= until || status["startup_failure"].is_object() {
+                let logs: Vec<String> = walk(&self.configuration.paths.runtime_root)
+                    .iter()
+                    .filter(|p| p.ends_with("stderr.log"))
+                    .map(|p| std::fs::read_to_string(p).unwrap_or_default())
+                    .collect();
+                panic!("{what}: last status {status}; runtime logs {logs:?}");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        unreachable!()
+    }
+
+    fn tmux(&self, args: &[&str]) -> (bool, String) {
+        let output = Command::new(&self.tmux)
+            .arg("-S")
+            .arg(&self.socket)
+            .args(args)
+            .stderr(Stdio::null())
+            .output()
+            .unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        )
+    }
+
+    fn screen(&self, session: &str) -> String {
+        self.tmux(&["capture-pane", "-p", "-t", &format!("={session}:")])
+            .1
+    }
+
+    fn dispatch(&self) -> Value {
+        let reply = self.call(
+            "dispatch",
+            "dispatch",
+            json!({"kind":"team","team_id":"team"}),
+            json!({"brief":"attachable teammate"}),
+        );
+        assert_eq!(
+            reply["receipt"]["authorization"]["state"], "allowed",
+            "{reply}"
+        );
+        self.status_until("running with an attach point", |s| s["attach"].is_object())
+    }
+
+    fn stop(&self, args: Value) {
+        let reply = self.call(
+            "stop",
+            "stop",
+            json!({"kind":"execution","session_id":"session-1","generation":1}),
+            args,
+        );
+        assert_eq!(
+            reply["receipt"]["authorization"]["state"], "allowed",
+            "{reply}"
+        );
+    }
+
+    fn handoff_left(&self) -> bool {
+        walk(&self.configuration.paths.runtime_root)
+            .iter()
+            .any(|p| p.ends_with("terminal-exec.json"))
+    }
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut found = vec![];
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(walk(&path));
+        }
+        found.push(path);
+    }
+    found
+}
+
+fn alive(pid: u64) -> bool {
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+fn wait_gone(pid: u64) -> bool {
+    let until = Instant::now() + Duration::from_secs(5);
+    while alive(pid) {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+#[test]
+fn multiplexer_launch_reports_attach_and_stop_removes_the_session() {
+    let Some(f) = start(&[]) else { return };
+    let status = f.dispatch();
+    let attach = &status["attach"];
+    let session = "xmsg-team-session-1-g1";
+    assert_eq!(status["state"], "working", "{status}");
+    assert_eq!(attach["kind"], "tmux");
+    assert_eq!(attach["session"], session);
+    let command = format!("tmux -S {} attach -t {session}", f.socket.display());
+    assert_eq!(attach["command"], command.as_str());
+    // No ACP channel and no registration lookup in this mode: never reported ready.
+    assert_eq!(status["ready"], false, "{status}");
+    assert!(f.tmux(&["has-session", "-t", &format!("={session}")]).0);
+    let (_, panes) = f.tmux(&[
+        "list-panes",
+        "-t",
+        &format!("={session}:"),
+        "-F",
+        "#{pane_id} #{pane_pid}",
+    ]);
+    let pid = attach["pid"].as_u64().unwrap();
+    assert_eq!(
+        panes.trim(),
+        format!("{} {pid}", attach["pane"].as_str().unwrap())
+    );
+    // The pane runs the pinned TUI with its launch environment, handed over off the command line.
+    let until = Instant::now() + Duration::from_secs(10);
+    while !f
+        .screen(session)
+        .contains(&format!("fake-tui ready {}", f.token))
+    {
+        assert!(Instant::now() < until, "screen: {}", f.screen(session));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !f.handoff_left(),
+        "the environment hand-off was left on disk"
+    );
+    f.stop(json!({}));
+    let stopped = f.status_until("stopped", |s| s["state"] == "stopped");
+    assert!(stopped.get("attach").is_none(), "{stopped}");
+    assert!(!f.tmux(&["has-session", "-t", &format!("={session}")]).0);
+    assert!(wait_gone(pid), "the pane's process outlived the stop");
+}
+
+#[test]
+fn multiplexer_tui_exit_settles_the_generation() {
+    let Some(f) = start(&[]) else { return };
+    let status = f.dispatch();
+    let pid = status["attach"]["pid"].as_u64().unwrap();
+    let session = "xmsg-team-session-1-g1";
+    // The owner, attached, quits the TUI with status 7.
+    assert!(
+        f.tmux(&[
+            "send-keys",
+            "-t",
+            &format!("={session}:"),
+            "/quit7",
+            "Enter"
+        ])
+        .0
+    );
+    let settled = f.status_until("settled", |s| s["state"] == "stopped");
+    assert!(settled.get("attach").is_none(), "{settled}");
+    assert!(settled.get("exit_code").is_none(), "{settled}");
+    assert!(!f.tmux(&["has-session", "-t", &format!("={session}")]).0);
+    assert!(wait_gone(pid));
+}
+
+#[test]
+fn multiplexer_graceful_stop_sends_the_quit_keys_and_records_the_exit() {
+    let Some(f) = start(&["/exit", "Enter"]) else {
+        return;
+    };
+    let status = f.dispatch();
+    let pid = status["attach"]["pid"].as_u64().unwrap();
+    f.stop(json!({"mode":"graceful","timeout_ms":5000}));
+    let closed = f.status_until("closed", |s| s["state"] == "closed");
+    assert_eq!(closed["exit_code"], 0, "{closed}");
+    assert!(closed.get("close_fallback").is_none(), "{closed}");
+    assert!(!f.tmux(&["has-session", "-t", "=xmsg-team-session-1-g1"]).0);
+    assert!(wait_gone(pid));
+}
+
+/// `check-config` on a written configuration: its exit and its stderr.
+fn check(config: &Path) -> (bool, String) {
+    let output = Command::new(EXECUTOR)
+        .args(["check-config", "--config"])
+        .arg(config)
+        .output()
+        .unwrap();
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn check_config_requires_the_pinned_multiplexer_and_names_unimplemented_adapters() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    // Any pinned file stands in for tmux: check-config checks presence and bytes, never runs it.
+    let stand_in = root.join("tmux-stand-in");
+    std::fs::write(&stand_in, b"stand-in").unwrap();
+    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let good = configuration(&root, pinned(stand_in.clone()), vec![]);
+    let (ok, stderr) = check(&write_config(&root, &good));
+    assert!(ok, "{stderr}");
+
+    let mut missing = good.clone();
+    missing.multiplexers[0].executable.path = root.join("no-tmux-here");
+    let (ok, stderr) = check(&write_config(&root, &missing));
+    assert!(!ok);
+    assert!(
+        stderr.contains("multiplexer tmux is unavailable"),
+        "{stderr}"
+    );
+
+    let mut changed = good.clone();
+    changed.multiplexers[0].executable.sha256 = "0".repeat(64);
+    let (ok, stderr) = check(&write_config(&root, &changed));
+    assert!(!ok);
+    assert!(stderr.contains("not the pinned sha256"), "{stderr}");
+
+    for kind in [MultiplexerKind::Zellij, MultiplexerKind::Herdr] {
+        let mut other = good.clone();
+        other.multiplexers[0].adapter = kind;
+        other.control.defaults[0].resolved.environment.backend =
+            EnvironmentBackend::Multiplexer { adapter: kind };
+        let (ok, stderr) = check(&write_config(&root, &other));
+        assert!(!ok);
+        assert!(
+            stderr.contains(&format!(
+                "multiplexer adapter {} is not implemented",
+                kind.name()
+            )),
+            "{stderr}"
+        );
+    }
+
+    let mut unnamed = good.clone();
+    unnamed.control.defaults[0].team_id = "team:one".into();
+    unnamed.control.grants[0].target = GrantTarget::Team {
+        team_id: "team:one".into(),
+    };
+    let (ok, stderr) = check(&write_config(&root, &unnamed));
+    assert!(!ok);
+    assert!(
+        stderr.contains("cannot name a multiplexer session"),
+        "{stderr}"
+    );
+
+    let mut no_terminal = good.clone();
+    no_terminal.programs[0].terminal = None;
+    let (ok, stderr) = check(&write_config(&root, &no_terminal));
+    assert!(!ok);
+    assert!(stderr.contains("has no terminal command"), "{stderr}");
+
+    let mut unconfigured = good;
+    unconfigured.multiplexers.clear();
+    let (ok, stderr) = check(&write_config(&root, &unconfigured));
+    assert!(!ok);
+    assert!(stderr.contains("which is not configured"), "{stderr}");
+}
