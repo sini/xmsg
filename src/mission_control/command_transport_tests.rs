@@ -40,7 +40,7 @@ async fn viewer_cookie_cannot_command_or_read_receipts() {
     let oidc = Oidc::new_at(now_epoch_secs()).await;
     let directory = tempfile::tempdir().unwrap();
     let (issuer, cookie) = super::tests::viewer_fixture(&oidc, &directory).await;
-    assert!(issuer.commands.available());
+    assert!(issuer.commands.enabled());
     let collector = Fixture::command_fixture(issuer.clone()).await;
     let http = Client::builder().timeout(RESPONSE_TIMEOUT).build().unwrap();
     for (method, path) in [
