@@ -100,6 +100,106 @@ async fn viewer_cookie_cannot_command_or_read_receipts() {
     assert_eq!(command_rows_for_test(&issuer), (0, 0));
 }
 
+#[tokio::test]
+async fn executor_command_hello_requires_owner_on_the_configured_path() {
+    use super::command::{tests::attested_view, Commands};
+    use super::executor_wire::ExecutorConfig;
+
+    let oidc = Oidc::new_at(now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (mut issuer, cookie) = super::tests::viewer_fixture(&oidc, &directory).await;
+    let owner = issuer
+        .authority
+        .login(
+            "owner@example.org",
+            &oidc.issuer(),
+            "configured-owner",
+            None,
+        )
+        .unwrap();
+    let native = issuer
+        .authority
+        .issue_native(&owner.record.record_id)
+        .unwrap();
+    let machine = issuer
+        .authority
+        .mint_machine(
+            &owner.record.principal,
+            "readonly",
+            vec![Scope::Fleet],
+            None,
+            5,
+        )
+        .unwrap();
+    let target = target();
+    let delegated = delegated(
+        &issuer,
+        &owner.record.principal,
+        grant("configured-holder", &[&target]),
+    );
+    Arc::get_mut(&mut issuer).unwrap().commands = Commands::configured(Some(ExecutorConfig {
+        lifecycle_socket: directory.path().join("executor.sock"),
+        node: "fixture.node".into(),
+        observe: true,
+        commands: vec!["dispatch".into()],
+        poll_ms: 5000,
+    }));
+    issuer.observe_executor(&mut attested_view());
+    assert!(issuer.commands.available_to(&native.record));
+    let collector = Fixture::command_fixture(issuer).await;
+    for (label, bearer, cookie, allowed) in [
+        ("owner", Some(native.handle.as_str()), None, true),
+        ("viewer", None, Some(cookie.as_str()), false),
+        ("machine", Some(machine.handle.as_str()), None, false),
+        ("delegated", Some(delegated.handle.as_str()), None, false),
+    ] {
+        let mut url = reqwest::Url::parse(&collector.url).unwrap();
+        url.set_scheme("ws").unwrap();
+        url.set_path("/v1/mission-control/session");
+        let mut request = url.as_str().into_client_request().unwrap();
+        request.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static(WS_PROTOCOL),
+        );
+        if let Some(bearer) = bearer {
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {bearer}")).unwrap(),
+            );
+        }
+        if let Some(cookie) = cookie {
+            request
+                .headers_mut()
+                .insert(header::COOKIE, HeaderValue::from_str(cookie).unwrap());
+            request.headers_mut().insert(
+                header::ORIGIN,
+                HeaderValue::from_static("https://collector.example"),
+            );
+        }
+        let (mut session, _) = timeout(RESPONSE_TIMEOUT, connect_async(request))
+            .await
+            .unwrap()
+            .unwrap_or_else(|error| panic!("{label} did not reach a session: {error}"));
+        let hello = ws_exchange(
+            &mut session,
+            1,
+            json!({
+                "v":1,"type":"hello","protocol":1,"capabilities":["observe","commands"]
+            }),
+        )
+        .await;
+        assert_eq!(hello["type"], "hello", "{label} did not reach hello");
+        assert_eq!(
+            hello["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("commands")),
+            allowed,
+            "{label} received the wrong executor command capability"
+        );
+    }
+}
+
 struct Carrier {
     collector: Fixture,
     http: Client,

@@ -349,29 +349,53 @@ impl Commands {
         if self.fixture.is_some() {
             return !matches!(record.class, Class::Machine | Class::Viewer);
         }
+        self.executor_view.lock().is_ok_and(|view| {
+            view.as_ref().is_some_and(|view| {
+                self.view_is_fresh(view)
+                    && view.available == ExecutorAvailability::Ok
+                    && view
+                        .commands
+                        .iter()
+                        .any(|verb| self.executor_command_allowed(record, verb, &view.node))
+            })
+        })
+    }
+
+    fn executor_command_allowed(&self, record: &Record, verb: &str, node: &str) -> bool {
         matches!(record.grants, Grants::Owner)
             && matches!(record.class, Class::Browser | Class::Native)
-            && self.executor_view.lock().is_ok_and(|view| {
-                view.as_ref()
-                    .is_some_and(|view| self.view_is_live(view) && !view.commands.is_empty())
+            && self.executor.as_ref().is_some_and(|config| {
+                config.node == node && config.commands.iter().any(|configured| configured == verb)
             })
     }
 
-    fn view_is_live(&self, view: &ExecutorView) -> bool {
-        view.available == ExecutorAvailability::Ok
-            && self.executor.as_ref().is_some_and(|config| {
-                self.now().saturating_sub(view.observed_at)
-                    <= config.poll_ms.saturating_mul(2).min(i64::MAX as u64) as i64
-            })
+    fn view_is_fresh(&self, view: &ExecutorView) -> bool {
+        self.executor.as_ref().is_some_and(|config| {
+            self.now().saturating_sub(view.observed_at)
+                <= config.poll_ms.saturating_mul(2).min(i64::MAX as u64) as i64
+        })
     }
 
     fn bind_executor(&self, request: &mut PreparedRequest) -> Result<Value, &'static str> {
         let executor = request.executor.as_mut().ok_or("denied")?;
-        let current = self.executor_view.lock().map_err(|_| "unattested")?;
+        let current = self
+            .executor_view
+            .lock()
+            .map_err(|_| "executor_unreachable")?;
         let view = current
             .as_ref()
-            .filter(|view| self.view_is_live(view))
-            .ok_or("unattested")?;
+            .filter(|view| self.view_is_fresh(view))
+            .ok_or("executor_unreachable")?;
+        match &view.available {
+            ExecutorAvailability::Ok => {}
+            ExecutorAvailability::Unreachable => return Err("executor_unreachable"),
+            ExecutorAvailability::Refused { code }
+                if super::executor_wire::is_attestation_refusal(code) =>
+            {
+                return Err("unattested");
+            }
+            ExecutorAvailability::Refused { .. } => return Err("executor_refused"),
+        }
         if view.node != executor.target.node
             || !view.commands.iter().any(|verb| verb == request.verb.name())
         {
@@ -628,15 +652,11 @@ impl Issuer {
         let record = state.command_record(record_id)?;
         let target = &request.target;
         if request.executor.is_some() {
-            return if matches!(record.grants, Grants::Owner)
-                && matches!(record.class, Class::Browser | Class::Native)
-                && self.commands.executor.as_ref().is_some_and(|config| {
-                    target.node == config.node
-                        && config
-                            .commands
-                            .iter()
-                            .any(|verb| verb == request.verb.name())
-                }) {
+            return if self.commands.executor_command_allowed(
+                &record,
+                request.verb.name(),
+                &target.node,
+            ) {
                 Ok(record)
             } else {
                 Err(Refusal::NOT_FOUND)
@@ -695,12 +715,15 @@ impl Issuer {
             Err(refusal) if *refusal == Refusal::UNAVAILABLE => "unavailable",
             Err(_) => "denied",
         };
+        let executor_id = target
+            .filter(|request| request.executor.is_some())
+            .map(|request| executor_request_id(&record.principal, &request.request_id));
         state.conn.execute(
-            "INSERT INTO audit(at, action, principal, record_id, actor, on_behalf_of, node, endpoint, verb, request_id, outcome)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO audit(at, action, principal, record_id, actor, on_behalf_of, node, endpoint, verb, request_id, outcome, executor_request_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             rusqlite::params![self.commands.now() / 1_000, action, record.principal, record.record_id,
                 actor, owner, target.map(|r| r.target.node.as_str()), target.map(|r| r.target.endpoint.as_str()),
-                target.map(|r| r.verb.name()), id, outcome],
+                target.map(|r| r.verb.name()), id, outcome, executor_id],
         ).map_err(store_error)?;
         result
     }
@@ -775,6 +798,9 @@ impl Issuer {
                             at,
                             Some(request.clone()),
                         );
+                    }
+                    Err("executor_unreachable" | "executor_refused") => {
+                        return Err(Refusal::UNAVAILABLE)
                     }
                     Err(_) => return Err(Refusal::NOT_FOUND),
                 };
@@ -1441,7 +1467,7 @@ impl Issuer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::enroll_oidc::signed_fixture::Fixture;
     use std::sync::atomic::Ordering;
@@ -1528,7 +1554,7 @@ mod tests {
         request
     }
 
-    fn attested_view() -> ExecutorView {
+    pub(crate) fn attested_view() -> ExecutorView {
         serde_json::from_value(json!({
             "node":"fixture.node","delivery":"delayed","observed_at":now_ms(),
             "available":{"state":"ok"},"truncated":false,"sessions":[],
@@ -1578,6 +1604,70 @@ mod tests {
         assert_eq!(denied.body["outcome"], "refused");
         assert_eq!(denied.body["code"], "target_changed");
         assert!(denied.body.get("executor").is_none());
+    }
+
+    #[tokio::test]
+    async fn lifecycle_failed_launch_and_stale_prepare_do_not_submit() {
+        use std::os::unix::fs::PermissionsExt;
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut issuer, _) = super::super::tests::transport_fixture(&oidc, &dir).await;
+        let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let socket = dir.path().join("executor.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        Arc::get_mut(&mut issuer).unwrap().commands = Commands::configured(Some(ExecutorConfig {
+            lifecycle_socket: socket,
+            node: "fixture.node".into(),
+            observe: true,
+            commands: vec!["dispatch".into(), "stop".into()],
+            poll_ms: 5000,
+        }));
+        let mut view = attested_view();
+        view.sessions.push(serde_json::from_value(json!({
+            "session_id":"failed","generation":1,"team_id":"team-a","harness":"codex",
+            "repo_identity":"approved-repo","base_revision":"a".repeat(40),"state":"unknown",
+            "attention":{"state":"unknown","stop_reason":null,"not_supported":[],"refused_permissions":0},
+            "ready":false,"address":null,"observed_at":now_ms(),"pre_launch_failure":"invalid_configuration"
+        })).unwrap());
+        issuer.observe_executor(&mut view);
+        let stop = json!({
+            "v":1,"type":"prepare","verb":"stop","request_id":format!("{:032x}",2),"requested_at":now_ms(),
+            "target":{"node":"fixture.node","selector":{"kind":"execution","session_id":"failed","generation":1}},
+            "params":{}
+        });
+        let CommandRequest::Prepare { request: stop, .. } = super::super::command_wire::decode(
+            &serde_json::to_vec(&stop).unwrap(),
+            16,
+            4096,
+            super::super::command_wire::Carrier::Http,
+        )
+        .unwrap() else {
+            panic!("expected stop")
+        };
+        assert_eq!(
+            prepare(&issuer, &native.record, "http", stop).err(),
+            Some(Refusal::NOT_FOUND),
+            "server prepared Stop for a pre-launch failure"
+        );
+
+        view.observed_at = now_ms() - 50_000;
+        issuer.observe_executor(&mut view);
+        let dispatch = executor_dispatch(1, now_ms());
+        assert_eq!(
+            prepare(&issuer, &native.record, "http", dispatch.clone()).err(),
+            Some(Refusal::UNAVAILABLE)
+        );
+        assert_eq!(super::super::tests::command_rows_for_test(&issuer), (0, 0));
+        view.observed_at = now_ms();
+        issuer.observe_executor(&mut view);
+        let retry = prepare(&issuer, &native.record, "http", dispatch).unwrap();
+        assert_eq!(retry.body["type"], "prepared");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1731,6 +1821,11 @@ mod tests {
                 .unwrap();
             assert_eq!(receipt.body["outcome"], outcome);
             assert_eq!(receipt.body["executor"]["request_id"], *id);
+            let audit_id: String = issuer.authority.locked().unwrap().conn.query_row(
+                "SELECT executor_request_id FROM audit WHERE action='command_commit' ORDER BY sequence DESC LIMIT 1",
+                [], |row| row.get(0)
+            ).unwrap();
+            assert_eq!(id.as_str(), Some(audit_id.as_str()));
             if expected_verb == "stop" {
                 assert_eq!(receipt.body["code"], "target_changed");
             } else {

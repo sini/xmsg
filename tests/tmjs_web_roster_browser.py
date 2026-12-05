@@ -949,6 +949,18 @@ def main():
                     )
                     page.wait_for_selector("text=Executor refused: peer_uid", timeout=5000)
                     assert page.locator("[data-executor-sessions='laptop-a']").count() == 0
+                    ws_send_text(
+                        state.ws_conns[-1],
+                        json.dumps({
+                            "v": 1, "type": "event", "sub": "n2", "seq": 3, "cursor": "ex_c4", "at": 1795000007000,
+                            "delta": {
+                                "kind": "executor_changed", "node": "laptop-a", "delivery": "delayed",
+                                "observed_at": 1795000007000, "available": {"state": "refused", "code": "malformed_frame"},
+                                "truncated": False, "sessions": [], "templates": [],
+                            },
+                        }),
+                    )
+                    page.wait_for_selector("text=Executor not in owner-trust or bridge mode.", timeout=5000)
                     ctx.close()
                     # LC-11 command gesture. The ungranted context above exposed only the table.
                     state.grant_commands = True

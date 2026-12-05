@@ -225,6 +225,8 @@ pub(crate) struct Audit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub executor_request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_scope: Option<Vec<Scope>>,
@@ -566,6 +568,7 @@ impl Authority {
                 "endpoint",
                 "verb",
                 "request_id",
+                "executor_request_id",
                 "outcome",
                 "read_scope",
             ] {
@@ -1066,7 +1069,7 @@ impl Authority {
         audit(&tx, now(), "audit_list", None, None)?;
         let rows = {
             let mut stmt = tx.prepare(
-                "SELECT at, action, principal, record_id, actor, on_behalf_of, via, node, endpoint, verb, request_id, outcome, read_scope FROM audit ORDER BY sequence DESC LIMIT 1000",
+                "SELECT at, action, principal, record_id, actor, on_behalf_of, via, node, endpoint, verb, request_id, outcome, read_scope, executor_request_id FROM audit ORDER BY sequence DESC LIMIT 1000",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok(Audit {
@@ -1081,6 +1084,7 @@ impl Authority {
                     endpoint: row.get(8)?,
                     verb: row.get(9)?,
                     request_id: row.get(10)?,
+                    executor_request_id: row.get(13)?,
                     outcome: row.get(11)?,
                     read_scope: row
                         .get::<_, Option<String>>(12)?

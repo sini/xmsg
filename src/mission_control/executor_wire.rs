@@ -765,13 +765,17 @@ fn refused(code: &'static str, executor_code: Option<String>) -> ExecutorOutcome
     }
 }
 
+pub(super) fn is_attestation_refusal(code: &str) -> bool {
+    matches!(
+        code,
+        "attestation_unavailable" | "attestation_binding" | "peer_uid" | "unattested"
+    ) || code.starts_with("caller_")
+}
+
 fn executor_refusal(code: String, durable_denial: bool) -> ExecutorOutcome {
     match code.as_str() {
         "stale_generation" => refused("target_changed", None),
-        "attestation_unavailable" | "attestation_binding" | "peer_uid" => {
-            refused("unattested", None)
-        }
-        code if code.starts_with("caller_") => refused("unattested", None),
+        code if is_attestation_refusal(code) => refused("unattested", None),
         "grant_denied"
         | "request_conflict"
         | "profile_denied"
@@ -1018,7 +1022,18 @@ mod tests {
             let (mut s2, _) = listener.accept().unwrap();
             let mut req2 = String::new();
             BufReader::new(&mut s2).read_line(&mut req2).unwrap();
-            write_poll_reply(&mut s2, &req2, reply);
+            write_poll_reply(&mut s2, &req2, reply.clone());
+            // A valid denial is an Ok wire reply with a denied receipt and no list.
+            let (mut denied, _) = listener.accept().unwrap();
+            let mut req_denied = String::new();
+            BufReader::new(&mut denied)
+                .read_line(&mut req_denied)
+                .unwrap();
+            let mut reply_denied = reply.clone();
+            reply_denied["receipt"]["authorization"] =
+                serde_json::json!({"state":"denied","code":"grant_denied"});
+            reply_denied["list"] = serde_json::Value::Null;
+            write_poll_reply(&mut denied, &req_denied, reply_denied);
             // 3. Refused Error reply (must clear cached rows)
             let (mut s3, _) = listener.accept().unwrap();
             let mut req3 = String::new();
@@ -1039,6 +1054,15 @@ mod tests {
         assert_eq!(v2.sessions.len(), 1);
 
         // Refused clears cached sessions and templates.
+        let denied = poller.poll_once(1750);
+        assert_eq!(
+            denied.available,
+            ExecutorAvailability::Refused {
+                code: "grant_denied".into()
+            },
+            "denied list receipt did not surface its refusal"
+        );
+        assert!(denied.sessions.is_empty() && denied.templates.is_empty());
         let v3 = poller.poll_once(2000);
         assert_eq!(
             v3.available,
