@@ -228,6 +228,64 @@ async fn vr4_scope_shrink_and_revoke_invalidate_registered_viewers() {
 }
 
 #[test]
+fn vr4_owner_binding_preserves_viewer_generation_high_water_mark_across_restart() {
+    let (directory, mut config, _) = fixture();
+    let authority = Authority::open(directory.path(), config.clone()).unwrap();
+    let request = claims(VIEWER, &[]);
+    let stored_generation = |authority: &Authority| -> i64 {
+        authority
+            .locked()
+            .unwrap()
+            .conn
+            .query_row("SELECT generation FROM metadata WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    let mut viewer_generations = Vec::new();
+    for node in ["here", "there"] {
+        login(&authority, &request).unwrap();
+        config.viewer_policy.viewer_allowlist[0].scope = vec![Scope::Node { node: node.into() }];
+        authority
+            .apply_viewer_policy(config.viewer_policy.clone())
+            .unwrap();
+        viewer_generations.push(stored_generation(&authority));
+    }
+    assert!(viewer_generations[1] > viewer_generations[0]);
+    let previous_record_max = authority
+        .list()
+        .unwrap()
+        .iter()
+        .map(|record| record.policy_generation)
+        .max()
+        .unwrap();
+    assert_eq!(previous_record_max, viewer_generations[1]);
+
+    let owner = authority
+        .login(OWNER, ISSUER, "owner-subject", None)
+        .unwrap();
+    let owner_generation = stored_generation(&authority);
+    assert!(
+        owner_generation > previous_record_max,
+        "owner bind rolled the stored generation back: {owner_generation} <= {previous_record_max}"
+    );
+    assert_eq!(owner.record.policy_generation, owner_generation);
+    drop(authority);
+
+    let authority = Authority::open(directory.path(), config.clone()).unwrap();
+    assert_eq!(stored_generation(&authority), owner_generation);
+    config.viewer_policy.viewer_allowlist.clear();
+    authority.apply_viewer_policy(config.viewer_policy).unwrap();
+    let next_generation = stored_generation(&authority);
+    assert!(next_generation > owner_generation);
+    assert!(authority
+        .list()
+        .unwrap()
+        .iter()
+        .all(|record| next_generation > record.policy_generation));
+}
+
+#[test]
 fn vr5_viewer_login_and_subscription_audits_are_scoped_and_coalesce() {
     let (directory, config, _) = fixture();
     let authority = Authority::open(directory.path(), config).unwrap();
