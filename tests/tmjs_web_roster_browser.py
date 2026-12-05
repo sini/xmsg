@@ -1282,12 +1282,13 @@ def main():
                     expect(req_row).to_have_count(0, timeout=5000)
                     ctx.close()
 
-                    # Viewer never sees executor approvals in Requests.
+                    # Viewer never sees executor approvals in Requests or the Channel tab (OQ-2).
                     state.scenario = "requests_viewer"
                     ctx = browser.new_context()
                     page = ctx.new_page()
                     page.goto(f"{origin}/", wait_until="domcontentloaded")
                     page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
+                    assert page.locator("button[data-mc-view='channel']").count() == 0
                     page.locator("button[data-mc-view='requests']").click()
                     page.wait_for_selector(".mc-requests", timeout=5000)
                     assert page.locator("[data-executor-request]").count() == 0
@@ -1355,7 +1356,56 @@ def main():
                     state.live_rows = []
                     state.grant_live_view = False
 
-                    print("WR-1..WR-8a + LC-11 + U2 + NV browser gate PASS")
+                    # X4: Owner Channel tab merges both ends by message_id, groups by thread_id,
+                    # marks cross-node gap, and filters by agent/node.
+                    state.scenario = "auth_ssr_fixture"
+                    ctx = browser.new_context()
+                    page = ctx.new_page()
+                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
+                    page.locator("button[data-mc-view='channel']").click()
+                    page.wait_for_selector("[data-mc-channel='true']", timeout=5000)
+                    expect(page.locator("[data-channel-notice='cross-node']")).to_contain_text("Cross-node participants are shown when your grant covers their node; otherwise they appear as 'other node'.")
+                    ws = state.ws_conns[-1]
+                    for seq, node, kind, msg_id, frm, to, thread in [
+                        (10, "laptop-a", "message_recorded", "msg-x4-1", "a@laptop-a", "c@desktop-b", "t-alpha"),
+                        (11, "desktop-b", "arrival", "msg-x4-1", "a@laptop-a", "c@desktop-b", "t-alpha"),
+                        (12, "laptop-a", "message_recorded", "msg-x4-2", "b@laptop-a", "a@laptop-a", "t-alpha"),
+                    ]:
+                        ws_send_text(ws, json.dumps({
+                            "v": 1, "type": "event", "sub": "fleet", "seq": seq,
+                            "cursor": f"c-x4-{seq}", "at": 1795000010000 + seq * 1000,
+                            "delta": {
+                                "kind": "exchange", "node": node,
+                                "event": {
+                                    "sequence": seq, "source_at": 1795000010000 + seq * 1000,
+                                    "observed_at": 1795000010000 + seq * 1000,
+                                    "persisted_at": 1795000010000 + seq * 1000,
+                                    "kind": kind, "from": frm, "to": to,
+                                    "message_id": msg_id, "thread_id": thread,
+                                    "outcome": "delivered", "available": "not_recorded",
+                                },
+                            },
+                        }))
+                    ws_send_text(ws, json.dumps({
+                        "v": 1, "type": "event", "sub": "fleet", "seq": 13,
+                        "cursor": "c-x4-13", "at": 1795000023000,
+                        "delta": {
+                            "kind": "source_gap", "node": "laptop-a",
+                            "gap": {"reason": "sequence_gap", "unknown_loss": True},
+                        },
+                    }))
+                    expect(page.locator("[data-channel-message='msg-x4-1']")).to_have_count(1, timeout=5000)
+                    expect(page.locator("[data-channel-message='msg-x4-1']")).to_contain_text("laptop-a:message_recorded")
+                    expect(page.locator("[data-channel-message='msg-x4-1']")).to_contain_text("desktop-b:arrival")
+                    expect(page.locator("[data-channel-thread='t-alpha'] [data-channel-message]")).to_have_count(2, timeout=5000)
+                    expect(page.locator("[data-channel-gap='laptop-a']")).to_contain_text("traffic not reported from laptop-a (sequence_gap)")
+                    page.locator("[data-channel-filter='agent']").fill("b@laptop-a")
+                    expect(page.locator("[data-channel-message]")).to_have_count(1, timeout=5000)
+                    expect(page.locator("[data-channel-message='msg-x4-2']")).to_have_count(1, timeout=5000)
+                    ctx.close()
+
+                    print("WR-1..WR-8a + LC-11 + U2 + NV + X4 browser gate PASS")
                 finally:
                     browser.close()
         except Exception:

@@ -4,6 +4,7 @@ import {
   type LiveState,
   activityGlyph,
   formatAgeMs,
+  MAX_CHANNEL_ROWS,
   plainReason,
   RosterStore,
   sortEndpoints,
@@ -11,6 +12,7 @@ import {
 import { buildTree } from "./tree.ts";
 import { sessionPanel } from "./session-panel.ts";
 import type { TreeSelection } from "./session-panel.ts";
+import type { ChannelMessageRow, ChannelRow } from "./projection.ts";
 import type { EndpointEntry, ExecutorSessionRow, ExecutorView, NodeView } from "./protocol.ts";
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -41,7 +43,7 @@ export interface RenderCallbacks {
   onPrepare: (command: ExecutorCommand) => void;
   onCommit: () => void;
   onDismissCommand: () => void;
-  onSelectView: (view: "roster" | "requests") => void;
+  onSelectView: (view: "roster" | "channel" | "requests") => void;
   onStopLive: () => void;
   onWatchLive: (nodeName: string, sessionId: string, generation: number) => void;
 }
@@ -51,11 +53,15 @@ export class RosterRenderer {
   private readonly ssrRoot: HTMLElement | null;
   private readonly liveRegion: HTMLElement;
   private readonly viewer: boolean;
-  private view: "roster" | "requests" = "roster";
+  private view: "roster" | "channel" | "requests" = "roster";
   private treeFocus: string | null = null;
   private typeahead = "";
   private typedAt = 0;
   private announceTimer: number | null = null;
+  private channelFilterAgent = "";
+  private channelFilterNode = "";
+  private channelFilterThread = "";
+  private channelGroupByThread = true;
 
   constructor(liveRoot: HTMLElement, ssrRoot: HTMLElement | null) {
     this.liveRoot = liveRoot;
@@ -143,6 +149,8 @@ export class RosterRenderer {
       const main = el("div", "mc-tree-main");
       if (this.view === "requests") {
         main.appendChild(this.renderRequests(store, serverNow, cb));
+      } else if (this.view === "channel" && !this.viewer) {
+        main.appendChild(this.renderChannel(store, cb));
       } else if (allNodes.length === 0) {
         main.appendChild(el("p", "mc-empty", "No nodes configured in scope."));
       } else {
@@ -171,6 +179,7 @@ export class RosterRenderer {
     const focusedView = insideRoster ? focused.getAttribute("data-mc-view") : null;
     const focusedTree = insideRoster ? focused.dataset.treeKey : undefined;
     const field = insideRoster ? focused.dataset.executorField : undefined;
+    const channelFilter = insideRoster ? focused.dataset.channelFilter : undefined;
     this.liveRoot.replaceChildren(frag);
     if (focusedView) {
       const restored = Array.from(this.liveRoot.querySelectorAll<HTMLElement>("[data-mc-view]"))
@@ -186,6 +195,15 @@ export class RosterRenderer {
       restored?.focus({ preventScroll: true });
       if ((focused instanceof HTMLTextAreaElement || focused instanceof HTMLInputElement) &&
           (restored instanceof HTMLTextAreaElement || restored instanceof HTMLInputElement) &&
+          focused.selectionStart !== null && focused.selectionEnd !== null) {
+        restored.setSelectionRange(focused.selectionStart, focused.selectionEnd);
+      }
+    }
+    if (channelFilter) {
+      const restored = Array.from(this.liveRoot.querySelectorAll<HTMLElement>("[data-channel-filter]"))
+        .find((candidate) => candidate.dataset.channelFilter === channelFilter);
+      restored?.focus({ preventScroll: true });
+      if (focused instanceof HTMLInputElement && restored instanceof HTMLInputElement &&
           focused.selectionStart !== null && focused.selectionEnd !== null) {
         restored.setSelectionRange(focused.selectionStart, focused.selectionEnd);
       }
@@ -313,7 +331,10 @@ export class RosterRenderer {
   private renderViewPicker(store: RosterStore, cb: RenderCallbacks): HTMLElement {
     const nav = el("nav", "mc-shell-actions mc-views");
     nav.setAttribute("aria-label", "Mission Control views");
-    for (const [view, label] of [["roster", "Table"], ["requests", "Requests"]] as const) {
+    const views: readonly (readonly ["roster" | "channel" | "requests", string])[] = this.viewer
+      ? [["roster", "Table"], ["requests", "Requests"]]
+      : [["roster", "Table"], ["channel", "Channel"], ["requests", "Requests"]];
+    for (const [view, label] of views) {
       const button = el("button", "mc-btn", label);
       button.type = "button";
       button.setAttribute("data-mc-view", view);
@@ -326,6 +347,256 @@ export class RosterRenderer {
       nav.appendChild(button);
     }
     return nav;
+  }
+
+  private endpointLabelFor(store: RosterStore, id?: string): string {
+    if (!id) return "—";
+    for (const nv of store.nodes.values()) {
+      for (const ep of nv.endpoints) {
+        if (ep.descriptor.id === id && ep.descriptor.label) {
+          return `${ep.descriptor.label} (${id})`;
+        }
+      }
+    }
+    return id;
+  }
+
+  private nodeForEndpoint(store: RosterStore, id?: string): string | null {
+    if (!id) return null;
+    const at = id.lastIndexOf("@");
+    if (at >= 0) {
+      const origin = id.slice(at + 1);
+      if (store.nodes.has(origin)) return origin;
+    }
+    return null;
+  }
+
+  private formatChannelTime(ms: number): string {
+    if (!Number.isFinite(ms) || ms <= 0) return "--:--:--";
+    return new Date(ms).toISOString().slice(11, 19);
+  }
+
+  private renderChannelMessageItem(store: RosterStore, row: ChannelMessageRow, cb: RenderCallbacks): HTMLLIElement {
+    const li = el("li", "mc-channel-row");
+    li.setAttribute("data-channel-message", row.message_id ?? row.key);
+    li.appendChild(el("span", "mc-channel-time", this.formatChannelTime(row.first_at)));
+
+    const fromNode = this.nodeForEndpoint(store, row.from);
+    if (fromNode) {
+      const btn = el("button", "mc-btn mc-btn-small", this.endpointLabelFor(store, row.from));
+      btn.type = "button";
+      btn.addEventListener("click", () => cb.onSelectNode(fromNode));
+      li.appendChild(btn);
+    } else {
+      li.appendChild(el("span", undefined, this.endpointLabelFor(store, row.from)));
+    }
+    li.appendChild(el("span", "mc-muted", "→"));
+    const toNode = this.nodeForEndpoint(store, row.to);
+    if (toNode) {
+      const btn = el("button", "mc-btn mc-btn-small", this.endpointLabelFor(store, row.to));
+      btn.type = "button";
+      btn.addEventListener("click", () => cb.onSelectNode(toNode));
+      li.appendChild(btn);
+    } else {
+      li.appendChild(el("span", undefined, this.endpointLabelFor(store, row.to)));
+    }
+
+    const stageSummary = row.stages
+      .map((s) => (s.outcome ? `${s.node}:${s.kind}(${s.outcome})` : `${s.node}:${s.kind}`))
+      .join(" → ");
+    li.appendChild(el("span", "mc-channel-tag", stageSummary));
+    if (row.reply_id !== undefined) {
+      li.appendChild(el("span", "mc-muted", `reply#${row.reply_id}`));
+    }
+    if (row.thread_id) {
+      const threadBtn = el("button", "mc-btn mc-btn-small", `#${row.thread_id}`);
+      threadBtn.type = "button";
+      threadBtn.addEventListener("click", () => {
+        this.channelFilterThread = row.thread_id ?? "";
+        this.render(store, Date.now(), cb);
+      });
+      li.appendChild(threadBtn);
+    }
+    const bodyText = row.available === "retained" ? "body: retained at node" : `body: ${row.available}`;
+    li.appendChild(el("span", "mc-muted", bodyText));
+    return li;
+  }
+
+  private renderChannel(store: RosterStore, cb: RenderCallbacks): HTMLElement {
+    const panel = el("section", "mc-node");
+    panel.setAttribute("data-mc-channel", "true");
+    panel.appendChild(el("h2", "mc-node-name", "Channel"));
+    const notice = el(
+      "p",
+      "mc-muted",
+      "Live fleet exchanges (no message bodies). Cross-node participants are shown when your grant covers their node; otherwise they appear as 'other node'.",
+    );
+    notice.setAttribute("data-channel-notice", "cross-node");
+    panel.appendChild(notice);
+    if (store.channelTruncated) {
+      const trunc = el("span", "mc-warn", `showing the last ${MAX_CHANNEL_ROWS}`);
+      trunc.setAttribute("data-channel-truncated", "true");
+      panel.appendChild(trunc);
+    }
+
+    // Filter controls
+    const filters = el("div", "mc-channel-filters");
+    const agentInput = el("input");
+    agentInput.type = "search";
+    agentInput.placeholder = "Filter agent...";
+    agentInput.value = this.channelFilterAgent;
+    agentInput.setAttribute("aria-label", "Filter channel by agent");
+    agentInput.dataset.channelFilter = "agent";
+    agentInput.addEventListener("input", () => {
+      this.channelFilterAgent = agentInput.value;
+      this.render(store, Date.now(), cb);
+    });
+    filters.appendChild(agentInput);
+
+    const nodeSelect = el("select");
+    nodeSelect.setAttribute("aria-label", "Filter channel by node");
+    nodeSelect.dataset.channelFilter = "node";
+    const allOpt = el("option", undefined, "All nodes");
+    allOpt.value = "";
+    nodeSelect.appendChild(allOpt);
+    const knownNodes = new Set<string>(store.nodeOrder);
+    for (const r of store.channelRows) {
+      if (r.rowKind === "gap") knownNodes.add(r.node);
+      else for (const s of r.stages) knownNodes.add(s.node);
+    }
+    for (const n of [...knownNodes].sort()) {
+      const opt = el("option", undefined, n);
+      opt.value = n;
+      if (n === this.channelFilterNode) opt.selected = true;
+      nodeSelect.appendChild(opt);
+    }
+    nodeSelect.value = this.channelFilterNode;
+    nodeSelect.addEventListener("change", () => {
+      this.channelFilterNode = nodeSelect.value;
+      this.render(store, Date.now(), cb);
+    });
+    filters.appendChild(nodeSelect);
+
+    const threadInput = el("input");
+    threadInput.type = "search";
+    threadInput.placeholder = "Filter thread...";
+    threadInput.value = this.channelFilterThread;
+    threadInput.setAttribute("aria-label", "Filter channel by thread");
+    threadInput.dataset.channelFilter = "thread";
+    threadInput.addEventListener("input", () => {
+      this.channelFilterThread = threadInput.value;
+      this.render(store, Date.now(), cb);
+    });
+    filters.appendChild(threadInput);
+
+    const groupLabel = el("label");
+    const groupBox = el("input");
+    groupBox.type = "checkbox";
+    groupBox.checked = this.channelGroupByThread;
+    groupBox.dataset.channelFilter = "group-threads";
+    groupBox.addEventListener("change", () => {
+      this.channelGroupByThread = groupBox.checked;
+      this.render(store, Date.now(), cb);
+    });
+    groupLabel.appendChild(groupBox);
+    groupLabel.appendChild(document.createTextNode(" Group by thread"));
+    filters.appendChild(groupLabel);
+
+    if (this.channelFilterAgent || this.channelFilterNode || this.channelFilterThread) {
+      const clearBtn = el("button", "mc-btn mc-btn-small", "Clear filters");
+      clearBtn.type = "button";
+      clearBtn.addEventListener("click", () => {
+        this.channelFilterAgent = "";
+        this.channelFilterNode = "";
+        this.channelFilterThread = "";
+        this.render(store, Date.now(), cb);
+      });
+      filters.appendChild(clearBtn);
+    }
+    panel.appendChild(filters);
+
+    const agentQ = this.channelFilterAgent.trim().toLowerCase();
+    const threadQ = this.channelFilterThread.trim().toLowerCase();
+    const filtered: ChannelRow[] = store.channelRows.filter((row) => {
+      if (row.rowKind === "gap") {
+        if (agentQ || threadQ) return false;
+        if (this.channelFilterNode && row.node !== this.channelFilterNode) return false;
+        return true;
+      }
+      if (this.channelFilterNode && !row.stages.some((s) => s.node === this.channelFilterNode)) {
+        return false;
+      }
+      if (agentQ) {
+        const fromStr = this.endpointLabelFor(store, row.from).toLowerCase();
+        const toStr = this.endpointLabelFor(store, row.to).toLowerCase();
+        if (!fromStr.includes(agentQ) && !toStr.includes(agentQ)) return false;
+      }
+      if (threadQ && !(row.thread_id ?? "").toLowerCase().includes(threadQ)) {
+        return false;
+      }
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      panel.appendChild(el("p", "mc-empty", "No channel traffic recorded yet."));
+      return panel;
+    }
+
+    if (this.channelGroupByThread) {
+      const threadBuckets = new Map<string, ChannelMessageRow[]>();
+      const timeline: ({ kind: "thread"; threadId: string } | { kind: "row"; row: ChannelRow })[] = [];
+      for (const row of filtered) {
+        if (row.rowKind === "message" && row.thread_id) {
+          let bucket = threadBuckets.get(row.thread_id);
+          if (!bucket) {
+            bucket = [];
+            threadBuckets.set(row.thread_id, bucket);
+            timeline.push({ kind: "thread", threadId: row.thread_id });
+          }
+          bucket.push(row);
+        } else {
+          timeline.push({ kind: "row", row });
+        }
+      }
+      const container = el("div");
+      for (const item of timeline) {
+        if (item.kind === "thread") {
+          const box = el("div", "mc-channel-thread");
+          box.setAttribute("data-channel-thread", item.threadId);
+          const msgs = threadBuckets.get(item.threadId) ?? [];
+          box.appendChild(el("div", "mc-channel-thread-head", `#${item.threadId} (${msgs.length})`));
+          const ul = el("ul", "mc-channel-list");
+          for (const m of msgs) ul.appendChild(this.renderChannelMessageItem(store, m, cb));
+          box.appendChild(ul);
+          container.appendChild(box);
+        } else {
+          const ul = el("ul", "mc-channel-list");
+          if (item.row.rowKind === "gap") {
+            const li = el("li", "mc-channel-gap", `${this.formatChannelTime(item.row.at)}  traffic not reported from ${item.row.node} (${item.row.reason})`);
+            li.setAttribute("data-channel-gap", item.row.node);
+            ul.appendChild(li);
+          } else {
+            ul.appendChild(this.renderChannelMessageItem(store, item.row, cb));
+          }
+          container.appendChild(ul);
+        }
+      }
+      panel.appendChild(container);
+      return panel;
+    }
+
+    const ul = el("ul", "mc-channel-list");
+    for (const row of filtered) {
+      if (row.rowKind === "gap") {
+        const li = el("li", "mc-channel-gap", `${this.formatChannelTime(row.at)}  traffic not reported from ${row.node} (${row.reason})`);
+        li.setAttribute("data-channel-gap", row.node);
+        ul.appendChild(li);
+      } else {
+        ul.appendChild(this.renderChannelMessageItem(store, row, cb));
+      }
+    }
+    panel.appendChild(ul);
+    return panel;
   }
 
   private renderRequests(store: RosterStore, serverNowMs: number, cb: RenderCallbacks): HTMLElement {

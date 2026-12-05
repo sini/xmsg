@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { CLIENT_DEFAULTS, RosterStore, shouldResetBackoff } from "../web/mc-roster/src/projection.ts";
+import { CLIENT_DEFAULTS, MAX_CHANNEL_ROWS, RosterStore, shouldResetBackoff } from "../web/mc-roster/src/projection.ts";
 import { DecodeError, decodeServerMessage, parseStrictJson } from "../web/mc-roster/src/protocol.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -31,7 +31,9 @@ test("WR-2 static banned-sink check on web/mc-roster/src", () => {
     /\bparseHTMLUnsafe\b/,
     /\bDOMParser\b/,
     /\bsetAttribute\s*\(\s*["'](?:href|src)["']\s*,\s*(?=\S)(?!["'])/,
+    /\bsetAttribute\s*\(\s*["']style["']/,
     /\.(?:href|src)\s*=\s*(?=\S)(?!["'])/,
+    /\.style\./,
   ];
   for (const f of fs.readdirSync(srcDir)) {
     if (!f.endsWith(".ts")) continue;
@@ -745,6 +747,135 @@ test("export vocabulary: a collector-shaped snapshot with every export enum valu
       `${field}=${bad[0]} must be refused`,
     );
   }
+});
+
+test("X4 / G-3: channel merges fleet exchanges by message_id, keeps source_gap, dedups replay, caps at MAX_CHANNEL_ROWS", () => {
+  const store = new RosterStore();
+  store.allocSub("fleet");
+  const fleetSnap = JSON.stringify({
+    v: 1,
+    type: "snapshot",
+    sub: "fleet",
+    part: 0,
+    final: true,
+    stream_epoch: "e-x4",
+    cursor: "c-x4-0",
+    server_at: 1795000000000,
+    truncated: false,
+    nodes: [
+      {
+        node: "n1",
+        status: "healthy",
+        delivery: "live",
+        history_hidden: false,
+        endpoints: [],
+        endpoints_truncated: false,
+        exchanges: [],
+        source_gaps: [],
+      },
+      {
+        node: "n2",
+        status: "healthy",
+        delivery: "live",
+        history_hidden: false,
+        endpoints: [],
+        endpoints_truncated: false,
+        exchanges: [],
+        source_gaps: [],
+      },
+    ],
+  });
+  store.applyMessage(decodeServerMessage(fleetSnap), Buffer.byteLength(fleetSnap), 1000);
+
+  const sendEx = (seq, node, kind, messageId, from, to, threadId, replayed = false) => {
+    const raw = JSON.stringify({
+      v: 1,
+      type: "event",
+      sub: "fleet",
+      seq,
+      cursor: `c-${seq}`,
+      at: 1795000000000 + seq * 1000,
+      replayed,
+      delta: {
+        kind: "exchange",
+        node,
+        event: {
+          sequence: seq,
+          source_at: 1795000000000 + seq * 1000,
+          observed_at: 1795000000000 + seq * 1000,
+          persisted_at: 1795000000000 + seq * 1000,
+          kind,
+          from,
+          to,
+          message_id: messageId,
+          thread_id: threadId,
+          outcome: "delivered",
+          available: "not_recorded",
+        },
+      },
+    });
+    store.applyMessage(decodeServerMessage(raw), Buffer.byteLength(raw), 1000 + seq * 1000);
+  };
+
+  // G-3: two fleet-sub exchange deltas for one message_id -> one channel row with two stages.
+  sendEx(1, "n1", "message_recorded", "msg-1", "a@n1", "c@n2", "t-1");
+  sendEx(2, "n2", "arrival", "msg-1", "a@n1", "c@n2", "t-1");
+  assert.equal(store.channelRows.length, 1);
+  assert.equal(store.channelRows[0].rowKind, "message");
+  assert.equal(store.channelRows[0].stages.length, 2);
+  assert.deepEqual(
+    store.channelRows[0].stages.map((s) => `${s.node}:${s.kind}`),
+    ["n1:message_recorded", "n2:arrival"],
+  );
+
+  // Replay of same (node, sequence, kind) does not duplicate stages.
+  sendEx(2, "n2", "arrival", "msg-1", "a@n1", "c@n2", "t-1", true);
+  assert.equal(store.channelRows.length, 1);
+  assert.equal(store.channelRows[0].stages.length, 2);
+
+  // Third exchange with a new message_id -> two message rows.
+  sendEx(3, "n1", "message_recorded", "msg-2", "a@n1", "b@n1", "t-1");
+  assert.equal(store.channelRows.length, 2);
+
+  // source_gap -> one gap row.
+  const gapRaw = JSON.stringify({
+    v: 1,
+    type: "event",
+    sub: "fleet",
+    seq: 4,
+    cursor: "c-4",
+    at: 1795000004000,
+    delta: {
+      kind: "source_gap",
+      node: "n1",
+      gap: { reason: "sequence_gap", unknown_loss: true },
+    },
+  });
+  store.applyMessage(decodeServerMessage(gapRaw), Buffer.byteLength(gapRaw), 5000);
+  assert.equal(store.channelRows.length, 3);
+  assert.equal(store.channelRows[2].rowKind, "gap");
+  assert.equal(store.channelRows[2].node, "n1");
+  assert.equal(store.channelRows[2].reason, "sequence_gap");
+
+  // Ring cap at MAX_CHANNEL_ROWS (2000).
+  for (let i = 0; i < MAX_CHANNEL_ROWS; i++) {
+    sendEx(10 + i, "n1", "message_recorded", `cap-${i}`, "a@n1", "b@n1", "t-cap");
+  }
+  assert.equal(store.channelRows.length, MAX_CHANNEL_ROWS);
+  assert.equal(store.channelTruncated, true);
+
+  // gap { reset: true } on fleet clears channel rows.
+  const resetRaw = JSON.stringify({
+    v: 1,
+    type: "gap",
+    sub: "fleet",
+    reason: "scope_changed",
+    unknown_loss: true,
+    reset: true,
+  });
+  store.applyMessage(decodeServerMessage(resetRaw), Buffer.byteLength(resetRaw), 9000);
+  assert.equal(store.channelRows.length, 0);
+  assert.equal(store.channelTruncated, false);
 });
 
 test("X1 groups fleet endpoints and projects attention", async () => {

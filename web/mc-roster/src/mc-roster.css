@@ -269,7 +269,6 @@ h1, h2, h3, h4, th {
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
-
 .mc-tree-shell {
   display: grid;
   grid-template-columns: minmax(12rem, 16rem) minmax(0, 1fr);
@@ -326,4 +325,55 @@ h1, h2, h3, h4, th {
 
 .mc-live-status .mc-live-text, .mc-live-unsupported .mc-live-text {
   color: var(--sl-color-gray-3);
+}
+
+.mc-channel-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  margin-block: 0.75rem;
+}
+
+.mc-channel-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 0.35rem;
+}
+
+.mc-channel-thread {
+  border-left: 2px solid var(--sl-color-gray-5);
+  padding-left: 0.75rem;
+  margin-block: 0.5rem;
+}
+
+.mc-channel-thread-head {
+  font-weight: 600;
+  margin-bottom: 0.25rem;
+}
+
+.mc-channel-row, .mc-channel-gap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  align-items: baseline;
+  font-family: var(--sl-font-mono, monospace);
+  font-size: 0.9rem;
+}
+
+.mc-channel-gap {
+  color: var(--sl-color-orange, #d97706);
+}
+
+.mc-channel-time {
+  color: var(--sl-color-gray-3);
+}
+
+.mc-channel-tag {
+  padding: 0.05rem 0.35rem;
+  border-radius: 4px;
+  background: var(--sl-color-gray-6);
+  font-size: 0.8rem;
 }
