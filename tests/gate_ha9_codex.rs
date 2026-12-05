@@ -7463,6 +7463,56 @@ async fn va41_restart_queued_message_wakes_without_mcp_or_hook() {
 }
 
 #[tokio::test]
+async fn restart_recovers_idle_codex_root_with_expired_last_seen() {
+    const ROOT: &str = "019a0000-0000-7000-8000-000000000495";
+    let env = va41_restart_fixture(ROOT).await;
+    env.state
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE instance_seen SET last_live = 0 WHERE id = ?1",
+            [ROOT],
+        )
+        .unwrap();
+
+    xmsg::codex::recover_restart_roots(&env.state).await;
+    let list = xmsg::surface::list(&env.state, &Default::default())
+        .await
+        .unwrap();
+    let list = serde_json::to_value(list).unwrap();
+    assert!(
+        list["recipients"].as_array().unwrap().iter().any(|entry| {
+            entry["address"]
+                .as_str()
+                .is_some_and(|address| address.starts_with(ROOT))
+                && entry["status"] == "live"
+        }),
+        "restart recovery must restore the idle root before another Codex call: {list}"
+    );
+
+    let relay = tokio::spawn(va41_accept_turn(va41_listener(&env), ROOT));
+    let sent = xmsg::surface::send(
+        &env.state,
+        &xmsg::surface::Sender::Anonymous("fixture".into()),
+        ROOT,
+        "RESTART_IDLE_ROOT",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent.outcome, "delivered");
+    let turn = tokio::time::timeout(Duration::from_secs(3), relay)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(turn["params"]["input"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("RESTART_IDLE_ROOT"));
+}
+
+#[tokio::test]
 async fn va41_restart_revoked_root_never_wakes() {
     const ROOT: &str = "019a0000-0000-7000-8000-000000000482";
     let env = va41_restart_fixture(ROOT).await;

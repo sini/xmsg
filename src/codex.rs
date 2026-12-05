@@ -2421,8 +2421,18 @@ pub(crate) async fn recover_restart_root(local: &crate::surface::Local<'_>, root
             rt.restart.remove(root_id);
             return;
         }
-        if !crate::storage::codex_startup_has_pending(&conn, root_id, local.reply_ttl.as_secs())
-            .unwrap_or(false)
+        let ttl = local.reply_ttl.as_secs();
+        // Once parked custody expires, an incoming send can no longer trigger recovery.
+        if !crate::storage::codex_startup_has_pending(&conn, root_id, ttl).unwrap_or(false)
+            && !matches!(
+                crate::storage::parked_codex_generation(
+                    &conn,
+                    root_id,
+                    crate::storage::now_epoch_secs(),
+                    ttl.min(i64::MAX as u64) as i64,
+                ),
+                Ok(None)
+            )
         {
             return;
         }

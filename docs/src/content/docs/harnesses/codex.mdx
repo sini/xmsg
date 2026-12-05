@@ -77,15 +77,16 @@ xmsg serve \
 
 xmsg can wake a known Codex root after its own daemon restarts, without waiting for
 that root to make an MCP call. This applies only to roots loaded as recovery candidates at
-startup, with queued messages and no operator revocation. Ordinary `SessionEnd` or unsubscribe
-parking stays parked.
+startup with no operator revocation. If the last live observation has aged out of the reply
+TTL, the daemon rechecks the root in the background even when its queue is empty.
+Ordinary `SessionEnd` or unsubscribe parking stays parked.
 
 Before delivery, xmsg rechecks the persisted owner's trusted executable, PID and process start
 time, the writer-lock lease and rollout metadata. The live relay still verifies the app-server
 socket's peer PID and start time. It does not discover or guess a replacement owner. An owner
 change ends automatic recovery; the normal hook or attributed MCP resume path remains available.
 
-A queued message triggers an attempt. If the app-server is temporarily unavailable, a bounded
+A queued message also triggers an attempt. If the app-server is temporarily unavailable, a bounded
 background retry handles the queued work without another message or MCP call. Retries back off
 from one second to at most thirty seconds. Each pass considers at most eight candidates, and
 each root uses the bounded eight-envelope relay drain. A drain starts no new attempt after two
