@@ -32,7 +32,9 @@ use super::cursor::Partition;
 use super::hub::{Frozen, Reset, Sequenced};
 use super::protocol::Projection;
 use super::request::{self, Code, Request as ClientMessage};
-use super::transport::{grants, partition, SnapshotMessage};
+use super::transport::{
+    grants, partition, project_executor_decision_delta, project_executor_decisions, SnapshotMessage,
+};
 use super::upstream::ReadHub;
 use super::writer::SessionWriter;
 use super::{response, Issuer, WebResponse};
@@ -862,6 +864,8 @@ async fn begin_subscription(
             parts(
                 socket,
                 writer,
+                issuer,
+                record,
                 hub,
                 sub,
                 &subscription.partition,
@@ -875,6 +879,8 @@ async fn begin_subscription(
             parts(
                 socket,
                 writer,
+                issuer,
+                record,
                 hub,
                 sub,
                 &subscription.partition,
@@ -954,6 +960,8 @@ async fn drain(
             parts(
                 socket,
                 writer,
+                issuer,
+                record,
                 hub,
                 sub,
                 &state.partition,
@@ -978,6 +986,8 @@ async fn drain(
                 parts(
                     socket,
                     writer,
+                    issuer,
+                    record,
                     hub,
                     sub,
                     &state.partition,
@@ -999,7 +1009,8 @@ async fn drain(
             } else {
                 event.seq
             };
-            let mut message = json!({"v":1,"type":"event","sub":sub,"seq":seq,"cursor":cursor,"at":event.at,"delta":event.delta});
+            let delta = project_executor_decision_delta(issuer, record, &event.delta);
+            let mut message = json!({"v":1,"type":"event","sub":sub,"seq":seq,"cursor":cursor,"at":event.at,"delta":delta});
             if state.replay_through.is_some_and(|max| event.seq <= max) {
                 message["replayed"] = json!(true);
             }
@@ -1036,13 +1047,18 @@ async fn drain(
 async fn parts(
     socket: &mut Socket,
     writer: &SessionWriter,
+    issuer: &Issuer,
+    record: &Record,
     hub: &ReadHub,
     sub: &str,
     partition: &Partition,
-    snapshot: Frozen,
+    mut snapshot: Frozen,
     epoch: &str,
     projection: &Projection<'_>,
 ) -> Result<(), ()> {
+    if let Some(view) = &mut snapshot.executor {
+        project_executor_decisions(issuer, record, view);
+    }
     let cursor = hub.cursor(snapshot.watermark, partition)?;
     let server_at = stamp();
     let mut number = 0;

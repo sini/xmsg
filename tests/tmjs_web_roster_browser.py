@@ -1513,6 +1513,40 @@ def main():
                     expect(req_row.locator("[data-decide-action='approve']")).to_be_enabled()
                     expect(req_row.locator("[data-decide-action='deny']")).to_be_enabled()
 
+                    # G3: an observer with command capability loses Decide for a row
+                    # as soon as its server-projected approval reference disappears.
+                    old_approve = req_row.locator("[data-decide-action='approve']").element_handle()
+                    unapproved_row = dict(u2_session)
+                    unapproved_row["attention"] = dict(u2_session["attention"])
+                    unapproved_row["attention"]["pending_approval"] = {
+                        "tool_label": "execute", "expires_at": 1795000060,
+                    }
+                    def update_approval_row(row, seq):
+                        ws_send_text(
+                            state.ws_conns[-1],
+                            json.dumps({
+                                "v": 1, "type": "event", "sub": "n2", "seq": seq,
+                                "cursor": f"g3-row-{seq}", "at": 1795000005000 + seq,
+                                "delta": dict(state.executor_view, kind="executor_changed", sessions=[row]),
+                            }),
+                        )
+                    update_approval_row(unapproved_row, 1)
+                    expect(req_row.locator("[data-decide-action]")).to_have_count(0)
+                    sent_types = old_approve.evaluate("""button => {
+                        const types = [];
+                        const send = WebSocket.prototype.send;
+                        try {
+                            WebSocket.prototype.send = payload => types.push(JSON.parse(payload).type);
+                            button.click();
+                        } finally {
+                            WebSocket.prototype.send = send;
+                        }
+                        return types;
+                    }""")
+                    assert "prepare" not in sent_types, "stale Decide click sent a prepare after the approval reference was withdrawn"
+                    update_approval_row(u2_session, 2)
+                    expect(req_row.locator("[data-decide-action='approve']")).to_be_enabled()
+
                     # 1. Expired refusal surfaces clearly.
                     state.next_decide_refusal = "expired"
                     req_row.locator("[data-decide-action='deny']").click()
@@ -1542,6 +1576,7 @@ def main():
                     state.grant_commands = False
                     state.grant_executor = False
 
+                    print("G3 withdrawn approval reference blocks stale Decide control PASS")
                     print("WR-1..WR-8a + LC-11 + U2 + NV + X4 + U5 browser gate PASS")
                 finally:
                     browser.close()

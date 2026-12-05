@@ -132,6 +132,20 @@ class MissionControlClient {
     approvalRef: string,
   ): void {
     if (this.viewer || !this.store.wsOpen || !this.store.capabilities.includes("commands")) return;
+    const view = this.store.executors.get(nodeName);
+    const session = view?.sessions.find(
+      row => row.session_id === sessionId && row.generation === generation,
+    );
+    const approval = session?.attention.pending_approval;
+    if (
+      view?.available.state === "refused" ||
+      session?.attention.state !== "awaiting_approval" ||
+      approval?.approval_ref !== approvalRef ||
+      approval?.tool_label !== toolLabel ||
+      approval?.expires_at !== expiresAt
+    ) {
+      return;
+    }
     const key = `${nodeName}:${sessionId}:${generation}`;
     const existing = this.store.executorDecisions.get(key);
     if (

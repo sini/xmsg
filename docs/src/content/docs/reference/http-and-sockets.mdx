@@ -744,6 +744,7 @@ The history request is reserved for a later release.
 | --- | --- | --- | --- |
 | `owner` | Fleet, full detail | Allowed | Owner CLI |
 | `operator` | Scoped, full detail | Allowed | Refused |
+| `approver` | Scoped, full detail and executor observation | Refused | Refused |
 | `viewer` | Scoped, coarse metadata | Refused | Refused |
 
 Native credentials issued from general grants inherit the parent grant and
@@ -752,12 +753,19 @@ when command effects are enabled. Grant entries may also use a tier-1 `subject`
 selector (`{ "iss": "...", "sub": "..." }`, matching both `iss` and `sub`
 exactly) or an explicit `permissions` array. Enforced permissions are
 `observe`, `observe_full`, `send` (bus messaging), `operate` (executor
-lifecycle commands), `device`, and `admin` (token minting bounded by the
+lifecycle commands), `approve` (decisions through the executor human door),
+`device`, and `admin` (token minting bounded by the
 minter's own `scope` and `permissions`); other parsed permission names are
 reserved for planned surfaces. Machine tokens may carry explicit `permissions`
 (via `--permission` on `mint machine`), and `delegated_wildcards` (default
 `false`) gates wildcard verbs (`*`) and wildcard targets (`*`) on delegated
 grants at both mint and use.
+
+The `approver` preset includes `approve`. An eligible browser submits an
+executor approval as a `decide` command over the session WebSocket using
+the projected row's approval reference. The collector checks permission and
+target scope again before the human-door handoff. The executor applies its
+existing exact-pending, freshness, and replay checks.
 
 ### Issuer defaults
 

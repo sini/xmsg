@@ -19,7 +19,10 @@ use super::budgets::{Mode, Slot};
 use super::cursor::Partition;
 use super::hub::Reset;
 use super::protocol::Projection;
-use super::transport::{encode_snapshot, error, grants, parse_scope, partition};
+use super::transport::{
+    encode_snapshot, error, grants, parse_scope, partition, project_executor_decision_delta,
+    project_executor_decisions,
+};
 use super::upstream::ReadHub;
 use super::writer::SessionWriter;
 use super::Issuer;
@@ -480,7 +483,10 @@ impl Reader {
                 continue;
             }
             if self.needs_snapshot {
-                let (snapshot, epoch) = self.hub.subscribed_snapshot(&projection).ok()?;
+                let (mut snapshot, epoch) = self.hub.subscribed_snapshot(&projection).ok()?;
+                if let Some(view) = &mut snapshot.executor {
+                    project_executor_decisions(&self.issuer, &self.record, view);
+                }
                 let cursor = self.hub.cursor(snapshot.watermark, &self.partition).ok()?;
                 let body = encode_snapshot(
                     &snapshot,
@@ -563,7 +569,12 @@ impl Reader {
                     }
                     if let Some(event) = event.as_ref() {
                         let cursor = self.hub.cursor(event.seq, &self.partition).ok()?;
-                        let mut body = json!({"v":1,"type":"event","seq":event.seq,"cursor":cursor,"at":event.at,"delta":event.delta});
+                        let delta = project_executor_decision_delta(
+                            &self.issuer,
+                            &self.record,
+                            &event.delta,
+                        );
+                        let mut body = json!({"v":1,"type":"event","seq":event.seq,"cursor":cursor,"at":event.at,"delta":delta});
                         if self.replay_through.is_some_and(|max| event.seq <= max) {
                             body["replayed"] = json!(true);
                         }
