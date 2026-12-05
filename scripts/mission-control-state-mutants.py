@@ -677,8 +677,8 @@ CASES.update({
     "m02-shipped-gate": (
         'shipped_collector_withholds_all_command_carriers',
         'shipped hello advertised commands',
-        (edit(WEBSOCKET, 'issuer.commands.available_to(&record)',
-              'issuer.commands.available_to(&record) || cfg!(not(test))'),),
+        (edit(WEBSOCKET, 'issuer.commands.advertises_to(&record)',
+              'issuer.commands.advertises_to(&record) || cfg!(not(test))'),),
     ),
     "m19-work-cap": (
         'mission_control::command_limits_tests::sc14_work_cap_refuses_fresh_commit_but_not_matching_replay',
@@ -703,7 +703,7 @@ CASES.update({
     "m35-machine-capability": (
         'mission_control::command_limits_tests::sc11_machine_hello_never_grants_available_commands',
         'machine must not receive commands when fixture authority is available',
-        (edit(WEBSOCKET, 'issuer.commands.available_to(&record)', 'issuer.commands.available_to(&record) || record.class == super::authority::Class::Machine'),),
+        (edit(WEBSOCKET, 'issuer.commands.advertises_to(&record)', 'issuer.commands.advertises_to(&record) || record.class == super::authority::Class::Machine'),),
     ),
     "m39-intent-cap": (
         'mission_control::command_limits_tests::sc14_intent_cap_refuses_prepare_only_rows_at_exact_bound',
@@ -763,14 +763,15 @@ CASES.update({
 """, ""),),
     ),
     "mc-executor-command-without-owner": (
-        TRANSPORT_TEST + "executor_command_hello_requires_owner_on_the_configured_path",
+        TRANSPORT_TEST + "executor_command_hello_requires_owner_but_does_not_wait_for_executor",
         "received the wrong executor command capability",
         (edit(COMMAND,
               """        matches!(record.grants, Grants::Owner)
             && matches!(record.class, Class::Browser | Class::Native)
-            && self.executor.as_ref().is_some_and(|config| {""",
+    }""",
               """        let _ = record;
-        self.executor.as_ref().is_some_and(|config| {"""),),
+        true
+    }"""),),
     ),
     "mc-executor-list-ignores-denial": (
         "mission_control::executor_wire::tests::lc10_executor_lifecycle_vectors_and_socket_decode",
