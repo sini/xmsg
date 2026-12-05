@@ -85,6 +85,10 @@ impl Hub {
         })
     }
 
+    pub(super) fn nodes_ref(&self) -> &BTreeMap<String, Arc<Node>> {
+        &self.nodes
+    }
+
     pub(super) fn apply_executor(
         &mut self,
         view: super::executor_wire::ExecutorView,

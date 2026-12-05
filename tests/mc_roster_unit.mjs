@@ -1026,3 +1026,56 @@ test("X2 uses the executor generation and never projects an executor for viewers
   assert.equal(sessionPanel(store, "laptop", { ...selection, generation: 3 }, false), null);
   assert.equal(sessionPanel(store, "laptop", { ...selection, generation: 1 }, false).approval, undefined);
 });
+
+test("X6: history_page backfills channelRows chronologically, deduplicates live events, and tracks before/retained_from", () => {
+  const store = new RosterStore();
+  store.allocSub("fleet");
+  const fleetSnap = JSON.stringify({
+    v: 1, type: "snapshot", sub: "fleet", part: 0, final: true,
+    stream_epoch: "e-x6", cursor: "c-x6", server_at: 1795001000000, truncated: false,
+    nodes: [{ node: "n1", status: "healthy", delivery: "live", history_hidden: false, endpoints: [], endpoints_truncated: false, exchanges: [], source_gaps: [] }],
+  });
+  store.applyMessage(decodeServerMessage(fleetSnap), Buffer.byteLength(fleetSnap), 1000);
+
+  // Live event at t=1795000900 arrives first.
+  const liveRaw = JSON.stringify({
+    v: 1, type: "event", sub: "fleet", seq: 1, cursor: "c-1", at: 1795000900000,
+    delta: {
+      kind: "exchange", node: "n1",
+      event: {
+        sequence: 10, source_at: 1795000900, observed_at: 1795000900, persisted_at: 1795000900,
+        kind: "message_recorded", from: "a@n1", to: "b@n1", message_id: "m-live", available: "not_recorded",
+      },
+    },
+  });
+  store.applyMessage(decodeServerMessage(liveRaw), Buffer.byteLength(liveRaw), 2000);
+
+  // History page backfills older message m-old (t=1795000100) + duplicate m-live.
+  const histRaw = JSON.stringify({
+    v: 1, type: "history_page", re: 5, before: "cur-older", retained_from: 1795000000000, truncated: true,
+    items: [
+      {
+        kind: "exchange", node: "n1",
+        event: {
+          sequence: 10, source_at: 1795000900, observed_at: 1795000900, persisted_at: 1795000900,
+          kind: "message_recorded", from: "a@n1", to: "b@n1", message_id: "m-live", available: "not_recorded",
+        },
+      },
+      {
+        kind: "exchange", node: "n1",
+        event: {
+          sequence: 1, source_at: 1795000100, observed_at: 1795000100, persisted_at: 1795000100,
+          kind: "message_recorded", from: "a@n1", to: "other node", message_id: "m-old", available: "not_recorded",
+        },
+      },
+    ],
+  });
+  store.applyMessage(decodeServerMessage(histRaw), Buffer.byteLength(histRaw), 3000);
+  assert.equal(store.historyLoaded, true);
+  assert.equal(store.historyCursor, "cur-older");
+  assert.equal(store.historyRetainedFrom, 1795000000000);
+  assert.equal(store.channelRows.length, 2);
+  assert.equal(store.channelRows[0].message_id, "m-old");
+  assert.equal(store.channelRows[1].message_id, "m-live");
+  assert.equal(store.channelRows[1].stages.length, 1);
+});

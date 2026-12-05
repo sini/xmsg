@@ -183,6 +183,11 @@ export class RosterStore {
   executorRejections = new Map<string, string>();
   channelRows: ChannelRow[] = [];
   channelTruncated = false;
+  historyCursor: string | undefined = undefined;
+  historyRetainedFrom: number | undefined = undefined;
+  historyTruncated = false;
+  historyLoading = false;
+  historyLoaded = false;
   private channelByKey = new Map<string, ChannelMessageRow>();
   private nextGapSeq = 0;
   selectedNode: string | null = null;
@@ -381,6 +386,22 @@ export class RosterStore {
         rec.streamEpoch = msg.stream_epoch;
         if (msg.mode === "resume") rec.synced = true;
         return false;
+      }
+      case "history_page": {
+        this.historyLoading = false;
+        this.historyLoaded = true;
+        this.historyCursor = msg.before;
+        this.historyRetainedFrom = msg.retained_from;
+        this.historyTruncated = msg.truncated;
+        for (const item of msg.items) {
+          this.recordChannelExchange(item.node, item.event);
+        }
+        this.channelRows.sort((a, b) => {
+          const atA = a.rowKind === "message" ? a.first_at : a.at;
+          const atB = b.rowKind === "message" ? b.first_at : b.at;
+          return atA - atB;
+        });
+        return true;
       }
       case "unsubscribed": {
         this.retireSub(msg.sub);
@@ -618,6 +639,11 @@ export class RosterStore {
     this.channelRows = [];
     this.channelByKey.clear();
     this.channelTruncated = false;
+    this.historyCursor = undefined;
+    this.historyRetainedFrom = undefined;
+    this.historyTruncated = false;
+    this.historyLoading = false;
+    this.historyLoaded = false;
   }
 
   private pushChannelRow(row: ChannelRow): void {

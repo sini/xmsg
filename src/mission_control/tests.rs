@@ -1838,3 +1838,158 @@ pub(crate) async fn live_view_transport_fixture(
     settings.live_view = live;
     issuer_with_config(oidc, directory, false, settings).await
 }
+
+#[test]
+fn x6_history_page_projects_counterparts_pages_backward_and_blocks_viewers_and_removed() {
+    use crate::observe_collector_store::{NodePolicy, Store};
+    use crate::observe_export::ExportPage;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let now_s = std::sync::Arc::new(AtomicI64::new(1_795_001_000));
+    let clock: std::sync::Arc<dyn Fn() -> i64 + Send + Sync> = {
+        let now_s = now_s.clone();
+        std::sync::Arc::new(move || now_s.load(Ordering::SeqCst))
+    };
+    let policies = vec![
+        NodePolicy {
+            node: "n1".into(),
+            labels: false,
+            supported: true,
+            relay: None,
+        },
+        NodePolicy {
+            node: "n2".into(),
+            labels: false,
+            supported: true,
+            relay: None,
+        },
+    ];
+    let store =
+        std::sync::Arc::new(Store::open(&dir.path().join("store"), policies, clock).unwrap());
+    let scope = "a".repeat(64);
+    for (seq, at) in [
+        (1_u64, 1_795_000_100_i64),
+        (2, 1_795_000_200),
+        (3, 1_795_000_300),
+    ] {
+        now_s.store(at, Ordering::SeqCst);
+        let page: ExportPage = serde_json::from_value(serde_json::json!({
+            "v": 2,
+            "node": "n1",
+            "epoch": "ep1",
+            "scope": scope,
+            "events": [{
+                "sequence": seq,
+                "source_at": at,
+                "observed_at": at,
+                "persisted_at": at,
+                "kind": "message_recorded",
+                "from": "a@n1",
+                "to": "c@n2",
+                "message_id": format!("m-{seq}"),
+                "thread_id": "t-1",
+                "available": "not_recorded"
+            }],
+            "next": seq,
+            "has_more": false,
+            "gaps": [],
+            "available": true
+        }))
+        .unwrap();
+        let cursor = store.cursor("n1").unwrap();
+        store.ingest_page("n1", &cursor, page).unwrap();
+    }
+
+    let hub = upstream::ReadHub::new(&limits::ReadLimits::default()).unwrap();
+    hub.set_history_store(store.clone());
+    hub.seed_nodes_for_test(vec![
+        protocol::Node {
+            node: "n1".into(),
+            status: protocol::Status::Healthy,
+            delivery: protocol::Delivery::Live,
+            last_success_at: Some(1_795_000_300),
+            last_source_at: Some(1_795_000_300),
+            via_hub: None,
+            history_hidden: false,
+            last_activity_at: None,
+            activity_authority: None,
+            endpoints: vec![],
+            endpoints_truncated: false,
+            exchanges: vec![],
+            source_gaps: vec![],
+        },
+        protocol::Node {
+            node: "n2".into(),
+            status: protocol::Status::RemovedRetained,
+            delivery: protocol::Delivery::Delayed,
+            last_success_at: None,
+            last_source_at: None,
+            via_hub: None,
+            history_hidden: false,
+            last_activity_at: None,
+            activity_authority: None,
+            endpoints: vec![],
+            endpoints_truncated: false,
+            exchanges: vec![],
+            source_gaps: vec![],
+        },
+    ]);
+
+    // 1. Viewer cannot decode a history request.
+    let err = request::decode_for_role(
+        br#"{"v":1,"type":"history","id":1,"scope":{"kind":"fleet"}}"#,
+        16,
+        1024,
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, request::Code::Forbidden);
+
+    // 2. RemovedRetained node is refused with NotFoundOrDenied.
+    let removed_err = hub
+        .history_page(
+            &[authority::Scope::Fleet],
+            &authority::Scope::Node { node: "n2".into() },
+            None,
+            10,
+            &|_| false,
+        )
+        .unwrap_err();
+    assert_eq!(removed_err, request::Code::NotFoundOrDenied);
+
+    // 3. Node{n1} grant redacts cross-node counterpart c@n2 -> "other node" (#422).
+    let page1 = hub
+        .history_page(
+            &[authority::Scope::Node { node: "n1".into() }],
+            &authority::Scope::Node { node: "n1".into() },
+            None,
+            2,
+            &|_| false,
+        )
+        .unwrap();
+    assert!(page1.truncated);
+    assert!(page1.before.is_some());
+    assert_eq!(page1.retained_from, Some(1_795_000_100 * 1000));
+    assert_eq!(page1.items.len(), 2);
+    let upstream::HistoryItem::Exchange { event, .. } = &page1.items[0];
+    assert_eq!(event.message_id.as_deref(), Some("m-3"));
+    assert_eq!(event.to.as_deref(), Some("other node"));
+
+    // 4. Backward paging via before cursor yields the oldest item and no next cursor.
+    let page2 = hub
+        .history_page(
+            &[authority::Scope::Fleet],
+            &authority::Scope::Fleet,
+            page1.before.as_deref(),
+            2,
+            &|_| false,
+        )
+        .unwrap();
+    assert!(!page2.truncated);
+    assert!(page2.before.is_none());
+    assert_eq!(page2.items.len(), 1);
+    let upstream::HistoryItem::Exchange { event: oldest, .. } = &page2.items[0];
+    assert_eq!(oldest.message_id.as_deref(), Some("m-1"));
+    assert_eq!(oldest.to.as_deref(), Some("c@n2"));
+}

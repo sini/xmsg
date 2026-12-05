@@ -1223,9 +1223,11 @@ pub async fn run(args: Args) -> Result<(), Error> {
     let requests = issuer.as_ref().map_or_else(request_slots, |issuer| {
         Arc::new(Semaphore::new(issuer.config().pending_handshakes_global))
     });
+    let store = Arc::new(store);
     let read_hub = if let Some(issuer) = &issuer {
         let hub = crate::mission_control::upstream::ReadHub::new(&issuer.config().session_limits)
             .map_err(|_| Error::Storage)?;
+        hub.set_history_store(store.clone());
         for view in store.view(None, 200)? {
             hub.accept_poll(view, None, true, store.epoch_now())
                 .map_err(|_| Error::Storage)?;
@@ -1251,7 +1253,7 @@ pub async fn run(args: Args) -> Result<(), Error> {
         read_hub,
         #[cfg(test)]
         wire_probe: None,
-        store: Arc::new(store),
+        store,
         store_slots: Arc::new(Semaphore::new(1)),
         requests,
         nodes,

@@ -329,7 +329,7 @@ impl Projection<'_> {
                 .all(|id| self.endpoint_granted(node, id))
     }
 
-    fn project_exchange(&self, node: &str, event: &ExportEvent) -> Option<ExportEvent> {
+    pub(super) fn project_exchange(&self, node: &str, event: &ExportEvent) -> Option<ExportEvent> {
         if self.viewer
             || matches!(self.scope, Scope::Executor { .. })
             || !self.event_in_scope(node, event)

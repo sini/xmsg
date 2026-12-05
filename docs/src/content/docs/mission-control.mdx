@@ -80,9 +80,19 @@ minutes as directed edges between endpoints. Each merged channel row
 counts once, even if both nodes report it. Edge titles show counts by
 stage, and the table lists the sender, recipient, and count for each edge.
 
-Dashed links show reported hub routes. The graph uses live exchange
-metadata and respects reduced-motion preferences. Missing reports and
+Dashed links show reported hub routes. The graph uses exchange
+metadata (backfilled from collector history on load, with window selectors from
+`15m` to `7d`) and respects reduced-motion preferences. Missing reports and
 coverage gaps can leave an edge absent from the current view.
+
+### History backfill
+
+On load, owner sessions request bounded pages (`history` -> `history_page`) from
+the collector's retained `events` store (subject to the same counterpart
+projection and `removed_retained` / `history_hidden` exclusions as live deltas)
+to populate **Channel** and **Graph**, with **Load older** paging and an explicit
+`history before <time> is not retained` boundary when the store's retention
+floor is reached. Viewers do not receive history backfill.
 
 ## Planned Mission Control command protocol
 

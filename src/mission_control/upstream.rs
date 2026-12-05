@@ -12,10 +12,30 @@ use crate::activity::{reconcile::CollectorActivityReconciler, ActivityStatus};
 use crate::observe_collector_store::{NodeStatus, NodeView, UnavailableKind};
 use crate::observe_export::{EventKind, ExportGap};
 
+use base64::Engine as _;
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum HistoryItem {
+    Exchange {
+        node: String,
+        event: crate::observe_export::ExportEvent,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct HistoryPageOutput {
+    pub items: Vec<HistoryItem>,
+    pub before: Option<String>,
+    pub retained_from: Option<i64>,
+    pub truncated: bool,
+}
+
 pub(crate) struct ReadHub {
     state: Mutex<ReadState>,
     changed: tokio::sync::watch::Sender<u64>,
     pub(super) budgets: std::sync::Arc<super::budgets::Budgets>,
+    history_store: Mutex<Option<std::sync::Arc<crate::observe_collector_store::Store>>>,
     #[cfg(test)]
     snapshot_hold: Mutex<Option<Duration>>,
 }
@@ -32,6 +52,7 @@ impl ReadHub {
         Ok(Self {
             changed: tokio::sync::watch::channel(0).0,
             budgets: std::sync::Arc::default(),
+            history_store: Mutex::new(None),
             #[cfg(test)]
             snapshot_hold: Mutex::new(None),
             state: Mutex::new(ReadState {
@@ -168,6 +189,115 @@ impl ReadHub {
 
     pub(crate) fn wake(&self) {
         self.changed.send_modify(|_| {});
+    }
+
+    pub(crate) fn set_history_store(
+        &self,
+        store: std::sync::Arc<crate::observe_collector_store::Store>,
+    ) {
+        if let Ok(mut guard) = self.history_store.lock() {
+            *guard = Some(store);
+        }
+    }
+
+    pub(super) fn history_page(
+        &self,
+        grants: &[super::authority::Scope],
+        scope: &super::authority::Scope,
+        before: Option<&str>,
+        limit: usize,
+        masked: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Result<HistoryPageOutput, super::request::Code> {
+        use super::authority::Scope;
+        use super::request::Code;
+
+        if matches!(
+            scope,
+            Scope::Attention | Scope::Executor { .. } | Scope::LiveView { .. }
+        ) {
+            return Err(Code::NotFoundOrDenied);
+        }
+        let proj = Projection {
+            viewer: false,
+            scope,
+            grants,
+            masked,
+            activity: false,
+        };
+        let parsed_before = match before {
+            Some(raw) => {
+                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(raw.as_bytes())
+                    .map_err(|_| Code::BadMessage)?;
+                let cur: crate::observe_collector_store::HistoryCursor =
+                    serde_json::from_slice(&bytes).map_err(|_| Code::BadMessage)?;
+                Some(cur)
+            }
+            None => None,
+        };
+        let allowed_nodes = {
+            let state = self.state.lock().map_err(|_| Code::Internal)?;
+            let nodes = state.hub.nodes_ref();
+            if let Scope::Node { node } | Scope::Session { node, .. } = scope {
+                let Some(nv) = nodes.get(node) else {
+                    return Err(Code::NotFoundOrDenied);
+                };
+                if nv.status == Status::RemovedRetained
+                    || nv.history_hidden
+                    || masked(node)
+                    || !proj.node_allowed(node)
+                {
+                    return Err(Code::NotFoundOrDenied);
+                }
+            }
+            let mut allowed = std::collections::BTreeSet::new();
+            for (name, nv) in nodes {
+                if nv.status != Status::RemovedRetained
+                    && !nv.history_hidden
+                    && !masked(name)
+                    && proj.node_allowed(name)
+                {
+                    allowed.insert(name.clone());
+                }
+            }
+            allowed
+        };
+        let store = self
+            .history_store
+            .lock()
+            .map_err(|_| Code::Internal)?
+            .clone();
+        let Some(store) = store else {
+            return Ok(HistoryPageOutput {
+                items: Vec::new(),
+                before: None,
+                retained_from: None,
+                truncated: false,
+            });
+        };
+        let raw = store
+            .history_events(&allowed_nodes, parsed_before.as_ref(), limit)
+            .map_err(|_| Code::Unavailable)?;
+        let mut items = Vec::with_capacity(raw.items.len());
+        for row in raw.items {
+            if let Some(event) = proj.project_exchange(&row.node, &row.event) {
+                items.push(HistoryItem::Exchange {
+                    node: row.node,
+                    event,
+                });
+            }
+        }
+        let next_before = raw.next_before.and_then(|c| {
+            serde_json::to_vec(&c)
+                .ok()
+                .map(|b| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b))
+        });
+        Ok(HistoryPageOutput {
+            items,
+            before: next_before,
+            retained_from: raw.retained_from_ms,
+            truncated: raw.truncated,
+        })
     }
 
     #[cfg(test)]

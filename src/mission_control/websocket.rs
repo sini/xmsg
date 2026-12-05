@@ -323,6 +323,42 @@ async fn session(
                                 live.remove(&sub);
                                 if send_value(&mut socket,&writer,json!({"v":1,"type":"unsubscribed","re":id,"sub":sub})).await.is_err() { break; }
                             }
+                            Ok(ClientMessage::History { id, scope, before, limit, .. }) => {
+                                let masked = |node: &str| {
+                                    issuer.authority.masked_nodes().is_ok_and(|mask| mask.contains(node))
+                                };
+                                match hub.history_page(
+                                    grants(&record),
+                                    &scope,
+                                    before.as_deref(),
+                                    limit.unwrap_or(200) as usize,
+                                    &masked,
+                                ) {
+                                    Ok(page) => {
+                                        let mut body = json!({
+                                            "v": 1,
+                                            "type": "history_page",
+                                            "re": id,
+                                            "items": page.items,
+                                            "truncated": page.truncated,
+                                        });
+                                        if let Some(before) = page.before {
+                                            body["before"] = json!(before);
+                                        }
+                                        if let Some(retained_from) = page.retained_from {
+                                            body["retained_from"] = json!(retained_from);
+                                        }
+                                        if send_value(&mut socket, &writer, body).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(code) => {
+                                        if send_error(&mut socket, Some(id), code, false).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                             Ok(ClientMessage::Subscribe { id, sub, scope, cursor, .. }) => {
                                 let code = if subscriptions.contains_key(&sub) || live.contains_key(&sub) {
                                     Some(Code::DuplicateSub)

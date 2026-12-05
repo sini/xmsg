@@ -103,7 +103,26 @@ class MissionControlClient {
       onWatchLive: (nodeName, sessionId, generation) => {
         window.location.hash = `#live/${nodeName}/${sessionId}/${generation}`;
       },
+      onLoadHistory: () => {
+        if (this.store.historyCursor) {
+          this.requestHistoryPage(this.store.historyCursor);
+        }
+      },
     });
+  }
+
+  private requestHistoryPage(before?: string): void {
+    if (this.viewer || !this.store.wsOpen || this.store.historyLoading) return;
+    this.store.historyLoading = true;
+    const msg: Record<string, unknown> = {
+      v: 1,
+      type: "history",
+      id: this.nextId++,
+      scope: { kind: "fleet" },
+      limit: 200,
+    };
+    if (before) msg.before = before;
+    this.sendJson(msg);
   }
 
   private syncExecutorSubs(): void {
@@ -398,6 +417,9 @@ class MissionControlClient {
         if (msg.type === "snapshot" && msg.final && msg.sub === "fleet") {
           this.readmit4401Active = false;
           this.readmit4403Active = false;
+          if (!this.viewer && !this.store.historyLoaded && !this.store.historyLoading) {
+            this.requestHistoryPage();
+          }
         }
         if (detailBefore && !this.store.selectedDetailSub && !subscriptionChanged) {
           this.store.subs.delete(detailBefore);

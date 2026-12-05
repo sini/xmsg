@@ -1381,6 +1381,133 @@ impl Store {
         }
         Ok(views)
     }
+
+    pub(crate) fn history_events(
+        &self,
+        allowed_nodes: &std::collections::BTreeSet<String>,
+        before: Option<&HistoryCursor>,
+        limit: usize,
+    ) -> Result<HistoryPageRaw, StoreError> {
+        let now = self.now()?;
+        let cutoff = now.checked_sub(TTL).ok_or(StoreError::Invalid)?;
+        let inner = self.lock()?;
+        let c = inner.connection.as_ref().ok_or(StoreError::Storage)?;
+        let mut key_to_node = std::collections::BTreeMap::new();
+        for (name, state) in &inner.nodes {
+            if allowed_nodes.contains(name)
+                && state.validated
+                && state.status != NodeStatus::RemovedRetained
+            {
+                key_to_node.insert(state.policy.storage_key(), name.clone());
+            }
+        }
+        if key_to_node.is_empty() || limit == 0 {
+            return Ok(HistoryPageRaw {
+                items: Vec::new(),
+                next_before: None,
+                retained_from_ms: None,
+                truncated: false,
+            });
+        }
+        let keys: Vec<String> = key_to_node.keys().cloned().collect();
+        let placeholders = vec!["?"; keys.len()].join(",");
+        let min_sql =
+            format!("SELECT MIN(receipt) FROM events WHERE node IN ({placeholders}) AND base >= ?");
+        let mut min_params: Vec<rusqlite::types::Value> =
+            keys.iter().cloned().map(Into::into).collect();
+        min_params.push(cutoff.into());
+        let min_receipt: Option<i64> =
+            c.query_row(&min_sql, rusqlite::params_from_iter(min_params), |r| {
+                r.get(0)
+            })?;
+        let retained_from_ms = min_receipt.map(|s| s.saturating_mul(1000));
+
+        let mut query_params: Vec<rusqlite::types::Value> =
+            keys.iter().cloned().map(Into::into).collect();
+        query_params.push(cutoff.into());
+        let before_clause = if let Some(b) = before {
+            query_params.push(b.receipt.into());
+            query_params.push(b.node_key.clone().into());
+            query_params.push(b.epoch.clone().into());
+            query_params.push(b.sequence.into());
+            " AND (receipt, node, epoch, sequence) < (?, ?, ?, ?)"
+        } else {
+            ""
+        };
+        let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        query_params.push(fetch.into());
+        let sql = format!(
+            "SELECT node, epoch, sequence, json, receipt FROM events WHERE node IN ({placeholders}) AND base >= ?{before_clause} ORDER BY receipt DESC, node DESC, epoch DESC, sequence DESC LIMIT ?"
+        );
+        let mut stmt = c.prepare(&sql)?;
+        let mut rows = stmt
+            .query_map(rusqlite::params_from_iter(query_params), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let truncated = rows.len() > limit;
+        if truncated {
+            rows.truncate(limit);
+        }
+        let next_before = if truncated {
+            rows.last()
+                .map(|(node_key, epoch, sequence, _, receipt)| HistoryCursor {
+                    receipt: *receipt,
+                    node_key: node_key.clone(),
+                    epoch: epoch.clone(),
+                    sequence: *sequence,
+                })
+        } else {
+            None
+        };
+        let mut items = Vec::with_capacity(rows.len());
+        for (node_key, _epoch, _sequence, json, _receipt) in rows {
+            let Some(logical_node) = key_to_node.get(&node_key) else {
+                continue;
+            };
+            let event = crate::observe_collector_decode::decode_event(&json)
+                .map_err(|_| StoreError::Storage)?
+                .event;
+            items.push(HistoryEventRow {
+                node: logical_node.clone(),
+                event,
+            });
+        }
+        Ok(HistoryPageRaw {
+            items,
+            next_before,
+            retained_from_ms,
+            truncated,
+        })
+    }
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub(crate) struct HistoryCursor {
+    pub receipt: i64,
+    pub node_key: String,
+    pub epoch: String,
+    pub sequence: i64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HistoryEventRow {
+    pub node: String,
+    pub event: ExportEvent,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HistoryPageRaw {
+    pub items: Vec<HistoryEventRow>,
+    pub next_before: Option<HistoryCursor>,
+    pub retained_from_ms: Option<i64>,
+    pub truncated: bool,
 }
 #[cfg(test)]
 #[path = "observe_collector_store_tests.rs"]

@@ -53,6 +53,13 @@ pub(super) enum Request {
         id: u32,
         sub: String,
     },
+    History {
+        v: u8,
+        id: u32,
+        scope: Scope,
+        before: Option<String>,
+        limit: Option<u32>,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,13 +106,13 @@ pub(super) fn decode_for_role(
         .and_then(Value::as_str)
         .ok_or_else(|| bad(reply))?
     {
-        "hello" | "subscribe" | "unsubscribe" => {}
         "prepare" | "commit" | "lookup" | "history" if viewer => {
             return Err(RequestError {
                 code: Code::Forbidden,
                 reply,
             })
         }
+        "hello" | "subscribe" | "unsubscribe" | "history" => {}
         "prepare" | "commit" | "lookup" => {
             return Err(RequestError {
                 code: Code::Unsupported,
@@ -157,6 +164,19 @@ pub(super) fn decode_for_role(
             }
         }
         Request::Unsubscribe { sub, .. } if !valid_sub(sub) => return Err(bad(reply)),
+        Request::History {
+            scope,
+            before,
+            limit,
+            ..
+        } if !valid_scope(scope)
+            || before
+                .as_ref()
+                .is_some_and(|b| b.is_empty() || b.len() > 512 || !b.is_ascii())
+            || limit.is_some_and(|l| l == 0 || l > 500) =>
+        {
+            return Err(bad(reply));
+        }
         _ => {}
     }
     Ok(request)

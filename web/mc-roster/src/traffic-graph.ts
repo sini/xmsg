@@ -166,15 +166,17 @@ export class TrafficGraphRenderer {
     this.previous = null;
   }
 
-  render(store: RosterStore, now: number): HTMLElement {
-    const model = layout(store, trafficEdges(store.channelRows, now));
+  render(store: RosterStore, now: number, windowMs = TRAFFIC_WINDOW_MS): HTMLElement {
+    const model = layout(store, trafficEdges(store.channelRows, now, windowMs));
     const reduced = !window.matchMedia("(prefers-reduced-motion: no-preference)").matches;
     const panel = html("section");
     panel.className = "mc-node mc-traffic";
     panel.dataset.mcGraph = "true";
     panel.appendChild(html("h2", "Traffic graph"));
-    const gap = store.channelRows.some((row) => row.rowKind === "gap" && row.at >= now - TRAFFIC_WINDOW_MS);
-    panel.appendChild(html("p", "Live reports from the last 15 minutes. Cross-node coverage depends on the server projection."));
+    const gap = store.channelRows.some((row) => row.rowKind === "gap" && row.at >= now - windowMs);
+    const windowMins = Math.round(windowMs / 60_000);
+    const windowLabel = windowMins >= 1440 ? `${Math.round(windowMins / 1440)} days` : windowMins >= 60 ? `${Math.round(windowMins / 60)} hours` : `${windowMins} minutes`;
+    panel.appendChild(html("p", `Reports from the last ${windowLabel}. Cross-node coverage depends on the server projection.`));
     if (gap || store.channelTruncated) panel.appendChild(html("p", "Traffic coverage is incomplete."));
     if (model.limited) panel.appendChild(html("p", "Diagram limited for readability. The table lists all reported edges in the window."));
 
