@@ -785,6 +785,50 @@ pub struct StatusReport {
     pub address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement: Option<StatusReplacement>,
+    /// Why the runtime never reported ready, when its launch failed after the spawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_failure: Option<StartupFailure>,
+}
+
+/// A launch that spawned its runtime but never got its ready report, recorded by the journal.
+/// It carries no runtime output; the execution's local `stderr.log` holds that for the owner.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StartupFailure {
+    pub code: StartupFailureCode,
+    /// The adapter's exit status for `adapter_exited`, or the runtime's for `runtime_exited`.
+    pub exit_status: Option<i32>,
+    /// The last startup step the runtime began; `null` when it recorded none.
+    pub phase: Option<StartupPhase>,
+    pub timeout_ms: u64,
+    pub elapsed_ms: u64,
+    /// True when the execution's local `stderr.log` under the runtime root is not empty.
+    pub local_log: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupFailureCode {
+    /// The single startup deadline, counted from the spawn, passed before the ready report.
+    StartupTimeout,
+    /// The adapter exited during startup.
+    AdapterExited,
+    /// The runtime exited during startup with its adapter still running or never started.
+    RuntimeExited,
+    /// The runtime answered, but not with a valid ready report.
+    BootstrapProtocolError,
+}
+
+/// The startup steps a runtime records, in order.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupPhase {
+    /// Policy and pinned-program checks, including hashing the native executable.
+    Checking,
+    Initialize,
+    SessionNew,
+    /// Mode and model selection.
+    Configure,
 }
 
 /// Why a teammate is or is not waiting, derived from the journal only.

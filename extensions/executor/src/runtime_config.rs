@@ -14,6 +14,9 @@ use std::{
 
 const MAX_CONFIG: u64 = 1024 * 1024;
 const MAX_PROGRAM: u64 = 1024 * 1024 * 1024;
+/// The default and the bounds of [`RuntimeConfig::startup_timeout_ms`].
+pub const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 30_000;
+const STARTUP_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 1_000..=600_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,6 +76,11 @@ pub struct RuntimeConfig {
     /// this file, the way Claude Code trusts its own subagents. Off unless set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub owner_trust: bool,
+    /// How long `serve` waits for a launched runtime to report ready: its own checks, the
+    /// adapter's `initialize` and `session/new`, and the mode and model selection. Defaults to
+    /// [`DEFAULT_STARTUP_TIMEOUT_MS`]; a cold native start can take several seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_timeout_ms: Option<u64>,
 }
 
 impl PinnedExecutable {
@@ -156,6 +164,13 @@ impl RuntimeConfig {
             .ok_or(ErrorCode::InvalidConfiguration)
     }
 
+    pub(crate) fn startup_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            self.startup_timeout_ms
+                .unwrap_or(DEFAULT_STARTUP_TIMEOUT_MS),
+        )
+    }
+
     /// Hashes owner launch settings; native effective inventory needs separate evidence.
     pub fn effective_digest(
         &self,
@@ -214,6 +229,12 @@ impl RuntimeConfig {
 
     pub fn validate(&self) -> Result<(), ErrorCode> {
         self.launch_environment.validate()?;
+        if self
+            .startup_timeout_ms
+            .is_some_and(|ms| !STARTUP_TIMEOUT_MS.contains(&ms))
+        {
+            return Err(ErrorCode::InvalidConfiguration);
+        }
         if let Some(bus) = &self.bus {
             bus.validate().map_err(invalid)?;
         }
@@ -481,6 +502,7 @@ mod tests {
             workspaces: vec![],
             launch_environment: Default::default(),
             owner_trust: false,
+            startup_timeout_ms: None,
         }
     }
 
@@ -491,6 +513,17 @@ mod tests {
         let mut config = minimal(root.path());
         let program = config.programs[0].clone();
         assert_eq!(config.validate(), Ok(()));
+        assert_eq!(config.startup_timeout().as_millis(), 30_000);
+        for (ms, valid) in [
+            (999, false),
+            (1_000, true),
+            (600_000, true),
+            (600_001, false),
+        ] {
+            config.startup_timeout_ms = Some(ms);
+            assert_eq!(config.validate().is_ok(), valid, "startup_timeout_ms {ms}");
+        }
+        config.startup_timeout_ms = None;
         let mut old = serde_json::to_value(&config).unwrap();
         old.as_object_mut().unwrap().remove("bus");
         assert!(serde_json::from_value::<RuntimeConfig>(old)

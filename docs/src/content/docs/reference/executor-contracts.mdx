@@ -46,6 +46,15 @@ represented native session/root; it is not identity or qualification. Unknown
 fields, caller-provided principals, role proofs and qualification record IDs are
 refused. See the [non-activating example](/use-cases/#inspect-the-optional-executor-boundary).
 
+`call` waits two seconds for the broker's reply. If the request was sent and no
+reply arrives in time, `call` fails with `outcome_unknown`: the broker may still
+admit the request (a `serve` that is still starting answers late), or may not.
+This is the client's own code; `deadline_expired` from the broker means the
+request was not admitted. Reconcile an `outcome_unknown` by sending the same
+request again with the same `request_id`. The reply is then the original receipt,
+marked `replayed`, if the first was admitted, and the request is never admitted
+twice. `call` says so on stderr.
+
 ## Owner configuration and qualification
 
 `RuntimeConfig` version 1 separates these owner-selected settings from caller input:
@@ -71,6 +80,9 @@ refused. See the [non-activating example](/use-cases/#inspect-the-optional-execu
   default. `auto_input: true` separately authorizes automatic content input.
 - `owner_trust`: optional, `false` by default. `true` turns on
   [owner trust](#owner-trust).
+- `startup_timeout_ms`: optional, 30000 by default, from 1000 to 600000. How long
+  a launch waits, from the spawn, for its runtime to report ready. See
+  [runtime startup](#runtime-startup).
 
 ### Control revision at serve start
 
@@ -267,6 +279,41 @@ lock and durable spawn intent precede the OS effect; receipts supplied by a
 caller are not launch authority. Native startup and client I/O share an absolute
 wall-time bound. Control polling and scheduling remain fair while native output
 is buffered. The bootstrap channel is not inherited by the adapter.
+
+### Runtime startup
+
+After the spawn, `serve` waits for the runtime to report ready. In that time the
+runtime checks the pinned programs (it hashes the native executable, which for
+Codex is several hundred megabytes), starts the adapter, and completes
+`initialize`, `session/new` and the mode and model selection. All of it shares one
+deadline, `startup_timeout_ms` (30 seconds by default) counted from the spawn; no
+step gets a budget of its own. A warm Codex start measured about 1.5 to 2 seconds
+in a release build, and a debug build spends several seconds on the hash alone.
+The runtime reports ready as soon as it is, so a longer wait only delays noticing
+an adapter that hangs.
+
+If the runtime never reports ready, the execution is `unknown` and its status
+carries `startup_failure`:
+
+| Field | Meaning |
+|---|---|
+| `code` | `startup_timeout` (the deadline passed), `adapter_exited` (the adapter exited during startup), `runtime_exited` (the runtime exited with its adapter still running or never started) or `bootstrap_protocol_error` (the runtime answered, but not with a valid ready report) |
+| `exit_status` | The adapter's exit status for `adapter_exited`, the runtime's for `runtime_exited`; otherwise `null` |
+| `phase` | The last step the runtime began: `checking` (policy and pin checks, including the hash), `initialize`, `session_new` or `configure` (mode and model); `null` if it recorded none |
+| `timeout_ms` | The configured deadline |
+| `elapsed_ms` | How long the launch waited |
+| `local_log` | `true` when the execution's local `stderr.log` is not empty |
+
+Status carries no runtime or adapter output. The adapter's stderr goes to
+`stderr.log` in the execution's directory under `paths.runtime_root`, mode 0600,
+for the owner to read on the host, and a runtime that fails adds one line of its
+own (`xmsg-executor runtime: …`, at most 512 bytes). Adapter output past 64 KiB is
+read and dropped, so the log stays bounded and a chatty adapter never blocks. An
+unreadable stored failure is left out of status rather than failing it. Nothing filters it, so treat it as you would the adapter's own logs.
+
+The adapter runs with only the `launch_environment` variables (`PATH`, and `HOME`
+when `account_home` is set) and the pinned native path. Codex finds its sign-in
+and configuration under that home.
 
 Workspaces bind an owner-approved repository, immutable base and destination
 root. Identity, HEAD and worktree inventory are revalidated before execution;

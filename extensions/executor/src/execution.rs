@@ -62,6 +62,7 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
       CREATE TABLE IF NOT EXISTS execution_content(session_id TEXT NOT NULL,generation INTEGER NOT NULL,message_id TEXT NOT NULL,record TEXT NOT NULL,bytes INTEGER NOT NULL,PRIMARY KEY(session_id,generation,message_id));
       CREATE TABLE IF NOT EXISTS execution_events(session_id TEXT NOT NULL,generation INTEGER NOT NULL,cursor INTEGER NOT NULL,event TEXT NOT NULL,PRIMARY KEY(session_id,generation,cursor));
       CREATE TABLE IF NOT EXISTS pre_launch_failures(admission_id INTEGER PRIMARY KEY,code TEXT NOT NULL,observed_at INTEGER NOT NULL,detail TEXT);
+      CREATE TABLE IF NOT EXISTS startup_failures(session_id TEXT NOT NULL,generation INTEGER NOT NULL,failure TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS bus_addresses(session_id TEXT NOT NULL,generation INTEGER NOT NULL,address TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS replacements(admission_id INTEGER PRIMARY KEY,session_id TEXT NOT NULL,from_generation INTEGER NOT NULL,reason TEXT NOT NULL,note TEXT,state TEXT NOT NULL,record TEXT,next_workspace TEXT,created_at INTEGER NOT NULL);
       CREATE UNIQUE INDEX IF NOT EXISTS replacements_active ON replacements(session_id) WHERE state IN('admitted','stopped');").map_err(storage)?;
@@ -255,6 +256,16 @@ pub(crate) fn journal_reports(
         )
         .map_err(storage)?
     };
+    let startup_failure = db
+        .query_row(
+            "SELECT failure FROM startup_failures WHERE session_id=?1 AND generation=?2",
+            params![session, integer(generation)?],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(storage)?
+        // A row this build cannot read is dropped from status, never an error for the session.
+        .and_then(|raw| serde_json::from_str(&raw).ok());
     let replacement_status: Option<(i64, i64, String, String)> = db
         .query_row(
             "SELECT admission_id,from_generation,state,reason FROM replacements WHERE session_id=?1 ORDER BY admission_id DESC LIMIT 1",
@@ -362,6 +373,7 @@ pub(crate) fn journal_reports(
             ready: running && address.is_some(),
             address,
             replacement: status_replacement,
+            startup_failure,
         },
         NormalizedResult {
             session_id: session.clone(),
@@ -888,6 +900,23 @@ impl Journal {
         }
         .map(drop)
         .map_err(journal::metadata_error)
+    }
+    pub(crate) fn record_startup_failure(
+        &mut self,
+        id: &ExecutionIdentity,
+        failure: &crate::protocol::StartupFailure,
+    ) -> Result<(), ErrorCode> {
+        self.db
+            .execute(
+                "INSERT OR REPLACE INTO startup_failures(session_id,generation,failure) VALUES(?1,?2,?3)",
+                params![
+                    id.session_id,
+                    integer(id.generation)?,
+                    serde_json::to_string(failure).map_err(storage)?
+                ],
+            )
+            .map_err(storage)?;
+        Ok(())
     }
     pub(crate) fn mark_execution(
         &mut self,

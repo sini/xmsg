@@ -189,6 +189,11 @@ impl OwnerRuntimeConfig {
                         python: p.python.clone(),
                     }
                 },
+                // The python fixture backend answers at once; its fault tests keep the short wait.
+                startup_timeout: p
+                    .acp_configuration
+                    .as_ref()
+                    .map_or(Duration::from_secs(3), |c| c.startup_timeout()),
                 #[cfg(test)]
                 accept_probe: p.accept_probe.clone(),
                 environment: p
@@ -232,6 +237,7 @@ impl OwnerRuntimeConfig {
                 #[cfg(test)]
                 fixture_records: Some(policy.fixture_records()),
             },
+            startup_timeout: policy.configuration.startup_timeout(),
             #[cfg(test)]
             accept_probe: None,
             environment: Some(environment),
@@ -290,6 +296,8 @@ struct TrustedProgram {
     executable: PathBuf,
     args: Vec<String>,
     backend: crate::runtime_process::Backend,
+    /// How long the launch waits for the runtime's ready report.
+    startup_timeout: Duration,
     environment: Option<Vec<(std::ffi::OsString, std::ffi::OsString)>>,
     #[cfg(test)]
     accept_probe: Option<PathBuf>,
@@ -603,6 +611,66 @@ struct OwnedProcessGroup {
     bootstrap: Option<ChildManifest>,
 }
 
+/// The runtime's and its adapter's stderr, one private file per execution under the runtime root.
+pub(crate) const STDERR_LOG: &str = "stderr.log";
+/// Adapter output past this many bytes is read and dropped, so the log stays bounded.
+pub(crate) const MAX_STDERR_LOG: u64 = 64 * 1024;
+/// The runtime's own error line in that log is cut to this many bytes.
+const MAX_RUNTIME_LINE: usize = 512;
+
+pub(crate) fn open_stderr_log(directory: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(directory.join(STDERR_LOG))
+}
+
+/// Names why a launch got no ready report, from what `serve` saw and the runtime's own marker.
+fn startup_failure(
+    startup: &Result<SupervisorHello, SupervisorError>,
+    runtime: &mut Child,
+    directory: &Path,
+    timeout: Duration,
+    elapsed: Duration,
+) -> crate::protocol::StartupFailure {
+    use crate::protocol::StartupFailureCode as Code;
+    let marker = crate::runtime_process::StartupMarker::read(directory);
+    let timed_out = matches!(startup, Err(SupervisorError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut)
+        || marker.is_some_and(|m| m.timed_out);
+    let (code, exit_status) = if timed_out {
+        (Code::StartupTimeout, None)
+    } else if let Some(m) = marker.filter(|m| m.adapter_exited) {
+        (Code::AdapterExited, m.adapter_status)
+    } else if startup.is_ok() {
+        (Code::BootstrapProtocolError, None)
+    } else {
+        // A closed startup channel means the runtime is exiting; give it a moment to be reaped.
+        let mut exited = None;
+        for _ in 0..50 {
+            if let Ok(Some(status)) = runtime.try_wait() {
+                exited = Some(status.code());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        match exited {
+            Some(status) => (Code::RuntimeExited, status),
+            None => (Code::BootstrapProtocolError, None),
+        }
+    };
+    let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    crate::protocol::StartupFailure {
+        code,
+        exit_status,
+        phase: marker.map(|m| m.phase),
+        timeout_ms: millis(timeout),
+        elapsed_ms: millis(elapsed),
+        local_log: fs::metadata(directory.join(STDERR_LOG)).is_ok_and(|m| m.len() > 0),
+    }
+}
+
 fn negative_owned_group(group: i32) -> Result<i32, SupervisorError> {
     if group <= 1 {
         return Err(SupervisorError::Unknown);
@@ -803,6 +871,9 @@ impl SupervisorController {
         #[cfg(test)]
         self.fixture_pause("before_spawn", 0)?;
         journal.commit_spawn_intent(&lease, clock()?)?;
+        let startup_timeout = program.startup_timeout;
+        // The one startup deadline runs from the spawn, as the runtime's own does.
+        let startup_wait = std::time::Instant::now();
         let mut group = match OwnedProcessGroup::spawn(
             program,
             &lease.identity,
@@ -829,22 +900,8 @@ impl SupervisorController {
                 .mark_execution(&lease.identity, false)?;
             return Err(error);
         }
-        #[cfg(test)]
-        let startup_wait = std::time::Instant::now();
-        #[cfg(test)]
-        let startup: Result<SupervisorHello, _> = if self
-            .config
-            .fixture
-            .as_ref()
-            .is_some_and(|fixture| fixture.acp_configuration.is_some())
-        {
-            // Fake ACP bootstrap must reach the verified hello before a fault oracle can run.
-            read_frame_until(&group.startup, startup_wait + Duration::from_secs(15))
-        } else {
-            read_frame(&group.startup)
-        };
-        #[cfg(not(test))]
-        let startup = read_frame::<SupervisorHello>(&group.startup);
+        let startup =
+            read_frame_until::<SupervisorHello>(&group.startup, startup_wait + startup_timeout);
         let hello: SupervisorHello = match startup {
             Ok(hello)
                 if hello.identity == lease.identity
@@ -862,12 +919,18 @@ impl SupervisorController {
                         serde_json::to_vec(&receipt).unwrap(),
                     );
                 }
+                let elapsed = startup_wait.elapsed();
+                let failure = startup_failure(
+                    &_invalid,
+                    &mut group.child,
+                    &lock.directory,
+                    startup_timeout,
+                    elapsed,
+                );
                 let _ = group.abort_owned();
-                service
-                    .journal
-                    .lock()
-                    .map_err(|_| ErrorCode::Storage)?
-                    .mark_execution(&lease.identity, false)?;
+                let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+                journal.mark_execution(&lease.identity, false)?;
+                journal.record_startup_failure(&lease.identity, &failure)?;
                 return Err(SupervisorError::Unknown);
             }
         };
@@ -1404,7 +1467,21 @@ fn run_supervisor_process_at(
             .map(|trace| PathBuf::from(trace).with_extension("runtime-result")),
         _ => None,
     };
-    let result = run_supervisor_until(manifest, expires);
+    let log_directory = manifest.socket.parent().map(Path::to_path_buf);
+    let result = run_supervisor_until(manifest, expires, started);
+    if let (Err(error), Some(directory)) = (&result, log_directory) {
+        // The runtime's own last word, one bounded line, beside its adapter's output.
+        let mut line = format!("xmsg-executor runtime: {error}");
+        let mut cut = line.len().min(MAX_RUNTIME_LINE);
+        while !line.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        line.truncate(cut);
+        line.push('\n');
+        if let Ok(mut log) = open_stderr_log(&directory) {
+            let _ = log.write_all(line.as_bytes());
+        }
+    }
     #[cfg(test)]
     if let Some(destination) = diagnostic_path {
         let receipt = serde_json::json!({"error":result.as_ref().err().map(|e|format!("{e:?}")),"elapsed_ms":started.elapsed().as_millis(),"pid":std::process::id()});
@@ -1488,6 +1565,7 @@ pub(crate) fn run_inherited(fd: RawFd, max_wall_ms: u64) -> Result<(), Superviso
 fn run_supervisor_until(
     manifest: ChildManifest,
     expires: std::time::Instant,
+    started: std::time::Instant,
 ) -> Result<(), SupervisorError> {
     #[cfg(test)]
     if matches!(
@@ -1496,7 +1574,7 @@ fn run_supervisor_until(
     ) {
         return run_fixture_supervisor_until(manifest, expires);
     }
-    crate::runtime_process::run_until(manifest, expires)
+    crate::runtime_process::run_until(manifest, expires, started)
 }
 
 #[cfg(test)]

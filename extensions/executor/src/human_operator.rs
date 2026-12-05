@@ -109,10 +109,23 @@ fn exchange<B: serde::Serialize, R: serde::de::DeserializeOwned>(
     }
     bounded.write_all(&encoded).map_err(failure)?;
     bounded.write_all(b"\n").map_err(failure)?;
-    let bytes = crate::unix::line(
-        &mut BufReader::new(bounded),
-        crate::framing::MAX_FRAME_BYTES,
-    )?;
+    let mut reader = BufReader::new(bounded);
+    // No reply by the deadline is not a malformed one: the broker may still admit the request.
+    // Its outcome is unknown, and the same request_id replays the receipt.
+    if reader
+        .fill_buf()
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::TimedOut {
+                ErrorCode::OutcomeUnknown
+            } else {
+                ErrorCode::MalformedFrame
+            }
+        })?
+        .is_empty()
+    {
+        return Err(ErrorCode::MalformedFrame);
+    }
+    let bytes = crate::unix::line(&mut reader, crate::framing::MAX_FRAME_BYTES)?;
     match serde_json::from_slice::<crate::unix::WireReply<R>>(&bytes).map_err(failure)? {
         crate::unix::WireReply::Ok { result } => Ok(result),
         crate::unix::WireReply::Error { code } => Err(code),
@@ -234,6 +247,27 @@ pub(crate) fn confirm(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // A broker still working past the client's deadline may yet admit the request.
+    #[test]
+    fn a_reply_that_misses_the_deadline_is_outcome_unknown_not_malformed() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let private = root.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = private.join("lifecycle.sock");
+        let listener = crate::unix::bind_private_socket(&socket).unwrap();
+        let held = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(3));
+            drop(stream);
+        });
+        let started = Instant::now();
+        let result = exchange::<_, serde_json::Value>(&socket, None, &serde_json::json!({}));
+        assert_eq!(result.unwrap_err(), ErrorCode::OutcomeUnknown);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        held.join().unwrap();
+    }
     #[test]
     fn role_client_uses_the_same_canonical_parent_as_the_bound_server() {
         use std::os::{fd::AsRawFd, unix::fs::PermissionsExt};

@@ -39,7 +39,70 @@ pub(crate) enum Backend {
     },
 }
 
-pub(crate) fn run_until(manifest: ChildManifest, expires: Instant) -> Result<(), SupervisorError> {
+/// Where a runtime's startup got to, kept in its execution directory for `serve` to read if the
+/// ready report never comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StartupMarker {
+    pub(crate) phase: StartupPhase,
+    pub(crate) adapter_exited: bool,
+    pub(crate) adapter_status: Option<i32>,
+    pub(crate) timed_out: bool,
+}
+pub(crate) use crate::protocol::StartupPhase;
+pub(crate) const STARTUP_MARKER: &str = "startup.json";
+impl StartupMarker {
+    fn write(&self, directory: &std::path::Path) -> Result<(), SupervisorError> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(directory.join(STARTUP_MARKER))?;
+        std::io::Write::write_all(
+            &mut file,
+            &serde_json::to_vec(self).map_err(|_| SupervisorError::Protocol)?,
+        )?;
+        Ok(())
+    }
+    pub(crate) fn read(directory: &std::path::Path) -> Option<Self> {
+        let raw = std::fs::read(directory.join(STARTUP_MARKER)).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+}
+
+/// Appends the adapter's stderr to the execution's log up to its bound, then drains the rest, so
+/// a chatty adapter neither fills the disk nor blocks on a full pipe.
+fn copy_adapter_stderr(
+    mut stderr: std::process::ChildStderr,
+    directory: &std::path::Path,
+) -> Result<StderrCopy, SupervisorError> {
+    let mut log = crate::supervisor::open_stderr_log(directory)?;
+    let (done, copied) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("adapter-stderr".into())
+        .spawn(move || {
+            let mut kept = std::io::Read::take(&mut stderr, crate::supervisor::MAX_STDERR_LOG);
+            let _ = std::io::copy(&mut kept, &mut log);
+            let _ = done.try_send(());
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        })?;
+    Ok(StderrCopy(copied))
+}
+/// Dropped when the runtime ends: waits briefly for a dead adapter's last words to reach the log.
+struct StderrCopy(std::sync::mpsc::Receiver<()>);
+impl Drop for StderrCopy {
+    fn drop(&mut self) {
+        let _ = self.0.recv_timeout(Duration::from_secs(1));
+    }
+}
+
+pub(crate) fn run_until(
+    manifest: ChildManifest,
+    expires: Instant,
+    started: Instant,
+) -> Result<(), SupervisorError> {
     let (configuration, admission, load_native) = match &manifest.backend {
         Backend::Acp {
             configuration,
@@ -50,6 +113,20 @@ pub(crate) fn run_until(manifest: ChildManifest, expires: Instant) -> Result<(),
         #[cfg(test)]
         _ => return Err(SupervisorError::Protocol),
     };
+    // One startup deadline from the spawn: the checks, the adapter start and every bootstrap reply.
+    let ready_by = expires.min(started + configuration.startup_timeout());
+    let directory = manifest
+        .socket
+        .parent()
+        .ok_or(SupervisorError::Directory)?
+        .to_owned();
+    let mut marker = StartupMarker {
+        phase: StartupPhase::Checking,
+        adapter_status: None,
+        adapter_exited: false,
+        timed_out: false,
+    };
+    marker.write(&directory)?;
     // An owner-trust fixture runs the production policy, which derives its own records.
     #[cfg(test)]
     let fixture_records = match &manifest.backend {
@@ -132,24 +209,7 @@ pub(crate) fn run_until(manifest: ChildManifest, expires: Instant) -> Result<(),
         .current_dir(&manifest.workspace)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(test)]
-    if matches!(
-        &manifest.backend,
-        Backend::Acp {
-            fixture_records: Some(_),
-            ..
-        }
-    ) {
-        if let Some(trace) = program.arguments.get(1) {
-            let stderr = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(std::path::Path::new(trace).with_extension("native-stderr"))?;
-            command.stderr(Stdio::from(stderr));
-        }
-    }
+        .stderr(Stdio::piped());
     match selected.harness {
         crate::protocol::Harness::Claude => {
             command.env("CLAUDE_CODE_EXECUTABLE", &program.native.path);
@@ -171,88 +231,118 @@ pub(crate) fn run_until(manifest: ChildManifest, expires: Instant) -> Result<(),
     native_descriptors_cloexec(&mut command)?;
     let mut backend =
         journal.spawn_native_backend(admission, &manifest.identity, &unix_now, &mut command)?;
+    let _stderr = copy_adapter_stderr(
+        backend.stderr.take().ok_or(SupervisorError::Protocol)?,
+        &directory,
+    )?;
     let mut input = backend.stdin.take().ok_or(SupervisorError::Protocol)?;
     let mut output = backend.stdout.take().ok_or(SupervisorError::Protocol)?;
     let output_fd = output.as_raw_fd();
     let mut reader = FrameReader::new(BufReader::new(DeadlineIo::new(&mut output, expires)?));
-    let pin = crate::capability::builtin_pins()
-        .map_err(|_| ErrorCode::InvalidConfiguration)?
-        .pins
-        .into_iter()
-        .find(|p| p.pin.id == selected.qualification.pin_id)
-        .ok_or(ErrorCode::NotSupported)?
-        .pin;
-    let adapter = launch_adapter(&pin, configuration, &selected, program)?;
-    let model_declared = adapter.declared_model().is_some();
-    let mut driver = Driver::new(adapter);
-    let id = initialize_command(
-        &mut journal,
-        &manifest,
-        &mut driver,
-        &mut input,
-        crate::acp::Command::Initialize {
-            client_name: "xmsg-executor".into(),
-        },
-        expires,
-    )?;
-    finish_initialization(&mut reader, &mut driver, &id, &mut input, expires)?;
-    let mut content = RuntimeContent::prepare(configuration, &manifest)?;
-    let mcp_servers = content
-        .as_ref()
-        .map(|content| vec![content.descriptor.clone()])
-        .unwrap_or_default();
-    let session = match load_native {
-        Some(id) => crate::acp::Command::LoadSession {
-            native_session_id: id.clone(),
-            cwd: manifest.workspace.to_string_lossy().into_owned(),
-            mcp_servers: mcp_servers.clone(),
-        },
-        None => crate::acp::Command::NewSession {
-            cwd: manifest.workspace.to_string_lossy().into_owned(),
-            mcp_servers,
-        },
-    };
-    let id = initialize_command(
-        &mut journal,
-        &manifest,
-        &mut driver,
-        &mut input,
-        session,
-        expires,
-    )?;
-    finish_initialization(&mut reader, &mut driver, &id, &mut input, expires)?;
-    let native_session_id = driver
-        .native_session_id()
-        .ok_or(ErrorCode::NotSupported)?
-        .to_owned();
-    for operation in [
-        crate::acp::Command::SetMode {
-            native_session_id: native_session_id.clone(),
-            mode_id: program.native_mode.clone(),
-        },
-        crate::acp::Command::SetModel {
-            native_session_id: native_session_id.clone(),
-            model_id: program.native_model_id.clone(),
-        },
-    ] {
-        if model_declared && matches!(operation, crate::acp::Command::SetModel { .. }) {
-            continue;
-        }
+    let bootstrap = (|| -> Result<_, SupervisorError> {
+        let pin = crate::capability::builtin_pins()
+            .map_err(|_| ErrorCode::InvalidConfiguration)?
+            .pins
+            .into_iter()
+            .find(|p| p.pin.id == selected.qualification.pin_id)
+            .ok_or(ErrorCode::NotSupported)?
+            .pin;
+        let adapter = launch_adapter(&pin, configuration, &selected, program)?;
+        let model_declared = adapter.declared_model().is_some();
+        let mut driver = Driver::new(adapter);
+        marker.phase = StartupPhase::Initialize;
+        marker.write(&directory)?;
         let id = initialize_command(
             &mut journal,
             &manifest,
             &mut driver,
             &mut input,
-            operation,
-            expires,
+            crate::acp::Command::Initialize {
+                client_name: "xmsg-executor".into(),
+            },
+            ready_by,
         )?;
-        finish_initialization(&mut reader, &mut driver, &id, &mut input, expires)?;
-    }
-    if !driver.human_mode_observed()
-        || driver.observed_model_id() != Some(program.native_model_id.as_str())
-    {
-        return Err(ErrorCode::NotSupported.into());
-    }
+        finish_initialization(&mut reader, &mut driver, &id, &mut input, ready_by)?;
+        let content = RuntimeContent::prepare(configuration, &manifest)?;
+        let mcp_servers = content
+            .as_ref()
+            .map(|content| vec![content.descriptor.clone()])
+            .unwrap_or_default();
+        let session = match load_native {
+            Some(id) => crate::acp::Command::LoadSession {
+                native_session_id: id.clone(),
+                cwd: manifest.workspace.to_string_lossy().into_owned(),
+                mcp_servers: mcp_servers.clone(),
+            },
+            None => crate::acp::Command::NewSession {
+                cwd: manifest.workspace.to_string_lossy().into_owned(),
+                mcp_servers,
+            },
+        };
+        marker.phase = StartupPhase::SessionNew;
+        marker.write(&directory)?;
+        let id = initialize_command(
+            &mut journal,
+            &manifest,
+            &mut driver,
+            &mut input,
+            session,
+            ready_by,
+        )?;
+        finish_initialization(&mut reader, &mut driver, &id, &mut input, ready_by)?;
+        let native_session_id = driver
+            .native_session_id()
+            .ok_or(ErrorCode::NotSupported)?
+            .to_owned();
+        marker.phase = StartupPhase::Configure;
+        marker.write(&directory)?;
+        for operation in [
+            crate::acp::Command::SetMode {
+                native_session_id: native_session_id.clone(),
+                mode_id: program.native_mode.clone(),
+            },
+            crate::acp::Command::SetModel {
+                native_session_id: native_session_id.clone(),
+                model_id: program.native_model_id.clone(),
+            },
+        ] {
+            if model_declared && matches!(operation, crate::acp::Command::SetModel { .. }) {
+                continue;
+            }
+            let id = initialize_command(
+                &mut journal,
+                &manifest,
+                &mut driver,
+                &mut input,
+                operation,
+                ready_by,
+            )?;
+            finish_initialization(&mut reader, &mut driver, &id, &mut input, ready_by)?;
+        }
+        if !driver.human_mode_observed()
+            || driver.observed_model_id() != Some(program.native_model_id.as_str())
+        {
+            return Err(ErrorCode::NotSupported.into());
+        }
+        Ok((driver, native_session_id, content))
+    })();
+    let (driver, native_session_id, mut content) = match bootstrap {
+        Ok(ready) => ready,
+        Err(error) => {
+            marker.timed_out = Instant::now() >= ready_by;
+            // An adapter that closed its output is usually exiting; give it a moment to be reaped.
+            for _ in 0..20 {
+                if let Ok(Some(status)) = backend.try_wait() {
+                    marker.adapter_exited = true;
+                    marker.adapter_status = status.code();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = marker.write(&directory);
+            return Err(error);
+        }
+    };
     let mut epoch = [0; 16];
     getrandom::fill(&mut epoch).map_err(|_| ErrorCode::Storage)?;
     let binding = NativeBinding {
@@ -288,7 +378,7 @@ pub(crate) fn run_until(manifest: ChildManifest, expires: Instant) -> Result<(),
         #[cfg(test)]
         refresh_caller_fixtures: fixture_records.is_some(),
     };
-    let hello_deadline = expires.min(Instant::now() + Duration::from_secs(2));
+    let hello_deadline = ready_by.min(Instant::now() + Duration::from_secs(2));
     crate::supervisor::frame_until(
         &mut startup,
         &session.hello(hello_deadline)?,
@@ -593,7 +683,11 @@ fn finish_initialization(
     expires: Instant,
 ) -> Result<(), SupervisorError> {
     loop {
-        let frame = native_frame(reader, expires)?;
+        reader.inner_mut().get_mut().set_deadline(expires);
+        let frame = reader
+            .next_frame()
+            .map_err(|_| SupervisorError::Protocol)?
+            .ok_or(SupervisorError::Unknown)?;
         let done = matches!(&frame,Frame::Success(reply) if &reply.id==expected);
         let events = driver
             .observe(frame)
