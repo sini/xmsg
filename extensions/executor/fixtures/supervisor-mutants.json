@@ -172,8 +172,8 @@
   {
     "id": "pr3-no-pid-fallback",
     "file": "extensions/executor/src/supervisor.rs",
-    "needle": "        Err(_) => {\n            service\n                .journal\n                .lock()\n                .map_err(|_| ErrorCode::Storage)?\n                .mark_execution(&old.identity, false)?;",
-    "replacement": "        Err(_) => {\n            if let Some(pid) = old.diagnostic_pid {\n                unsafe {\n                    libc::kill(pid as i32, libc::SIGKILL);\n                }\n            }\n            service\n                .journal\n                .lock()\n                .map_err(|_| ErrorCode::Storage)?\n                .mark_execution(&old.identity, false)?;",
+    "needle": "            Err(_) => Unanswered::Silent,",
+    "replacement": "            Err(_) => {\n                if let Some(pid) = old.diagnostic_pid {\n                    unsafe {\n                        libc::kill(pid as i32, libc::SIGKILL);\n                    }\n                }\n                Unanswered::Silent\n            }",
     "test": "missing_supervisor_stays_unknown_consumes_slot_and_never_kills_diagnostic_pid",
     "assertion": "diagnostic PID was used as kill authority",
     "test_module": "supervisor::tests",

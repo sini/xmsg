@@ -618,7 +618,7 @@ fn local_node_name() -> String {
 }
 fn acp_lease_state(root: &Path, identity: &ExecutionIdentity) -> String {
     let lease = root
-        .join(component(&identity.session_id, identity.generation))
+        .join(runtime_component(&identity.session_id, identity.generation))
         .join("execution.lock");
     let file = match fs::OpenOptions::new()
         .read(true)
@@ -665,7 +665,7 @@ fn acp_failure_snapshot(
         .collect();
     let startup_error = fs::read(
         runtime
-            .join(component(&identity.session_id, identity.generation))
+            .join(runtime_component(&identity.session_id, identity.generation))
             .join("startup-error.json"),
     )
     .ok()
@@ -1282,7 +1282,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             assert_eq!(reply.pre_launch_failure, replay.pre_launch_failure);
             if let Some(status) = reply.status {
                 assert_eq!(status.source, crate::protocol::ObservationSource::Journal);
-                assert_eq!(status.state, crate::protocol::SessionState::Unknown);
+                assert_eq!(status.state, crate::protocol::SessionState::Failed);
             }
             if let Some(result) = reply.result {
                 assert_eq!(result.outcome, crate::protocol::Outcome::Failed);
@@ -1456,7 +1456,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
         let log = fs::read(
             runtime
                 .root
-                .join(component("session-1", 1))
+                .join(runtime_component("session-1", 1))
                 .join(crate::supervisor::STDERR_LOG),
         )
         .unwrap_or_default();
@@ -1561,7 +1561,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             }
             Err(error) => serde_json::json!({"error":format!("{error:?}")}),
         };
-        let diagnostic = serde_json::json!({"startup":startup,"snapshot":snapshot,"child_result":read("runtime-result"),"stderr_log":identity.as_ref().map(|id| String::from_utf8_lossy(&fs::read(runtime.root.join(component(&id.session_id, id.generation)).join(crate::supervisor::STDERR_LOG)).unwrap_or_default()).into_owned()),"fd_expected":read("fd-expected"),"native_env":read("native-env")});
+        let diagnostic = serde_json::json!({"startup":startup,"snapshot":snapshot,"child_result":read("runtime-result"),"stderr_log":identity.as_ref().map(|id| String::from_utf8_lossy(&fs::read(runtime.root.join(runtime_component(&id.session_id, id.generation)).join(crate::supervisor::STDERR_LOG)).unwrap_or_default()).into_owned()),"fd_expected":read("fd-expected"),"native_env":read("native-env")});
         if let Some(receipt) = std::env::var_os("XMSG_EXECUTOR_PROOF_CHILDREN") {
             let _ = fs::write(
                 PathBuf::from(receipt).with_extension("fixture-failure.json"),
@@ -1713,6 +1713,38 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             "serve left the supervisor that ended on its own unreaped"
         );
         assert!(launched.is_empty(), "serve kept a reaped supervisor");
+        let journal = service.journal.lock().unwrap();
+        let settled = journal
+            .execution(&started.identity.session_id, started.identity.generation)
+            .unwrap()
+            .unwrap();
+        let status = crate::execution::journal_reports(
+            &journal.db,
+            &Target::Session {
+                session_id: started.identity.session_id.clone(),
+            },
+            now,
+        )
+        .unwrap()
+        .0;
+        let audited: i64 = journal
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM audit WHERE event='runtime_exited: signal 9'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            (settled.state, status.state, status.ready, audited),
+            (
+                ExecutionState::Stopped,
+                crate::protocol::SessionState::Stopped,
+                false,
+                1
+            ),
+            "a runtime that died stayed journaled as running"
+        );
         return;
     }
     let prompt_result = accept_fixture(&barrier, "real ACP prompt effect");
@@ -2664,8 +2696,8 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
         let socket = controller
             .config
             .root
-            .join(component("session-1", 1))
-            .join("supervisor.sock");
+            .join(runtime_component("session-1", 1))
+            .join(crate::supervisor::SUPERVISOR_SOCKET);
         let mut steer = blocking_fixture_stream(UnixStream::connect(&socket).unwrap()).unwrap();
         frame(
             &mut steer,
@@ -3188,7 +3220,7 @@ fn supervisor_starts(f: &Fixture) -> Vec<u32> {
     let log = f
         .runtime
         .root
-        .join(component("session-1", 1))
+        .join(runtime_component("session-1", 1))
         .join("supervisor-starts.log");
     fs::read_to_string(log)
         .unwrap_or_default()
@@ -3925,8 +3957,8 @@ impl Drop for Fixture {
             let socket = self
                 .runtime
                 .root
-                .join(component(&identity.session_id, identity.generation))
-                .join("supervisor.sock");
+                .join(runtime_component(&identity.session_id, identity.generation))
+                .join(crate::supervisor::SUPERVISOR_SOCKET);
             let _ = call(&socket, &identity, true);
         }
     }
@@ -3997,8 +4029,8 @@ fn wrong_supervisor_nonce_cannot_stop_an_owned_backend() {
     let socket = f
         .runtime
         .root
-        .join(component("session-1", 1))
-        .join("supervisor.sock");
+        .join(runtime_component("session-1", 1))
+        .join(crate::supervisor::SUPERVISOR_SOCKET);
     assert!(call(&socket, &wrong, true).is_err());
     let after = call(&socket, &running.identity, false);
     assert!(
@@ -4153,7 +4185,7 @@ fn concurrent_brokers_consume_one_launch_and_one_process() {
     let marker = f
         .runtime
         .root
-        .join(component("session-1", 1))
+        .join(runtime_component("session-1", 1))
         .join("supervisor-starts.log");
     let starts = fs::read_to_string(marker).unwrap();
     assert_eq!(
@@ -4177,8 +4209,8 @@ fn authenticated_event_cursor_reconnect_is_bounded_and_monotonic() {
     let socket = f
         .runtime
         .root
-        .join(component("session-1", 1))
-        .join("supervisor.sock");
+        .join(runtime_component("session-1", 1))
+        .join(crate::supervisor::SUPERVISOR_SOCKET);
     let mut stream = UnixStream::connect(socket).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -4291,7 +4323,7 @@ fn mismatched_live_hello_cannot_publish_running_state() {
             .unwrap()
             .commit_spawn_intent(&lease, 100)
             .unwrap();
-        let socket = lock.directory.join("supervisor.sock");
+        let socket = lock.directory.join(crate::supervisor::SUPERVISOR_SOCKET);
         let listener = UnixListener::bind(&socket).unwrap();
         fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
         let mut bad = lease.identity.clone();
@@ -4733,8 +4765,8 @@ fn stalled_accepted_client_cannot_postpone_execution_wall_budget() {
     let socket = f
         .runtime
         .root
-        .join(component("session-1", 1))
-        .join("supervisor.sock");
+        .join(runtime_component("session-1", 1))
+        .join(crate::supervisor::SUPERVISOR_SOCKET);
     let (mut spawn_gate, spawn_gate_child) = UnixStream::pair().unwrap();
     let mut cfg = fake_runtime(&f);
     cfg.barrier = Some(FixtureBarrier {
@@ -5457,8 +5489,8 @@ fn r3_replace_no_launch_on_unproved_stop() {
         .configuration
         .paths
         .runtime_root
-        .join(component("session-1", 1));
-    let _ = fs::remove_file(sock_dir.join("supervisor.sock"));
+        .join(runtime_component("session-1", 1));
+    let _ = fs::remove_file(sock_dir.join(crate::supervisor::SUPERVISOR_SOCKET));
 
     h.service
         .lifecycle(peer(), replace_req("replace-r3", 1, None), h.now)
@@ -6669,8 +6701,8 @@ fn g6_unknown_execution_is_not_already_over() {
         .configuration
         .paths
         .runtime_root
-        .join(component("session-1", 1))
-        .join("supervisor.sock");
+        .join(runtime_component("session-1", 1))
+        .join(crate::supervisor::SUPERVISOR_SOCKET);
     let _ = fs::remove_file(sock);
 
     h.service
@@ -6725,4 +6757,754 @@ fn r1b_team_replace_grant_authorizes_nothing() {
         }
     );
     cleanup_launched(&mut h);
+}
+
+fn kill_group_and_wait(pid: u32) {
+    let leader = i32::try_from(pid).unwrap();
+    assert_eq!(unsafe { libc::kill(-leader, libc::SIGKILL) }, 0);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        unsafe { libc::waitpid(leader, std::ptr::null_mut(), libc::WNOHANG) };
+        if unsafe { libc::kill(-leader, 0) } != 0 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the killed supervisor group never went away");
+}
+/// A stop admitted after the runtime died settles `stopped` against the dead group instead of
+/// staying `unknown` forever.
+#[test]
+fn a_stop_admitted_after_the_runtime_died_settles_stopped() {
+    let f = fixture();
+    let pid = launched_then_serve_exited(&f);
+    let service = restarted_serve(&f);
+    crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
+    kill_group_and_wait(pid);
+    service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: 1,
+                request_id: "stop-after-death".into(),
+                target: Some(Target::Execution {
+                    session_id: "session-1".into(),
+                    generation: 1,
+                }),
+                action: Action::Stop(EmptyArgs::default()),
+                deadline: None,
+            },
+            101,
+        )
+        .unwrap();
+    let stopped = stop_admitted(&f.runtime.root, &service, 2, 101).unwrap();
+    assert_eq!(
+        (stopped.state, execution_state(&service).state),
+        (ExecutionState::Stopped, ExecutionState::Stopped),
+        "a stop of a dead runtime never settled"
+    );
+}
+/// A re-adopted runtime that dies while serve runs is settled by the serve's liveness check:
+/// `stopped`, never ready, with the exit audited.
+#[test]
+fn a_readopted_runtime_that_dies_is_settled_stopped_and_not_ready() {
+    let f = fixture();
+    let pid = launched_then_serve_exited(&f);
+    let service = restarted_serve(&f);
+    crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
+    assert_eq!(execution_state(&service).state, ExecutionState::Running);
+    kill_group_and_wait(pid);
+    for now in 200..210 {
+        crate::supervisor::settle_adopted_exits(&service, &[], now).unwrap();
+        if execution_state(&service).state != ExecutionState::Running {
+            break;
+        }
+    }
+    let status = crate::execution::journal_reports(
+        &service.journal.lock().unwrap().db,
+        &Target::Session {
+            session_id: "session-1".into(),
+        },
+        210,
+    )
+    .unwrap()
+    .0;
+    let audited: i64 = service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT COUNT(*) FROM audit WHERE event='runtime_exited'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            execution_state(&service).state,
+            status.state,
+            status.ready,
+            audited
+        ),
+        (
+            ExecutionState::Stopped,
+            crate::protocol::SessionState::Stopped,
+            false,
+            1
+        ),
+        "a re-adopted runtime that died stayed journaled as running"
+    );
+}
+fn session_status(service: &ControlService, now: i64) -> crate::protocol::StatusReport {
+    crate::execution::journal_reports(
+        &service.journal.lock().unwrap().db,
+        &Target::Session {
+            session_id: "session-1".into(),
+        },
+        now,
+    )
+    .unwrap()
+    .0
+}
+fn audited(service: &ControlService, event: &str) -> i64 {
+    service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT COUNT(*) FROM audit WHERE event LIKE ?1",
+            [event],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+/// A runtime killed mid-session reads not ready at once and is settled `stopped` by the serve
+/// pass, with its exit audited.
+#[test]
+fn a_runtime_killed_mid_session_is_never_ready_and_settles_stopped_with_its_exit() {
+    let f = fixture();
+    admit(&f);
+    let mut launched = Vec::new();
+    let running = SupervisorController::new(fake_runtime(&f))
+        .start_admitted_tracked(&f.service, 1, &|| Ok(100), &mut launched)
+        .unwrap();
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .set_bus_address(&running.identity, Some("team_a@node"))
+        .unwrap();
+    assert!(
+        session_status(&f.service, 101).ready,
+        "a live runtime with an address read not ready"
+    );
+    let leader = i32::try_from(running.diagnostic_pid.unwrap()).unwrap();
+    assert_eq!(unsafe { libc::kill(-leader, libc::SIGKILL) }, 0);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while execution_state(&f.service).state == ExecutionState::Running {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the dead runtime was never settled"
+        );
+        crate::operator::settle_ended(&f.service, &mut launched);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let status = session_status(&f.service, 102);
+    assert_eq!(
+        (
+            execution_state(&f.service).state,
+            status.state,
+            status.ready,
+            audited(&f.service, "runtime_exited: signal 9")
+        ),
+        (
+            ExecutionState::Stopped,
+            crate::protocol::SessionState::Stopped,
+            false,
+            1
+        ),
+        "a runtime killed mid-session was not settled with its reason"
+    );
+}
+/// A re-adopted runtime that dies reads not ready from the moment it is gone, before serve's
+/// liveness pass records its exit.
+#[test]
+fn a_readopted_runtime_reads_not_ready_as_soon_as_it_dies() {
+    let f = fixture();
+    let pid = launched_then_serve_exited(&f);
+    let service = restarted_serve(&f);
+    crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
+    let identity = execution_state(&service).identity;
+    service
+        .journal
+        .lock()
+        .unwrap()
+        .set_bus_address(&identity, Some("team_a@node"))
+        .unwrap();
+    assert!(
+        session_status(&service, 102).ready,
+        "a live runtime with an address read not ready"
+    );
+    kill_group_and_wait(pid);
+    assert_eq!(
+        (
+            execution_state(&service).state,
+            session_status(&service, 103).ready
+        ),
+        (ExecutionState::Running, false),
+        "a dead runtime read ready before serve recorded its exit"
+    );
+}
+/// A graceful close admitted (and possibly claimed) when its runtime dies ends as its Stop
+/// fallback: `stopped` with `close_fallback`, its admission settled, never left pending.
+#[test]
+fn a_graceful_close_pending_when_its_runtime_dies_settles_as_its_stop_fallback() {
+    for (claimed, now) in [(false, 300), (true, 400)] {
+        let f = fixture();
+        let pid = launched_then_serve_exited(&f);
+        let service = restarted_serve(&f);
+        crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
+        service
+            .lifecycle(
+                peer(),
+                ControlRequest {
+                    version: 1,
+                    request_id: "graceful-close".into(),
+                    target: Some(Target::Execution {
+                        session_id: "session-1".into(),
+                        generation: 1,
+                    }),
+                    action: Action::GracefulStop(crate::protocol::GracefulStopArgs::default()),
+                    deadline: None,
+                },
+                101,
+            )
+            .unwrap();
+        if claimed {
+            service
+                .journal
+                .lock()
+                .unwrap()
+                .authorize_stop(2, 101)
+                .unwrap();
+        }
+        kill_group_and_wait(pid);
+        for now in now..now + 10 {
+            crate::supervisor::settle_adopted_exits(&service, &[], now).unwrap();
+            if execution_state(&service).state != ExecutionState::Running {
+                break;
+            }
+        }
+        let status = session_status(&service, now + 10);
+        let effect: String = service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT operation FROM execution_effects WHERE admission_id=2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                status.state,
+                status.close_fallback,
+                status.ready,
+                effect.as_str()
+            ),
+            (
+                crate::protocol::SessionState::Stopped,
+                Some(crate::protocol::CloseFallback::Stop),
+                false,
+                "stop"
+            ),
+            "a graceful close (claimed: {claimed}) was left pending after its runtime died"
+        );
+    }
+}
+/// A supervisor still running after serve restarted but not answering its socket is fenced:
+/// its recorded process group is stopped and the execution recorded `stopped` with the reason.
+#[test]
+fn serve_restart_fences_a_live_supervisor_that_does_not_answer() {
+    let f = fixture();
+    let pid = launched_then_serve_exited(&f);
+    let leader = i32::try_from(pid).unwrap();
+    assert_eq!(unsafe { libc::kill(leader, libc::SIGSTOP) }, 0);
+    let service = restarted_serve(&f);
+    let observed = crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
+    let gone = unsafe { libc::kill(-leader, 0) } != 0;
+    if !gone {
+        unsafe { libc::kill(-leader, libc::SIGKILL) };
+    }
+    assert_eq!(
+        (
+            observed[0].state.clone(),
+            journal_status(&service),
+            gone,
+            audited(&service, "reconciled_fenced: supervisor did not answer")
+        ),
+        (
+            ExecutionState::Stopped,
+            crate::protocol::SessionState::Stopped,
+            true,
+            1
+        ),
+        "a live supervisor that did not answer was left running after serve restarted"
+    );
+}
+/// A process group whose leader is not the process recorded at launch (here: a recorded start
+/// time that does not match) is never signalled; the execution stays `unknown` with the reason.
+#[test]
+fn serve_restart_never_fences_a_group_it_cannot_verify() {
+    let f = fixture();
+    let pid = launched_then_serve_exited(&f);
+    let leader = i32::try_from(pid).unwrap();
+    assert_eq!(unsafe { libc::kill(leader, libc::SIGSTOP) }, 0);
+    restarted_serve(&f)
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute_batch("UPDATE executions SET diagnostic_start=diagnostic_start+1")
+        .unwrap();
+    let service = restarted_serve(&f);
+    let observed = crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
+    let alive = unsafe { libc::kill(-leader, 0) } == 0;
+    unsafe { libc::kill(-leader, libc::SIGKILL) };
+    assert_eq!(
+        (
+            observed[0].state.clone(),
+            alive,
+            audited(&service, "reconciled_unknown: %identity is unverified")
+        ),
+        (ExecutionState::Unknown, true, 1),
+        "an unverified process group was signalled"
+    );
+}
+/// A launch that fails after its reservation is recorded, and a Status read of its session
+/// (not only of its execution) carries the code and the bounded detail.
+#[test]
+fn a_launch_failing_after_its_reservation_is_recorded_and_shown_in_session_status() {
+    let f = fixture();
+    admit(&f);
+    let mut runtime = fake_runtime(&f);
+    runtime.fixture.as_mut().unwrap().executable = f.dir.path().join("absent-fixture");
+    let error = SupervisorController::new(runtime)
+        .start_admitted(&f.service, 1, 101)
+        .unwrap_err();
+    assert_eq!(
+        execution_state(&f.service).state,
+        ExecutionState::Unknown,
+        "the launch did not fail after its reservation"
+    );
+    // What serve's dispatch pass records for a failed launch.
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .fail_before_launch(
+            1,
+            ErrorCode::AttestationUnavailable,
+            Some(&error.to_string()),
+            101,
+        )
+        .unwrap();
+    let mut config = f.config.clone();
+    config.revision = 2;
+    config.grants.push(Grant {
+        principal: "worker".into(),
+        verb: Verb::Status,
+        target: GrantTarget::Session {
+            session_id: "session-1".into(),
+            generation: 1,
+        },
+    });
+    let reply = ControlService::open(
+        &f.dir.path().join("journal.db"),
+        xmsg::client::current_uid(),
+        config,
+        ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+    )
+    .unwrap()
+    .fixture_attributed("worker")
+    .lifecycle(
+        peer(),
+        ControlRequest {
+            version: 1,
+            request_id: "status-after-failed-launch".into(),
+            target: Some(Target::Session {
+                session_id: "session-1".into(),
+            }),
+            action: Action::Status(crate::protocol::ReadArgs {
+                max_events: 10,
+                max_text_bytes: 4096,
+            }),
+            deadline: None,
+        },
+        102,
+    )
+    .unwrap();
+    assert_eq!(
+        reply.pre_launch_failure,
+        Some(crate::control::PreLaunchFailure::Failed {
+            admission_id: 1,
+            code: ErrorCode::AttestationUnavailable,
+            submission: crate::control::PreLaunchSubmission::NotAttempted,
+            detail: Some(error.to_string()),
+        }),
+        "a launch that failed after its reservation was not shown in session status"
+    );
+    assert_ne!(
+        reply.status.unwrap().state,
+        crate::protocol::SessionState::Starting
+    );
+}
+/// A workspace that cannot be prepared after the reservation (an unwritable approved root) is a
+/// configuration refusal, and Status reads `failed` with the failure for both target forms.
+#[test]
+fn a_workspace_refused_after_its_reservation_reads_failed_in_status() {
+    let mut h = replace_harness(false);
+    let roots = h._f.dir.path().join("worktrees");
+    fs::set_permissions(&roots, fs::Permissions::from_mode(0o500)).unwrap();
+    h.service
+        .lifecycle(
+            peer(),
+            ControlRequest::dispatch("dispatch-1".into(), "initial brief".into()),
+            h.now,
+        )
+        .unwrap();
+    let launched = crate::operator::dispatch_once_inner(
+        &h.service,
+        &h.configuration,
+        &mut h.launched,
+        Some(h.fixture.clone()),
+    );
+    fs::set_permissions(&roots, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(launched.unwrap_err(), ErrorCode::InvalidConfiguration);
+    assert!(
+        h.service
+            .journal
+            .lock()
+            .unwrap()
+            .execution("session-1", 1)
+            .unwrap()
+            .is_some(),
+        "the launch did not fail after its reservation"
+    );
+    for (id, target) in [
+        (
+            "status-session",
+            Target::Session {
+                session_id: "session-1".into(),
+            },
+        ),
+        (
+            "status-execution",
+            Target::Execution {
+                session_id: "session-1".into(),
+                generation: 1,
+            },
+        ),
+    ] {
+        let reply = h
+            .service
+            .lifecycle(
+                peer(),
+                ControlRequest {
+                    version: 1,
+                    request_id: id.into(),
+                    target: Some(target),
+                    action: Action::Status(crate::protocol::ReadArgs {
+                        max_events: 10,
+                        max_text_bytes: 4096,
+                    }),
+                    deadline: None,
+                },
+                h.now,
+            )
+            .unwrap();
+        let status = reply.status.unwrap();
+        assert_eq!(status.state, crate::protocol::SessionState::Failed, "{id}");
+        assert!(!status.ready, "{id}");
+        let Some(crate::control::PreLaunchFailure::Failed { code, detail, .. }) =
+            reply.pre_launch_failure
+        else {
+            panic!("{id}: no pre_launch_failure in status");
+        };
+        assert_eq!(code, ErrorCode::InvalidConfiguration, "{id}");
+        assert!(
+            detail.is_some_and(|d| d.starts_with("workspace refused execution")),
+            "{id}"
+        );
+    }
+    cleanup_launched(&mut h);
+}
+/// The runtime layout fits ordinary roots; a root it cannot fit is refused up front, naming
+/// the limit and the computed length.
+#[test]
+fn a_runtime_root_too_long_for_its_sockets_names_the_limit_and_length() {
+    let capacity = unsafe { std::mem::zeroed::<libc::sockaddr_un>() }
+        .sun_path
+        .len();
+    for ordinary in [
+        "/run/user/1000/xmsg-executor/runtime",
+        "/home/a-long-user-name/.local/state/xmsg/executor/runtime",
+        // 65 bytes: past the old 24-hex, `supervisor.sock` layout at a ten-digit generation.
+        "/home/a-long-user-name/.local/state/xmsg/executor/pilot-a/runtime",
+    ] {
+        crate::supervisor::check_runtime_root(Path::new(ordinary)).unwrap();
+    }
+    let root = PathBuf::from("/").join("r".repeat(80));
+    let error = crate::supervisor::check_runtime_root(&root).unwrap_err();
+    let SupervisorError::SocketPath { bytes, .. } = &error else {
+        panic!("{error}");
+    };
+    let message = error.to_string();
+    assert!(
+        *bytes > root.as_os_str().len()
+            && message.contains(&bytes.to_string())
+            && message.contains(&format!("{capacity}-byte")),
+        "{message}"
+    );
+}
+/// A supervisor launched before the short layout is still found at its old socket.
+#[test]
+fn a_supervisor_socket_from_the_old_layout_is_still_found() {
+    let root = tempfile::tempdir().unwrap();
+    let current = crate::supervisor::supervisor_socket(root.path(), "session-1", 1);
+    let legacy = root
+        .path()
+        .join(component("session-1", 1))
+        .join("supervisor.sock");
+    assert!(current.as_os_str().len() < legacy.as_os_str().len());
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    fs::write(&legacy, b"").unwrap();
+    assert_eq!(
+        crate::supervisor::supervisor_socket(root.path(), "session-1", 1),
+        legacy
+    );
+    fs::create_dir_all(current.parent().unwrap()).unwrap();
+    fs::write(&current, b"").unwrap();
+    assert_eq!(
+        crate::supervisor::supervisor_socket(root.path(), "session-1", 1),
+        current
+    );
+}
+/// Restarts serve over a supervisor that was SIGSTOPped after `plant` ran against the journal,
+/// and returns the reconciled state, whether its group was still alive, and the reconcile audit.
+fn stalled_supervisor_after_restart(
+    plant: &str,
+    resume_after: Option<Duration>,
+) -> (ExecutionState, bool, Vec<String>) {
+    let f = fixture();
+    let pid = launched_then_serve_exited(&f);
+    let leader = i32::try_from(pid).unwrap();
+    assert_eq!(unsafe { libc::kill(leader, libc::SIGSTOP) }, 0);
+    if !plant.is_empty() {
+        restarted_serve(&f)
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .execute_batch(plant)
+            .unwrap();
+    }
+    let resume = resume_after.map(|after| {
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            unsafe { libc::kill(leader, libc::SIGCONT) };
+        })
+    });
+    let service = restarted_serve(&f);
+    let observed = crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
+    if let Some(resume) = resume {
+        resume.join().unwrap();
+    }
+    let alive = unsafe { libc::kill(-leader, 0) } == 0;
+    unsafe { libc::kill(-leader, libc::SIGKILL) };
+    let query = service.journal.lock().unwrap();
+    let audit = query
+        .db
+        .prepare("SELECT event FROM audit WHERE event LIKE 'reconciled_%' ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<Vec<String>, _>>()
+        .unwrap();
+    drop(query);
+    (observed[0].state.clone(), alive, audit)
+}
+/// A row from before start times were recorded (NULL) is never fenced.
+#[test]
+fn serve_restart_never_fences_a_supervisor_with_no_recorded_start_time() {
+    let (state, alive, audit) =
+        stalled_supervisor_after_restart("UPDATE executions SET diagnostic_start=NULL", None);
+    assert_eq!(
+        (state, alive, audit.len()),
+        (ExecutionState::Unknown, true, 1),
+        "a supervisor with no recorded start time was signalled: {audit:?}"
+    );
+    assert!(
+        audit[0].ends_with("its identity is unverified"),
+        "{audit:?}"
+    );
+}
+/// A start time recorded in another boot (or pod sandbox) names nothing here: never fenced.
+#[test]
+fn serve_restart_never_fences_across_a_boot() {
+    let (state, alive, audit) = stalled_supervisor_after_restart(
+        "UPDATE executions SET diagnostic_boot='another-boot'",
+        None,
+    );
+    assert_eq!(
+        (state, alive, audit.len()),
+        (ExecutionState::Unknown, true, 1),
+        "a supervisor recorded in another boot was signalled: {audit:?}"
+    );
+    assert!(
+        audit[0].ends_with("its identity is unverified"),
+        "{audit:?}"
+    );
+}
+/// A supervisor stalled past one answer window but resumed within the retries is re-adopted,
+/// never killed.
+#[test]
+fn serve_restart_readopts_a_supervisor_that_stalls_then_answers() {
+    let (state, alive, audit) =
+        stalled_supervisor_after_restart("", Some(Duration::from_millis(4500)));
+    assert_eq!(
+        (state, alive, audit),
+        (ExecutionState::Running, true, Vec::<String>::new()),
+        "a stalled but live supervisor was not re-adopted"
+    );
+}
+/// A supervisor answering as the execution from a pid other than the recorded one is not
+/// re-adopted, nothing is signalled, and the audit names why.
+#[test]
+fn serve_restart_never_readopts_an_answer_from_an_unrecorded_pid() {
+    use std::os::unix::process::CommandExt;
+    let f = fixture();
+    let pid = launched_then_serve_exited(&f);
+    let mut other = Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    restarted_serve(&f)
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE executions SET diagnostic_pid=?1",
+            [i64::from(other.id())],
+        )
+        .unwrap();
+    let service = restarted_serve(&f);
+    let observed = crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
+    let leader = i32::try_from(pid).unwrap();
+    let alive = (
+        unsafe { libc::kill(-leader, 0) } == 0,
+        other.try_wait().unwrap().is_none(),
+    );
+    unsafe { libc::kill(-leader, libc::SIGKILL) };
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert_eq!(
+        (
+            observed[0].state.clone(),
+            alive,
+            audited(
+                &service,
+                "reconciled_unknown: supervisor answered with an unrecorded pid"
+            )
+        ),
+        (ExecutionState::Unknown, (true, true), 1),
+        "an answer from an unrecorded pid was re-adopted or signalled"
+    );
+}
+/// A group member that outlives its leader only briefly (killed with it, not yet reaped, as
+/// under load) does not leave the execution `unknown`: it settles `stopped` once it is gone.
+#[test]
+fn a_runtime_exit_whose_group_member_lingers_briefly_settles_stopped() {
+    use std::os::unix::process::CommandExt;
+    let f = fixture();
+    let pid = launched_then_serve_exited(&f);
+    let service = restarted_serve(&f);
+    crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
+    let mut member = Command::new("sleep")
+        .arg("0.2")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE executions SET diagnostic_pid=?1",
+            [i64::from(member.id())],
+        )
+        .unwrap();
+    let settled = crate::supervisor::settle_runtime_exit(&service, member.id(), None, 300).unwrap();
+    // Already reaped by the settle; this only satisfies the zombie lint.
+    let _ = member.wait();
+    unsafe { libc::kill(-i32::try_from(pid).unwrap(), libc::SIGKILL) };
+    assert_eq!(
+        (
+            settled.map(|s| s.state),
+            audited(&service, "runtime_exited"),
+            audited(
+                &service,
+                "reconciled_unknown: runtime_exited; process group still present"
+            )
+        ),
+        (Some(ExecutionState::Stopped), 1, 0),
+        "a briefly lingering group member left the execution unknown"
+    );
+}
+/// A supervisor that exits leaving members of its process group is recorded `unknown`, not
+/// `stopped`.
+#[test]
+fn a_runtime_exit_with_group_members_left_is_recorded_unknown() {
+    use std::os::unix::process::CommandExt;
+    let f = fixture();
+    let pid = launched_then_serve_exited(&f);
+    let service = restarted_serve(&f);
+    crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
+    let mut member = Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE executions SET diagnostic_pid=?1",
+            [i64::from(member.id())],
+        )
+        .unwrap();
+    let settled = crate::supervisor::settle_runtime_exit(&service, member.id(), None, 300).unwrap();
+    member.kill().unwrap();
+    member.wait().unwrap();
+    unsafe { libc::kill(-i32::try_from(pid).unwrap(), libc::SIGKILL) };
+    assert_eq!(
+        (
+            settled.map(|s| s.state),
+            audited(
+                &service,
+                "reconciled_unknown: runtime_exited; process group still present"
+            )
+        ),
+        (Some(ExecutionState::Unknown), 1),
+        "a runtime exit with group members left was not recorded unknown"
+    );
 }

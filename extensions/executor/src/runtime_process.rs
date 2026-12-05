@@ -822,7 +822,7 @@ impl RuntimeContent {
             .socket
             .parent()
             .ok_or(SupervisorError::Directory)?
-            .join("content.sock");
+            .join("mcp.sock");
         let listener = crate::unix::bind_private_socket(&socket)?;
         let executable = std::env::current_exe()?;
         let command = executable.to_str().ok_or(ErrorCode::InvalidConfiguration)?;

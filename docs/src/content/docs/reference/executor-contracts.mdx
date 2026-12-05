@@ -228,13 +228,16 @@ retaining quota until owned absence is proved. It never replays an uncertain
 submission or launches an implicit replacement.
 
 A known failure before any execution row/spawn intent becomes a durable typed
-`pre_launch_failure` with `failed` / `not_attempted`, audit and result. Its
+`pre_launch_failure` with `failed` / `not_attempted`, audit and result, and the
+session's status reads state `failed`. Its
 `detail`, when recorded, is the failure's fixed reason text, at most 256 bytes and
 never file contents: for example `workspace dirty: 1 uncommitted changes`,
 `base revision not found in the repository`, or `repository identity, HEAD or
 worktree inventory changed`. The `code` stays `invalid_configuration` for a
 workspace or runtime-configuration refusal and `attestation_unavailable` for a
-supervisor refusal. It is
+supervisor refusal. A workspace that cannot be prepared after the launch was
+reserved (for example an approved root git cannot write to) is a workspace
+refusal too. It is
 excluded from broker selection and direct launch leases, so later work can
 proceed without automatically retrying it. Post-spawn uncertainty remains
 `unknown` and consumes its slot; a saved PID is not proof of ownership or death.
@@ -294,12 +297,41 @@ relaunches one:
   id, generation and recorded state: a working, background or needs-human
   session reads the same after the restart, and a parked approval stays pending
   until it is decided or expires.
-- A supervisor that does not answer is recorded `stopped` only when no member of
-  its process group remains. Otherwise it is recorded `unknown`.
+- A supervisor that does not answer is asked again, twice, with one and then two
+  seconds between, so one that is only stalled is re-adopted. A supervisor that
+  answers from a pid other than the recorded one is not re-adopted, and nothing
+  is signalled. It is recorded `unknown`.
+- A supervisor that still does not answer, or answers that its runtime is not
+  running, or was sent an administrative stop (then given three seconds to exit),
+  is recorded `stopped` when no member of its process group remains. If its
+  process group is still there, `serve` stops it only when the group's leader is
+  still the process launched for the execution: the same boot
+  (`/proc/sys/kernel/random/boot_id`), the same pid, still leading its group,
+  with the start time recorded at launch (read from `/proc` on Linux). The group
+  is then killed and recorded `stopped` with an audit event naming why, for
+  example `reconciled_fenced: supervisor did not answer`. A group it cannot
+  verify that way (another boot or pod sandbox, a reused pid, a launch recorded
+  before start times were, or a platform without `/proc`) is never signalled
+  and is recorded `unknown`.
 
 Each `unknown` and `stopped` outcome writes an audit event (`reconciled_unknown:`
 with a reason, or `reconciled_stopped`). If the journal cannot be read,
 `serve` refuses to start.
+
+While `serve` runs, it also notices a supervisor that exits on its own: one it
+launched when it reaps the process, and one it re-adopted within about a second.
+The execution is recorded `stopped` once no member of its process group
+remains, so its session reads `stopped` and never `ready`. Members killed with
+the supervisor get up to a second to be gone; with members still left after that
+it is recorded `unknown`. The audit event names the exit, for example
+`runtime_exited: exit status 1`, `runtime_exited: signal 9`, or plain
+`runtime_exited` for a re-adopted supervisor whose status this `serve` cannot
+read. A stop admitted after the supervisor died settles `stopped` the same way,
+instead of staying `unknown`. A graceful close still pending when the supervisor
+dies, claimed or not, ends as its stop fallback: Status reads `stopped` with
+`"close_fallback":"stop"`, and the close is never left waiting. Status never
+reports a session `ready` once its supervisor has exited, even before `serve`
+records the exit.
 
 Before effects, current caller and adapter qualification, grant/profile,
 generation/turn, policy, expiry, epoch and disable state are rechecked. Losing
@@ -331,6 +363,12 @@ The runtime reports ready as soon as it is, so a longer wait only delays noticin
 an adapter that hangs. `serve` launches one execution at a time, so a hung launch
 can also delay other sessions' stop and resume by up to `startup_timeout_ms`
 (plus up to 3 seconds while a failed runtime finishes writing its log).
+
+A launch that fails before its runtime starts, including after its execution
+was reserved (for example when its workspace or process cannot be created), is
+recorded as a pre-launch failure. Its session's result then reads `failed`, and
+Status carries `pre_launch_failure` with the error code and a bounded `detail`
+instead of reading `starting`.
 
 If the runtime never reports ready, the execution is `unknown` and its status
 carries `startup_failure`:
@@ -390,9 +428,16 @@ changed input and conflicts.
 ### Runtime socket location
 
 The owner configuration's `paths.runtime_root` selects the short private parent
-for per-execution sockets, separate from state and workspace paths. The entire
-derived socket path is checked before execution-directory/workspace creation,
-including its terminating NUL: macOS permits 104 bytes. An unsafe existing root
+for per-execution sockets, separate from state and workspace paths. Each
+execution gets a short directory under it (16 hex digits and the generation)
+holding `sup.sock` and, with a bus, `mcp.sock`, so the longest socket path is
+the root plus 37 bytes up to a ten-digit generation. `check-config` and `serve`
+refuse a root that cannot fit that within the platform's Unix socket path limit
+(`sun_path`: 108 bytes on Linux, 104 on macOS, each including the terminating
+NUL), naming the limit and the computed length; on Linux the root can be up to
+70 bytes. A supervisor launched by an older release under the previous layout
+is still found at its old socket. The entire derived socket path is also
+checked before execution-directory/workspace creation. An unsafe existing root
 is refused, not chmodded or taken over. Choose a shorter private runtime root
 when the typed error reports a path-capacity refusal; long state/workspace paths
 are not silently relocated.
@@ -570,6 +615,7 @@ unreadable stored report is left out of status rather than failing it.
 | Running, registration refused | `working` (or the turn's state) | `false` | `null`, with `registration` |
 | Stopped | `stopped` | `false` | the recorded address |
 | Gracefully closed | `closed` | `false` | the recorded address |
+| Launch failed before any process ran | `failed` (the reply carries `pre_launch_failure`) | `false` | `null` |
 
 ### Lane replacement
 

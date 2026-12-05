@@ -68,17 +68,26 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
       CREATE TABLE IF NOT EXISTS bus_addresses(session_id TEXT NOT NULL,generation INTEGER NOT NULL,address TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS replacements(admission_id INTEGER PRIMARY KEY,session_id TEXT NOT NULL,from_generation INTEGER NOT NULL,reason TEXT NOT NULL,note TEXT,state TEXT NOT NULL,record TEXT,next_workspace TEXT,created_at INTEGER NOT NULL);
       CREATE UNIQUE INDEX IF NOT EXISTS replacements_active ON replacements(session_id) WHERE state IN('admitted','stopped');").map_err(storage)?;
-    // A journal created before the failure detail was recorded gains the column in place.
-    let has_detail: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pre_launch_failures') WHERE name='detail')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(storage)?;
-    if !has_detail {
-        db.execute("ALTER TABLE pre_launch_failures ADD COLUMN detail TEXT", [])
+    // A journal created before a column was recorded gains it in place.
+    for (table, column) in [
+        ("pre_launch_failures", "detail TEXT"),
+        // The supervisor's start time, read at launch, so a restarted serve can tell its process
+        // group from a later one that reused the pid.
+        ("executions", "diagnostic_start INTEGER"),
+        ("executions", "diagnostic_boot TEXT"),
+    ] {
+        let name = column.split(' ').next().unwrap_or(column);
+        let present: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+                [table, name],
+                |r| r.get(0),
+            )
             .map_err(storage)?;
+        if !present {
+            db.execute(&format!("ALTER TABLE {table} ADD COLUMN {column}"), [])
+                .map_err(storage)?;
+        }
     }
     Ok(())
 }
@@ -106,7 +115,9 @@ impl Journal {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
         let verb: Option<String> = tx.query_row(
-            "SELECT a.verb FROM admissions a WHERE a.id=?1 AND a.verb IN('\"dispatch\"','\"replace\"') AND NOT EXISTS(SELECT 1 FROM executions e WHERE e.admission_id=a.id)",
+            // A launch that failed after its reservation (no process left running, no startup
+            // failure recorded) is recorded too, so its status never reads starting forever.
+            "SELECT a.verb FROM admissions a WHERE a.id=?1 AND a.verb IN('\"dispatch\"','\"replace\"') AND NOT EXISTS(SELECT 1 FROM executions e WHERE e.admission_id=a.id AND (e.state NOT IN('reserved','unknown') OR EXISTS(SELECT 1 FROM startup_failures s WHERE s.session_id=e.session_id AND s.generation=e.generation)))",
             [admission],
             |r| r.get(0),
         ).optional().map_err(storage)?;
@@ -125,6 +136,8 @@ impl Journal {
             if changed == 1 {
                 tx.execute("INSERT INTO audit(principal,request_id,event,at) SELECT principal,request_id,'pre_launch_failed',?2 FROM admissions WHERE id=?1",params![admission,now]).map_err(storage)?;
                 tx.execute("UPDATE sessions SET state='failed' WHERE id=(SELECT session_id FROM admissions WHERE id=?1)",[admission]).map_err(storage)?;
+                // Never spawned: a restarted serve must not read it as a launch interrupted.
+                tx.execute("UPDATE executions SET state='unknown' WHERE admission_id=?1 AND state='reserved'",[admission]).map_err(storage)?;
             }
         }
         tx.commit().map_err(storage)
@@ -238,7 +251,7 @@ pub(crate) fn journal_reports(
             "verify task outcome and artifacts",
         ),
         "failed" => (
-            SessionState::Unknown,
+            SessionState::Failed,
             Outcome::Failed,
             "journal records a terminal pre-launch failure",
             "resolve configuration before a deliberately new request",
@@ -263,16 +276,23 @@ pub(crate) fn journal_reports(
         ),
     };
     let attention = attention(db, session, generation, &state, now)?;
-    let (address, running): (Option<String>, bool) = if is_historical {
-        (None, false)
+    let (address, running, pid): (Option<String>, bool, Option<i64>) = if is_historical {
+        (None, false, None)
     } else {
         db.query_row(
-            "SELECT (SELECT address FROM bus_addresses WHERE session_id=?1 AND generation=?2),EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND state='running')",
+            "SELECT (SELECT address FROM bus_addresses WHERE session_id=?1 AND generation=?2),EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND state='running'),(SELECT diagnostic_pid FROM executions WHERE session_id=?1 AND generation=?2)",
             params![session, integer(generation)?],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(storage)?
     };
+    // A runtime that died is never reported ready, even before serve records its exit.
+    let alive = pid
+        .and_then(|pid| i32::try_from(pid).ok())
+        .is_none_or(|pid| {
+            (unsafe { libc::kill(pid, 0) }) == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        });
     let startup_failure = db
         .query_row(
             "SELECT failure FROM startup_failures WHERE session_id=?1 AND generation=?2",
@@ -411,7 +431,7 @@ pub(crate) fn journal_reports(
             observed_at: now,
             source: ObservationSource::Journal,
             attention,
-            ready: running && address.is_some(),
+            ready: running && alive && address.is_some(),
             address,
             replacement: status_replacement,
             exit_code,
@@ -1328,6 +1348,39 @@ impl Journal {
             params![identity.session_id, integer(identity.generation)?],
         )
         .map_err(journal::metadata_error)?;
+        tx.commit().map_err(journal::metadata_error)
+    }
+
+    /// Settles a graceful close still pending when its runtime is gone without having recorded
+    /// one: the close ends as its Stop fallback, so its status names `close_fallback` and the
+    /// admission is never left waiting for a runtime that cannot claim it.
+    pub(crate) fn settle_pending_close(&mut self, id: &ExecutionIdentity) -> Result<(), ErrorCode> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(journal::metadata_error)?;
+        let identity = serde_json::to_string(id).map_err(storage)?;
+        let generation = integer(id.generation)?;
+        let graceful = "SELECT a.id FROM admissions a WHERE a.verb='\"stop\"' AND json_extract(a.payload,'$.args.mode')='graceful' AND json_extract(a.target,'$.session_id')=?1 AND json_extract(a.target,'$.generation')=?2";
+        let claimed = tx
+            .execute(
+                &format!("UPDATE execution_effects SET operation='stop' WHERE operation IN('close','close_fallback_pending') AND identity=?3 AND admission_id IN({graceful})"),
+                params![id.session_id, generation, identity],
+            )
+            .map_err(journal::metadata_error)?;
+        let unclaimed = tx
+            .execute(
+                &format!("INSERT INTO execution_effects(admission_id,operation,identity) SELECT x.id,'stop',?3 FROM ({graceful}) x WHERE NOT EXISTS(SELECT 1 FROM execution_effects e WHERE e.admission_id=x.id)"),
+                params![id.session_id, generation, identity],
+            )
+            .map_err(journal::metadata_error)?;
+        if claimed + unclaimed > 0 {
+            tx.execute(
+                "INSERT OR IGNORE INTO execution_closes VALUES(?1,?2,NULL,1)",
+                params![id.session_id, generation],
+            )
+            .map_err(journal::metadata_error)?;
+        }
         tx.commit().map_err(journal::metadata_error)
     }
 

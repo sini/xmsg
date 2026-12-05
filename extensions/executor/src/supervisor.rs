@@ -40,7 +40,7 @@ pub(crate) enum SupervisorError {
     Protocol,
     #[error("unsafe owner runtime directory")]
     Directory,
-    #[error("socket path {bytes} bytes exceeds {platform} capacity {capacity} including its terminating NUL; use a shorter runtime_root with OwnerRuntimeConfig::new or OwnerRuntimeConfig::for_user")]
+    #[error("runtime socket path would be {bytes} bytes, over the {capacity}-byte {platform} Unix socket path limit (sun_path, including its terminating NUL); use a shorter runtime_root")]
     SocketPath {
         bytes: usize,
         capacity: usize,
@@ -319,6 +319,43 @@ fn private_directory(path: &Path) -> Result<(), SupervisorError> {
 fn private_directory_metadata(is_dir: bool, uid: u32, mode: u32, expected_uid: u32) -> bool {
     is_dir && uid == expected_uid && mode & 0o7777 == 0o700
 }
+/// The supervisor's socket in its execution's runtime directory.
+pub(crate) const SUPERVISOR_SOCKET: &str = "sup.sock";
+/// Longest generation the runtime root is checked against up front (`u32::MAX`, ten digits);
+/// a launch past it is still checked against its own socket path.
+const CHECKED_GENERATION: u64 = u32::MAX as u64;
+
+/// The per-execution directory under the runtime root: 16 hex digits of the session's hash and
+/// the generation, short so the sockets under it fit `sun_path` from ordinary roots.
+fn runtime_component(session: &str, generation: u64) -> String {
+    format!("{}-{generation}", &component(session, generation)[..16])
+}
+
+/// The supervisor socket for an execution. A supervisor launched before the short layout keeps
+/// its socket at the old path, which is used while it is the only one present.
+fn supervisor_socket(root: &Path, session: &str, generation: u64) -> PathBuf {
+    let socket = root
+        .join(runtime_component(session, generation))
+        .join(SUPERVISOR_SOCKET);
+    let legacy = root
+        .join(component(session, generation))
+        .join("supervisor.sock");
+    if fs::symlink_metadata(&socket).is_err() && fs::symlink_metadata(&legacy).is_ok() {
+        return legacy;
+    }
+    socket
+}
+
+/// Refuses a runtime root under which the longest runtime socket (a checked generation's
+/// supervisor socket) would not fit `sun_path`; the error names the limit and the length.
+pub(crate) fn check_runtime_root(root: &Path) -> Result<(), SupervisorError> {
+    validate_socket_path(
+        &root
+            .join(runtime_component("", CHECKED_GENERATION))
+            .join(SUPERVISOR_SOCKET),
+    )
+}
+
 fn component(session: &str, generation: u64) -> String {
     use sha2::{Digest, Sha256};
     format!(
@@ -333,7 +370,7 @@ struct ExecutionLock {
 impl ExecutionLock {
     fn acquire(root: &Path, session: &str, generation: u64) -> Result<Self, SupervisorError> {
         private_directory(root)?;
-        let directory = root.join(component(session, generation));
+        let directory = root.join(runtime_component(session, generation));
         match fs::DirBuilder::new().mode(0o700).create(&directory) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -598,9 +635,7 @@ pub(crate) fn attach_existing(
     identity: &ExecutionIdentity,
 ) -> Result<SupervisorHello, SupervisorError> {
     call(
-        &root
-            .join(component(&identity.session_id, identity.generation))
-            .join("supervisor.sock"),
+        &supervisor_socket(root, &identity.session_id, identity.generation),
         identity,
         false,
     )
@@ -690,7 +725,7 @@ impl OwnedProcessGroup {
         lock: &ExecutionLock,
         budget: &crate::protocol::ResourceBudget,
     ) -> Result<Self, SupervisorError> {
-        let socket = lock.directory.join("supervisor.sock");
+        let socket = lock.directory.join(SUPERVISOR_SOCKET);
         if fs::symlink_metadata(&socket).is_ok() {
             return Err(SupervisorError::Unknown);
         }
@@ -845,8 +880,8 @@ impl SupervisorController {
             &self
                 .config
                 .root
-                .join(component(&session, generation))
-                .join("supervisor.sock"),
+                .join(runtime_component(&session, generation))
+                .join(SUPERVISOR_SOCKET),
         )?;
         self.config.ensure_root()?;
         let lock = ExecutionLock::acquire(&self.config.root, &session, generation)?;
@@ -895,7 +930,8 @@ impl SupervisorController {
                 return Err(e);
             }
         };
-        journal.db.execute("UPDATE executions SET diagnostic_pid=?1 WHERE session_id=?2 AND generation=?3 AND state='spawn_intent'",rusqlite::params![i64::from(group.child.id()),lease.identity.session_id,i64::try_from(lease.identity.generation).map_err(|_|ErrorCode::InvalidConfiguration)?]).map_err(|_|ErrorCode::Storage)?;
+        let started_at = process_start(group.child.id()).and_then(|t| i64::try_from(t).ok());
+        journal.db.execute("UPDATE executions SET diagnostic_pid=?1,diagnostic_start=?4,diagnostic_boot=?5 WHERE session_id=?2 AND generation=?3 AND state='spawn_intent'",rusqlite::params![i64::from(group.child.id()),lease.identity.session_id,i64::try_from(lease.identity.generation).map_err(|_|ErrorCode::InvalidConfiguration)?,started_at,boot_id()]).map_err(|_|ErrorCode::Storage)?;
         drop(journal);
         if let Err(error) = group.begin_bootstrap() {
             service
@@ -1155,28 +1191,264 @@ fn reconcile_after_restart(
         // Spawn intent is committed before any spawn, so this launch never started a process.
         return record_unknown(service, old, "launch interrupted before spawn", now);
     }
-    let observed = reconcile_at(root, service, session, generation, now)?;
-    if observed.state != ExecutionState::Unknown {
-        return Ok(observed);
+    let (mut observed, mut why) = reconcile_why(root, service, session, generation, now)?;
+    // A supervisor that is only stalled (a long iteration, a freeze, swap) gets more chances to
+    // answer before anything lethal happens to it.
+    for backoff in [1, 2] {
+        if why != Some(Unanswered::Silent)
+            || observed
+                .diagnostic_pid
+                .map_or(Ok(true), |pid| owned_group_gone(pid, Duration::ZERO))?
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(backoff));
+        (observed, why) = reconcile_why(root, service, session, generation, now)?;
     }
+    let Some(why) = why else {
+        return Ok(observed);
+    };
     let Some(pid) = observed.diagnostic_pid else {
         return record_unknown(service, observed, "no supervisor process recorded", now);
     };
-    if !owned_group_gone(pid, Duration::ZERO)? {
-        return record_unknown(
+    if why == Unanswered::OtherPid {
+        // Something answered as this execution from another process: kill nothing.
+        return record_unknown(service, observed, why.reason(), now);
+    }
+    // A supervisor told to stop is given a moment to exit on its own.
+    let wait = if why == Unanswered::AdministrativeStop {
+        Duration::from_secs(3)
+    } else {
+        Duration::ZERO
+    };
+    if owned_group_gone(pid, wait)? {
+        return settle_stopped(
             service,
             observed,
-            "supervisor process group still present",
+            &format!("reconciled_stopped: {}", why.reason()),
             now,
         );
     }
+    // Stop its process group, but only the one recorded at launch in this boot, never a
+    // later group that reused the pid.
+    if !fence_recorded_group(service, &observed.identity, pid)? {
+        return record_unknown(
+            service,
+            observed,
+            &format!(
+                "{}; process group still present; its identity is unverified",
+                why.reason()
+            ),
+            now,
+        );
+    }
+    settle_stopped(
+        service,
+        observed,
+        &format!("reconciled_fenced: {}", why.reason()),
+        now,
+    )
+}
+
+/// Why a reconcile left an execution `unknown`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unanswered {
+    Silent,
+    NotRunning,
+    OtherPid,
+    AdministrativeStop,
+}
+impl Unanswered {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Silent => "supervisor did not answer",
+            Self::NotRunning => "supervisor reported its runtime not running",
+            Self::OtherPid => "supervisor answered with an unrecorded pid",
+            Self::AdministrativeStop => "administrative stop",
+        }
+    }
+}
+
+/// Records an execution whose process group is gone as `stopped`, settling any graceful close
+/// still pending against it, and audits why.
+fn settle_stopped(
+    service: &ControlService,
+    observed: ExecutionObservation,
+    reason: &str,
+    now: i64,
+) -> Result<ExecutionObservation, SupervisorError> {
     let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
     journal.mark_stopped(&observed.identity, observed.cursor)?;
-    reconcile_audit(&journal, &observed.identity, "reconciled_stopped", now)?;
+    journal.settle_pending_close(&observed.identity)?;
+    reconcile_audit(&journal, &observed.identity, reason, now)?;
     Ok(ExecutionObservation {
         state: ExecutionState::Stopped,
         ..observed
     })
+}
+
+/// When a process started, in the kernel's clock ticks since boot; with the pid it names one
+/// process for good. `None` where it cannot be read (no Linux /proc), which leaves the process
+/// unverifiable, so it is never fenced.
+fn process_start(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Field 22; the command name before it is parenthesised and may hold spaces.
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+/// This boot's (or pod sandbox's) id; `None` where it cannot be read.
+fn boot_id() -> Option<String> {
+    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(id.trim().to_owned()).filter(|id| !id.is_empty())
+}
+
+/// Kills the supervisor's process group when its leader is still the process recorded at launch
+/// (same boot, same pid, same start time, still leading its group), then waits for the group to
+/// go.
+/// Returns false, touching nothing, when that cannot be verified.
+fn fence_recorded_group(
+    service: &ControlService,
+    identity: &ExecutionIdentity,
+    pid: u32,
+) -> Result<bool, SupervisorError> {
+    let (recorded, boot): (Option<i64>, Option<String>) = service
+        .journal
+        .lock()
+        .map_err(|_| ErrorCode::Storage)?
+        .db
+        .query_row(
+            "SELECT diagnostic_start,diagnostic_boot FROM executions WHERE session_id=?1 AND generation=?2 AND diagnostic_pid=?3",
+            rusqlite::params![
+                identity.session_id,
+                i64::try_from(identity.generation).map_err(|_| ErrorCode::Storage)?,
+                i64::from(pid)
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| ErrorCode::Storage)?;
+    let leader = i32::try_from(pid).map_err(|_| SupervisorError::Unknown)?;
+    // A start time names one process only within one boot (or one pod sandbox).
+    let same_boot = boot.is_some_and(|boot| boot_id().as_deref() == Some(boot.as_str()));
+    let verified = same_boot
+        && recorded.is_some_and(|start| {
+            process_start(pid).and_then(|t| i64::try_from(t).ok()) == Some(start)
+                && unsafe { libc::getpgid(leader) } == leader
+        });
+    if !verified {
+        return Ok(false);
+    }
+    if unsafe { libc::kill(negative_owned_group(leader)?, libc::SIGKILL) } != 0 {
+        return Ok(false);
+    }
+    owned_group_gone(pid, Duration::from_secs(3))
+}
+
+/// The bounded reason recorded when a runtime exits on its own.
+fn exit_reason(status: Option<i32>) -> String {
+    match status {
+        Some(status) if libc::WIFEXITED(status) => {
+            format!("runtime_exited: exit status {}", libc::WEXITSTATUS(status))
+        }
+        Some(status) if libc::WIFSIGNALED(status) => {
+            format!("runtime_exited: signal {}", libc::WTERMSIG(status))
+        }
+        _ => "runtime_exited".into(),
+    }
+}
+
+/// How long a runtime exit waits for the rest of its process group to be gone.
+const RUNTIME_EXIT_GRACE: Duration = Duration::from_secs(1);
+/// Records an execution whose supervisor (`pid`) has exited. With its whole process group gone
+/// within [`RUNTIME_EXIT_GRACE`] it is `stopped`, so its session reads ended and never ready;
+/// with members left it is `unknown`. Either way the reason is audited. An execution already
+/// settled is left as it is.
+pub(crate) fn settle_runtime_exit(
+    service: &ControlService,
+    pid: u32,
+    status: Option<i32>,
+    now: i64,
+) -> Result<Option<ExecutionObservation>, SupervisorError> {
+    use rusqlite::OptionalExtension;
+    let observed = {
+        let journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+        let row: Option<(String, i64)> = journal
+            .db
+            .query_row(
+                "SELECT session_id,generation FROM executions WHERE diagnostic_pid=?1 AND state IN('spawn_intent','running') ORDER BY admission_id DESC LIMIT 1",
+                [i64::from(pid)],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| ErrorCode::Storage)?;
+        let Some((session, generation)) = row else {
+            return Ok(None);
+        };
+        journal
+            .execution(
+                &session,
+                u64::try_from(generation).map_err(|_| ErrorCode::Storage)?,
+            )?
+            .ok_or(ErrorCode::UnknownTarget)?
+    };
+    let reason = exit_reason(status);
+    // Members killed with the leader can still be present a moment after it is reaped (not yet
+    // reaped by their new parent, slower under load), so absence gets a short bound.
+    if !owned_group_gone(pid, RUNTIME_EXIT_GRACE)? {
+        let unknown = record_unknown(
+            service,
+            observed,
+            &format!("{reason}; process group still present"),
+            now,
+        )?;
+        // No runtime is left to finish a graceful close, so it ends as its Stop fallback.
+        service
+            .journal
+            .lock()
+            .map_err(|_| ErrorCode::Storage)?
+            .settle_pending_close(&unknown.identity)?;
+        return Ok(Some(unknown));
+    }
+    settle_stopped(service, observed, &reason, now).map(Some)
+}
+
+/// Settles running executions this serve did not launch (re-adopted after a restart) whose
+/// supervisor process group is gone. Runs at most once a second per process.
+pub(crate) fn settle_adopted_exits(
+    service: &ControlService,
+    launched: &[u32],
+    now: i64,
+) -> Result<(), SupervisorError> {
+    static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+    if LAST.swap(now, std::sync::atomic::Ordering::AcqRel) == now {
+        return Ok(());
+    }
+    let adopted: Vec<u32> = {
+        let journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+        let mut query = journal
+            .db
+            .prepare("SELECT diagnostic_pid FROM executions WHERE state='running' AND diagnostic_pid IS NOT NULL")
+            .map_err(|_| ErrorCode::Storage)?;
+        let rows = query
+            .query_map([], |r| r.get::<_, i64>(0))
+            .map_err(|_| ErrorCode::Storage)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ErrorCode::Storage)?;
+        rows.into_iter()
+            .filter_map(|pid| u32::try_from(pid).ok())
+            .filter(|pid| !launched.contains(pid))
+            .collect()
+    };
+    for pid in adopted {
+        if owned_group_gone(pid, Duration::ZERO)? {
+            settle_runtime_exit(service, pid, None, now)?;
+        }
+    }
+    Ok(())
 }
 
 fn record_unknown(
@@ -1216,6 +1488,17 @@ fn reconcile_at(
     generation: u64,
     now: i64,
 ) -> Result<ExecutionObservation, SupervisorError> {
+    reconcile_why(root, service, session, generation, now).map(|(observed, _)| observed)
+}
+
+/// Reconciles one execution against its supervisor; an `unknown` result carries why.
+fn reconcile_why(
+    root: &Path,
+    service: &ControlService,
+    session: &str,
+    generation: u64,
+    now: i64,
+) -> Result<(ExecutionObservation, Option<Unanswered>), SupervisorError> {
     let old = service
         .journal
         .lock()
@@ -1226,65 +1509,65 @@ fn reconcile_at(
         old.state,
         ExecutionState::Stopped | ExecutionState::Reserved
     ) {
-        return Ok(old);
+        return Ok((old, None));
     }
-    let socket = root
-        .join(component(session, generation))
-        .join("supervisor.sock");
+    let socket = supervisor_socket(root, session, generation);
     let administrative_stop = service
         .journal
         .lock()
         .map_err(|_| ErrorCode::Storage)?
         .administrative_stop_needed(&old.identity)?;
-    if administrative_stop {
+    let why = if administrative_stop {
         let _ = call(&socket, &old.identity, true);
-        service
-            .journal
-            .lock()
-            .map_err(|_| ErrorCode::Storage)?
-            .mark_execution(&old.identity, false)?;
-        return Ok(ExecutionObservation {
-            state: ExecutionState::Unknown,
-            ..old
-        });
-    }
-    match call(&socket, &old.identity, false) {
-        Ok(hello) => {
-            if !hello.running {
+        Unanswered::AdministrativeStop
+    } else {
+        match call(&socket, &old.identity, false) {
+            // Adopt only the supervisor launched for this execution, never another answering
+            // for its identity.
+            Ok(hello)
+                if old
+                    .diagnostic_pid
+                    .is_some_and(|pid| pid != hello.diagnostic_pid) =>
+            {
+                Unanswered::OtherPid
+            }
+            Ok(hello) if !hello.running => Unanswered::NotRunning,
+            Ok(hello) => {
                 service
                     .journal
                     .lock()
                     .map_err(|_| ErrorCode::Storage)?
-                    .mark_execution(&old.identity, false)?;
-                return Ok(ExecutionObservation {
-                    state: ExecutionState::Unknown,
-                    ..old
-                });
+                    .readopt_running(
+                        &old.identity,
+                        hello.diagnostic_pid,
+                        hello.event_cursor,
+                        now,
+                    )?;
+                return Ok((
+                    ExecutionObservation {
+                        identity: old.identity,
+                        state: ExecutionState::Running,
+                        cursor: hello.event_cursor,
+                        diagnostic_pid: Some(hello.diagnostic_pid),
+                    },
+                    None,
+                ));
             }
-            service
-                .journal
-                .lock()
-                .map_err(|_| ErrorCode::Storage)?
-                .readopt_running(&old.identity, hello.diagnostic_pid, hello.event_cursor, now)?;
-            Ok(ExecutionObservation {
-                identity: old.identity,
-                state: ExecutionState::Running,
-                cursor: hello.event_cursor,
-                diagnostic_pid: Some(hello.diagnostic_pid),
-            })
+            Err(_) => Unanswered::Silent,
         }
-        Err(_) => {
-            service
-                .journal
-                .lock()
-                .map_err(|_| ErrorCode::Storage)?
-                .mark_execution(&old.identity, false)?;
-            Ok(ExecutionObservation {
-                state: ExecutionState::Unknown,
-                ..old
-            })
-        }
-    }
+    };
+    service
+        .journal
+        .lock()
+        .map_err(|_| ErrorCode::Storage)?
+        .mark_execution(&old.identity, false)?;
+    Ok((
+        ExecutionObservation {
+            state: ExecutionState::Unknown,
+            ..old
+        },
+        Some(why),
+    ))
 }
 
 fn stop_owned_at(
@@ -1311,9 +1594,7 @@ fn stop_owned_at_inner(
             journal.authorize_stop(admission_id, now)?
         }
     };
-    let socket = root
-        .join(component(&identity.session_id, identity.generation))
-        .join("supervisor.sock");
+    let socket = supervisor_socket(root, &identity.session_id, identity.generation);
     match call(&socket, &identity, true) {
         Ok(hello) => {
             let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
@@ -1327,16 +1608,16 @@ fn stop_owned_at_inner(
             })
         }
         Err(_) => {
-            service
-                .journal
-                .lock()
-                .map_err(|_| ErrorCode::Storage)?
-                .mark_execution(&identity, false)?;
+            // No supervisor answered. Keep its journaled pid so the caller can still observe
+            // that the process group is gone and record the stop, rather than leave it unknown.
+            let mut silent = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+            let recorded = silent.execution(&identity.session_id, identity.generation)?;
+            silent.mark_execution(&identity, false)?;
             Ok(ExecutionObservation {
                 identity,
                 state: ExecutionState::Unknown,
-                cursor: 0,
-                diagnostic_pid: None,
+                cursor: recorded.as_ref().map_or(0, |r| r.cursor),
+                diagnostic_pid: recorded.and_then(|r| r.diagnostic_pid),
             })
         }
     }
@@ -1777,7 +2058,8 @@ fn run_fixture_supervisor_until(
             frame_until(&mut stream, &hello, request_deadline)?;
             return Ok(());
         }
-        frame_until(&mut stream, &hello, request_deadline)?;
+        // A caller that gave up waiting does not end the supervisor, as in the real runtime.
+        let _ = frame_until(&mut stream, &hello, request_deadline);
     }
 }
 
