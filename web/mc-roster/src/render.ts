@@ -39,6 +39,7 @@ export interface RenderCallbacks {
   onDismissCommand: () => void;
   onSelectView: (view: "roster" | "requests") => void;
   onStopLive: () => void;
+  onWatchLive: (nodeName: string, sessionId: string, generation: number) => void;
 }
 
 export class RosterRenderer {
@@ -668,7 +669,13 @@ export class RosterRenderer {
     return panel;
   }
 
-  private renderExecutorSessions(store: RosterStore, nodeName: string, serverNowMs: number, cb: RenderCallbacks): HTMLElement {
+  private renderExecutorSessions(
+    store: RosterStore,
+    nodeName: string,
+    serverNowMs: number,
+    cb: RenderCallbacks,
+  ): HTMLElement {
+    const canWatchLive = !this.viewer && store.capabilities.includes("live_view");
     const box = el("section", "mc-executor-section");
     box.appendChild(el("h4", undefined, "Executor sessions"));
     if (this.viewer) {
@@ -728,6 +735,7 @@ export class RosterRenderer {
     const hr = el("tr");
     const columns = ["Team", "Harness", "Repository", "Base", "Session / Gen", "State", "Attention", "Ready", "Changed"];
     if (canStop) columns.push("Actions");
+    if (canWatchLive) columns.push("Live");
     for (const c of columns) {
       const th = el("th", undefined, c);
       th.setAttribute("scope", "col");
@@ -801,6 +809,15 @@ export class RosterRenderer {
           actions.appendChild(stop);
         }
         tr.appendChild(actions);
+      }
+      if (canWatchLive) {
+        const liveTd = el("td");
+        const watchBtn = el("button", "mc-btn mc-btn-secondary", "Watch live");
+        watchBtn.type = "button";
+        watchBtn.setAttribute("data-watch-live", `${row.session_id}#${row.generation}`);
+        watchBtn.addEventListener("click", () => cb.onWatchLive(nodeName, row.session_id, row.generation));
+        liveTd.appendChild(watchBtn);
+        tr.appendChild(liveTd);
       }
       tbody.appendChild(tr);
     }
