@@ -1,5 +1,8 @@
-use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
-use chrono_tz::Tz;
+use jiff::{
+    civil::{Date, Time},
+    tz::TimeZone,
+    Timestamp,
+};
 use serde::Deserialize;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -121,8 +124,8 @@ impl Limits {
 
 #[derive(Debug)]
 pub(super) struct QuietHours {
-    start: NaiveTime,
-    end: NaiveTime,
+    start: Time,
+    end: Time,
 }
 
 #[derive(Debug)]
@@ -132,7 +135,7 @@ pub(super) struct Config {
     pub node: String,
     pub service: String,
     pub state_dir: PathBuf,
-    pub timezone: Tz,
+    pub timezone: TimeZone,
     pub quiet: Option<QuietHours>,
     pub preview: Preview,
     pub retain_previews: bool,
@@ -158,12 +161,12 @@ fn valid_room(room: &str) -> bool {
         })
 }
 
-fn parse_hour(value: &str) -> Result<NaiveTime, &'static str> {
+fn parse_hour(value: &str) -> Result<Time, &'static str> {
     let format_error = "owner notifier quiet times must use HH:MM";
     if value.len() != 5 {
         return Err(format_error);
     }
-    NaiveTime::parse_from_str(value, "%H:%M").map_err(|_| format_error)
+    value.parse().map_err(|_| format_error)
 }
 
 impl Config {
@@ -204,10 +207,8 @@ impl Config {
         if !raw.state_dir.is_absolute() {
             return Err("owner notifier state_dir must be an absolute path");
         }
-        let timezone = raw
-            .timezone
-            .parse::<Tz>()
-            .map_err(|_| "owner notifier requires an IANA timezone")?;
+        let timezone = TimeZone::get(&raw.timezone)
+            .map_err(|_| "owner notifier timezone must be an IANA name")?;
         let quiet = if raw.quiet_enabled {
             let start = parse_hour(&raw.quiet_start)?;
             let end = parse_hour(&raw.quiet_end)?;
@@ -233,15 +234,15 @@ impl Config {
         }))
     }
 
-    pub fn owner_date(&self, now: DateTime<Utc>) -> NaiveDate {
-        now.with_timezone(&self.timezone).date_naive()
+    pub fn owner_date(&self, now: Timestamp) -> Date {
+        now.to_zoned(self.timezone.clone()).date()
     }
 
-    pub fn is_quiet(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_quiet(&self, now: Timestamp) -> bool {
         let Some(quiet) = &self.quiet else {
             return false;
         };
-        let time = now.with_timezone(&self.timezone).time();
+        let time = now.to_zoned(self.timezone.clone()).time();
         if quiet.start < quiet.end {
             (quiet.start..quiet.end).contains(&time)
         } else {
@@ -375,7 +376,7 @@ timezone = "America/Los_Angeles"
     #[test]
     fn local_quiet_hours_follow_dst_and_are_end_exclusive() {
         let config = Config::parse(REQUIRED).unwrap().unwrap();
-        let utc = |time: &str| time.parse::<DateTime<Utc>>().unwrap();
+        let utc = |time: &str| time.parse::<Timestamp>().unwrap();
         for instant in [
             "2026-03-08T06:00:00Z",
             "2026-03-08T14:59:59Z",
