@@ -65,6 +65,10 @@
           perSystem =
             { pkgs, system, ... }:
             {
+              treefmt.programs.rustfmt = {
+                enable = true;
+                edition = "2021";
+              };
               checks.package = xmsg.packages.${system}.default;
               checks.fleet = xmsg.checks.${system}.fleet;
             };
