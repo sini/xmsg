@@ -373,6 +373,7 @@ pub(crate) fn run_until(
     let listener = crate::unix::bind_private_socket(&manifest.socket)?;
     listener.set_nonblocking(true)?;
     let mut session = Session {
+        observe_dropped: 0,
         journal,
         driver,
         backend,
@@ -526,7 +527,24 @@ pub(crate) fn run_until(
             session.expire_permissions()?;
         }
         session.start_content(authority_deadline)?;
+        session.record_dropped()?;
     }
+}
+
+/// How long a native observation waits out a busy journal before it is retried no more.
+const OBSERVE_BUSY_WINDOW: Duration = Duration::from_secs(2);
+
+/// Native events that only report what the adapter did. Dropping one under journal contention
+/// loses a live-view row, never an effect: turn ends, steering outcomes, failures and permission
+/// requests change session state and are never treated as informational.
+fn informational(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Content { .. }
+            | Event::ToolUpdate { .. }
+            | Event::NativeChildObserved { .. }
+            | Event::UnknownNotification { .. }
+    )
 }
 
 #[cfg(test)]
@@ -766,6 +784,9 @@ struct Session {
     binding: NativeBinding,
     expires: Instant,
     content: Option<RuntimeContent>,
+    /// Informational native events the journal was too busy to record; written as one bounded
+    /// `observe_drops` row once the journal frees.
+    observe_dropped: u64,
     #[cfg(test)]
     refresh_caller_fixtures: bool,
 }
@@ -1138,6 +1159,29 @@ impl Session {
         )?;
         Ok(())
     }
+    /// Records the observations dropped while the journal was busy, once it frees. A still-busy
+    /// journal keeps the count for the next pass; any other failure ends the session as before.
+    fn record_dropped(&mut self) -> Result<(), SupervisorError> {
+        if self.observe_dropped == 0 {
+            return Ok(());
+        }
+        let identity = &self.binding.identity;
+        let generation = i64::try_from(identity.generation).map_err(|_| ErrorCode::Storage)?;
+        let count = i64::try_from(self.observe_dropped).map_err(|_| ErrorCode::Storage)?;
+        match self.journal.db.execute(
+            "INSERT INTO observe_drops VALUES(?1,?2,?3,?4) ON CONFLICT(session_id,generation) DO UPDATE SET count=count+excluded.count,last_at=excluded.last_at",
+            rusqlite::params![identity.session_id, generation, count, unix_now()?],
+        ) {
+            Ok(_) => {
+                self.observe_dropped = 0;
+                Ok(())
+            }
+            Err(error) => match crate::journal::metadata_error(error) {
+                ErrorCode::JournalBusy => Ok(()),
+                code => Err(code.into()),
+            },
+        }
+    }
     fn observe(&mut self, frame: Frame) -> Result<(), SupervisorError> {
         let rpc = match &frame {
             Frame::Success(reply) => Some(reply.id.clone()),
@@ -1185,13 +1229,22 @@ impl Session {
                 continue;
             }
             let pending = matches!(event, Event::PendingPermission { .. });
-            let result = self.journal.observe_native(
-                &self.binding,
-                &self.driver,
-                &event,
-                rpc.as_ref(),
-                &unix_now,
-            );
+            // A reader or another writer holding the journal delays this write; a busy journal
+            // is retried for a bounded time instead of ending the session at the first refusal.
+            let busy_deadline = self.expires.min(Instant::now() + OBSERVE_BUSY_WINDOW);
+            let (binding, driver) = (&self.binding, &self.driver);
+            let result = match retry_metadata(&mut self.journal, busy_deadline, |journal| {
+                journal.observe_native(binding, driver, &event, rpc.as_ref(), &unix_now)
+            }) {
+                Ok(parked) => Ok(parked),
+                Err(SupervisorError::Journal(code)) => Err(code),
+                Err(other) => return Err(other),
+            };
+            if matches!(result, Err(ErrorCode::JournalBusy)) && informational(&event) {
+                // Only an observation is lost; the session keeps serving.
+                self.observe_dropped = self.observe_dropped.saturating_add(1);
+                continue;
+            }
             if let Ok(Some(parked)) = &result {
                 self.notify(parked)?;
             }
@@ -1917,6 +1970,7 @@ mod tests {
             }
             let (backend, input) = spawn_sink_child();
             let mut session = Session {
+                observe_dropped: 0,
                 journal,
                 driver: f.driver,
                 backend,
@@ -2008,6 +2062,7 @@ mod tests {
             }
             let (backend, input) = spawn_sink_child();
             let mut session = Session {
+                observe_dropped: 0,
                 journal,
                 driver: f.driver,
                 backend,
@@ -2065,6 +2120,7 @@ mod tests {
         journal.runtime_policy = policy;
         let (backend, input) = spawn_sink_child();
         let mut session = Session {
+            observe_dropped: 0,
             journal,
             driver: f.driver,
             backend,
