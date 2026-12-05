@@ -785,6 +785,20 @@ pub struct StatusReport {
     pub address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement: Option<StatusReplacement>,
+    /// Why the runtime never reported ready, when its launch failed after the spawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_failure: Option<StartupFailure>,
+}
+
+/// A launch that spawned its runtime but never got its ready report, recorded by the journal.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StartupFailure {
+    /// The configured wait; `elapsed_ms` at or past it means the runtime was still starting.
+    pub timeout_ms: u64,
+    pub elapsed_ms: u64,
+    /// The last bytes the runtime and its adapter wrote to stderr, with token-like words redacted.
+    pub stderr_tail: Option<String>,
 }
 
 /// Why a teammate is or is not waiting, derived from the journal only.

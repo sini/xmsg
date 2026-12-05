@@ -433,9 +433,19 @@ fn admitted_stop_is_executed_by_the_serve_pass_and_reports_stopped() {
 fn serve_reaps_a_supervisor_it_launched_that_ended_on_its_own() {
     real_acp_fixture(AcpScenario::SelfEnded);
 }
+#[test]
+fn a_runtime_slower_to_start_than_three_seconds_launches_within_the_default_wait() {
+    real_acp_fixture(AcpScenario::SlowStartup);
+}
+#[test]
+fn a_runtime_that_dies_at_startup_shows_its_redacted_stderr_tail_in_status() {
+    real_acp_fixture(AcpScenario::StartupStderr);
+}
 enum AcpScenario {
     Stop,
     SelfEnded,
+    SlowStartup,
+    StartupStderr,
     Bootstrap,
     CodexEnvironment,
     Fairness,
@@ -604,7 +614,10 @@ fn real_acp_fixture(scenario: AcpScenario) {
         scenario,
         AcpScenario::Stop | AcpScenario::Readiness | AcpScenario::ExplicitBase
     );
-    let self_ended = matches!(scenario, AcpScenario::SelfEnded);
+    let slow_startup = matches!(scenario, AcpScenario::SlowStartup);
+    let startup_stderr = matches!(scenario, AcpScenario::StartupStderr);
+    // A slow start then runs like a teammate that ends on its own, which reaps it.
+    let self_ended = matches!(scenario, AcpScenario::SelfEnded) || slow_startup;
     let mut launched = Vec::new();
     use crate::runtime_config::{
         PinnedExecutable, ProgramConfig, RuntimeConfig, ServicePaths, WorkspaceConfig,
@@ -700,6 +713,7 @@ fn real_acp_fixture(scenario: AcpScenario) {
     let root = f.dir.path();
     let mut configuration = RuntimeConfig {
         owner_trust: false,
+        startup_timeout_ms: None,
         bus: None,
         version: 1,
         control: config,
@@ -749,6 +763,17 @@ fn real_acp_fixture(scenario: AcpScenario) {
             "journal-contention".into(),
             buffer_path.to_string_lossy().into_owned(),
         ]);
+    }
+    if slow_startup {
+        // Longer than the three seconds the launch once allowed, well inside the default wait.
+        configuration.programs[0]
+            .arguments
+            .extend(["slow-start".into(), "4".into()]);
+    }
+    if startup_stderr {
+        configuration.programs[0]
+            .arguments
+            .push("stderr-die".into());
     }
     if fairness {
         configuration.programs[0].arguments.extend([
@@ -1232,6 +1257,36 @@ fn real_acp_fixture(scenario: AcpScenario) {
     } else {
         controller.start_admitted_at(&service, 1, &crate::runtime_process::unix_now)
     };
+    if startup_stderr {
+        assert!(
+            matches!(started, Err(SupervisorError::Unknown)),
+            "a runtime whose adapter died at startup was launched: {started:?}"
+        );
+        let status = session_report(&service).0;
+        assert_eq!(status.state, crate::protocol::SessionState::Unknown);
+        let failure = status
+            .startup_failure
+            .expect("status shows no startup failure");
+        let tail = failure
+            .stderr_tail
+            .clone()
+            .expect("startup failure kept no stderr");
+        assert!(
+            tail.contains("fake adapter: refusing to start; credential [redacted]"),
+            "adapter stderr missing from the tail: {tail:?}"
+        );
+        assert!(
+            !tail.contains("AbCdEf0123456789"),
+            "token-like stderr was not redacted: {tail:?}"
+        );
+        assert!(tail.len() <= crate::execution::MAX_STARTUP_STDERR_TAIL);
+        assert_eq!(failure.timeout_ms, 30_000);
+        assert!(
+            failure.elapsed_ms < failure.timeout_ms,
+            "a dead adapter was reported as a startup timeout: {failure:?}"
+        );
+        return;
+    }
     if prelaunch_failure {
         let executions: i64 = service
             .journal
@@ -1287,7 +1342,7 @@ fn real_acp_fixture(scenario: AcpScenario) {
             }
             Err(error) => serde_json::json!({"error":format!("{error:?}")}),
         };
-        let diagnostic = serde_json::json!({"startup":startup,"snapshot":snapshot,"child_result":read("runtime-result"),"native_stderr":read("native-stderr"),"fd_expected":read("fd-expected"),"native_env":read("native-env")});
+        let diagnostic = serde_json::json!({"startup":startup,"snapshot":snapshot,"child_result":read("runtime-result"),"stderr_log":identity.as_ref().map(|id| String::from_utf8_lossy(&fs::read(runtime.root.join(component(&id.session_id, id.generation)).join(crate::supervisor::STDERR_LOG)).unwrap_or_default()).into_owned()),"fd_expected":read("fd-expected"),"native_env":read("native-env")});
         if let Some(receipt) = std::env::var_os("XMSG_EXECUTOR_PROOF_CHILDREN") {
             let _ = fs::write(
                 PathBuf::from(receipt).with_extension("fixture-failure.json"),
@@ -4396,6 +4451,7 @@ fn replace_harness(delegated: bool) -> ReplaceHarness {
     let root = f.dir.path();
     let mut configuration = RuntimeConfig {
         owner_trust: false,
+        startup_timeout_ms: None,
         bus: None,
         version: 1,
         control: config,
@@ -4542,7 +4598,7 @@ fn dispatch_and_wait_gen1(h: &mut ReplaceHarness) -> (u32, UnixStream) {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        let stderr = fs::read_to_string(h._f.dir.path().join("native-wire.native-stderr")).unwrap_or_default();
+        let stderr: Option<String> = j.db.query_row("SELECT failure FROM startup_failures LIMIT 1", [], |r| r.get(0)).optional().unwrap();
         let res = fs::read_to_string(h._f.dir.path().join("native-wire.runtime-result")).unwrap_or_default();
         panic!("{e}; pre_launch_failure={pf:?}; execution={ex:?}; audit={audit:?}; stderr={stderr:?}; res={res:?}");
     });

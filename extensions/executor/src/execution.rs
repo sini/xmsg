@@ -62,6 +62,7 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
       CREATE TABLE IF NOT EXISTS execution_content(session_id TEXT NOT NULL,generation INTEGER NOT NULL,message_id TEXT NOT NULL,record TEXT NOT NULL,bytes INTEGER NOT NULL,PRIMARY KEY(session_id,generation,message_id));
       CREATE TABLE IF NOT EXISTS execution_events(session_id TEXT NOT NULL,generation INTEGER NOT NULL,cursor INTEGER NOT NULL,event TEXT NOT NULL,PRIMARY KEY(session_id,generation,cursor));
       CREATE TABLE IF NOT EXISTS pre_launch_failures(admission_id INTEGER PRIMARY KEY,code TEXT NOT NULL,observed_at INTEGER NOT NULL,detail TEXT);
+      CREATE TABLE IF NOT EXISTS startup_failures(session_id TEXT NOT NULL,generation INTEGER NOT NULL,failure TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS bus_addresses(session_id TEXT NOT NULL,generation INTEGER NOT NULL,address TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS replacements(admission_id INTEGER PRIMARY KEY,session_id TEXT NOT NULL,from_generation INTEGER NOT NULL,reason TEXT NOT NULL,note TEXT,state TEXT NOT NULL,record TEXT,next_workspace TEXT,created_at INTEGER NOT NULL);
       CREATE UNIQUE INDEX IF NOT EXISTS replacements_active ON replacements(session_id) WHERE state IN('admitted','stopped');").map_err(storage)?;
@@ -82,6 +83,51 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
 
 /// Longest pre-launch failure detail kept; the detail is a fixed error text, never file contents.
 pub(crate) const MAX_PRE_LAUNCH_DETAIL: usize = 256;
+
+/// Longest stderr tail a startup failure keeps, in bytes.
+pub(crate) const MAX_STARTUP_STDERR_TAIL: usize = 1024;
+
+/// The end of a runtime's stderr, bounded, with every token-like word replaced by `[redacted]`.
+///
+/// A word is a run of ASCII letters, digits, `_`, `-`, `+` and `=`; one of 20 or more bytes that
+/// holds both a letter and a digit is taken for a token (API keys, bearer tokens, JWT parts).
+/// Paths and prose survive, split at `/`, `.` and spaces. Control characters other than newline
+/// and tab become `?`.
+pub(crate) fn redacted_stderr_tail(raw: &[u8]) -> Option<String> {
+    let start = raw.len().saturating_sub(4 * MAX_STARTUP_STDERR_TAIL);
+    let text = String::from_utf8_lossy(&raw[start..]);
+    let mut out = String::with_capacity(text.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        let token = word.len() >= 20
+            && word.bytes().any(|b| b.is_ascii_digit())
+            && word.bytes().any(|b| b.is_ascii_alphabetic());
+        out.push_str(if token { "[redacted]" } else { word });
+        word.clear();
+    };
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '=') {
+            word.push(c);
+            continue;
+        }
+        flush(&mut word, &mut out);
+        out.push(if c.is_control() && !matches!(c, '\n' | '\t') {
+            '?'
+        } else {
+            c
+        });
+    }
+    flush(&mut word, &mut out);
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut cut = trimmed.len().saturating_sub(MAX_STARTUP_STDERR_TAIL);
+    while !trimmed.is_char_boundary(cut) {
+        cut += 1;
+    }
+    Some(trimmed[cut..].to_owned())
+}
 
 impl Journal {
     pub(crate) fn fail_before_launch(
@@ -255,6 +301,16 @@ pub(crate) fn journal_reports(
         )
         .map_err(storage)?
     };
+    let startup_failure = db
+        .query_row(
+            "SELECT failure FROM startup_failures WHERE session_id=?1 AND generation=?2",
+            params![session, integer(generation)?],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(storage)?
+        .map(|raw| serde_json::from_str(&raw).map_err(storage))
+        .transpose()?;
     let replacement_status: Option<(i64, i64, String, String)> = db
         .query_row(
             "SELECT admission_id,from_generation,state,reason FROM replacements WHERE session_id=?1 ORDER BY admission_id DESC LIMIT 1",
@@ -362,6 +418,7 @@ pub(crate) fn journal_reports(
             ready: running && address.is_some(),
             address,
             replacement: status_replacement,
+            startup_failure,
         },
         NormalizedResult {
             session_id: session.clone(),
@@ -889,6 +946,23 @@ impl Journal {
         .map(drop)
         .map_err(journal::metadata_error)
     }
+    pub(crate) fn record_startup_failure(
+        &mut self,
+        id: &ExecutionIdentity,
+        failure: &crate::protocol::StartupFailure,
+    ) -> Result<(), ErrorCode> {
+        self.db
+            .execute(
+                "INSERT OR REPLACE INTO startup_failures(session_id,generation,failure) VALUES(?1,?2,?3)",
+                params![
+                    id.session_id,
+                    integer(id.generation)?,
+                    serde_json::to_string(failure).map_err(storage)?
+                ],
+            )
+            .map_err(storage)?;
+        Ok(())
+    }
     pub(crate) fn mark_execution(
         &mut self,
         id: &ExecutionIdentity,
@@ -1207,6 +1281,19 @@ impl Journal {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stderr_tail_is_bounded_and_redacts_token_like_words() {
+        let raw = b"error: auth failed for Bearer eyJhbGciOiJIUzI1NiJ9abc0123 at /nix/store/x/bin/codex\x1b[0m\n";
+        let tail = super::redacted_stderr_tail(raw).unwrap();
+        assert_eq!(
+            tail,
+            "error: auth failed for Bearer [redacted] at /nix/store/x/bin/codex?[0m"
+        );
+        let long = "word ".repeat(1000);
+        let tail = super::redacted_stderr_tail(long.as_bytes()).unwrap();
+        assert!(tail.len() <= super::MAX_STARTUP_STDERR_TAIL && tail.ends_with("word"));
+        assert_eq!(super::redacted_stderr_tail(b" \n "), None);
+    }
     // A journal from before the failure detail gains the column and keeps its rows.
     #[test]
     fn an_older_pre_launch_failures_table_gains_the_detail_column() {
