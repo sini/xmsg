@@ -160,6 +160,19 @@ async fn create_hub_test_node_with_listener(
     creds: (Vec<u8>, Vec<u8>, String),
     fed_listener: TcpListener,
 ) -> HubTestNode {
+    let mut peers_map = PeersMap::empty();
+    for p in peers {
+        peers_map.insert(p).unwrap();
+    }
+    create_hub_test_node_with_peers(name, peers_map, creds, fed_listener).await
+}
+
+async fn create_hub_test_node_with_peers(
+    name: &str,
+    peers_map: PeersMap,
+    creds: (Vec<u8>, Vec<u8>, String),
+    fed_listener: TcpListener,
+) -> HubTestNode {
     let temp = tempdir().unwrap();
     fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -199,10 +212,6 @@ async fn create_hub_test_node_with_listener(
     let (svc_notify_tx, _) = tokio::sync::broadcast::channel(16);
     let (notify_tx, _) = tokio::sync::broadcast::channel(16);
 
-    let mut peers_map = PeersMap::empty();
-    for p in peers {
-        peers_map.insert(p).unwrap();
-    }
     let peers_arc = Arc::new(peers_map);
 
     let db_path = temp.path().join("xmsg.db");
@@ -3715,6 +3724,136 @@ async fn strict_service_delivery_refuses_old_leaf_without_downgrade() {
             .await;
     assert_eq!(refused["status"], "error", "{refused}");
     assert_eq!(refused["error"], "denied", "{refused}");
+}
+
+#[tokio::test]
+async fn remote_sender_receives_hub_rejections_for_strict_leaf_delivery() {
+    let sender_creds = generate_self_signed_ed25519("sender").unwrap();
+    let hub_creds = generate_self_signed_ed25519("hub").unwrap();
+    let leaf_creds = generate_self_signed_ed25519("leaf").unwrap();
+    let sender_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_peer = PeerConfig {
+        name: "hub".into(),
+        address: hub_listener.local_addr().unwrap().to_string(),
+        pin: Some(hub_creds.2.clone()),
+        allow: vec!["send".into(), "reply".into()],
+        ..Default::default()
+    };
+    let mut origin_policy = PeersMap::empty();
+    origin_policy.insert(hub_peer.clone()).unwrap();
+    origin_policy.route = Some(xmsg::fed::Route {
+        via: "hub".into(),
+        members: vec!["leaf".into()],
+        allow: vec!["send".into(), "reply".into()],
+        ..Default::default()
+    });
+    let mut hub_policy = PeersMap::empty();
+    hub_policy
+        .insert(PeerConfig {
+            name: "sender".into(),
+            address: sender_listener.local_addr().unwrap().to_string(),
+            pin: Some(sender_creds.2.clone()),
+            allow: vec!["send".into(), "reply".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    hub_policy
+        .insert(PeerConfig {
+            name: "leaf".into(),
+            address: "127.0.0.1:0".into(),
+            pin: Some(leaf_creds.2.clone()),
+            allow: vec!["send".into(), "reply".into()],
+            leaf: true,
+            ..Default::default()
+        })
+        .unwrap();
+    hub_policy.routed.extend(["sender".into(), "leaf".into()]);
+    let sender =
+        create_hub_test_node_with_peers("sender", origin_policy, sender_creds, sender_listener)
+            .await;
+    let hub = create_hub_test_node_with_peers("hub", hub_policy, hub_creds, hub_listener).await;
+    let leaf =
+        create_leaf_test_node_opts("leaf", vec![hub_peer], leaf_creds, "svc:guard", false).await;
+    let (_inbox, received) = create_claude_session_fixture(
+        &sender.proc_root,
+        &sender.sessions_dir,
+        "sess-alice",
+        "alice",
+    );
+
+    let unsupported =
+        send_service_via_agent_sock(&sender.agent_sock, "guard@leaf", "strict unsupported", None)
+            .await;
+    assert_eq!(unsupported["outcome"], "queued", "{unsupported}");
+    let unsupported_id = unsupported["message_id"].as_str().unwrap();
+    let expired = send_service_via_agent_sock(
+        &sender.agent_sock,
+        "guard@leaf",
+        "strict expired",
+        Some(xmsg::storage::now_epoch_secs() + 120),
+    )
+    .await;
+    assert_eq!(expired["outcome"], "queued", "{expired}");
+    let expired_id = expired["message_id"].as_str().unwrap();
+    {
+        let db = sender.db.lock().unwrap();
+        for id in [unsupported_id, expired_id] {
+            let outbound = xmsg::storage::get_outbound(&db, id).unwrap().unwrap();
+            assert_eq!(outbound.peer, "hub");
+            assert_eq!(outbound.target_ref, "guard@leaf");
+            assert_eq!(outbound.outcome, "queued");
+        }
+    }
+    {
+        // Move the queued message past its deadline without depending on wall-clock sleeps.
+        let db = hub.db.lock().unwrap();
+        assert_eq!(db.execute(
+            "UPDATE peer_mailbox SET envelope=json_set(envelope,'$.to.expires_at',0) WHERE id=?1",
+            [expired_id],
+        ).unwrap(), 1);
+    }
+    let ordinary = send_via_agent_sock(&sender.agent_sock, "guard@leaf", "ordinary behind").await;
+    assert_eq!(ordinary["outcome"], "queued", "{ordinary}");
+    let polled = xmsg::fed::get_federated_inbox_without_strict_service(&leaf.fed_state, "hub", 0)
+        .await
+        .unwrap();
+    let Some(xmsg::fed::FedInboxItem::Message(delivery)) = polled else {
+        panic!("expected ordinary delivery after both notices, got {polled:?}");
+    };
+    assert_eq!(delivery.id, ordinary["message_id"].as_str().unwrap());
+
+    for (id, code) in [
+        (unsupported_id, "strict_service_unsupported"),
+        (expired_id, "expired"),
+    ] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if received
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|line| line.contains(id) && line.contains(code))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("sender did not receive {code} for {id}"));
+        let db = sender.db.lock().unwrap();
+        let replies = xmsg::storage::get_all_replies(&db, id).unwrap();
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        let pushed_id = replies[0].pushed_message_id.as_deref().unwrap();
+        let pushed = xmsg::storage::get_message(&db, pushed_id).unwrap().unwrap();
+        assert_eq!(pushed.return_session_id.as_deref(), Some("guard"));
+        assert_eq!(pushed.return_host.as_deref(), Some("hub"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&replies[0].text).unwrap()["error"],
+            code
+        );
+    }
 }
 
 #[tokio::test]
