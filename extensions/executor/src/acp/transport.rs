@@ -144,7 +144,7 @@ impl Driver {
         self.cancelling = false;
         Ok(())
     }
-    pub fn human_mode_observed(&self) -> bool {
+    pub fn approval_mode_observed(&self) -> bool {
         self.mode_observed
     }
     pub fn observed_model_id(&self) -> Option<&str> {
@@ -221,7 +221,7 @@ impl Driver {
             } => {
                 self.session_matches(&native_session_id)?;
                 if self.active_turn.is_some()
-                    || !self.adapter.human_mode(&mode_id)
+                    || !self.adapter.approval_mode(&mode_id)
                     || self.pending.iter().any(|p| {
                         matches!(p.operation, Operation::SetMode(_) | Operation::SetModel(_))
                     })
@@ -675,7 +675,7 @@ impl Driver {
             tool_call_id,
             options: selected.clone(),
             raw: params.clone(),
-            human_mandatory_provenance: HumanMandatoryProvenance::Unproven,
+            approval_required_provenance: ApprovalRequiredProvenance::Unproven,
         };
         self.permissions.push(Permission {
             id: request.id.clone(),
@@ -717,7 +717,7 @@ impl Driver {
             "current_mode_update" => {
                 let mode_id = string(update, "currentModeId")?;
                 self.mode_observed = self.requested_mode.as_ref() == Some(&mode_id)
-                    && self.adapter.human_mode(&mode_id);
+                    && self.adapter.approval_mode(&mode_id);
                 Event::ModeObserved {
                     native_session_id: session,
                     mode_id,
@@ -770,7 +770,7 @@ impl Driver {
             let selected = string(option, "currentValue")?;
             if key == "mode" {
                 self.mode_observed = self.requested_mode.as_ref() == Some(&selected)
-                    && self.adapter.human_mode(&selected);
+                    && self.adapter.approval_mode(&selected);
                 events.push(Event::ModeObserved {
                     native_session_id: session.clone(),
                     mode_id: selected,

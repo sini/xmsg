@@ -62,8 +62,9 @@ pub enum ErrorCode {
     UnknownTarget,
     #[error("credential_denied")]
     CredentialDenied,
-    #[error("human_required")]
-    HumanRequired,
+    #[serde(alias = "human_required")]
+    #[error("approval_channel_required")]
+    ApprovalChannelRequired,
     #[error("pending_mismatch")]
     PendingMismatch,
     #[error("already_consumed")]
@@ -109,7 +110,7 @@ pub struct OwnerConfig {
     pub grants: Vec<crate::auth::Grant>,
     pub profiles: Vec<OwnerProfile>,
     pub defaults: Vec<DispatchTemplate>,
-    /// Absent means human-only approval with no notification.
+    /// By default, decisions go through the approval channel and nobody is notified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<crate::approval::ApprovalPolicy>,
 }
@@ -581,18 +582,18 @@ impl ControlService {
             .map_err(|_| ErrorCode::Storage)?
             .admin(command, now)
     }
-    pub(crate) fn human(
+    pub(crate) fn approval(
         &self,
         peer: PeerWitness,
         credential: &[u8],
         request: ControlRequest,
         now: i64,
     ) -> Result<ControlReply, ErrorCode> {
-        self.authorize_role(peer, credential, CredentialRole::Human)?;
+        self.authorize_role(peer, credential, CredentialRole::ApprovalChannel)?;
         self.journal
             .lock()
             .map_err(|_| ErrorCode::Storage)?
-            .human(request, now)
+            .approval(request, now)
     }
 
     fn authorize_role(
@@ -610,15 +611,15 @@ impl ControlService {
         Ok(())
     }
 
-    pub(crate) fn native_human(
+    pub(crate) fn native_approval(
         &self,
         peer: PeerWitness,
         credential: &[u8],
-        call: crate::approval::HumanDecisionCall,
+        call: crate::approval::ApprovalChannelDecisionCall,
     ) -> Result<ControlReply, ErrorCode> {
-        self.authorize_role(peer, credential, CredentialRole::Human)?;
+        self.authorize_role(peer, credential, CredentialRole::ApprovalChannel)?;
         let mut journal = self.journal.lock().map_err(|_| ErrorCode::Storage)?;
-        journal.human_at(call.request, Some(call.confirmation), call.carrier, &|| {
+        journal.approval_at(call.request, Some(call.confirmation), call.carrier, &|| {
             let at = self.clock.now();
             if at <= 0 {
                 Err(ErrorCode::DeadlineExpired)
@@ -627,17 +628,17 @@ impl ControlService {
             }
         })
     }
-    pub(crate) fn pending_human(
+    pub(crate) fn pending_approval(
         &self,
         peer: PeerWitness,
         credential: &[u8],
-        query: crate::approval::HumanPendingQuery,
+        query: crate::approval::ApprovalChannelPendingQuery,
     ) -> Result<Option<crate::approval::NativePending>, ErrorCode> {
-        self.authorize_role(peer, credential, CredentialRole::Human)?;
+        self.authorize_role(peer, credential, CredentialRole::ApprovalChannel)?;
         self.journal
             .lock()
             .map_err(|_| ErrorCode::Storage)?
-            .pending_human(&query, &|| {
+            .pending_approval(&query, &|| {
                 let at = self.clock.now();
                 if at <= 0 {
                     Err(ErrorCode::DeadlineExpired)

@@ -7,7 +7,7 @@ import Status from '../../components/Status.astro';
 
 Terminal mission-control tools and `xmsg` solve adjacent problems. Tools like **RimZ**,
 **captain-miao**, **workmux**, and **Tower** manage interactive terminal sessions, PTYs, and
-worktrees for a human operator (locally or over SSH). `xmsg` is a federated, identity-addressed
+worktrees for an operator (locally or over SSH). `xmsg` is a federated, identity-addressed
 message bus with durable custody across hosts and pods.
 
 ## The honest boundary
@@ -136,15 +136,15 @@ and timers do not create requests. Owners see request reasons, executor-parked
 approvals from the `executor` scope (session, generation, coarse tool label,
 expiry, and opaque approval reference, without decision digests, options, or tool arguments), and can open the
 node detail. When `executor.observe` is `true`, `executor.commands` includes
-`"decide"`, and `executor.human_socket` and `executor.human_credential_file`
+`"decide"`, and `executor.approval_socket` and `executor.approval_credential_file`
 are configured, owner browsers and browsers with approval authority for the
 target see **Approve** and **Deny** on its parked requests. Decisions route
-through the executor's human door using the displayed approval reference,
+through the executor's approval channel using the displayed approval reference,
 tool label, and expiry. The collector rechecks permission and scope before
 sending the decision, and the executor records the Mission Control actor as
 carrier-asserted provenance. The audited request ID joins the result to the
 collector's `audit` table. Requests displays expiry, prior-decision, and
-stale-approval refusals. Approval controls require human browser credentials.
+stale-approval refusals. Approval controls require a browser credential with permission to approve.
 Viewers see coarse request text from the attention scope. Fleet history is
 planned separately.
 
@@ -182,7 +182,7 @@ exactly. Entries can specify an explicit `permissions` list in place of a
 `preset`. Enforced permissions are `observe` (read scope), `observe_full`
 (unredacted detail), `send` (bus messaging within scope), `operate` (executor
 lifecycle commands within node/executor/fleet scope), `approve` (executor
-approval through the human door), `device` (native device approval), and
+approval through the approval channel), `device` (native device approval), and
 `admin` (token minting bounded by the minter's own `scope` and
 `permissions`, including `--permission` on `mint machine`). Remaining grant
 vocabulary entries (`history`, `executor_observe`, `live_view`, `transcript`,

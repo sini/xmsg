@@ -23,7 +23,7 @@ enum Invocation {
     },
     ContentMcp(PathBuf),
     TerminalExec(PathBuf),
-    Human {
+    ApprovalChannel {
         config: PathBuf,
         session: String,
         generation: u64,
@@ -62,8 +62,12 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation, Er
         }
         return Ok(Invocation::OwnerDisable { config, revision });
     }
+    if args.first().is_some_and(|command| command == "human") {
+        eprintln!("xmsg-executor: use the approval command in place of human");
+        return Err(ErrorCode::InvalidConfiguration);
+    }
     if args.len() == 7
-        && args[0] == "human"
+        && args[0] == "approval"
         && args[1] == "--config"
         && args[3] == "--session"
         && args[5] == "--generation"
@@ -85,7 +89,7 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation, Er
         {
             return Err(ErrorCode::MalformedFrame);
         }
-        return Ok(Invocation::Human {
+        return Ok(Invocation::ApprovalChannel {
             config,
             session,
             generation,
@@ -172,11 +176,11 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> Result<(), ErrorCod
         Invocation::ContentMcp(socket) => {
             crate::content::run_stdio(&socket).map_err(|_| ErrorCode::Storage)
         }
-        Invocation::Human {
+        Invocation::ApprovalChannel {
             config,
             session,
             generation,
-        } => crate::human_operator::run(RuntimeConfig::read(&config)?, session, generation),
+        } => crate::approval_operator::run(RuntimeConfig::read(&config)?, session, generation),
         Invocation::OwnerDisable { config, revision } => {
             let configuration = RuntimeConfig::read(&config)?;
             let proof = configuration.owner_proof()?;
@@ -186,7 +190,7 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> Result<(), ErrorCod
                 request_id: format!("disable-{}", hex::encode(nonce)),
                 expected_revision: revision,
             };
-            let changed: u64 = crate::human_operator::request(
+            let changed: u64 = crate::approval_operator::request(
                 &configuration.paths.owner_socket,
                 &proof,
                 &command,
@@ -277,7 +281,7 @@ pub(crate) fn start(
     let listeners = [
         Listener::bind(&configuration.paths.lifecycle_socket)?,
         Listener::bind(&configuration.paths.owner_socket)?,
-        Listener::bind(&configuration.paths.human_socket)?,
+        Listener::bind(&configuration.paths.approval_socket)?,
     ];
     let service = open_service(configuration)?;
     Ok((listeners, service))
@@ -344,7 +348,7 @@ pub(crate) fn serve_until(
                         let _ = match kind {
                             0 => service.handle_lifecycle_connection(stream),
                             1 => service.handle_owner_connection(stream),
-                            _ => service.handle_native_human_connection(stream),
+                            _ => service.handle_native_approval_connection(stream),
                         };
                     });
                 }
@@ -1018,7 +1022,7 @@ mod tests {
         assert!(parse(args(&["owner-restore", "--config", "/fixture/config"])).is_err());
         assert!(matches!(
             parse(args(&[
-                "human",
+                "approval",
                 "--config",
                 "/fixture/config",
                 "--session",
@@ -1026,10 +1030,10 @@ mod tests {
                 "--generation",
                 "1"
             ])),
-            Ok(Invocation::Human { generation: 1, .. })
+            Ok(Invocation::ApprovalChannel { generation: 1, .. })
         ));
         assert!(parse(args(&[
-            "human",
+            "approval",
             "--config",
             "/fixture/config",
             "--session",

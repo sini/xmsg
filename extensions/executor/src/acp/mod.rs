@@ -32,7 +32,7 @@ pub enum Error {
     Session,
     #[error("an active native turn does not match the requested turn")]
     Turn,
-    #[error("native human mode has not been selected and observed")]
+    #[error("native approval mode has not been selected and observed")]
     Mode,
     #[error("the selected native model has not been applied and observed")]
     Model,
@@ -98,13 +98,13 @@ impl Adapter {
     pub fn harness(&self) -> &Harness {
         &self.harness
     }
-    pub fn human_mode(&self, mode: &str) -> bool {
+    pub fn approval_mode(&self, mode: &str) -> bool {
         if self.owner_mode.as_deref() == Some(mode) {
             return true;
         }
         match self.harness {
-            Harness::Claude => claude::human_mode(mode),
-            Harness::Codex => codex::human_mode(mode),
+            Harness::Claude => claude::approval_mode(mode),
+            Harness::Codex => codex::approval_mode(mode),
             Harness::Agy => false,
         }
     }
@@ -197,7 +197,7 @@ pub enum SteeringOutcome {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum HumanMandatoryProvenance {
+pub enum ApprovalRequiredProvenance {
     Unproven,
 }
 
@@ -244,7 +244,8 @@ pub enum Event {
         tool_call_id: String,
         options: Vec<PermissionOption>,
         raw: Value,
-        human_mandatory_provenance: HumanMandatoryProvenance,
+        #[serde(alias = "human_mandatory_provenance")]
+        approval_required_provenance: ApprovalRequiredProvenance,
     },
     PermissionAutoCancelled {
         request_id: RequestId,

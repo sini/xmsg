@@ -767,26 +767,26 @@ impl Journal {
         tx.commit().map_err(storage)?;
         Ok(configuration.revision)
     }
-    pub(crate) fn human(
+    pub(crate) fn approval(
         &mut self,
         request: ControlRequest,
         now: i64,
     ) -> Result<ControlReply, ErrorCode> {
-        self.human_with_confirmation(request, now, None)
+        self.approval_with_confirmation(request, now, None)
     }
-    pub(crate) fn human_with_confirmation(
+    pub(crate) fn approval_with_confirmation(
         &mut self,
         request: ControlRequest,
         now: i64,
-        confirmation: Option<crate::approval::HumanConfirmation>,
+        confirmation: Option<crate::approval::ApprovalChannelConfirmation>,
     ) -> Result<ControlReply, ErrorCode> {
-        self.human_at(request, confirmation, None, &|| Ok(now))
+        self.approval_at(request, confirmation, None, &|| Ok(now))
     }
-    pub(crate) fn human_at(
+    pub(crate) fn approval_at(
         &mut self,
         request: ControlRequest,
-        confirmation: Option<crate::approval::HumanConfirmation>,
-        carrier: Option<crate::approval::HumanCarrier>,
+        confirmation: Option<crate::approval::ApprovalChannelConfirmation>,
+        carrier: Option<crate::approval::ApprovalChannelCarrier>,
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
     ) -> Result<ControlReply, ErrorCode> {
         request.validate().map_err(|_| ErrorCode::MalformedFrame)?;
@@ -804,8 +804,12 @@ impl Journal {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
         let now = clock()?;
-        if let Some(reply) = replay(&tx, "human-channel", &request.request_id, &input)? {
-            human_audit(
+        let historical = match replay(&tx, "approval-channel", &request.request_id, &input)? {
+            Some(reply) => Some(reply),
+            None => replay(&tx, "human-channel", &request.request_id, &input)?,
+        };
+        if let Some(reply) = historical {
+            approval_audit(
                 &tx,
                 asserted_actor,
                 &request.request_id,
@@ -816,16 +820,16 @@ impl Journal {
             return Ok(reply);
         }
         let Action::Approve(args) = &request.action else {
-            return Err(ErrorCode::HumanRequired);
+            return Err(ErrorCode::ApprovalChannelRequired);
         };
         let configuration = config(&tx)?;
-        let human_allowed = configuration.approval.as_ref().is_none_or(|p| {
+        let approval_allowed = configuration.approval.as_ref().is_none_or(|p| {
             p.approvers
                 .iter()
-                .any(|s| matches!(s, crate::approval::ApproverSelector::Human {}))
+                .any(|s| matches!(s, crate::approval::ApproverSelector::Operator {}))
         });
-        if !human_allowed {
-            return Err(ErrorCode::HumanRequired);
+        if !approval_allowed {
+            return Err(ErrorCode::ApprovalChannelRequired);
         }
         if runtime_disabled(&tx)? {
             return Err(ErrorCode::ProfileDenied);
@@ -856,12 +860,14 @@ impl Journal {
                 session_id,
                 generation: *generation,
                 turn_id,
-                decider: crate::approval::DecisionAuthority::Human {
-                    door: crate::approval::DecisionDoor::Human,
+                decider: crate::approval::DecisionAuthority::ApprovalChannel {
+                    door: crate::approval::DecisionDoor::ApprovalChannel,
                     carrier: carrier.clone(),
                 },
-                authority: crate::approval::DecisionCallAuthority::Human(confirmation.as_ref()),
-                actor: "human-channel",
+                authority: crate::approval::DecisionCallAuthority::ApprovalChannel(
+                    confirmation.as_ref(),
+                ),
+                actor: "approval-channel",
                 carrier: carrier.as_ref(),
                 asserted_actor,
             },
@@ -896,16 +902,16 @@ impl Journal {
             },
         };
         tx.execute(
-            "INSERT INTO requests VALUES('human-channel',?1,?2,?3,?4)",
+            "INSERT INTO requests VALUES('approval-channel',?1,?2,?3,?4)",
             params![
                 request.request_id,
                 input,
-                fingerprint("human-channel", &input, &args.operation_digest),
+                fingerprint("approval-channel", &input, &args.operation_digest),
                 serde_json::to_string(&reply).map_err(storage)?
             ],
         )
         .map_err(storage)?;
-        human_audit(
+        approval_audit(
             &tx,
             asserted_actor,
             &request.request_id,
@@ -1060,9 +1066,9 @@ struct ApprovalDecisionContext<'a> {
     decider: crate::approval::DecisionAuthority,
     authority: crate::approval::DecisionCallAuthority<'a>,
     actor: &'a str,
-    /// The Mission Control carrier that delivered a human decision, kept on the decision record.
-    carrier: Option<&'a crate::approval::HumanCarrier>,
-    /// The carrier's asserted actor, audited beside the human channel principal.
+    /// The Mission Control carrier that delivered an approval-channel decision, kept on the decision record.
+    carrier: Option<&'a crate::approval::ApprovalChannelCarrier>,
+    /// The carrier's asserted actor, audited beside the approval channel principal.
     asserted_actor: Option<&'a str>,
 }
 
@@ -1095,7 +1101,7 @@ fn record_approval_decision(
         authority,
         clock,
         runtime_policy,
-        crate::approval::DecisionPhase::Human,
+        crate::approval::DecisionPhase::ApprovalChannel,
     )?;
     let pending: Option<PendingRecord> = tx
         .query_row(
@@ -1142,7 +1148,7 @@ fn record_approval_decision(
             authority,
             clock,
             runtime_policy,
-            crate::approval::DecisionPhase::Human,
+            crate::approval::DecisionPhase::ApprovalChannel,
         )?;
     }
     tx.execute(
@@ -1163,10 +1169,12 @@ fn record_approval_decision(
     }
     let payload = if native {
         match authority {
-            crate::approval::DecisionCallAuthority::Human(confirmation) => {
-                serde_json::to_string(&crate::approval::HumanDecisionCall {
+            crate::approval::DecisionCallAuthority::ApprovalChannel(confirmation) => {
+                serde_json::to_string(&crate::approval::ApprovalChannelDecisionCall {
                     request: request.clone(),
-                    confirmation: confirmation.cloned().ok_or(ErrorCode::HumanRequired)?,
+                    confirmation: confirmation
+                        .cloned()
+                        .ok_or(ErrorCode::ApprovalChannelRequired)?,
                     carrier: carrier.cloned(),
                 })
                 .map_err(storage)?
@@ -1197,7 +1205,7 @@ fn record_approval_decision(
     )
     .map_err(storage)?;
     match authority {
-        crate::approval::DecisionCallAuthority::Human(_) => human_audit(
+        crate::approval::DecisionCallAuthority::ApprovalChannel(_) => approval_audit(
             tx,
             asserted_actor,
             &args.approval_id,
@@ -1643,7 +1651,7 @@ pub(crate) fn audit(
     .map_err(storage)?;
     Ok(())
 }
-fn human_audit(
+fn approval_audit(
     tx: &Transaction<'_>,
     carrier_asserted_actor: Option<&str>,
     id: &str,
@@ -1652,7 +1660,7 @@ fn human_audit(
 ) -> Result<(), ErrorCode> {
     tx.execute(
         "INSERT INTO audit(principal,request_id,event,at,carrier_asserted_actor)
-         VALUES('human-channel',?1,?2,?3,?4)",
+         VALUES('approval-channel',?1,?2,?3,?4)",
         params![id, event, now, carrier_asserted_actor],
     )
     .map_err(storage)?;
@@ -1851,7 +1859,7 @@ pub(crate) fn admit_new(
                     .any(|s| matches!(s, crate::approval::ApproverSelector::Agent { .. }))
             });
             if !agent_door_open {
-                return Err(ErrorCode::HumanRequired);
+                return Err(ErrorCode::ApprovalChannelRequired);
             }
             if !has_verified_attribution {
                 return Err(ErrorCode::AttestationUnavailable);

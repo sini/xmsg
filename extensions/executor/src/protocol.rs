@@ -829,7 +829,8 @@ pub enum Outcome {
     Failed,
     Cancelled,
     Working,
-    NeedsHuman,
+    #[serde(alias = "needs_human")]
+    AwaitingApproval,
     Unknown,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -904,7 +905,8 @@ pub enum SessionState {
     Starting,
     Working,
     Background,
-    NeedsHuman,
+    #[serde(alias = "needs_human")]
+    AwaitingApproval,
     Stopped,
     Closed,
     /// The launch failed before any process ran; `pre_launch_failure` names why.

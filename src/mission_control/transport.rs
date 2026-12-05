@@ -375,8 +375,8 @@ mod decision_tests {
             observe: true,
             commands: vec!["decide".into(), "stop".into()],
             poll_ms: 5_000,
-            human_socket: Some(directory.path().join("human.sock")),
-            human_credential_file: Some(directory.path().join("human.credential")),
+            approval_socket: Some(directory.path().join("approval.sock")),
+            approval_credential_file: Some(directory.path().join("approval.credential")),
         });
         let issuer = issuer_with_config(&oidc, &directory, false, settings).await;
         let (owner, native_owner, delegated) = transport_owner_records(&issuer, &oidc.issuer());
@@ -388,7 +388,7 @@ mod decision_tests {
                 "backend":"tmux","attach_command":command,
                 "session_id":id,"generation":2,"team_id":"fixture-team",
                 "harness":"claude","repo_identity":"fixture-repo","base_revision":"a".repeat(40),
-                "state":"needs_human","ready":true,"address":format!("{id}@fixture.node"), "observed_at":now*1000,
+                "state":"awaiting_approval","ready":true,"address":format!("{id}@fixture.node"), "observed_at":now*1000,
                 "attention":{"state":"awaiting_approval","stop_reason":null,"not_supported":[],
                              "refused_permissions":0,
                              "pending_approval":{"tool_label":"execute","expires_at":now+30,"approval_ref":id}},

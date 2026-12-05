@@ -12,7 +12,8 @@ pub enum TrustProfile {
 #[serde(rename_all = "snake_case")]
 pub enum ReviewMode {
     #[default]
-    HumanOnly,
+    #[serde(alias = "human_only")]
+    ApprovalChannelOnly,
     QualifiedOverseer,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -81,7 +82,8 @@ pub enum Capability {
     Reconnect,
     StoredResume,
     PendingApproval,
-    HumanMandatoryProvenance,
+    #[serde(alias = "human_mandatory_provenance")]
+    ApprovalRequiredProvenance,
     NativeChildren,
     PerCallControlBinding,
     ReviewerIsolation,
@@ -103,7 +105,8 @@ pub enum ProtectionState {
 #[serde(deny_unknown_fields)]
 pub struct ProtectionReport {
     pub hard_denials: ProtectionState,
-    pub human_checkpoints: ProtectionState,
+    #[serde(alias = "human_checkpoints")]
+    pub approval_checkpoints: ProtectionState,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -120,7 +123,7 @@ impl ProfileContract {
         }
         for state in [
             &self.protections.hard_denials,
-            &self.protections.human_checkpoints,
+            &self.protections.approval_checkpoints,
         ] {
             if let ProtectionState::ProvedRetained { evidence } = state {
                 if evidence.class != EvidenceClass::PinnedRuntime || evidence.reference.is_empty() {

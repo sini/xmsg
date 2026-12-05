@@ -84,7 +84,7 @@ impl RuntimePolicy {
             matches!(
                 capability,
                 crate::capability::Capability::ConfirmedInterrupt
-                    | crate::capability::Capability::HumanMandatoryProvenance
+                    | crate::capability::Capability::ApprovalRequiredProvenance
                     | crate::capability::Capability::StoredResume
             )
         }) {
@@ -201,7 +201,7 @@ fn owner_trust(
                 adapter_sha256: program.adapter.sha256.clone(),
                 native_sha256: program.native.sha256.clone(),
                 executor_sha256: executor.sha256.clone(),
-                // Lets a SAFE profile park a native permission request for the human channel;
+                // Lets a SAFE profile park a native permission request for the approval channel;
                 // deciding it still needs that channel's credential and confirmation.
                 capabilities: vec![crate::capability::Capability::PendingApproval],
                 host: host.clone(),

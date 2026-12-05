@@ -656,7 +656,7 @@ def check_control_states(browser, origin, state):
         "available": {"state": "ok"}, "truncated": False, "commands": ["dispatch", "stop"],
         "sessions": [{
             "session_id": "control-fixture", "generation": 1, "team_id": "fixture", "harness": "codex",
-            "repo_identity": "repo", "base_revision": "a" * 40, "state": "needs_human",
+            "repo_identity": "repo", "base_revision": "a" * 40, "state": "awaiting_approval",
             "attention": {"state": "awaiting_approval", "stop_reason": None, "not_supported": [],
                           "refused_permissions": 0},
             "ready": True, "address": "svc:control@laptop-a", "observed_at": 1795000000000,
@@ -1015,7 +1015,7 @@ def main():
                         {
                             "session_id": "s-1", "generation": 1, "team_id": "<img src=x onerror=alert(1)>",
                             "harness": "claude", "repo_identity": "<script>repo</script>", "base_revision": "a" * 40,
-                            "state": "needs_human",
+                            "state": "awaiting_approval",
                             "attention": {"state": "awaiting_approval", "stop_reason": None, "not_supported": ["awaiting_answer"], "refused_permissions": 0},
                             "ready": True, "address": "<b onfocus=alert(1)>svc:w@laptop-a", "observed_at": 1795000000000,
                         },
@@ -1128,7 +1128,7 @@ def main():
                     assert page.get_by_role("button", name="Stop s-6 generation 1").count() == 0
                     tbl_text = page.locator("[data-executor-sessions='laptop-a']").text_content() or ""
                     for expected_lbl in [
-                        "awaiting approval ▲ (review on executor human channel)",
+                        "awaiting approval ▲ (review on executor approval channel)",
                         "working ▶",
                         "turn ended (unverified)",
                         "context exhausted",
@@ -1339,7 +1339,7 @@ def main():
                     u2_session = {
                         "session_id": "s-u2", "generation": 2, "team_id": "team-a",
                         "harness": "claude", "repo_identity": "repo-a", "base_revision": "a" * 40,
-                        "state": "needs_human",
+                        "state": "awaiting_approval",
                         "attention": {
                             "state": "awaiting_approval", "stop_reason": None,
                             "not_supported": ["awaiting_answer"], "refused_permissions": 0,

@@ -459,7 +459,7 @@ export interface ExecutorSessionRow {
   harness: string;
   repo_identity: string;
   base_revision: string;
-  state: "starting" | "working" | "needs_human" | "background" | "unknown" | "stopped" | "closed" | "failed";
+  state: "starting" | "working" | "awaiting_approval" | "background" | "unknown" | "stopped" | "closed" | "failed";
   attention: ExecutorAttention;
   ready: boolean;
   address: string | null;
@@ -852,7 +852,7 @@ const EXECUTOR_SIGNALS = new Set(["awaiting_answer", "scheduled_wake"]);
 const EXECUTOR_SESSION_STATES = new Set([
   "starting",
   "working",
-  "needs_human",
+  "awaiting_approval",
   "background",
   "unknown",
   "stopped",
@@ -961,7 +961,8 @@ function decodeExecutorView(raw: unknown): ExecutorView {
       harness: asString(s.harness, "executor.session.harness"),
       repo_identity: asString(s.repo_identity, "executor.session.repo_identity"),
       base_revision: asString(s.base_revision, "executor.session.base_revision"),
-      state: asEnum(s.state, EXECUTOR_SESSION_STATES, "executor.session.state"),
+      state: asEnum(s.state === "needs_human" ? "awaiting_approval" : s.state,
+        EXECUTOR_SESSION_STATES, "executor.session.state"),
       attention,
       ready: asBool(s.ready, "executor.session.ready"),
       address: s.address === null ? null : asString(s.address, "executor.session.address"),

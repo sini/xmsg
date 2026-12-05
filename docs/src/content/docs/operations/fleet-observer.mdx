@@ -222,7 +222,7 @@ Host: hub.example.org:7788
 ```
 
 Queries have the same closed events/snapshot parameters as direct export and
-no request body. No browser bearer or human assertion crosses this path.
+no request body. No browser bearer or approval assertion crosses this path.
 The leaf advertises capability on each current control-only poll, receives a
 bounded request ID and hub-attested collector identity, then POSTs exact raw DTO
 bytes to `/fed/v2/observe/relay/answer/{id}` with `xmsg-observe-kind` and
@@ -769,7 +769,7 @@ on restart; no fallback or automatic discovery chooses another transport.
 
 Direct and relay reads share the collector's eight-request global admission,
 one request per source, two-second start spacing, five-second total deadline,
-and 256 KiB response bound. Human bearer tokens remain on the owner web path;
+and 256 KiB response bound. ApprovalChannel bearer tokens remain on the owner web path;
 relay requests use collector mTLS. Labels still require both node grants and the
 collector source opt-in. A route alone, or `list`/`leaf` rights alone, refuses
 observation.
@@ -975,13 +975,13 @@ local node:
 
 `lifecycle_socket` must be absolute and pass the private-socket check at connect
 time. `commands` accepts `"dispatch"`, `"stop"`, and `"decide"` (requiring
-`observe: true`). Adding `"decide"` also requires both `human_socket` and
-`human_credential_file` (both absolute, pointing to the executor's private
-human door socket and credential file on the same host/UID). Use the
+`observe: true`). Adding `"decide"` also requires both `approval_socket` and
+`approval_credential_file` (both absolute, pointing to the executor's private
+approval channel socket and credential file on the same host/UID). Use the
 `approver` preset or add the explicit `approve` permission to authorize
 the browser principal for the target scope. Configure observation permissions
 if the principal needs to review pending approvals in Requests. Mission
-Control uses the private human door and forwards only the opaque reference,
+Control uses the private approval channel and forwards only the opaque reference,
 coarse label, and expiry to the browser. The collector
 must run under the same UID as the executor with `owner_trust: true` (or a
 configured caller bridge) and `status` grants on the sessions to observe.

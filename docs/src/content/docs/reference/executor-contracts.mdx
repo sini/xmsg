@@ -28,9 +28,9 @@ and socket arguments below must be absolute paths.
 | Command | Meaning and limit |
 | --- | --- |
 | `check-config --config <file>` | Validate the bounded private owner configuration. Success prints `configuration valid; runtime activation unavailable`, or `configuration valid; owner trust enabled` when `owner_trust` is set; it is not a qualification or launch check. |
-| `serve --config <file>` | Bind the configured lifecycle, owner and human sockets and run the journal-backed broker. Without `owner_trust`, missing qualification still refuses real lifecycle effects; with it, `serve` attests same-UID callers itself instead of asking the daemon bridge. Before it dispatches anything, `serve` reconciles the executions a previous `serve` left in flight (see below). |
-| `call --config <file>` | Read one bounded strict `LifecycleCall` JSON object from stdin and send it on a fresh lifecycle connection. It sends no owner/human credential prefix or claimed principal. |
-| `human --config <file> --session <id> --generation <N>` | Query genuine outstanding native requests through the human credential channel, then require explicit per-request confirmation on the controlling terminal. |
+| `serve --config <file>` | Bind the configured lifecycle, owner and approval sockets and run the journal-backed broker. Without `owner_trust`, missing qualification still refuses real lifecycle effects; with it, `serve` attests same-UID callers itself instead of asking the daemon bridge. Before it dispatches anything, `serve` reconciles the executions a previous `serve` left in flight (see below). |
+| `call --config <file>` | Read one bounded strict `LifecycleCall` JSON object from stdin and send it on a fresh lifecycle connection. It sends no owner/approval credential prefix or claimed principal. |
+| `approval --config <file> --session <id> --generation <N>` | Query genuine outstanding native requests through the approval credential channel, then require explicit per-request confirmation on the controlling terminal. |
 | `owner-disable --config <file> --expected-revision <N>` | Use the owner credential channel to persist an emergency-disable fence. Success does not confirm that native processes have stopped. There is no restore/enable command. |
 | `content-mcp --socket <path>` | Stdio content sidecar for one owned execution socket. It exposes only text `list`, `send` and `reply`, not lifecycle management. |
 | `terminal-exec --manifest <file>` | Internal: the first process of a [multiplexer](#multiplexer-environments) pane. It reads and removes the launch's private hand-off file, checks the program against its pin and replaces itself with it. |
@@ -65,10 +65,11 @@ twice. `call` says so on stderr.
   holder and exact new session/generation; current dispatch grant and template
   verb must remain present. Creation and parentage confer nothing.
 - `control.approval`: optional; who may answer a parked native permission
-  request and who is told one is waiting. Absent means human-only with nobody
-  notified. See [the approval policy](#native-request-approval).
-- `paths`: the separate journal, lifecycle/owner/human sockets, attribution socket,
-  runtime root and private owner/human credential-file references.
+  request and who is told one is waiting. By default, decisions go through the approval channel and nobody is notified. See [the approval policy](#native-request-approval).
+- `paths`: the separate journal, lifecycle/owner/approval sockets, attribution socket,
+  runtime root and private owner/approval credential-file references. Use
+  `approval_socket` (for example, `approval.sock`) and `approval_credential_file`
+  (for example, `approval-proof`).
 - `programs` and `workspaces`: fixed adapter/native executable paths and SHA256
   pins, arguments, native mode, immutable repository/base and approved root.
   Each configured pin has one unified provider/model to `native_model_id` mapping;
@@ -170,12 +171,12 @@ unchanged. With it on:
   `bus` or `workspaces` without a revision bump therefore apply to work already
   queued. The records carry only the `pending_approval` capability, so a SAFE
   profile's native permission request is recorded and parks the session in
-  `needs_human` for the human channel. `steer`, `send` with `prefer_live` and
+  `awaiting_approval` for the approval channel. `steer`, `send` with `prefer_live` and
   reconnect `resume` remain `not_supported`.
 - For an owner-selected UNSAFE profile, the configured `native_mode` is accepted
   as the session mode and Claude is started with
-  `allowDangerouslySkipPermissions: true`. A SAFE profile keeps the human-only
-  modes. agy has no human-only mode, so it launches only under an UNSAFE
+  `allowDangerouslySkipPermissions: true`. A SAFE profile keeps the approval-channel-only
+  modes. agy has no approval-channel-only mode, so it launches only under an UNSAFE
   profile. Its configured `native_model_id` is declared, not observed: no
   `SetModel` request is sent.
 
@@ -191,7 +192,7 @@ separate opt-in layer.
 
 The verbs are `dispatch`, `send`, `steer`, `interrupt`, `resume`, `stop`, `replace`,
 `status`, `result` and policy-gated `approve` (`replace` is planned). Lifecycle calls need peer UID, per-call
-attribution and current owner verb/target grants. Owner/human credentials do not
+attribution and current owner verb/target grants. Owner/approval credentials do not
 substitute for that attribution; no per-agent control credential is minted.
 
 Native adapter exec excludes descriptors above stdio on Linux and macOS,
@@ -214,7 +215,7 @@ Strict steer addresses an active generation/turn. It neither starts a new turn
 nor silently queues a prompt. Interrupt concerns the turn and never falls back
 to session stop/kill. A failed or synthetic cancelled response leaves the turn
 uncertain until independently qualified quiescence is observed. Silence and
-background work without a structured ask do not become `needs_human`.
+background work without a structured ask do not become `awaiting_approval`.
 
 Reconnect observes the **same owned lease**, generation, native session and
 transport epoch, rechecking caller and adapter eligibility before and after the
@@ -282,7 +283,7 @@ own close. Admission acknowledges the request, and another authorized caller
 can use Status to read the journaled outcome even if the session exits before
 reading the reply.
 
-When `serve` binds its lifecycle, owner and human sockets, it removes a socket file
+When `serve` binds its lifecycle, owner and approval sockets, it removes a socket file
 that no listener answers on (one a killed `serve` left behind), refuses to start
 with `already_running` if a listener answers, and refuses a path that is not its
 own socket without removing it; on SIGTERM or SIGINT it removes its sockets
@@ -298,7 +299,7 @@ relaunches one:
 - A supervisor that answers on its socket with the same execution identity is
   re-adopted as `running`, so status and stop keep working against it, and
   reconnect too where the runtime supports it. Re-adoption keeps the session's
-  id, generation and recorded state: a working, background or needs-human
+  id, generation and recorded state: a working, background or awaiting approval
   session reads the same after the restart, and a parked approval stays pending
   until it is decided or expires.
 - A supervisor that does not answer is asked again, twice, with one and then two
@@ -601,7 +602,7 @@ What `status` cannot see in this mode. There is no ACP channel to the TUI, so:
   pane runs, and a `result` read has no events;
 - the executor relays no approvals: the harness asks for permission in its own
   TUI, and the owner answers there. The [approval policy](#native-request-approval)
-  and the `human` command do not apply, and `attention` never reports
+  and the `approval` command do not apply, and `attention` never reports
   `awaiting_approval` for these sessions;
 - `send`, `steer`, `interrupt` and `resume` have no ACP session to reach: each
   is denied at authorization with `not_supported`, whatever turn or generation
@@ -641,13 +642,13 @@ Absent, it is the default:
 
 ```json
 "approval": {
-  "approvers": [ { "kind": "human" } ],
+  "approvers": [ { "kind": "operator" } ],
   "notify": []
 }
 ```
 
 - `approvers` is a closed list of exact-match selectors; there is no wildcard.
-  `human` is the human door below: the human socket, the human credential and
+  `operator` uses the approval channel below: the approval socket, the approval credential and
   a fresh per-request confirmation.
 - `{ "kind": "agent", "principal": "<verified xmsg principal>" }`:
   a named agent answering on the lifecycle door, admitted only with a verified
@@ -655,8 +656,8 @@ Absent, it is the default:
   (`owner_trust: false`). `check-config` and `serve` refuse it with
   `invalid_configuration` under `owner_trust: true`. `owner`, the principal
   every same-UID caller gets under [owner trust](#owner-trust), is never
-  accepted as an agent approver. Removing `human` from `approvers` closes the
-  human door (`human_required`). Missing or unverified attribution is refused
+  accepted as an agent approver. Removing `operator` from `approvers` closes the
+  approval channel (`approval_channel_required`). Missing or unverified attribution is refused
   (`attestation_unavailable`, or `attestation_binding` on binding mismatch).
   The parked execution itself (`bus_addresses` or sub-address `addr/...`) and
   callers whose peer PID or attested harness `matched_pid` sits inside its
@@ -682,24 +683,43 @@ Absent, it is the default:
 - Nothing approves automatically. A decision is recorded only for an admitted
   `approve` request; a request nobody answers expires and is cancelled.
 
+### Renamed configuration
+
+Startup reports the replacement for each retired setting.
+
+| Retired spelling | Replacement |
+| --- | --- |
+| `human_socket` | `approval_socket` |
+| `human_credential_file` | `approval_credential_file` |
+| `human.sock` | `approval.sock` |
+| `human-proof` | `approval-proof` |
+| Approver kind `human` | Approver kind `operator` |
+| `review_mode: "human_only"` | `review_mode: "approval_channel_only"` |
+| `human_checkpoints` | `approval_checkpoints` |
+| `human_mandatory_provenance` | `approval_required_provenance` |
+| CLI command `human` | CLI command `approval` |
+
+Existing journal and wire records can still be read. New records use the
+approval-channel names.
+
 ### Who decided
 
 Each recorded decision stores its `decider`:
-`{"kind":"human","door":"human"}` for the human door, or
+`{"kind":"approval_channel","door":"approval_channel"}` for the approval channel, or
 `{"kind":"agent","door":"lifecycle","principal":…,"attestor_epoch":…}` for
 the agent door. Each kind has its own record shape. Decisions recorded before the
-field existed read as human, since the human door was the only one. Status
+field existed read as approval-channel decisions. Status
 shows the newest as [`last_decision`](#status-attention).
 
-<Status id="teams.human-carrier" />
+<Status id="teams.approval-carrier" />
 
-A human decision call can include a typed `carrier` object with
+An approval-channel decision call can include a typed `carrier` object with
 `kind: "mission_control"`, the OIDC `issuer` and `subject` verified by
 Mission Control, and the Mission Control principal in `actor`. The executor accepts
-this provenance only on the authenticated human socket, records it in
-the journal's human decider, and keeps `human-channel` as the audit
+this provenance only on the authenticated approval socket, records it in
+the journal's approval-channel decider, and keeps `approval-channel` as the audit
 principal with the actor in `carrier_asserted_actor`.
-It trusts the carrier's identity assertion after checking the human
+It trusts the carrier's identity assertion after checking the approval
 credential. The same request ID can replay only with the same carrier
 identity. Legacy calls can omit `carrier` and retain the existing
 wire shape and replay behavior.
@@ -716,7 +736,7 @@ request: `sent`, `unknown` (the bus did not confirm in time), `bus_unavailable`
 or `not_configured` (no `bus`). A failed notification never changes the
 request.
 
-### The human door
+### The approval channel
 
 Only a genuine request in the driver's live outstanding-permission map can
 create a native ask. The private journal binds its native RPC/operation,
@@ -725,14 +745,14 @@ options. Failed tool status, hard denial, messages and constructed events create
 no ask. Interrupt intent invalidates asks immediately; late old-turn callbacks
 cannot reopen them.
 
-The human command reads only the configured separate human credential reference,
+The approval command reads only the configured separate approval credential reference,
 shows the bounded request as data on `/dev/tty`, and requires
 `confirm <approval-id> <number>`. Choices are genuine allow-once/reject-once
 options or cancellation. There is no `--yes`, persistent-allow or approval via
 chat. Querying does not consume a request; recording a decision does not confirm
 the native response effect. The actor rechecks all fences before responding.
-This is a trusted operator-channel contract, not physical-human detection or
-isolation from arbitrary same-UID code. Credentials never belong in prompts,
+The channel authenticates a separate credential and binds each confirmation to its request.
+It can be operated from the TUI or console. Credentials never belong in prompts,
 arguments, audit records or evidence.
 
 A native permission request that cannot become an ask (for example because the
@@ -903,12 +923,12 @@ also fixes Claude Agent SDK **0.3.326** and ACP SDK **2.7.0** in its
 separately configurable or qualified executor runtimes.
 
 These are a candidate ACP-v1 test matrix. **No real tuple is qualified.** Fake
-fixtures do not prove steering, interrupt quiescence, native resume, human-only
+fixtures do not prove steering, interrupt quiescence, native resume, approval-channel-only
 provenance or reviewer isolation. Codex `humanCommand` provenance may be recorded
-as unsupported for the narrow human-only row; it is never passed/retained or
+as unsupported for the narrow approval-channel-only row; it is never passed/retained or
 usable by a caller requiring that capability. agy mappings remain unproved.
 
-SAFE/human-only is the baseline. The future reviewer/overseer and UNSAFE
+SAFE/approval-channel-only is the baseline. The future reviewer/overseer and UNSAFE
 administration stages are not enabled here; owner trust's UNSAFE native posture
 is the only UNSAFE path. Budgeting has two layers: an
 owner-provisioned hard provider account/project cap and executor wall-clock,
@@ -940,7 +960,7 @@ replace lifecycle grants. `ControlService::open` retains the unavailable
 attestor; an embedder can explicitly select
 `ControlService::open_with_daemon_attribution` with
 `DaemonAttributionConfig { query_socket, lifecycle_socket, expected_uid }`.
-Owner and human decision channels keep their separate credentials.
+Owner and approval-channel decision channels keep their separate credentials.
 
 The lifecycle handler duplicates its actual accepted Unix socket and passes the
 duplicate to the daemon with `SCM_RIGHTS`. The daemon checks the original

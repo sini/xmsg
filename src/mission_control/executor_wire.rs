@@ -30,27 +30,27 @@ pub struct ExecutorConfig {
     #[serde(default = "default_executor_poll_ms")]
     pub poll_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub human_socket: Option<PathBuf>,
+    pub approval_socket: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub human_credential_file: Option<PathBuf>,
+    pub approval_credential_file: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct HumanDoorConfig {
+pub(crate) struct ApprovalChannelConfig {
     pub node: String,
-    pub human_socket: PathBuf,
-    pub human_credential_file: PathBuf,
+    pub approval_socket: PathBuf,
+    pub approval_credential_file: PathBuf,
 }
 
 impl ExecutorConfig {
-    pub(crate) fn human_door(&self) -> Option<HumanDoorConfig> {
+    pub(crate) fn approval_channel(&self) -> Option<ApprovalChannelConfig> {
         if !self.observe || !self.commands.iter().any(|v| v == "decide") {
             return None;
         }
-        Some(HumanDoorConfig {
+        Some(ApprovalChannelConfig {
             node: self.node.clone(),
-            human_socket: self.human_socket.clone()?,
-            human_credential_file: self.human_credential_file.clone()?,
+            approval_socket: self.approval_socket.clone()?,
+            approval_credential_file: self.approval_credential_file.clone()?,
         })
     }
 
@@ -94,17 +94,17 @@ impl ExecutorConfig {
                     .to_owned(),
             );
         }
-        match (&self.human_socket, &self.human_credential_file) {
+        match (&self.approval_socket, &self.approval_credential_file) {
             (Some(socket), Some(cred)) => {
                 if !socket.is_absolute() {
                     return Err(format!(
-                        "mission_control.executor.human_socket must be absolute: {}",
+                        "mission_control.executor.approval_socket must be absolute: {}",
                         socket.display()
                     ));
                 }
                 if !cred.is_absolute() {
                     return Err(format!(
-                        "mission_control.executor.human_credential_file must be absolute: {}",
+                        "mission_control.executor.approval_credential_file must be absolute: {}",
                         cred.display()
                     ));
                 }
@@ -112,14 +112,14 @@ impl ExecutorConfig {
             (None, None) => {
                 if seen.contains("decide") {
                     return Err(
-                        "mission_control.executor.commands 'decide' requires human_socket and human_credential_file"
+                        "mission_control.executor.commands 'decide' requires approval_socket and approval_credential_file"
                             .to_owned(),
                     );
                 }
             }
             _ => {
                 return Err(
-                    "mission_control.executor.human_socket and human_credential_file must be configured together"
+                    "mission_control.executor.approval_socket and approval_credential_file must be configured together"
                         .to_owned(),
                 );
             }
@@ -550,7 +550,8 @@ impl TerminalAttach {
 pub(crate) enum SessionState {
     Starting,
     Working,
-    NeedsHuman,
+    #[serde(alias = "needs_human")]
+    AwaitingApproval,
     Background,
     Unknown,
     Stopped,
@@ -818,21 +819,21 @@ impl NativePendingView {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum HumanDoorError {
+pub(crate) enum ApprovalChannelError {
     Unreachable,
     Refused(&'static str),
     EffectUnknown,
 }
 
-fn read_human_proof(path: &std::path::Path) -> Result<Vec<u8>, HumanDoorError> {
-    let raw = std::fs::read(path).map_err(|_| HumanDoorError::Unreachable)?;
+fn read_approval_proof(path: &std::path::Path) -> Result<Vec<u8>, ApprovalChannelError> {
+    let raw = std::fs::read(path).map_err(|_| ApprovalChannelError::Unreachable)?;
     let trimmed = raw
         .strip_suffix(b"\n")
         .unwrap_or(&raw)
         .strip_suffix(b"\r")
         .unwrap_or(raw.strip_suffix(b"\n").unwrap_or(&raw));
     if trimmed.is_empty() || trimmed.len() > 256 || trimmed.contains(&b'\n') {
-        return Err(HumanDoorError::Unreachable);
+        return Err(ApprovalChannelError::Unreachable);
     }
     Ok(trimmed.to_vec())
 }
@@ -846,25 +847,25 @@ fn map_executor_error_code(code: &str) -> &'static str {
     }
 }
 
-fn exchange_human<B: Serialize, R: serde::de::DeserializeOwned>(
-    door: &HumanDoorConfig,
+fn exchange_approval<B: Serialize, R: serde::de::DeserializeOwned>(
+    door: &ApprovalChannelConfig,
     body: &B,
-    write: impl FnOnce(&mut UnixStream, &[u8]) -> Result<(), HumanDoorError>,
-) -> Result<R, HumanDoorError> {
-    let proof = read_human_proof(&door.human_credential_file)?;
+    write: impl FnOnce(&mut UnixStream, &[u8]) -> Result<(), ApprovalChannelError>,
+) -> Result<R, ApprovalChannelError> {
+    let proof = read_approval_proof(&door.approval_credential_file)?;
     let uid = crate::agent::current_uid();
-    crate::client::caller_attribution::private_socket(&door.human_socket, uid)
-        .map_err(|_| HumanDoorError::Unreachable)?;
-    let mut stream =
-        UnixStream::connect(&door.human_socket).map_err(|_| HumanDoorError::Unreachable)?;
+    crate::client::caller_attribution::private_socket(&door.approval_socket, uid)
+        .map_err(|_| ApprovalChannelError::Unreachable)?;
+    let mut stream = UnixStream::connect(&door.approval_socket)
+        .map_err(|_| ApprovalChannelError::Unreachable)?;
     let timeout = Duration::from_secs(2);
     stream
         .set_read_timeout(Some(timeout))
-        .map_err(|_| HumanDoorError::Unreachable)?;
+        .map_err(|_| ApprovalChannelError::Unreachable)?;
     stream
         .set_write_timeout(Some(timeout))
-        .map_err(|_| HumanDoorError::Unreachable)?;
-    let encoded = serde_json::to_vec(body).map_err(|_| HumanDoorError::Refused("refused"))?;
+        .map_err(|_| ApprovalChannelError::Unreachable)?;
+    let encoded = serde_json::to_vec(body).map_err(|_| ApprovalChannelError::Refused("refused"))?;
     let mut frame = Vec::with_capacity(proof.len() + encoded.len() + 2);
     frame.extend_from_slice(&proof);
     frame.push(b'\n');
@@ -877,46 +878,46 @@ fn exchange_human<B: Serialize, R: serde::de::DeserializeOwned>(
     let mut byte = [0u8; 1];
     loop {
         let n = std::io::Read::read(&mut reader, &mut byte)
-            .map_err(|_| HumanDoorError::EffectUnknown)?;
+            .map_err(|_| ApprovalChannelError::EffectUnknown)?;
         if n == 0 || byte[0] == b'\n' {
             break;
         }
         if line.len() >= MAX_REPLY_BYTES {
-            return Err(HumanDoorError::EffectUnknown);
+            return Err(ApprovalChannelError::EffectUnknown);
         }
         line.push(byte[0]);
     }
     if line.is_empty() {
-        return Err(HumanDoorError::EffectUnknown);
+        return Err(ApprovalChannelError::EffectUnknown);
     }
     #[derive(Deserialize)]
     #[serde(tag = "status", rename_all = "snake_case")]
-    enum HumanWireReply<T> {
+    enum ApprovalChannelWireReply<T> {
         Ok { result: T },
         Error { code: String },
     }
-    match serde_json::from_slice::<HumanWireReply<R>>(&line)
-        .map_err(|_| HumanDoorError::EffectUnknown)?
+    match serde_json::from_slice::<ApprovalChannelWireReply<R>>(&line)
+        .map_err(|_| ApprovalChannelError::EffectUnknown)?
     {
-        HumanWireReply::Ok { result } => Ok(result),
-        HumanWireReply::Error { code } => {
-            Err(HumanDoorError::Refused(map_executor_error_code(&code)))
-        }
+        ApprovalChannelWireReply::Ok { result } => Ok(result),
+        ApprovalChannelWireReply::Error { code } => Err(ApprovalChannelError::Refused(
+            map_executor_error_code(&code),
+        )),
     }
 }
 
-pub(crate) fn human_pending(
-    door: &HumanDoorConfig,
+pub(crate) fn approval_pending(
+    door: &ApprovalChannelConfig,
     session_id: &str,
     generation: u64,
-) -> Result<Option<NativePendingView>, HumanDoorError> {
+) -> Result<Option<NativePendingView>, ApprovalChannelError> {
     #[derive(Serialize)]
     struct Query<'a> {
         operation: &'static str,
         session_id: &'a str,
         generation: u64,
     }
-    exchange_human(
+    exchange_approval(
         door,
         &Query {
             operation: "pending",
@@ -926,15 +927,17 @@ pub(crate) fn human_pending(
         |stream, frame| {
             stream
                 .write_all(frame)
-                .map_err(|_| HumanDoorError::Unreachable)?;
-            stream.flush().map_err(|_| HumanDoorError::EffectUnknown)
+                .map_err(|_| ApprovalChannelError::Unreachable)?;
+            stream
+                .flush()
+                .map_err(|_| ApprovalChannelError::EffectUnknown)
         },
     )
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum HumanDecisionCarrier {
+pub(crate) enum ApprovalChannelDecisionCarrier {
     MissionControl {
         issuer: String,
         subject: String,
@@ -943,7 +946,7 @@ pub(crate) enum HumanDecisionCarrier {
 }
 
 #[derive(Serialize)]
-pub(crate) struct HumanDecideParams<'a> {
+pub(crate) struct ApprovalChannelDecideParams<'a> {
     pub request_id: &'a str,
     pub session_id: &'a str,
     pub generation: u64,
@@ -955,14 +958,14 @@ pub(crate) struct HumanDecideParams<'a> {
     pub option_id: &'a str,
     pub decision: &'a str,
     pub confirmed_at: i64,
-    pub carrier: Option<&'a HumanDecisionCarrier>,
+    pub carrier: Option<&'a ApprovalChannelDecisionCarrier>,
 }
 
-pub(crate) fn human_decide(
-    door: &HumanDoorConfig,
-    params: &HumanDecideParams<'_>,
-    write: impl FnOnce(&mut UnixStream, &[u8]) -> Result<(), HumanDoorError>,
-) -> Result<(), HumanDoorError> {
+pub(crate) fn approval_decide(
+    door: &ApprovalChannelConfig,
+    params: &ApprovalChannelDecideParams<'_>,
+    write: impl FnOnce(&mut UnixStream, &[u8]) -> Result<(), ApprovalChannelError>,
+) -> Result<(), ApprovalChannelError> {
     let mut call = serde_json::json!({
         "request": {
             "version": 1,
@@ -991,9 +994,9 @@ pub(crate) fn human_decide(
     });
     if let Some(carrier) = params.carrier {
         call["carrier"] =
-            serde_json::to_value(carrier).map_err(|_| HumanDoorError::Refused("refused"))?;
+            serde_json::to_value(carrier).map_err(|_| ApprovalChannelError::Refused("refused"))?;
     }
-    let reply: serde_json::Value = exchange_human(door, &call, write)?;
+    let reply: serde_json::Value = exchange_approval(door, &call, write)?;
     let auth_state = reply
         .get("receipt")
         .and_then(|r| r.get("authorization"))
@@ -1008,9 +1011,9 @@ pub(crate) fn human_decide(
                 .and_then(|a| a.get("code"))
                 .and_then(|s| s.as_str())
                 .unwrap_or("refused");
-            Err(HumanDoorError::Refused(map_executor_error_code(code)))
+            Err(ApprovalChannelError::Refused(map_executor_error_code(code)))
         }
-        _ => Err(HumanDoorError::EffectUnknown),
+        _ => Err(ApprovalChannelError::EffectUnknown),
     }
 }
 
@@ -1183,6 +1186,7 @@ pub(super) fn is_attestation_refusal(code: &str) -> bool {
 
 fn executor_refusal(code: String, durable_denial: bool) -> ExecutorOutcome {
     match code.as_str() {
+        "human_required" => refused("executor_refused", Some("approval_channel_required".into())),
         "stale_generation" => refused("target_changed", None),
         code if is_attestation_refusal(code) => refused("unattested", None),
         "grant_denied"
@@ -1194,7 +1198,7 @@ fn executor_refusal(code: String, durable_denial: bool) -> ExecutorOutcome {
         | "resource_limit"
         | "deadline_expired"
         | "malformed_frame"
-        | "human_required"
+        | "approval_channel_required"
         | "credential_denied" => refused("executor_refused", Some(code)),
         _ if durable_denial => refused("executor_refused", Some(bound_str(&code))),
         _ => ExecutorOutcome::EffectUnknown,
@@ -1346,26 +1350,29 @@ mod tests {
     use std::os::unix::net::{UnixListener, UnixStream};
 
     #[test]
-    fn g3_human_decide_frame_contains_carrier_and_respects_write_refusal() {
+    fn g3_approval_decide_frame_contains_carrier_and_respects_write_refusal() {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
-        let door = HumanDoorConfig {
+        let door = ApprovalChannelConfig {
             node: "fixture.node".into(),
-            human_socket: root.join("human.sock"),
-            human_credential_file: root.join("fixture-proof"),
+            approval_socket: root.join("approval.sock"),
+            approval_credential_file: root.join("fixture-proof"),
         };
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::write(&door.human_credential_file, "fixture-proof\n").unwrap();
-        let listener = UnixListener::bind(&door.human_socket).unwrap();
-        std::fs::set_permissions(&door.human_socket, std::fs::Permissions::from_mode(0o600))
-            .unwrap();
-        let carrier = HumanDecisionCarrier::MissionControl {
+        std::fs::write(&door.approval_credential_file, "fixture-proof\n").unwrap();
+        let listener = UnixListener::bind(&door.approval_socket).unwrap();
+        std::fs::set_permissions(
+            &door.approval_socket,
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let carrier = ApprovalChannelDecisionCarrier::MissionControl {
             issuer: "https://issuer.example.test".into(),
             subject: "subject".into(),
             actor: "principal".into(),
         };
-        let mut params = HumanDecideParams {
+        let mut params = ApprovalChannelDecideParams {
             request_id: "request",
             session_id: "session",
             generation: 1,
@@ -1411,9 +1418,9 @@ mod tests {
                     }
                     writeln!(stream, r#"{{"status":"ok","result":{{"receipt":{{"authorization":{{"state":"allowed"}}}}}}}}"#).unwrap();
                 });
-                let result = human_decide(&door, &params, |stream, frame| {
+                let result = approval_decide(&door, &params, |stream, frame| {
                     if !allow_write {
-                        return Err(HumanDoorError::Refused("denied"));
+                        return Err(ApprovalChannelError::Refused("denied"));
                     }
                     stream.write_all(frame).unwrap();
                     Ok(())
@@ -1421,7 +1428,7 @@ mod tests {
                 if allow_write {
                     assert_eq!(result, Ok(()));
                 } else {
-                    assert_eq!(result, Err(HumanDoorError::Refused("denied")));
+                    assert_eq!(result, Err(ApprovalChannelError::Refused("denied")));
                 }
                 fixture.join().unwrap();
             });
@@ -1864,7 +1871,7 @@ mod tests {
             "../../tests/vectors/executor-lifecycle/v1/list_reply.json"
         ))
         .unwrap();
-        waiting["list"]["sessions"][0]["status"]["state"] = serde_json::json!("needs_human");
+        waiting["list"]["sessions"][0]["status"]["state"] = serde_json::json!("awaiting_approval");
         waiting["list"]["sessions"][0]["status"]["attention"]["state"] =
             serde_json::json!("awaiting_approval");
         waiting["list"]["sessions"][0]["status"]["attention"]["pending_approval"] =

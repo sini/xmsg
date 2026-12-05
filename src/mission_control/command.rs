@@ -12,8 +12,8 @@ use super::command_wire::{
     PreparedRequest, SendPreparedRequest, StoredCommandRequest, Target,
 };
 use super::executor_wire::{
-    self, ExecutorAction, ExecutorAvailability, ExecutorConfig, ExecutorOutcome, ExecutorView,
-    HumanDoorConfig, HumanDoorError, LocalExecutorSubmitter,
+    self, ApprovalChannelConfig, ApprovalChannelError, ExecutorAction, ExecutorAvailability,
+    ExecutorConfig, ExecutorOutcome, ExecutorView, LocalExecutorSubmitter,
 };
 use super::Issuer;
 
@@ -24,7 +24,7 @@ pub(super) struct Commands {
     local: UnattestedSubmitter,
     executor: Option<ExecutorConfig>,
     executor_view: Mutex<Option<ExecutorView>>,
-    human_door: Option<HumanDoorConfig>,
+    approval_channel: Option<ApprovalChannelConfig>,
     #[cfg(test)]
     before_decide_handoff: Mutex<
         Option<(
@@ -184,7 +184,7 @@ impl Commands {
             local: UnattestedSubmitter,
             executor: None,
             executor_view: Mutex::default(),
-            human_door: None,
+            approval_channel: None,
             #[cfg(test)]
             before_decide_handoff: Mutex::default(),
             work: Arc::default(),
@@ -312,10 +312,10 @@ impl Commands {
     }
 
     pub(super) fn configured(executor: Option<ExecutorConfig>) -> Self {
-        let human_door = executor.as_ref().and_then(|e| e.human_door());
+        let approval_channel = executor.as_ref().and_then(|e| e.approval_channel());
         Self {
             executor: executor.filter(|config| config.observe && !config.commands.is_empty()),
-            human_door,
+            approval_channel,
             ..Self::withheld()
         }
     }
@@ -353,7 +353,7 @@ impl Commands {
         if self.fixture.is_some() {
             return true;
         }
-        self.executor.is_some() || self.human_door.is_some()
+        self.executor.is_some() || self.approval_channel.is_some()
     }
 
     pub(super) fn advertises_to(&self, record: &Record) -> bool {
@@ -369,13 +369,13 @@ impl Commands {
                         .has_permission(super::authority::Permission::Send));
         }
         if self
-            .human_door
+            .approval_channel
             .as_ref()
             .is_some_and(|door| self.decide_allowed(record, &door.node, None))
         {
             return true;
         }
-        // decide alone is browser-only through the human door, so it does not advertise to native owners.
+        // decide alone is browser-only through the approval channel, so it does not advertise to native owners.
         self.executor.as_ref().is_some_and(|config| {
             config.commands.iter().any(|verb| verb != "decide")
                 && Self::executor_command_entitled(record, &config.node)
@@ -390,7 +390,7 @@ impl Commands {
     ) -> bool {
         if !Self::can_approve(record)
             || !self
-                .human_door
+                .approval_channel
                 .as_ref()
                 .is_some_and(|door| door.node == node)
         {
@@ -809,7 +809,7 @@ impl Issuer {
                 if !Commands::can_approve(&record) {
                     return Err(Refusal::FORBIDDEN);
                 }
-                if self.commands.human_door.is_none() {
+                if self.commands.approval_channel.is_none() {
                     return Err(Refusal::UNAVAILABLE);
                 }
                 let selector = &decide.target.selector;
@@ -1078,11 +1078,11 @@ impl Issuer {
                     PreparedRequest::Decide(decide) => {
                         let door = self
                             .commands
-                            .human_door
+                            .approval_channel
                             .clone()
                             .ok_or(Refusal::UNAVAILABLE)?;
                         drop(state);
-                        let pending = executor_wire::human_pending(
+                        let pending = executor_wire::approval_pending(
                             &door,
                             &decide.target.selector.session_id,
                             decide.target.selector.generation,
@@ -1105,10 +1105,13 @@ impl Issuer {
                                     None,
                                 );
                             }
-                            Err(HumanDoorError::Refused(code)) => {
+                            Err(ApprovalChannelError::Refused(code)) => {
                                 return refused(&self.commands, id, &request_id, code, at, None);
                             }
-                            Err(HumanDoorError::Unreachable | HumanDoorError::EffectUnknown) => {
+                            Err(
+                                ApprovalChannelError::Unreachable
+                                | ApprovalChannelError::EffectUnknown,
+                            ) => {
                                 return Err(Refusal::UNAVAILABLE);
                             }
                         };
@@ -1796,7 +1799,7 @@ impl Issuer {
     }
 
     fn spawn_decide(self: &Arc<Self>, row: Reservation, frozen: FrozenDecide, slot: WorkSlot) {
-        let Some(door) = self.commands.human_door.clone() else {
+        let Some(door) = self.commands.approval_channel.clone() else {
             return;
         };
         let issuer = Arc::downgrade(self);
@@ -1814,22 +1817,22 @@ impl Issuer {
             let record_id = row.record_id.clone();
             let outcome = tokio::task::spawn_blocking(move || {
                 use std::io::Write;
-                let issuer = effect_issuer.upgrade().ok_or(HumanDoorError::Refused("denied"))?;
+                let issuer = effect_issuer.upgrade().ok_or(ApprovalChannelError::Refused("denied"))?;
                 let request = PreparedRequest::Decide(frozen_for_io.request.clone());
                 let carrier = {
-                    let state = issuer.authority.locked().map_err(|_| HumanDoorError::Refused("denied"))?;
+                    let state = issuer.authority.locked().map_err(|_| ApprovalChannelError::Refused("denied"))?;
                     issuer.command_entitled(&state, &record_id, &request)
-                        .map_err(|_| HumanDoorError::Refused("denied"))?;
-                    state.human_decision_carrier(&record_id)
-                        .map_err(|_| HumanDoorError::Refused("denied"))?
+                        .map_err(|_| ApprovalChannelError::Refused("denied"))?;
+                    state.approval_decision_carrier(&record_id)
+                        .map_err(|_| ApprovalChannelError::Refused("denied"))?
                 };
                 let decision = match frozen_for_io.request.params.decision {
                     DecideChoice::Approve => "allow_once",
                     DecideChoice::Deny => "deny",
                 };
-                executor_wire::human_decide(
+                executor_wire::approval_decide(
                     &door,
-                    &executor_wire::HumanDecideParams {
+                    &executor_wire::ApprovalChannelDecideParams {
                         request_id: &request_id,
                         session_id: &frozen_for_io.approval.session_id,
                         generation: frozen_for_io.approval.generation,
@@ -1846,29 +1849,29 @@ impl Issuer {
                     |stream, frame| {
                         #[cfg(test)]
                         if let Some((entered, release)) = issuer.commands.before_decide_handoff.lock().unwrap().take() {
-                            entered.send(()).map_err(|_| HumanDoorError::Refused("fixture_timeout"))?;
+                            entered.send(()).map_err(|_| ApprovalChannelError::Refused("fixture_timeout"))?;
                             release.recv_timeout(std::time::Duration::from_secs(3))
-                                .map_err(|_| HumanDoorError::Refused("fixture_timeout"))?;
+                                .map_err(|_| ApprovalChannelError::Refused("fixture_timeout"))?;
                         }
-                        stream.set_nonblocking(true).map_err(|_| HumanDoorError::Unreachable)?;
+                        stream.set_nonblocking(true).map_err(|_| ApprovalChannelError::Unreachable)?;
                         let sent = {
-                            let state = issuer.authority.locked().map_err(|_| HumanDoorError::Refused("denied"))?;
+                            let state = issuer.authority.locked().map_err(|_| ApprovalChannelError::Refused("denied"))?;
                             issuer.command_entitled(&state, &record_id, &request)
-                                .map_err(|_| HumanDoorError::Refused("denied"))?;
-                            if state.human_decision_carrier(&record_id)
-                                .map_err(|_| HumanDoorError::Refused("denied"))? != carrier
+                                .map_err(|_| ApprovalChannelError::Refused("denied"))?;
+                            if state.approval_decision_carrier(&record_id)
+                                .map_err(|_| ApprovalChannelError::Refused("denied"))? != carrier
                             {
-                                return Err(HumanDoorError::Refused("denied"));
+                                return Err(ApprovalChannelError::Refused("denied"));
                             }
                             if issuer.commands.now() / 1_000 >= frozen_for_io.approval.expires_at {
-                                return Err(HumanDoorError::Refused("expired"));
+                                return Err(ApprovalChannelError::Refused("expired"));
                             }
-                            stream.write(frame).map_err(|_| HumanDoorError::Unreachable)?
+                            stream.write(frame).map_err(|_| ApprovalChannelError::Unreachable)?
                         };
                         if sent != frame.len() {
-                            return Err(HumanDoorError::Unreachable);
+                            return Err(ApprovalChannelError::Unreachable);
                         }
-                        stream.set_nonblocking(false).map_err(|_| HumanDoorError::EffectUnknown)?;
+                        stream.set_nonblocking(false).map_err(|_| ApprovalChannelError::EffectUnknown)?;
                         Ok(())
                     },
                 )
@@ -1877,7 +1880,7 @@ impl Issuer {
 
             let (to, code) = match outcome {
                 Ok(Ok(())) => (Phase::Admitted, None),
-                Ok(Err(HumanDoorError::Refused(code))) => {
+                Ok(Err(ApprovalChannelError::Refused(code))) => {
                     let now_secs = issuer
                         .upgrade()
                         .map_or_else(now_ms, |i| i.commands.now())
@@ -1890,8 +1893,8 @@ impl Issuer {
                     };
                     (Phase::Refused, Some(code))
                 }
-                Ok(Err(HumanDoorError::Unreachable)) => (Phase::Refused, Some("executor_unreachable")),
-                Ok(Err(HumanDoorError::EffectUnknown)) | Err(_) => (Phase::EffectUnknown, None),
+                Ok(Err(ApprovalChannelError::Unreachable)) => (Phase::Refused, Some("executor_unreachable")),
+                Ok(Err(ApprovalChannelError::EffectUnknown)) | Err(_) => (Phase::EffectUnknown, None),
             };
             let Some(issuer) = issuer.upgrade() else {
                 return;
@@ -2128,8 +2131,8 @@ pub(super) mod tests {
             observe: true,
             commands: vec!["dispatch".into()],
             poll_ms: 5000,
-            human_socket: None,
-            human_credential_file: None,
+            approval_socket: None,
+            approval_credential_file: None,
         }));
         assert!(issuer.commands.advertises_to(&native.record));
         issuer.observe_executor(&mut attested_view());
@@ -2187,8 +2190,8 @@ pub(super) mod tests {
             observe: true,
             commands: vec!["dispatch".into(), "stop".into()],
             poll_ms: 5000,
-            human_socket: None,
-            human_credential_file: None,
+            approval_socket: None,
+            approval_credential_file: None,
         }));
         let mut view = attested_view();
         view.sessions.push(serde_json::from_value(json!({
@@ -2255,8 +2258,8 @@ pub(super) mod tests {
             observe: true,
             commands: vec!["dispatch".into()],
             poll_ms: 5000,
-            human_socket: None,
-            human_credential_file: None,
+            approval_socket: None,
+            approval_credential_file: None,
         }));
         issuer.observe_executor(&mut attested_view());
         let approved = prepare(
@@ -2321,8 +2324,8 @@ pub(super) mod tests {
             observe: true,
             commands: vec!["dispatch".into(), "stop".into()],
             poll_ms: 5000,
-            human_socket: None,
-            human_credential_file: None,
+            approval_socket: None,
+            approval_credential_file: None,
         }));
         let mut view = attested_view();
         view.templates[0].backend = Some(super::super::executor_wire::ExecutorBackend::Tmux);
@@ -3257,9 +3260,9 @@ pub(super) mod tests {
         assert_eq!(count(), 5);
     }
 
-    struct FakeHumanDoor {
+    struct FakeApprovalChannel {
         _dir: tempfile::TempDir,
-        door: HumanDoorConfig,
+        door: ApprovalChannelConfig,
         received: Arc<Mutex<Vec<Value>>>,
         next_decide_error: Arc<Mutex<Option<&'static str>>>,
         pending_expires_at: Arc<std::sync::atomic::AtomicI64>,
@@ -3267,16 +3270,16 @@ pub(super) mod tests {
         decide_reply_override: Arc<Mutex<Option<String>>>,
     }
 
-    fn spawn_fake_human_door(node: &str) -> FakeHumanDoor {
+    fn spawn_fake_approval_channel(node: &str) -> FakeApprovalChannel {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let sock = dir.path().join("human.sock");
-        let cred = dir.path().join("human-proof");
-        std::fs::write(&cred, b"synthetic-human-proof\n").unwrap();
+        let sock = dir.path().join("approval.sock");
+        let cred = dir.path().join("approval-proof");
+        std::fs::write(&cred, b"synthetic-approval-proof\n").unwrap();
         std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
         let listener = UnixListener::bind(&sock).unwrap();
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -3358,12 +3361,12 @@ pub(super) mod tests {
             }
         });
 
-        FakeHumanDoor {
+        FakeApprovalChannel {
             _dir: dir,
-            door: HumanDoorConfig {
+            door: ApprovalChannelConfig {
                 node: node.to_owned(),
-                human_socket: sock,
-                human_credential_file: cred,
+                approval_socket: sock,
+                approval_credential_file: cred,
             },
             received,
             next_decide_error,
@@ -3376,17 +3379,17 @@ pub(super) mod tests {
     async fn u5_issuer(
         oidc: &Fixture,
         dir: &tempfile::TempDir,
-        door: HumanDoorConfig,
+        door: ApprovalChannelConfig,
     ) -> Arc<Issuer> {
         let mut cfg = super::super::tests::config(&oidc.issuer());
         cfg.executor = Some(executor_wire::ExecutorConfig {
-            lifecycle_socket: door.human_socket.with_file_name("lifecycle.sock"),
+            lifecycle_socket: door.approval_socket.with_file_name("lifecycle.sock"),
             node: door.node.clone(),
             observe: true,
             commands: vec!["decide".into()],
             poll_ms: 5000,
-            human_socket: Some(door.human_socket.clone()),
-            human_credential_file: Some(door.human_credential_file.clone()),
+            approval_socket: Some(door.approval_socket.clone()),
+            approval_credential_file: Some(door.approval_credential_file.clone()),
         });
         super::super::tests::issuer_with_config(oidc, dir, false, cfg).await
     }
@@ -3442,17 +3445,17 @@ pub(super) mod tests {
     #[tokio::test]
     async fn g3_approval_permission_is_distinct_and_scoped() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
-        let fake = spawn_fake_human_door("fixture.node");
+        let fake = spawn_fake_approval_channel("fixture.node");
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = super::super::tests::config(&oidc.issuer());
         cfg.executor = Some(executor_wire::ExecutorConfig {
-            lifecycle_socket: fake.door.human_socket.with_file_name("lifecycle.sock"),
+            lifecycle_socket: fake.door.approval_socket.with_file_name("lifecycle.sock"),
             node: fake.door.node.clone(),
             observe: true,
             commands: vec!["decide".into()],
             poll_ms: 5000,
-            human_socket: Some(fake.door.human_socket.clone()),
-            human_credential_file: Some(fake.door.human_credential_file.clone()),
+            approval_socket: Some(fake.door.approval_socket.clone()),
+            approval_credential_file: Some(fake.door.approval_credential_file.clone()),
         });
         cfg.grants = serde_json::from_value(json!([
             {"name":"reviewer","match":{"email":"reviewer@example.test"},"preset":"approver",
@@ -3639,7 +3642,7 @@ pub(super) mod tests {
             assert_eq!(
                 fake.received.lock().unwrap().len(),
                 1,
-                "{change} crossed the human door"
+                "{change} crossed the approval channel"
             );
             if change == "carrier" {
                 let state = issuer.authority.locked().unwrap();
@@ -3665,9 +3668,9 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn u5_owner_browser_decides_through_executor_human_door() {
+    async fn u5_owner_browser_decides_through_executor_approval_channel() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
-        let fake = spawn_fake_human_door("laptop-a");
+        let fake = spawn_fake_approval_channel("laptop-a");
         let dir = tempfile::tempdir().unwrap();
         let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
         let (owner_browser, _, _) =
@@ -3748,7 +3751,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn u5_non_owner_classes_refused_server_side_for_decide() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
-        let fake = spawn_fake_human_door("laptop-a");
+        let fake = spawn_fake_approval_channel("laptop-a");
         let dir = tempfile::tempdir().unwrap();
         let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
         let (owner_browser, native_owner, delegated) =
@@ -3782,14 +3785,14 @@ pub(super) mod tests {
     #[tokio::test]
     async fn u5_point_of_effect_recheck_refuses_expired_and_already_decided() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
-        let fake = spawn_fake_human_door("laptop-a");
+        let fake = spawn_fake_approval_channel("laptop-a");
         let dir = tempfile::tempdir().unwrap();
         let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
         let (owner_browser, _, _) =
             super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
 
-        let probe = executor_wire::human_pending(&fake.door, "session-1", 1);
-        assert!(probe.is_ok(), "human_pending probe failed: {probe:?}");
+        let probe = executor_wire::approval_pending(&fake.door, "session-1", 1);
+        assert!(probe.is_ok(), "approval_pending probe failed: {probe:?}");
         let at = now_ms();
         let exp = fake
             .pending_expires_at
@@ -3877,11 +3880,11 @@ pub(super) mod tests {
         .unwrap()
     }
 
-    // F1: feed real executor WireReply bytes from handle_native_human_connection.
+    // F1: feed real executor WireReply bytes from handle_native_approval_connection.
     #[tokio::test]
-    async fn f1_real_executor_human_door_reply_bytes_parse_and_settle() {
+    async fn f1_real_executor_approval_channel_reply_bytes_parse_and_settle() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
-        let fake = spawn_fake_human_door("laptop-a");
+        let fake = spawn_fake_approval_channel("laptop-a");
         let future_exp = crate::storage::now_epoch_secs() + 300;
         let real_pending = json!({
             "approval_id": "d4c655b0e2002fabf79c5d5c297c97b7",
@@ -3923,7 +3926,7 @@ pub(super) mod tests {
                     "toolCallId": "tool"
                 }
             },
-            "human_mandatory_provenance": "unproven"
+            "approval_required_provenance": "unproven"
         });
         *fake.pending_override.lock().unwrap() = Some(real_pending);
         let req_id = format!("{:032x}", 4101_u128);
@@ -3959,7 +3962,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn g2_shown_approval_mismatch_refused_stale_approval() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
-        let fake = spawn_fake_human_door("laptop-a");
+        let fake = spawn_fake_approval_channel("laptop-a");
         let shown_exp = fake
             .pending_expires_at
             .load(std::sync::atomic::Ordering::SeqCst);
@@ -3981,21 +3984,21 @@ pub(super) mod tests {
         assert!(fake.received.lock().unwrap().is_empty());
     }
 
-    // F3 / G4: configuring human_socket + human_credential_file without "decide" in commands keeps door disabled.
+    // F3 / G4: configuring approval_socket + approval_credential_file without "decide" in commands keeps door disabled.
     #[tokio::test]
     async fn g4_decide_disabled_unless_commands_lists_decide() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
-        let fake = spawn_fake_human_door("laptop-a");
+        let fake = spawn_fake_approval_channel("laptop-a");
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = super::super::tests::config(&oidc.issuer());
         cfg.executor = Some(executor_wire::ExecutorConfig {
-            lifecycle_socket: fake.door.human_socket.with_file_name("lifecycle.sock"),
+            lifecycle_socket: fake.door.approval_socket.with_file_name("lifecycle.sock"),
             node: "laptop-a".into(),
             observe: false,
             commands: vec![],
             poll_ms: 5000,
-            human_socket: Some(fake.door.human_socket.clone()),
-            human_credential_file: Some(fake.door.human_credential_file.clone()),
+            approval_socket: Some(fake.door.approval_socket.clone()),
+            approval_credential_file: Some(fake.door.approval_credential_file.clone()),
         });
         assert!(cfg
             .executor
@@ -4003,7 +4006,7 @@ pub(super) mod tests {
             .unwrap()
             .validate(Some("laptop-a"))
             .is_ok());
-        assert!(cfg.executor.as_ref().unwrap().human_door().is_none());
+        assert!(cfg.executor.as_ref().unwrap().approval_channel().is_none());
         let issuer = super::super::tests::issuer_with_config(&oidc, &dir, false, cfg).await;
         let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
         assert!(!issuer.commands.advertises_to(&owner.record));
@@ -4024,7 +4027,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn g5_deny_without_reject_once_falls_back_to_cancel() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
-        let fake = spawn_fake_human_door("laptop-a");
+        let fake = spawn_fake_approval_channel("laptop-a");
         let exp = fake
             .pending_expires_at
             .load(std::sync::atomic::Ordering::SeqCst);
@@ -4074,7 +4077,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn p2_expiry_race_at_commit_maps_to_expired() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
-        let fake = spawn_fake_human_door("laptop-a");
+        let fake = spawn_fake_approval_channel("laptop-a");
         let dir = tempfile::tempdir().unwrap();
         let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
         let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
@@ -4102,7 +4105,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn gate401_a3_other_node_refused() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
-        let fake = spawn_fake_human_door("laptop-a");
+        let fake = spawn_fake_approval_channel("laptop-a");
         let dir = tempfile::tempdir().unwrap();
         let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
         let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
@@ -4121,7 +4124,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn gate401_a5_pending_for_other_session_refused() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
-        let fake = spawn_fake_human_door("laptop-a");
+        let fake = spawn_fake_approval_channel("laptop-a");
         let exp = fake
             .pending_expires_at
             .load(std::sync::atomic::Ordering::SeqCst);
@@ -4162,7 +4165,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn gate401_a6_deny_carries_reject_option() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
-        let fake = spawn_fake_human_door("laptop-a");
+        let fake = spawn_fake_approval_channel("laptop-a");
         let dir = tempfile::tempdir().unwrap();
         let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
         let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
@@ -4187,7 +4190,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn gate401_a10_replay_with_other_decision_conflicts() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
-        let fake = spawn_fake_human_door("laptop-a");
+        let fake = spawn_fake_approval_channel("laptop-a");
         let dir = tempfile::tempdir().unwrap();
         let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
         let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
@@ -4217,7 +4220,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn gate401_a12_unreachable_not_admitted() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
-        let fake = spawn_fake_human_door("laptop-a");
+        let fake = spawn_fake_approval_channel("laptop-a");
         let dir = tempfile::tempdir().unwrap();
         let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
         let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
@@ -4231,7 +4234,7 @@ pub(super) mod tests {
             decide_req(4705, now_ms(), "laptop-a", "approve", exp),
         )
         .unwrap();
-        std::fs::remove_file(&fake.door.human_socket).unwrap();
+        std::fs::remove_file(&fake.door.approval_socket).unwrap();
         commit(&issuer, &owner.record, "ws", &p).unwrap();
         let s = settle_decide(&issuer, &owner.record, &format!("{:032x}", 4705_u128)).await;
         assert_eq!(s["code"], "executor_unreachable");
@@ -4240,7 +4243,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn gate401_a13_revoked_at_commit_never_reaches_door() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
-        let fake = spawn_fake_human_door("laptop-a");
+        let fake = spawn_fake_approval_channel("laptop-a");
         let dir = tempfile::tempdir().unwrap();
         let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
         let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
@@ -4264,7 +4267,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn c1_same_label_and_expiry_different_approval_ref_refused() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
-        let fake = spawn_fake_human_door("laptop-a");
+        let fake = spawn_fake_approval_channel("laptop-a");
         let exp = fake
             .pending_expires_at
             .load(std::sync::atomic::Ordering::SeqCst);
@@ -4296,7 +4299,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn n2_vary_only_tool_label_refused_stale_approval() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
-        let fake = spawn_fake_human_door("laptop-a");
+        let fake = spawn_fake_approval_channel("laptop-a");
         let exp = fake
             .pending_expires_at
             .load(std::sync::atomic::Ordering::SeqCst);
@@ -4327,35 +4330,35 @@ pub(super) mod tests {
     #[tokio::test]
     async fn n3_n4_observe_off_or_commands_without_decide_disables_decide() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
-        let fake = spawn_fake_human_door("laptop-a");
+        let fake = spawn_fake_approval_channel("laptop-a");
         let exp = fake
             .pending_expires_at
             .load(std::sync::atomic::Ordering::SeqCst);
 
         // N3: observe = false alone with commands = ["decide"].
         let observe_off = executor_wire::ExecutorConfig {
-            lifecycle_socket: fake.door.human_socket.with_file_name("lifecycle.sock"),
+            lifecycle_socket: fake.door.approval_socket.with_file_name("lifecycle.sock"),
             node: "laptop-a".into(),
             observe: false,
             commands: vec!["decide".into()],
             poll_ms: 5000,
-            human_socket: Some(fake.door.human_socket.clone()),
-            human_credential_file: Some(fake.door.human_credential_file.clone()),
+            approval_socket: Some(fake.door.approval_socket.clone()),
+            approval_credential_file: Some(fake.door.approval_credential_file.clone()),
         };
         assert!(observe_off.validate(Some("laptop-a")).is_err());
-        assert!(observe_off.human_door().is_none());
+        assert!(observe_off.approval_channel().is_none());
 
         // N4: observe = true with commands = ["dispatch"] (without "decide").
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = super::super::tests::config(&oidc.issuer());
         cfg.executor = Some(executor_wire::ExecutorConfig {
-            lifecycle_socket: fake.door.human_socket.with_file_name("lifecycle.sock"),
+            lifecycle_socket: fake.door.approval_socket.with_file_name("lifecycle.sock"),
             node: "laptop-a".into(),
             observe: true,
             commands: vec!["dispatch".into()],
             poll_ms: 5000,
-            human_socket: Some(fake.door.human_socket.clone()),
-            human_credential_file: Some(fake.door.human_credential_file.clone()),
+            approval_socket: Some(fake.door.approval_socket.clone()),
+            approval_credential_file: Some(fake.door.approval_credential_file.clone()),
         });
         assert!(cfg
             .executor
@@ -4363,7 +4366,7 @@ pub(super) mod tests {
             .unwrap()
             .validate(Some("laptop-a"))
             .is_ok());
-        assert!(cfg.executor.as_ref().unwrap().human_door().is_none());
+        assert!(cfg.executor.as_ref().unwrap().approval_channel().is_none());
         let issuer = super::super::tests::issuer_with_config(&oidc, &dir, false, cfg).await;
         let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
         let res = prepare(
@@ -4376,21 +4379,21 @@ pub(super) mod tests {
         assert!(fake.received.lock().unwrap().is_empty());
     }
 
-    // P6 D13: revocation between commit's two entitlement checks never reaches the human door.
+    // P6 D13: revocation between commit's two entitlement checks never reaches the approval channel.
     #[tokio::test]
     async fn d13_revocation_between_commit_checks_never_reaches_door() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
-        let fake = spawn_fake_human_door("laptop-a");
+        let fake = spawn_fake_approval_channel("laptop-a");
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = super::super::tests::config(&oidc.issuer());
         cfg.executor = Some(executor_wire::ExecutorConfig {
-            lifecycle_socket: fake.door.human_socket.with_file_name("lifecycle.sock"),
+            lifecycle_socket: fake.door.approval_socket.with_file_name("lifecycle.sock"),
             node: "laptop-a".into(),
             observe: true,
             commands: vec!["decide".into()],
             poll_ms: 5000,
-            human_socket: Some(fake.door.human_socket.clone()),
-            human_credential_file: Some(fake.door.human_credential_file.clone()),
+            approval_socket: Some(fake.door.approval_socket.clone()),
+            approval_credential_file: Some(fake.door.approval_credential_file.clone()),
         });
         let mut issuer = super::super::tests::issuer_with_config(&oidc, &dir, false, cfg).await;
         let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
@@ -4408,7 +4411,7 @@ pub(super) mod tests {
             decide_req(4804, now_ms(), "laptop-a", "approve", exp),
         )
         .unwrap();
-        // Install fixture on Commands while keeping human_door active.
+        // Install fixture on Commands while keeping approval_channel active.
         Arc::get_mut(&mut issuer).unwrap().commands.fixture = Some(fixture);
         let issuer_for_commit = issuer.clone();
         let owner_record = owner.record.clone();

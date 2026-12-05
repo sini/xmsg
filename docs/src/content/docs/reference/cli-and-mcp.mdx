@@ -915,7 +915,7 @@ options; a real team pilot remains separate work. See the
 | `check-config --config <absolute-file>` | Validate owner configuration without starting runtime execution; reports whether `owner_trust` is set. |
 | `serve --config <absolute-file>` | Run the optional private broker/control sockets; qualification remains default-deny unless the configuration sets [`owner_trust`](/reference/executor-contracts/#owner-trust). |
 | `call --config <absolute-file>` | Read one strict, bounded `LifecycleCall` JSON object from stdin on a fresh identity-attested connection. No role credential or claimed principal is sent. |
-| `human --config <absolute-file> --session <id> --generation <N>` | Query current native asks and explicitly confirm a once-only choice on the controlling terminal. No `--yes` or chat approval. |
+| `approval --config <absolute-file> --session <id> --generation <N>` | Query current native asks and explicitly confirm a once-only choice on the controlling terminal. No `--yes` or chat approval. |
 | `owner-disable --config <absolute-file> --expected-revision <N>` | Persist an emergency fence through the separately authenticated owner channel; stopping remains unconfirmed until observed. |
 | `content-mcp --socket <absolute-path>` | Content-only stdio sidecar, with text `list`, `send` and `reply` for its owned execution. |
 

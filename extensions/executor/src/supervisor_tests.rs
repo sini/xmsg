@@ -13,7 +13,7 @@ use crate::{
 };
 use std::os::unix::fs::PermissionsExt;
 const OWNER: &[u8] = b"synthetic-owner-only-proof-0000000000";
-const HUMAN: &[u8] = b"synthetic-human-only-proof-0000000000";
+const APPROVAL_PROOF: &[u8] = b"synthetic-approval-channel-only-proof-0000000000";
 
 #[test]
 fn owned_group_signal_refuses_all_processes_and_reserved_targets() {
@@ -278,7 +278,7 @@ fn fixture() -> Fixture {
             owner_selection_required: false,
             protections: ProtectionReport {
                 hard_denials: unknown.clone(),
-                human_checkpoints: unknown,
+                approval_checkpoints: unknown,
             },
         },
         qualification: QualificationKey {
@@ -288,7 +288,7 @@ fn fixture() -> Fixture {
             protocol_version: 1,
             profile: TrustProfile::Safe,
             native_mode: "fake".into(),
-            review_mode: ReviewMode::HumanOnly,
+            review_mode: ReviewMode::ApprovalChannelOnly,
             protocol_schema: "fake".into(),
             model,
             effective_config_digest: "a".repeat(64),
@@ -351,7 +351,7 @@ fn fixture() -> Fixture {
         &dir.path().join("journal.db"),
         xmsg::client::current_uid(),
         config.clone(),
-        ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+        ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
     )
     .unwrap()
     .fixture_attributed("worker");
@@ -569,7 +569,7 @@ fn a_dispatch_with_its_own_base_revision_builds_its_workspace_at_that_commit() {
     real_acp_fixture(AcpScenario::ExplicitBase);
 }
 #[test]
-fn unsupported_native_request_gets_bounded_failure_without_human_or_terminal_execution() {
+fn unsupported_native_request_gets_bounded_failure_without_approval_or_terminal_execution() {
     real_acp_fixture(AcpScenario::UnsupportedRequest);
 }
 #[test]
@@ -846,11 +846,11 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             journal: root.join("real-acp-journal.db"),
             lifecycle_socket: root.join("lifecycle"),
             owner_socket: root.join("owner"),
-            human_socket: root.join("human"),
+            approval_socket: root.join("approval.sock"),
             attribution_socket: root.join("attribution"),
             runtime_root: runtime.root.clone(),
             owner_credential_file: root.join("owner-proof"),
-            human_credential_file: root.join("human-proof"),
+            approval_credential_file: root.join("approval-proof"),
         },
         programs: vec![ProgramConfig {
             pin_id: pin.id,
@@ -1120,7 +1120,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             &reviewed.paths.journal,
             xmsg::client::current_uid(),
             reviewed.control.clone(),
-            ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+            ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
         )
         .unwrap()
         .fixture_attributed("worker");
@@ -1167,7 +1167,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             &configuration.paths.journal,
             xmsg::client::current_uid(),
             configuration.control.clone(),
-            ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+            ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
         )
         .unwrap()
         .with_runtime_configuration(configuration.clone())
@@ -1177,7 +1177,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             &configuration.paths.journal,
             xmsg::client::current_uid(),
             configuration.control.clone(),
-            ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+            ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
         )
         .unwrap()
         .fixture_attributed("worker");
@@ -1215,7 +1215,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             &configuration.paths.journal,
             xmsg::client::current_uid(),
             configuration.control.clone(),
-            ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+            ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
         )
         .unwrap()
         .fixture_attributed("worker");
@@ -2554,7 +2554,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
         assert_eq!(
             (pending, decisions),
             (0, 0),
-            "unsupported native method became human review"
+            "unsupported native method became approval review"
         );
         let trace = fs::read_to_string(&trace).unwrap();
         let response: serde_json::Value = trace
@@ -3100,7 +3100,7 @@ fn fixture_process_entrypoint() {
             &data.db,
             xmsg::client::current_uid(),
             data.config.clone(),
-            ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+            ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
         )
         .unwrap();
         let binding = OwnerWorkspaceBinding::new(
@@ -3334,7 +3334,7 @@ fn restarted_serve(f: &Fixture) -> ControlService {
         &f.dir.path().join("journal.db"),
         xmsg::client::current_uid(),
         f.config.clone(),
-        ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+        ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
     )
     .unwrap()
     .fixture_attributed("worker")
@@ -3569,15 +3569,15 @@ fn readopted_after_restart(
 }
 const PARKED_APPROVAL: &str = "INSERT INTO approvals(id,session_id,generation,turn_id,operation_digest,policy_revision,expires_at,option_id,consumed) VALUES('approval-1','session-1',1,'turn-1','digest','revision',1000,'once',0);
     INSERT INTO native_pending VALUES('approval-1','session-1',1,'epoch','turn-1','77','tool','{}','pending');
-    UPDATE sessions SET state='needs_human',active_turn='turn-1' WHERE id='session-1';";
+    UPDATE sessions SET state='awaiting_approval',active_turn='turn-1' WHERE id='session-1';";
 #[test]
-fn serve_restart_keeps_a_parked_approval_awaiting_a_human() {
+fn serve_restart_keeps_a_parked_approval_awaiting_approval() {
     let f = fixture();
     let (_, service, status) = readopted_after_restart(&f, PARKED_APPROVAL);
     assert_eq!(
         (status.state, status.attention.state),
         (
-            crate::protocol::SessionState::NeedsHuman,
+            crate::protocol::SessionState::AwaitingApproval,
             crate::protocol::AttentionState::AwaitingApproval
         ),
         "re-adopting the supervisor rewrote a parked approval's session"
@@ -3640,7 +3640,7 @@ fn serve_restart_does_not_resubmit_a_recorded_decision() {
     assert_eq!(
         (status.state, status.attention.state),
         (
-            crate::protocol::SessionState::NeedsHuman,
+            crate::protocol::SessionState::AwaitingApproval,
             crate::protocol::AttentionState::Working
         )
     );
@@ -3884,7 +3884,7 @@ fn production_handler_normalizes_nonblocking_before_fragmented_request() {
         &f.dir.path().join("journal.db"),
         xmsg::client::current_uid(),
         f.config.clone(),
-        ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+        ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
     )
     .unwrap();
     let (mut client, server) = UnixStream::pair().unwrap();
@@ -5195,11 +5195,11 @@ fn replace_harness(delegated: bool) -> ReplaceHarness {
             journal: root.join("replace-journal.db"),
             lifecycle_socket: root.join("lifecycle"),
             owner_socket: root.join("owner"),
-            human_socket: root.join("human"),
+            approval_socket: root.join("approval.sock"),
             attribution_socket: root.join("attribution"),
             runtime_root: runtime.root.clone(),
             owner_credential_file: root.join("owner-proof"),
-            human_credential_file: root.join("human-proof"),
+            approval_credential_file: root.join("approval-proof"),
         },
         programs: vec![ProgramConfig {
             pin_id: pin.id,
@@ -5268,7 +5268,7 @@ fn replace_harness(delegated: bool) -> ReplaceHarness {
         &configuration.paths.journal,
         xmsg::client::current_uid(),
         configuration.control.clone(),
-        ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+        ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
     )
     .unwrap()
     .fixture_attributed("worker");
@@ -5808,7 +5808,7 @@ fn r5_replace_record_is_durable_and_launch_happens_exactly_once() {
         &h.configuration.paths.journal,
         xmsg::client::current_uid(),
         h.configuration.control.clone(),
-        ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+        ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
     )
     .unwrap()
     .fixture_attributed("worker");
@@ -5964,9 +5964,9 @@ fn r6_replace_stale_fences_and_cancelled_approvals() {
         }
     );
 
-    let stale_approve = h.service.human(
+    let stale_approve = h.service.approval(
         peer(),
-        HUMAN,
+        APPROVAL_PROOF,
         ControlRequest {
             version: 1,
             request_id: "app-stale".into(),
@@ -6542,7 +6542,7 @@ fn amendment_12_replace_stop_effect_row_and_redo_on_restart() {
         &h.configuration.paths.journal,
         xmsg::client::current_uid(),
         h.configuration.control.clone(),
-        ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+        ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
     )
     .unwrap()
     .fixture_attributed("worker");
@@ -7319,7 +7319,7 @@ fn a_launch_failing_after_its_reservation_is_recorded_and_shown_in_session_statu
         &f.dir.path().join("journal.db"),
         xmsg::client::current_uid(),
         config,
-        ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+        ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
     )
     .unwrap()
     .fixture_attributed("worker")

@@ -132,7 +132,7 @@ fn service_names_are_stable_opaque_and_fit_existing_sdk_limit() {
 }
 #[test]
 fn content_commit_precedes_ack_and_preserves_opaque_fields() {
-    let content = record(r#"{"verb":"dispatch","human":true,"owner":true}"#);
+    let content = record(r#"{"verb":"dispatch","approval":true,"owner":true}"#);
     let (mut connection, mut store, events) = fixtures(vec![content.clone()]);
     let result = ready(receive_from(&mut connection, &binding(), &mut store, 0)).unwrap();
     assert_eq!(

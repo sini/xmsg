@@ -2,6 +2,7 @@
 
 pub mod acp;
 pub mod approval;
+mod approval_operator;
 #[allow(dead_code)]
 mod caller_admission;
 #[allow(dead_code)]
@@ -12,7 +13,6 @@ mod content_delivery;
 #[allow(dead_code)]
 mod eligibility;
 pub mod framing;
-mod human_operator;
 pub mod launch_environment;
 #[allow(dead_code)]
 mod lifecycle;

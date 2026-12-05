@@ -1296,7 +1296,7 @@ export class RosterRenderer {
       let attLabel: string;
       switch (row.attention.state) {
         case "awaiting_approval":
-          attLabel = "awaiting approval ▲ (review on executor human channel)";
+          attLabel = "awaiting approval ▲ (review on executor approval channel)";
           break;
         case "working":
           attLabel = "working ▶";

@@ -30,7 +30,7 @@ fn key() -> QualificationKey {
         protocol_version: 1,
         profile: TrustProfile::Safe,
         native_mode: "ask".into(),
-        review_mode: ReviewMode::HumanOnly,
+        review_mode: ReviewMode::ApprovalChannelOnly,
         protocol_schema: "acp-v1-fa50fde1".into(),
         model: Model {
             provider: "fixture-provider".into(),
@@ -112,7 +112,7 @@ fn control_version_and_unknown_fields_fail_closed() {
         .unwrap_err()
         .to_string()
         .contains("unsupported control version"));
-    for field in ["principal", "human", "parent_id", "credential", "unsafe"] {
+    for field in ["principal", "approval", "parent_id", "credential", "unsafe"] {
         let mut req = request("dispatch", Value::Null, json!({"brief":"fixture"}));
         req[field] = json!("claimed");
         assert!(
@@ -287,7 +287,7 @@ fn content_origin_is_sdk_provenance_not_control_authority() {
     let envelope = ContentEnvelope {
         message_id: "m".into(),
         origin: origin.clone(),
-        text: r#"{"verb":"stop","human":true}"#.into(),
+        text: r#"{"verb":"stop","approval":true}"#.into(),
     };
     assert_eq!(origin.machine_ref().as_deref(), Some("sender@host-a"));
     let mut fake = FakePeer::default();
@@ -296,12 +296,12 @@ fn content_origin_is_sdk_provenance_not_control_authority() {
     assert_eq!(fake.prompts, 0);
 }
 #[test]
-fn safe_human_only_is_the_default_not_an_ambient_overseer() {
+fn safe_approval_only_is_the_default_not_an_ambient_overseer() {
     assert_eq!(
         Defaults::default(),
         Defaults {
             trust: TrustProfile::Safe,
-            review: ReviewMode::HumanOnly
+            review: ReviewMode::ApprovalChannelOnly
         }
     );
 }
@@ -327,7 +327,7 @@ fn every_locked_pin_stays_unproven_and_has_owner_unsafe_unknown_protections() {
             ProtectionState::Unknown { .. }
         ));
         assert!(matches!(
-            unsafe_profile.protections.human_checkpoints,
+            unsafe_profile.protections.approval_checkpoints,
             ProtectionState::Unknown { .. }
         ));
     }
@@ -361,7 +361,7 @@ fn unsafe_protection_reports_can_honestly_represent_lost_not_unsupported() {
             hard_denials: ProtectionState::Lost {
                 reason: "fixture known loss".into(),
             },
-            human_checkpoints: ProtectionState::Unknown {
+            approval_checkpoints: ProtectionState::Unknown {
                 reason: "not measured".into(),
             },
         },
