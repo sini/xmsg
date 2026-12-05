@@ -54,6 +54,9 @@ refused. See the [non-activating example](/use-cases/#inspect-the-optional-execu
   `lifecycle_verbs` defaults to empty. Explicit delegation binds only its attested
   holder and exact new session/generation; current dispatch grant and template
   verb must remain present. Creation and parentage confer nothing.
+- `control.approval`: optional; who may answer a parked native permission
+  request and who is told one is waiting. Absent means human-only with nobody
+  notified. See [the approval policy](#native-request-approval).
 - `paths`: the separate journal, lifecycle/owner/human sockets, attribution socket,
   runtime root and private owner/human credential-file references.
 - `programs` and `workspaces`: fixed adapter/native executable paths and SHA256
@@ -126,7 +129,7 @@ separate opt-in layer.
 <Status id="teams.control-journal" />
 
 The verbs are `dispatch`, `send`, `steer`, `interrupt`, `resume`, `stop`, `status`,
-`result` and human-channel `approve`. Lifecycle calls need peer UID, per-call
+`result` and policy-gated `approve`. Lifecycle calls need peer UID, per-call
 attribution and current owner verb/target grants. Owner/human credentials do not
 substitute for that attribution; no per-agent control credential is minted.
 
@@ -272,7 +275,63 @@ owner-private `XDG_RUNTIME_DIR` on Linux, or a short per-user directory under
 canonical `/tmp` on macOS/Linux without that variable. This helper is not an
 activation flag or a replacement for the CLI's explicit owner configuration.
 
-## Human-only native requests
+## Native request approval
+
+### The approval policy
+
+`control.approval` decides who may answer a parked native permission request.
+Absent, it is the default:
+
+```json
+"approval": {
+  "approvers": [ { "kind": "human" } ],
+  "notify": []
+}
+```
+
+- `approvers` is a closed list of exact-match selectors; there is no wildcard.
+  `human` is the human door below: the human socket, the human credential and
+  a fresh per-request confirmation. It is the only selector accepted today.
+- `{ "kind": "agent", "principal": "<verified xmsg principal>" }` is planned:
+  a named agent answering on the lifecycle door, admitted only with a verified
+  attribution from the [daemon caller-attribution bridge](#daemon-caller-attribution-bridge).
+  `check-config` and `serve` refuse it with `invalid_configuration` until that
+  door ships. `owner`, the principal every same-UID caller gets under
+  [owner trust](#owner-trust), is never accepted as an agent approver.
+- `{ "kind": "user", ... }`, another user's decision, is reserved and refused:
+  there is no verified remote decision path.
+- `check-config` and `serve` also refuse an empty list, a duplicate selector,
+  `*`, an unknown kind or field, and more than eight `notify` addresses.
+- The policy is the only approval authority. `approve` is never a grant or a
+  template `lifecycle_verbs` entry, so dispatching a teammate gives the
+  dispatcher no say over its requests. The policy lives in the owner
+  configuration, so editing it moves the policy revision and makes requests
+  already parked stale rather than re-authorizing them.
+- Nothing approves automatically. A decision is recorded only for an admitted
+  `approve` request; a request nobody answers expires and is cancelled.
+
+### Who decided
+
+Each recorded decision stores its `decider`:
+`{"kind":"human","door":"human"}` for the human door. An agent decision will
+record `{"kind":"agent","door":"lifecycle","principal":…,"attestor_epoch":…}`
+(planned). One is never written as the other. Decisions recorded before the
+field existed read as human, since the human door was the only one. Status
+shows the newest as [`last_decision`](#status-attention).
+
+### Telling the approver
+
+After a request parks, the teammate's bus client sends one message to each
+`notify` address. `notify` is empty unless the owner lists addresses: nobody is
+told by default. The message is a pointer: the session, generation,
+`approval_id`, `expires_at` and where to review it. It carries no tool title,
+option, digest or call shape, and no authority: a reply to it decides nothing.
+Each address gets one attempt, with no retry. Its outcome is recorded with the
+request: `sent`, `unknown` (the bus did not confirm in time), `bus_unavailable`
+or `not_configured` (no `bus`). A failed notification never changes the
+request.
+
+### The human door
 
 Only a genuine request in the driver's live outstanding-permission map can
 create a native ask. The private journal binds its native RPC/operation,
@@ -312,6 +371,7 @@ A `status` reply's `StatusReport` carries `attention`, derived from the journal:
 | `not_supported` | Always `["awaiting_answer", "scheduled_wake"]`: ACP has no structured question frame and the executor schedules no wakes, so neither is inferred |
 | `refused_permissions` | How many native permission requests this generation answered with Cancel instead of parking |
 | `last_refused_permission` | The latest of those: `turn_id`, `tool_call_id`, `reason` (the executor error code, `turn_not_live` or `expired`) and `observed_at`; otherwise `null` |
+| `last_decision` | The newest decision recorded for this generation: `approval_id`, `decision` (`allow_once` or `deny`), `decider` ([who decided](#who-decided)) and `decided_at` (`null` for a decision recorded before that time was kept); otherwise `null` |
 
 `turn_ended` is not a verified completed task, and no attention state is ever
 derived from message text.

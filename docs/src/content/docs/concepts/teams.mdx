@@ -43,7 +43,7 @@ With owner trust on, the executor:
   mode and lets Claude skip its permission prompts. A SAFE profile keeps the
   human-only native modes: when the harness asks for permission, the request is
   recorded and the teammate parks in `needs_human` until a person decides it on
-  the [human channel](/reference/executor-contracts/#human-only-native-requests).
+  the [human channel](/reference/executor-contracts/#the-human-door).
   Nothing approves it automatically. A request nobody decides before it expires
   is answered with Cancel, so the teammate is not left waiting on it.
 - runs Antigravity only under an owner-selected UNSAFE profile, because agy has
@@ -102,6 +102,34 @@ The product baseline is SAFE with human-only approval. Only a genuinely
 pending structured ACP permission request can enter review. A native hard denial
 stays terminal; failed tool status and ordinary messages never become approval
 requests. A known human-mandatory request remains human-only.
+
+Who may answer a parked request is the owner's
+[approval policy](/reference/executor-contracts/#the-approval-policy),
+`control.approval`. The default, and the only form accepted today, is
+human-only:
+
+```json
+"approval": { "approvers": [ { "kind": "human" } ], "notify": [] }
+```
+
+Within one UID, human-only is a contract with well-behaved agents, not a
+boundary against them. The human credential is a file every process of that
+UID can read; the UID is the boundary. What the policy guarantees is that no
+path records an agent's decision as a person's: each decision stores who made
+it, and Status shows the newest as `last_decision`.
+
+Granting a named agent is planned. A selector
+`{ "kind": "agent", "principal": "<xmsg principal>" }` will admit that one
+principal on the lifecycle door, and only with a verified attribution from the
+daemon caller-attribution bridge; without the bridge the configuration stays
+human-only. `owner`, the principal every same-UID caller gets under owner
+trust, is never an agent approver. Decisions by other users are reserved and
+refused today.
+
+To have someone told when a request parks, list xmsg addresses in `notify`.
+Nobody is told by default. The message only points at the request (session,
+generation, approval id, expiry); it does not carry the request, and a reply
+to it decides nothing.
 
 An optional overseer comes after human-only local parity. It is a dedicated
 reviewer with no tools or messaging authority and a fixed policy snapshot.

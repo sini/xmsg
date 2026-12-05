@@ -106,10 +106,19 @@ pub struct OwnerConfig {
     pub grants: Vec<crate::auth::Grant>,
     pub profiles: Vec<OwnerProfile>,
     pub defaults: Vec<DispatchTemplate>,
+    /// Absent means human-only approval with no notification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<crate::approval::ApprovalPolicy>,
 }
 impl OwnerConfig {
     pub(crate) fn validate(&self) -> Result<(), ErrorCode> {
-        if self.revision == 0 || self.local_host.is_empty() {
+        if self.revision == 0
+            || self.local_host.is_empty()
+            || self
+                .approval
+                .as_ref()
+                .is_some_and(|a| a.refusal().is_some())
+        {
             return Err(ErrorCode::InvalidConfiguration);
         }
         let mut ids = std::collections::HashSet::new();

@@ -206,6 +206,7 @@ pub(crate) fn fixture_with_turn_budget_at(
         },
     };
     let control = OwnerConfig {
+        approval: None,
         revision: 1,
         local_host: "fixture-host".into(),
         grants: vec![Grant {
@@ -445,11 +446,14 @@ fn state(f: &Fixture, id: i64) -> String {
 }
 
 fn pending_decision(f: &mut Fixture) -> crate::approval::HumanDecisionCall {
+    pending_decision_titled(f, "untrusted tool title")
+}
+fn pending_decision_titled(f: &mut Fixture, title: &str) -> crate::approval::HumanDecisionCall {
     let id = queue(f);
     let (result, _) = submit(f, id, EPOCH);
     assert!(result.unwrap());
     let request_id = crate::framing::RequestId::Number(77);
-    f.driver.observe(Frame::Request(crate::framing::Request {jsonrpc:"2.0".into(),id:request_id.clone(),method:"session/request_permission".into(),params:Some(serde_json::json!({"sessionId":"native","toolCall":{"toolCallId":"tool","title":"untrusted tool title","rawInput":{"command":"untrusted data"}},"options":[{"optionId":"once","name":"Once","kind":"allow_once"},{"optionId":"always","name":"Persistent","kind":"allow_always"}]}))})).unwrap();
+    f.driver.observe(Frame::Request(crate::framing::Request {jsonrpc:"2.0".into(),id:request_id.clone(),method:"session/request_permission".into(),params:Some(serde_json::json!({"sessionId":"native","toolCall":{"toolCallId":"tool","title":title,"rawInput":{"command":"untrusted data"}},"options":[{"optionId":"once","name":"Once","kind":"allow_once"},{"optionId":"always","name":"Persistent","kind":"allow_always"}]}))})).unwrap();
     let native = binding(&f.service.journal.lock().unwrap().db, "session-1", 1).unwrap();
     let pending = f
         .service
@@ -4304,4 +4308,308 @@ fn an_expired_parked_request_leaves_review_for_a_cancel() {
         )
         .unwrap();
     assert_eq!((state.as_str(), consumed), ("expired", 1));
+}
+
+fn native_state(f: &Fixture, approval_id: &str) -> String {
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT state FROM native_pending WHERE approval_id=?1",
+            [approval_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+fn decision_count(f: &Fixture) -> i64 {
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row("SELECT COUNT(*) FROM decisions", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn approval_defaults_to_human_only_and_the_lifecycle_door_stays_closed() {
+    let mut f = fixture();
+    assert!(f.configuration.control.approval.is_none());
+    assert_eq!(
+        f.configuration.control.approval.clone().unwrap_or_default(),
+        crate::approval::ApprovalPolicy {
+            approvers: vec![crate::approval::ApproverSelector::Human {}],
+            notify: vec![],
+        }
+    );
+    let call = pending_decision(&mut f);
+    let reply = f
+        .service
+        .lifecycle(peer(), call.request.clone(), 103)
+        .unwrap();
+    assert_eq!(
+        reply.receipt.authorization,
+        crate::protocol::Authorization::Denied {
+            code: "human_required".into()
+        }
+    );
+    assert_eq!(native_state(&f, &call.confirmation.approval_id), "pending");
+    assert_eq!(decision_count(&f), 0);
+}
+
+#[test]
+fn a_human_door_decision_records_a_human_decider_and_status_shows_it() {
+    let mut f = fixture();
+    let call = pending_decision(&mut f);
+    assert_eq!(attention_status(&f).attention.last_decision, None);
+    f.service.native_human(peer(), HUMAN, call.clone()).unwrap();
+    let decider: String = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT decider FROM decisions WHERE approval_id=?1",
+            [&call.confirmation.approval_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&decider).unwrap(),
+        serde_json::json!({"kind":"human","door":"human"})
+    );
+    assert_eq!(
+        attention_status(&f).attention.last_decision,
+        Some(crate::approval::LastDecision {
+            approval_id: call.confirmation.approval_id.clone(),
+            decision: crate::protocol::Decision::AllowOnce,
+            decider: crate::approval::DecisionAuthority::Human {
+                door: crate::approval::DecisionDoor::Human
+            },
+            decided_at: Some(103),
+        })
+    );
+}
+
+#[test]
+fn a_journal_from_before_the_decider_column_reads_its_decisions_as_human() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE decisions(approval_id TEXT PRIMARY KEY,request_id TEXT NOT NULL,session_id TEXT NOT NULL,generation INTEGER NOT NULL,turn_id TEXT NOT NULL,decision TEXT NOT NULL,payload TEXT NOT NULL);
+      INSERT INTO decisions VALUES('old','r','s',1,'t','\"deny\"','{}');").unwrap();
+    crate::approval::initialize(&db).unwrap();
+    crate::approval::initialize(&db).unwrap();
+    let decider: String = db
+        .query_row(
+            "SELECT decider FROM decisions WHERE approval_id='old'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<crate::approval::DecisionAuthority>(&decider).unwrap(),
+        crate::approval::HUMAN_DECIDER
+    );
+    // The insert is positional: a writer that names no decider fails instead of defaulting.
+    assert!(db
+        .execute(
+            "INSERT INTO decisions VALUES('new','r','s',1,'t','\"deny\"','{}')",
+            []
+        )
+        .is_err());
+}
+
+#[test]
+fn nothing_but_an_admitted_approve_request_records_a_decision() {
+    let mut f = fixture();
+    let _ = pending_decision(&mut f);
+    assert_eq!(decision_count(&f), 0, "parking decided");
+    let native = binding(&f.service.journal.lock().unwrap().db, "session-1", 1).unwrap();
+    let expired = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .expire_native_pending(&native, 170)
+        .unwrap();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(native_state(&f, &expired[0].approval_id), "expired");
+    assert_eq!(decision_count(&f), 0, "expiry decided");
+
+    let mut decided = fixture();
+    let call = pending_decision(&mut decided);
+    decided.service.native_human(peer(), HUMAN, call).unwrap();
+    assert_eq!(decision_count(&decided), 1);
+    let orphans: i64 = decided.service.journal.lock().unwrap().db.query_row("SELECT COUNT(*) FROM decisions d WHERE NOT EXISTS(SELECT 1 FROM requests r WHERE r.request_id=d.request_id AND json_extract(r.reply,'$.receipt.authorization.state')='allowed')",[],|r|r.get(0)).unwrap();
+    assert_eq!(orphans, 0);
+}
+
+fn set_notify(f: &Fixture, notify: &[&str]) {
+    let db = &f.service.journal.lock().unwrap().db;
+    let body: String = db
+        .query_row("SELECT body FROM configuration", [], |r| r.get(0))
+        .unwrap();
+    let mut configuration: OwnerConfig = serde_json::from_str(&body).unwrap();
+    configuration.approval = Some(crate::approval::ApprovalPolicy {
+        notify: notify.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    });
+    configuration.validate().unwrap();
+    db.execute(
+        "UPDATE configuration SET body=?1",
+        [serde_json::to_string(&configuration).unwrap()],
+    )
+    .unwrap();
+}
+fn parked(f: &Fixture) -> crate::approval::NativePending {
+    let record: String = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row("SELECT record FROM native_pending", [], |r| r.get(0))
+        .unwrap();
+    serde_json::from_str(&record).unwrap()
+}
+fn notices(f: &Fixture) -> Vec<(String, String)> {
+    let db = &f.service.journal.lock().unwrap().db;
+    let mut statement = db
+        .prepare("SELECT address,outcome FROM native_notices ORDER BY address")
+        .unwrap();
+    let rows = statement
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    rows
+}
+
+#[test]
+fn a_parked_request_sends_only_a_pointer_and_only_to_listed_addresses() {
+    let mut token = [0u8; 16];
+    getrandom::fill(&mut token).unwrap();
+    let token = hex::encode(token);
+    let mut f = fixture();
+    set_notify(&f, &["orchestrator@node"]);
+    let call = pending_decision_titled(&mut f, &format!("tool title {token}"));
+    let pending = parked(&f);
+    assert!(
+        pending.raw.to_string().contains(&token),
+        "token not planted"
+    );
+    let mut sent = Vec::new();
+    crate::approval::notify_pending(
+        &f.service.journal.lock().unwrap().db,
+        &pending,
+        &mut |to, text, key| {
+            sent.push((to.to_owned(), text.to_owned(), key.to_owned()));
+            crate::approval::NoticeOutcome::Sent
+        },
+    )
+    .unwrap();
+    assert_eq!(sent.len(), 1);
+    let (to, text, key) = &sent[0];
+    assert_eq!(to, "orchestrator@node");
+    assert_eq!(key.len(), 64);
+    for required in [
+        format!("session={}", pending.binding.identity.session_id),
+        format!("generation={}", pending.binding.identity.generation),
+        format!("approval_id={}", pending.approval_id),
+        format!("expires_at={}", pending.expires_at),
+    ] {
+        assert!(text.contains(&required), "{required} missing: {text}");
+    }
+    assert!(!text.contains(&token), "tool title leaked: {text}");
+    assert!(!text.contains(&pending.operation_digest));
+    let words: Vec<&str> = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '@'))
+        .collect();
+    for option in &pending.options {
+        assert!(!words.contains(&option.option_id.as_str()), "{text}");
+    }
+    for shape in ["approve", "option_id", "allow_once", "\"verb\""] {
+        assert!(!text.contains(shape), "{shape} in {text}");
+    }
+    assert_eq!(
+        notices(&f),
+        vec![("orchestrator@node".into(), "sent".into())]
+    );
+    assert_eq!(native_state(&f, &call.confirmation.approval_id), "pending");
+    // The same request observed again is not announced again.
+    crate::approval::notify_pending(
+        &f.service.journal.lock().unwrap().db,
+        &pending,
+        &mut |to, text, key| {
+            sent.push((to.to_owned(), text.to_owned(), key.to_owned()));
+            crate::approval::NoticeOutcome::Sent
+        },
+    )
+    .unwrap();
+    assert_eq!(sent.len(), 1);
+}
+
+#[test]
+fn a_failed_or_unconfigured_notification_never_changes_the_parked_request() {
+    let mut f = fixture();
+    set_notify(&f, &["a@node", "b@node"]);
+    let call = pending_decision(&mut f);
+    let pending = parked(&f);
+    let mut outcomes = vec![
+        crate::approval::NoticeOutcome::NotConfigured,
+        crate::approval::NoticeOutcome::BusUnavailable,
+    ]
+    .into_iter();
+    crate::approval::notify_pending(
+        &f.service.journal.lock().unwrap().db,
+        &pending,
+        &mut |_, _, _| outcomes.next().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        notices(&f),
+        vec![
+            ("a@node".into(), "not_configured".into()),
+            ("b@node".into(), "bus_unavailable".into())
+        ]
+    );
+    assert_eq!(native_state(&f, &call.confirmation.approval_id), "pending");
+    assert_eq!(decision_count(&f), 0);
+    assert_eq!(
+        crate::runtime_process::notice_via(None, "a@node", "text", "key"),
+        crate::approval::NoticeOutcome::NotConfigured
+    );
+}
+
+#[test]
+fn with_no_notify_list_nothing_is_sent() {
+    let mut f = fixture();
+    let _ = pending_decision(&mut f);
+    let pending = parked(&f);
+    let mut sends = 0;
+    crate::approval::notify_pending(
+        &f.service.journal.lock().unwrap().db,
+        &pending,
+        &mut |_, _, _| {
+            sends += 1;
+            crate::approval::NoticeOutcome::Sent
+        },
+    )
+    .unwrap();
+    assert_eq!(sends, 0);
+    assert!(notices(&f).is_empty());
+    // Positive control: the same fixture with one address listed sends once.
+    set_notify(&f, &["a@node"]);
+    crate::approval::notify_pending(
+        &f.service.journal.lock().unwrap().db,
+        &pending,
+        &mut |_, _, _| {
+            sends += 1;
+            crate::approval::NoticeOutcome::Sent
+        },
+    )
+    .unwrap();
+    assert_eq!(sends, 1);
 }

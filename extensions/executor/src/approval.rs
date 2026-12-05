@@ -33,6 +33,136 @@ impl HumanConfirmation {
     }
 }
 
+/// Who may answer a parked native permission request, and who is told that one waits.
+/// Absent from the owner configuration, it is human-only with nobody notified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalPolicy {
+    pub approvers: Vec<ApproverSelector>,
+    #[serde(default)]
+    pub notify: Vec<String>,
+}
+impl Default for ApprovalPolicy {
+    fn default() -> Self {
+        Self {
+            approvers: vec![ApproverSelector::Human {}],
+            notify: vec![],
+        }
+    }
+}
+/// An exact-match approver selector; there is no wildcard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ApproverSelector {
+    /// The human door: the human socket, the human credential and a fresh confirmation.
+    Human {},
+    /// A verified, named xmsg principal on the lifecycle door. Not admissible yet.
+    Agent { principal: String },
+    /// Another user's decision. Reserved: no verified remote decision path exists.
+    User {
+        user: String,
+        #[serde(default)]
+        node: Option<String>,
+    },
+}
+// Each address costs one bounded send while the session loop waits, so the list stays short.
+pub(crate) const MAX_NOTIFY: usize = 8;
+impl ApprovalPolicy {
+    /// Why `check` refuses this policy, or `None`. Each named refusal is checked before the
+    /// blanket refusal of agent selectors, so a test can tell them apart.
+    pub(crate) fn refusal(&self) -> Option<&'static str> {
+        if self.approvers.is_empty() {
+            return Some("empty_approvers");
+        }
+        for (index, selector) in self.approvers.iter().enumerate() {
+            if self.approvers[..index].contains(selector) {
+                return Some("duplicate_approver");
+            }
+            match selector {
+                ApproverSelector::Human {} => {}
+                ApproverSelector::Agent { principal } if principal == "*" => {
+                    return Some("wildcard_approver")
+                }
+                ApproverSelector::Agent { principal }
+                    if principal == crate::auth::OWNER_PRINCIPAL =>
+                {
+                    return Some("owner_is_never_an_agent_approver")
+                }
+                ApproverSelector::Agent { .. } => return Some("agent_approver_unavailable"),
+                ApproverSelector::User { .. } => return Some("remote_user_unavailable"),
+            }
+        }
+        if self.notify.len() > MAX_NOTIFY {
+            return Some("notify_limit");
+        }
+        for (index, address) in self.notify.iter().enumerate() {
+            if address.is_empty()
+                || address.len() > 256
+                || address.chars().any(char::is_control)
+                || self.notify[..index].contains(address)
+            {
+                return Some("invalid_notify_address");
+            }
+        }
+        None
+    }
+}
+
+/// Who recorded a decision. Provenance is human or agent; one is never written as the other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DecisionAuthority {
+    Human {
+        door: DecisionDoor,
+    },
+    Agent {
+        door: DecisionDoor,
+        principal: String,
+        attestor_epoch: String,
+    },
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionDoor {
+    Human,
+    Lifecycle,
+}
+pub(crate) const HUMAN_DECIDER: DecisionAuthority = DecisionAuthority::Human {
+    door: DecisionDoor::Human,
+};
+/// The newest recorded decision of a generation, as Status shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LastDecision {
+    pub approval_id: String,
+    pub decision: crate::protocol::Decision,
+    pub decider: DecisionAuthority,
+    /// `None` only for a decision recorded before the decision audit event existed.
+    pub decided_at: Option<i64>,
+}
+
+/// What became of one notification address for one parked request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeOutcome {
+    Sent,
+    Unknown,
+    BusUnavailable,
+    NotConfigured,
+}
+
+/// The notification body: a pointer to review, never the ask. It names no tool title,
+/// option, digest or call shape, so nothing in it can be acted on as a decision.
+pub(crate) fn notice_text(pending: &NativePending) -> String {
+    format!(
+        "xmsg-executor: a permission request waits for review. session={} generation={} approval_id={} expires_at={}. Review it through the executor's human door (`xmsg-executor human`), or Mission Control's Requests view where deployed. This message carries no authority: a reply to it decides nothing.",
+        pending.binding.identity.session_id,
+        pending.binding.identity.generation,
+        pending.approval_id,
+        pending.expires_at,
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HumanDecisionCall {
@@ -72,7 +202,69 @@ pub(crate) struct NativePending {
 
 pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS native_pending(approval_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,generation INTEGER NOT NULL,transport_epoch TEXT NOT NULL,turn_id TEXT NOT NULL,native_request_id TEXT NOT NULL,tool_call_id TEXT NOT NULL,record TEXT NOT NULL,state TEXT NOT NULL,UNIQUE(session_id,generation,transport_epoch,turn_id,native_request_id,tool_call_id));
-      CREATE TABLE IF NOT EXISTS permission_refusals(session_id TEXT NOT NULL,generation INTEGER NOT NULL,count INTEGER NOT NULL,last TEXT NOT NULL,PRIMARY KEY(session_id,generation));").map_err(|_|ErrorCode::Storage)
+      CREATE TABLE IF NOT EXISTS permission_refusals(session_id TEXT NOT NULL,generation INTEGER NOT NULL,count INTEGER NOT NULL,last TEXT NOT NULL,PRIMARY KEY(session_id,generation));
+      CREATE TABLE IF NOT EXISTS native_notices(approval_id TEXT NOT NULL,address TEXT NOT NULL,outcome TEXT NOT NULL,PRIMARY KEY(approval_id,address));").map_err(|_|ErrorCode::Storage)?;
+    let has_decider: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('decisions') WHERE name='decider')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|_| ErrorCode::Storage)?;
+    if !has_decider {
+        // Only the human door existed before the column, so every older decision is human.
+        // The decision insert is positional, so a writer cannot fall back on this default.
+        let human = serde_json::to_string(&HUMAN_DECIDER).map_err(|_| ErrorCode::Storage)?;
+        db.execute_batch(&format!(
+            "ALTER TABLE decisions ADD COLUMN decider TEXT NOT NULL DEFAULT '{human}'"
+        ))
+        .map_err(|_| ErrorCode::Storage)?;
+    }
+    Ok(())
+}
+
+/// Sends one pointer to each `approval.notify` address and records each outcome. One attempt
+/// per address; a failed send never changes the parked request.
+pub(crate) fn notify_pending(
+    db: &rusqlite::Connection,
+    pending: &NativePending,
+    send: &mut dyn FnMut(&str, &str, &str) -> NoticeOutcome,
+) -> Result<(), ErrorCode> {
+    let configuration = crate::journal::config(db)?;
+    let text = notice_text(pending);
+    for address in configuration.approval.unwrap_or_default().notify {
+        // A re-observed request returns its existing record; it is not announced twice.
+        let attempted: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_notices WHERE approval_id=?1 AND address=?2)",
+                params![pending.approval_id, address],
+                |r| r.get(0),
+            )
+            .map_err(|_| ErrorCode::Storage)?;
+        if attempted {
+            continue;
+        }
+        let key = hex::encode(sha2::Sha256::digest(
+            serde_json::to_vec(&(
+                "executor-approval-notice-v1",
+                &pending.approval_id,
+                &address,
+            ))
+            .map_err(|_| ErrorCode::Storage)?,
+        ));
+        let outcome = send(&address, &text, &key);
+        let outcome = serde_json::to_value(outcome).map_err(|_| ErrorCode::Storage)?;
+        db.execute(
+            "INSERT OR IGNORE INTO native_notices VALUES(?1,?2,?3)",
+            params![
+                pending.approval_id,
+                address,
+                outcome.as_str().ok_or(ErrorCode::Storage)?
+            ],
+        )
+        .map_err(|_| ErrorCode::Storage)?;
+    }
+    Ok(())
 }
 
 /// Counts every native permission request the executor answered with Cancel and keeps the

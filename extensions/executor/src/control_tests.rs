@@ -81,6 +81,7 @@ fn grant(verb: Verb, session: &str, generation: u64) -> Grant {
 }
 fn config(grants: Vec<Grant>) -> OwnerConfig {
     OwnerConfig {
+        approval: None,
         revision: 1,
         local_host: "host-a".into(),
         grants,

@@ -442,14 +442,12 @@ mod tests {
         assert!(private_bytes(&link, 7).is_err());
     }
 
-    #[test]
-    fn configuration_is_strict_and_keeps_programs_owner_selected() {
-        let root = tempfile::tempdir().unwrap();
-        let path = |name: &str| root.path().join(name);
+    fn minimal(root: &Path) -> RuntimeConfig {
+        let path = |name: &str| root.join(name);
         let program = ProgramConfig {
             pin_id: "claude-acp-v1".into(),
-            adapter: artifact(root.path(), "adapter"),
-            native: artifact(root.path(), "native"),
+            adapter: artifact(root, "adapter"),
+            native: artifact(root, "native"),
             arguments: vec![],
             native_mode: "default".into(),
             model: crate::protocol::Model {
@@ -458,10 +456,11 @@ mod tests {
             },
             native_model_id: "fixture-native-model".into(),
         };
-        let mut config = RuntimeConfig {
+        RuntimeConfig {
             bus: None,
             version: 1,
             control: OwnerConfig {
+                approval: None,
                 revision: 1,
                 local_host: "local".into(),
                 grants: vec![],
@@ -482,7 +481,15 @@ mod tests {
             workspaces: vec![],
             launch_environment: Default::default(),
             owner_trust: false,
-        };
+        }
+    }
+
+    #[test]
+    fn configuration_is_strict_and_keeps_programs_owner_selected() {
+        let root = tempfile::tempdir().unwrap();
+        let path = |name: &str| root.path().join(name);
+        let mut config = minimal(root.path());
+        let program = config.programs[0].clone();
         assert_eq!(config.validate(), Ok(()));
         let mut old = serde_json::to_value(&config).unwrap();
         old.as_object_mut().unwrap().remove("bus");
@@ -508,5 +515,69 @@ mod tests {
         let mut encoded = serde_json::to_value(&config).unwrap();
         encoded["enable_unqualified"] = serde_json::json!(true);
         assert!(serde_json::from_value::<RuntimeConfig>(encoded).is_err());
+    }
+
+    #[test]
+    fn check_admits_only_the_human_approver_and_names_each_refusal() {
+        use crate::approval::ApprovalPolicy;
+        use serde_json::{json, Value};
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("config.json");
+        let check = |approval: &Value| {
+            let mut config = serde_json::to_value(minimal(root.path())).unwrap();
+            if !approval.is_null() {
+                config["control"]["approval"] = approval.clone();
+            }
+            std::fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            RuntimeConfig::read(&file).map(drop)
+        };
+        assert_eq!(check(&Value::Null), Ok(()));
+        assert_eq!(check(&json!({"approvers":[{"kind":"human"}]})), Ok(()));
+        assert_eq!(
+            check(&json!({"approvers":[{"kind":"human"}],"notify":["orchestrator@node"]})),
+            Ok(())
+        );
+        let refused = [
+            (json!({"approvers":[]}), Some("empty_approvers")),
+            (
+                json!({"approvers":[{"kind":"human"},{"kind":"human"}]}),
+                Some("duplicate_approver"),
+            ),
+            (
+                json!({"approvers":[{"kind":"agent","principal":"*"}]}),
+                Some("wildcard_approver"),
+            ),
+            (
+                json!({"approvers":[{"kind":"human"},{"kind":"agent","principal":"owner"}]}),
+                Some("owner_is_never_an_agent_approver"),
+            ),
+            (
+                json!({"approvers":[{"kind":"human"},{"kind":"agent","principal":"team_a@node"}]}),
+                Some("agent_approver_unavailable"),
+            ),
+            (
+                json!({"approvers":[{"kind":"user","user":"vic","node":"cortex"}]}),
+                Some("remote_user_unavailable"),
+            ),
+            (
+                json!({"approvers":[{"kind":"human"}],"notify":["a@node","a@node"]}),
+                Some("invalid_notify_address"),
+            ),
+            // Refused at parse: an unknown kind, a bare wildcard, remote-user fields elsewhere.
+            (json!({"approvers":[{"kind":"group"}]}), None),
+            (json!({"approvers":["*"]}), None),
+            (json!({"approvers":[{"kind":"human","user":"vic"}]}), None),
+            (json!({"approvers":[{"kind":"human"}],"user":"vic"}), None),
+        ];
+        for (approval, reason) in refused {
+            assert_eq!(
+                check(&approval),
+                Err(ErrorCode::InvalidConfiguration),
+                "{approval}"
+            );
+            let parsed = serde_json::from_value::<ApprovalPolicy>(approval.clone()).ok();
+            assert_eq!(parsed.and_then(|p| p.refusal()), reason, "{approval}");
+        }
     }
 }

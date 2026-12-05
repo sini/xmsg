@@ -310,6 +310,7 @@ fn fixture() -> Fixture {
         },
     };
     let config = OwnerConfig {
+        approval: None,
         revision: 1,
         local_host: "host-a".into(),
         grants: vec![
@@ -646,6 +647,13 @@ fn real_acp_fixture(scenario: AcpScenario) {
                 },
             });
         }
+    }
+    if expired_permission {
+        // No bus is configured here, so the listed address is recorded as not_configured.
+        config.approval = Some(crate::approval::ApprovalPolicy {
+            notify: vec!["orchestrator@node".into()],
+            ..Default::default()
+        });
     }
     if fairness {
         config.grants.push(Grant {
@@ -1922,6 +1930,25 @@ fn real_acp_fixture(scenario: AcpScenario) {
             )
             .unwrap();
         assert_eq!(pending, if expired_permission { (1, 1) } else { (0, 0) });
+        let notices: Vec<(String, String)> = {
+            let journal = service.journal.lock().unwrap();
+            let mut statement = journal
+                .db
+                .prepare("SELECT address,outcome FROM native_notices")
+                .unwrap();
+            let rows = statement
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            rows
+        };
+        let expected: Vec<(String, String)> = if expired_permission {
+            vec![("orchestrator@node".into(), "not_configured".into())]
+        } else {
+            vec![]
+        };
+        assert_eq!(notices, expected);
     }
     if fairness {
         let mut buffered = accept_fixture(&buffer_barrier, "buffered native fairness").unwrap();

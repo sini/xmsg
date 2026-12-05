@@ -695,6 +695,9 @@ pub struct Attention {
     pub not_supported: Vec<AttentionSignal>,
     pub refused_permissions: u64,
     pub last_refused_permission: Option<RefusedPermission>,
+    /// The newest decision recorded for this generation, with who decided it.
+    #[serde(default)]
+    pub last_decision: Option<crate::approval::LastDecision>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

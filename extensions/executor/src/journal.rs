@@ -719,7 +719,7 @@ impl Journal {
             }
         }
         tx.execute(
-            "INSERT INTO decisions VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            "INSERT INTO decisions VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
             params![
                 args.approval_id,
                 request.request_id,
@@ -735,10 +735,18 @@ impl Journal {
                     .map_err(storage)?
                 } else {
                     serde_json::to_string(&request).map_err(storage)?
-                }
+                },
+                serde_json::to_string(&crate::approval::HUMAN_DECIDER).map_err(storage)?
             ],
         )
         .map_err(storage)?;
+        audit(
+            &tx,
+            "human-channel",
+            &args.approval_id,
+            "native_decision_recorded",
+            at,
+        )?;
         let reply = ControlReply {
             request_id: request.request_id.clone(),
             replayed: false,
@@ -874,7 +882,7 @@ pub(crate) fn has_current_grant(
     Ok(false)
 }
 
-pub(crate) fn config(tx: &Transaction<'_>) -> Result<OwnerConfig, ErrorCode> {
+pub(crate) fn config(tx: &rusqlite::Connection) -> Result<OwnerConfig, ErrorCode> {
     let body: String = tx
         .query_row(
             "SELECT body FROM configuration WHERE singleton=1",

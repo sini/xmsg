@@ -637,7 +637,20 @@ struct Session {
     refresh_caller_fixtures: bool,
 }
 
-struct RuntimeContent {
+pub(crate) fn notice_via(
+    content: Option<&RuntimeContent>,
+    to: &str,
+    text: &str,
+    key: &str,
+) -> crate::approval::NoticeOutcome {
+    match content.map(|c| c.service.as_ref()) {
+        None => crate::approval::NoticeOutcome::NotConfigured,
+        Some(None) => crate::approval::NoticeOutcome::BusUnavailable,
+        Some(Some(service)) => service.notify(to, text, key),
+    }
+}
+
+pub(crate) struct RuntimeContent {
     config: crate::content::BusConfig,
     listener: Option<std::os::unix::net::UnixListener>,
     service: Option<crate::content::ContentServiceHandle>,
@@ -775,6 +788,15 @@ impl Session {
         }
         Ok(())
     }
+    /// Tells each `approval.notify` address that a request is parked. Without a bus the
+    /// outcome is `not_configured`; an outcome that cannot be recorded ends the session loop.
+    fn notify(&mut self, pending: &crate::approval::NativePending) -> Result<(), SupervisorError> {
+        let content = self.content.as_ref();
+        crate::approval::notify_pending(&self.journal.db, pending, &mut |to, text, key| {
+            notice_via(content, to, text, key)
+        })?;
+        Ok(())
+    }
     /// A refusal that cannot be recorded ends the session loop rather than vanish.
     fn refuse_permission(
         &mut self,
@@ -824,6 +846,9 @@ impl Session {
                 rpc.as_ref(),
                 &unix_now,
             );
+            if let Ok(Some(parked)) = &result {
+                self.notify(parked)?;
+            }
             if let Err(error) = result {
                 if pending {
                     if let Event::PendingPermission {

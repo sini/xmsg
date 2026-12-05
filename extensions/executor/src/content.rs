@@ -90,8 +90,17 @@ pub(crate) enum ContentStatus {
     Stopped,
 }
 
+/// An executor-originated pointer message, sent once on the teammate's bus client.
+struct Notice {
+    to: String,
+    text: String,
+    key: String,
+    outcome: mpsc::SyncSender<crate::approval::NoticeOutcome>,
+}
+
 pub(crate) struct ContentServiceHandle {
     stop: Arc<AtomicBool>,
+    notices: mpsc::SyncSender<Notice>,
     ready: mpsc::Receiver<Result<String, ()>>,
     done: mpsc::Receiver<()>,
     thread: Option<thread::JoinHandle<()>>,
@@ -116,6 +125,22 @@ impl ContentServiceHandle {
             };
         }
         self.status.clone()
+    }
+    /// One bounded send attempt; the caller waits at most one SDK deadline and a margin.
+    pub(crate) fn notify(&self, to: &str, text: &str, key: &str) -> crate::approval::NoticeOutcome {
+        let (outcome, received) = mpsc::sync_channel(1);
+        let notice = Notice {
+            to: to.into(),
+            text: text.into(),
+            key: key.into(),
+            outcome,
+        };
+        if self.notices.try_send(notice).is_err() {
+            return crate::approval::NoticeOutcome::BusUnavailable;
+        }
+        received
+            .recv_timeout(SDK_TIMEOUT + Duration::from_millis(500))
+            .unwrap_or(crate::approval::NoticeOutcome::Unknown)
     }
     pub(crate) fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
@@ -158,6 +183,7 @@ pub(crate) fn start_content_service<S: ContentStore + Send + 'static>(
     let running = stop.clone();
     let (ready_tx, ready) = mpsc::sync_channel(1);
     let (done_tx, done) = mpsc::sync_channel(1);
+    let (notices, notice_rx) = mpsc::sync_channel(crate::approval::MAX_NOTIFY);
     let handle = thread::Builder::new()
         .name("executor-content".into())
         .spawn(move || {
@@ -166,7 +192,7 @@ pub(crate) fn start_content_service<S: ContentStore + Send + 'static>(
                 .build();
             let result = match runtime {
                 Ok(runtime) => runtime.block_on(run_content_service(
-                    config, binding, store, listener, running, &ready_tx,
+                    config, binding, store, listener, running, &ready_tx, notice_rx,
                 )),
                 Err(_) => Err(ContentError::Bus),
             };
@@ -177,6 +203,7 @@ pub(crate) fn start_content_service<S: ContentStore + Send + 'static>(
         })?;
     Ok(ContentServiceHandle {
         stop,
+        notices,
         ready,
         done,
         thread: Some(handle),
@@ -191,6 +218,7 @@ async fn run_content_service<S: ContentStore + Send + 'static>(
     listener: StdListener,
     stop: Arc<AtomicBool>,
     ready: &mpsc::SyncSender<Result<String, ()>>,
+    notices: mpsc::Receiver<Notice>,
 ) -> Result<(), ContentError> {
     let store = SharedContentStore::new(store);
     let mut proxy = ContentProxy::register(config.client_options()?, binding.clone())
@@ -230,6 +258,23 @@ async fn run_content_service<S: ContentStore + Send + 'static>(
             return Err(ContentError::Bus);
         }
         workers.retain(|worker| !worker.is_finished());
+        while let Ok(notice) = notices.try_recv() {
+            let client = bus.clone();
+            workers.push(tokio::spawn(async move {
+                let sent = tokio::time::timeout(
+                    SDK_TIMEOUT,
+                    AgentClient::send(&client, &notice.to, &notice.text, Some(&notice.key)),
+                )
+                .await;
+                let _ = notice.outcome.try_send(match sent {
+                    Ok(Ok(_)) => crate::approval::NoticeOutcome::Sent,
+                    Ok(Err(ClientError::Timeout)) | Err(_) => {
+                        crate::approval::NoticeOutcome::Unknown
+                    }
+                    Ok(Err(_)) => crate::approval::NoticeOutcome::BusUnavailable,
+                });
+            }));
+        }
         match tokio::time::timeout(Duration::from_millis(50), listener.accept()).await {
             Ok(Ok((stream, _))) if workers.len() < MAX_WORKERS => {
                 let client = bus.clone();

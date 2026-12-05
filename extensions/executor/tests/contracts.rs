@@ -584,6 +584,7 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
             ],
             refused_permissions: 0,
             last_refused_permission: None,
+            last_decision: None,
         },
         ready: true,
         address: Some("team_a@node".into()),
@@ -596,7 +597,7 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
     assert_eq!(value["observed_at"], 100);
     assert_eq!(
         value["attention"],
-        json!({"state":"turn_ended","stop_reason":"end_turn","not_supported":["awaiting_answer","scheduled_wake"],"refused_permissions":0,"last_refused_permission":null})
+        json!({"state":"turn_ended","stop_reason":"end_turn","not_supported":["awaiting_answer","scheduled_wake"],"refused_permissions":0,"last_refused_permission":null,"last_decision":null})
     );
     let result = NormalizedResult {
         session_id: "s".into(),
