@@ -294,14 +294,22 @@ relaunches one:
   id, generation and recorded state: a working, background or needs-human
   session reads the same after the restart, and a parked approval stays pending
   until it is decided or expires.
-- A supervisor that does not answer is recorded `stopped` when no member of its
-  process group remains. If its process group is still there, `serve` stops it
-  only when the group's leader is still the process launched for the execution:
-  the same pid, still leading its group, with the start time recorded at launch
-  (read from `/proc` on Linux). The group is then killed and recorded `stopped`
-  with the audit event `reconciled_fenced: supervisor did not answer`. A group it
-  cannot verify that way (a reused pid, or a platform without `/proc`) is never
-  signalled and is recorded `unknown`.
+- A supervisor that does not answer is asked again, twice, with one and then two
+  seconds between, so one that is only stalled is re-adopted. A supervisor that
+  answers from a pid other than the recorded one is not re-adopted, and nothing
+  is signalled. It is recorded `unknown`.
+- A supervisor that still does not answer, or answers that its runtime is not
+  running, or was sent an administrative stop (then given three seconds to exit),
+  is recorded `stopped` when no member of its process group remains. If its
+  process group is still there, `serve` stops it only when the group's leader is
+  still the process launched for the execution: the same boot
+  (`/proc/sys/kernel/random/boot_id`), the same pid, still leading its group,
+  with the start time recorded at launch (read from `/proc` on Linux). The group
+  is then killed and recorded `stopped` with an audit event naming why, for
+  example `reconciled_fenced: supervisor did not answer`. A group it cannot
+  verify that way (another boot or pod sandbox, a reused pid, a launch recorded
+  before start times were, or a platform without `/proc`) is never signalled
+  and is recorded `unknown`.
 
 Each `unknown` and `stopped` outcome writes an audit event (`reconciled_unknown:`
 with a reason, or `reconciled_stopped`). If the journal cannot be read,
