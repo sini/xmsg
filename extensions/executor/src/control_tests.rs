@@ -2032,3 +2032,138 @@ fn configured_runtime_with_empty_registry_has_zero_dispatch_effects() {
         matches!(reply.receipt.authorization,Authorization::Denied {code} if code=="not_supported")
     );
 }
+
+fn events_request(id: &str, generation: u64, after: u64, max_events: u16) -> ControlRequest {
+    ControlRequest {
+        version: crate::protocol::CONTROL_VERSION,
+        request_id: id.into(),
+        target: Some(Target::Execution {
+            session_id: "session-a".into(),
+            generation,
+        }),
+        action: Action::Events(crate::protocol::EventsArgs {
+            after,
+            max_events,
+            max_text_bytes: 4096,
+        }),
+        deadline: None,
+    }
+}
+fn seed_events(f: &Fixture, rows: &[(i64, &str)]) {
+    let journal = f.service.journal.lock().unwrap();
+    for (cursor, text) in rows {
+        let event = serde_json::json!({"observed_at":1,"transport_epoch":"e","native_event":{"event":"content","native_session_id":"n","raw":{"sessionId":"n","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}}});
+        journal
+            .db
+            .execute(
+                "INSERT INTO execution_events VALUES('session-a',1,?1,?2)",
+                rusqlite::params![cursor, event.to_string()],
+            )
+            .unwrap();
+    }
+}
+fn journal_rows(f: &Fixture) -> i64 {
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM admissions)+(SELECT COUNT(*) FROM requests)+(SELECT COUNT(*) FROM audit)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn events_page_is_cursor_ordered_bounded_and_writes_nothing() {
+    let f = fixture(config(vec![grant(Verb::Status, "session-a", 1)]));
+    seed_events(&f, &[(3, "third"), (1, "first"), (2, "second")]);
+    let before = journal_rows(&f);
+    let page = f
+        .service
+        .lifecycle(peer(), events_request("live-1", 1, 0, 2), 100)
+        .unwrap()
+        .events
+        .unwrap();
+    let texts: Vec<_> = page
+        .rows
+        .iter()
+        .map(|r| (r.cursor, r.text.as_str()))
+        .collect();
+    assert_eq!(texts, [(1, "first"), (2, "second")]);
+    assert!(page.more);
+    assert_eq!(page.next_after, 2);
+    let rest = f
+        .service
+        .lifecycle(
+            peer(),
+            events_request("live-1", 1, page.next_after, 32),
+            101,
+        )
+        .unwrap()
+        .events
+        .unwrap();
+    assert_eq!(rest.rows.iter().map(|r| r.cursor).collect::<Vec<_>>(), [3]);
+    assert!(!rest.more);
+    assert_eq!(
+        journal_rows(&f),
+        before,
+        "a live-view poll wrote a journal row"
+    );
+}
+
+#[test]
+fn events_need_a_current_status_grant() {
+    for grants in [vec![], vec![grant(Verb::Send, "session-a", 1)]] {
+        let f = fixture(config(grants));
+        seed_events(&f, &[(1, "denied-token")]);
+        assert_eq!(
+            f.service
+                .lifecycle(peer(), events_request("live-denied", 1, 0, 8), 100)
+                .unwrap_err(),
+            ErrorCode::GrantDenied
+        );
+    }
+}
+
+#[test]
+fn events_are_fenced_to_the_current_generation() {
+    let f = fixture(config(vec![
+        grant(Verb::Status, "session-a", 1),
+        grant(Verb::Status, "session-a", 2),
+    ]));
+    seed_events(&f, &[(1, "old-generation")]);
+    assert_eq!(
+        f.service
+            .lifecycle(peer(), events_request("live-future", 2, 0, 8), 100)
+            .unwrap_err(),
+        ErrorCode::StaleGeneration
+    );
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute("UPDATE sessions SET generation=2 WHERE id='session-a'", [])
+        .unwrap();
+    assert_eq!(
+        f.service
+            .lifecycle(peer(), events_request("live-old", 1, 0, 8), 101)
+            .unwrap_err(),
+        ErrorCode::StaleGeneration
+    );
+}
+
+#[test]
+fn events_contract_requires_an_execution_target_and_a_bounded_page() {
+    let mut session = events_request("live-session", 1, 0, 8);
+    session.target = Some(Target::Session {
+        session_id: "session-a".into(),
+    });
+    assert!(session.validate().is_err());
+    assert!(events_request("live-big", 1, 0, 33).validate().is_err());
+    assert!(events_request("live-zero", 1, 0, 0).validate().is_err());
+    assert!(events_request("live-ok", 1, 0, 32).validate().is_ok());
+}

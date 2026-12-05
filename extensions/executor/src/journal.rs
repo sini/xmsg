@@ -144,6 +144,9 @@ impl Journal {
         request: &ControlRequest,
         now: i64,
     ) -> Result<ControlReply, ErrorCode> {
+        if let Action::Events(args) = &request.action {
+            return self.live_events(principal.id(), request, args);
+        }
         if self.runtime_policy.is_none() {
             return self.admit(principal.id(), input, request, now);
         }
@@ -163,6 +166,9 @@ impl Journal {
         clock: &dyn Fn() -> i64,
         deadline: std::time::Instant,
     ) -> Result<ControlReply, ErrorCode> {
+        if let Action::Events(args) = &request.action {
+            return self.live_events(principal.id(), request, args);
+        }
         if self.runtime_policy.is_none() {
             return self.admit_bound(principal.id(), input, request, clock, deadline);
         }
@@ -458,6 +464,7 @@ impl Journal {
             replayed: false,
             historical: false,
             turn_budget_refusal,
+            events: None,
             receipt,
             dispatch,
             decision: None,
@@ -792,6 +799,7 @@ impl Journal {
             result: None,
             reconnect: None,
             turn_budget_refusal: None,
+            events: None,
             receipt: OperationReceipt {
                 request_id: request.request_id.clone(),
                 target: request.target.clone(),
@@ -1084,7 +1092,10 @@ fn audit(
     .map_err(storage)?;
     Ok(())
 }
-fn session(tx: &Transaction<'_>, id: &str) -> Result<(u64, Option<String>, String), ErrorCode> {
+pub(crate) fn session(
+    tx: &Transaction<'_>,
+    id: &str,
+) -> Result<(u64, Option<String>, String), ErrorCode> {
     tx.query_row(
         "SELECT generation,active_turn,profile_id FROM sessions WHERE id=?1",
         [id],

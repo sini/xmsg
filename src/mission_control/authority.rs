@@ -140,9 +140,21 @@ impl Class {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Scope {
     Fleet,
-    Node { node: String },
-    Session { node: String, endpoint: String },
+    Node {
+        node: String,
+    },
+    Session {
+        node: String,
+        endpoint: String,
+    },
     Attention,
+    /// One executor session generation's live view. Subscribable by an entitled owner record
+    /// only; never a grant, so no machine or delegated mint may carry it.
+    LiveView {
+        node: String,
+        session_id: String,
+        generation: u64,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -253,6 +265,7 @@ fn valid_scopes(nodes: &[String], scopes: &[Scope]) -> bool {
             Scope::Session { node, endpoint } => {
                 nodes.contains(node) && valid_endpoint(node, endpoint)
             }
+            Scope::LiveView { .. } => false,
         })
 }
 

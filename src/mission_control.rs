@@ -33,6 +33,9 @@ mod device;
 )]
 mod hub;
 pub(crate) mod limits;
+mod live_view;
+#[cfg(test)]
+mod live_view_tests;
 #[allow(
     dead_code,
     reason = "Mission Control read-only hub staged before transport integration"
@@ -173,6 +176,8 @@ pub struct Config {
     pub(crate) receipt_retention_secs: u64,
     #[serde(default = "confirm_ttl_secs")]
     pub(crate) confirm_ttl_secs: u64,
+    #[serde(default)]
+    pub(crate) live_view: Option<live_view::LiveViewConfig>,
 }
 
 fn default_viewer_groups_claim() -> String {
@@ -401,6 +406,7 @@ impl Config {
             .all(|value| value > 0 && value <= i64::MAX as u64 / 1_000)
             || self.clock_skew_secs > i64::MAX as u64 / 1_000
             || self.receipt_retention_secs <= self.request_max_age_secs
+            || self.live_view.as_ref().is_some_and(|live| !live.valid())
         {
             return Err(Error::Configuration);
         }
