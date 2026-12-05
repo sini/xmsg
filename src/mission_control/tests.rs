@@ -535,7 +535,16 @@ async fn signed_group_login_admits_only_the_bound_viewer_and_audits_role_conflic
 }
 
 pub(super) async fn viewer_fixture(oidc: &Fixture, directory: &TempDir) -> (Arc<Issuer>, String) {
+    viewer_fixture_with_live(oidc, directory, None).await
+}
+
+pub(super) async fn viewer_fixture_with_live(
+    oidc: &Fixture,
+    directory: &TempDir,
+    live: Option<live_view::LiveViewConfig>,
+) -> (Arc<Issuer>, String) {
     let mut settings = config(&oidc.issuer());
+    settings.live_view = live;
     settings.allowlist = Some(vec!["owner@example.org".into()]);
     settings.viewer_allowlist = serde_json::from_value(json!([{
         "email": "alice@example.org",
@@ -1606,4 +1615,14 @@ fn web_client_closed_enums_match_export_vocabulary() {
             "mc_roster_unit.mjs EXPORT_VOCAB.{test_list} differs from the export vocabulary"
         );
     }
+}
+
+pub(crate) async fn live_view_transport_fixture(
+    oidc: &Fixture,
+    directory: &TempDir,
+    live: Option<live_view::LiveViewConfig>,
+) -> Arc<Issuer> {
+    let mut settings = config(&oidc.issuer());
+    settings.live_view = live;
+    issuer_with_config(oidc, directory, false, settings).await
 }
