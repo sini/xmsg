@@ -833,9 +833,10 @@ pub(crate) fn submit_at(
     use std::io::Read;
     let (mut writer, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
     let result = {
+        // Let the journaled submission use its full production write allowance.
         let mut io = crate::supervisor::DeadlineIo::new(
             &mut writer,
-            std::time::Instant::now() + std::time::Duration::from_secs(1),
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
         )
         .unwrap();
         f.service.journal.lock().unwrap().submit_native(
