@@ -165,7 +165,7 @@ mod tests {
             started_at: 456,
         };
         impl OwnerResolver for VerifiedClaude {
-            fn resolve(&self, frame: &ActivityFrame) -> BindingOutcome {
+            fn resolve(&self, _: &rusqlite::Connection, frame: &ActivityFrame) -> BindingOutcome {
                 assert_eq!(frame.session, "claude");
                 BindingOutcome::Verified {
                     address: "claude".into(),

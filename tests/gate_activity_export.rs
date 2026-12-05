@@ -1,5 +1,7 @@
+mod agy_env;
 #[path = "support/spawn.rs"]
 mod spawn;
+use agy_env::ScrubAgyEnv;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
@@ -55,7 +57,7 @@ impl StubResolver {
 }
 
 impl OwnerResolver for StubResolver {
-    fn resolve(&self, frame: &ActivityFrame) -> BindingOutcome {
+    fn resolve(&self, _: &Connection, frame: &ActivityFrame) -> BindingOutcome {
         self.outcomes
             .get(&frame.session)
             .cloned()
@@ -1404,4 +1406,92 @@ fn ao1_ao8_ao9_ao10_opt_in_snapshot_authority_and_crash_recovery() {
         eng2.descriptor_for(addr).unwrap().state,
         ActivityState::Unknown
     );
+}
+
+/// A daemon started with `--activity` keeps answering after it ingests hook frames. The
+/// ingest loop holds the database lock while it resolves a frame's owner, so a resolver that
+/// takes that lock again parks the worker forever and every later request on the database waits
+/// behind it.
+#[test]
+fn serve_with_activity_answers_list_after_ingesting_hook_frames() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let run = tmp.path().join("run");
+    let sessions = tmp.path().join("sessions");
+    for d in [&run, &sessions] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let http_sock = run.join("http.sock");
+    let agent_sock = run.join("agent.sock");
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _child = Kill(
+        spawn::command(env!("CARGO_BIN_EXE_xmsg"))
+            .scrub_agy_env()
+            .env("XDG_RUNTIME_DIR", &run)
+            .env("HOME", tmp.path())
+            .env_remove("XMSG_HOST_LABEL")
+            .args(["serve", "--activity", "--db-path"])
+            .arg(tmp.path().join("xmsg.db"))
+            .arg("--sessions-dir")
+            .arg(&sessions)
+            .arg("--http-sock")
+            .arg(&http_sock)
+            .arg("--agent-sock")
+            .arg(&agent_sock)
+            .arg("--register-sock")
+            .arg(run.join("register.sock"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn xmsg serve"),
+    );
+    let list = || {
+        xmsg::http::http_request_unix_within(
+            &http_sock,
+            "GET",
+            "/v1/recipients?limit=50",
+            None,
+            Duration::from_secs(5),
+        )
+    };
+    let mut up = false;
+    for _ in 0..1200 {
+        if std::os::unix::net::UnixStream::connect(&agent_sock).is_ok() && list().is_ok() {
+            up = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(up, "xmsg serve never served");
+
+    // Several sessions of both resolver arms (codex reads the database, claude the sessions dir).
+    let mut conn = std::os::unix::net::UnixStream::connect(&agent_sock).unwrap();
+    for i in 0..4 {
+        for harness in [ActivityHarness::Claude, ActivityHarness::Codex] {
+            let mut frame = claude_frame(
+                &format!("s{i}"),
+                "user_prompt_submit",
+                BackgroundPresence::Absent,
+            );
+            frame.harness = harness;
+            let mut line = serde_json::to_vec(&frame).unwrap();
+            line.push(b'\n');
+            conn.write_all(&line).unwrap();
+        }
+    }
+    for round in 0..5 {
+        std::thread::sleep(Duration::from_millis(200));
+        let (status, body) = list().unwrap_or_else(|e| {
+            panic!("list after activity ingest (round {round}) did not answer: {e}")
+        });
+        assert_eq!(status.as_u16(), 200, "{body}");
+    }
 }

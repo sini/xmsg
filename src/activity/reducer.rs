@@ -62,7 +62,9 @@ pub enum BindingOutcome {
 }
 
 pub trait OwnerResolver {
-    fn resolve(&self, frame: &ActivityFrame) -> BindingOutcome;
+    /// Resolves on the caller's connection: the caller already holds the database lock, and
+    /// taking it again from here would self-deadlock the non-reentrant mutex.
+    fn resolve(&self, conn: &Connection, frame: &ActivityFrame) -> BindingOutcome;
     fn is_owner_live(&self, owner: OwnerProof) -> bool;
 }
 
@@ -284,7 +286,7 @@ impl ActivityEngine {
             return Ok(None);
         }
 
-        let binding = resolver.resolve(frame);
+        let binding = resolver.resolve(conn, frame);
         let (address, incarnation, owner, has_pending_wake) = match binding {
             BindingOutcome::Verified {
                 address,

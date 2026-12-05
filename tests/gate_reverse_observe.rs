@@ -387,7 +387,11 @@ async fn production_leaf_exports_events_and_snapshot_without_listener_or_custody
     let f = RelayFixture::new().await;
     struct FixtureOwner;
     impl xmsg::activity::OwnerResolver for FixtureOwner {
-        fn resolve(&self, frame: &xmsg::activity::ActivityFrame) -> xmsg::activity::BindingOutcome {
+        fn resolve(
+            &self,
+            _: &rusqlite::Connection,
+            frame: &xmsg::activity::ActivityFrame,
+        ) -> xmsg::activity::BindingOutcome {
             xmsg::activity::BindingOutcome::Verified {
                 address: frame.session.clone(),
                 incarnation: 1,

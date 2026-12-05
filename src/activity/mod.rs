@@ -23,7 +23,6 @@ pub use reducer::{
 pub use store::SCHEMA;
 
 pub struct DbOwnerResolver {
-    pub db: Arc<Mutex<Connection>>,
     pub sessions_dirs: Vec<PathBuf>,
 }
 
@@ -117,14 +116,9 @@ impl DbOwnerResolver {
 }
 
 impl OwnerResolver for DbOwnerResolver {
-    fn resolve(&self, frame: &ActivityFrame) -> BindingOutcome {
-        let Ok(conn) = self.db.lock() else {
-            return BindingOutcome::RegistryUnavailable {
-                identified_address: None,
-            };
-        };
+    fn resolve(&self, conn: &Connection, frame: &ActivityFrame) -> BindingOutcome {
         match frame.harness {
-            ActivityHarness::Codex => match Self::resolve_codex(&conn, frame) {
+            ActivityHarness::Codex => match Self::resolve_codex(conn, frame) {
                 Ok(Some(outcome)) => outcome,
                 Ok(None) => BindingOutcome::Unverified {
                     identified_address: None,

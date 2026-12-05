@@ -1872,7 +1872,6 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
 
     if args.activity {
         let resolver = xmsg::activity::DbOwnerResolver {
-            db: db.clone(),
             sessions_dirs: sessions_dirs.clone(),
         };
         let proofs = xmsg::activity::ProofFlags {
