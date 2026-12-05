@@ -7436,7 +7436,7 @@ fn a_runtime_exit_whose_group_member_lingers_briefly_settles_stopped() {
     let pid = launched_then_serve_exited(&f);
     let service = restarted_serve(&f);
     crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
-    let member = Command::new("sleep")
+    let mut member = Command::new("sleep")
         .arg("0.2")
         .process_group(0)
         .spawn()
@@ -7452,6 +7452,8 @@ fn a_runtime_exit_whose_group_member_lingers_briefly_settles_stopped() {
         )
         .unwrap();
     let settled = crate::supervisor::settle_runtime_exit(&service, member.id(), None, 300).unwrap();
+    // Already reaped by the settle; this only satisfies the zombie lint.
+    let _ = member.wait();
     unsafe { libc::kill(-i32::try_from(pid).unwrap(), libc::SIGKILL) };
     assert_eq!(
         (
