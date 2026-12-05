@@ -9,7 +9,9 @@ import {
   sortEndpoints,
 } from "./projection.ts";
 import { buildTree } from "./tree.ts";
-import type { EndpointEntry, ExecutorView, NodeView } from "./protocol.ts";
+import { sessionPanel } from "./session-panel.ts";
+import type { TreeSelection } from "./session-panel.ts";
+import type { EndpointEntry, ExecutorSessionRow, ExecutorView, NodeView } from "./protocol.ts";
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -27,10 +29,12 @@ export interface RenderCallbacks {
   onReconnect: () => void;
   expandedNodes: ReadonlySet<string>;
   hiddenHosts: ReadonlySet<string>;
-  treeSelection: { key: string; label: string } | null;
+  treeSelection: TreeSelection | null;
+  renderLiveRows?: (node: string, sessionId: string, generation: number) => HTMLElement | undefined;
+  renderExecutorDecision?: (node: string, session: ExecutorSessionRow) => HTMLElement | undefined;
   onToggleHost: (key: string) => void;
   onToggleNode: (node: string) => void;
-  onSelectTree: (node: string, key: string, label: string, toggleNode?: boolean) => void;
+  onSelectTree: (node: string, selection: TreeSelection) => void;
   command: CommandState | null;
   launchDraft: LaunchDraft;
   onDraft: (draft: LaunchDraft) => void;
@@ -146,10 +150,16 @@ export class RosterRenderer {
       }
       shell.appendChild(main);
       const detailNode = store.selectedNode && store.nodes.get(store.selectedNode);
-      if (detailNode && this.view === "roster") {
+      const selection = cb.treeSelection;
+      const selectedSession = selection && selection.kind !== "node";
+      if (detailNode && (this.view === "roster" || selectedSession)) {
         const detail = el("div", "mc-tree-detail");
-        if (cb.treeSelection) detail.appendChild(el("h2", undefined, cb.treeSelection.label));
-        detail.appendChild(this.renderDetail(store, detailNode, serverNow, cb));
+        detail.appendChild(selectedSession
+          ? this.renderSessionPanel(store, detailNode, selection, serverNow, cb)
+          : this.renderDetail(store, detailNode, serverNow, cb));
+        if (selectedSession && this.view === "roster" && cb.command?.request.target.node === detailNode.node && !this.viewer) {
+          detail.appendChild(this.renderCommand(cb.command, false, serverNow, cb));
+        }
         shell.appendChild(detail);
         shell.classList.add("mc-tree-shell-detail");
       }
@@ -244,7 +254,7 @@ export class RosterRenderer {
         const badges = [nv.status.replaceAll("_", " "), nv.delivery, ...badgesFor(branch.attention)];
         if (!this.viewer && nv.via_hub) badges.push(`via ${nv.via_hub}`);
         const nodeItem = add(nodes, 2, key, nv.node, badges,
-          () => cb.onSelectTree(nv.node, key, nv.node, true), host.key, expanded, toggleNode);
+          () => cb.onSelectTree(nv.node, { kind: "node", key }), host.key, expanded, toggleNode);
         if (!expanded) continue;
         const leaves = children(nodeItem);
         for (const { entry, attention } of branch.endpoints) {
@@ -253,13 +263,13 @@ export class RosterRenderer {
           const activity = this.displayActivity(entry);
           add(leaves, 3, leaf, ep.label ?? ep.id,
             [ep.harness, ep.kind, `${activity.glyph} ${activity.label}`, ...badgesFor(attention)],
-            () => cb.onSelectTree(nv.node, leaf, ep.label ?? ep.id), key);
+            () => cb.onSelectTree(nv.node, { kind: "endpoint", key: leaf, id: ep.id }), key);
         }
         for (const session of branch.sessions) {
           const leaf = JSON.stringify(["executor", nv.node, session.session_id, session.generation]);
           add(leaves, 3, leaf, session.session_id,
             [session.harness, "executor", session.state, ...badgesFor([session.attention.state])],
-            () => cb.onSelectTree(nv.node, leaf, session.session_id), key);
+            () => cb.onSelectTree(nv.node, { kind: "executor", key: leaf, id: session.session_id, generation: session.generation }), key);
         }
       }
     }
@@ -591,6 +601,108 @@ export class RosterRenderer {
     }
     box.appendChild(list);
     return box;
+  }
+
+  private renderSessionPanel(
+    store: RosterStore, node: NodeView, selection: TreeSelection, serverNow: number, cb: RenderCallbacks,
+  ): HTMLElement {
+    const panel = el("aside", "mc-detail");
+    panel.dataset.sessionPanel = selection.kind;
+    const data = sessionPanel(store, node.node, selection, this.viewer);
+    const descriptor = data?.endpoint?.descriptor;
+    const executor = data?.executor;
+    const heading = descriptor?.label ?? descriptor?.id ?? executor?.session_id ?? "Session unavailable";
+    const header = el("div", "mc-detail-head");
+    header.appendChild(el("h2", undefined, heading));
+    const close = el("button", "mc-btn mc-btn-small", "Close session panel");
+    close.type = "button";
+    close.addEventListener("click", () => cb.onSelectNode(null));
+    header.appendChild(close);
+    panel.appendChild(header);
+    if (!data) return panel;
+
+    if (descriptor) {
+      panel.appendChild(el("p", "mc-mono", `${descriptor.id} · ${descriptor.harness} · ${descriptor.kind}`));
+    }
+    if (executor) {
+      panel.appendChild(el("p", "mc-mono", `${executor.session_id}#${executor.generation} · ${executor.harness} · ${executor.team_id}`));
+      if (data.address && !descriptor) panel.appendChild(el("p", "mc-mono", data.address));
+      panel.appendChild(el("p", "mc-muted", `${executor.repo_identity} · base ${executor.base_revision}`));
+    }
+    const context = !this.viewer && descriptor?.context;
+    if (context) {
+      const details = el("dl");
+      for (const [label, value] of [
+        ["Repository", context.repo], ["Branch", context.branch], ["Worktree", context.worktree],
+        ["Task", context.task], ["PR", context.pr],
+      ]) {
+        if (!value) continue;
+        details.append(el("dt", undefined, label), el("dd", "mc-mono", value));
+      }
+      if (details.childElementCount) {
+        panel.append(el("h3", undefined, "Context"), details);
+      }
+    }
+    panel.appendChild(el("h3", undefined, "Activity"));
+    if (executor) {
+      const state = executor.attention.state.replaceAll("_", " ");
+      panel.appendChild(el("p", undefined,
+        `${executor.state.replaceAll("_", " ")} · ${state} · observed ${formatAgeMs(serverNow - executor.observed_at)} ago${data.executorLive ? "" : " · stale"}`));
+    } else if (data.endpoint) {
+      const g = this.displayActivity(data.endpoint);
+      const activity = data.endpoint.activity;
+      const age = activity ? ` · changed ${formatAgeMs(serverNow - activity.changed_at * 1000)} ago` : "";
+      const stale = data.endpoint.activity_stale || node.status === "stale" || store.isNodeUnreachable(node.node);
+      panel.appendChild(el("p", undefined, `${g.glyph} ${g.label}${age}${stale ? " · stale" : ""}`));
+    }
+    if (!this.viewer) {
+      panel.appendChild(el("h3", undefined, "Recent exchanges"));
+      const exchanges = el("ul", "mc-exchanges");
+      for (const { event } of data.exchanges.slice(-10)) {
+        exchanges.appendChild(el("li", "mc-mono",
+          `${event.kind}: ${event.from ?? "?"} → ${event.to ?? "?"} (${event.available})`));
+      }
+      panel.appendChild(exchanges.childElementCount ? exchanges : el("p", "mc-muted", "No matching exchanges reported."));
+    }
+
+    panel.appendChild(el("h3", undefined, "Open requests"));
+    const requests = el("ul", "mc-requests");
+    for (const request of data.requests) {
+      const label = request.kind === "blocked_input" ? "Needs input" : "Needs approval";
+      requests.appendChild(el("li", undefined, `${label} · ${formatAgeMs(serverNow - request.since)} ago`));
+    }
+    if (executor?.attention.state === "awaiting_approval") {
+      const approval = data.approval;
+      const remaining = approval ? approval.expires_at * 1000 - serverNow : 0;
+      const expiry = !approval ? "expiry unknown" : remaining > 0 ? `expires in ${formatAgeMs(remaining)}` : "expired";
+      const row = el("li", undefined, `Needs approval (${approval?.tool_label ?? "permission"}) · ${expiry}`);
+      requests.appendChild(row);
+      if (approval && data.executorLive && remaining > 0 && !this.viewer &&
+          store.capabilities.includes("commands") && "approval_ref" in approval &&
+          typeof approval.approval_ref === "string" && approval.approval_ref) {
+        const decision = cb.renderExecutorDecision?.(node.node, executor);
+        if (decision) row.appendChild(decision);
+      }
+    }
+    panel.appendChild(requests.childElementCount ? requests : el("p", "mc-muted", "No open requests reported."));
+
+    if (!this.viewer && executor && store.capabilities.includes("live_view")) {
+      const live = cb.renderLiveRows?.(node.node, executor.session_id, executor.generation);
+      const watch = cb.onWatchLive;
+      if (watch || live) {
+        const box = el("section");
+        box.appendChild(el("h3", undefined, "Live"));
+        if (watch) {
+          const button = el("button", "mc-btn", "Watch live");
+          button.type = "button";
+          button.addEventListener("click", () => watch(node.node, executor.session_id, executor.generation));
+          box.appendChild(button);
+        }
+        if (live) box.appendChild(live);
+        panel.appendChild(box);
+      }
+    }
+    return panel;
   }
 
   private renderDetail(

@@ -1,3 +1,4 @@
+import type { TreeSelection } from "./session-panel.ts";
 import { executorCommandEnabled, reviewMatches } from "./commands.ts";
 import type { CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import { CLIENT_DEFAULTS, RosterStore } from "./projection.ts";
@@ -37,7 +38,7 @@ class MissionControlClient {
   private readonly expandedNodes = new Set<string>();
   private readonly hiddenHosts = new Set<string>();
   private subscriptionLimit = 16;
-  private treeSelection: { key: string; label: string } | null = null;
+  private treeSelection: TreeSelection | null = null;
   private offeredLive = false;
 
   constructor(liveRoot: HTMLElement, ssrRoot: HTMLElement | null) {
@@ -77,9 +78,9 @@ class MissionControlClient {
         this.syncExecutorSubs();
         this.renderNow();
       },
-      onSelectTree: (node, key, label, toggleNode) => {
-        if (toggleNode && !this.expandedNodes.delete(node)) this.expandedNodes.add(node);
-        this.treeSelection = { key, label };
+      onSelectTree: (node, selection) => {
+        if (selection.kind === "node" && !this.expandedNodes.delete(node)) this.expandedNodes.add(node);
+        this.treeSelection = selection;
         this.selectNode(node);
       },
       onReconnect: () => this.manualReconnect(),
