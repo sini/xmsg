@@ -231,9 +231,18 @@ async fn g2_g7_operator_reads_and_commands_within_the_grant_after_device_approva
 
 #[tokio::test]
 async fn viewer_cookie_cannot_command_or_read_receipts() {
+    assert_viewer_cannot_command_or_read_receipts(super::tests::ViewerEntry::Legacy).await;
+}
+
+#[tokio::test]
+async fn grants_viewer_cookie_cannot_command_or_read_receipts() {
+    assert_viewer_cannot_command_or_read_receipts(super::tests::ViewerEntry::Grant).await;
+}
+
+async fn assert_viewer_cannot_command_or_read_receipts(entry: super::tests::ViewerEntry) {
     let oidc = Oidc::new_at(now_epoch_secs()).await;
     let directory = tempfile::tempdir().unwrap();
-    let (issuer, cookie) = super::tests::viewer_fixture(&oidc, &directory).await;
+    let (issuer, cookie) = super::tests::viewer_fixture(&oidc, &directory, entry).await;
     assert!(issuer.commands.enabled());
     let collector = Fixture::command_fixture(issuer.clone()).await;
     let http = Client::builder().timeout(RESPONSE_TIMEOUT).build().unwrap();
@@ -301,7 +310,8 @@ async fn executor_command_hello_requires_owner_but_does_not_wait_for_executor() 
 
     let oidc = Oidc::new_at(now_epoch_secs()).await;
     let directory = tempfile::tempdir().unwrap();
-    let (mut issuer, cookie) = super::tests::viewer_fixture(&oidc, &directory).await;
+    let (mut issuer, cookie) =
+        super::tests::viewer_fixture(&oidc, &directory, super::tests::ViewerEntry::Legacy).await;
     let owner = issuer
         .authority
         .login(

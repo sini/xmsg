@@ -590,15 +590,45 @@ async fn signed_group_login_admits_only_the_bound_viewer_and_audits_role_conflic
     );
 }
 
-pub(super) async fn viewer_fixture(oidc: &Fixture, directory: &TempDir) -> (Arc<Issuer>, String) {
+#[derive(Clone, Copy)]
+pub(super) enum ViewerEntry {
+    Legacy,
+    Grant,
+}
+
+pub(super) async fn viewer_fixture(
+    oidc: &Fixture,
+    directory: &TempDir,
+    entry: ViewerEntry,
+) -> (Arc<Issuer>, String) {
     let mut settings = config(&oidc.issuer());
+    settings.executor = Some(executor_wire::ExecutorConfig {
+        lifecycle_socket: directory.path().join("executor.sock"),
+        node: "fixture.node".into(),
+        observe: true,
+        commands: Vec::new(),
+        poll_ms: 5_000,
+    });
     settings.allowlist = Some(vec!["owner@example.org".into()]);
-    settings.viewer_allowlist = serde_json::from_value(json!([{
-        "email": "alice@example.org",
-        "scope": [{"kind": "node", "node": "fixture.node"}],
-        "expires_at": now_epoch_secs() + 300,
-    }]))
-    .unwrap();
+    let expires_at = now_epoch_secs() + 300;
+    match entry {
+        ViewerEntry::Legacy => {
+            settings.viewer_allowlist = serde_json::from_value(json!([{
+                "email": "alice@example.org",
+                "scope": [{"kind": "node", "node": "fixture.node"}],
+                "expires_at": expires_at,
+            }]))
+            .unwrap();
+        }
+        ViewerEntry::Grant => {
+            settings.grants = serde_json::from_value(json!([viewer_grant_entry(
+                "alice@example.org",
+                json!({"kind": "node", "node": "fixture.node"}),
+                expires_at
+            )]))
+            .unwrap();
+        }
+    }
     let (prepared, authority) = prepared_fixture(oidc, directory, false, settings).await;
     let issuer = Issuer::start_with_command_authority_for_test(
         prepared,
@@ -612,11 +642,25 @@ pub(super) async fn viewer_fixture(oidc: &Fixture, directory: &TempDir) -> (Arc<
     (issuer, cookie_header)
 }
 
+pub(super) fn viewer_grant_entry(email: &str, scope: Value, expires_at: i64) -> Value {
+    json!({"name":email, "match":{"email":email}, "preset":"viewer",
+        "scope":[scope], "expires_at":expires_at})
+}
+
 #[tokio::test]
 async fn viewer_cookie_cannot_open_or_review_device_grants() {
+    assert_viewer_cannot_open_or_review_device_grants(ViewerEntry::Legacy).await;
+}
+
+#[tokio::test]
+async fn grants_viewer_cookie_cannot_open_or_review_device_grants() {
+    assert_viewer_cannot_open_or_review_device_grants(ViewerEntry::Grant).await;
+}
+
+async fn assert_viewer_cannot_open_or_review_device_grants(entry: ViewerEntry) {
     let oidc = Fixture::new_at(now_epoch_secs()).await;
     let directory = tempfile::tempdir().unwrap();
-    let (issuer, cookie_header) = viewer_fixture(&oidc, &directory).await;
+    let (issuer, cookie_header) = viewer_fixture(&oidc, &directory, entry).await;
     let handle = cookie_header.split_once('=').unwrap().1;
     let body = format!("csrf={}&action=review&user_code=ABCD1234", csrf(handle));
     for (method, path) in [
@@ -640,7 +684,14 @@ async fn viewer_cookie_cannot_open_or_review_device_grants() {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
-    assert_eq!(issuer.authority.list().unwrap().len(), 1);
+    let records = issuer.authority.list().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].class, Class::Viewer);
+    assert!(issuer.authority.admit(handle, Carrier::Bearer).is_err());
+    assert!(issuer
+        .authority
+        .issue_native(&records[0].record_id)
+        .is_err());
     assert_eq!(issuer.devices.review_counts(), (0, 0));
 }
 

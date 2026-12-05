@@ -676,7 +676,7 @@ impl Issuer {
                 Scope::Session { node, endpoint } => {
                     node == &target.node && endpoint == &target.endpoint
                 }
-                Scope::Attention => false,
+                Scope::Attention | Scope::Executor { .. } => false,
             }),
             Grants::Machine { .. } | Grants::Granted { .. } => false,
         };
