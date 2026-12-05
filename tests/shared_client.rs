@@ -435,6 +435,8 @@ async fn socket_specific_exact_frame_keys() {
             json!({"status":"ok","reply":{"seq":1,"messageId":"msg","createdAt":1,"replierSessionId":"bridge","text":"reply","pushOutcome":"queued","pushedMessageId":"reply-id"}}),
             json!({"status":"ok","recipients":[{"address":"session@fixture","kind":"instance","status":"live","node":"fixture","user":"fixture","context":{"repo":"github.com/org/repo","updated_at":7,"generation":1,"stale":false}},{"address":"bridge@fixture","kind":"service","status":"live","node":"fixture","user":"fixture"}],"nodes":[],"total":2,"truncated":false}),
             json!({"status":"ok","recipients":[],"nodes":[],"total":80,"truncated":true}),
+            json!({"status":"ok","message_id":"strict","address":"receiver@fixture","outcome":"queued"}),
+            json!({"status":"error","error":"bad_request","detail":"unknown variant send_service"}),
         ] {
             let mut stream = BufReader::new(agent.accept().await.unwrap().0);
             frames.push(request(&mut stream, response).await);
@@ -494,6 +496,18 @@ async fn socket_specific_exact_frame_keys() {
         .unwrap();
     assert_eq!(bounded.total, 80);
     assert!(bounded.truncated);
+    assert_eq!(
+        client
+            .send_service("receiver@fixture", "strict", Some("strict-key"))
+            .await
+            .unwrap()
+            .outcome,
+        "queued",
+    );
+    assert!(matches!(
+        client.send_service("receiver@fixture", "strict", None).await,
+        Err(ClientError::Refused { code }) if code == "bad_request"
+    ));
     release_tx.send(()).unwrap();
     let (reg, poll, ack) = svc.await.unwrap();
     assert_eq!(reg, json!({"harness":"svc","name":"bridge","cwd":"/"}));
@@ -512,6 +526,14 @@ async fn socket_specific_exact_frame_keys() {
     assert_eq!(
         frames[3],
         json!({"action":"list","schema_version":2,"limit":3})
+    );
+    assert_eq!(
+        frames[4],
+        json!({"action":"send_service","schema_version":2,"to":"receiver@fixture","text":"strict","idempotency_key":"strict-key"})
+    );
+    assert_eq!(
+        frames[5],
+        json!({"action":"send_service","schema_version":2,"to":"receiver@fixture","text":"strict"})
     );
 }
 

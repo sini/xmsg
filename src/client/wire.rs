@@ -217,6 +217,14 @@ pub enum AgentFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         codex_turn: Option<String>,
     },
+    SendService {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema_version: Option<u32>,
+        to: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
+    },
     Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schema_version: Option<u32>,
