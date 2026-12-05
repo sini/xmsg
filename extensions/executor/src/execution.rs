@@ -339,7 +339,12 @@ pub(crate) fn journal_reports(
             .optional()
             .map_err(storage)?;
         raw.flatten()
-            .map(|r| serde_json::from_str(&r).map_err(storage))
+            .map(|r| {
+                let mut rec: crate::protocol::ReplacementRecord =
+                    serde_json::from_str(&r).map_err(storage)?;
+                rec.last_result.replacement = None;
+                Ok(rec)
+            })
             .transpose()?
     } else {
         None
@@ -354,7 +359,12 @@ pub(crate) fn journal_reports(
             .optional()
             .map_err(storage)?;
         raw.flatten()
-            .map(|r| serde_json::from_str(&r).map_err(storage))
+            .map(|r| {
+                let mut rec: crate::protocol::ReplacementRecord =
+                    serde_json::from_str(&r).map_err(storage)?;
+                rec.last_result.replacement = None;
+                Ok(rec)
+            })
             .transpose()?
     };
     let base = if let Some(rec) = &incoming_record {

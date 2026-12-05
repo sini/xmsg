@@ -675,7 +675,7 @@ fn replace_once_inner(
     let cfg = crate::journal::config(&tx)?;
     let to_gen = from_gen + 1;
     let to_gen_i64 = i64::try_from(to_gen).map_err(|_| ErrorCode::Storage)?;
-    let (status_n, last_result) = crate::execution::journal_reports(
+    let (status_n, mut last_result) = crate::execution::journal_reports(
         &tx,
         &crate::protocol::Target::Execution {
             session_id: session_id.clone(),
@@ -683,6 +683,8 @@ fn replace_once_inner(
         },
         now,
     )?;
+    // Strip any prior generation's replacement record so records stay O(1) across replacements.
+    last_result.replacement = None;
     let record = crate::protocol::ReplacementRecord {
         repo_identity: facts.repo_identity,
         worktree: facts.worktree,

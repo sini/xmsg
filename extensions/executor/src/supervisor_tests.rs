@@ -5301,6 +5301,89 @@ fn r2_replace_same_lane_next_generation() {
 }
 
 #[test]
+fn replacement_records_do_not_nest_across_generations() {
+    let mut h = replace_harness(true);
+    let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
+
+    // Gen 1 -> Gen 2
+    let rep1 = h
+        .service
+        .lifecycle(
+            peer(),
+            replace_req("replace-1", 1, Some("gen1-spent")),
+            h.now,
+        )
+        .unwrap();
+    assert!(matches!(
+        rep1.receipt.authorization,
+        crate::protocol::Authorization::Allowed { .. }
+    ));
+    crate::operator::serve_pass_with_fixture(
+        &h.service,
+        &h.configuration,
+        &mut h.launched,
+        Some(h.fixture.clone()),
+    );
+    crate::operator::serve_pass_with_fixture(
+        &h.service,
+        &h.configuration,
+        &mut h.launched,
+        Some(h.fixture.clone()),
+    );
+    let mut prompt2 = accept_fixture(&h.barrier, "gen2 prompt").unwrap();
+    let mut reached2 = [0];
+    let _ = std::io::Read::read(&mut prompt2, &mut reached2);
+
+    // Gen 2 -> Gen 3
+    let rep2 = h
+        .service
+        .lifecycle(
+            peer(),
+            replace_req("replace-2", 2, Some("gen2-spent")),
+            h.now,
+        )
+        .unwrap();
+    assert!(matches!(
+        rep2.receipt.authorization,
+        crate::protocol::Authorization::Allowed { .. }
+    ));
+    crate::operator::serve_pass_with_fixture(
+        &h.service,
+        &h.configuration,
+        &mut h.launched,
+        Some(h.fixture.clone()),
+    );
+    crate::operator::serve_pass_with_fixture(
+        &h.service,
+        &h.configuration,
+        &mut h.launched,
+        Some(h.fixture.clone()),
+    );
+    let mut prompt3 = accept_fixture(&h.barrier, "gen3 prompt").unwrap();
+    let mut reached3 = [0];
+    let _ = std::io::Read::read(&mut prompt3, &mut reached3);
+
+    let res3 = read_result(
+        &h,
+        Target::Execution {
+            session_id: "session-1".into(),
+            generation: 3,
+        },
+        "result-3",
+    );
+    let rec2 = res3.replacement.expect("gen3 result.replacement missing");
+    assert_eq!(rec2.from_generation, 2);
+    assert_eq!(rec2.to_generation, 3);
+    assert_eq!(rec2.last_result.generation, 2);
+    assert!(
+        rec2.last_result.replacement.is_none(),
+        "replacement record must not nest prior replacement records"
+    );
+
+    cleanup_launched(&mut h);
+}
+
+#[test]
 fn r3_replace_no_launch_on_unproved_stop() {
     let mut h = replace_harness(false);
     let (pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
