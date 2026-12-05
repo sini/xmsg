@@ -1349,10 +1349,6 @@ mod tests {
             serde_json::json!("awaiting_approval");
         waiting["list"]["sessions"][0]["status"]["attention"]["pending_approval"] =
             serde_json::json!({"tool_label": "execute", "expires_at": 1795000060});
-        let waiting_line = format!(
-            "{}\n",
-            serde_json::to_string(&serde_json::json!({"status": "ok", "result": waiting})).unwrap()
-        );
 
         let mut raw_leaked: serde_json::Value = serde_json::from_str(include_str!(
             "../../tests/vectors/executor-lifecycle/v1/list_reply.json"
@@ -1362,27 +1358,18 @@ mod tests {
         raw_leaked["list"]["sessions"][0]["status"]["attention"]["state"] =
             serde_json::json!("awaiting_approval");
         raw_leaked["list"]["sessions"][0]["status"]["attention"]["pending_approval"] = serde_json::json!({"tool_label": "Bash: curl -H 'Authorization: Bearer ghp_secret1234567890'", "expires_at": 1795000060});
-        let leaked_line = format!(
-            "{}\n",
-            serde_json::to_string(&serde_json::json!({"status": "ok", "result": raw_leaked}))
-                .unwrap()
-        );
 
         let cleared: serde_json::Value = serde_json::from_str(include_str!(
             "../../tests/vectors/executor-lifecycle/v1/list_reply.json"
         ))
         .unwrap();
-        let cleared_line = format!(
-            "{}\n",
-            serde_json::to_string(&serde_json::json!({"status": "ok", "result": cleared})).unwrap()
-        );
 
         let server = std::thread::spawn(move || {
-            for line in [waiting_line, leaked_line, cleared_line] {
+            for reply in [waiting, raw_leaked, cleared] {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut req = String::new();
                 BufReader::new(&mut stream).read_line(&mut req).unwrap();
-                stream.write_all(line.as_bytes()).unwrap();
+                write_poll_reply(&mut stream, &req, reply);
             }
         });
 
