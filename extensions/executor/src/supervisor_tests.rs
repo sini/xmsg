@@ -7214,3 +7214,176 @@ fn a_supervisor_socket_from_the_old_layout_is_still_found() {
         current
     );
 }
+/// Restarts serve over a supervisor that was SIGSTOPped after `plant` ran against the journal,
+/// and returns the reconciled state, whether its group was still alive, and the reconcile audit.
+fn stalled_supervisor_after_restart(
+    plant: &str,
+    resume_after: Option<Duration>,
+) -> (ExecutionState, bool, Vec<String>) {
+    let f = fixture();
+    let pid = launched_then_serve_exited(&f);
+    let leader = i32::try_from(pid).unwrap();
+    assert_eq!(unsafe { libc::kill(leader, libc::SIGSTOP) }, 0);
+    if !plant.is_empty() {
+        restarted_serve(&f)
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .execute_batch(plant)
+            .unwrap();
+    }
+    let resume = resume_after.map(|after| {
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            unsafe { libc::kill(leader, libc::SIGCONT) };
+        })
+    });
+    let service = restarted_serve(&f);
+    let observed = crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
+    if let Some(resume) = resume {
+        resume.join().unwrap();
+    }
+    let alive = unsafe { libc::kill(-leader, 0) } == 0;
+    unsafe { libc::kill(-leader, libc::SIGKILL) };
+    let query = service.journal.lock().unwrap();
+    let audit = query
+        .db
+        .prepare("SELECT event FROM audit WHERE event LIKE 'reconciled_%' ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<Vec<String>, _>>()
+        .unwrap();
+    drop(query);
+    (observed[0].state.clone(), alive, audit)
+}
+/// A row from before start times were recorded (NULL) is never fenced.
+#[test]
+fn serve_restart_never_fences_a_supervisor_with_no_recorded_start_time() {
+    let (state, alive, audit) =
+        stalled_supervisor_after_restart("UPDATE executions SET diagnostic_start=NULL", None);
+    assert_eq!(
+        (state, alive, audit.len()),
+        (ExecutionState::Unknown, true, 1),
+        "a supervisor with no recorded start time was signalled: {audit:?}"
+    );
+    assert!(
+        audit[0].ends_with("its identity is unverified"),
+        "{audit:?}"
+    );
+}
+/// A start time recorded in another boot (or pod sandbox) names nothing here: never fenced.
+#[test]
+fn serve_restart_never_fences_across_a_boot() {
+    let (state, alive, audit) = stalled_supervisor_after_restart(
+        "UPDATE executions SET diagnostic_boot='another-boot'",
+        None,
+    );
+    assert_eq!(
+        (state, alive, audit.len()),
+        (ExecutionState::Unknown, true, 1),
+        "a supervisor recorded in another boot was signalled: {audit:?}"
+    );
+    assert!(
+        audit[0].ends_with("its identity is unverified"),
+        "{audit:?}"
+    );
+}
+/// A supervisor stalled past one answer window but resumed within the retries is re-adopted,
+/// never killed.
+#[test]
+fn serve_restart_readopts_a_supervisor_that_stalls_then_answers() {
+    let (state, alive, audit) =
+        stalled_supervisor_after_restart("", Some(Duration::from_millis(4500)));
+    assert_eq!(
+        (state, alive, audit),
+        (ExecutionState::Running, true, Vec::<String>::new()),
+        "a stalled but live supervisor was not re-adopted"
+    );
+}
+/// A supervisor answering as the execution from a pid other than the recorded one is not
+/// re-adopted, nothing is signalled, and the audit names why.
+#[test]
+fn serve_restart_never_readopts_an_answer_from_an_unrecorded_pid() {
+    use std::os::unix::process::CommandExt;
+    let f = fixture();
+    let pid = launched_then_serve_exited(&f);
+    let mut other = Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    restarted_serve(&f)
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE executions SET diagnostic_pid=?1",
+            [i64::from(other.id())],
+        )
+        .unwrap();
+    let service = restarted_serve(&f);
+    let observed = crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
+    let leader = i32::try_from(pid).unwrap();
+    let alive = (
+        unsafe { libc::kill(-leader, 0) } == 0,
+        other.try_wait().unwrap().is_none(),
+    );
+    unsafe { libc::kill(-leader, libc::SIGKILL) };
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert_eq!(
+        (
+            observed[0].state.clone(),
+            alive,
+            audited(
+                &service,
+                "reconciled_unknown: supervisor answered with an unrecorded pid"
+            )
+        ),
+        (ExecutionState::Unknown, (true, true), 1),
+        "an answer from an unrecorded pid was re-adopted or signalled"
+    );
+}
+/// A supervisor that exits leaving members of its process group is recorded `unknown`, not
+/// `stopped`.
+#[test]
+fn a_runtime_exit_with_group_members_left_is_recorded_unknown() {
+    use std::os::unix::process::CommandExt;
+    let f = fixture();
+    let pid = launched_then_serve_exited(&f);
+    let service = restarted_serve(&f);
+    crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
+    let mut member = Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE executions SET diagnostic_pid=?1",
+            [i64::from(member.id())],
+        )
+        .unwrap();
+    let settled = crate::supervisor::settle_runtime_exit(&service, member.id(), None, 300).unwrap();
+    member.kill().unwrap();
+    member.wait().unwrap();
+    unsafe { libc::kill(-i32::try_from(pid).unwrap(), libc::SIGKILL) };
+    assert_eq!(
+        (
+            settled.map(|s| s.state),
+            audited(
+                &service,
+                "reconciled_unknown: runtime_exited; process group still present"
+            )
+        ),
+        (Some(ExecutionState::Unknown), 1),
+        "a runtime exit with group members left was not recorded unknown"
+    );
+}
