@@ -468,9 +468,13 @@ impl ControlService {
             .db
             .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
             .map_err(|_| ErrorCode::Storage)?;
+        // A reader's lock delays the admission briefly instead of failing it, never past the call.
         journal
             .db
-            .busy_timeout(std::time::Duration::ZERO)
+            .busy_timeout(
+                crate::journal::RUNTIME_BUSY_TIMEOUT
+                    .min(deadline.saturating_duration_since(std::time::Instant::now())),
+            )
             .map_err(|_| ErrorCode::Storage)?;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             journal.admit_attested_bound(

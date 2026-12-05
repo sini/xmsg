@@ -332,6 +332,7 @@
   "safe_human_only_is_the_default_not_an_ambient_overseer",
   "status_freshness_background_and_normalized_result_are_explicit",
   "strict_steer_and_interrupt_require_generation_and_turn",
+  "supervisor::tests::a_concurrent_journal_reader_delays_a_refusal_record_instead_of_ending_the_session",
   "supervisor::tests::a_dispatch_with_its_own_base_revision_builds_its_workspace_at_that_commit",
   "supervisor::tests::a_launched_teammate_withdraws_and_restores_readiness_across_bus_restart",
   "supervisor::tests::a_parked_permission_request_sends_one_pointer_over_a_live_bus",

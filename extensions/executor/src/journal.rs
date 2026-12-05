@@ -21,6 +21,16 @@ pub(crate) struct Journal {
     pub(crate) db: Connection,
     pub(crate) runtime_policy: Option<std::sync::Arc<crate::runtime_policy::RuntimePolicy>>,
 }
+/// How long a runtime-side journal write waits for a reader's lock before it fails.
+///
+/// The journal is in rollback mode, so any reader (a Status call, the Mission Control list or
+/// live-view poll) holds a lock that a commit must wait out. With no wait such a commit failed at
+/// once, and a refusal record that fails ends the session. Readers hold the lock for at most
+/// milliseconds; 500 ms covers a reader descheduled under load and stays well inside the
+/// runtime's own bounds (the supervisor's 3 s startup hello, the 2 s lifecycle call deadline), so
+/// a writer that holds the lock longer still fails and is still handled as before.
+pub(crate) const RUNTIME_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
 pub(crate) fn metadata_error(error: rusqlite::Error) -> ErrorCode {
     if matches!(
         error.sqlite_error_code(),
@@ -90,8 +100,7 @@ impl Journal {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(metadata_error)?;
-        db.busy_timeout(std::time::Duration::ZERO)
-            .map_err(storage)?;
+        db.busy_timeout(RUNTIME_BUSY_TIMEOUT).map_err(storage)?;
         let after = std::fs::symlink_metadata(&path).map_err(storage)?;
         if after.dev() != metadata.dev() || after.ino() != metadata.ino() {
             return Err(ErrorCode::InvalidConfiguration);
