@@ -40,6 +40,14 @@ class MissionControlClient {
   private subscriptionLimit = 16;
   private treeSelection: TreeSelection | null = null;
   private offeredLive = false;
+  private readonly pendingCommands = new Map<
+    number,
+    { key: string; requestId: string; choice: "approve" | "deny"; phase: "prepare" | "commit" }
+  >();
+  private readonly pendingByRequestId = new Map<
+    string,
+    { key: string; choice: "approve" | "deny" }
+  >();
 
   constructor(liveRoot: HTMLElement, ssrRoot: HTMLElement | null) {
     this.viewer = liveRoot.dataset.viewer === "true";
@@ -103,7 +111,57 @@ class MissionControlClient {
       onWatchLive: (nodeName, sessionId, generation) => {
         window.location.hash = `#live/${nodeName}/${sessionId}/${generation}`;
       },
+      onDecideExecutor: (nodeName, sessionId, generation, choice) =>
+        this.decideExecutorApproval(nodeName, sessionId, generation, choice),
     });
+  }
+
+  private randomRequestId(): string {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  private decideExecutorApproval(
+    nodeName: string,
+    sessionId: string,
+    generation: number,
+    choice: "approve" | "deny",
+  ): void {
+    if (this.viewer || !this.store.wsOpen || !this.store.capabilities.includes("commands")) return;
+    const key = `${nodeName}:${sessionId}:${generation}`;
+    const existing = this.store.executorDecisions.get(key);
+    if (
+      existing &&
+      (existing.state === "preparing" ||
+        existing.state === "committing" ||
+        existing.state === "admitted")
+    ) {
+      return;
+    }
+    const requestId = this.randomRequestId();
+    const id = this.nextId++;
+    this.pendingCommands.set(id, { key, requestId, choice, phase: "prepare" });
+    this.pendingByRequestId.set(requestId, { key, choice });
+    this.store.executorDecisions.set(key, {
+      state: "preparing",
+      choice,
+      requestId,
+    });
+    this.sendJson({
+      v: 1,
+      type: "prepare",
+      id,
+      request_id: requestId,
+      requested_at: Date.now(),
+      verb: "decide",
+      target: {
+        node: nodeName,
+        selector: { kind: "execution", session_id: sessionId, generation },
+      },
+      params: { decision: choice },
+    });
+    this.renderNow();
   }
 
   private syncExecutorSubs(): void {
@@ -392,6 +450,80 @@ class MissionControlClient {
           this.subscriptionLimit = Math.min(16, msg.limits.subscriptions_per_connection);
         }
         const detailBefore = this.store.selectedDetailSub;
+        if (msg.type === "prepared" && msg.re !== undefined) {
+          const pending = this.pendingCommands.get(msg.re);
+          if (pending) {
+            this.pendingCommands.delete(msg.re);
+            const commitId = this.nextId++;
+            this.pendingCommands.set(commitId, { ...pending, phase: "commit" });
+            this.store.executorDecisions.set(pending.key, {
+              state: "committing",
+              choice: pending.choice,
+              requestId: msg.request_id,
+            });
+            this.sendJson({
+              v: 1,
+              type: "commit",
+              id: commitId,
+              request_id: msg.request_id,
+              intent: msg.intent,
+              digest: msg.digest,
+            });
+            this.renderNow();
+            return;
+          }
+        } else if (msg.type === "receipt") {
+          const fromId = msg.re !== undefined ? this.pendingCommands.get(msg.re) : undefined;
+          if (msg.re !== undefined) this.pendingCommands.delete(msg.re);
+          const tracked = fromId ?? this.pendingByRequestId.get(msg.request_id);
+          if (tracked) {
+            if (msg.re !== undefined && msg.outcome === "effect_unknown") {
+              this.store.executorDecisions.set(tracked.key, {
+                state: "committing",
+                choice: tracked.choice,
+                requestId: msg.request_id,
+              });
+            } else if (msg.outcome === "admitted") {
+              this.pendingByRequestId.delete(msg.request_id);
+              this.store.executorDecisions.set(tracked.key, {
+                state: "admitted",
+                choice: tracked.choice,
+                requestId: msg.request_id,
+              });
+            } else if (msg.outcome === "refused") {
+              this.pendingByRequestId.delete(msg.request_id);
+              this.store.executorDecisions.set(tracked.key, {
+                state: "refused",
+                choice: tracked.choice,
+                code: msg.code ?? "denied",
+                requestId: msg.request_id,
+              });
+            } else if (msg.outcome === "effect_unknown") {
+              this.pendingByRequestId.delete(msg.request_id);
+              this.store.executorDecisions.set(tracked.key, {
+                state: "effect_unknown",
+                choice: tracked.choice,
+                requestId: msg.request_id,
+              });
+            }
+            this.renderNow();
+            return;
+          }
+        } else if (msg.type === "error" && msg.re !== undefined) {
+          const pending = this.pendingCommands.get(msg.re);
+          if (pending) {
+            this.pendingCommands.delete(msg.re);
+            this.pendingByRequestId.delete(pending.requestId);
+            this.store.executorDecisions.set(pending.key, {
+              state: "refused",
+              choice: pending.choice,
+              code: msg.code,
+              requestId: pending.requestId,
+            });
+            this.renderNow();
+            return;
+          }
+        }
         const subscriptionChanged = this.receiveSubscription(msg);
         const commandChanged = this.receiveCommand(msg);
         const changed = this.store.applyMessage(msg, rawBytes, Date.now());

@@ -126,7 +126,7 @@ async fn issuer(oidc: &Fixture, directory: &TempDir, refresh: bool) -> Arc<Issue
     issuer_with_config(oidc, directory, refresh, config(&oidc.issuer())).await
 }
 
-async fn issuer_with_config(
+pub(super) async fn issuer_with_config(
     oidc: &Fixture,
     directory: &TempDir,
     refresh: bool,
@@ -665,6 +665,8 @@ pub(super) async fn viewer_fixture_with_live(
         observe: true,
         commands: Vec::new(),
         poll_ms: 5_000,
+        human_socket: None,
+        human_credential_file: None,
     });
     settings.live_view = live;
     settings.allowlist = Some(vec!["owner@example.org".into()]);

@@ -266,6 +266,13 @@ unset mc_token
 See [issuer configuration](/operations/fleet-observer/#mission-control-issuer)
 and the [owner CLI](/reference/cli-and-mcp/#mission-control-owner-cli).
 
+When `mission_control.executor.human_socket` and
+`mission_control.executor.human_credential_file` are configured on the same
+host as the executor, an owner browser session can also approve or deny parked
+executor permission requests directly from the Mission Control Requests tab
+through the executor's human door (`prepare`/`commit` without exposing options
+or tool arguments).
+
 ## Poll open Mission Control attention items
 
 <Status id="mission-control.http" />

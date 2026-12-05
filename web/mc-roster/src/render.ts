@@ -47,6 +47,12 @@ export interface RenderCallbacks {
   onSelectView: (view: "roster" | "channel" | "graph" | "requests") => void;
   onStopLive: () => void;
   onWatchLive: (nodeName: string, sessionId: string, generation: number) => void;
+  onDecideExecutor?: (
+    nodeName: string,
+    sessionId: string,
+    generation: number,
+    choice: "approve" | "deny",
+  ) => void;
 }
 
 export class RosterRenderer {
@@ -679,10 +685,69 @@ export class RosterRenderer {
             cb.onSelectView("roster");
           });
           row.appendChild(detail);
-          const decide = el("button", "mc-btn mc-btn-small", "Decisions: not yet available");
-          decide.type = "button";
-          decide.disabled = true;
-          row.appendChild(decide);
+          const decideKey = `${nodeName}:${sess.session_id}:${sess.generation}`;
+          const decState = store.executorDecisions.get(decideKey);
+          if (store.capabilities.includes("commands") && cb.onDecideExecutor) {
+            const onDecide = cb.onDecideExecutor;
+            const busy =
+              decState?.state === "preparing" ||
+              decState?.state === "committing" ||
+              decState?.state === "admitted";
+            const approveBtn = el("button", "mc-btn mc-btn-small", "Approve");
+            approveBtn.type = "button";
+            approveBtn.setAttribute("data-decide-action", "approve");
+            approveBtn.disabled = busy;
+            approveBtn.addEventListener("click", () => {
+              onDecide(nodeName, sess.session_id, sess.generation, "approve");
+            });
+            row.appendChild(approveBtn);
+            const denyBtn = el("button", "mc-btn mc-btn-small", "Deny");
+            denyBtn.type = "button";
+            denyBtn.setAttribute("data-decide-action", "deny");
+            denyBtn.disabled = busy;
+            denyBtn.addEventListener("click", () => {
+              onDecide(nodeName, sess.session_id, sess.generation, "deny");
+            });
+            row.appendChild(denyBtn);
+            if (decState) {
+              let label = "";
+              if (decState.state === "preparing" || decState.state === "committing") {
+                label = "Submitting...";
+              } else if (decState.state === "admitted") {
+                label = "Decision recorded";
+              } else if (decState.state === "effect_unknown") {
+                label = "Decision outcome unknown";
+              } else {
+                switch (decState.code) {
+                  case "expired":
+                    label = "Refused: expired";
+                    break;
+                  case "already_decided":
+                    label = "Refused: already decided";
+                    break;
+                  case "stale_approval":
+                    label = "Refused: stale approval";
+                    break;
+                  case "not_pending":
+                    label = "Refused: no longer pending";
+                    break;
+                  case "executor_unreachable":
+                    label = "Refused: executor unreachable";
+                    break;
+                  default:
+                    label = `Refused: ${decState.code ?? "denied"}`;
+                }
+              }
+              const statusEl = el("span", "mc-muted", label);
+              statusEl.setAttribute("data-decide-status", decState.state);
+              row.appendChild(statusEl);
+            }
+          } else {
+            const decide = el("button", "mc-btn mc-btn-small", "Decisions: not yet available");
+            decide.type = "button";
+            decide.disabled = true;
+            row.appendChild(decide);
+          }
           requests.appendChild(row);
         }
       }

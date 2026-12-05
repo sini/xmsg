@@ -114,8 +114,16 @@ tab shows sessions currently waiting for permission or input. Background tasks
 and timers do not create requests. Owners see request reasons, executor-parked
 approvals from the `executor` scope (session, generation, coarse tool label, and
 expiry, without decision digests, options, or tool arguments), and can open the
-node detail. Viewers see coarse request text from the attention scope only and
-never see executor approvals. Fleet history is planned separately.
+node detail. When `executor.human_socket` and `executor.human_credential_file`
+are configured, an **owner browser session** (`Class::Browser`, `Grants::Owner`)
+also sees **Approve** and **Deny** controls on executor-parked approvals;
+decisions route through `prepare`/`commit` to the executor's human door,
+freezing the exact pending approval without exposing options or tool arguments,
+re-checking at point of effect, and surfacing expiry or prior-decision refusals
+clearly. Viewers, machine tokens, and delegated sessions never get decide
+controls or command entitlement. Viewers see coarse request text from the
+attention scope only and never see executor approvals. Fleet history is planned
+separately.
 
 See [viewer configuration and revocation](/operations/fleet-observer/#planned-viewer-access).
 

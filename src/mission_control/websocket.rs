@@ -670,7 +670,7 @@ async fn send_checked(
     command: Option<(
         &Issuer,
         &Record,
-        Option<&super::command_wire::PreparedRequest>,
+        Option<&super::command_wire::StoredCommandRequest>,
     )>,
 ) -> Result<(), WriteFailure> {
     #[cfg(test)]
@@ -735,7 +735,7 @@ async fn send_checked(
                             [],
                             |state| match request {
                                 Some(request) => issuer
-                                    .command_entitled(state, &record.record_id, request)
+                                    .command_entitled_stored(state, &record.record_id, request)
                                     .is_ok(),
                                 None => state.command_record(&record.record_id).is_ok(),
                             },

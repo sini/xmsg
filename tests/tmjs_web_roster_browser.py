@@ -100,6 +100,7 @@ class FixtureState:
         self.grant_commands = False
         self.prepared_commands = {}
         self.grant_live_view = False
+        self.next_decide_refusal = None
         self.executor_view = None
 
     def wait_for_ws_conns(self, expected: int, timeout: float = 5.0) -> None:
@@ -305,6 +306,11 @@ def make_handler(state: FixtureState):
                         state.client_frames.append(msg)
                         if msg.get("type") == "hello":
                             state.client_hellos.append(msg)
+                            caps = ["observe", "activity"]
+                            if state.grant_executor:
+                                caps.append("executor")
+                            if state.grant_commands and state.scenario != "requests_viewer":
+                                caps.append("commands")
                             ws_send_text(
                                 conn,
                                 json.dumps({
@@ -332,19 +338,30 @@ def make_handler(state: FixtureState):
                         elif msg.get("type") == "prepare" and state.grant_commands:
                             request_id = msg["request_id"]
                             state.prepared_commands[request_id] = msg
-                            launch = msg["verb"] == "dispatch"
-                            review = {
-                                "verb": msg["verb"], "node": msg["target"]["node"],
-                                "selector": msg["target"]["selector"],
-                                "params": [
-                                    {"name": "brief", "value": msg["params"]["brief"]},
-                                    {"name": "base", "value": msg["params"].get("base_revision", "configured base")},
-                                ] if launch else [],
-                            }
-                            if launch:
-                                review["template"] = state.executor_view["templates"][0]
+                            if msg["verb"] == "decide":
+                                review = {
+                                    "verb": msg["verb"], "node": msg["target"]["node"],
+                                    "selector": msg["target"]["selector"],
+                                    "params": [
+                                        {"name": "decision", "value": msg["params"]["decision"]},
+                                        {"name": "tool_label", "value": msg["params"]["tool_label"]},
+                                        {"name": "expires_at", "value": msg["params"]["expires_at"]},
+                                    ],
+                                }
                             else:
-                                review["attention"] = {"state": "unknown"}
+                                launch = msg["verb"] == "dispatch"
+                                review = {
+                                    "verb": msg["verb"], "node": msg["target"]["node"],
+                                    "selector": msg["target"]["selector"],
+                                    "params": [
+                                        {"name": "brief", "value": msg["params"]["brief"]},
+                                        {"name": "base", "value": msg["params"].get("base_revision", "configured base")},
+                                    ] if launch else [],
+                                }
+                                if launch:
+                                    review["template"] = state.executor_view["templates"][0]
+                                else:
+                                    review["attention"] = {"state": "unknown"}
                             ws_send_text(conn, json.dumps({
                                 "v": 1, "type": "prepared", "re": msg["id"], "request_id": request_id,
                                 "intent": "intent_" + request_id, "digest": "sha256:" + "b" * 64,
@@ -362,13 +379,24 @@ def make_handler(state: FixtureState):
                             ws_send_text(conn, json.dumps({
                                 **receipt, "re": msg["id"], "outcome": "effect_unknown",
                             }))
-                            executor = {"receipt": {"authorization": "allowed", "admission": "durable",
-                                "submission": "not_attempted"}}
-                            if prepare["verb"] == "dispatch":
-                                executor["session_id"] = "new-session"
-                            ws_send_text(conn, json.dumps({
-                                **receipt, "outcome": "admitted", "executor": executor,
-                            }))
+                            if prepare["verb"] == "decide":
+                                refusal = state.next_decide_refusal
+                                state.next_decide_refusal = None
+                                settled = {
+                                    **receipt,
+                                    "outcome": "refused" if refusal else "admitted",
+                                }
+                                if refusal:
+                                    settled["code"] = refusal
+                                ws_send_text(conn, json.dumps(settled))
+                            else:
+                                executor = {"receipt": {"authorization": "allowed", "admission": "durable",
+                                    "submission": "not_attempted"}}
+                                if prepare["verb"] == "dispatch":
+                                    executor["session_id"] = "new-session"
+                                ws_send_text(conn, json.dumps({
+                                    **receipt, "outcome": "admitted", "executor": executor,
+                                }))
                         elif msg.get("type") == "subscribe" and msg["scope"]["kind"] == "live_view":
                             ws_send_text(conn, json.dumps({"v": 1, "type": "subscribed", "re": msg["id"], "sub": msg["sub"], "mode": "snapshot", "stream_epoch": "live"}))
                             ws_send_text(conn, json.dumps({"v": 1, "type": "live_rows", "sub": msg["sub"], "generation": msg["scope"]["generation"],
@@ -1457,7 +1485,60 @@ def main():
                     print("X5 deterministic traffic graph and reduced-motion browser gate PASS")
                     ctx.close()
 
-                    print("WR-1..WR-8a + LC-11 + U2 + NV + X4 browser gate PASS")
+                    # U5: Owner Requests tab enables Approve/Deny when commands capability is active,
+                    # surfaces Decision recorded on admitted, and Refused: expired / already decided on refusal.
+                    state.scenario = "auth_ssr_fixture"
+                    state.grant_executor = True
+                    state.grant_commands = True
+                    state.executor_view = {
+                        "node": "laptop-a",
+                        "delivery": "delayed",
+                        "available": {"state": "ok"},
+                        "sessions": [u2_session],
+                        "templates": [],
+                        "truncated": False,
+                        "observed_at": 1795000000000,
+                    }
+                    ctx = browser.new_context()
+                    page = ctx.new_page()
+                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
+                    page.locator("button[data-mc-view='requests']").click()
+                    req_row = page.locator("[data-executor-request='laptop-a:s-u2:2']")
+                    expect(req_row).to_have_count(1, timeout=5000)
+                    expect(req_row.locator("[data-decide-action='approve']")).to_be_enabled()
+                    expect(req_row.locator("[data-decide-action='deny']")).to_be_enabled()
+
+                    # 1. Expired refusal surfaces clearly.
+                    state.next_decide_refusal = "expired"
+                    req_row.locator("[data-decide-action='deny']").click()
+                    expect(req_row.locator("[data-decide-status='refused']")).to_contain_text("Refused: expired", timeout=5000)
+
+                    # 2. Already-decided refusal surfaces clearly.
+                    state.next_decide_refusal = "already_decided"
+                    req_row.locator("[data-decide-action='approve']").click()
+                    expect(req_row.locator("[data-decide-status='refused']")).to_contain_text("Refused: already decided", timeout=5000)
+
+                    # 3. Admitted decision surfaces Decision recorded.
+                    req_row.locator("[data-decide-action='approve']").click()
+                    expect(req_row.locator("[data-decide-status='admitted']")).to_contain_text("Decision recorded", timeout=5000)
+                    ctx.close()
+
+                    # 4. Viewer never gets commands or decide controls.
+                    state.scenario = "requests_viewer"
+                    ctx = browser.new_context()
+                    page = ctx.new_page()
+                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
+                    page.locator("button[data-mc-view='requests']").click()
+                    page.wait_for_selector(".mc-requests", timeout=5000)
+                    assert page.locator("[data-executor-request]").count() == 0
+                    assert page.locator("[data-decide-action]").count() == 0
+                    ctx.close()
+                    state.grant_commands = False
+                    state.grant_executor = False
+
+                    print("WR-1..WR-8a + LC-11 + U2 + NV + X4 + U5 browser gate PASS")
                 finally:
                     browser.close()
         except Exception:

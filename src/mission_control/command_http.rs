@@ -5,7 +5,7 @@ use hyper::{body::Incoming, Method, Request, StatusCode};
 
 use super::admission::{self, Refusal, Route};
 use super::authority::Class;
-use super::command_wire::{self, Carrier, CommandRequest, PreparedRequest};
+use super::command_wire::{self, Carrier, CommandRequest, StoredCommandRequest};
 use super::stream::Fence;
 use super::{transport, Issuer, WebResponse};
 
@@ -16,7 +16,7 @@ const RECEIPTS: &str = "/v1/receipts/";
 pub(super) struct ReceiptFence {
     issuer: Arc<Issuer>,
     record_id: String,
-    request: Option<PreparedRequest>,
+    request: Option<StoredCommandRequest>,
 }
 
 impl ReceiptFence {
@@ -28,7 +28,7 @@ impl ReceiptFence {
         let state = self.issuer.authority.locked().map_err(|_| denied())?;
         if let Some(request) = &self.request {
             self.issuer
-                .command_entitled(&state, &self.record_id, request)
+                .command_entitled_stored(&state, &self.record_id, request)
                 .map_err(|_| denied())?;
         } else {
             state
@@ -109,7 +109,7 @@ async fn inner(
     {
         let state = issuer.authority.locked()?;
         if let Some(request) = &reply.request {
-            issuer.command_entitled(&state, &record.record_id, request)?;
+            issuer.command_entitled_stored(&state, &record.record_id, request)?;
         } else {
             state.command_record(&record.record_id)?;
         }

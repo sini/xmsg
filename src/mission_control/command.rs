@@ -8,11 +8,12 @@ use super::admission::Refusal;
 use super::authority::{Class, GrantPreset, Grants, Record, Scope, State};
 use super::command_store::{self as store, Intent, Reservation, State as Phase};
 use super::command_wire::{
-    CommandRequest, ExecutorParams, ExecutorSelector, PreparedRequest, Target,
+    CommandRequest, DecideChoice, ExecutorParams, ExecutorSelector, FrozenApproval, FrozenDecide,
+    PreparedRequest, SendPreparedRequest, StoredCommandRequest, Target,
 };
 use super::executor_wire::{
-    ExecutorAction, ExecutorAvailability, ExecutorConfig, ExecutorOutcome, ExecutorView,
-    LocalExecutorSubmitter,
+    self, ExecutorAction, ExecutorAvailability, ExecutorConfig, ExecutorOutcome, ExecutorView,
+    HumanDoorConfig, HumanDoorError, LocalExecutorSubmitter,
 };
 use super::Issuer;
 
@@ -23,11 +24,11 @@ pub(super) struct Commands {
     local: UnattestedSubmitter,
     executor: Option<ExecutorConfig>,
     executor_view: Mutex<Option<ExecutorView>>,
+    human_door: Option<HumanDoorConfig>,
     work: Arc<Mutex<HashMap<String, usize>>>,
     rate: Mutex<HashMap<String, CommandRate>>,
     #[cfg(test)]
     double: Option<Arc<CommandDouble>>,
-    #[cfg(test)]
     tasks: Mutex<tokio::task::JoinSet<()>>,
     #[cfg(test)]
     fixture: Option<Arc<ExactCommandAuthorityFixture>>,
@@ -176,14 +177,21 @@ impl Commands {
             local: UnattestedSubmitter,
             executor: None,
             executor_view: Mutex::default(),
+            human_door: None,
             work: Arc::default(),
             rate: Mutex::default(),
             #[cfg(test)]
             double: None,
-            #[cfg(test)]
             tasks: Mutex::new(tokio::task::JoinSet::new()),
             #[cfg(test)]
             fixture: None,
+        }
+    }
+
+    pub(super) fn from_executor(human_door: Option<HumanDoorConfig>) -> Self {
+        Self {
+            human_door,
+            ..Self::withheld()
         }
     }
 
@@ -302,8 +310,10 @@ impl Commands {
     }
 
     pub(super) fn configured(executor: Option<ExecutorConfig>) -> Self {
+        let human_door = executor.as_ref().and_then(|e| e.human_door());
         Self {
             executor: executor.filter(|config| config.observe && !config.commands.is_empty()),
+            human_door,
             ..Self::withheld()
         }
     }
@@ -341,7 +351,7 @@ impl Commands {
         if self.fixture.is_some() {
             return true;
         }
-        self.executor.is_some()
+        self.executor.is_some() || self.human_door.is_some()
     }
 
     pub(super) fn advertises_to(&self, record: &Record) -> bool {
@@ -349,7 +359,17 @@ impl Commands {
         if self.fixture.is_some() {
             return !matches!(record.class, Class::Machine | Class::Viewer);
         }
-        self.executor.is_some() && Self::executor_command_entitled(record)
+        if self.human_door.is_some()
+            && record.class == Class::Browser
+            && matches!(record.grants, Grants::Owner)
+        {
+            return true;
+        }
+        // decide alone is browser-only through the human door, so it does not advertise to native owners.
+        self.executor
+            .as_ref()
+            .is_some_and(|config| config.commands.iter().any(|verb| verb != "decide"))
+            && Self::executor_command_entitled(record)
     }
 
     fn executor_command_entitled(record: &Record) -> bool {
@@ -371,7 +391,7 @@ impl Commands {
         })
     }
 
-    fn bind_executor(&self, request: &mut PreparedRequest) -> Result<Value, &'static str> {
+    fn bind_executor(&self, request: &mut SendPreparedRequest, verb: &str) -> Result<Value, &'static str> {
         let executor = request.executor.as_mut().ok_or("denied")?;
         let current = self
             .executor_view
@@ -391,13 +411,11 @@ impl Commands {
             }
             ExecutorAvailability::Refused { .. } => return Err("executor_refused"),
         }
-        if view.node != executor.target.node
-            || !view.commands.iter().any(|verb| verb == request.verb.name())
-        {
+        if view.node != executor.target.node || !view.commands.iter().any(|v| v == verb) {
             return Err("denied");
         }
         let mut presentation = json!({
-            "verb":request.verb, "node":view.node, "selector":executor.target.selector, "params":[]
+            "verb":verb, "node":view.node, "selector":executor.target.selector, "params":[]
         });
         match (&executor.target.selector, &executor.params) {
             (ExecutorSelector::Team { team_id }, ExecutorParams::Dispatch(params)) => {
@@ -447,11 +465,19 @@ impl Commands {
         Ok(presentation)
     }
 
-    fn bind(&self, request: &PreparedRequest) -> Result<(), &'static str> {
-        if request.executor.is_some() {
-            self.bind_executor(&mut request.clone()).map(drop)
-        } else {
-            self.binding(&request.target)
+    fn bind(&self, request: &StoredCommandRequest) -> Result<(), &'static str> {
+        match request {
+            StoredCommandRequest::Send(s)
+            | StoredCommandRequest::Dispatch(s)
+            | StoredCommandRequest::Stop(s) => {
+                if s.executor.is_some() {
+                    self.bind_executor(&mut s.clone(), request.verb_str())
+                        .map(drop)
+                } else {
+                    self.binding(&s.target)
+                }
+            }
+            StoredCommandRequest::Decide(_) => Ok(()),
         }
     }
 
@@ -524,9 +550,7 @@ impl UnattestedSubmitter {
 }
 
 pub(super) struct CommandLane {
-    #[cfg_attr(not(test), allow(dead_code))]
     sender: tokio::sync::mpsc::Sender<Reply>,
-    #[cfg_attr(not(test), allow(dead_code))]
     overloaded: Arc<tokio::sync::Notify>,
 }
 
@@ -548,11 +572,11 @@ impl CommandLane {
 #[derive(Clone)]
 pub(super) struct Reply {
     pub(super) body: Value,
-    pub(super) request: Option<PreparedRequest>,
+    pub(super) request: Option<StoredCommandRequest>,
 }
 
 impl Reply {
-    fn new(mut body: Value, id: Option<u32>, request: Option<PreparedRequest>) -> Self {
+    fn new(mut body: Value, id: Option<u32>, request: Option<StoredCommandRequest>) -> Self {
         body["v"] = json!(1);
         if let Some(id) = id {
             body["re"] = json!(id);
@@ -579,11 +603,11 @@ fn store_error(_: rusqlite::Error) -> Refusal {
     Refusal::UNAVAILABLE
 }
 
-fn encode(request: &PreparedRequest) -> String {
+fn encode(request: &StoredCommandRequest) -> String {
     String::from_utf8(request.canonical_bytes()).expect("canonical JSON is UTF-8")
 }
 
-fn decode(json: &str) -> Result<PreparedRequest, Refusal> {
+fn decode(json: &str) -> Result<StoredCommandRequest, Refusal> {
     serde_json::from_str(json).map_err(|_| Refusal::UNAVAILABLE)
 }
 
@@ -593,7 +617,7 @@ fn refused(
     request_id: &str,
     code: &str,
     at: i64,
-    request: Option<PreparedRequest>,
+    request: Option<StoredCommandRequest>,
 ) -> Result<Reply, Refusal> {
     Ok(Reply::new(
         json!({
@@ -605,7 +629,12 @@ fn refused(
     ))
 }
 
-fn stored(id: Option<u32>, item: &Reservation, lookup: bool, request: PreparedRequest) -> Reply {
+fn stored(
+    id: Option<u32>,
+    item: &Reservation,
+    lookup: bool,
+    request: StoredCommandRequest,
+) -> Reply {
     let outcome = match item.state {
         Phase::Reserved | Phase::Submitting | Phase::EffectUnknown => "effect_unknown",
         Phase::Held => "held",
@@ -645,45 +674,87 @@ impl Issuer {
         request: &PreparedRequest,
     ) -> Result<Record, Refusal> {
         let record = state.command_record(record_id)?;
-        let target = &request.target;
-        if request.executor.is_some() {
-            return if self.commands.executor_command_allowed(
-                &record,
-                request.verb.name(),
-                &target.node,
-            ) {
-                Ok(record)
-            } else {
-                Err(Refusal::NOT_FOUND)
-            };
-        }
-        let in_grant = match &record.grants {
-            Grants::Owner => true,
-            Grants::Delegated { grant } => {
-                grant.expires_at > crate::storage::now_epoch_secs()
-                    && grant.verbs.iter().any(|verb| verb == "send")
-                    && grant.targets.iter().any(|allowed| {
-                        allowed.node == target.node && allowed.endpoint == target.endpoint
-                    })
-            }
-            Grants::Granted {
-                preset: GrantPreset::Operator,
-                scope,
-                ..
-            } => scope.iter().any(|allowed| match allowed {
-                Scope::Fleet => true,
-                Scope::Node { node } => node == &target.node,
-                Scope::Session { node, endpoint } => {
-                    node == &target.node && endpoint == &target.endpoint
+        match request {
+            PreparedRequest::Send(send)
+            | PreparedRequest::Dispatch(send)
+            | PreparedRequest::Stop(send) => {
+                let target = &send.target;
+                if send.executor.is_some() {
+                    return if self.commands.executor_command_allowed(
+                        &record,
+                        request.verb_str(),
+                        &target.node,
+                    ) {
+                        Ok(record)
+                    } else {
+                        Err(Refusal::NOT_FOUND)
+                    };
                 }
-                Scope::Attention | Scope::Executor { .. } | Scope::LiveView { .. } => false,
-            }),
-            Grants::Machine { .. } | Grants::Granted { .. } => false,
-        };
-        if !in_grant || !self.commands.allows(&record, target) {
-            return Err(Refusal::NOT_FOUND);
+                let in_grant = match &record.grants {
+                    Grants::Owner => true,
+                    Grants::Delegated { grant } => {
+                        grant.expires_at > crate::storage::now_epoch_secs()
+                            && grant.verbs.iter().any(|verb| verb == "send")
+                            && grant.targets.iter().any(|allowed| {
+                                allowed.node == target.node && allowed.endpoint == target.endpoint
+                            })
+                    }
+                    Grants::Granted {
+                        preset: GrantPreset::Operator,
+                        scope,
+                        ..
+                    } => scope.iter().any(|allowed| match allowed {
+                        Scope::Fleet => true,
+                        Scope::Node { node } => node == &target.node,
+                        Scope::Session { node, endpoint } => {
+                            node == &target.node && endpoint == &target.endpoint
+                        }
+                        Scope::Attention | Scope::Executor { .. } | Scope::LiveView { .. } => false,
+                    }),
+                    Grants::Machine { .. } | Grants::Granted { .. } => false,
+                };
+                if !in_grant || !self.commands.allows(&record, target) {
+                    return Err(Refusal::NOT_FOUND);
+                }
+                Ok(record)
+            }
+            PreparedRequest::Decide(decide) => {
+                if record.class != Class::Browser || !matches!(record.grants, Grants::Owner) {
+                    return Err(Refusal::FORBIDDEN);
+                }
+                let Some(door) = &self.commands.human_door else {
+                    return Err(Refusal::UNAVAILABLE);
+                };
+                if door.node != decide.target.node {
+                    return Err(Refusal::NOT_FOUND);
+                }
+                Ok(record)
+            }
         }
-        Ok(record)
+    }
+
+    pub(super) fn command_entitled_stored(
+        &self,
+        state: &State,
+        record_id: &str,
+        request: &StoredCommandRequest,
+    ) -> Result<Record, Refusal> {
+        match request {
+            StoredCommandRequest::Send(send) => {
+                self.command_entitled(state, record_id, &PreparedRequest::Send(send.clone()))
+            }
+            StoredCommandRequest::Dispatch(send) => {
+                self.command_entitled(state, record_id, &PreparedRequest::Dispatch(send.clone()))
+            }
+            StoredCommandRequest::Stop(send) => {
+                self.command_entitled(state, record_id, &PreparedRequest::Stop(send.clone()))
+            }
+            StoredCommandRequest::Decide(frozen) => self.command_entitled(
+                state,
+                record_id,
+                &PreparedRequest::Decide(frozen.request.clone()),
+            ),
+        }
     }
 
     pub(super) fn command(
@@ -695,7 +766,7 @@ impl Issuer {
         let (action, id, supplied) = match &message {
             CommandRequest::Prepare { request, .. } => (
                 "command_prepare",
-                request.request_id.clone(),
+                request.request_id().to_owned(),
                 Some(request.clone()),
             ),
             CommandRequest::Commit { request_id, .. } => {
@@ -707,11 +778,15 @@ impl Issuer {
         };
         let result = self.command_inner(record, carrier, message);
         let state = self.authority.locked()?;
-        let target = result
+        let stored_req = result
             .as_ref()
             .ok()
-            .and_then(|reply| reply.request.as_ref())
-            .or(supplied.as_ref());
+            .and_then(|reply| reply.request.as_ref());
+        let (node, endpoint, verb) = match (stored_req, supplied.as_ref()) {
+            (Some(r), _) => (Some(r.node()), r.endpoint(), Some(r.verb_str())),
+            (None, Some(r)) => (Some(r.node()), r.endpoint(), Some(r.verb_str())),
+            (None, None) => (None, None, None),
+        };
         let (actor, owner) = match &record.grants {
             Grants::Delegated { grant } => (grant.holder.as_str(), record.on_behalf_of.as_deref()),
             _ => (record.principal.as_str(), None),
@@ -722,9 +797,15 @@ impl Issuer {
             Err(refusal) if *refusal == Refusal::UNAVAILABLE => "unavailable",
             Err(_) => "denied",
         };
-        let executor_id = target
-            .filter(|request| request.executor.is_some())
-            .map(|request| executor_request_id(&record.principal, &request.request_id));
+        let executor_id = stored_req
+            .filter(|r| r.is_executor())
+            .map(|r| executor_request_id(&record.principal, r.request_id()))
+            .or_else(|| {
+                supplied
+                    .as_ref()
+                    .filter(|r| matches!(r, PreparedRequest::Dispatch(_) | PreparedRequest::Stop(_)))
+                    .map(|r| executor_request_id(&record.principal, r.request_id()))
+            });
         let grant_name = state.grant_name(&record.record_id)?;
         let receipt_id = result
             .as_ref()
@@ -734,8 +815,7 @@ impl Issuer {
             "INSERT INTO audit(at, action, principal, record_id, actor, on_behalf_of, node, endpoint, verb, request_id, outcome, executor_request_id, grant_name, receipt_id)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             rusqlite::params![self.commands.now() / 1_000, action, record.principal, record.record_id,
-                actor, owner, target.map(|r| r.target.node.as_str()), target.map(|r| r.target.endpoint.as_str()),
-                target.map(|r| r.verb.name()), id, outcome, executor_id, grant_name, receipt_id],
+                actor, owner, node, endpoint, verb, id, outcome, executor_id, grant_name, receipt_id],
         ).map_err(store_error)?;
         result
     }
@@ -750,73 +830,55 @@ impl Issuer {
             return Err(Refusal::UNAVAILABLE);
         }
 
-        let state = self.authority.locked()?;
+        let mut state = self.authority.locked()?;
         let at = self.commands.now();
         match message {
-            CommandRequest::Prepare { id, mut request } => {
+            CommandRequest::Prepare { id, request } => {
                 let record = self.command_entitled(&state, &record.record_id, &request)?;
                 let client_digest = request.client_digest();
-                if let Some(row) =
-                    store::reservation(&state.conn, &record.principal, &request.request_id)
-                        .map_err(store_error)?
+                let request_id = request.request_id().to_owned();
+                let requested = request.requested_at() as i64;
+                if let Some(row) = store::reservation(&state.conn, &record.principal, &request_id)
+                    .map_err(store_error)?
                 {
                     let incumbent = decode(&row.request_json)?;
-                    self.command_entitled(&state, &record.record_id, &incumbent)?;
-                    if incumbent.client_digest() == client_digest {
+                    self.command_entitled_stored(&state, &record.record_id, &incumbent)?;
+                    let same_request = match (&incumbent, &request) {
+                        (StoredCommandRequest::Decide(a), PreparedRequest::Decide(b)) => {
+                            a.request == *b
+                        }
+                        _ => incumbent.client_digest() == client_digest,
+                    };
+                    if same_request {
                         return Ok(stored(id, &row, true, incumbent));
                     }
                     return refused(
                         &self.commands,
                         id,
-                        &request.request_id,
+                        &request_id,
                         "conflict",
                         at,
                         Some(incumbent),
                     );
                 }
-                let requested = request.requested_at as i64;
                 if requested < at.saturating_sub(self.config.request_max_age_secs as i64 * 1000)
                     || requested > at.saturating_add(self.config.clock_skew_secs as i64 * 1000)
                 {
+                    let stored_for_audit = match request {
+                        PreparedRequest::Send(s) => Some(StoredCommandRequest::Send(s)),
+                        PreparedRequest::Dispatch(s) => Some(StoredCommandRequest::Dispatch(s)),
+                        PreparedRequest::Stop(s) => Some(StoredCommandRequest::Stop(s)),
+                        PreparedRequest::Decide(_) => None,
+                    };
                     return refused(
                         &self.commands,
                         id,
-                        &request.request_id,
+                        &request_id,
                         "expired_request",
                         at,
-                        Some(request.clone()),
+                        stored_for_audit,
                     );
                 }
-                let presentation = if request.executor.is_some() {
-                    self.commands.bind_executor(&mut request)
-                } else {
-                    self.commands.binding(&request.target).map(|()| {
-                        let target = &request.target;
-                        json!({
-                            "verb":"send","node":target.node,"endpoint":target.endpoint,
-                            "incarnation":target.incarnation,"state_epoch":target.state_epoch,
-                            "selector":target.selector,"params":[{"name":"text","value":request.params.text}]
-                        })
-                    })
-                };
-                let presentation = match presentation {
-                    Ok(presentation) => presentation,
-                    Err(code @ ("target_changed" | "unattested")) => {
-                        return refused(
-                            &self.commands,
-                            id,
-                            &request.request_id,
-                            code,
-                            at,
-                            Some(request.clone()),
-                        );
-                    }
-                    Err("executor_unreachable" | "executor_refused") => {
-                        return Err(Refusal::UNAVAILABLE)
-                    }
-                    Err(_) => return Err(Refusal::NOT_FOUND),
-                };
-                let digest = request.digest();
                 if store::count_unused_intents(&state.conn, None).map_err(store_error)?
                     >= self.config.command_intents_max_global
                     || store::count_unused_intents(&state.conn, Some(&record.record_id))
@@ -832,6 +894,188 @@ impl Issuer {
                     return Err(Refusal::RATE_LIMIT);
                 }
                 self.commands.charge_action(&record, at, Charge::Prepare)?;
+
+                let (stored_req, presentation) = match request {
+                    PreparedRequest::Send(mut send) => {
+                        if send.executor.is_some() {
+                            match self.commands.bind_executor(&mut send, "send") {
+                                Ok(presentation) => (StoredCommandRequest::Send(send), presentation),
+                                Err(code @ ("target_changed" | "unattested")) => {
+                                    return refused(
+                                        &self.commands,
+                                        id,
+                                        &request_id,
+                                        code,
+                                        at,
+                                        Some(StoredCommandRequest::Send(send)),
+                                    );
+                                }
+                                Err("executor_unreachable" | "executor_refused") => {
+                                    return Err(Refusal::UNAVAILABLE)
+                                }
+                                Err(_) => return Err(Refusal::NOT_FOUND),
+                            }
+                        } else {
+                            if let Err(code) = self.commands.binding(&send.target) {
+                                return if code == "target_changed" {
+                                    refused(
+                                        &self.commands,
+                                        id,
+                                        &request_id,
+                                        code,
+                                        at,
+                                        Some(StoredCommandRequest::Send(send)),
+                                    )
+                                } else {
+                                    Err(Refusal::NOT_FOUND)
+                                };
+                            }
+                            let target = &send.target;
+                            let presentation = json!({
+                                "verb":"send","node":target.node,"endpoint":target.endpoint,
+                                "incarnation":target.incarnation,"state_epoch":target.state_epoch,
+                                "selector":target.selector,"params":[{"name":"text","value":send.params.text}]
+                            });
+                            (StoredCommandRequest::Send(send), presentation)
+                        }
+                    }
+                    PreparedRequest::Dispatch(mut send) => {
+                        match self.commands.bind_executor(&mut send, "dispatch") {
+                            Ok(presentation) => {
+                                (StoredCommandRequest::Dispatch(send), presentation)
+                            }
+                            Err(code @ ("target_changed" | "unattested")) => {
+                                return refused(
+                                    &self.commands,
+                                    id,
+                                    &request_id,
+                                    code,
+                                    at,
+                                    Some(StoredCommandRequest::Dispatch(send)),
+                                );
+                            }
+                            Err("executor_unreachable" | "executor_refused") => {
+                                return Err(Refusal::UNAVAILABLE)
+                            }
+                            Err(_) => return Err(Refusal::NOT_FOUND),
+                        }
+                    }
+                    PreparedRequest::Stop(mut send) => {
+                        match self.commands.bind_executor(&mut send, "stop") {
+                            Ok(presentation) => (StoredCommandRequest::Stop(send), presentation),
+                            Err(code @ ("target_changed" | "unattested")) => {
+                                return refused(
+                                    &self.commands,
+                                    id,
+                                    &request_id,
+                                    code,
+                                    at,
+                                    Some(StoredCommandRequest::Stop(send)),
+                                );
+                            }
+                            Err("executor_unreachable" | "executor_refused") => {
+                                return Err(Refusal::UNAVAILABLE)
+                            }
+                            Err(_) => return Err(Refusal::NOT_FOUND),
+                        }
+                    }
+                    PreparedRequest::Decide(decide) => {
+                        let door = self
+                            .commands
+                            .human_door
+                            .clone()
+                            .ok_or(Refusal::UNAVAILABLE)?;
+                        drop(state);
+                        let pending = executor_wire::human_pending(
+                            &door,
+                            &decide.target.selector.session_id,
+                            decide.target.selector.generation,
+                        );
+                        state = self.authority.locked()?;
+                        let _ = self.command_entitled(
+                            &state,
+                            &record.record_id,
+                            &PreparedRequest::Decide(decide.clone()),
+                        )?;
+                        let pending = match pending {
+                            Ok(Some(pending)) => pending,
+                            Ok(None) => {
+                                return refused(
+                                    &self.commands,
+                                    id,
+                                    &request_id,
+                                    "not_pending",
+                                    at,
+                                    None,
+                                );
+                            }
+                            Err(HumanDoorError::Refused(code)) => {
+                                return refused(&self.commands, id, &request_id, code, at, None);
+                            }
+                            Err(HumanDoorError::Unreachable | HumanDoorError::EffectUnknown) => {
+                                return Err(Refusal::UNAVAILABLE);
+                            }
+                        };
+                        if pending.expires_at <= at / 1000 {
+                            return refused(&self.commands, id, &request_id, "expired", at, None);
+                        }
+                        if pending.binding.identity.session_id != decide.target.selector.session_id
+                            || pending.binding.identity.generation
+                                != decide.target.selector.generation
+                        {
+                            return refused(
+                                &self.commands,
+                                id,
+                                &request_id,
+                                "stale_approval",
+                                at,
+                                None,
+                            );
+                        }
+                        let wanted_kind = match decide.params.decision {
+                            DecideChoice::Approve => "allow_once",
+                            DecideChoice::Deny => "reject_once",
+                        };
+                        let Some(opt) = pending.options.iter().find(|o| o.kind == wanted_kind)
+                        else {
+                            return refused(
+                                &self.commands,
+                                id,
+                                &request_id,
+                                "option_unavailable",
+                                at,
+                                None,
+                            );
+                        };
+                        let target_node = decide.target.node.clone();
+                        let target_selector = decide.target.selector.clone();
+                        let decision_str = match decide.params.decision {
+                            DecideChoice::Approve => "approve",
+                            DecideChoice::Deny => "deny",
+                        };
+                        let frozen = FrozenDecide {
+                            approval: FrozenApproval {
+                                approval_id: pending.approval_id,
+                                expires_at: pending.expires_at,
+                                generation: pending.binding.identity.generation,
+                                operation_digest: pending.operation_digest,
+                                option_id: opt.option_id.clone(),
+                                policy_revision: pending.policy_revision.to_string(),
+                                session_id: pending.binding.identity.session_id,
+                                turn_id: pending.turn_id,
+                            },
+                            request: decide,
+                        };
+                        let presentation = json!({
+                            "verb":"decide","node":target_node,
+                            "selector":target_selector,
+                            "params":[{"name":"decision","value":decision_str}]
+                        });
+                        (StoredCommandRequest::Decide(frozen), presentation)
+                    }
+                };
+
+                let digest = stored_req.digest();
                 let raw = self.commands.random_id()?;
                 use base64::Engine;
                 let intent = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
@@ -843,8 +1087,8 @@ impl Issuer {
                         principal: record.principal,
                         record_id: record.record_id,
                         transport: carrier.to_owned(),
-                        request_id: request.request_id.clone(),
-                        request_json: encode(&request),
+                        request_id: request_id.clone(),
+                        request_json: encode(&stored_req),
                         digest: digest.clone(),
                         expires_at,
                         consumed: false,
@@ -853,12 +1097,12 @@ impl Issuer {
                 .map_err(store_error)?;
                 Ok(Reply::new(
                     json!({
-                        "type":"prepared", "request_id":request.request_id,
+                        "type":"prepared", "request_id":request_id,
                         "intent":intent,"expires_at":expires_at,"digest":digest,
                         "presentation":presentation
                     }),
                     id,
-                    Some(request),
+                    Some(stored_req),
                 ))
             }
             CommandRequest::Lookup { id, request_id } => {
@@ -867,7 +1111,7 @@ impl Issuer {
                     .map_err(store_error)?
                     .ok_or(Refusal::NOT_FOUND)?;
                 let request = decode(&row.request_json)?;
-                self.command_entitled(&state, &record.record_id, &request)?;
+                self.command_entitled_stored(&state, &record.record_id, &request)?;
                 Ok(stored(id, &row, true, request))
             }
             CommandRequest::Commit {
@@ -915,12 +1159,12 @@ impl Issuer {
             return refused(&self.commands, id, request_id, "intent_invalid", at, None);
         };
         let request = decode(&binding.request_json)?;
-        let current = self.command_entitled(&state, &record.record_id, &request)?;
+        let current = self.command_entitled_stored(&state, &record.record_id, &request)?;
         let incumbent =
             store::reservation(&state.conn, &record.principal, request_id).map_err(store_error)?;
         if let Some(row) = incumbent {
             let frozen = decode(&row.request_json)?;
-            self.command_entitled(&state, &record.record_id, &frozen)?;
+            self.command_entitled_stored(&state, &record.record_id, &frozen)?;
             if !binding.consumed {
                 let tx = state.conn.transaction().map_err(store_error)?;
                 store::consume_intent(&tx, &hash).map_err(store_error)?;
@@ -942,8 +1186,9 @@ impl Issuer {
         {
             return Err(Refusal::UNAVAILABLE);
         }
-        let pending_hold = matches!(&current.grants, Grants::Delegated { grant }
-            if grant.confirm_verbs.iter().any(|verb| verb == "send"));
+        let pending_hold = matches!(&request, StoredCommandRequest::Send(_))
+            && matches!(&current.grants, Grants::Delegated { grant }
+                if grant.confirm_verbs.iter().any(|verb| verb == "send"));
         if pending_hold
             && (store::count_holds(&state.conn, None).map_err(store_error)?
                 >= self.config.command_holds_max_global
@@ -974,7 +1219,7 @@ impl Issuer {
             request_json: binding.request_json,
             digest: binding.digest,
             receipt_id: self.commands.receipt_id()?,
-            requested_at: request.requested_at as i64,
+            requested_at: request.requested_at() as i64,
             state: Phase::Reserved,
             code: None,
             at,
@@ -1016,13 +1261,18 @@ impl Issuer {
         }
         let state = self.authority.locked()?;
         let checked = self
-            .command_entitled(&state, &record.record_id, &request)
+            .command_entitled_stored(&state, &record.record_id, &request)
             .map_err(|_| "denied")
-            .and_then(|_| self.commands.bind(&request));
+            .and_then(|_| match &request {
+                StoredCommandRequest::Decide(_) => Ok(()),
+                _ => self.commands.bind(&request),
+            });
+        let is_decide = matches!(&request, StoredCommandRequest::Decide(_));
+        let is_executor = request.is_executor();
         let (to, code) = match checked {
             Err(code) => (Phase::Refused, Some(code)),
             Ok(()) if pending_hold => (Phase::Held, None),
-            Ok(()) if request.executor.is_some() => (Phase::Submitting, None),
+            Ok(()) if is_executor || is_decide => (Phase::Submitting, None),
             #[cfg(test)]
             Ok(()) if self.commands.double.is_some() => (Phase::Submitting, None),
             Ok(()) => (Phase::Refused, Some(self.commands.local.refusal())),
@@ -1033,10 +1283,16 @@ impl Issuer {
         let row = store::reservation(&state.conn, &record.principal, request_id)
             .map_err(store_error)?
             .ok_or(Refusal::UNAVAILABLE)?;
-        if to == Phase::Submitting && request.executor.is_some() {
+        if to == Phase::Submitting && is_executor {
             drop(state);
             self.spawn_executor_submission(row.clone(), request.clone(), slot);
             return Ok(stored(id, &row, false, request));
+        }
+        if let StoredCommandRequest::Decide(frozen) = &request {
+            if to == Phase::Submitting {
+                self.spawn_decide(row.clone(), frozen.clone(), slot);
+                return Ok(stored(id, &row, false, request));
+            }
         }
         #[cfg(test)]
         if to == Phase::Submitting {
@@ -1050,7 +1306,7 @@ impl Issuer {
     fn spawn_executor_submission(
         self: &Arc<Self>,
         row: Reservation,
-        request: PreparedRequest,
+        request: StoredCommandRequest,
         slot: WorkSlot,
     ) {
         let issuer = self.clone();
@@ -1062,7 +1318,7 @@ impl Issuer {
                     return;
                 };
                 issuer
-                    .command_entitled(&state, &row.record_id, &request)
+                    .command_entitled_stored(&state, &row.record_id, &request)
                     .map_err(|_| "denied")
                     .and_then(|_| issuer.commands.bind(&request))
             };
@@ -1080,7 +1336,7 @@ impl Issuer {
     async fn submit_executor(
         &self,
         request_id: &str,
-        request: &PreparedRequest,
+        request: &StoredCommandRequest,
     ) -> ExecutorOutcome {
         let denied = ExecutorOutcome::Refused {
             code: "unattested",
@@ -1089,7 +1345,13 @@ impl Issuer {
         let Some(config) = &self.commands.executor else {
             return denied;
         };
-        let Some(executor) = &request.executor else {
+        let executor = match request {
+            StoredCommandRequest::Send(s)
+            | StoredCommandRequest::Dispatch(s)
+            | StoredCommandRequest::Stop(s) => s.executor.as_ref(),
+            StoredCommandRequest::Decide(_) => None,
+        };
+        let Some(executor) = executor else {
             return denied;
         };
         let action = match (
@@ -1125,7 +1387,7 @@ impl Issuer {
     fn settle_executor(
         &self,
         row: Reservation,
-        request: PreparedRequest,
+        request: StoredCommandRequest,
         request_id: String,
         outcome: ExecutorOutcome,
     ) {
@@ -1196,11 +1458,7 @@ impl Issuer {
         record: &Record,
         reply: Reply,
     ) -> Result<Reply, Refusal> {
-        let Some(request) = reply
-            .request
-            .as_ref()
-            .filter(|request| request.executor.is_some())
-        else {
+        let Some(request) = reply.request.as_ref().filter(|request| request.is_executor()) else {
             return Ok(reply);
         };
         if reply.body["outcome"] != "effect_unknown" {
@@ -1210,8 +1468,8 @@ impl Issuer {
         loop {
             {
                 let state = self.authority.locked()?;
-                self.command_entitled(&state, &record.record_id, request)?;
-                let row = store::reservation(&state.conn, &record.principal, &request.request_id)
+                self.command_entitled_stored(&state, &record.record_id, request)?;
+                let row = store::reservation(&state.conn, &record.principal, request.request_id())
                     .map_err(store_error)?
                     .ok_or(Refusal::NOT_FOUND)?;
                 if row.state != Phase::Submitting {
@@ -1357,9 +1615,12 @@ impl Issuer {
             (Phase::Refused, Some("confirmation_expired"))
         } else {
             let checked = self
-                .command_entitled(&state, &row.record_id, &request)
+                .command_entitled_stored(&state, &row.record_id, &request)
                 .map_err(|_| "denied")
-                .and_then(|_| self.commands.bind(&request));
+                .and_then(|_| match &request {
+                    StoredCommandRequest::Decide(_) => Ok(()),
+                    _ => self.commands.bind(&request),
+                });
             match checked {
                 Err(code) => (Phase::Refused, Some(code)),
                 Ok(()) if decision == HeldDecision::Decline => (Phase::Refused, Some("declined")),
@@ -1415,11 +1676,106 @@ impl Issuer {
         Ok(())
     }
 
+    fn spawn_decide(self: &Arc<Self>, row: Reservation, frozen: FrozenDecide, slot: WorkSlot) {
+        let Some(door) = self.commands.human_door.clone() else {
+            return;
+        };
+        let issuer = Arc::downgrade(self);
+        let mut tasks = self.commands.tasks.lock().unwrap();
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(async move {
+            let _slot = slot;
+            let confirmed_at = issuer
+                .upgrade()
+                .map_or_else(now_ms, |i| i.commands.now())
+                / 1_000;
+            let request_id = row.request_id.clone();
+            let frozen_for_io = frozen.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                let decision = match frozen_for_io.request.params.decision {
+                    DecideChoice::Approve => "allow_once",
+                    DecideChoice::Deny => "deny",
+                };
+                executor_wire::human_decide(
+                    &door,
+                    &executor_wire::HumanDecideParams {
+                        request_id: &request_id,
+                        session_id: &frozen_for_io.approval.session_id,
+                        generation: frozen_for_io.approval.generation,
+                        turn_id: &frozen_for_io.approval.turn_id,
+                        approval_id: &frozen_for_io.approval.approval_id,
+                        operation_digest: &frozen_for_io.approval.operation_digest,
+                        policy_revision: &frozen_for_io.approval.policy_revision,
+                        expires_at: frozen_for_io.approval.expires_at,
+                        option_id: &frozen_for_io.approval.option_id,
+                        decision,
+                        confirmed_at,
+                    },
+                )
+            })
+            .await;
+
+            let (to, code) = match outcome {
+                Ok(Ok(())) => (Phase::Admitted, None),
+                Ok(Err(HumanDoorError::Refused(code))) => (Phase::Refused, Some(code)),
+                Ok(Err(HumanDoorError::Unreachable)) => (Phase::Refused, Some("executor_unreachable")),
+                Ok(Err(HumanDoorError::EffectUnknown)) | Err(_) => (Phase::EffectUnknown, None),
+            };
+            let Some(issuer) = issuer.upgrade() else {
+                return;
+            };
+            let Ok(state) = issuer.authority.locked() else {
+                return;
+            };
+            let now = issuer.commands.now();
+            let result = store::transition(
+                &state.conn,
+                &row.principal,
+                &row.request_id,
+                store::Transition {
+                    from: Phase::Submitting,
+                    to,
+                    code,
+                    now,
+                    held_at: None,
+                },
+            );
+            if matches!(result, Ok(true)) {
+                let outcome_str = match to {
+                    Phase::Admitted => "admitted",
+                    Phase::Refused => code.unwrap_or("refused"),
+                    _ => "effect_unknown",
+                };
+                let _ = state.conn.execute(
+                    "INSERT INTO audit(at, action, principal, record_id, actor, on_behalf_of, node, endpoint, verb, request_id, outcome)
+                     VALUES (?, 'command_decide', ?, ?, ?, NULL, ?, NULL, 'decide', ?, ?)",
+                    rusqlite::params![
+                        now / 1_000,
+                        row.principal,
+                        row.record_id,
+                        row.principal,
+                        frozen.request.target.node,
+                        row.request_id,
+                        outcome_str
+                    ],
+                );
+                if let Ok(Some(settled)) =
+                    store::reservation(&state.conn, &row.principal, &row.request_id)
+                {
+                    state.publish_command(
+                        &row.record_id,
+                        stored(None, &settled, false, StoredCommandRequest::Decide(frozen)),
+                    );
+                }
+            }
+        });
+    }
+
     #[cfg(test)]
     fn spawn_command_double(
         self: &Arc<Self>,
         row: Reservation,
-        request: PreparedRequest,
+        request: StoredCommandRequest,
         slot: WorkSlot,
     ) {
         let double = self
@@ -1433,7 +1789,14 @@ impl Issuer {
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
             let _slot = slot;
-            double.requests.lock().unwrap().push(request.clone());
+            let StoredCommandRequest::Send(send_req) = request.clone() else {
+                return;
+            };
+            double
+                .requests
+                .lock()
+                .unwrap()
+                .push(PreparedRequest::Send(send_req));
             double.submitted.add_permits(1);
             let outcome = loop {
                 let wake = double.release.notified();
@@ -1590,6 +1953,8 @@ pub(super) mod tests {
             observe: true,
             commands: vec!["dispatch".into()],
             poll_ms: 5000,
+            human_socket: None,
+            human_credential_file: None,
         }));
         assert!(issuer.commands.advertises_to(&native.record));
         issuer.observe_executor(&mut attested_view());
@@ -1633,6 +1998,8 @@ pub(super) mod tests {
             observe: true,
             commands: vec!["dispatch".into(), "stop".into()],
             poll_ms: 5000,
+            human_socket: None,
+            human_credential_file: None,
         }));
         let mut view = attested_view();
         view.sessions.push(serde_json::from_value(json!({
@@ -1699,6 +2066,8 @@ pub(super) mod tests {
             observe: true,
             commands: vec!["dispatch".into()],
             poll_ms: 5000,
+            human_socket: None,
+            human_credential_file: None,
         }));
         issuer.observe_executor(&mut attested_view());
         let approved = prepare(
@@ -1763,6 +2132,8 @@ pub(super) mod tests {
             observe: true,
             commands: vec!["dispatch".into(), "stop".into()],
             poll_ms: 5000,
+            human_socket: None,
+            human_credential_file: None,
         }));
         let mut view = attested_view();
         view.sessions.push(serde_json::from_value(json!({
@@ -1805,7 +2176,7 @@ pub(super) mod tests {
                 "refused",
             ),
         ] {
-            let expected_verb = request.verb.name();
+            let expected_verb = request.verb_str();
             let approved = prepare(&issuer, &native.record, "http", request).unwrap();
             let pending = commit(&issuer, &native.record, "http", &approved).unwrap();
             let (stream, _) =
@@ -1950,7 +2321,7 @@ pub(super) mod tests {
         fixture.freeze_clock(at);
         for (case, confirm) in [(10, false), (11, true)] {
             let frozen = request(case, at, "hold");
-            let id = frozen.request_id.clone();
+            let id = frozen.request_id().to_owned();
             let prepared = prepare(&issuer, &delegated.record, "http", frozen).unwrap();
             let held = commit(&issuer, &delegated.record, "http", &prepared).unwrap();
             assert_eq!(held.body["outcome"], "held");
@@ -1981,7 +2352,7 @@ pub(super) mod tests {
 
         let next = |case, label| {
             let frozen = request(case, at, label);
-            let id = frozen.request_id.clone();
+            let id = frozen.request_id().to_owned();
             let prepared = prepare(&issuer, &delegated.record, "http", frozen).unwrap();
             assert_eq!(
                 commit(&issuer, &delegated.record, "http", &prepared)
@@ -2049,8 +2420,10 @@ pub(super) mod tests {
 
         fixture.freeze_clock(at + RATE_WINDOW_MS);
         let mut pending_request = request(15, at + RATE_WINDOW_MS, "revocation-first");
-        pending_request.target.incarnation = 4;
-        let pending_id = pending_request.request_id.clone();
+        if let PreparedRequest::Send(ref mut send) = pending_request {
+            send.target.incarnation = 4;
+        }
+        let pending_id = pending_request.request_id().to_owned();
         let pending = prepare(&issuer, &delegated.record, "http", pending_request).unwrap();
         assert_eq!(
             commit(&issuer, &delegated.record, "http", &pending)
@@ -2119,7 +2492,7 @@ pub(super) mod tests {
             let at = at + (case as i64 - 1) / COMMITS_PER_MINUTE as i64 * RATE_WINDOW_MS;
             fixture.freeze_clock(at);
             let frozen = request(case, at, "abandon");
-            let id = frozen.request_id.clone();
+            let id = frozen.request_id().to_owned();
             let prepared = prepare(&issuer, &native.record, "http", frozen).unwrap();
             let answer = commit(&issuer, &native.record, "http", &prepared).unwrap();
             assert_eq!(answer.body["outcome"], "effect_unknown");
@@ -2169,7 +2542,7 @@ pub(super) mod tests {
                 super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
             fixture.grant(&native.record.principal, target());
             let frozen = request(1, now_ms(), "ordered");
-            let id = frozen.request_id.clone();
+            let id = frozen.request_id().to_owned();
             let prepared = prepare(&issuer, &native.record, "http", frozen).unwrap();
             if revoke_first {
                 let entered = Arc::new(std::sync::Barrier::new(2));
@@ -2676,5 +3049,320 @@ pub(super) mod tests {
         .unwrap();
         assert_eq!(double.requests.lock().unwrap().len(), 5);
         assert_eq!(count(), 5);
+    }
+
+    struct FakeHumanDoor {
+        _dir: tempfile::TempDir,
+        door: HumanDoorConfig,
+        received: Arc<Mutex<Vec<Value>>>,
+        next_decide_error: Arc<Mutex<Option<&'static str>>>,
+        pending_expires_at: Arc<std::sync::atomic::AtomicI64>,
+    }
+
+    fn spawn_fake_human_door(node: &str) -> FakeHumanDoor {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.path().join("human.sock");
+        let cred = dir.path().join("human-proof");
+        std::fs::write(&cred, b"synthetic-human-proof\n").unwrap();
+        std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let listener = UnixListener::bind(&sock).unwrap();
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let next_decide_error = Arc::new(Mutex::new(None::<&'static str>));
+        let pending_expires_at = Arc::new(std::sync::atomic::AtomicI64::new(
+            crate::storage::now_epoch_secs() + 300,
+        ));
+        let rec = received.clone();
+        let err_slot = next_decide_error.clone();
+        let exp_slot = pending_expires_at.clone();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut proof = String::new();
+                if reader.read_line(&mut proof).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut body = String::new();
+                if reader.read_line(&mut body).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let val: Value = serde_json::from_str(&body).unwrap();
+                if val.get("operation").and_then(|v| v.as_str()) == Some("pending") {
+                    let exp = exp_slot.load(std::sync::atomic::Ordering::SeqCst);
+                    let reply = json!({
+                        "ok": true,
+                        "result": {
+                            "approval_id": "appr-u5-1",
+                            "binding": { "identity": { "session_id": "session-1", "generation": 1 } },
+                            "turn_id": "turn-1",
+                            "operation_digest": "a".repeat(64),
+                            "policy_revision": 1,
+                            "expires_at": exp,
+                            "options": [
+                                { "option_id": "opt-allow", "kind": "allow_once", "name": "Allow once" },
+                                { "option_id": "opt-deny", "kind": "reject_once", "name": "Deny once" }
+                            ],
+                            "raw": { "tool": "bash", "secret_arg": "should-never-reach-browser" }
+                        }
+                    });
+                    let mut out = serde_json::to_vec(&reply).unwrap();
+                    out.push(b'\n');
+                    let _ = stream.write_all(&out);
+                } else {
+                    rec.lock().unwrap().push(val);
+                    let maybe_err = err_slot.lock().unwrap().take();
+                    let reply = match maybe_err {
+                        Some(code) => json!({ "ok": false, "error": code }),
+                        None => json!({
+                            "ok": true,
+                            "result": {
+                                "receipt": { "authorization": { "state": "allowed", "policy_revision": "1" } }
+                            }
+                        }),
+                    };
+                    let mut out = serde_json::to_vec(&reply).unwrap();
+                    out.push(b'\n');
+                    let _ = stream.write_all(&out);
+                }
+            }
+        });
+
+        FakeHumanDoor {
+            _dir: dir,
+            door: HumanDoorConfig {
+                node: node.to_owned(),
+                human_socket: sock,
+                human_credential_file: cred,
+            },
+            received,
+            next_decide_error,
+            pending_expires_at,
+        }
+    }
+
+    async fn u5_issuer(
+        oidc: &Fixture,
+        dir: &tempfile::TempDir,
+        door: HumanDoorConfig,
+    ) -> Arc<Issuer> {
+        let mut cfg = super::super::tests::config(&oidc.issuer());
+        cfg.executor = Some(executor_wire::ExecutorConfig {
+            lifecycle_socket: door.human_socket.with_file_name("lifecycle.sock"),
+            node: door.node.clone(),
+            observe: true,
+            commands: vec!["decide".into()],
+            poll_ms: 5000,
+            human_socket: Some(door.human_socket.clone()),
+            human_credential_file: Some(door.human_credential_file.clone()),
+        });
+        super::super::tests::issuer_with_config(oidc, dir, false, cfg).await
+    }
+
+    fn decide_req(id: u128, at: i64, node: &str, decision: &str) -> PreparedRequest {
+        serde_json::from_value(json!({
+            "request_id": format!("{id:032x}"),
+            "requested_at": at,
+            "verb": "decide",
+            "target": {
+                "node": node,
+                "selector": { "kind": "execution", "session_id": "session-1", "generation": 1 }
+            },
+            "params": { "decision": decision }
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn u5_owner_browser_decides_through_executor_human_door() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_human_door("laptop-a");
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
+        let (owner_browser, _, _) =
+            super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+
+        assert!(issuer.commands.advertises_to(&owner_browser.record));
+
+        let at = now_ms();
+        let req_id = format!("{:032x}", 1001_u128);
+        let prepared = prepare(
+            &issuer,
+            &owner_browser.record,
+            "ws",
+            decide_req(1001, at, "laptop-a", "approve"),
+        )
+        .unwrap();
+        let serialized_prepared = serde_json::to_string(&prepared.body).unwrap();
+        assert!(!serialized_prepared.contains("appr-u5-1"));
+        assert!(!serialized_prepared.contains("opt-allow"));
+        assert!(!serialized_prepared.contains("should-never-reach-browser"));
+        assert!(!serialized_prepared.contains(&"a".repeat(64)));
+
+        // Idempotent prepare retry returns the same digest.
+        let prepared_again = prepare(
+            &issuer,
+            &owner_browser.record,
+            "ws",
+            decide_req(1001, at, "laptop-a", "approve"),
+        )
+        .unwrap();
+        assert_eq!(prepared.body["digest"], prepared_again.body["digest"]);
+
+        let committed = commit(&issuer, &owner_browser.record, "ws", &prepared).unwrap();
+        assert_eq!(committed.body["outcome"], "effect_unknown");
+
+        // Idempotent commit retry returns the same receipt_id.
+        let committed_again = commit(&issuer, &owner_browser.record, "ws", &prepared).unwrap();
+        assert_eq!(
+            committed.body["receipt_id"],
+            committed_again.body["receipt_id"]
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let state = lookup(&issuer, &owner_browser.record, "ws", &req_id).unwrap();
+                if state.body["outcome"] == "admitted" {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let calls = fake.received.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["request"]["request_id"], req_id);
+        assert_eq!(calls[0]["request"]["verb"], "approve");
+        assert_eq!(calls[0]["request"]["args"]["approval_id"], "appr-u5-1");
+        assert_eq!(calls[0]["request"]["args"]["option_id"], "opt-allow");
+        assert_eq!(calls[0]["request"]["args"]["decision"], "allow_once");
+
+        let state = issuer.authority.locked().unwrap();
+        let audited: i64 = state
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM audit WHERE action='command_decide' AND request_id=?1 AND outcome='admitted'",
+                [&req_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audited, 1);
+    }
+
+    #[tokio::test]
+    async fn u5_non_owner_classes_refused_server_side_for_decide() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_human_door("laptop-a");
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
+        let (owner_browser, native_owner, delegated) =
+            super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+
+        assert!(issuer.commands.advertises_to(&owner_browser.record));
+        assert!(!issuer.commands.advertises_to(&native_owner.record));
+        assert!(!issuer.commands.advertises_to(&delegated.record));
+
+        let at = now_ms();
+        for (label, record) in [
+            ("native", &native_owner.record),
+            ("delegated", &delegated.record),
+        ] {
+            let err = prepare(
+                &issuer,
+                record,
+                "ws",
+                decide_req(2001, at, "laptop-a", "approve"),
+            )
+            .err()
+            .expect(label);
+            assert_eq!(err, Refusal::FORBIDDEN, "{label} must be forbidden");
+        }
+        assert!(fake.received.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn u5_point_of_effect_recheck_refuses_expired_and_already_decided() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_human_door("laptop-a");
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
+        let (owner_browser, _, _) =
+            super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+
+        let probe = executor_wire::human_pending(&fake.door, "session-1", 1);
+        assert!(probe.is_ok(), "human_pending probe failed: {probe:?}");
+        let at = now_ms();
+
+        // 1. Point-of-effect refusal: already_consumed -> already_decided.
+        *fake.next_decide_error.lock().unwrap() = Some("already_consumed");
+        let req_id_1 = format!("{:032x}", 3001_u128);
+        let p1 = prepare(
+            &issuer,
+            &owner_browser.record,
+            "ws",
+            decide_req(3001, at, "laptop-a", "deny"),
+        )
+        .unwrap();
+        commit(&issuer, &owner_browser.record, "ws", &p1).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let s = lookup(&issuer, &owner_browser.record, "ws", &req_id_1).unwrap();
+                if s.body["outcome"] == "refused" {
+                    assert_eq!(s.body["code"], "already_decided");
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // 2. Point-of-effect refusal: deadline_expired -> expired.
+        *fake.next_decide_error.lock().unwrap() = Some("deadline_expired");
+        let req_id_2 = format!("{:032x}", 3002_u128);
+        let p2 = prepare(
+            &issuer,
+            &owner_browser.record,
+            "ws",
+            decide_req(3002, at, "laptop-a", "approve"),
+        )
+        .unwrap();
+        commit(&issuer, &owner_browser.record, "ws", &p2).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let s = lookup(&issuer, &owner_browser.record, "ws", &req_id_2).unwrap();
+                if s.body["outcome"] == "refused" {
+                    assert_eq!(s.body["code"], "expired");
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // 3. Prepare-time expiry refusal when pending_expires_at is in the past.
+        fake.pending_expires_at.store(
+            crate::storage::now_epoch_secs() - 10,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let p3 = prepare(
+            &issuer,
+            &owner_browser.record,
+            "ws",
+            decide_req(3003, at, "laptop-a", "approve"),
+        )
+        .unwrap();
+        assert_eq!(p3.body["outcome"], "refused");
+        assert_eq!(p3.body["code"], "expired");
     }
 }

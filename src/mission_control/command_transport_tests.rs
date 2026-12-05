@@ -347,6 +347,8 @@ async fn executor_command_hello_requires_owner_but_does_not_wait_for_executor() 
         observe: true,
         commands: vec!["dispatch".into()],
         poll_ms: 5000,
+        human_socket: None,
+        human_credential_file: None,
     }));
     let collector = Fixture::command_fixture(issuer.clone()).await;
     for (label, bearer, cookie, allowed) in [

@@ -524,6 +524,8 @@ async fn lc3_executor_switch_off_and_observe_on_ws() {
                 observe: true,
                 commands: Vec::new(),
                 poll_ms: 5000,
+                human_socket: None,
+                human_credential_file: None,
             });
         })
         .await;

@@ -28,9 +28,28 @@ pub struct ExecutorConfig {
     pub commands: Vec<String>,
     #[serde(default = "default_executor_poll_ms")]
     pub poll_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_socket: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_credential_file: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct HumanDoorConfig {
+    pub node: String,
+    pub human_socket: PathBuf,
+    pub human_credential_file: PathBuf,
 }
 
 impl ExecutorConfig {
+    pub(crate) fn human_door(&self) -> Option<HumanDoorConfig> {
+        Some(HumanDoorConfig {
+            node: self.node.clone(),
+            human_socket: self.human_socket.clone()?,
+            human_credential_file: self.human_credential_file.clone()?,
+        })
+    }
+
     pub fn validate(&self, local_node: Option<&str>) -> Result<(), String> {
         if !self.lifecycle_socket.is_absolute() {
             return Err(format!(
@@ -54,7 +73,7 @@ impl ExecutorConfig {
         }
         let mut seen = std::collections::BTreeSet::new();
         for verb in &self.commands {
-            if !matches!(verb.as_str(), "dispatch" | "stop") {
+            if !matches!(verb.as_str(), "dispatch" | "stop" | "decide") {
                 return Err(format!(
                     "mission_control.executor.commands contains unsupported verb '{verb}'"
                 ));
@@ -70,6 +89,36 @@ impl ExecutorConfig {
                 "mission_control.executor.commands requires mission_control.executor.observe = true"
                     .to_owned(),
             );
+        }
+        match (&self.human_socket, &self.human_credential_file) {
+            (Some(socket), Some(cred)) => {
+                if !socket.is_absolute() {
+                    return Err(format!(
+                        "mission_control.executor.human_socket must be absolute: {}",
+                        socket.display()
+                    ));
+                }
+                if !cred.is_absolute() {
+                    return Err(format!(
+                        "mission_control.executor.human_credential_file must be absolute: {}",
+                        cred.display()
+                    ));
+                }
+            }
+            (None, None) => {
+                if seen.contains("decide") {
+                    return Err(
+                        "mission_control.executor.commands 'decide' requires human_socket and human_credential_file"
+                            .to_owned(),
+                    );
+                }
+            }
+            _ => {
+                return Err(
+                    "mission_control.executor.human_socket and human_credential_file must be configured together"
+                        .to_owned(),
+                );
+            }
         }
         Ok(())
     }
@@ -671,6 +720,213 @@ impl ExecutorPoller {
             },
         };
         exchange(&self.socket, &encode(&call)?)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct PendingOptionView {
+    pub option_id: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct NativePendingBindingIdentity {
+    pub session_id: String,
+    pub generation: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct NativePendingBinding {
+    pub identity: NativePendingBindingIdentity,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct NativePendingView {
+    pub approval_id: String,
+    pub binding: NativePendingBinding,
+    pub turn_id: String,
+    pub operation_digest: String,
+    pub policy_revision: u64,
+    pub expires_at: i64,
+    pub options: Vec<PendingOptionView>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum HumanDoorError {
+    Unreachable,
+    Refused(&'static str),
+    EffectUnknown,
+}
+
+fn read_human_proof(path: &std::path::Path) -> Result<Vec<u8>, HumanDoorError> {
+    let raw = std::fs::read(path).map_err(|_| HumanDoorError::Unreachable)?;
+    let trimmed = raw
+        .strip_suffix(b"\n")
+        .unwrap_or(&raw)
+        .strip_suffix(b"\r")
+        .unwrap_or(raw.strip_suffix(b"\n").unwrap_or(&raw));
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.contains(&b'\n') {
+        return Err(HumanDoorError::Unreachable);
+    }
+    Ok(trimmed.to_vec())
+}
+
+fn map_executor_error_code(code: &str) -> &'static str {
+    match code {
+        "deadline_expired" => "expired",
+        "already_consumed" => "already_decided",
+        "pending_mismatch" | "stale_turn" | "stale_generation" => "stale_approval",
+        _ => "refused",
+    }
+}
+
+fn exchange_human<B: Serialize, R: serde::de::DeserializeOwned>(
+    door: &HumanDoorConfig,
+    body: &B,
+) -> Result<R, HumanDoorError> {
+    let proof = read_human_proof(&door.human_credential_file)?;
+    let uid = crate::agent::current_uid();
+    crate::client::caller_attribution::private_socket(&door.human_socket, uid)
+        .map_err(|_| HumanDoorError::Unreachable)?;
+    let mut stream = std::os::unix::net::UnixStream::connect(&door.human_socket)
+        .map_err(|_| HumanDoorError::Unreachable)?;
+    let timeout = Duration::from_secs(2);
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|_| HumanDoorError::Unreachable)?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|_| HumanDoorError::Unreachable)?;
+    let encoded = serde_json::to_vec(body).map_err(|_| HumanDoorError::Refused("refused"))?;
+    let mut frame = Vec::with_capacity(proof.len() + encoded.len() + 2);
+    frame.extend_from_slice(&proof);
+    frame.push(b'\n');
+    frame.extend_from_slice(&encoded);
+    frame.push(b'\n');
+    stream
+        .write_all(&frame)
+        .map_err(|_| HumanDoorError::Unreachable)?;
+    stream.flush().map_err(|_| HumanDoorError::EffectUnknown)?;
+
+    let mut reader = std::io::BufReader::new(stream);
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let n = std::io::Read::read(&mut reader, &mut byte)
+            .map_err(|_| HumanDoorError::EffectUnknown)?;
+        if n == 0 || byte[0] == b'\n' {
+            break;
+        }
+        if line.len() >= MAX_REPLY_BYTES {
+            return Err(HumanDoorError::EffectUnknown);
+        }
+        line.push(byte[0]);
+    }
+    if line.is_empty() {
+        return Err(HumanDoorError::EffectUnknown);
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum HumanWireReply<T> {
+        Ok { ok: bool, result: T },
+        Err { ok: bool, error: String },
+    }
+    match serde_json::from_slice::<HumanWireReply<R>>(&line)
+        .map_err(|_| HumanDoorError::EffectUnknown)?
+    {
+        HumanWireReply::Ok { ok: true, result } => Ok(result),
+        HumanWireReply::Ok { ok: false, .. } => Err(HumanDoorError::EffectUnknown),
+        HumanWireReply::Err { ok: false, error } => {
+            Err(HumanDoorError::Refused(map_executor_error_code(&error)))
+        }
+        HumanWireReply::Err { ok: true, .. } => Err(HumanDoorError::EffectUnknown),
+    }
+}
+
+pub(crate) fn human_pending(
+    door: &HumanDoorConfig,
+    session_id: &str,
+    generation: u64,
+) -> Result<Option<NativePendingView>, HumanDoorError> {
+    #[derive(Serialize)]
+    struct Query<'a> {
+        operation: &'static str,
+        session_id: &'a str,
+        generation: u64,
+    }
+    exchange_human(
+        door,
+        &Query {
+            operation: "pending",
+            session_id,
+            generation,
+        },
+    )
+}
+
+#[derive(Serialize)]
+pub(crate) struct HumanDecideParams<'a> {
+    pub request_id: &'a str,
+    pub session_id: &'a str,
+    pub generation: u64,
+    pub turn_id: &'a str,
+    pub approval_id: &'a str,
+    pub operation_digest: &'a str,
+    pub policy_revision: &'a str,
+    pub expires_at: i64,
+    pub option_id: &'a str,
+    pub decision: &'a str,
+    pub confirmed_at: i64,
+}
+
+pub(crate) fn human_decide(
+    door: &HumanDoorConfig,
+    params: &HumanDecideParams<'_>,
+) -> Result<(), HumanDoorError> {
+    let call = serde_json::json!({
+        "request": {
+            "version": 1,
+            "request_id": params.request_id,
+            "target": {
+                "kind": "turn",
+                "session_id": params.session_id,
+                "generation": params.generation,
+                "turn_id": params.turn_id,
+            },
+            "verb": "approve",
+            "args": {
+                "approval_id": params.approval_id,
+                "operation_digest": params.operation_digest,
+                "policy_revision": params.policy_revision,
+                "expires_at": params.expires_at,
+                "option_id": params.option_id,
+                "decision": params.decision,
+            }
+        },
+        "confirmation": {
+            "approval_id": params.approval_id,
+            "operation_digest": params.operation_digest,
+            "confirmed_at": params.confirmed_at,
+        }
+    });
+    let reply: serde_json::Value = exchange_human(door, &call)?;
+    let auth_state = reply
+        .get("receipt")
+        .and_then(|r| r.get("authorization"))
+        .and_then(|a| a.get("state"))
+        .and_then(|s| s.as_str());
+    match auth_state {
+        Some("allowed") => Ok(()),
+        Some("denied") => {
+            let code = reply
+                .get("receipt")
+                .and_then(|r| r.get("authorization"))
+                .and_then(|a| a.get("code"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("refused");
+            Err(HumanDoorError::Refused(map_executor_error_code(code)))
+        }
+        _ => Err(HumanDoorError::EffectUnknown),
     }
 }
 

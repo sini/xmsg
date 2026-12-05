@@ -173,6 +173,13 @@ export interface ChannelGapRow {
 
 export type ChannelRow = ChannelMessageRow | ChannelGapRow;
 
+export interface ExecutorDecisionState {
+  state: "preparing" | "committing" | "admitted" | "refused" | "effect_unknown";
+  choice: "approve" | "deny";
+  code?: string;
+  requestId: string;
+}
+
 export class RosterStore {
   readonly subs = new Map<string, SubRecord>();
   private nextSubSeq = 1;
@@ -185,6 +192,7 @@ export class RosterStore {
   channelTruncated = false;
   private channelByKey = new Map<string, ChannelMessageRow>();
   private nextGapSeq = 0;
+  executorDecisions = new Map<string, ExecutorDecisionState>();
   selectedNode: string | null = null;
   selectedDetailSub: string | null = null;
   selectedExecutorSub: string | null = null;
@@ -249,6 +257,7 @@ export class RosterStore {
     this.executors.clear();
     this.executorRejections.clear();
     this.clearChannel();
+    this.executorDecisions.clear();
     this.selectedNode = null;
     this.selectedDetailSub = null;
     this.selectedExecutorSub = null;

@@ -33,6 +33,13 @@ pub(super) enum CommandRequest {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+pub(super) enum DecideChoice {
+    Approve,
+    Deny,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum Verb {
     Send,
     Dispatch,
@@ -170,7 +177,7 @@ impl ExecutorPrepare {
             ) if bounded_id(session_id) && *generation != 0 => (session_id.clone(), *generation),
             _ => return None,
         };
-        Some(PreparedRequest {
+        let inner = SendPreparedRequest {
             target: Target {
                 node: self.target.node.clone(),
                 endpoint: String::new(),
@@ -187,31 +194,239 @@ impl ExecutorPrepare {
             },
             request_id: self.request_id,
             requested_at: self.requested_at,
-            verb: self.verb,
             executor: Some(Box::new(ExecutorRequest {
                 target: self.target,
                 params: self.params,
                 template: None,
             })),
+        };
+        Some(match self.verb {
+            Verb::Dispatch => PreparedRequest::Dispatch(inner),
+            Verb::Stop => PreparedRequest::Stop(inner),
+            Verb::Send => return None,
         })
     }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "verb", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum PreparedRequest {
+    Send(SendPreparedRequest),
+    Dispatch(SendPreparedRequest),
+    Stop(SendPreparedRequest),
+    Decide(DecidePreparedRequest),
+}
+
+impl PreparedRequest {
+    pub(super) fn canonical_bytes(&self) -> Vec<u8> {
+        StoredCommandRequest::from_prepared_unfrozen(self).canonical_bytes()
+    }
+    pub(super) fn client_digest(&self) -> String {
+        let ex = match self {
+            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) => s.executor.as_ref(),
+            Self::Decide(_) => None,
+        };
+        if ex.is_none_or(|executor| executor.template.is_none()) {
+            return self.digest();
+        }
+        let mut unbound = self.clone();
+        match &mut unbound {
+            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) => {
+                s.executor.as_mut().unwrap().template = None;
+            }
+            Self::Decide(_) => {}
+        }
+        unbound.digest()
+    }
+    pub(super) fn digest(&self) -> String {
+        format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(self.canonical_bytes()))
+        )
+    }
+
+    pub(super) fn request_id(&self) -> &str {
+        match self {
+            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) => &r.request_id,
+            Self::Decide(r) => &r.request_id,
+        }
+    }
+
+    pub(super) fn requested_at(&self) -> u64 {
+        match self {
+            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) => r.requested_at,
+            Self::Decide(r) => r.requested_at,
+        }
+    }
+    pub(super) fn node(&self) -> &str {
+        match self {
+            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) => &r.target.node,
+            Self::Decide(r) => &r.target.node,
+        }
+    }
+    pub(super) fn endpoint(&self) -> Option<&str> {
+        match self {
+            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) => Some(&r.target.endpoint),
+            Self::Decide(_) => None,
+        }
+    }
+    pub(super) fn verb_str(&self) -> &'static str {
+        match self {
+            Self::Send(_) => "send",
+            Self::Dispatch(_) => "dispatch",
+            Self::Stop(_) => "stop",
+            Self::Decide(_) => "decide",
+        }
+    }
+    pub(super) fn valid(&self) -> bool {
+        match self {
+            Self::Send(r) => {
+                r.executor.is_none()
+                    && valid_request_id(&r.request_id)
+                    && authority::valid_endpoint(&r.target.node, &r.target.endpoint)
+                    && valid_request_id(&r.target.state_epoch)
+                    && r.target.selector.generation != 0
+                    && !r.target.selector.session_id.is_empty()
+                    && r.target.selector.session_id.len() <= 128
+                    && !r.target.selector.session_id.chars().any(char::is_control)
+                    && !r.params.text.is_empty()
+                    && r.params.text.len() <= MAX_EXECUTOR_TEXT_BYTES
+            }
+            Self::Dispatch(r) | Self::Stop(r) => {
+                valid_request_id(&r.request_id)
+                    && authority::valid_endpoint(&r.target.node, &r.target.endpoint)
+                    && valid_request_id(&r.target.state_epoch)
+                    && !r.target.selector.session_id.is_empty()
+                    && r.target.selector.session_id.len() <= 128
+                    && !r.target.selector.session_id.chars().any(char::is_control)
+            }
+            Self::Decide(r) => {
+                valid_request_id(&r.request_id)
+                    && authority::valid_node(&r.target.node)
+                    && valid_selector(&r.target.selector)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct PreparedRequest {
+pub(super) struct SendPreparedRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<Box<ExecutorRequest>>,
     pub params: Params,
     pub request_id: String,
     pub requested_at: u64,
     pub target: Target,
-    pub verb: Verb,
 }
 
-impl PreparedRequest {
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DecideParams {
+    pub decision: DecideChoice,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DecideTarget {
+    pub node: String,
+    pub selector: Selector,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DecidePreparedRequest {
+    pub params: DecideParams,
+    pub request_id: String,
+    pub requested_at: u64,
+    pub target: DecideTarget,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FrozenApproval {
+    pub approval_id: String,
+    pub expires_at: i64,
+    pub generation: u64,
+    pub operation_digest: String,
+    pub option_id: String,
+    pub policy_revision: String,
+    pub session_id: String,
+    pub turn_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FrozenDecide {
+    pub approval: FrozenApproval,
+    pub request: DecidePreparedRequest,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "verb", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum StoredCommandRequest {
+    Send(SendPreparedRequest),
+    Dispatch(SendPreparedRequest),
+    Stop(SendPreparedRequest),
+    Decide(FrozenDecide),
+}
+
+impl StoredCommandRequest {
+    fn from_prepared_unfrozen(p: &PreparedRequest) -> Self {
+        match p {
+            PreparedRequest::Send(s) => Self::Send(s.clone()),
+            PreparedRequest::Dispatch(s) => Self::Dispatch(s.clone()),
+            PreparedRequest::Stop(s) => Self::Stop(s.clone()),
+            PreparedRequest::Decide(d) => Self::Decide(FrozenDecide {
+                approval: FrozenApproval {
+                    approval_id: String::new(),
+                    expires_at: 0,
+                    generation: 0,
+                    operation_digest: String::new(),
+                    option_id: String::new(),
+                    policy_revision: String::new(),
+                    session_id: String::new(),
+                    turn_id: String::new(),
+                },
+                request: d.clone(),
+            }),
+        }
+    }
+
     pub(super) fn canonical_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("command request contains only strings and safe integers")
+        #[derive(Serialize)]
+        struct CanonicalSend<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            executor: &'a Option<Box<ExecutorRequest>>,
+            params: &'a Params,
+            request_id: &'a str,
+            requested_at: u64,
+            target: &'a Target,
+            verb: &'static str,
+        }
+        #[derive(Serialize)]
+        struct CanonicalDecide<'a> {
+            approval: &'a FrozenApproval,
+            request: &'a DecidePreparedRequest,
+            verb: &'static str,
+        }
+        match self {
+            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) => serde_json::to_vec(&CanonicalSend {
+                executor: &s.executor,
+                params: &s.params,
+                request_id: &s.request_id,
+                requested_at: s.requested_at,
+                target: &s.target,
+                verb: self.verb_str(),
+            })
+            .expect("canonical send request contains only safe JSON"),
+            Self::Decide(f) => serde_json::to_vec(&CanonicalDecide {
+                approval: &f.approval,
+                request: &f.request,
+                verb: "decide",
+            })
+            .expect("stored decide request contains only safe JSON"),
+        }
     }
 
     pub(super) fn digest(&self) -> String {
@@ -222,36 +437,80 @@ impl PreparedRequest {
     }
 
     pub(super) fn client_digest(&self) -> String {
-        if self
-            .executor
-            .as_ref()
-            .is_none_or(|executor| executor.template.is_none())
-        {
+        let ex = match self {
+            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) => s.executor.as_ref(),
+            Self::Decide(_) => None,
+        };
+        if ex.is_none_or(|executor| executor.template.is_none()) {
             return self.digest();
         }
         let mut unbound = self.clone();
-        unbound.executor.as_mut().unwrap().template = None;
+        match &mut unbound {
+            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) => {
+                s.executor.as_mut().unwrap().template = None;
+            }
+            Self::Decide(_) => {}
+        }
         unbound.digest()
     }
 
-    fn valid(&self) -> bool {
-        self.verb == Verb::Send
-            && self.executor.is_none()
-            && valid_request_id(&self.request_id)
-            && authority::valid_endpoint(&self.target.node, &self.target.endpoint)
-            && valid_request_id(&self.target.state_epoch)
-            && self.target.selector.generation != 0
-            && !self.target.selector.session_id.is_empty()
-            && self.target.selector.session_id.len() <= 128
-            && !self
-                .target
-                .selector
-                .session_id
-                .chars()
-                .any(char::is_control)
-            && !self.params.text.is_empty()
-            && self.params.text.len() <= MAX_EXECUTOR_TEXT_BYTES
+    pub(super) fn request_id(&self) -> &str {
+        match self {
+            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) => &r.request_id,
+            Self::Decide(f) => &f.request.request_id,
+        }
     }
+
+    pub(super) fn requested_at(&self) -> u64 {
+        match self {
+            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) => r.requested_at,
+            Self::Decide(f) => f.request.requested_at,
+        }
+    }
+
+    pub(super) fn node(&self) -> &str {
+        match self {
+            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) => &r.target.node,
+            Self::Decide(f) => &f.request.target.node,
+        }
+    }
+
+    pub(super) fn endpoint(&self) -> Option<&str> {
+        match self {
+            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) => Some(&r.target.endpoint),
+            Self::Decide(_) => None,
+        }
+    }
+
+    pub(super) fn verb_str(&self) -> &'static str {
+        match self {
+            Self::Send(_) => "send",
+            Self::Dispatch(_) => "dispatch",
+            Self::Stop(_) => "stop",
+            Self::Decide(_) => "decide",
+        }
+    }
+
+    pub(super) fn is_executor(&self) -> bool {
+        matches!(self, Self::Dispatch(_) | Self::Stop(_))
+    }
+
+    pub(super) fn executor_id(&self) -> Option<&str> {
+        match self {
+            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) => s.executor.as_ref().map(|ex| match &ex.target.selector {
+                ExecutorSelector::Team { team_id } => team_id.as_str(),
+                ExecutorSelector::Execution { session_id, .. } => session_id.as_str(),
+            }),
+            Self::Decide(_) => None,
+        }
+    }
+}
+
+fn valid_selector(selector: &Selector) -> bool {
+    selector.generation != 0
+        && !selector.session_id.is_empty()
+        && selector.session_id.len() <= 128
+        && !selector.session_id.chars().any(char::is_control)
 }
 
 pub(super) fn valid_request_id(value: &str) -> bool {
@@ -361,13 +620,13 @@ mod tests {
         decode(bytes, 16, 4096, Carrier::WebSocket)
     }
 
-    fn prep(bytes: &[u8]) -> PreparedRequest {
+    fn prep(bytes: &[u8]) -> SendPreparedRequest {
         let CommandRequest::Prepare {
             id: Some(6),
-            request,
+            request: PreparedRequest::Send(request),
         } = parse(bytes).unwrap()
         else {
-            panic!("expected correlated prepare")
+            panic!("expected correlated send prepare")
         };
         request
     }
@@ -395,9 +654,11 @@ mod tests {
             let raw = PREPARE.replace("\"generation\":7", &format!("\"generation\":{generation}"));
             let request = prep(raw.as_bytes());
             assert_eq!(request.target.selector.generation, generation);
-            assert!(String::from_utf8(request.canonical_bytes())
-                .unwrap()
-                .contains(&format!("\"generation\":{generation}")));
+            assert!(String::from_utf8(
+                StoredCommandRequest::Send(request.clone()).canonical_bytes()
+            )
+            .unwrap()
+            .contains(&format!("\"generation\":{generation}")));
         }
     }
 
@@ -423,8 +684,10 @@ mod tests {
         let at_limit = "é".repeat(MAX_EXECUTOR_TEXT_BYTES / 2);
         let raw = PREPARE.replace("Check the task status.", &at_limit);
         let raised_limit = MAX_EXECUTOR_TEXT_BYTES + 1;
-        let CommandRequest::Prepare { request, .. } =
-            decode(raw.as_bytes(), 16, raised_limit, Carrier::WebSocket).unwrap()
+        let CommandRequest::Prepare {
+            request: PreparedRequest::Send(request),
+            ..
+        } = decode(raw.as_bytes(), 16, raised_limit, Carrier::WebSocket).unwrap()
         else {
             panic!("expected prepare at the executor text limit");
         };
@@ -528,20 +791,25 @@ mod tests {
     fn oq13_digest_matches_frozen_selector_and_http_prepare() {
         let ws = prep(PREPARE.as_bytes());
         let http = PREPARE.replace("\"id\":6,", "");
-        let CommandRequest::Prepare { id: None, request } =
-            decode(http.as_bytes(), 16, 4096, Carrier::Http).unwrap()
+        let CommandRequest::Prepare {
+            id: None,
+            request: PreparedRequest::Send(request),
+        } = decode(http.as_bytes(), 16, 4096, Carrier::Http).unwrap()
         else {
             panic!("expected uncorrelated prepare")
         };
         assert_eq!(ws, request);
         let expected = "sha256:b7143a78da92c0e677f539819c4faf4342bd612b0448e18b5d3c5ebe1585e5a5";
         assert_eq!(
-            request.digest(),
+            PreparedRequest::Send(request.clone()).digest(),
             expected,
             "canonical digest lost its selector"
         );
         let rebound = PREPARE.replace("\"generation\":7", "\"generation\":8");
-        assert_ne!(prep(rebound.as_bytes()).digest(), expected);
+        assert_ne!(
+            PreparedRequest::Send(prep(rebound.as_bytes())).digest(),
+            expected
+        );
         assert_eq!(
             decode(PREPARE.as_bytes(), 16, 4096, Carrier::Http)
                 .unwrap_err()
@@ -573,8 +841,14 @@ mod tests {
                 vectors[output]["digest"],
                 "canonical digest lost its selector"
             );
+            let selector = match &request {
+                PreparedRequest::Send(s)
+                | PreparedRequest::Dispatch(s)
+                | PreparedRequest::Stop(s) => &s.target.selector,
+                PreparedRequest::Decide(d) => &d.target.selector,
+            };
             assert_eq!(
-                serde_json::to_value(&request.target.selector).unwrap(),
+                serde_json::to_value(selector).unwrap(),
                 vectors[output]["presentation"]["selector"]
             );
         }
