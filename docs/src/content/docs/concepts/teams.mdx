@@ -122,6 +122,9 @@ human-only:
 "approval": { "approvers": [ { "kind": "human" } ], "notify": [] }
 ```
 
+Mission Control decisions use the same human credential and record the
+signed-in principal as [carrier provenance](/reference/executor-contracts/#who-decided).
+
 Within one UID, human-only is a contract with well-behaved agents, not a
 boundary against them. The human credential is a file every process of that
 UID can read; the UID is the boundary. What the policy guarantees is that no

@@ -127,6 +127,13 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-11-20',
 		note: 'Human-only mechanism; caller and adapter qualification remain empty/default-deny.',
 	},
+	'teams.human-carrier': {
+		id: 'teams.human-carrier',
+		title: 'Mission Control provenance for executor human decisions',
+		owner: 'sini',
+		evidence: [{ path: 'extensions/executor/src/approval.rs', anchor: 'pub enum HumanCarrier' }],
+		plannedSince: '2026-12-04',
+	},
 	'fleet-observer.activity-export': {
 		id: 'fleet-observer.activity-export',
 		title: 'Optional hook-derived session activity and observe export v2',
