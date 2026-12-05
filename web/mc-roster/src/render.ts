@@ -210,7 +210,7 @@ export class RosterRenderer {
 
   private displayActivity(ep: EndpointEntry): { glyph: string; label: string } {
     if (!this.viewer) return activityGlyph(ep.activity, ep.descriptor.kind);
-    if (ep.descriptor.state === "released" || ep.descriptor.state === "closed") {
+    if (ep.descriptor.state === "released") {
       return { glyph: "·", label: "ended" };
     }
     if (ep.activity?.block === "permission") return { glyph: "▲", label: "needs approval" };
