@@ -15,6 +15,7 @@ use xmsg::storage;
 
 mod doctor;
 mod operator;
+mod owner_notifier;
 mod service_exec;
 mod watch;
 

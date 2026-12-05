@@ -17,6 +17,8 @@ pub struct ServiceArgs {
 enum ServiceCommand {
     /// Reply to each request with a configured command's stdout
     Exec(ExecArgs),
+    /// Forward locally filtered owner alerts to an explicitly configured Matrix room
+    Notify(crate::owner_notifier::Args),
 }
 
 #[derive(Args, Debug)]
@@ -133,7 +135,7 @@ async fn flush(service: &mut RegisteredService, pending: &mut Pending) -> Result
     service.ack(&pending.message_id).await
 }
 
-fn retryable(error: &ClientError) -> bool {
+pub(crate) fn retryable(error: &ClientError) -> bool {
     match error {
         ClientError::Configuration | ClientError::Peer => false,
         ClientError::Refused { code } => matches!(
@@ -153,7 +155,7 @@ fn retryable(error: &ClientError) -> bool {
     }
 }
 
-async fn reconnect(
+pub(crate) async fn reconnect(
     options: &ClientOptions,
     shutdown: &mut (impl Future<Output = ()> + Unpin),
 ) -> Result<Option<RegisteredService>, ClientError> {
@@ -174,7 +176,10 @@ async fn reconnect(
 }
 
 pub async fn run(args: ServiceArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let ServiceCommand::Exec(args) = args.command;
+    let args = match args.command {
+        ServiceCommand::Exec(args) => args,
+        ServiceCommand::Notify(args) => return crate::owner_notifier::run(args).await,
+    };
     let register_socket = match &args.register_sock {
         Some(socket) => socket.clone(),
         None => xmsg::agent::default_register_sock_path()?,
