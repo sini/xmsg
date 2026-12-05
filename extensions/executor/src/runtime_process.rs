@@ -1447,7 +1447,7 @@ impl Session {
         }
         let request: SupervisorRequest = crate::supervisor::read_frame_until(&stream, deadline)?;
         let identity = match &request {
-            SupervisorRequest::Attach { identity }
+            SupervisorRequest::Attach { identity, .. }
             | SupervisorRequest::Stop { identity }
             | SupervisorRequest::ReadEvents { identity, .. }
             | SupervisorRequest::SubmitNative { identity, .. }
@@ -1524,7 +1524,18 @@ impl Session {
                 crate::supervisor::frame_until(&mut stream, &hello, deadline)?;
                 return Ok(false);
             }
-            SupervisorRequest::Attach { .. } => {}
+            SupervisorRequest::Attach { bus, .. } => {
+                if let Some(new_bus) = bus {
+                    if new_bus.validate().is_ok() {
+                        if let Some(content) = &mut self.content {
+                            content.config = new_bus.clone();
+                            if let Some(service) = &content.service {
+                                service.update_bus(new_bus);
+                            }
+                        }
+                    }
+                }
+            }
         }
         let mut hello = self.hello(deadline)?;
         if stop {

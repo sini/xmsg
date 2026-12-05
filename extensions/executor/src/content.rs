@@ -32,7 +32,7 @@ const MAX_WORKERS: usize = 4;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 const PROTOCOL: &str = "2025-06-18";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BusConfig {
     pub node: String,
@@ -99,12 +99,18 @@ struct Registration {
 
 pub(crate) struct ContentServiceHandle {
     stop: Arc<AtomicBool>,
+    config: watch::Sender<BusConfig>,
     registration: watch::Receiver<Option<Registration>>,
     refusal: watch::Receiver<Option<crate::protocol::RegistrationReport>>,
     done: mpsc::Receiver<()>,
     thread: Option<thread::JoinHandle<()>>,
 }
 impl ContentServiceHandle {
+    pub(crate) fn update_bus(&self, new_config: BusConfig) {
+        if new_config.validate().is_ok() && *self.config.borrow() != new_config {
+            let _ = self.config.send(new_config);
+        }
+    }
     pub(crate) fn registered_address(&self) -> Option<String> {
         if self.registration.has_changed().is_err() {
             return None;
@@ -178,6 +184,7 @@ pub(crate) fn start_content_service<S: ContentStore + Send + 'static>(
     listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let running = stop.clone();
+    let (config_tx, config_rx) = watch::channel(config);
     let (registration_tx, registration) = watch::channel(None);
     let (refusal_tx, refusal) = watch::channel(None);
     let (done_tx, done) = mpsc::sync_channel(1);
@@ -189,7 +196,7 @@ pub(crate) fn start_content_service<S: ContentStore + Send + 'static>(
                 .build();
             if let Ok(runtime) = runtime {
                 let _ = runtime.block_on(run_content_service(
-                    config,
+                    config_rx,
                     binding,
                     store,
                     listener,
@@ -202,6 +209,7 @@ pub(crate) fn start_content_service<S: ContentStore + Send + 'static>(
         })?;
     Ok(ContentServiceHandle {
         stop,
+        config: config_tx,
         registration,
         refusal,
         done,
@@ -210,7 +218,7 @@ pub(crate) fn start_content_service<S: ContentStore + Send + 'static>(
 }
 
 async fn run_content_service<S: ContentStore + Send + 'static>(
-    config: BusConfig,
+    mut config_rx: watch::Receiver<BusConfig>,
     binding: ProxyBinding,
     store: S,
     listener: StdListener,
@@ -219,10 +227,11 @@ async fn run_content_service<S: ContentStore + Send + 'static>(
     refusal: watch::Sender<Option<crate::protocol::RegistrationReport>>,
 ) -> Result<(), ContentError> {
     let store = SharedContentStore::new(store);
-    let options = config.client_options()?;
     let listener = UnixListener::from_std(listener)?;
     while !stop.load(Ordering::Acquire) {
-        let attempt = ContentProxy::register(options.clone(), binding.clone()).await;
+        let current_config = config_rx.borrow_and_update().clone();
+        let options = current_config.client_options()?;
+        let attempt = ContentProxy::register(options, binding.clone()).await;
         refusal.send_replace(attempt.as_ref().err().map(registration_report));
         if let Ok(proxy) = attempt {
             let (notices, notice_rx) = mpsc::sync_channel(crate::approval::MAX_NOTIFY);
@@ -231,13 +240,22 @@ async fn run_content_service<S: ContentStore + Send + 'static>(
                 notices,
             }));
             serve_registration(
-                &config, &binding, &store, &listener, &stop, proxy, notice_rx,
+                &mut config_rx,
+                &binding,
+                &store,
+                &listener,
+                &stop,
+                proxy,
+                notice_rx,
             )
             .await;
             registration.send_replace(None);
         }
-        if !stop.load(Ordering::Acquire) {
-            tokio::time::sleep(REGISTRATION_RETRY).await;
+        if !stop.load(Ordering::Acquire) && !config_rx.has_changed().unwrap_or(false) {
+            tokio::select! {
+                _ = tokio::time::sleep(REGISTRATION_RETRY) => {}
+                _ = config_rx.changed() => {}
+            }
         }
     }
     Ok(())
@@ -274,7 +292,7 @@ fn registration_report(
 }
 
 async fn serve_registration<S: ContentStore + Send + 'static>(
-    config: &BusConfig,
+    config_rx: &mut watch::Receiver<BusConfig>,
     binding: &ProxyBinding,
     store: &SharedContentStore<S>,
     listener: &UnixListener,
@@ -287,7 +305,7 @@ async fn serve_registration<S: ContentStore + Send + 'static>(
     };
     let mut input_task = None;
     let retained_proxy;
-    if config.auto_input {
+    if config_rx.borrow().auto_input {
         let input_stop = stop.clone();
         let mut input_store = store.clone();
         input_task = Some(tokio::spawn(async move {
@@ -306,7 +324,10 @@ async fn serve_registration<S: ContentStore + Send + 'static>(
     }
     let mut workers = Vec::<tokio::task::JoinHandle<()>>::new();
     while !stop.load(Ordering::Acquire) {
-        if bus.health().is_err() || input_task.as_ref().is_some_and(|task| task.is_finished()) {
+        if config_rx.has_changed().unwrap_or(false)
+            || bus.health().is_err()
+            || input_task.as_ref().is_some_and(|task| task.is_finished())
+        {
             break;
         }
         workers.retain(|worker| !worker.is_finished());
@@ -354,7 +375,7 @@ async fn serve_registration<S: ContentStore + Send + 'static>(
     drop(retained_proxy);
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "tool",
     content = "arguments",
@@ -366,7 +387,7 @@ enum ContentCall {
     Send(SendArgs),
     Reply(ReplyArgs),
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListArgs {
     name: Option<String>,
@@ -380,14 +401,14 @@ struct ListArgs {
 fn default_limit() -> u16 {
     50
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SendArgs {
     to: String,
     text: String,
     request_id: String,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReplyArgs {
     message_id: String,

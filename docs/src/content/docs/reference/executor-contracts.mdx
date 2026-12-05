@@ -301,7 +301,10 @@ relaunches one:
   reconnect too where the runtime supports it. Re-adoption keeps the session's
   id, generation and recorded state: a working, background or awaiting approval
   session reads the same after the restart, and a parked approval stays pending
-  until it is decided or expires.
+  until it is decided or expires. When `serve` restarts with updated bus socket
+  paths (or observes a registration transport failure), it pushes the current
+  `bus` socket paths to the running runtime over its control channel so it
+  re-registers under the same generation without a manifest change.
 - A supervisor that does not answer is asked again, twice, with one and then two
   seconds between, so one that is only stalled is re-adopted. A supervisor that
   answers from a pid other than the recorded one is not re-adopted, and nothing

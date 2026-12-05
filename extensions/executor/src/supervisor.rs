@@ -515,6 +515,8 @@ pub(crate) struct SupervisorEvent {
 pub(crate) enum SupervisorRequest {
     Attach {
         identity: ExecutionIdentity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bus: Option<crate::content::BusConfig>,
     },
     Stop {
         identity: ExecutionIdentity,
@@ -703,6 +705,15 @@ fn call(
     expected: &ExecutionIdentity,
     stop: bool,
 ) -> Result<SupervisorHello, SupervisorError> {
+    call_with_bus(socket, expected, stop, None)
+}
+
+fn call_with_bus(
+    socket: &Path,
+    expected: &ExecutionIdentity,
+    stop: bool,
+    bus: Option<&crate::content::BusConfig>,
+) -> Result<SupervisorHello, SupervisorError> {
     let meta = fs::symlink_metadata(socket)?;
     if !meta.file_type().is_socket()
         || meta.uid() != xmsg::client::current_uid()
@@ -723,6 +734,7 @@ fn call(
     } else {
         SupervisorRequest::Attach {
             identity: expected.clone(),
+            bus: bus.cloned(),
         }
     };
     frame_until(&mut stream, &request, expires)?;
@@ -1280,6 +1292,15 @@ pub(crate) fn reconcile_on_start(
     service: &ControlService,
     now: i64,
 ) -> Result<Vec<ExecutionObservation>, SupervisorError> {
+    reconcile_on_start_with_bus(root, service, now, None)
+}
+
+pub(crate) fn reconcile_on_start_with_bus(
+    root: &Path,
+    service: &ControlService,
+    now: i64,
+    bus: Option<&crate::content::BusConfig>,
+) -> Result<Vec<ExecutionObservation>, SupervisorError> {
     let pending: Vec<(String, i64)> = {
         let journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
         let mut query = journal
@@ -1296,7 +1317,7 @@ pub(crate) fn reconcile_on_start(
         .into_iter()
         .map(|(session, generation)| {
             let generation = u64::try_from(generation).map_err(|_| ErrorCode::Storage)?;
-            reconcile_after_restart(root, service, &session, generation, now)
+            reconcile_after_restart(root, service, &session, generation, now, bus)
         })
         .collect()
 }
@@ -1307,6 +1328,7 @@ fn reconcile_after_restart(
     session: &str,
     generation: u64,
     now: i64,
+    bus: Option<&crate::content::BusConfig>,
 ) -> Result<ExecutionObservation, SupervisorError> {
     let old = service
         .journal
@@ -1318,7 +1340,8 @@ fn reconcile_after_restart(
         // Spawn intent is committed before any spawn, so this launch never started a process.
         return record_unknown(service, old, "launch interrupted before spawn", now);
     }
-    let (mut observed, mut why) = reconcile_why(root, service, session, generation, now)?;
+    let (mut observed, mut why) =
+        reconcile_why_with_bus(root, service, session, generation, now, bus)?;
     // A supervisor that is only stalled (a long iteration, a freeze, swap) gets more chances to
     // answer before anything lethal happens to it.
     for backoff in [1, 2] {
@@ -1330,7 +1353,7 @@ fn reconcile_after_restart(
             break;
         }
         std::thread::sleep(Duration::from_secs(backoff));
-        (observed, why) = reconcile_why(root, service, session, generation, now)?;
+        (observed, why) = reconcile_why_with_bus(root, service, session, generation, now, bus)?;
     }
     let Some(why) = why else {
         return Ok(observed);
@@ -1626,6 +1649,17 @@ fn reconcile_why(
     generation: u64,
     now: i64,
 ) -> Result<(ExecutionObservation, Option<Unanswered>), SupervisorError> {
+    reconcile_why_with_bus(root, service, session, generation, now, None)
+}
+
+fn reconcile_why_with_bus(
+    root: &Path,
+    service: &ControlService,
+    session: &str,
+    generation: u64,
+    now: i64,
+    bus: Option<&crate::content::BusConfig>,
+) -> Result<(ExecutionObservation, Option<Unanswered>), SupervisorError> {
     let old = service
         .journal
         .lock()
@@ -1648,7 +1682,7 @@ fn reconcile_why(
         let _ = call(&socket, &old.identity, true);
         Unanswered::AdministrativeStop
     } else {
-        match call(&socket, &old.identity, false) {
+        match call_with_bus(&socket, &old.identity, false, bus) {
             // Adopt only the supervisor launched for this execution, never another answering
             // for its identity.
             Ok(hello)
@@ -1695,6 +1729,52 @@ fn reconcile_why(
         },
         Some(why),
     ))
+}
+
+pub(crate) fn refresh_bus_on_transport_failure(
+    root: &Path,
+    service: &ControlService,
+    bus: Option<&crate::content::BusConfig>,
+) {
+    use std::sync::{Mutex, OnceLock};
+    static LAST_CHECK: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
+    let Some(bus) = bus else { return };
+    {
+        let mut last = LAST_CHECK.get_or_init(|| Mutex::new(None)).lock().unwrap();
+        let now = std::time::Instant::now();
+        if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2)) {
+            return;
+        }
+        *last = Some(now);
+    }
+    let candidates: Vec<(String, i64, String)> = {
+        let Ok(journal) = service.journal.lock() else {
+            return;
+        };
+        let Ok(mut stmt) = journal.db.prepare(
+            "SELECT e.session_id, e.generation, e.identity
+             FROM executions e
+             JOIN bus_registration_failures f
+               ON f.session_id = e.session_id AND f.generation = e.generation
+             WHERE e.state = 'running' AND json_extract(f.report, '$.state') = 'unavailable'",
+        ) else {
+            return;
+        };
+        let Ok(rows) = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) else {
+            return;
+        };
+        rows.filter_map(Result::ok).collect()
+    };
+    for (session, gen_i64, raw_id) in candidates {
+        let Ok(generation) = u64::try_from(gen_i64) else {
+            continue;
+        };
+        let Ok(identity) = serde_json::from_str::<ExecutionIdentity>(&raw_id) else {
+            continue;
+        };
+        let socket = supervisor_socket(root, &session, generation);
+        let _ = call_with_bus(&socket, &identity, false, Some(bus));
+    }
 }
 
 fn stop_owned_at(
@@ -2134,7 +2214,7 @@ fn run_fixture_supervisor_until(
         };
         hello.running = backend_live(&mut backend, output_fd)?;
         let expected = match &request {
-            SupervisorRequest::Attach { identity }
+            SupervisorRequest::Attach { identity, .. }
             | SupervisorRequest::Stop { identity }
             | SupervisorRequest::ReadEvents { identity, .. }
             | SupervisorRequest::SubmitNative { identity, .. }

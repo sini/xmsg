@@ -549,8 +549,13 @@ enum AcpScenario {
     UnrecordedRefusal,
     Readiness,
     ReadinessPrefix,
+    ReadinessNewSocketDir,
     RegistrationRefused,
     ExplicitBase,
+}
+#[test]
+fn readopted_runtime_picks_up_new_bus_socket_dir_without_new_generation() {
+    real_acp_fixture(AcpScenario::ReadinessNewSocketDir);
 }
 #[test]
 fn a_teammate_trusted_by_a_daemon_prefix_entry_becomes_ready() {
@@ -718,7 +723,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
     let unrecorded_refusal = matches!(scenario, AcpScenario::UnrecordedRefusal);
     let readiness = matches!(
         scenario,
-        AcpScenario::Readiness | AcpScenario::ReadinessPrefix
+        AcpScenario::Readiness | AcpScenario::ReadinessPrefix | AcpScenario::ReadinessNewSocketDir
     );
     let prefix_trust = matches!(scenario, AcpScenario::ReadinessPrefix);
     let registration_refused = matches!(scenario, AcpScenario::RegistrationRefused);
@@ -728,6 +733,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
         AcpScenario::Stop
             | AcpScenario::Readiness
             | AcpScenario::ReadinessPrefix
+            | AcpScenario::ReadinessNewSocketDir
             | AcpScenario::RegistrationRefused
             | AcpScenario::ExplicitBase
     );
@@ -1845,11 +1851,35 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             std::thread::sleep(Duration::from_millis(20));
         }
 
-        *daemon = start_readiness_daemon(root, configuration.bus.as_ref().unwrap(), trust);
+        let restart_bus = if matches!(scenario, AcpScenario::ReadinessNewSocketDir) {
+            let bus_new = root.join("bus-new");
+            fs::create_dir_all(&bus_new).unwrap();
+            fs::set_permissions(&bus_new, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut next_bus = configuration.bus.clone().unwrap();
+            next_bus.register_socket = bus_new.join("register.sock");
+            next_bus.agent_socket = bus_new.join("agent.sock");
+            *daemon = start_readiness_daemon(root, &next_bus, trust);
+            let observed = crate::supervisor::reconcile_on_start_with_bus(
+                &runtime.root,
+                &service,
+                now + 1,
+                Some(&next_bus),
+            )
+            .unwrap();
+            assert_eq!(observed.len(), 1);
+            assert_eq!(observed[0].identity.generation, 1);
+            assert_eq!(observed[0].state, ExecutionState::Running);
+            Some(next_bus)
+        } else {
+            *daemon = start_readiness_daemon(root, configuration.bus.as_ref().unwrap(), trust);
+            None
+        };
+        let _ = restart_bus;
         let deadline = std::time::Instant::now() + Duration::from_secs(12);
         loop {
             let status = session_report(&service).0;
             if status.ready {
+                assert_eq!(status.generation, 1);
                 assert_eq!(
                     status.address.as_deref(),
                     Some(format!("{name}@{}", local_node_name()).as_str())
@@ -2858,6 +2888,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             &mut attach,
             &SupervisorRequest::Attach {
                 identity: started.identity.clone(),
+                bus: None,
             },
         )
         .unwrap();

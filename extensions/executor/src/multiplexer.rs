@@ -885,7 +885,9 @@ fn control(
         return Err(ErrorCode::PeerUid.into());
     }
     let request: SupervisorRequest = crate::supervisor::read_frame_until(&stream, deadline)?;
-    let (SupervisorRequest::Attach { identity: asked }
+    let (SupervisorRequest::Attach {
+        identity: asked, ..
+    }
     | SupervisorRequest::Stop { identity: asked }
     | SupervisorRequest::ReadEvents {
         identity: asked, ..

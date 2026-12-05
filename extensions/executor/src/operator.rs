@@ -309,10 +309,11 @@ pub(crate) fn serve_until(
 ) -> Result<(), ErrorCode> {
     let (listeners, service) = start(&configuration)?;
     // Settle launches a previous serve left in flight before any new one starts.
-    crate::supervisor::reconcile_on_start(
+    crate::supervisor::reconcile_on_start_with_bus(
         &configuration.paths.runtime_root,
         &service,
         crate::runtime_process::unix_now()?,
+        configuration.bus.as_ref(),
     )
     .map_err(|_| ErrorCode::Storage)?;
     let service = Arc::new(service);
@@ -371,6 +372,11 @@ pub(crate) fn serve_pass(
     let _ = crate::resume::process_one(service, configuration, &crate::runtime_process::unix_now);
     let _ = stop_once(service, configuration);
     let _ = replace_once(service, configuration);
+    crate::supervisor::refresh_bus_on_transport_failure(
+        &configuration.paths.runtime_root,
+        service,
+        configuration.bus.as_ref(),
+    );
     settle_ended(service, launched);
 }
 
@@ -397,6 +403,11 @@ pub(crate) fn serve_pass_with_fixture(
     let _ = crate::resume::process_one(service, configuration, &crate::runtime_process::unix_now);
     let _ = stop_once(service, configuration);
     let _ = replace_once(service, configuration);
+    crate::supervisor::refresh_bus_on_transport_failure(
+        &configuration.paths.runtime_root,
+        service,
+        configuration.bus.as_ref(),
+    );
     settle_ended(service, launched);
 }
 
