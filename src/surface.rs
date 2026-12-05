@@ -2615,6 +2615,28 @@ pub async fn send_with_attachments(
     idempotency_key: Option<&str>,
     refs: &[AttachmentRef],
 ) -> Result<SendResult, AppError> {
+    send_impl(state, sender, to, text, idempotency_key, refs, false).await
+}
+
+pub(crate) async fn send_service(
+    state: &Arc<AppState>,
+    sender: &Sender,
+    to: &str,
+    text: &str,
+    idempotency_key: Option<&str>,
+) -> Result<SendResult, AppError> {
+    send_impl(state, sender, to, text, idempotency_key, &[], true).await
+}
+
+async fn send_impl(
+    state: &Arc<AppState>,
+    sender: &Sender,
+    to: &str,
+    text: &str,
+    idempotency_key: Option<&str>,
+    refs: &[AttachmentRef],
+    service_only: bool,
+) -> Result<SendResult, AppError> {
     if text.is_empty() {
         return Err(AppError::BadRequest("text must not be empty".to_string()));
     }
@@ -2624,11 +2646,24 @@ pub async fn send_with_attachments(
             limit: state.max_body,
         });
     }
-    parse_to(to)?;
+    let (target_ref, node) = parse_to(to)?;
+    if service_only {
+        crate::client::validate_service_name(target_ref).map_err(AppError::BadRequest)?;
+        if node.is_none() {
+            return Err(AppError::BadRequest(
+                "a service-only destination requires name@node".into(),
+            ));
+        }
+    }
     let from_name = sender.label(&state.node_name)?;
     let principal = sender.idempotency_principal();
     let refs = attachments::normalize_refs(refs, state.max_attachment_bytes)?;
-    let refs_digest = attachment_digest(&refs)?;
+    let refs_digest = if service_only {
+        // Strict text sends occupy a distinct idempotency domain from ordinary sends.
+        Some("service-only".to_string())
+    } else {
+        attachment_digest(&refs)?
+    };
 
     let message_id = match idempotency_key {
         None => ulid::Ulid::new().to_string(),
@@ -2704,8 +2739,17 @@ pub async fn send_with_attachments(
         );
         let key = idempotency_key.map(str::to_string);
         tokio::spawn(async move {
-            let res =
-                deliver_send(&state, &sender, &to, &text, &from_name, message_id, &refs).await;
+            let res = deliver_send(
+                &state,
+                &sender,
+                &to,
+                &text,
+                &from_name,
+                message_id,
+                &refs,
+                service_only,
+            )
+            .await;
             if let Some(key) = key {
                 let (address, outcome) = match &res {
                     Ok(r) => (r.address.as_str(), r.outcome.as_str()),
@@ -2726,6 +2770,7 @@ pub async fn send_with_attachments(
 }
 
 /// `send`'s delivery, under its reserved `message_id`.
+#[allow(clippy::too_many_arguments)]
 async fn deliver_send(
     state: &AppState,
     sender: &Sender,
@@ -2734,6 +2779,7 @@ async fn deliver_send(
     from_name: &str,
     message_id: String,
     refs: &[AttachmentRef],
+    service_only: bool,
 ) -> Result<SendResult, AppError> {
     prepare_attachment_refs(state, sender, refs).await?;
     let (target_ref, node) = parse_to(to)?;
@@ -2885,7 +2931,15 @@ async fn deliver_send(
                 id,
             } = dest
             else {
-                let target = crate::http::resolve_target_session(state, target_ref).await?;
+                let target = if service_only {
+                    crate::http::resolve_service_target(
+                        &state.agy_config.proc_root,
+                        &state.svc_store,
+                        target_ref,
+                    )?
+                } else {
+                    crate::http::resolve_target_session(state, target_ref).await?
+                };
                 {
                     let db = state.db.lock().map_err(db_err)?;
                     crate::observe_effects::autocommit_registered(&db, |db| {
@@ -2973,7 +3027,11 @@ async fn deliver_send(
                 observed.settled(&db);
             }
             let envelope = crate::fed::FedEnvelope {
-                v: crate::fed::WIRE_VERSION,
+                v: if service_only {
+                    crate::fed::SERVICE_ONLY_WIRE_VERSION
+                } else {
+                    crate::fed::WIRE_VERSION
+                },
                 id: message_id.clone(),
                 // Its node is attested by the receiver (N-2).
                 origin: sender.origin(&state.node_name),

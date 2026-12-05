@@ -448,6 +448,16 @@ impl RegisteredService {
     ) -> Result<SendResult, ClientError> {
         self.agent_client().send(to, text, key).await
     }
+    /// Sends text to an exact registered service at a qualified `name@node` address.
+    pub async fn send_service(
+        &self,
+        to: &str,
+        text: &str,
+        key: Option<&str>,
+    ) -> Result<SendResult, ClientError> {
+        self.agent_client().send_service(to, text, key).await
+    }
+
     pub async fn reply(
         &self,
         message_id: &str,
@@ -562,6 +572,22 @@ impl AgentClient {
         self.send_with_attachments(to, text, key, &[]).await
     }
 
+    /// Sends text to `name@node`, refusing instance-label fallback and unsupported peers.
+    pub async fn send_service(
+        &self,
+        to: &str,
+        text: &str,
+        key: Option<&str>,
+    ) -> Result<SendResult, ClientError> {
+        self.send_frame(AgentFrame::SendService {
+            schema_version: Some(SCHEMA_VERSION),
+            to: to.to_owned(),
+            text: text.to_owned(),
+            idempotency_key: key.map(str::to_owned),
+        })
+        .await
+    }
+
     pub async fn send_with_attachments(
         &self,
         to: &str,
@@ -569,20 +595,22 @@ impl AgentClient {
         key: Option<&str>,
         attachments: &[AttachmentRef],
     ) -> Result<SendResult, ClientError> {
-        let response = self
-            .agent(AgentFrame::Send {
-                schema_version: Some(SCHEMA_VERSION),
-                to: to.to_owned(),
-                text: text.to_owned(),
-                attachments: attachments.to_vec(),
-                idempotency_key: key.map(str::to_owned),
-                as_agent: None,
-                codex_session: None,
-                codex_thread: None,
-                codex_turn: None,
-            })
-            .await?;
-        let mut value = response;
+        self.send_frame(AgentFrame::Send {
+            schema_version: Some(SCHEMA_VERSION),
+            to: to.to_owned(),
+            text: text.to_owned(),
+            attachments: attachments.to_vec(),
+            idempotency_key: key.map(str::to_owned),
+            as_agent: None,
+            codex_session: None,
+            codex_thread: None,
+            codex_turn: None,
+        })
+        .await
+    }
+
+    async fn send_frame(&self, frame: AgentFrame) -> Result<SendResult, ClientError> {
+        let mut value = self.agent(frame).await?;
         value
             .as_object_mut()
             .ok_or(ClientError::Protocol)?

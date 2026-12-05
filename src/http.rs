@@ -1085,6 +1085,16 @@ pub(crate) async fn resolve_target(
     }
 }
 
+pub(crate) fn resolve_service_target(
+    proc_root: &Path,
+    svc_store: &crate::svc::SvcStore,
+    name: &str,
+) -> Result<ResolvedTarget, AppError> {
+    crate::svc::resolve_svc_session(proc_root, svc_store, name)?
+        .map(ResolvedTarget::Svc)
+        .ok_or_else(|| AppError::NotFound(name.to_string()))
+}
+
 pub(crate) async fn resolve_target_session(
     state: &AppState,
     ref_str: &str,

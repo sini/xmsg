@@ -20,6 +20,10 @@ Each recipient on `xmsg` has an [address](/glossary/#address). Its form is
 An address has no kind prefix (`svc:`, `claude:`, `session:`) and no PID. xmsg refuses an
 address with more than one `@` (such as `x@dest@hub`) with `bad_request`.
 
+For service-client integrations, [exact service delivery](/reference/service-client/#exact-service-delivery)
+is planned for the next release. It uses the same qualified `name@node` and requires a
+registered service at delivery time.
+
 ## Sender labels
 
 Each delivered message shows its sender in one canonical format:

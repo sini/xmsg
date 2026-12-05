@@ -93,6 +93,28 @@ the full daemon graph of 176 packages:
   authenticated identity. Callers must authorize on `origin().service`, `origin().id` and
   `origin().node`. They must call `ack` only after they record the delivery durably.
 
+### Exact service delivery
+
+Planned for the next release. Use `send_service` on `RegisteredService` or `AgentClient`
+when text must reach a service. Supply a qualified `name@node`.
+
+```rust
+let receipt = service
+    .send_service("owner@alice.laptop", "Release review requested", Some("release-review-1"))
+    .await?;
+```
+
+The destination checks for the exact registered service before delivery. If the service is
+absent, the send returns `not_found`, even if a live session has the same label. The caller's
+ordinary `send` keeps its existing [resolution rules](/concepts/addressing/#local-resolution-order).
+Reusing an idempotency key across ordinary and exact service sends returns a conflict.
+
+The service client uses the `agent.sock` action `send_service` with `to`, `text`, and optional
+`idempotency_key`. Older local daemons refuse the action. Federation carries the service-only
+mode in a send envelope with `v: 3` on `/fed/v2/messages`. Existing send and reply envelopes
+keep `v: 2`. An older destination or forwarding hub refuses the newer envelope. Strict service
+sends through a leaf mailbox are refused while that transport lacks a service-only mode.
+
 ### Nonblocking registration health (`health()`)
 
 `RegisteredService::health()` and `AgentClient::health()` both return a snapshot of the

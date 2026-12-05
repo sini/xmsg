@@ -2992,8 +2992,10 @@ impl RateLimiter {
 // Wire Protocol Envelopes
 // -----------------------------------------------------------------------------
 
-/// The node-to-node protocol version: the `v` of every envelope on `/fed/v2`.
+/// The ordinary send and reply envelope version on `/fed/v2`.
 pub const WIRE_VERSION: u32 = 2;
+// Only service-only sends use this version. A v2-only peer rejects it before delivery.
+pub(crate) const SERVICE_ONLY_WIRE_VERSION: u32 = 3;
 
 /// The hop mark (A3, X26): set by the node that forwarded an envelope, which attests the
 /// origin's node. An envelope carrying it is never forwarded again.
@@ -3948,7 +3950,8 @@ async fn fed_send_message_handler(
     Json(envelope): Json<FedEnvelope>,
 ) -> Result<Response, AppError> {
     let live_only = headers.contains_key(LIVE_ONLY_HEADER);
-    if envelope.v != WIRE_VERSION {
+    let service_only = envelope.v == SERVICE_ONLY_WIRE_VERSION;
+    if envelope.v != WIRE_VERSION && !service_only {
         return Err(AppError::BadRequest(format!(
             "unsupported protocol version {}",
             envelope.v
@@ -4035,6 +4038,9 @@ async fn fed_send_message_handler(
         Some((r, _)) => (r, None),
         None => (raw_target_ref.as_str(), None),
     };
+    if service_only {
+        crate::client::validate_service_name(target_ref).map_err(AppError::BadRequest)?;
+    }
     // The canonical name this node knows the sender by; it is what crosses the wire.
     let peers = fed_state.current_peers();
     let sender_node = peers
@@ -4236,7 +4242,16 @@ async fn fed_send_message_handler(
         None => (None, None),
     };
 
-    let target = match resolve_target_session_fed(&fed_state, target_ref).await {
+    let resolved = if service_only {
+        crate::http::resolve_service_target(
+            &fed_state.agy_config.proc_root,
+            &fed_state.svc_store,
+            target_ref,
+        )
+    } else {
+        resolve_target_session_fed(&fed_state, target_ref).await
+    };
+    let target = match resolved {
         Ok(t) => {
             if let Some(ref allowed_targets) = peer_cfg.targets {
                 if !target_matches_allowlist(&t, allowed_targets) {
@@ -6014,6 +6029,11 @@ fn queue_leaf_mailbox_message_in(
     from_name: &str,
     in_reply_to: Option<&str>,
 ) -> Result<DeliveryResponse, AppError> {
+    if envelope.v == SERVICE_ONLY_WIRE_VERSION {
+        return Err(AppError::OpDenied(
+            "service-only delivery is unavailable through a leaf mailbox".into(),
+        ));
+    }
     let current_peers = fed_state.current_peers();
     let peer_cfg = current_peers
         .get_peer_config(peer_name)

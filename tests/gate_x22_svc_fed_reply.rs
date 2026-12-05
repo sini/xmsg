@@ -62,23 +62,31 @@ async fn read_json_line(reader: &mut BufReader<OwnedReadHalf>) -> Value {
 }
 
 async fn send_via_agent_sock(agent_sock: &Path, target_ref: &str, text: &str) -> Value {
+    send_frame_via_agent_sock(agent_sock, "send", target_ref, text, None).await
+}
+
+async fn send_frame_via_agent_sock(
+    agent_sock: &Path,
+    action: &str,
+    target_ref: &str,
+    text: &str,
+    key: Option<&str>,
+) -> Value {
     let stream = UnixStream::connect(agent_sock).await.unwrap();
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
 
     let send_req = serde_json::json!({
-        "action": "send",
+        "action": action,
         "to": target_ref,
         "text": text,
+        "idempotency_key": key,
     });
     writer
         .write_all(format!("{send_req}\n").as_bytes())
         .await
         .unwrap();
-
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).await.unwrap();
-    serde_json::from_str(&resp_line).expect("valid json response from agent.sock")
+    read_json_line(&mut reader).await
 }
 
 #[allow(dead_code)]
@@ -612,4 +620,183 @@ async fn test_oracle_2_local_svc_reply_records_pushed() {
     assert_eq!(replies[0].push_outcome.as_deref(), Some("pushed"));
     assert_eq!(replies[0].replier_session_id, "guard");
     assert_eq!(replies[0].text, "Local task completed by guard");
+}
+
+async fn register_guard(node: &FullTestNode) -> (BufReader<OwnedReadHalf>, OwnedWriteHalf) {
+    let (mut reader, mut writer) = connect_svc(&node.register_sock).await;
+    writer
+        .write_all(b"{\"harness\":\"svc\",\"name\":\"guard\"}\n")
+        .await
+        .unwrap();
+    let reply = read_json_line(&mut reader).await;
+    assert_eq!(reply["address"], format!("guard@{}", node.name), "{reply}");
+    (reader, writer)
+}
+
+async fn assert_guard_delivery(
+    reader: &mut BufReader<OwnedReadHalf>,
+    writer: &mut OwnedWriteHalf,
+    send: &Value,
+) {
+    assert_eq!(send["status"], "ok", "{send}");
+    assert_eq!(send["outcome"], "queued", "{send}");
+    writer
+        .write_all(b"{\"action\":\"poll\",\"waitSecs\":0}\n")
+        .await
+        .unwrap();
+    let delivery = read_json_line(reader).await;
+    assert_eq!(delivery["action"], "deliver", "{delivery}");
+    assert_eq!(delivery["messageId"], send["message_id"], "{delivery}");
+    assert_eq!(delivery["text"], "owner alert");
+}
+
+#[tokio::test]
+async fn service_only_local_refuses_label_fallback_and_delivers_to_service() {
+    let node = create_full_test_node("receiver", "guard", Vec::new(), None, None, "guard").await;
+
+    let bad =
+        send_frame_via_agent_sock(&node.agent_sock, "send_service", "guard", "invalid", None).await;
+    assert_eq!(bad["error"], "bad_request", "{bad}");
+    let bad = send_frame_via_agent_sock(
+        &node.agent_sock,
+        "send_service",
+        "bad.name@receiver",
+        "invalid",
+        None,
+    )
+    .await;
+    assert_eq!(bad["error"], "bad_request", "{bad}");
+
+    let ordinary = send_frame_via_agent_sock(
+        &node.agent_sock,
+        "send",
+        "guard@receiver",
+        "label control",
+        Some("mode-bound"),
+    )
+    .await;
+    assert_eq!(ordinary["status"], "ok", "{ordinary}");
+    let mismatched = send_frame_via_agent_sock(
+        &node.agent_sock,
+        "send_service",
+        "guard@receiver",
+        "label control",
+        Some("mode-bound"),
+    )
+    .await;
+    assert_eq!(mismatched["error"], "conflict", "{mismatched}");
+    assert_ne!(ordinary["address"], "guard@receiver", "{ordinary}");
+    let refused = send_frame_via_agent_sock(
+        &node.agent_sock,
+        "send_service",
+        "guard@receiver",
+        "private preview",
+        None,
+    )
+    .await;
+    assert_eq!(refused["error"], "not_found", "{refused}");
+
+    let (mut reader, mut writer) = register_guard(&node).await;
+    let sent = send_frame_via_agent_sock(
+        &node.agent_sock,
+        "send_service",
+        "guard@receiver",
+        "owner alert",
+        None,
+    )
+    .await;
+    assert_eq!(sent["address"], "guard@receiver", "{sent}");
+    assert_guard_delivery(&mut reader, &mut writer, &sent).await;
+}
+
+fn service_test_peer(name: &str, address: std::net::SocketAddr, pin: String) -> PeerConfig {
+    PeerConfig {
+        observe_labels: false,
+        name: name.to_owned(),
+        address: address.to_string(),
+        pin: Some(pin),
+        ca: None,
+        identities: None,
+        allow: vec!["send".to_string()],
+        from: None,
+        leaf: false,
+        principals: Vec::new(),
+        targets: None,
+        dial: None,
+    }
+}
+
+#[tokio::test]
+async fn service_only_federation_refuses_label_and_leaf_fallbacks() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sender_address = listener.local_addr().unwrap();
+    let (certificate, key, pin) = generate_self_signed_ed25519("sender").unwrap();
+    let receiver_credentials = generate_self_signed_ed25519("receiver").unwrap();
+    let receiver_pin = receiver_credentials.2.clone();
+    let receiver = create_full_test_node(
+        "receiver",
+        "guard",
+        vec![service_test_peer("sender", sender_address, pin.clone())],
+        None,
+        Some(receiver_credentials),
+        "guard",
+    )
+    .await;
+    let mut leaf = service_test_peer("leaf", receiver.fed_addr, receiver_pin.clone());
+    leaf.leaf = true;
+    let sender = create_full_test_node(
+        "sender",
+        "author",
+        vec![
+            service_test_peer("receiver", receiver.fed_addr, receiver_pin),
+            leaf,
+        ],
+        Some(listener),
+        Some((certificate, key, pin)),
+        "sender-service",
+    )
+    .await;
+
+    let ordinary = send_via_agent_sock(&sender.agent_sock, "guard@receiver", "label control").await;
+    assert_eq!(ordinary["status"], "ok", "{ordinary}");
+    assert_ne!(ordinary["address"], "guard@receiver", "{ordinary}");
+    let refused = send_frame_via_agent_sock(
+        &sender.agent_sock,
+        "send_service",
+        "guard@receiver",
+        "private preview",
+        None,
+    )
+    .await;
+    assert_eq!(refused["error"], "not_found", "{refused}");
+
+    let ordinary_leaf =
+        send_via_agent_sock(&sender.agent_sock, "guard@leaf", "mailbox control").await;
+    assert_eq!(ordinary_leaf["outcome"], "queued", "{ordinary_leaf}");
+    let refused_leaf = send_frame_via_agent_sock(
+        &sender.agent_sock,
+        "send_service",
+        "guard@leaf",
+        "private preview",
+        None,
+    )
+    .await;
+    assert_eq!(refused_leaf["error"], "denied", "{refused_leaf}");
+    assert_eq!(
+        xmsg::storage::count_peer_mailbox_messages(&sender.db.lock().unwrap(), "leaf").unwrap(),
+        1,
+        "only the ordinary send can enter the leaf mailbox"
+    );
+
+    let (mut reader, mut writer) = register_guard(&receiver).await;
+    let sent = send_frame_via_agent_sock(
+        &sender.agent_sock,
+        "send_service",
+        "guard@receiver",
+        "owner alert",
+        None,
+    )
+    .await;
+    assert_eq!(sent["address"], "guard@receiver", "{sent}");
+    assert_guard_delivery(&mut reader, &mut writer, &sent).await;
 }
