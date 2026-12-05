@@ -791,7 +791,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(journal::metadata_error)?;
         let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM executions WHERE admission_id=?1 AND identity=?2 AND state='spawn_intent')",params![admission,serde_json::to_string(identity).map_err(storage)?],|r|r.get(0)).map_err(storage)?;
         if !valid {
             return Err(ErrorCode::RequestConflict);
@@ -818,6 +818,7 @@ impl Journal {
                 clock()?,
             )?;
         }
+        clock()?;
         let mut child =
             xmsg::client::caller_attribution::with_fd_inheritance_gate(|| command.spawn())
                 .map_err(storage)?;
@@ -1229,7 +1230,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(journal::metadata_error)?;
         let raw:Option<String>=tx.query_row("SELECT workspace FROM executions WHERE admission_id=?1 AND identity=?2 AND state='spawn_intent'",params![admission,serde_json::to_string(identity).map_err(storage)?],|r|r.get(0)).optional().map_err(storage)?.ok_or(ErrorCode::UnknownTarget)?;
         let stored: crate::workspace::OwnedWorkspaceIdentity =
             serde_json::from_str(&raw.ok_or(ErrorCode::UnknownTarget)?).map_err(storage)?;

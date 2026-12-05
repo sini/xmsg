@@ -154,18 +154,20 @@ pub(crate) fn run_until(
     };
     #[cfg(not(test))]
     let policy = crate::runtime_policy::RuntimePolicy::reviewed(configuration.as_ref().clone())?;
-    let mut journal = Journal::open_existing(&configuration.paths.journal)?;
+    let mut journal = open_startup_journal(&configuration.paths.journal, ready_by)?;
     #[cfg(test)]
     if fixture_records.is_some() {
         policy.callers.restore_fixture(&journal.db)?;
     }
     journal.runtime_policy = Some(std::sync::Arc::new(policy));
-    let selected = journal.validate_bootstrap(
-        admission,
-        &manifest.identity,
-        &manifest.workspace,
-        unix_now()?,
-    )?;
+    let selected = retry_metadata(&mut journal, ready_by, |journal| {
+        journal.validate_bootstrap(
+            admission,
+            &manifest.identity,
+            &manifest.workspace,
+            unix_now()?,
+        )
+    })?;
     if manifest.max_wall_ms > selected.budget.max_wall_ms
         || manifest.max_content_bytes > selected.budget.max_content_bytes
         || Instant::now() >= expires
@@ -1637,6 +1639,21 @@ fn native_descriptor_flags(use_close_range: bool, maximum: libc::c_int) -> std::
     Ok(())
 }
 
+fn open_startup_journal(path: &std::path::Path, deadline: Instant) -> Result<Journal, ErrorCode> {
+    loop {
+        match Journal::open_existing(path) {
+            Err(ErrorCode::JournalBusy) if Instant::now() < deadline => {
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(10)),
+                );
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(crate) fn retry_metadata<T>(
     journal: &mut Journal,
     deadline: Instant,
@@ -1896,6 +1913,39 @@ pub(crate) fn launch_adapter(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn startup_waits_for_an_exclusive_journal_writer() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = dir.path().join("journal");
+        let writer = rusqlite::Connection::open(&file).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        writer
+            .execute_batch("CREATE TABLE native_operations (unused INTEGER); BEGIN EXCLUSIVE")
+            .unwrap();
+        assert!(matches!(
+            super::Journal::open_existing(&file),
+            Err(super::ErrorCode::JournalBusy)
+        ));
+
+        let opening = std::thread::spawn(move || {
+            super::open_startup_journal(
+                &file,
+                super::Instant::now() + super::Duration::from_secs(5),
+            )
+            .map(drop)
+        });
+        std::thread::sleep(super::Duration::from_millis(800));
+        assert!(
+            !opening.is_finished(),
+            "startup stopped waiting after the first busy error"
+        );
+        writer.execute_batch("ROLLBACK").unwrap();
+        opening.join().unwrap().unwrap();
+    }
+
     use super::*;
     use crate::lifecycle::tests::{
         finish_prompt, fixture_with_turn_budget_at, fixture_with_turn_budget_in, peer, submit,

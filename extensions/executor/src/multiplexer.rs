@@ -445,7 +445,9 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         },
     )?;
     let launched = (|| {
-        journal.validate_bootstrap(admission, identity, &manifest.workspace, unix_now()?)?;
+        retry_metadata(&mut journal, ready_by, |j| {
+            j.validate_bootstrap(admission, identity, &manifest.workspace, unix_now()?)
+        })?;
         if Instant::now() >= ready_by {
             return Err(ErrorCode::DeadlineExpired.into());
         }
@@ -461,12 +463,22 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
                 handoff.clone().into_os_string(),
             ],
         );
-        journal.validate_bootstrap(admission, identity, &manifest.workspace, unix_now()?)?;
+        retry_metadata(&mut journal, ready_by, |j| {
+            j.validate_bootstrap(admission, identity, &manifest.workspace, unix_now()?)
+        })?;
         if Instant::now() >= ready_by {
             return Err(ErrorCode::DeadlineExpired.into());
         }
-        let child =
-            journal.spawn_native_backend(admission, identity, &unix_now, &mut command, &passed)?;
+        let clock = || {
+            if Instant::now() >= ready_by {
+                return Err(ErrorCode::DeadlineExpired);
+            }
+            unix_now()
+        };
+        let child = retry_metadata(&mut journal, ready_by, |j| {
+            clock()?;
+            j.spawn_native_backend(admission, identity, &clock, &mut command, &passed)
+        })?;
         // A failed `new-session` (a duplicate name included) created nothing. A late or
         // unreadable one may have created our session, which nothing would supervise.
         match finish(child, ready_by.min(Instant::now() + COMMAND_BOUND)) {
