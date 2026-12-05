@@ -1,0 +1,54 @@
+---
+title: Owner-attachable tmux teammates
+description: Configure approved Codex and Claude tmux templates for Mission Control.
+---
+
+Use this configuration to launch Codex and Claude as interactive tmux sessions from Mission Control. Each session starts in an executor-owned worktree. Its TUI handles approval prompts, and the owner can attach to its pane from a shell.
+
+The [executor fixture](https://github.com/sini/xmsg/blob/main/extensions/executor/fixtures/owner-tmux-executor.json) contains both complete templates. The [renderer](https://github.com/sini/xmsg/blob/main/extensions/executor/scripts/render-owner-tmux-config.py) fills its host-specific fields and hashes the canonical executables. A deployment can use the same fixture and replace the `@…@` values with its own resolved inputs. When adding these teams to an existing configuration, keep team and profile IDs unique. Each harness program pin has one entry. Merge that program's terminal settings into it and keep the template's model and native-mode metadata aligned with the program.
+
+| Launch template | Native arguments | Quit keys |
+| --- | --- | --- |
+| `codex-tmux` | `--no-daemon --model gpt-6.2-sol --sandbox workspace-write --ask-for-approval on-request` | `C-c`, `C-c` |
+| `claude-tmux` | `--model opus --permission-mode manual` | `C-c`, `C-c` |
+
+The fixture uses Codex CLI 0.169.1 with codex-acp 2.7.0 and Claude Code 2.1.327 with claude-agent-acp 0.108.0. With `owner_trust: true`, same-UID local callers act as the executor owner.
+
+Both templates use `"backend": {"multiplexer": {"adapter": "tmux"}}` and have `stop`, `status`, and `result` as lifecycle verbs. The owner grant includes `dispatch` for each team. The fixture uses `approval_socket`, `approval_credential_file`, `"approvers": [{"kind": "operator"}]`, and `review_mode: approval_channel_only` for the executor configuration. The native TUI handles this workload's approval prompts in the pane.
+
+## Render and validate
+
+Use a local clone of the project, a private approved worktree root, and the local xmsg daemon's socket directory. Provide a short, private runtime directory for the tmux and executor sockets. The template uses a dedicated tmux socket and pinned `systemd-run` on Linux. The shared tmux server and the teammate runtimes use separate user scopes.
+
+Run from the xmsg source checkout with Python 3.11 or later and the pinned Codex, Claude, adapters, tmux, and `systemd-run` on `PATH`. Set the revision above the currently deployed control revision when changing an existing configuration.
+
+```sh
+python3 extensions/executor/scripts/render-owner-tmux-config.py \
+  --host "$executor_host" --node "$xmsg_node" --revision "$control_revision" \
+  --repo-id "$repo_id" --repository "$repository" --base "$base_commit" \
+  --approved-root "$worktree_root" --runtime-dir "$executor_runtime" \
+  --state-dir "$executor_state" --bus-dir "$xmsg_socket_dir" \
+  --output "$candidate_config"
+
+xmsg-executor check-config --config "$candidate_config"
+```
+
+The renderer writes a new mode-`0600` file and resolves the base to a full Git commit. Keep that file and its parent private. `check-config` validates the configuration and the tmux and systemd-run pins. This check does not start the executor or establish that a TUI has registered.
+
+The fixture passes `LANG`, `XDG_RUNTIME_DIR`, `XMSG_AGENT_SOCK`, and `XMSG_HTTP_SOCK` from the executor's service environment when those variables are set. Set the socket overrides to match the local daemon when the harness's xmsg setup needs them. Install the [Codex](/harnesses/codex/) and [Claude Code](/harnesses/claude-code/) xmsg integrations for the executor user. Configure each TUI to start at its composer.
+
+## Launch, attach, and stop
+
+Set `mission_control.executor.lifecycle_socket` to the rendered `paths.lifecycle_socket` and `mission_control.executor.node` to the local xmsg node. Enable `observe = true` and `commands = ["dispatch", "stop"]` in that section. Open the executor node or its sessions in Mission Control.
+
+| Mission Control action | Executor operation |
+| --- | --- |
+| **Launch a teammate** | Prepare and commit `dispatch` to the selected tmux template with the base and brief. |
+| **Copy attach command** | Copy the command from the running pane's status. |
+| **Stop** | Prepare and commit `stop` for that generation with `{"mode":"graceful"}`. The executor sends the quit keys and stops the pane if it reaches the close deadline. |
+
+The session reports `ready` once its own harness registration is visible on the local bus. The executor submits the brief once as literal text followed by Enter. Registration loss clears readiness and the bus address. A later registration restores them without sending the brief again.
+
+The exact attach command discloses the private socket path to the owner browser. Run it as the executor user on the host that runs the pane. Access to the socket controls attachment. Other Mission Control principals receive no command.
+
+See [Executor Contracts](/reference/executor-contracts/#multiplexer-environments) for the configuration fields and [Mission Control](/mission-control/) for the Launch and Stop review flow.

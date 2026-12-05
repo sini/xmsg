@@ -1,0 +1,333 @@
+{
+  "version": 1,
+  "owner_trust": true,
+  "paths": "@paths@",
+  "bus": "@bus@",
+  "control": {
+    "revision": "@revision@",
+    "local_host": "@host@",
+    "approval": {
+      "approvers": [
+        {
+          "kind": "operator"
+        }
+      ],
+      "notify": []
+    },
+    "grants": [
+      {
+        "principal": "owner",
+        "verb": "dispatch",
+        "target": {
+          "kind": "team",
+          "team_id": "codex-tmux"
+        }
+      },
+      {
+        "principal": "owner",
+        "verb": "stop",
+        "target": {
+          "kind": "team",
+          "team_id": "codex-tmux"
+        }
+      },
+      {
+        "principal": "owner",
+        "verb": "status",
+        "target": {
+          "kind": "team",
+          "team_id": "codex-tmux"
+        }
+      },
+      {
+        "principal": "owner",
+        "verb": "result",
+        "target": {
+          "kind": "team",
+          "team_id": "codex-tmux"
+        }
+      },
+      {
+        "principal": "owner",
+        "verb": "dispatch",
+        "target": {
+          "kind": "team",
+          "team_id": "claude-tmux"
+        }
+      },
+      {
+        "principal": "owner",
+        "verb": "stop",
+        "target": {
+          "kind": "team",
+          "team_id": "claude-tmux"
+        }
+      },
+      {
+        "principal": "owner",
+        "verb": "status",
+        "target": {
+          "kind": "team",
+          "team_id": "claude-tmux"
+        }
+      },
+      {
+        "principal": "owner",
+        "verb": "result",
+        "target": {
+          "kind": "team",
+          "team_id": "claude-tmux"
+        }
+      }
+    ],
+    "profiles": [
+      {
+        "id": "codex-tmux-owner",
+        "revision": "1",
+        "project": "@repo_id@",
+        "harness": "codex",
+        "environment": "codex-tmux",
+        "mode": "safe",
+        "enabled": true,
+        "owner_selected": true
+      },
+      {
+        "id": "claude-tmux-owner",
+        "revision": "1",
+        "project": "@repo_id@",
+        "harness": "claude",
+        "environment": "claude-tmux",
+        "mode": "safe",
+        "enabled": true,
+        "owner_selected": true
+      }
+    ],
+    "defaults": [
+      {
+        "team_id": "codex-tmux",
+        "profile_id": "codex-tmux-owner",
+        "lifecycle_verbs": [
+          "stop",
+          "status",
+          "result"
+        ],
+        "resolved": {
+          "harness": "codex",
+          "model": {
+            "provider": "openai",
+            "name": "gpt-6.2-sol"
+          },
+          "environment": {
+            "id": "codex-tmux",
+            "executor": "local",
+            "host": "@host@",
+            "project": "@repo_id@",
+            "profile": "codex-tmux-owner",
+            "backend": {
+              "multiplexer": {
+                "adapter": "tmux"
+              }
+            }
+          },
+          "profile": {
+            "mode": "safe",
+            "owner_selection_required": false,
+            "protections": {
+              "hard_denials": {
+                "state": "unknown",
+                "reason": "native TUI protections are not qualified by check-config"
+              },
+              "approval_checkpoints": {
+                "state": "unknown",
+                "reason": "native TUI protections are not qualified by check-config"
+              }
+            }
+          },
+          "qualification": {
+            "pin_id": "codex-acp-v1",
+            "adapter_version": "2.7.0",
+            "runtime_version": "0.169.1",
+            "protocol_version": 1,
+            "profile": "safe",
+            "native_mode": "agent",
+            "review_mode": "approval_channel_only",
+            "protocol_schema": "acp-v1",
+            "model": {
+              "provider": "openai",
+              "name": "gpt-6.2-sol"
+            },
+            "effective_config_digest": "0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "workspace": {
+            "repo_identity": "@repo_id@",
+            "base_revision": "@base@",
+            "destination_selector": "owned",
+            "context_refs": [],
+            "patch_ref": null
+          },
+          "required_capabilities": [],
+          "budget": {
+            "worker_slots": 2,
+            "reviewer_slots": 0,
+            "max_wall_ms": 3600000,
+            "max_content_bytes": 1048576,
+            "max_prompt_turns": 16
+          }
+        }
+      },
+      {
+        "team_id": "claude-tmux",
+        "profile_id": "claude-tmux-owner",
+        "lifecycle_verbs": [
+          "stop",
+          "status",
+          "result"
+        ],
+        "resolved": {
+          "harness": "claude",
+          "model": {
+            "provider": "anthropic",
+            "name": "claude-opus-5-5"
+          },
+          "environment": {
+            "id": "claude-tmux",
+            "executor": "local",
+            "host": "@host@",
+            "project": "@repo_id@",
+            "profile": "claude-tmux-owner",
+            "backend": {
+              "multiplexer": {
+                "adapter": "tmux"
+              }
+            }
+          },
+          "profile": {
+            "mode": "safe",
+            "owner_selection_required": false,
+            "protections": {
+              "hard_denials": {
+                "state": "unknown",
+                "reason": "native TUI protections are not qualified by check-config"
+              },
+              "approval_checkpoints": {
+                "state": "unknown",
+                "reason": "native TUI protections are not qualified by check-config"
+              }
+            }
+          },
+          "qualification": {
+            "pin_id": "claude-acp-v1",
+            "adapter_version": "0.108.0",
+            "runtime_version": "2.1.327",
+            "protocol_version": 1,
+            "profile": "safe",
+            "native_mode": "manual",
+            "review_mode": "approval_channel_only",
+            "protocol_schema": "acp-v1",
+            "model": {
+              "provider": "anthropic",
+              "name": "claude-opus-5-5"
+            },
+            "effective_config_digest": "0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "workspace": {
+            "repo_identity": "@repo_id@",
+            "base_revision": "@base@",
+            "destination_selector": "owned",
+            "context_refs": [],
+            "patch_ref": null
+          },
+          "required_capabilities": [],
+          "budget": {
+            "worker_slots": 2,
+            "reviewer_slots": 0,
+            "max_wall_ms": 3600000,
+            "max_content_bytes": 1048576,
+            "max_prompt_turns": 16
+          }
+        }
+      }
+    ]
+  },
+  "programs": [
+    {
+      "pin_id": "codex-acp-v1",
+      "adapter": "@codex_adapter@",
+      "native": "@codex_native@",
+      "arguments": [],
+      "native_mode": "agent",
+      "model": {
+        "provider": "openai",
+        "name": "gpt-6.2-sol"
+      },
+      "native_model_id": "gpt-6.2-sol",
+      "terminal": {
+        "arguments": [
+          "--no-daemon",
+          "--model",
+          "gpt-6.2-sol",
+          "--sandbox",
+          "workspace-write",
+          "--ask-for-approval",
+          "on-request"
+        ],
+        "quit_keys": [
+          "C-c",
+          "C-c"
+        ]
+      }
+    },
+    {
+      "pin_id": "claude-acp-v1",
+      "adapter": "@claude_adapter@",
+      "native": "@claude_native@",
+      "arguments": [],
+      "native_mode": "manual",
+      "model": {
+        "provider": "anthropic",
+        "name": "claude-opus-5-5"
+      },
+      "native_model_id": "opus",
+      "terminal": {
+        "arguments": [
+          "--model",
+          "opus",
+          "--permission-mode",
+          "manual"
+        ],
+        "quit_keys": [
+          "C-c",
+          "C-c"
+        ]
+      }
+    }
+  ],
+  "workspaces": [
+    {
+      "repo_id": "@repo_id@",
+      "repository": "@repository@",
+      "approved_root": "@approved_root@",
+      "base_revision": "@base@",
+      "destination_selector": "owned"
+    }
+  ],
+  "launch_environment": {
+    "search_path": "@search_path@",
+    "account_home": "@account_home@",
+    "pass_env": [
+      "LANG",
+      "XDG_RUNTIME_DIR",
+      "XMSG_AGENT_SOCK",
+      "XMSG_HTTP_SOCK"
+    ]
+  },
+  "multiplexers": [
+    {
+      "adapter": "tmux",
+      "executable": "@tmux@",
+      "socket": "@tmux_socket@",
+      "session_prefix": "xmsg",
+      "systemd_run": "@systemd_run@"
+    }
+  ]
+}
