@@ -872,6 +872,23 @@ timezone="UTC"
 
     #[tokio::test]
     async fn restart_after_unconfirmed_bridge_submission_reports_unknown() {
+        // No sibling test can fork and retain the lock across the simulated restart.
+        const CHILD: &str = "XMSG_NOTIFIER_RESTART_SUBPROCESS";
+        if std::env::var_os(CHILD).as_deref() != Some(std::ffi::OsStr::new("1")) {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "owner_notifier::tests::restart_after_unconfirmed_bridge_submission_reports_unknown"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("running 1 test"),
+                "isolated notifier restart failed:\n{}\n{}",
+                stdout,
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let config = config_path(dir.path(), "quiet_enabled=false");
@@ -906,17 +923,16 @@ timezone="UTC"
             .await;
             let mut agent_socket = BufReader::new(agent_listener.accept().await.unwrap().0);
             assert_eq!(read(&mut agent_socket).await["action"], "send_service");
-            (socket, agent_socket)
         };
-        let (_register_connection, _agent_connection) = tokio::time::timeout(
-            Duration::from_secs(12),
+        tokio::time::timeout(
+            Duration::from_secs(60),
             async {
                 tokio::select! {
                     result = run(args()) => panic!("notifier exited before the interrupted send: {result:?}"),
-                    connection = first => connection,
+                    _ = first => {},
                 }
             }
-        ).await.unwrap();
+        ).await.expect("notifier did not submit to the bridge before the restart");
         let second = async {
             let mut socket = BufReader::new(register_listener.accept().await.unwrap().0);
             assert_eq!(read(&mut socket).await["name"], "owner");
@@ -944,13 +960,13 @@ timezone="UTC"
             assert_eq!(ack["messageId"], "alert");
             write(&mut socket, json!({"status":"ok"})).await;
         };
-        tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             tokio::select! {
                 biased;
                 _ = second => {},
                 result = run(args()) => panic!("notifier exited before settling the receipt: {result:?}"),
             }
-        }).await.unwrap();
+        }).await.expect("restarted notifier did not send and acknowledge the unknown receipt");
     }
 
     #[tokio::test]

@@ -208,9 +208,23 @@ mod tests {
             StateFile::open(&directory).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+        // A concurrently forked test can retain this open file description until exec.
+        let mut inherited = Some(file._lock.try_clone().unwrap());
         drop(file);
-
-        let file = StateFile::open(&directory).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let file = loop {
+            match StateFile::open(&directory) {
+                Ok(file) => break file,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    drop(inherited.take());
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("could not reopen notifier state: {error}"),
+            }
+        };
         assert_eq!(file.load::<String>().unwrap(), "retained summary");
         for name in ["state.json", "notifier.lock"] {
             let metadata = fs::metadata(directory.join(name)).unwrap();
