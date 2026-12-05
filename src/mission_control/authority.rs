@@ -668,6 +668,39 @@ impl State {
         Ok(record.clone())
     }
 
+    pub(super) fn human_decision_carrier(
+        &self,
+        record_id: &str,
+    ) -> Result<Option<super::executor_wire::HumanDecisionCarrier>> {
+        let record = self.command_record(record_id)?;
+        if record.class != Class::Browser || record.on_behalf_of.is_some() {
+            return Err(AuthorityError::Denied);
+        }
+        let mut query = self.conn.prepare(
+            "SELECT issuer, subject FROM owners WHERE principal=?1
+             UNION ALL SELECT issuer, subject FROM general_principals WHERE principal=?1",
+        )?;
+        let mut rows = query.query([&record.principal])?;
+        let Some(row) = rows.next()? else {
+            #[cfg(test)]
+            if record.grants == Grants::Owner {
+                return Ok(None);
+            }
+            return Err(AuthorityError::Denied);
+        };
+        let (issuer, subject) = (row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+        if rows.next()?.is_some() {
+            return Err(AuthorityError::Denied);
+        }
+        Ok(Some(
+            super::executor_wire::HumanDecisionCarrier::MissionControl {
+                issuer,
+                subject,
+                actor: record.principal,
+            },
+        ))
+    }
+
     fn native_parent(&self, id: &str, at: i64) -> Result<&Record> {
         self.records
             .get(id)
@@ -2119,6 +2152,81 @@ mod tests {
 
     const EMAIL: &str = "owner@example.test";
     const ISSUER: &str = "https://issuer.example.test";
+
+    #[test]
+    fn g3_decision_carrier_uses_current_browser_identity() {
+        use super::super::executor_wire::HumanDecisionCarrier;
+        let directory = state_dir();
+        let mut config = configured();
+        config.grant_policy = GrantPolicy::new(
+            serde_json::from_value(serde_json::json!([{
+                "match": { "group": "operators" },
+                "preset": "operator",
+                "scope": [{ "kind": "node", "node": "here" }],
+                "expires_at": "never"
+            }]))
+            .unwrap(),
+            "groups".into(),
+            &config.nodes,
+        )
+        .unwrap();
+        let authority = Authority::open(directory.path(), config).unwrap();
+        let owner = authority
+            .login(EMAIL, ISSUER, "actor-subject", None)
+            .unwrap();
+        let native = authority.issue_native(&owner.record.record_id).unwrap();
+        let grantee = authority
+            .login_with_grants(
+                &crate::enroll_ca::VerifiedClaims {
+                    provider: ISSUER.into(),
+                    iss: ISSUER.into(),
+                    sub: "group-subject".into(),
+                    email: None,
+                    email_verified: false,
+                    hd: None,
+                    groups: Vec::new(),
+                    preferred_username: None,
+                },
+                ISSUER,
+                None,
+                Some("groups"),
+                &["operators".into()],
+                None,
+            )
+            .unwrap();
+        {
+            let state = authority.locked().unwrap();
+            assert_eq!(
+                state
+                    .human_decision_carrier(&owner.record.record_id)
+                    .unwrap(),
+                Some(HumanDecisionCarrier::MissionControl {
+                    issuer: ISSUER.into(),
+                    subject: "actor-subject".into(),
+                    actor: owner.record.principal.clone(),
+                })
+            );
+            assert_eq!(
+                state
+                    .human_decision_carrier(&grantee.record.record_id)
+                    .unwrap(),
+                Some(HumanDecisionCarrier::MissionControl {
+                    issuer: ISSUER.into(),
+                    subject: "group-subject".into(),
+                    actor: grantee.record.principal.clone(),
+                })
+            );
+            assert!(state
+                .human_decision_carrier(&native.record.record_id)
+                .is_err());
+        }
+        authority.revoke(&owner.record.record_id).unwrap();
+        assert!(authority
+            .locked()
+            .unwrap()
+            .human_decision_carrier(&owner.record.record_id)
+            .is_err());
+    }
 
     #[test]
     fn sl3_concurrent_first_subject_binding_has_one_winner() {

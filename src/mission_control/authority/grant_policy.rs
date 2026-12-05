@@ -27,13 +27,15 @@ pub(crate) enum Permission {
     Interrupt,
     Resume,
     Stop,
-    Decide,
+    #[serde(rename = "decide")]
+    RetiredDecide,
+    Approve,
     Device,
     Admin,
 }
 
 impl Permission {
-    pub(crate) const ALL: &'static [Self] = &[
+    const OWNER_PERMISSIONS: &'static [Self] = &[
         Self::Observe,
         Self::ObserveFull,
         Self::History,
@@ -49,7 +51,7 @@ impl Permission {
         Self::Interrupt,
         Self::Resume,
         Self::Stop,
-        Self::Decide,
+        Self::Approve,
         Self::Device,
         Self::Admin,
     ];
@@ -67,7 +69,7 @@ impl Permission {
                 | Self::Interrupt
                 | Self::Resume
                 | Self::Stop
-                | Self::Decide
+                | Self::Approve
         )
     }
 }
@@ -78,6 +80,7 @@ pub(crate) enum GrantPreset {
     Owner,
     Operator,
     Viewer,
+    Approver,
 }
 
 impl GrantPreset {
@@ -86,18 +89,24 @@ impl GrantPreset {
             Self::Owner => "owner",
             Self::Operator => "operator",
             Self::Viewer => "viewer",
+            Self::Approver => "approver",
         }
     }
 
     pub(crate) fn permissions(self) -> Vec<Permission> {
         let mut perms = match self {
-            Self::Owner => Permission::ALL.to_vec(),
-            Self::Operator => Permission::ALL
+            Self::Owner => Permission::OWNER_PERMISSIONS.to_vec(),
+            Self::Operator => Permission::OWNER_PERMISSIONS
                 .iter()
                 .copied()
-                .filter(|p| *p != Permission::Admin)
+                .filter(|p| !matches!(p, Permission::Admin | Permission::Approve))
                 .collect(),
             Self::Viewer => vec![Permission::Observe],
+            Self::Approver => vec![
+                Permission::ObserveFull,
+                Permission::ExecutorObserve,
+                Permission::Approve,
+            ],
         };
         perms.sort_unstable();
         perms.dedup();
@@ -177,7 +186,8 @@ impl GrantEntry {
             Some(GrantPreset::Owner) => 0,
             Some(GrantPreset::Operator) => 1,
             Some(GrantPreset::Viewer) => 2,
-            None => 3,
+            Some(GrantPreset::Approver) => 3,
+            None => 4,
         }
     }
 
@@ -236,7 +246,6 @@ pub(crate) struct GrantConflict {
 
 fn deferred_unit(key: &str) -> Option<&'static str> {
     match key {
-        "approver" | "decide" => Some("G3"),
         "shared_uid" | "allow_same_lineage" => Some("G4"),
         "machine_approvals" | "delegated_approvals" | "delegated_decide" => Some("G5"),
         "per_principal_attribution" => Some("G6"),
@@ -459,8 +468,8 @@ fn parse_entry(
                 Some("owner") => GrantPreset::Owner,
                 Some("operator") => GrantPreset::Operator,
                 Some("viewer") => GrantPreset::Viewer,
-                Some("approver") => return Err(unknown_entry_value(&name, "approver")),
-                _ => return Err(error("preset requires owner, operator or viewer")),
+                Some("approver") => GrantPreset::Approver,
+                _ => return Err(error("preset requires owner, operator, viewer or approver")),
             };
             (Some(preset), preset.permissions())
         }
@@ -469,6 +478,9 @@ fn parse_entry(
                 .map_err(|_| error("permissions must be an array of valid permission names"))?;
             if perms.is_empty() {
                 return Err(error("permissions must be non-empty"));
+            }
+            if perms.contains(&Permission::RetiredDecide) {
+                return Err(error("permission decide was removed; use approve"));
             }
             perms.sort_unstable();
             perms.dedup();

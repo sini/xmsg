@@ -1,5 +1,6 @@
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -803,13 +804,14 @@ fn map_executor_error_code(code: &str) -> &'static str {
 fn exchange_human<B: Serialize, R: serde::de::DeserializeOwned>(
     door: &HumanDoorConfig,
     body: &B,
+    write: impl FnOnce(&mut UnixStream, &[u8]) -> Result<(), HumanDoorError>,
 ) -> Result<R, HumanDoorError> {
     let proof = read_human_proof(&door.human_credential_file)?;
     let uid = crate::agent::current_uid();
     crate::client::caller_attribution::private_socket(&door.human_socket, uid)
         .map_err(|_| HumanDoorError::Unreachable)?;
-    let mut stream = std::os::unix::net::UnixStream::connect(&door.human_socket)
-        .map_err(|_| HumanDoorError::Unreachable)?;
+    let mut stream =
+        UnixStream::connect(&door.human_socket).map_err(|_| HumanDoorError::Unreachable)?;
     let timeout = Duration::from_secs(2);
     stream
         .set_read_timeout(Some(timeout))
@@ -823,10 +825,7 @@ fn exchange_human<B: Serialize, R: serde::de::DeserializeOwned>(
     frame.push(b'\n');
     frame.extend_from_slice(&encoded);
     frame.push(b'\n');
-    stream
-        .write_all(&frame)
-        .map_err(|_| HumanDoorError::Unreachable)?;
-    stream.flush().map_err(|_| HumanDoorError::EffectUnknown)?;
+    write(&mut stream, &frame)?;
 
     let mut reader = std::io::BufReader::new(stream);
     let mut line = Vec::new();
@@ -879,7 +878,23 @@ pub(crate) fn human_pending(
             session_id,
             generation,
         },
+        |stream, frame| {
+            stream
+                .write_all(frame)
+                .map_err(|_| HumanDoorError::Unreachable)?;
+            stream.flush().map_err(|_| HumanDoorError::EffectUnknown)
+        },
     )
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum HumanDecisionCarrier {
+    MissionControl {
+        issuer: String,
+        subject: String,
+        actor: String,
+    },
 }
 
 #[derive(Serialize)]
@@ -895,13 +910,15 @@ pub(crate) struct HumanDecideParams<'a> {
     pub option_id: &'a str,
     pub decision: &'a str,
     pub confirmed_at: i64,
+    pub carrier: Option<&'a HumanDecisionCarrier>,
 }
 
 pub(crate) fn human_decide(
     door: &HumanDoorConfig,
     params: &HumanDecideParams<'_>,
+    write: impl FnOnce(&mut UnixStream, &[u8]) -> Result<(), HumanDoorError>,
 ) -> Result<(), HumanDoorError> {
-    let call = serde_json::json!({
+    let mut call = serde_json::json!({
         "request": {
             "version": 1,
             "request_id": params.request_id,
@@ -927,7 +944,11 @@ pub(crate) fn human_decide(
             "confirmed_at": params.confirmed_at,
         }
     });
-    let reply: serde_json::Value = exchange_human(door, &call)?;
+    if let Some(carrier) = params.carrier {
+        call["carrier"] =
+            serde_json::to_value(carrier).map_err(|_| HumanDoorError::Refused("refused"))?;
+    }
+    let reply: serde_json::Value = exchange_human(door, &call, write)?;
     let auth_state = reply
         .get("receipt")
         .and_then(|r| r.get("authorization"))
@@ -1271,6 +1292,89 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::{UnixListener, UnixStream};
+
+    #[test]
+    fn g3_human_decide_frame_contains_carrier_and_respects_write_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let door = HumanDoorConfig {
+            node: "fixture.node".into(),
+            human_socket: root.join("human.sock"),
+            human_credential_file: root.join("fixture-proof"),
+        };
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&door.human_credential_file, "fixture-proof\n").unwrap();
+        let listener = UnixListener::bind(&door.human_socket).unwrap();
+        std::fs::set_permissions(&door.human_socket, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        let carrier = HumanDecisionCarrier::MissionControl {
+            issuer: "https://issuer.example.test".into(),
+            subject: "subject".into(),
+            actor: "principal".into(),
+        };
+        let mut params = HumanDecideParams {
+            request_id: "request",
+            session_id: "session",
+            generation: 1,
+            turn_id: "turn",
+            approval_id: "approval",
+            operation_digest: "digest",
+            policy_revision: "1",
+            expires_at: 200,
+            option_id: "once",
+            decision: "allow_once",
+            confirmed_at: 100,
+            carrier: Some(&carrier),
+        };
+
+        for (allow_write, expect_carrier) in [(true, true), (true, false), (false, false)] {
+            params.carrier = expect_carrier.then_some(&carrier);
+            std::thread::scope(|scope| {
+                let fixture = scope.spawn(|| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut proof = String::new();
+                    let count = reader.read_line(&mut proof).unwrap();
+                    if !allow_write {
+                        assert_eq!(count, 0, "refused callback must send no bytes");
+                        return;
+                    }
+                    assert_eq!(proof, "fixture-proof\n");
+                    let mut body = String::new();
+                    reader.read_line(&mut body).unwrap();
+                    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(body["request"]["request_id"], "request");
+                    assert_eq!(body["confirmation"]["approval_id"], "approval");
+                    if expect_carrier {
+                        assert_eq!(body["carrier"], serde_json::json!({
+                            "kind": "mission_control",
+                            "issuer": "https://issuer.example.test",
+                            "subject": "subject",
+                            "actor": "principal"
+                        }));
+                    } else {
+                        assert!(body.get("carrier").is_none());
+                    }
+                    writeln!(stream, r#"{{"status":"ok","result":{{"receipt":{{"authorization":{{"state":"allowed"}}}}}}}}"#).unwrap();
+                });
+                let result = human_decide(&door, &params, |stream, frame| {
+                    if !allow_write {
+                        return Err(HumanDoorError::Refused("denied"));
+                    }
+                    stream.write_all(frame).unwrap();
+                    Ok(())
+                });
+                if allow_write {
+                    assert_eq!(result, Ok(()));
+                } else {
+                    assert_eq!(result, Err(HumanDoorError::Refused("denied")));
+                }
+                fixture.join().unwrap();
+            });
+        }
+    }
 
     fn write_poll_reply(stream: &mut UnixStream, request: &str, mut reply: serde_json::Value) {
         let request: serde_json::Value = serde_json::from_str(request).unwrap();

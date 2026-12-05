@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use hyper::{header, Method, Request, StatusCode};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -5,8 +7,9 @@ use sha2::{Digest, Sha256};
 use super::admission::{self, Refusal, Route};
 use super::authority::{Grants, Record, Scope};
 use super::cursor::Partition;
+use super::executor_wire::ExecutorView;
 use super::hub::Snapshot;
-use super::protocol::{Attention, Node, Projection};
+use super::protocol::{Attention, Delta, Node, Projection};
 use super::request;
 use super::upstream::ReadHub;
 use super::{response, Issuer, WebResponse};
@@ -63,6 +66,49 @@ pub(super) fn grants(record: &Record) -> &[Scope] {
         }
         Grants::Granted { .. } => &[],
     }
+}
+
+pub(super) fn project_executor_decisions(
+    issuer: &Issuer,
+    record: &Record,
+    view: &mut ExecutorView,
+) {
+    let mut allowed_row = false;
+    for session in &mut view.sessions {
+        let Some(approval) = session
+            .attention
+            .pending_approval
+            .as_mut()
+            .filter(|approval| approval.approval_ref.is_some())
+        else {
+            continue;
+        };
+        if issuer.commands.decide_allowed(
+            record,
+            &view.node,
+            Some((&session.session_id, session.generation)),
+        ) {
+            allowed_row = true;
+        } else {
+            approval.approval_ref = None;
+        }
+    }
+    view.commands.retain(|verb| {
+        verb != "decide" || allowed_row || issuer.commands.decide_allowed(record, &view.node, None)
+    });
+}
+
+pub(super) fn project_executor_decision_delta<'a>(
+    issuer: &Issuer,
+    record: &Record,
+    delta: &'a Delta,
+) -> Cow<'a, Delta> {
+    let Delta::ExecutorChanged { view } = delta else {
+        return Cow::Borrowed(delta);
+    };
+    let mut view = view.clone();
+    project_executor_decisions(issuer, record, &mut view);
+    Cow::Owned(Delta::ExecutorChanged { view })
 }
 
 pub(super) fn partition(scope: &Scope, record: &Record) -> Result<Partition, Refusal> {
@@ -131,10 +177,13 @@ async fn snapshot_response(
         masked: &|node| masked.contains(node),
         activity: true,
     };
-    let (snapshot, epoch) = hub
+    let (mut snapshot, epoch) = hub
         .snapshot(&projection)
         .map_err(|_| Refusal::UNAVAILABLE)?
         .ok_or(Refusal::NOT_FOUND)?;
+    if let Some(view) = &mut snapshot.executor {
+        project_executor_decisions(issuer, &record, view);
+    }
     issuer
         .authority
         .audit_grant_use(&record, "grant_snapshot", Some(&scope))?;
@@ -297,4 +346,106 @@ pub(super) fn error(refusal: Refusal) -> WebResponse {
 
 pub(crate) fn busy() -> WebResponse {
     error(Refusal::UNAVAILABLE)
+}
+
+#[cfg(test)]
+mod decision_tests {
+    use super::*;
+    use crate::enroll_oidc::signed_fixture::Fixture;
+    use crate::mission_control::authority::{Class, Permission};
+    use crate::mission_control::executor_wire::ExecutorConfig;
+    use crate::mission_control::tests::{config, issuer_with_config, transport_owner_records};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn g3_only_a_scoped_browser_approver_receives_a_decision_reference() {
+        let now = crate::storage::now_epoch_secs();
+        let oidc = Fixture::new_at(now).await;
+        let directory = tempfile::tempdir().unwrap();
+        let mut settings = config(&oidc.issuer());
+        settings.executor = Some(ExecutorConfig {
+            lifecycle_socket: directory.path().join("lifecycle.sock"),
+            node: "fixture.node".into(),
+            observe: true,
+            commands: vec!["decide".into(), "stop".into()],
+            poll_ms: 5_000,
+            human_socket: Some(directory.path().join("human.sock")),
+            human_credential_file: Some(directory.path().join("human.credential")),
+        });
+        let issuer = issuer_with_config(&oidc, &directory, false, settings).await;
+        let (owner, _, delegated) = transport_owner_records(&issuer, &oidc.issuer());
+        let (record, delegated) = (owner.record, delegated.record);
+        let now = crate::storage::now_epoch_secs();
+        let session = |id: &str| {
+            json!({
+                "session_id":id,"generation":2,"team_id":"fixture-team",
+                "harness":"claude","repo_identity":"fixture-repo","base_revision":"a".repeat(40),
+                "state":"needs_human","ready":true,"address":format!("{id}@fixture.node"), "observed_at":now*1000,
+                "attention":{"state":"awaiting_approval","stop_reason":null,"not_supported":[],
+                             "refused_permissions":0,
+                             "pending_approval":{"tool_label":"execute","expires_at":now+30,"approval_ref":id}},
+            })
+        };
+        let mut view: ExecutorView = serde_json::from_value(json!({
+            "node":"fixture.node","delivery":"live","observed_at":now*1000,
+            "available":{"state":"ok"},"truncated":false,
+            "sessions":[session("in-scope"), session("outside")],"templates":[],
+        }))
+        .unwrap();
+        issuer.observe_executor(&mut view);
+
+        let approval_refs = |view: &ExecutorView| {
+            view.sessions
+                .iter()
+                .map(|row| {
+                    row.attention
+                        .pending_approval
+                        .as_ref()
+                        .unwrap()
+                        .approval_ref
+                        .clone()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let mut approver = record.clone();
+        approver.grants = Grants::Granted {
+            preset: None,
+            permissions: vec![Permission::Approve],
+            scope: vec![Scope::Session {
+                node: "fixture.node".into(),
+                endpoint: "in-scope@fixture.node".into(),
+            }],
+            grant_name: "approve-one".into(),
+        };
+        let original = Delta::ExecutorChanged { view: view.clone() };
+        let projected = project_executor_decision_delta(&issuer, &approver, &original);
+        let Delta::ExecutorChanged { view: scoped } = projected.as_ref() else {
+            unreachable!()
+        };
+        assert_eq!(approval_refs(scoped), [Some("in-scope".into()), None]);
+        assert!(scoped.commands.iter().any(|verb| verb == "decide"));
+
+        let mut operator = record.clone();
+        operator.grants = Grants::Granted {
+            preset: None,
+            permissions: vec![Permission::Operate],
+            scope: vec![Scope::Fleet],
+            grant_name: "operate-only".into(),
+        };
+        let mut native = approver.clone();
+        native.class = Class::Native;
+        let mut machine = approver.clone();
+        machine.class = Class::Machine;
+        for unauthorized in [&operator, &native, &delegated, &machine] {
+            let mut projected = view.clone();
+            project_executor_decisions(&issuer, unauthorized, &mut projected);
+            assert_eq!(approval_refs(&projected), [None, None]);
+            assert!(!projected.commands.iter().any(|verb| verb == "decide"));
+        }
+
+        let mut owner_view = view.clone();
+        project_executor_decisions(&issuer, &record, &mut owner_view);
+        assert_eq!(approval_refs(&owner_view), approval_refs(&view));
+    }
 }

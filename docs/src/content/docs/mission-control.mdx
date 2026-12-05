@@ -116,17 +116,16 @@ approvals from the `executor` scope (session, generation, coarse tool label,
 expiry, and opaque approval reference, without decision digests, options, or tool arguments), and can open the
 node detail. When `executor.observe` is `true`, `executor.commands` includes
 `"decide"`, and `executor.human_socket` and `executor.human_credential_file`
-are configured, an **owner browser session** (`Class::Browser`, `Grants::Owner`)
-also sees **Approve** and **Deny** controls on executor-parked approvals;
-decisions route through `prepare`/`commit` to the executor's human door,
-binding to the displayed approval reference, tool label, and expiry without exposing options or tool
-arguments, recording the owner's OIDC identity in Mission Control's `audit`
-table joined by `request_id`, re-checking at point of effect, and surfacing
-expiry or prior-decision refusals (`Refused: expired`,
-`Refused: already decided`, `Refused: stale approval`). Viewers, machine tokens, and delegated sessions never get decide
-controls or command entitlement. Viewers see coarse request text from the
-attention scope only and never see executor approvals. Fleet history is planned
-separately.
+are configured, owner browsers and browsers with approval authority for the
+target see **Approve** and **Deny** on its parked requests. Decisions route
+through the executor's human door using the displayed approval reference,
+tool label, and expiry. The collector rechecks permission and scope before
+sending the decision, and the executor records the Mission Control actor as
+carrier-asserted provenance. The audited request ID joins the result to the
+collector's `audit` table. Requests displays expiry, prior-decision, and
+stale-approval refusals. Approval controls require human browser credentials.
+Viewers see coarse request text from the attention scope. Fleet history is
+planned separately.
 
 See [viewer configuration and revocation](/operations/fleet-observer/#planned-viewer-access).
 
@@ -137,6 +136,14 @@ See [viewer configuration and revocation](/operations/fleet-observer/#planned-vi
 Grant presets select the available controls. An owner has fleet access and
 administration. An operator has full observation and device approval within
 the configured scope. A viewer has scoped, coarse observation.
+An approver combines full observation, executor observation, and approval
+within the configured scope.
+Owners retain approval authority within their configured scope. The operator
+preset and the `operate` permission leave approval to an explicit `approve`
+grant or the `approver` preset. In a grant's `permissions` list, replace
+`decide` with `approve`. Existing scoped owner sessions must sign in again
+to pick up approval. Existing operator sessions may also need to sign in again to
+refresh their stored permissions.
 
 Cross-node exchange metadata identifies each counterpart only when the
 observer's grants cover that endpoint at its own node. When a counterpart
@@ -153,12 +160,13 @@ over both `email` and `group` selectors, matching both `iss` and `sub` claims
 exactly. Entries can specify an explicit `permissions` list in place of a
 `preset`. Enforced permissions are `observe` (read scope), `observe_full`
 (unredacted detail), `send` (bus messaging within scope), `operate` (executor
-lifecycle commands within node/executor/fleet scope), `device` (native device
-approval), and `admin` (token minting bounded by the minter's own `scope` and
+lifecycle commands within node/executor/fleet scope), `approve` (executor
+approval through the human door), `device` (native device approval), and
+`admin` (token minting bounded by the minter's own `scope` and
 `permissions`, including `--permission` on `mint machine`). Remaining grant
 vocabulary entries (`history`, `executor_observe`, `live_view`, `transcript`,
 `terminal_view`, `terminal_input`, `dispatch`, `steer`, `interrupt`, `resume`,
-`stop`, `decide`) are parsed and reserved for planned surfaces. A scoped `owner`
+`stop`) are parsed and reserved for planned surfaces. A scoped `owner`
 preset resolves as a scoped grant rather than fleet-wide `Owner`.
 Identical winning grants use the earliest expiry. Conflicting winning grants
 refuse login. The audit log shows which grants matched.

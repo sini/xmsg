@@ -25,6 +25,13 @@ pub(super) struct Commands {
     executor: Option<ExecutorConfig>,
     executor_view: Mutex<Option<ExecutorView>>,
     human_door: Option<HumanDoorConfig>,
+    #[cfg(test)]
+    before_decide_handoff: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
     work: Arc<Mutex<HashMap<String, usize>>>,
     rate: Mutex<HashMap<String, CommandRate>>,
     #[cfg(test)]
@@ -178,6 +185,8 @@ impl Commands {
             executor: None,
             executor_view: Mutex::default(),
             human_door: None,
+            #[cfg(test)]
+            before_decide_handoff: Mutex::default(),
             work: Arc::default(),
             rate: Mutex::default(),
             #[cfg(test)]
@@ -359,9 +368,10 @@ impl Commands {
                         .grants
                         .has_permission(super::authority::Permission::Send));
         }
-        if self.human_door.is_some()
-            && record.class == Class::Browser
-            && matches!(record.grants, Grants::Owner)
+        if self
+            .human_door
+            .as_ref()
+            .is_some_and(|door| self.decide_allowed(record, &door.node, None))
         {
             return true;
         }
@@ -370,6 +380,45 @@ impl Commands {
             config.commands.iter().any(|verb| verb != "decide")
                 && Self::executor_command_entitled(record, &config.node)
         })
+    }
+
+    pub(super) fn decide_allowed(
+        &self,
+        record: &Record,
+        node: &str,
+        target: Option<(&str, u64)>,
+    ) -> bool {
+        if !Self::can_approve(record)
+            || !self
+                .human_door
+                .as_ref()
+                .is_some_and(|door| door.node == node)
+        {
+            return false;
+        }
+        if record.grants.allows_executor_node(node) {
+            return true;
+        }
+        let Grants::Granted { scope, .. } = &record.grants else {
+            return false;
+        };
+        self.executor_view.lock().is_ok_and(|view| view.as_ref().is_some_and(|view| {
+            view.node == node && self.view_is_fresh(view) && view.available == ExecutorAvailability::Ok
+                && view.sessions.iter().any(|session| {
+                    target.is_none_or(|(id, generation)| session.session_id == id && session.generation == generation)
+                        && scope.iter().any(|allowed| {
+                            matches!(allowed, Scope::Session { node: allowed_node, endpoint }
+                                if allowed_node == node && session.address.as_deref() == Some(endpoint.as_str()))
+                        })
+                })
+        }))
+    }
+
+    fn can_approve(record: &Record) -> bool {
+        record.class == Class::Browser
+            && record
+                .grants
+                .has_permission(super::authority::Permission::Approve)
     }
 
     /// `operate` on the executor's node entitles a non-viewer record to executor commands.
@@ -745,13 +794,18 @@ impl Issuer {
                 Ok(record)
             }
             PreparedRequest::Decide(decide) => {
-                if record.class != Class::Browser || !matches!(record.grants, Grants::Owner) {
+                if !Commands::can_approve(&record) {
                     return Err(Refusal::FORBIDDEN);
                 }
-                let Some(door) = &self.commands.human_door else {
+                if self.commands.human_door.is_none() {
                     return Err(Refusal::UNAVAILABLE);
-                };
-                if door.node != decide.target.node {
+                }
+                let selector = &decide.target.selector;
+                if !self.commands.decide_allowed(
+                    &record,
+                    &decide.target.node,
+                    Some((&selector.session_id, selector.generation)),
+                ) {
                     return Err(Refusal::NOT_FOUND);
                 }
                 Ok(record)
@@ -1742,7 +1796,19 @@ impl Issuer {
                 / 1_000;
             let request_id = row.request_id.clone();
             let frozen_for_io = frozen.clone();
+            let effect_issuer = issuer.clone();
+            let record_id = row.record_id.clone();
             let outcome = tokio::task::spawn_blocking(move || {
+                use std::io::Write;
+                let issuer = effect_issuer.upgrade().ok_or(HumanDoorError::Refused("denied"))?;
+                let request = PreparedRequest::Decide(frozen_for_io.request.clone());
+                let carrier = {
+                    let state = issuer.authority.locked().map_err(|_| HumanDoorError::Refused("denied"))?;
+                    issuer.command_entitled(&state, &record_id, &request)
+                        .map_err(|_| HumanDoorError::Refused("denied"))?;
+                    state.human_decision_carrier(&record_id)
+                        .map_err(|_| HumanDoorError::Refused("denied"))?
+                };
                 let decision = match frozen_for_io.request.params.decision {
                     DecideChoice::Approve => "allow_once",
                     DecideChoice::Deny => "deny",
@@ -1761,6 +1827,35 @@ impl Issuer {
                         option_id: &frozen_for_io.approval.option_id,
                         decision,
                         confirmed_at,
+                        carrier: carrier.as_ref(),
+                    },
+                    |stream, frame| {
+                        #[cfg(test)]
+                        if let Some((entered, release)) = issuer.commands.before_decide_handoff.lock().unwrap().take() {
+                            entered.send(()).map_err(|_| HumanDoorError::Refused("fixture_timeout"))?;
+                            release.recv_timeout(std::time::Duration::from_secs(3))
+                                .map_err(|_| HumanDoorError::Refused("fixture_timeout"))?;
+                        }
+                        stream.set_nonblocking(true).map_err(|_| HumanDoorError::Unreachable)?;
+                        let sent = {
+                            let state = issuer.authority.locked().map_err(|_| HumanDoorError::Refused("denied"))?;
+                            issuer.command_entitled(&state, &record_id, &request)
+                                .map_err(|_| HumanDoorError::Refused("denied"))?;
+                            if state.human_decision_carrier(&record_id)
+                                .map_err(|_| HumanDoorError::Refused("denied"))? != carrier
+                            {
+                                return Err(HumanDoorError::Refused("denied"));
+                            }
+                            if issuer.commands.now() / 1_000 >= frozen_for_io.approval.expires_at {
+                                return Err(HumanDoorError::Refused("expired"));
+                            }
+                            stream.write(frame).map_err(|_| HumanDoorError::Unreachable)?
+                        };
+                        if sent != frame.len() {
+                            return Err(HumanDoorError::Unreachable);
+                        }
+                        stream.set_nonblocking(false).map_err(|_| HumanDoorError::EffectUnknown)?;
+                        Ok(())
                     },
                 )
             })
@@ -1809,9 +1904,10 @@ impl Issuer {
                     Phase::Refused => code.unwrap_or("refused"),
                     _ => "effect_unknown",
                 };
+                let grant_name = state.grant_name(&row.record_id).ok().flatten();
                 let _ = state.conn.execute(
-                    "INSERT INTO audit(at, action, principal, record_id, actor, on_behalf_of, node, endpoint, verb, request_id, outcome)
-                     VALUES (?, 'command_decide', ?, ?, ?, NULL, ?, NULL, 'decide', ?, ?)",
+                    "INSERT INTO audit(at, action, principal, record_id, actor, on_behalf_of, node, endpoint, verb, request_id, outcome, grant_name, receipt_id)
+                     VALUES (?, 'command_decide', ?, ?, ?, NULL, ?, NULL, 'decide', ?, ?, ?, ?)",
                     rusqlite::params![
                         now / 1_000,
                         row.principal,
@@ -1819,7 +1915,9 @@ impl Issuer {
                         row.principal,
                         frozen.request.target.node,
                         row.request_id,
-                        outcome_str
+                        outcome_str,
+                        grant_name,
+                        row.receipt_id
                     ],
                 );
                 if let Ok(Some(settled)) =
@@ -3294,6 +3392,231 @@ pub(super) mod tests {
         expires_at: i64,
     ) -> PreparedRequest {
         decide_req_with(id, at, node, decision, "execute", expires_at)
+    }
+
+    #[tokio::test]
+    async fn g3_approval_permission_is_distinct_and_scoped() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_human_door("fixture.node");
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = super::super::tests::config(&oidc.issuer());
+        cfg.executor = Some(executor_wire::ExecutorConfig {
+            lifecycle_socket: fake.door.human_socket.with_file_name("lifecycle.sock"),
+            node: fake.door.node.clone(),
+            observe: true,
+            commands: vec!["decide".into()],
+            poll_ms: 5000,
+            human_socket: Some(fake.door.human_socket.clone()),
+            human_credential_file: Some(fake.door.human_credential_file.clone()),
+        });
+        cfg.grants = serde_json::from_value(json!([
+            {"name":"reviewer","match":{"email":"reviewer@example.test"},"preset":"approver",
+             "scope":[{"kind":"node","node":"fixture.node"}],"expires_at":"never"},
+            {"name":"operator","match":{"email":"operate@example.test"},"permissions":["operate"],
+             "scope":[{"kind":"fleet"}],"expires_at":"never"},
+            {"name":"scoped-owner","match":{"email":"scoped-owner@example.test"},"preset":"owner",
+             "scope":[{"kind":"node","node":"fixture.node"}],"expires_at":"never"}
+        ]))
+        .unwrap();
+        let mut issuer = super::super::tests::issuer_with_config(&oidc, &dir, false, cfg).await;
+        let clock = Arc::new(ExactCommandAuthorityFixture::default());
+        Arc::get_mut(&mut issuer).unwrap().commands.fixture = Some(clock.clone());
+        let login = |email: &str, subject: &str| {
+            issuer
+                .authority
+                .login_with_grants(
+                    &crate::enroll_ca::VerifiedClaims {
+                        provider: oidc.issuer(),
+                        iss: oidc.issuer(),
+                        sub: subject.into(),
+                        email: Some(email.into()),
+                        email_verified: true,
+                        hd: None,
+                        groups: Vec::new(),
+                        preferred_username: None,
+                    },
+                    &oidc.issuer(),
+                    None,
+                    None,
+                    &[],
+                    None,
+                )
+                .unwrap()
+                .record
+        };
+        let reviewer = login("reviewer@example.test", "reviewer");
+        let operator = login("operate@example.test", "operator");
+        let expires = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let refused = prepare(
+            &issuer,
+            &operator,
+            "ws",
+            decide_req(7101, now_ms(), "fixture.node", "approve", expires),
+        );
+        assert_eq!(refused.err(), Some(Refusal::FORBIDDEN));
+        assert!(prepare(
+            &issuer,
+            &reviewer,
+            "ws",
+            decide_req(7102, now_ms(), "elsewhere", "approve", expires)
+        )
+        .is_err());
+        assert!(fake.received.lock().unwrap().is_empty());
+
+        let scoped_owner = login("scoped-owner@example.test", "scoped-owner");
+        prepare(
+            &issuer,
+            &scoped_owner,
+            "ws",
+            decide_req(7104, now_ms(), "fixture.node", "approve", expires),
+        )
+        .expect("a scoped owner can prepare an approval");
+        let prepared = prepare(
+            &issuer,
+            &reviewer,
+            "ws",
+            decide_req(7103, now_ms(), "fixture.node", "approve", expires),
+        )
+        .expect("a scoped approver can prepare");
+        commit(&issuer, &reviewer, "ws", &prepared).unwrap();
+        let id = format!("{:032x}", 7103_u128);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if lookup(&issuer, &reviewer, "ws", &id).unwrap().body["outcome"] == "admitted" {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        {
+            let calls = fake.received.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                calls[0]["carrier"],
+                json!({
+                    "kind":"mission_control","issuer":oidc.issuer(),"subject":"reviewer","actor":reviewer.principal
+                })
+            );
+        }
+        issuer
+            .commands
+            .rate
+            .lock()
+            .unwrap()
+            .remove(&reviewer.principal);
+        for (attempt, change) in ["carrier", "expiry", "permission", "scope", "revocation"]
+            .into_iter()
+            .enumerate()
+        {
+            let id = 7200 + attempt as u128;
+            let prepared = prepare(
+                &issuer,
+                &reviewer,
+                "ws",
+                decide_req(id, now_ms(), "fixture.node", "approve", expires),
+            )
+            .unwrap();
+            let (entered, entered_wait) = tokio::sync::oneshot::channel();
+            let (release, release_wait) = std::sync::mpsc::channel();
+            *issuer.commands.before_decide_handoff.lock().unwrap() = Some((entered, release_wait));
+            let committed = commit(&issuer, &reviewer, "ws", &prepared).unwrap();
+            assert_eq!(committed.body["outcome"], "effect_unknown", "{change}");
+            tokio::time::timeout(std::time::Duration::from_secs(3), entered_wait)
+                .await
+                .unwrap()
+                .unwrap();
+            if change == "carrier" {
+                let state = issuer.authority.locked().unwrap();
+                state
+                    .conn
+                    .execute(
+                        "UPDATE general_principals SET subject='new-subject' WHERE principal=?1",
+                        [&reviewer.principal],
+                    )
+                    .unwrap();
+                state.conn.execute("UPDATE general_records SET decision=json_set(decision,'$.proof.subject','new-subject') WHERE record_id=?1",
+                    [&reviewer.record_id]).unwrap();
+            } else if change == "expiry" {
+                clock.freeze_clock(expires * 1_000);
+            } else if change == "revocation" {
+                issuer.authority.revoke(&reviewer.record_id).unwrap();
+            } else {
+                issuer
+                    .authority
+                    .edit_fixture_record(&reviewer.record_id, |current| {
+                        let Grants::Granted {
+                            permissions, scope, ..
+                        } = &mut current.grants
+                        else {
+                            panic!("the reviewer must carry a scoped grant");
+                        };
+                        if change == "permission" {
+                            *permissions = vec![super::super::authority::Permission::Operate];
+                        } else {
+                            *scope = vec![Scope::Node {
+                                node: "elsewhere".into(),
+                            }];
+                        }
+                    });
+            }
+            release.send(()).unwrap();
+            let request_id = format!("{id:032x}");
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    let receipt = {
+                        let state = issuer.authority.locked().unwrap();
+                        store::reservation(&state.conn, &reviewer.principal, &request_id)
+                            .unwrap()
+                            .unwrap()
+                    };
+                    if receipt.state != Phase::Submitting {
+                        assert_eq!(receipt.state, Phase::Refused, "{change}");
+                        assert_eq!(
+                            receipt.code.as_deref(),
+                            Some(if change == "expiry" {
+                                "expired"
+                            } else {
+                                "denied"
+                            }),
+                            "{change}"
+                        );
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                fake.received.lock().unwrap().len(),
+                1,
+                "{change} crossed the human door"
+            );
+            if change == "carrier" {
+                let state = issuer.authority.locked().unwrap();
+                state
+                    .conn
+                    .execute(
+                        "UPDATE general_principals SET subject='reviewer' WHERE principal=?1",
+                        [&reviewer.principal],
+                    )
+                    .unwrap();
+                state.conn.execute("UPDATE general_records SET decision=json_set(decision,'$.proof.subject','reviewer') WHERE record_id=?1",
+                    [&reviewer.record_id]).unwrap();
+            } else if change == "expiry" {
+                clock.freeze_clock(0);
+            } else if change != "revocation" {
+                issuer
+                    .authority
+                    .edit_fixture_record(&reviewer.record_id, |current| {
+                        current.grants = reviewer.grants.clone();
+                    });
+            }
+        }
     }
 
     #[tokio::test]
