@@ -473,7 +473,7 @@ fn attention(
         ),
         None => (0, None),
     };
-    let last_decision = db.query_row("SELECT d.approval_id,d.decision,d.decider,(SELECT MAX(at) FROM audit WHERE request_id=d.approval_id AND event='native_decision_recorded') FROM decisions d WHERE d.session_id=?1 AND d.generation=?2 ORDER BY d.rowid DESC LIMIT 1",params![session,generation],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<i64>>(3)?))).optional().map_err(storage)?.map(|(approval_id,decision,decider,decided_at)| -> Result<_, ErrorCode> {
+    let last_decision = db.query_row("SELECT d.approval_id,d.decision,d.decider,(SELECT MAX(at) FROM audit WHERE request_id=d.approval_id AND event='native_decision_recorded') FROM decisions d WHERE d.session_id=?1 AND d.generation=?2 AND d.decision!='\"refused\"' ORDER BY d.rowid DESC LIMIT 1",params![session,generation],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<i64>>(3)?))).optional().map_err(storage)?.map(|(approval_id,decision,decider,decided_at)| -> Result<_, ErrorCode> {
         Ok(crate::approval::LastDecision {
             approval_id,
             decision: serde_json::from_str(&decision).map_err(storage)?,

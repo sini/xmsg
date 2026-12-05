@@ -343,7 +343,7 @@ impl Journal {
                 else {
                     return Err(ErrorCode::PendingMismatch);
                 };
-                if same_lineage(&tx, session_id, tp.id(), tp.binding().peer.pid)? {
+                if same_lineage(&tx, session_id, *generation, tp.id(), tp.binding().peer.pid)? {
                     audit(&tx, tp.id(), &request.request_id, "same_lineage", now)?;
                     return Err(ErrorCode::GrantDenied);
                 }
@@ -1193,11 +1193,10 @@ fn record_approval_decision(
     Ok((args.clone(), native, at))
 }
 
-struct ProcStat {
-    ppid: u32,
-    pgrp: i64,
-    session: i64,
-    starttime: u64,
+#[derive(Clone, Copy)]
+pub(crate) struct ProcStat {
+    pub(crate) ppid: u32,
+    pub(crate) pgrp: i64,
 }
 
 #[cfg(target_os = "linux")]
@@ -1211,7 +1210,7 @@ fn read_proc_stat(pid: u32) -> Result<ProcStat, ErrorCode> {
         .rsplit_once(") ")
         .ok_or(ErrorCode::AttestationUnavailable)?;
     let fields: Vec<&str> = rest.split_whitespace().collect();
-    if fields.len() <= 19 {
+    if fields.len() <= 2 {
         return Err(ErrorCode::AttestationUnavailable);
     }
     Ok(ProcStat {
@@ -1219,12 +1218,6 @@ fn read_proc_stat(pid: u32) -> Result<ProcStat, ErrorCode> {
             .parse()
             .map_err(|_| ErrorCode::AttestationUnavailable)?,
         pgrp: fields[2]
-            .parse()
-            .map_err(|_| ErrorCode::AttestationUnavailable)?,
-        session: fields[3]
-            .parse()
-            .map_err(|_| ErrorCode::AttestationUnavailable)?,
-        starttime: fields[19]
             .parse()
             .map_err(|_| ErrorCode::AttestationUnavailable)?,
     })
@@ -1235,13 +1228,14 @@ fn read_proc_stat(_pid: u32) -> Result<ProcStat, ErrorCode> {
     Err(ErrorCode::AttestationUnavailable)
 }
 
-fn pid_in_execution_lineage(caller_pid: u32, exec_pid: u32) -> Result<bool, ErrorCode> {
-    let exec_stat = read_proc_stat(exec_pid)?;
-    let caller_stat = read_proc_stat(caller_pid)?;
-    if caller_pid == exec_pid
-        || (exec_stat.pgrp > 0 && caller_stat.pgrp == exec_stat.pgrp)
-        || (exec_stat.session > 0 && caller_stat.session == exec_stat.session)
-    {
+pub(crate) fn pid_in_execution_lineage_with(
+    caller_pid: u32,
+    exec_pid: u32,
+    mut stat_fn: impl FnMut(u32) -> Result<ProcStat, ErrorCode>,
+) -> Result<bool, ErrorCode> {
+    let exec_stat = stat_fn(exec_pid)?;
+    let caller_stat = stat_fn(caller_pid)?;
+    if caller_pid == exec_pid || (exec_stat.pgrp > 0 && caller_stat.pgrp == exec_stat.pgrp) {
         return Ok(true);
     }
     let mut cur = caller_stat.ppid;
@@ -1250,15 +1244,9 @@ fn pid_in_execution_lineage(caller_pid: u32, exec_pid: u32) -> Result<bool, Erro
             break;
         }
         if cur == exec_pid {
-            let cur_stat = read_proc_stat(cur)?;
-            if cur_stat.starttime == exec_stat.starttime {
-                return Ok(true);
-            }
-            break;
+            return Ok(true);
         }
-        let Ok(cur_stat) = read_proc_stat(cur) else {
-            break;
-        };
+        let cur_stat = stat_fn(cur)?;
         if cur_stat.ppid == cur {
             break;
         }
@@ -1267,15 +1255,20 @@ fn pid_in_execution_lineage(caller_pid: u32, exec_pid: u32) -> Result<bool, Erro
     Ok(false)
 }
 
+fn pid_in_execution_lineage(caller_pid: u32, exec_pid: u32) -> Result<bool, ErrorCode> {
+    pid_in_execution_lineage_with(caller_pid, exec_pid, read_proc_stat)
+}
+
 fn same_lineage(
     tx: &Transaction<'_>,
     session_id: &str,
+    generation: u64,
     principal: &str,
     caller_pid: Option<u32>,
 ) -> Result<bool, ErrorCode> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (tx, session_id, principal, caller_pid);
+        let _ = (tx, session_id, generation, principal, caller_pid);
         return Err(ErrorCode::AttestationUnavailable);
     }
     let mut stmt = tx
@@ -1295,11 +1288,12 @@ fn same_lineage(
     {
         return Ok(true);
     }
+    let gen_i64 = sql_u64(generation)?;
     let mut exec_stmt = tx
-        .prepare("SELECT diagnostic_pid FROM executions WHERE session_id=?1 AND diagnostic_pid IS NOT NULL")
+        .prepare("SELECT diagnostic_pid FROM executions WHERE session_id=?1 AND generation=?2 AND diagnostic_pid IS NOT NULL")
         .map_err(storage)?;
     let exec_pids: Vec<i64> = exec_stmt
-        .query_map([session_id], |r| r.get(0))
+        .query_map(params![session_id, gen_i64], |r| r.get(0))
         .map_err(storage)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(storage)?;
