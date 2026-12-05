@@ -96,6 +96,57 @@ fn call_through_handler(service: &ControlService, id: &str) -> serde_json::Value
     serde_json::from_str(&reply).unwrap()
 }
 
+// A timeout after the request was written is not proof it was refused: replay to learn the outcome.
+#[test]
+fn a_dispatch_the_client_gave_up_on_is_admitted_and_its_replay_returns_the_receipt() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = base();
+    let service = service(&configuration(&f, true));
+    let root = tempfile::tempdir().unwrap();
+    let private = root.path().join("private");
+    std::fs::create_dir(&private).unwrap();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = private.join("lifecycle.sock");
+    let listener = crate::unix::bind_private_socket(&socket).unwrap();
+    let call = LifecycleCall {
+        request: ControlRequest::dispatch("late".into(), "brief".into()),
+        caller_context: None,
+    };
+    let first = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let (stream, _) = listener.accept().unwrap();
+            // A serve still starting: it reads and admits the request after the client's deadline.
+            std::thread::sleep(std::time::Duration::from_millis(2_500));
+            let _ = service.handle_lifecycle_connection(stream);
+        });
+        crate::human_operator::lifecycle_request(&socket, &call)
+    });
+    assert_eq!(first.unwrap_err(), ErrorCode::DeadlineExpired);
+    let admitted: i64 = journal_db(&configuration(&f, true))
+        .db
+        .query_row(
+            "SELECT COUNT(*) FROM admissions WHERE request_id='late'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(admitted, 1, "the late request was not admitted");
+    let replay = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let (stream, _) = listener.accept().unwrap();
+            service.handle_lifecycle_connection(stream).unwrap();
+        });
+        crate::human_operator::lifecycle_request(&socket, &call)
+    })
+    .unwrap();
+    assert!(replay.replayed, "the replay admitted the request again");
+    assert!(matches!(
+        replay.receipt.authorization,
+        Authorization::Allowed { .. }
+    ));
+    assert_eq!(replay.dispatch.unwrap().session_id, "session-1");
+}
+
 // G1: caller attestation.
 #[test]
 fn owner_trust_attests_a_same_uid_lifecycle_stream_without_a_daemon() {

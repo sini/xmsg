@@ -31,12 +31,14 @@ for descriptor in range(limit):
 with open(base + ".fd-proof", "w", encoding="utf-8") as output:
     json.dump({"matching_startup_sockets": matching, "inherited_sockets": inherited,
                "scanned": limit, "expected": expected}, output)
+import time
 if len(sys.argv) > 4 and sys.argv[3] == "slow-start":
     # A cold native start: nothing on the wire until the adapter is ready.
-    import time
     time.sleep(float(sys.argv[4]))
+# Every request answered late: no single reply is slow, the whole startup is.
+slow_each = float(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[3] == "slow-each" else 0
 if len(sys.argv) > 3 and sys.argv[3] == "stderr-die":
-    sys.stderr.write("fake adapter: refusing to start; credential sk-proj-AbCdEf0123456789XYZabcdef\n")
+    sys.stderr.write("fake adapter: refusing to start\n")
     sys.stderr.flush()
     sys.exit(7)
 session = "fake-native-session"
@@ -58,6 +60,8 @@ def configuration():
 for raw in sys.stdin:
     frame = json.loads(raw)
     method = frame.get("method")
+    if slow_each and method:
+        time.sleep(slow_each)
     with open(trace, "a", encoding="utf-8") as output:
         output.write(json.dumps(frame) + "\n")
         output.flush()
