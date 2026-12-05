@@ -63,8 +63,25 @@ fn template_identity(
     template: &DispatchTemplate,
     profile: &OwnerProfile,
 ) -> Result<String, ErrorCode> {
-    let bytes = serde_json::to_vec(&(revision, template, profile)).map_err(storage)?;
-    Ok(hex::encode(Sha256::digest(bytes)))
+    // Keep the v1 digest preimage stable across the approval-channel rename.
+    let capabilities =
+        serde_json::to_string(&template.resolved.required_capabilities).map_err(storage)?;
+    let legacy_capabilities = capabilities.replace(
+        "\"approval_required_provenance\"",
+        "\"human_mandatory_provenance\"",
+    );
+    let preimage = serde_json::to_string(&(revision, template, profile))
+        .map_err(storage)?
+        .replace("\"approval_checkpoints\":", "\"human_checkpoints\":")
+        .replace(
+            "\"review_mode\":\"approval_channel_only\"",
+            "\"review_mode\":\"human_only\"",
+        )
+        .replace(
+            &format!("\"required_capabilities\":{capabilities}"),
+            &format!("\"required_capabilities\":{legacy_capabilities}"),
+        );
+    Ok(hex::encode(Sha256::digest(preimage)))
 }
 
 pub(crate) fn require_template_identity(
