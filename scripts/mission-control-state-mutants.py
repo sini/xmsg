@@ -686,7 +686,7 @@ CASES.update({
     "m35-machine-capability": (
         'mission_control::command_limits_tests::sc11_machine_hello_never_grants_available_commands',
         'machine must not receive commands when fixture authority is available',
-        (edit(WEBSOCKET, 'issuer.commands.available() && record.class != super::authority::Class::Machine', 'issuer.commands.available()'),),
+        (edit(WEBSOCKET, 'super::authority::Class::Machine | super::authority::Class::Viewer', 'super::authority::Class::Viewer'),),
     ),
     "m39-intent-cap": (
         'mission_control::command_limits_tests::sc14_intent_cap_refuses_prepare_only_rows_at_exact_bound',
