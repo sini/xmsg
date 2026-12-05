@@ -445,6 +445,9 @@ pub(crate) struct StatusReport {
     /// Accepted so a refused registration cannot make the node unreadable; not in the viewer row.
     #[serde(default)]
     pub registration: Option<serde_json::Value>,
+    /// Informational events the runtime dropped under journal contention; not shown in the row.
+    #[serde(default)]
+    pub observe_drops: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1074,6 +1077,16 @@ mod tests {
         assert!(
             reply.is_ok_and(|reply| reply.list.unwrap().sessions.len() == 1),
             "a session's refused registration made the whole list unreadable"
+        );
+        let dropped =
+            include_str!("../../tests/vectors/executor-lifecycle/v1/list_reply_observe_drops.json");
+        let reply: Result<ControlReply, _> = serde_json::from_str(dropped);
+        assert_eq!(
+            reply
+                .map_err(|error| error.to_string())
+                .map(|reply| reply.list.unwrap().sessions[0].status.observe_drops),
+            Ok(Some(3)),
+            "a session's dropped-observation count made the list unreadable or was lost"
         );
 
         let dir = tempfile::tempdir().unwrap();
