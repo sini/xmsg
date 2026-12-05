@@ -341,6 +341,14 @@ impl RuntimeConfig {
         let config: Self =
             serde_json::from_slice(&bytes).map_err(|_| ErrorCode::InvalidConfiguration)?;
         config.validate()?;
+        // serve and check-config refuse up front a root whose runtime sockets cannot be bound.
+        if let Err(error) = crate::supervisor::check_runtime_root(&config.paths.runtime_root) {
+            eprintln!(
+                "xmsg-executor: paths.runtime_root {}: {error}",
+                config.paths.runtime_root.display()
+            );
+            return Err(ErrorCode::InvalidConfiguration);
+        }
         Ok(config)
     }
 
@@ -548,6 +556,24 @@ mod tests {
         let mut encoded = serde_json::to_value(&config).unwrap();
         encoded["enable_unqualified"] = serde_json::json!(true);
         assert!(serde_json::from_value::<RuntimeConfig>(encoded).is_err());
+    }
+
+    #[test]
+    fn a_runtime_root_too_long_for_its_sockets_is_refused_at_read() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("config.json");
+        let read = |runtime_root: PathBuf| {
+            let mut config = minimal(root.path());
+            config.paths.runtime_root = runtime_root;
+            std::fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            RuntimeConfig::read(&file).map(drop)
+        };
+        assert_eq!(read(root.path().join("runtime")), Ok(()));
+        assert_eq!(
+            read(root.path().join("r".repeat(100))),
+            Err(ErrorCode::InvalidConfiguration)
+        );
     }
 
     #[test]
