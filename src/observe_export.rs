@@ -432,7 +432,7 @@ fn kind(value: &str) -> EventKind {
 fn outcome(value: &str) -> Outcome {
     match value {
         "delivered" => Outcome::Delivered,
-        "queued" => Outcome::Queued,
+        "queued" | "queued_for_parked" => Outcome::Queued,
         "pending" => Outcome::Pending,
         "failed" => Outcome::Failed,
         "done" => Outcome::Done,
@@ -1441,6 +1441,12 @@ mod tests {
                 "known outcome was lost"
             );
         }
+        let mut parked_reply = event(1);
+        parked_reply.observation.outcome = Some("queued_for_parked".into());
+        assert_eq!(
+            wire(vec![parked_reply], &scope)["events"][0]["outcome"],
+            "queued"
+        );
         for reason in [
             "epoch_changed",
             "cursor_ahead",

@@ -102,6 +102,11 @@ roots still need registration, and an explicit revocation stays in force. See
 [Codex restart custody](/concepts/replies/#replies-stored-always-pushed-by-sender-kind) for
 stable message IDs, FIFO order, and accepted, pending and unknown handoffs.
 
+Replies accepted while the root is parked or awaiting re-attestation report
+`queued_for_parked`. The reply stays available for handoff to that root until
+its reply TTL expires. After the root accepts it, the same reply ID reports
+`pushed`.
+
 ## Operator revocation (`--revoke` / `--unrevoke`)
 
 Revocation parks a Codex root session. The session then refuses automatic re-admission until you

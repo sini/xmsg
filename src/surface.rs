@@ -3178,6 +3178,7 @@ async fn push_federated_reply(
         attachments: refs.to_vec(),
     };
     match crate::fed::send_federated_reply(fed_state, ret_host, &envelope).await {
+        Ok(response) if response["push_outcome"] == "queued_for_parked" => Ok("queued_for_parked"),
         Ok(_) => Ok("pushed"),
         Err(AppError::Gone { .. }) => Ok("sender_gone"),
         Err(error @ AppError::PeerMailboxFull(_)) => Err(error),
@@ -3463,7 +3464,7 @@ pub(crate) async fn stage_codex_reply(
             envelope,
             delivered_at: None,
         };
-        let mut record = {
+        let (mut record, held_for_parked) = {
             let db = local.db.lock().map_err(db_err)?;
             let tx = crate::observe_effects::transaction(local.db, &db).map_err(db_err)?;
             if live.is_some() {
@@ -3547,15 +3548,32 @@ pub(crate) async fn stage_codex_reply(
                     "codex session message queue is full".into(),
                 ));
             }
+            let held_for_parked = match live.as_ref() {
+                Some(snap) => {
+                    storage::codex_startup_pending_generation(
+                        &tx,
+                        &ret_session_id,
+                        snap.owner_pid,
+                        &snap.owner_starttime,
+                    )
+                    .map_err(db_err)?
+                        == Some(generation)
+                }
+                None => true,
+            };
+            let outcome = if held_for_parked {
+                "queued_for_parked"
+            } else {
+                "sender_gone"
+            };
             let record = if let Some(mut existing) =
                 storage::get_reply_by_pushed_id(&tx, &reply_id).map_err(db_err)?
             {
                 if existing.push_outcome.as_deref() != Some("pending") {
                     return Ok(Some(reply_attachments(&db, existing)?));
                 }
-                storage::update_reply_push_outcome(&tx, &reply_id, "sender_gone")
-                    .map_err(db_err)?;
-                existing.push_outcome = Some("sender_gone".into());
+                storage::update_reply_push_outcome(&tx, &reply_id, outcome).map_err(db_err)?;
+                existing.push_outcome = Some(outcome.into());
                 existing
             } else {
                 storage::insert_reply(
@@ -3563,13 +3581,13 @@ pub(crate) async fn stage_codex_reply(
                     message_id,
                     replier.1,
                     text,
-                    Some("sender_gone"),
+                    Some(outcome),
                     Some(&reply_id),
                 )
                 .map_err(db_err)?
             };
             tx.commit().map_err(db_err)?;
-            record
+            (record, held_for_parked)
         };
         crate::codex::recover_restart_root(local, &ret_session_id).await;
         {
@@ -3580,7 +3598,7 @@ pub(crate) async fn stage_codex_reply(
                 record = current;
             }
         }
-        if let Some(snap) = live {
+        if let Some(snap) = live.filter(|_| !held_for_parked) {
             let outcome =
                 try_push_codex_queued_message(local, &snap, &reply_id, &queued.envelope).await;
             if matches!(outcome, Ok("delivered")) {
@@ -3892,7 +3910,7 @@ async fn deliver_reply(
                 }
             };
             run_post_deliver_pause(&state.node_name, &reply_id).await;
-            if matches!(outcome, "pushed" | "stored") {
+            if matches!(outcome, "pushed" | "stored" | "queued_for_parked") {
                 if outcome == "pushed" && dest_session_id.is_some() {
                     if let Some(ref fed_state) = state.fed_state {
                         if fed_state

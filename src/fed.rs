@@ -4477,6 +4477,7 @@ pub async fn deliver_federated_reply_locally(
             {
                 return Ok(match record.push_outcome.as_deref() {
                     Some("pushed" | "accepted") => "pushed",
+                    Some("queued_for_parked") => "queued_for_parked",
                     Some("push_failed") => "push_failed",
                     _ => "sender_gone",
                 });
@@ -7285,7 +7286,7 @@ pub fn spawn_outbound_reply_poller(
                                 )
                                 .await
                                 {
-                                    Ok("pushed") => {}
+                                    Ok("pushed" | "queued_for_parked") => {}
                                     Ok("sender_gone") => {
                                         if let Ok(db) = fed_state.db.lock() {
                                             if matches!(
