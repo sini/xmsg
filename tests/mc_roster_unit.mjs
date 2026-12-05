@@ -842,3 +842,45 @@ test("NV-6 C2: a frame from an earlier live view never lands in the current one"
   store.applyMessage(frame("live-9", 2, "CURRENT"), 0, 0);
   assert.deepEqual(store.live.rows.map((r) => r.text), ["CURRENT"]);
 });
+
+test("X2 scopes session exchanges and inline attention to the selected address", async () => {
+  const { sessionPanel } = await import("../web/mc-roster/src/session-panel.ts");
+  const store = new RosterStore();
+  const address = "agent@laptop";
+  const endpoints = [{ descriptor: { id: address } }];
+  const own = { event: { from: address, to: "peer@elsewhere" } };
+  const incoming = { event: { from: "peer@elsewhere", to: address } };
+  const other = { event: { from: "other@laptop", to: "peer@elsewhere" } };
+  store.nodes.set("laptop", { node: "laptop", endpoints, exchanges: [own, other, incoming] });
+  const item = { id: "open", node: "laptop", endpoint: address, kind: "blocked_permission" };
+  store.attention.set("open", item);
+  store.attention.set("other", { ...item, id: "other", node: "elsewhere" });
+  store.attention.set("closed", { ...item, id: "closed", endpoint: "other@laptop" });
+  const selection = { kind: "endpoint", id: address, key: "fixture" };
+  const owner = sessionPanel(store, "laptop", selection, false);
+  assert.deepEqual(owner.exchanges, [own, incoming]);
+  assert.deepEqual(owner.requests, [item]);
+  assert.deepEqual(sessionPanel(store, "laptop", selection, true).exchanges, []);
+  assert.equal(sessionPanel(store, "laptop", { ...selection, id: "other@laptop" }, false), null);
+  store.nodes.get("laptop").history_hidden = true;
+  assert.equal(sessionPanel(store, "laptop", selection, false), null);
+});
+
+test("X2 uses the executor generation and never projects an executor for viewers", async () => {
+  const { sessionPanel } = await import("../web/mc-roster/src/session-panel.ts");
+  const store = new RosterStore();
+  store.capabilities = ["executor"];
+  store.nodes.set("laptop", { node: "laptop", endpoints: [], exchanges: [] });
+  const approval = { tool_label: "execute", expires_at: 101 };
+  store.executors.set("laptop", { available: { state: "ok" }, sessions: [
+    { session_id: "same", generation: 1, address: "old@laptop", attention: { state: "working" } },
+    { session_id: "same", generation: 2, address: "new@laptop", attention: { state: "awaiting_approval", pending_approval: approval } },
+  ] });
+  const selection = { kind: "executor", id: "same", generation: 2, key: "fixture" };
+  const owner = sessionPanel(store, "laptop", selection, false);
+  assert.equal(owner.address, "new@laptop");
+  assert.equal(owner.approval, approval);
+  assert.equal(sessionPanel(store, "laptop", selection, true), null);
+  assert.equal(sessionPanel(store, "laptop", { ...selection, generation: 3 }, false), null);
+  assert.equal(sessionPanel(store, "laptop", { ...selection, generation: 1 }, false).approval, undefined);
+});

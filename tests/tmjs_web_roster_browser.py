@@ -96,6 +96,7 @@ class FixtureState:
         self.app_origin = ""
         self.grant_executor = False
         self.executor_only_node = None
+        self.session_panel = False
         self.grant_commands = False
         self.prepared_commands = {}
         self.grant_live_view = False
@@ -412,6 +413,10 @@ def make_handler(state: FixtureState):
                          "endpoint": "b-input@laptop-a", "since": 1794999990001,
                          "detail": {"delivery": "delayed"}},
                     ])
+                if state.session_panel:
+                    items.append({"id": "att_session", "kind": "blocked_permission", "node": "laptop-a",
+                                  "endpoint": "claude-1@laptop-a", "since": 1794999990000,
+                                  "detail": {"delivery": "delayed"}})
                 ws_send_text(
                     conn,
                     json.dumps({
@@ -436,6 +441,15 @@ def make_handler(state: FixtureState):
                 return
 
             if kind == "node":
+                exchanges = []
+                if state.session_panel:
+                    for seq, sender, recipient in [
+                        (1, f"claude-1@{node_name}", "matching-peer@remote"),
+                        (2, "elsewhere@remote", "unrelated-peer@remote"),
+                    ]:
+                        exchanges.append({"event": {"sequence": seq, "observed_at": 1795000000000,
+                            "persisted_at": 1795000000000, "kind": "message_recorded", "from": sender,
+                            "to": recipient, "available": "not_recorded"}})
                 ws_send_text(
                     conn,
                     json.dumps({
@@ -454,7 +468,7 @@ def make_handler(state: FixtureState):
                                 },
                                 "activity": {"state": "unknown", "reason": "restarted", "state_epoch": "0a1b", "incarnation": 1, "revision": 2, "changed_at": 1794999900, "fresh_at": 1794999990},
                             }],
-                            "endpoints_truncated": False, "exchanges": [], "source_gaps": [],
+                            "endpoints_truncated": False, "exchanges": exchanges, "source_gaps": [],
                         }],
                     }),
                 )
@@ -921,6 +935,7 @@ def main():
                     ctx.close()
 
                     # LC-11: Executor sessions table (6 attention states, ready+address, hostile strings, unreachable stale, refused cleared)
+                    state.session_panel = True
                     state.idp_auto_approve = True
                     state.grant_executor = True
                     base_sessions = [
@@ -991,8 +1006,10 @@ def main():
                     page.keyboard.press("ArrowDown")
                     assert leaf.evaluate("(el) => el === document.activeElement")
                     page.keyboard.press("Enter")
-                    page.wait_for_selector("[data-executor-sessions='laptop-a']", timeout=5000)
-                    assert page.locator(".mc-tree-detail h2").first.text_content() == "s-6"
+                    selection = page.locator("[data-session-panel='executor']")
+                    expect(selection.get_by_role("heading", name="s-6", exact=True)).to_be_visible()
+                    expect(selection.get_by_role("button", name="Watch live")).to_have_count(0)
+                    expect(selection.get_by_role("button", name="Approve")).to_have_count(0)
                     sub = next(frame["sub"] for frame in state.client_frames[frame_start:]
                                if frame.get("scope", {}).get("kind") == "executor")
                     node_item.focus()
@@ -1005,7 +1022,19 @@ def main():
                         time.sleep(0.01)
                     node_item.focus()
                     page.keyboard.press("ArrowRight")
+                    leaf.wait_for(timeout=5000)
+                    endpoint = tree.locator("[aria-level='3'][aria-label*='</script>agent']")
+                    endpoint.click()
+                    panel = page.locator("[data-session-panel='endpoint']")
+                    expect(panel).to_contain_text("matching-peer@remote")
+                    expect(panel).not_to_contain_text("unrelated-peer@remote")
+                    expect(panel).to_contain_text("javascript:alert(1)")
+                    expect(panel).to_contain_text("Needs approval")
+                    assert page.evaluate("() => window.__pwn") is None
+                    panel.get_by_role("button", name="Close session panel").click()
+                    page.locator("[data-node='laptop-a'] button:has-text('Node detail')").click()
                     page.wait_for_selector("[data-executor-sessions='laptop-a']", timeout=5000)
+                    print("X2 endpoint panel scopes exchanges, context and requests PASS")
                     resumed = next(frame["sub"] for frame in reversed(state.client_frames[frame_start:])
                                    if frame.get("scope", {}).get("kind") == "executor")
                     assert resumed != sub
@@ -1117,6 +1146,7 @@ def main():
                     state.scenario = "normal"
                     state.grant_live_view = False
                     # LC-11 command gesture. The ungranted context above exposed only the table.
+                    state.session_panel = False
                     state.grant_commands = True
                     state.executor_view = {
                         "node": "laptop-a", "delivery": "delayed", "observed_at": 1795000000000,

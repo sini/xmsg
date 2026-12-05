@@ -58,6 +58,21 @@ executor is absent, still loading, unreachable, or refusing access.
 A fresh complete snapshot clears recovered gap notices. If an open tab
 still shows an old notice, reload it to fetch the latest snapshot.
 
+### Planned session panel
+
+Select an endpoint or executor session in the fleet tree to inspect it in
+the side pane. The panel shows the selected identity, available activity
+and its age, and open requests for that identity. Executor selections are
+scoped to the session generation.
+
+Owners can see reported context and recent exchange metadata for the
+selected address when it appears as the sender or recipient. An empty
+exchange list means the browser has no matching reports in its current
+view. Viewers see activity and requests within their existing projection.
+
+The panel has places for Live and Decide controls when the corresponding
+features are available to the connection.
+
 ## Planned Mission Control command protocol
 
 The command protocol is planned. The production collector keeps the command
