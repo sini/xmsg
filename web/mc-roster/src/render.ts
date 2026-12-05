@@ -1,3 +1,5 @@
+import { executorCommandEnabled, reviewText } from "./commands.ts";
+import type { CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import {
   activityGlyph,
   formatAgeMs,
@@ -5,7 +7,7 @@ import {
   RosterStore,
   sortEndpoints,
 } from "./projection.ts";
-import type { EndpointEntry, NodeView } from "./protocol.ts";
+import type { EndpointEntry, ExecutorView, NodeView } from "./protocol.ts";
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -21,6 +23,12 @@ function el<K extends keyof HTMLElementTagNameMap>(
 export interface RenderCallbacks {
   onSelectNode: (nodeName: string | null) => void;
   onReconnect: () => void;
+  command: CommandState | null;
+  launchDraft: LaunchDraft;
+  onDraft: (draft: LaunchDraft) => void;
+  onPrepare: (command: ExecutorCommand) => void;
+  onCommit: () => void;
+  onDismissCommand: () => void;
 }
 
 export class RosterRenderer {
@@ -108,6 +116,10 @@ export class RosterRenderer {
     // Roster body (suppressed when stoppedAuth)
     if (!store.stoppedAuth && hasSynced) {
       frag.appendChild(this.renderViewPicker(store, cb));
+      if (!this.viewer && cb.command &&
+          (this.view === "requests" || cb.command.request.target.node !== store.selectedNode)) {
+        frag.appendChild(this.renderCommand(cb.command, false, serverNow, cb));
+      }
       if (this.view === "requests") {
         frag.appendChild(this.renderRequests(store, serverNow, cb));
       } else {
@@ -128,11 +140,24 @@ export class RosterRenderer {
       }
     }
 
-    const focusedView = document.activeElement?.getAttribute("data-mc-view");
+    const focused = document.activeElement;
+    const insideRoster = focused instanceof HTMLElement && this.liveRoot.contains(focused);
+    const focusedView = insideRoster ? focused.getAttribute("data-mc-view") : null;
+    const field = insideRoster ? focused.dataset.executorField : undefined;
     this.liveRoot.replaceChildren(frag);
     if (focusedView) {
-      for (const button of this.liveRoot.querySelectorAll<HTMLElement>("[data-mc-view]")) {
-        if (button.getAttribute("data-mc-view") === focusedView) button.focus();
+      const restored = Array.from(this.liveRoot.querySelectorAll<HTMLElement>("[data-mc-view]"))
+        .find((button) => button.getAttribute("data-mc-view") === focusedView);
+      restored?.focus({ preventScroll: true });
+    }
+    if (field) {
+      const restored = Array.from(this.liveRoot.querySelectorAll<HTMLElement>("[data-executor-field]"))
+        .find((candidate) => candidate.dataset.executorField === field);
+      restored?.focus({ preventScroll: true });
+      if ((focused instanceof HTMLTextAreaElement || focused instanceof HTMLInputElement) &&
+          (restored instanceof HTMLTextAreaElement || restored instanceof HTMLInputElement) &&
+          focused.selectionStart !== null && focused.selectionEnd !== null) {
+        restored.setSelectionRange(focused.selectionStart, focused.selectionEnd);
       }
     }
     this.flushAnnouncements(store);
@@ -380,7 +405,8 @@ export class RosterRenderer {
     head.appendChild(closeBtn);
     panel.appendChild(head);
 
-    if (!this.viewer) {
+    if (!this.viewer &&
+        !executorCommandEnabled(store, nv.node, "dispatch") && !executorCommandEnabled(store, nv.node, "stop")) {
       const manageBox = el("div", "mc-manage-box");
       const manageBtn = el("button", "mc-btn", "Manage");
       manageBtn.type = "button";
@@ -439,12 +465,12 @@ export class RosterRenderer {
     }
 
     if (store.capabilities.includes("executor")) {
-      panel.appendChild(this.renderExecutorSessions(store, nv.node, serverNowMs));
+      panel.appendChild(this.renderExecutorSessions(store, nv.node, serverNowMs, cb));
     }
     return panel;
   }
 
-  private renderExecutorSessions(store: RosterStore, nodeName: string, serverNowMs: number): HTMLElement {
+  private renderExecutorSessions(store: RosterStore, nodeName: string, serverNowMs: number, cb: RenderCallbacks): HTMLElement {
     const box = el("section", "mc-executor-section");
     box.appendChild(el("h4", undefined, "Executor sessions"));
     const ev = store.executors.get(nodeName);
@@ -457,6 +483,15 @@ export class RosterRenderer {
     } else if (ev.available.state === "refused") {
       box.appendChild(el("p", "mc-muted", `Executor refused: ${ev.available.code}`));
     }
+    const canDispatch = !this.viewer && executorCommandEnabled(store, nodeName, "dispatch");
+    const canStop = !this.viewer && executorCommandEnabled(store, nodeName, "stop");
+    if (!this.viewer && cb.command?.request.target.node === nodeName) {
+      const canCommit = cb.command.request.verb === "dispatch" ? canDispatch : canStop;
+      box.appendChild(this.renderCommand(cb.command, canCommit, serverNowMs, cb));
+    }
+    if (canDispatch && ev.templates.length > 0) {
+      box.appendChild(this.renderLaunchForm(ev, cb));
+    }
     if (ev.sessions.length === 0) {
       box.appendChild(el("p", "mc-muted", "No executor sessions."));
       return box;
@@ -466,7 +501,9 @@ export class RosterRenderer {
     table.setAttribute("data-executor-sessions", nodeName);
     const thead = el("thead");
     const hr = el("tr");
-    for (const c of ["Team", "Harness", "Repository", "Base", "Session / Gen", "State", "Attention", "Ready", "Changed"]) {
+    const columns = ["Team", "Harness", "Repository", "Base", "Session / Gen", "State", "Attention", "Ready", "Changed"];
+    if (canStop) columns.push("Actions");
+    for (const c of columns) {
       const th = el("th", undefined, c);
       th.setAttribute("scope", "col");
       hr.appendChild(th);
@@ -482,7 +519,8 @@ export class RosterRenderer {
       tr.appendChild(el("td", "mc-mono", row.repo_identity));
       tr.appendChild(el("td", "mc-mono", row.base_revision.slice(0, 8)));
       tr.appendChild(el("td", "mc-mono", `${row.session_id}#${row.generation}`));
-      const stateText = row.pre_launch_failure ? `${row.state} (${row.pre_launch_failure})` : row.state;
+      const stateLabel = row.state === "stopped" ? "Stopped" : row.state;
+      const stateText = row.pre_launch_failure ? `${stateLabel} (${row.pre_launch_failure})` : stateLabel;
       tr.appendChild(el("td", "mc-mono", stateText));
 
       const attTd = el("td");
@@ -521,10 +559,118 @@ export class RosterRenderer {
       const readyText = row.ready ? (row.address ? `ready (${row.address})` : "ready") : "not ready";
       tr.appendChild(el("td", "mc-mono", readyText));
       tr.appendChild(el("td", "mc-mono", formatAgeMs(serverNowMs - row.observed_at)));
+      if (canStop) {
+        const actions = el("td");
+        if (row.state !== "stopped" && row.pre_launch_failure === undefined) {
+          const stop = el("button", "mc-btn", "Stop");
+          stop.type = "button";
+          stop.disabled = cb.command !== null;
+          stop.setAttribute("aria-label", `Stop ${row.session_id} generation ${row.generation}`);
+          stop.addEventListener("click", () => cb.onPrepare({
+            verb: "stop",
+            target: { node: nodeName, selector: { kind: "execution", session_id: row.session_id, generation: row.generation } },
+            params: {},
+          }));
+          actions.appendChild(stop);
+        }
+        tr.appendChild(actions);
+      }
       tbody.appendChild(tr);
     }
     table.appendChild(tbody);
     box.appendChild(table);
+    return box;
+  }
+
+  private renderLaunchForm(view: ExecutorView, cb: RenderCallbacks): HTMLElement {
+    const form = el("form", "mc-command");
+    form.setAttribute("aria-label", "Prepare launch");
+    const fields = el("fieldset");
+    fields.disabled = cb.command !== null;
+    fields.appendChild(el("legend", undefined, "Launch a teammate"));
+
+    const template = el("select");
+    template.required = true;
+    template.dataset.executorField = "team";
+    const placeholder = el("option", undefined, "Select a template");
+    placeholder.value = "";
+    template.appendChild(placeholder);
+    for (const item of view.templates) {
+      const option = el("option", undefined,
+        `${item.team_id} · ${item.harness} · ${item.model.provider}/${item.model.name} · ${item.repo_identity}`);
+      option.value = item.team_id;
+      template.appendChild(option);
+    }
+    template.value = cb.launchDraft.team;
+
+    const base = el("input");
+    base.type = "text";
+    base.pattern = "[a-f0-9]{40}|[a-f0-9]{64}";
+    base.maxLength = 64;
+    base.spellcheck = false;
+    base.value = cb.launchDraft.base;
+    base.dataset.executorField = "base";
+
+    const brief = el("textarea");
+    brief.required = true;
+    brief.rows = 4;
+    brief.value = cb.launchDraft.brief;
+    brief.dataset.executorField = "brief";
+    const draft = () => cb.onDraft({ team: template.value, base: base.value, brief: brief.value });
+    for (const [text, field] of [["Template", template], ["Base revision (optional)", base], ["Brief", brief]] as const) {
+      const label = el("label", undefined, text);
+      label.appendChild(field);
+      fields.appendChild(label);
+      field.addEventListener("input", draft);
+    }
+    const prepare = el("button", "mc-btn", "Review launch");
+    prepare.type = "submit";
+    fields.appendChild(prepare);
+    form.appendChild(fields);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const selected = view.templates.find((item) => item.team_id === template.value);
+      if (!selected || !form.reportValidity()) return;
+      cb.onPrepare({
+        verb: "dispatch",
+        target: { node: view.node, selector: { kind: "team", team_id: selected.team_id } },
+        params: { brief: brief.value, harness: selected.harness, ...(base.value ? { base_revision: base.value } : {}) },
+      });
+    });
+    return form;
+  }
+
+  private renderCommand(command: CommandState, canCommit: boolean, serverNowMs: number, cb: RenderCallbacks): HTMLElement {
+    const box = el("section", "mc-command");
+    const verb = command.request.verb === "dispatch" ? "Launch" : "Stop";
+    box.setAttribute("aria-label", `${verb} command`);
+    if (command.stage === "preparing" || command.stage === "committing") {
+      box.appendChild(el("p", undefined, command.stage === "preparing" ? "Preparing command…" : "Waiting for receipt…"));
+    } else if (command.stage === "review") {
+      box.appendChild(el("h5", undefined, `Review ${verb.toLowerCase()}`));
+      box.appendChild(el("pre", "mc-command-review", reviewText(command.prepared.presentation)));
+      const confirm = el("button", "mc-btn", `Confirm ${verb.toLowerCase()}`);
+      confirm.type = "button";
+      confirm.dataset.executorField = "confirm";
+      confirm.disabled = !canCommit || serverNowMs >= command.prepared.expires_at;
+      confirm.addEventListener("click", cb.onCommit);
+      box.appendChild(confirm);
+      if (confirm.disabled) {
+        box.appendChild(el("p", "mc-muted", "This review has expired or the executor is unavailable."));
+      }
+    } else if (command.stage === "receipt") {
+      box.appendChild(el("h5", undefined, "Command receipt"));
+      box.appendChild(el("pre", "mc-command-review", reviewText(command.receipt)));
+    } else {
+      box.appendChild(el("p", undefined, command.message));
+      box.appendChild(el("code", undefined, command.requestId));
+    }
+    if (command.stage !== "committing") {
+      const dismiss = el("button", "mc-btn", command.stage === "review" ? "Cancel review" : "Dismiss command");
+      dismiss.type = "button";
+      dismiss.addEventListener("click", cb.onDismissCommand);
+      box.appendChild(dismiss);
+    }
     return box;
   }
 

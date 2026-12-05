@@ -1,5 +1,8 @@
 use crate::{
-    control::{AdminCommand, AdmittedDispatch, ControlReply, ErrorCode, OwnerConfig},
+    control::{
+        AdminCommand, AdmittedDispatch, ControlReply, DispatchTemplate, ErrorCode, OwnerConfig,
+        OwnerProfile,
+    },
     protocol::{
         Action, Admission, Authorization, ControlRequest, ObservedEffect, OperationReceipt,
         Submission, Target,
@@ -43,6 +46,33 @@ fn fingerprint(principal: &str, input: &str, resolved: &str) -> String {
     hex::encode(Sha256::digest(format!(
         "executor-admission-v1\0{principal}\0{input}\0{resolved}"
     )))
+}
+
+fn template_identity(
+    revision: u64,
+    template: &DispatchTemplate,
+    profile: &OwnerProfile,
+) -> Result<String, ErrorCode> {
+    let bytes = serde_json::to_vec(&(revision, template, profile)).map_err(storage)?;
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
+
+pub(crate) fn require_template_identity(
+    config: &OwnerConfig,
+    template: &DispatchTemplate,
+    expected: Option<&str>,
+) -> Result<(), ErrorCode> {
+    if let Some(expected) = expected {
+        let profile = config
+            .profiles
+            .iter()
+            .find(|p| p.id == template.profile_id)
+            .ok_or(ErrorCode::StaleGeneration)?;
+        if template_identity(config.revision, template, profile)? != expected {
+            return Err(ErrorCode::StaleGeneration);
+        }
+    }
+    Ok(())
 }
 impl Journal {
     pub(crate) fn open_existing(path: &Path) -> Result<Self, ErrorCode> {
@@ -917,15 +947,21 @@ impl Journal {
             .defaults
             .iter()
             .filter(|d| can_dispatch_team(&d.team_id))
-            .map(|d| crate::protocol::TemplateSummary {
-                team_id: d.team_id.clone(),
-                harness: d.resolved.harness.clone(),
-                model: d.resolved.model.clone(),
-                repo_identity: d.resolved.workspace.repo_identity.clone(),
-                base_revision: d.resolved.workspace.base_revision.clone(),
-                profile_mode: d.resolved.profile.mode,
+            .filter_map(|d| profile(&configuration, &d.profile_id).ok().map(|p| (d, p)))
+            .map(|(d, p)| {
+                Ok(crate::protocol::TemplateSummary {
+                    team_id: d.team_id.clone(),
+                    harness: d.resolved.harness.clone(),
+                    model: d.resolved.model.clone(),
+                    repo_identity: d.resolved.workspace.repo_identity.clone(),
+                    base_revision: d.resolved.workspace.base_revision.clone(),
+                    profile_mode: d.resolved.profile.mode,
+                    profile_id: p.id.clone(),
+                    policy_revision: configuration.revision.to_string(),
+                    template_identity: template_identity(configuration.revision, d, p)?,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, ErrorCode>>()?;
         Ok(ControlReply {
             request_id: request_id.to_owned(),
             replayed: false,
@@ -1264,9 +1300,14 @@ pub(crate) fn admit_new(
             })
             .collect();
         if candidates.len() != 1 {
-            return Err(ErrorCode::InvalidConfiguration);
+            return Err(if args.requested.template_identity.is_some() {
+                ErrorCode::StaleGeneration
+            } else {
+                ErrorCode::InvalidConfiguration
+            });
         }
         let d = candidates[0];
+        require_template_identity(config, d, args.requested.template_identity.as_deref())?;
         let p = profile(config, &d.profile_id)?;
         if d.resolved.environment.host != config.local_host
             || p.project != d.resolved.environment.project

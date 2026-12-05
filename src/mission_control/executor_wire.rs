@@ -1,7 +1,7 @@
-use std::io::{BufReader, Write};
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +10,8 @@ use super::protocol::Delivery;
 const MAX_EXECUTOR_SESSIONS: usize = 64;
 const MAX_STRING_BYTES: usize = 4096;
 const MAX_REPLY_BYTES: usize = 262_144;
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn default_executor_poll_ms() -> u64 {
     5000
@@ -131,6 +133,8 @@ pub(crate) struct ExecutorView {
     pub truncated: bool,
     pub sessions: Vec<ExecutorSessionRow>,
     pub templates: Vec<TemplateSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
 }
 
 impl ExecutorView {
@@ -143,6 +147,7 @@ impl ExecutorView {
             truncated: false,
             sessions: Vec::new(),
             templates: Vec::new(),
+            commands: Vec::new(),
         }
     }
 }
@@ -183,8 +188,8 @@ pub(crate) struct ControlReply {
     pub request_id: String,
     pub replayed: bool,
     pub historical: bool,
-    pub receipt: serde_json::Value,
-    pub dispatch: Option<serde_json::Value>,
+    pub receipt: OperationReceipt,
+    pub dispatch: Option<AdmittedDispatch>,
     pub decision: Option<serde_json::Value>,
     #[serde(default)]
     pub pre_launch_failure: Option<PreLaunchFailure>,
@@ -198,6 +203,102 @@ pub(crate) struct ControlReply {
     pub turn_budget_refusal: Option<serde_json::Value>,
     #[serde(default)]
     pub list: Option<ListReport>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdmittedDispatch {
+    session_id: String,
+    #[serde(rename = "resolved")]
+    _resolved: ResolvedDispatch,
+    #[serde(default, rename = "delegated_verbs")]
+    _delegated_verbs: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(
+    dead_code,
+    reason = "strict mirror of the executor's dispatch envelope"
+)]
+struct ResolvedDispatch {
+    harness: String,
+    model: Model,
+    environment: serde_json::Value,
+    profile: serde_json::Value,
+    qualification: serde_json::Value,
+    workspace: serde_json::Value,
+    required_capabilities: Vec<String>,
+    budget: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OperationReceipt {
+    request_id: String,
+    target: Option<LifecycleTarget>,
+    authorization: Authorization,
+    admission: Admission,
+    submission: Submission,
+    observed_effect: ObservedEffect,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum LifecycleTarget {
+    Team {
+        team_id: String,
+    },
+    Session {
+        session_id: String,
+    },
+    Execution {
+        session_id: String,
+        generation: u64,
+    },
+    Turn {
+        session_id: String,
+        generation: u64,
+        turn_id: String,
+    },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum Authorization {
+    Unassessed,
+    Allowed { policy_revision: String },
+    Denied { code: String },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum Admission {
+    NotAdmitted,
+    Durable {
+        admission_id: String,
+        generation: u64,
+    },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Submission {
+    NotAttempted,
+    Submitted,
+    Unknown,
+    NotSupported,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum ObservedEffect {
+    NotObserved,
+    Injected { turn_id: String },
+    Interrupted { turn_id: String },
+    Ended,
+    Unknown { reason: String },
+    NotSupported { reason: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -243,6 +344,44 @@ pub(crate) struct TemplateSummary {
     pub repo_identity: String,
     pub base_revision: String,
     pub profile_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+}
+
+impl TemplateSummary {
+    pub(super) fn command_identity_present(&self) -> bool {
+        self.template_identity.as_ref().is_some_and(|identity| {
+            identity.len() == 64
+                && identity
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }) && self
+            .policy_revision
+            .as_ref()
+            .is_some_and(|revision| revision.parse::<u64>().is_ok())
+            && self.profile_id.as_ref().is_some_and(|id| !id.is_empty())
+    }
+
+    fn bounded(&self) -> bool {
+        [
+            &self.team_id,
+            &self.harness,
+            &self.model.provider,
+            &self.model.name,
+            &self.repo_identity,
+            &self.base_revision,
+            &self.profile_mode,
+        ]
+        .into_iter()
+        .chain(self.template_identity.iter())
+        .chain(self.policy_revision.iter())
+        .chain(self.profile_id.iter())
+        .all(|value| value.len() <= MAX_STRING_BYTES)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -339,6 +478,22 @@ impl ExecutorPoller {
         let req_id = format!("mc-poll-{}", self.seq);
         match self.exchange_list(&req_id) {
             Ok(WireReply::Ok { result }) => {
+                if result.request_id != req_id
+                    || result.receipt.request_id != req_id
+                    || result.receipt.target.is_some()
+                    || !matches!(result.receipt.admission, Admission::NotAdmitted)
+                    || !matches!(result.receipt.submission, Submission::NotAttempted)
+                    || !matches!(result.receipt.observed_effect, ObservedEffect::NotObserved)
+                {
+                    return self.refused("unattested", now_ms);
+                }
+                match result.receipt.authorization {
+                    Authorization::Allowed {
+                        ref policy_revision,
+                    } if !policy_revision.is_empty() => {}
+                    Authorization::Denied { ref code } => return self.refused(code, now_ms),
+                    _ => return self.refused("unattested", now_ms),
+                }
                 if let Some(list) = result.list {
                     let mut truncated = list.truncated;
                     let mut sessions =
@@ -376,21 +531,18 @@ impl ExecutorPoller {
                             replacement: item.status.replacement,
                         });
                     }
-                    let templates = list
-                        .templates
-                        .into_iter()
-                        .map(|t| TemplateSummary {
-                            team_id: bound_str(&t.team_id),
-                            harness: bound_str(&t.harness),
-                            model: Model {
-                                provider: bound_str(&t.model.provider),
-                                name: bound_str(&t.model.name),
-                            },
-                            repo_identity: bound_str(&t.repo_identity),
-                            base_revision: bound_str(&t.base_revision),
-                            profile_mode: bound_str(&t.profile_mode),
-                        })
-                        .collect();
+                    let mut templates = Vec::new();
+                    for template in list.templates {
+                        if templates.len() >= MAX_EXECUTOR_SESSIONS {
+                            truncated = true;
+                            break;
+                        }
+                        if !template.bounded() {
+                            truncated = true;
+                            continue;
+                        }
+                        templates.push(template);
+                    }
                     self.last_sessions = sessions;
                     self.last_templates = templates;
                     self.last_truncated = truncated;
@@ -403,24 +555,27 @@ impl ExecutorPoller {
                         truncated: self.last_truncated,
                         sessions: self.last_sessions.clone(),
                         templates: self.last_templates.clone(),
+                        commands: Vec::new(),
                     }
                 } else {
                     self.unavailable(ExecutorAvailability::Unreachable, now_ms)
                 }
             }
-            Ok(WireReply::Error { code }) => {
-                self.last_sessions.clear();
-                self.last_templates.clear();
-                self.last_truncated = false;
-                self.unavailable(
-                    ExecutorAvailability::Refused {
-                        code: bound_str(&code),
-                    },
-                    now_ms,
-                )
-            }
-            Err(()) => self.unavailable(ExecutorAvailability::Unreachable, now_ms),
+            Ok(WireReply::Error { code }) => self.refused(&code, now_ms),
+            Err(_) => self.unavailable(ExecutorAvailability::Unreachable, now_ms),
         }
+    }
+
+    fn refused(&mut self, code: &str, now_ms: i64) -> ExecutorView {
+        self.last_sessions.clear();
+        self.last_templates.clear();
+        self.last_truncated = false;
+        self.unavailable(
+            ExecutorAvailability::Refused {
+                code: bound_str(code),
+            },
+            now_ms,
+        )
     }
 
     fn unavailable(&self, available: ExecutorAvailability, now_ms: i64) -> ExecutorView {
@@ -436,16 +591,11 @@ impl ExecutorPoller {
             truncated: self.last_truncated,
             sessions: self.last_sessions.clone(),
             templates: self.last_templates.clone(),
+            commands: Vec::new(),
         }
     }
 
-    fn exchange_list(&self, request_id: &str) -> Result<WireReply<ControlReply>, ()> {
-        let uid = crate::agent::current_uid();
-        crate::client::caller_attribution::private_socket(&self.socket, uid).map_err(|_| ())?;
-        let mut stream = UnixStream::connect(&self.socket).map_err(|_| ())?;
-        let timeout = Duration::from_secs(2);
-        stream.set_read_timeout(Some(timeout)).map_err(|_| ())?;
-        stream.set_write_timeout(Some(timeout)).map_err(|_| ())?;
+    fn exchange_list(&self, request_id: &str) -> Result<WireReply<ControlReply>, ExchangeError> {
         let call = LifecycleListCall {
             request: ListRequest {
                 version: 1,
@@ -458,36 +608,342 @@ impl ExecutorPoller {
                 deadline: None,
             },
         };
-        let mut payload = serde_json::to_vec(&call).map_err(|_| ())?;
-        payload.push(b'\n');
-        stream.write_all(&payload).map_err(|_| ())?;
-        stream.flush().map_err(|_| ())?;
-
-        let mut reader = BufReader::new(stream);
-        let mut line = Vec::new();
-        let mut byte = [0u8; 1];
-        loop {
-            let n = std::io::Read::read(&mut reader, &mut byte).map_err(|_| ())?;
-            if n == 0 || byte[0] == b'\n' {
-                break;
-            }
-            if line.len() >= MAX_REPLY_BYTES {
-                return Err(());
-            }
-            line.push(byte[0]);
-        }
-        if line.is_empty() {
-            return Err(());
-        }
-        serde_json::from_slice::<WireReply<ControlReply>>(&line).map_err(|_| ())
+        exchange(&self.socket, &encode(&call)?)
     }
+}
+
+#[derive(Clone)]
+pub(super) struct LocalExecutorSubmitter {
+    socket: PathBuf,
+}
+
+pub(super) enum ExecutorAction<'a> {
+    Dispatch {
+        template: &'a TemplateSummary,
+        brief: &'a str,
+        base_revision: Option<&'a str>,
+    },
+    Stop {
+        session_id: &'a str,
+        generation: u64,
+    },
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum ExecutorOutcome {
+    Admitted {
+        receipt: serde_json::Value,
+        session_id: Option<String>,
+    },
+    Refused {
+        code: &'static str,
+        executor_code: Option<String>,
+    },
+    EffectUnknown,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ExchangeError {
+    Unreachable,
+    Unattested,
+    MalformedRequest,
+    Ambiguous,
+}
+
+#[derive(Serialize)]
+struct LifecycleCommandCall<'a> {
+    request: LifecycleCommandRequest<'a>,
+}
+
+#[derive(Serialize)]
+struct LifecycleCommandRequest<'a> {
+    version: u16,
+    request_id: &'a str,
+    target: &'a LifecycleTarget,
+    #[serde(flatten)]
+    action: LifecycleVerb<'a>,
+    deadline: Option<i64>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "verb", content = "args", rename_all = "snake_case")]
+enum LifecycleVerb<'a> {
+    Dispatch {
+        brief: &'a str,
+        requested: RequestedDispatch<'a>,
+    },
+    Stop {},
+}
+
+#[derive(Serialize)]
+struct RequestedDispatch<'a> {
+    harness: &'a str,
+    model: &'a Model,
+    base_revision: Option<&'a str>,
+    template_identity: &'a str,
+}
+
+impl LocalExecutorSubmitter {
+    pub(super) fn new(socket: PathBuf) -> Self {
+        Self { socket }
+    }
+
+    pub(super) async fn submit(
+        &self,
+        request_id: &str,
+        action: ExecutorAction<'_>,
+    ) -> ExecutorOutcome {
+        let (target, action) = match action {
+            ExecutorAction::Dispatch {
+                template,
+                brief,
+                base_revision,
+            } => {
+                let Some(identity) = template
+                    .template_identity
+                    .as_deref()
+                    .filter(|_| template.command_identity_present())
+                else {
+                    return refused("target_changed", None);
+                };
+                (
+                    LifecycleTarget::Team {
+                        team_id: template.team_id.clone(),
+                    },
+                    LifecycleVerb::Dispatch {
+                        brief,
+                        requested: RequestedDispatch {
+                            harness: &template.harness,
+                            model: &template.model,
+                            base_revision,
+                            template_identity: identity,
+                        },
+                    },
+                )
+            }
+            ExecutorAction::Stop {
+                session_id,
+                generation,
+            } => (
+                LifecycleTarget::Execution {
+                    session_id: session_id.into(),
+                    generation,
+                },
+                LifecycleVerb::Stop {},
+            ),
+        };
+        let dispatch = matches!(action, LifecycleVerb::Dispatch { .. });
+        let call = LifecycleCommandCall {
+            request: LifecycleCommandRequest {
+                version: 1,
+                request_id,
+                target: &target,
+                action,
+                deadline: None,
+            },
+        };
+        let payload = encode(&call);
+        let socket = self.socket.clone();
+        let request_id = request_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            classify(
+                payload.and_then(|payload| exchange(&socket, &payload)),
+                &request_id,
+                &target,
+                dispatch,
+            )
+        })
+        .await
+        .unwrap_or(ExecutorOutcome::EffectUnknown)
+    }
+}
+
+fn refused(code: &'static str, executor_code: Option<String>) -> ExecutorOutcome {
+    ExecutorOutcome::Refused {
+        code,
+        executor_code,
+    }
+}
+
+fn executor_refusal(code: String, durable_denial: bool) -> ExecutorOutcome {
+    match code.as_str() {
+        "stale_generation" => refused("target_changed", None),
+        "attestation_unavailable" | "attestation_binding" | "peer_uid" => {
+            refused("unattested", None)
+        }
+        code if code.starts_with("caller_") => refused("unattested", None),
+        "grant_denied"
+        | "request_conflict"
+        | "profile_denied"
+        | "invalid_configuration"
+        | "unknown_target"
+        | "not_supported"
+        | "resource_limit"
+        | "deadline_expired"
+        | "malformed_frame"
+        | "human_required"
+        | "credential_denied" => refused("executor_refused", Some(code)),
+        _ if durable_denial => refused("executor_refused", Some(bound_str(&code))),
+        _ => ExecutorOutcome::EffectUnknown,
+    }
+}
+
+fn classify(
+    reply: Result<WireReply<ControlReply>, ExchangeError>,
+    request_id: &str,
+    target: &LifecycleTarget,
+    dispatch: bool,
+) -> ExecutorOutcome {
+    match reply {
+        Err(ExchangeError::Unreachable) => refused("executor_unreachable", None),
+        Err(ExchangeError::Unattested) => refused("unattested", None),
+        Err(ExchangeError::MalformedRequest) => {
+            refused("executor_refused", Some("malformed_frame".into()))
+        }
+        Err(ExchangeError::Ambiguous) => ExecutorOutcome::EffectUnknown,
+        Ok(WireReply::Error { code }) => executor_refusal(code, false),
+        Ok(WireReply::Ok { result })
+            if result.request_id == request_id
+                && result.receipt.request_id == request_id
+                && result.receipt.target.as_ref() == Some(target) =>
+        {
+            let receipt = result.receipt;
+            match (&receipt.authorization, &receipt.admission) {
+                (Authorization::Denied { code }, Admission::NotAdmitted)
+                    if matches!(receipt.submission, Submission::NotAttempted)
+                        && matches!(receipt.observed_effect, ObservedEffect::NotObserved) =>
+                {
+                    executor_refusal(code.clone(), true)
+                }
+                (
+                    Authorization::Allowed { policy_revision },
+                    Admission::Durable {
+                        admission_id,
+                        generation,
+                    },
+                ) if !policy_revision.is_empty()
+                    && !admission_id.is_empty()
+                    && *generation > 0
+                    && !matches!(target, LifecycleTarget::Execution { generation: expected, .. } if expected != generation) =>
+                {
+                    let session_id = result.dispatch.map(|dispatch| dispatch.session_id);
+                    if dispatch != session_id.is_some()
+                        || session_id
+                            .as_ref()
+                            .is_some_and(|id| id.is_empty() || id.len() > MAX_STRING_BYTES)
+                    {
+                        return ExecutorOutcome::EffectUnknown;
+                    }
+                    match serde_json::to_value(receipt) {
+                        Ok(receipt) => ExecutorOutcome::Admitted {
+                            receipt,
+                            session_id,
+                        },
+                        Err(_) => ExecutorOutcome::EffectUnknown,
+                    }
+                }
+                _ => ExecutorOutcome::EffectUnknown,
+            }
+        }
+        _ => ExecutorOutcome::EffectUnknown,
+    }
+}
+
+fn encode(call: &impl Serialize) -> Result<Vec<u8>, ExchangeError> {
+    let mut payload = serde_json::to_vec(call).map_err(|_| ExchangeError::MalformedRequest)?;
+    if payload.len() >= MAX_REQUEST_BYTES {
+        return Err(ExchangeError::MalformedRequest);
+    }
+    payload.push(b'\n');
+    Ok(payload)
+}
+
+fn exchange(socket: &Path, payload: &[u8]) -> Result<WireReply<ControlReply>, ExchangeError> {
+    use crate::client::caller_attribution as wire;
+    let uid = crate::agent::current_uid();
+    let endpoint = match wire::private_socket(socket, uid) {
+        Ok(identity) => identity,
+        Err(_) if !socket.exists() => return Err(ExchangeError::Unreachable),
+        Err(_) => return Err(ExchangeError::Unattested),
+    };
+    let deadline = Instant::now() + EXCHANGE_TIMEOUT;
+    let mut stream = wire::connect(socket, deadline).map_err(|_| ExchangeError::Unreachable)?;
+    let (peer_uid, _) = wire::socket_peer(stream.as_fd()).map_err(|_| ExchangeError::Unattested)?;
+    if peer_uid != uid || wire::private_socket(socket, uid).ok() != Some(endpoint) {
+        return Err(ExchangeError::Unattested);
+    }
+    stream
+        .set_nonblocking(false)
+        .map_err(|_| ExchangeError::Unreachable)?;
+
+    let mut written = 0;
+    while written < payload.len() {
+        let error = if written == 0 {
+            ExchangeError::Unreachable
+        } else {
+            ExchangeError::Ambiguous
+        };
+        stream
+            .set_write_timeout(Some(remaining(deadline).ok_or(error)?))
+            .map_err(|_| error)?;
+        match stream.write(&payload[written..]) {
+            Ok(0) => return Err(error),
+            Ok(count) => written += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(error),
+        }
+    }
+
+    let mut line = Vec::new();
+    let mut bytes = [0; 4096];
+    loop {
+        let time_left = remaining(deadline).ok_or(ExchangeError::Ambiguous)?;
+        stream
+            .set_read_timeout(Some(time_left))
+            .map_err(|_| ExchangeError::Ambiguous)?;
+        let count = match stream.read(&mut bytes) {
+            Ok(0) => return Err(ExchangeError::Ambiguous),
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(ExchangeError::Ambiguous),
+        };
+        if let Some(end) = bytes[..count].iter().position(|byte| *byte == b'\n') {
+            if line.len() + end > MAX_REPLY_BYTES || end + 1 != count {
+                return Err(ExchangeError::Ambiguous);
+            }
+            line.extend_from_slice(&bytes[..end]);
+            return serde_json::from_slice(&line).map_err(|_| ExchangeError::Ambiguous);
+        }
+        if line.len() + count > MAX_REPLY_BYTES {
+            return Err(ExchangeError::Ambiguous);
+        }
+        line.extend_from_slice(&bytes[..count]);
+    }
+}
+
+fn remaining(deadline: Instant) -> Option<Duration> {
+    let duration = deadline.checked_duration_since(Instant::now())?;
+    (!duration.is_zero()).then_some(duration)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::BufRead;
-    use std::os::unix::net::UnixListener;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    fn write_poll_reply(stream: &mut UnixStream, request: &str, mut reply: serde_json::Value) {
+        let request: serde_json::Value = serde_json::from_str(request).unwrap();
+        let id = request["request"]["request_id"].clone();
+        reply["request_id"] = id.clone();
+        reply["receipt"]["request_id"] = id;
+        writeln!(
+            stream,
+            "{}",
+            serde_json::json!({"status": "ok", "result": reply})
+        )
+        .unwrap();
+    }
 
     #[test]
     fn lc4_executor_config_strict_validation() {
@@ -541,7 +997,7 @@ mod tests {
         assert!(serde_json::from_str::<ControlReply>(extra).is_err());
 
         let dir = tempfile::tempdir().unwrap();
-        let sock_path = dir.path().join("lifecycle.sock");
+        let sock_path = dir.path().canonicalize().unwrap().join("lifecycle.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
         {
             use std::os::unix::fs::PermissionsExt;
@@ -550,23 +1006,19 @@ mod tests {
         }
         crate::client::caller_attribution::private_socket(&sock_path, crate::agent::current_uid())
             .unwrap();
-        let reply_line = format!(
-            "{{\"status\":\"ok\",\"result\":{}}}\n",
-            serde_json::to_string(&serde_json::from_str::<serde_json::Value>(raw).unwrap())
-                .unwrap()
-        );
+        let reply: serde_json::Value = serde_json::from_str(raw).unwrap();
         let server = std::thread::spawn(move || {
             // 1. Valid Ok reply
             let (mut s1, _) = listener.accept().unwrap();
             let mut req = String::new();
             BufReader::new(&mut s1).read_line(&mut req).unwrap();
             assert!(req.contains("\"verb\":\"list\""));
-            s1.write_all(reply_line.as_bytes()).unwrap();
+            write_poll_reply(&mut s1, &req, reply.clone());
             // 2. Valid Ok reply (seed before Unreachable)
             let (mut s2, _) = listener.accept().unwrap();
             let mut req2 = String::new();
             BufReader::new(&mut s2).read_line(&mut req2).unwrap();
-            s2.write_all(reply_line.as_bytes()).unwrap();
+            write_poll_reply(&mut s2, &req2, reply);
             // 3. Refused Error reply (must clear cached rows)
             let (mut s3, _) = listener.accept().unwrap();
             let mut req3 = String::new();
@@ -606,5 +1058,210 @@ mod tests {
         let v4 = poller.poll_once(3000);
         assert_eq!(v4.available, ExecutorAvailability::Unreachable);
         assert!(v4.sessions.is_empty());
+    }
+    fn current_template() -> TemplateSummary {
+        TemplateSummary {
+            team_id: "team".into(),
+            harness: "claude".into(),
+            model: Model {
+                provider: "fixture".into(),
+                name: "no-model".into(),
+            },
+            repo_identity: "repo".into(),
+            base_revision: "b".repeat(40),
+            profile_mode: "safe".into(),
+            template_identity: Some("a".repeat(64)),
+            policy_revision: Some("1".into()),
+            profile_id: Some("reviewed".into()),
+        }
+    }
+
+    async fn command_roundtrip(
+        request_id: &str,
+        action: ExecutorAction<'_>,
+        reply: &str,
+    ) -> (ExecutorOutcome, serde_json::Value) {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let directory_path = directory.path().canonicalize().unwrap();
+        let socket = directory_path.join("lifecycle.sock");
+        std::fs::set_permissions(&directory_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server_listener = listener.try_clone().unwrap();
+        let reply = reply.to_owned();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + EXCHANGE_TIMEOUT;
+            let mut stream = loop {
+                match server_listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("expected one executor connection: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(EXCHANGE_TIMEOUT)).unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut stream).read_line(&mut line).unwrap();
+            stream.write_all(reply.as_bytes()).unwrap();
+            serde_json::from_str(&line).unwrap()
+        });
+        let outcome = LocalExecutorSubmitter::new(socket)
+            .submit(request_id, action)
+            .await;
+        let observed = server.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        (outcome, observed)
+    }
+
+    #[tokio::test]
+    async fn lc5_dispatch_preserves_the_executor_admission_layers() {
+        let reply =
+            include_str!("../../tests/vectors/executor-lifecycle/v1/dispatch_admitted_reply.json");
+        let template = current_template();
+        let (outcome, observed) = command_roundtrip(
+            "vec-dispatch-ok",
+            ExecutorAction::Dispatch {
+                template: &template,
+                brief: "inspect",
+                base_revision: None,
+            },
+            reply,
+        )
+        .await;
+        let ExecutorOutcome::Admitted {
+            receipt,
+            session_id,
+        } = outcome
+        else {
+            panic!("expected a durable admission, got {outcome:?}");
+        };
+        assert_eq!(session_id.as_deref(), Some("session-2"));
+        assert_eq!(receipt["authorization"]["state"], "allowed");
+        assert_eq!(receipt["admission"]["state"], "durable");
+        assert_eq!(receipt["submission"], "not_attempted");
+        assert_eq!(receipt["observed_effect"]["state"], "not_observed");
+        assert_eq!(observed["request"]["request_id"], "vec-dispatch-ok");
+    }
+
+    #[tokio::test]
+    async fn lc8_command_denials_use_real_executor_replies() {
+        let cases = [
+            (
+                include_str!("../../tests/vectors/executor-lifecycle/v1/stop_stale_generation_reply.json"),
+                "target_changed",
+                None,
+            ),
+            (
+                include_str!("../../tests/vectors/executor-lifecycle/v1/dispatch_grant_denied_reply.json"),
+                "executor_refused",
+                Some("grant_denied"),
+            ),
+            (
+                include_str!("../../tests/vectors/executor-lifecycle/v1/dispatch_invalid_configuration_reply.json"),
+                "executor_refused",
+                Some("invalid_configuration"),
+            ),
+        ];
+        for (reply, code, executor_code) in cases {
+            let parsed: WireReply<ControlReply> = serde_json::from_str(reply).unwrap();
+            let WireReply::Ok { result } = parsed else {
+                panic!("a durable denial must be an Ok wire reply");
+            };
+            let template = current_template();
+            let target = result.receipt.target.as_ref().unwrap();
+            let action = match target {
+                LifecycleTarget::Execution {
+                    session_id,
+                    generation,
+                } => ExecutorAction::Stop {
+                    session_id,
+                    generation: *generation,
+                },
+                LifecycleTarget::Team { team_id } => {
+                    assert_eq!(team_id, &template.team_id);
+                    ExecutorAction::Dispatch {
+                        template: &template,
+                        brief: "inspect",
+                        base_revision: Some(&template.base_revision),
+                    }
+                }
+                _ => panic!("unexpected denied target {target:?}"),
+            };
+            let (actual, call) = command_roundtrip(&result.request_id, action, reply).await;
+            assert_eq!(actual, refused(code, executor_code.map(str::to_owned)));
+            assert_eq!(
+                call["request"]["target"],
+                serde_json::to_value(target).unwrap()
+            );
+            if matches!(target, LifecycleTarget::Team { .. }) {
+                assert_eq!(call["request"]["verb"], "dispatch");
+                assert_eq!(
+                    call["request"]["args"]["requested"]["template_identity"],
+                    "a".repeat(64)
+                );
+                assert_eq!(
+                    call["request"]["args"]["requested"]["base_revision"],
+                    template.base_revision
+                );
+            } else {
+                assert_eq!(call["request"]["verb"], "stop");
+                assert_eq!(call["request"]["args"], serde_json::json!({}));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn lc8_executor_failures_preserve_the_handoff_boundary() {
+        let directory = tempfile::tempdir().unwrap();
+        let submitter = LocalExecutorSubmitter::new(directory.path().join("missing.sock"));
+        let stop = || ExecutorAction::Stop {
+            session_id: "session-1",
+            generation: 2,
+        };
+        assert_eq!(
+            submitter.submit("mc-1", stop()).await,
+            refused("executor_unreachable", None)
+        );
+        for (response, expected) in [
+            ("", ExecutorOutcome::EffectUnknown),
+            (
+                "{\"status\":\"error\",\"code\":\"stale_generation\"}",
+                ExecutorOutcome::EffectUnknown,
+            ),
+            (
+                "{\"status\":\"error\",\"code\":\"storage\"}\n",
+                ExecutorOutcome::EffectUnknown,
+            ),
+            (
+                "{\"status\":\"error\",\"code\":\"attestation_unavailable\"}\n",
+                refused("unattested", None),
+            ),
+        ] {
+            assert_eq!(
+                command_roundtrip("mc-1", stop(), response).await.0,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn lc10_receipt_decoder_rejects_unknown_nested_fields() {
+        let raw = include_str!(
+            "../../tests/vectors/executor-lifecycle/v1/stop_stale_generation_reply.json"
+        );
+        let mut reply: serde_json::Value = serde_json::from_str(raw).unwrap();
+        reply["result"]["receipt"]["authorization"]["unexpected"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<WireReply<ControlReply>>(reply).is_err());
     }
 }

@@ -28,23 +28,35 @@ CLIENT_TEST = "mission_control_client::command_review::tests::"
 FRESH_AUTH = """        let checked = self
             .command_entitled(&state, &record.record_id, &request)
             .map_err(|_| "denied")
-            .and_then(|_| self.commands.binding(&request.target));"""
+            .and_then(|_| self.commands.bind(&request));"""
 EXISTS = """                if let Some(row) =
                     store::reservation(&state.conn, &record.principal, &request.request_id)"""
-FRESH_BINDING = """                if let Err(code) = self.commands.binding(&request.target) {
-                    return if code == "target_changed" {
-                        refused(
+FRESH_BINDING = """                let presentation = if request.executor.is_some() {
+                    self.commands.bind_executor(&mut request)
+                } else {
+                    self.commands.binding(&request.target).map(|()| {
+                        let target = &request.target;
+                        json!({
+                            "verb":"send","node":target.node,"endpoint":target.endpoint,
+                            "incarnation":target.incarnation,"state_epoch":target.state_epoch,
+                            "selector":target.selector,"params":[{"name":"text","value":request.params.text}]
+                        })
+                    })
+                };
+                let presentation = match presentation {
+                    Ok(presentation) => presentation,
+                    Err(code @ ("target_changed" | "unattested")) => {
+                        return refused(
                             &self.commands,
                             id,
                             &request.request_id,
                             code,
                             at,
                             Some(request.clone()),
-                        )
-                    } else {
-                        Err(Refusal::NOT_FOUND)
-                    };
-                }
+                        );
+                    }
+                    Err(_) => return Err(Refusal::NOT_FOUND),
+                };
 """
 AGE_CHECK = """                let requested = request.requested_at as i64;
                 if requested < at.saturating_sub(self.config.request_max_age_secs as i64 * 1000)
@@ -136,10 +148,12 @@ CASES = {
             edit(
                 COMMAND,
                 """        slot: WorkSlot,
-    ) {""",
+    ) {
+        let double = self""",
                 """        slot: WorkSlot,
         deferred_hash: Option<[u8; 32]>,
-    ) {""",
+    ) {
+        let double = self""",
             ),
             edit(
                 COMMAND,
@@ -192,7 +206,7 @@ CASES = {
     "m-sc4b-repeated-prepare-returns-different-digest": (
         STATE_TEST + "sc4_changed_prepare_conflicts_with_an_existing_reservation",
         "changed prepare disclosed the incumbent receipt",
-        (edit(COMMAND, "                    if row.digest == digest {", "                    if true {"),),
+        (edit(COMMAND, "                    if incumbent.client_digest() == client_digest {", "                    if true {"),),
     ),
     "m-sc4c-include-digest-in-reservation-identity": (
         STATE_TEST + CAS_TEST,
@@ -211,7 +225,8 @@ CASES = {
 ) -> Result<Option<Reservation>> {
     conn.query_row(
         "SELECT principal, record_id, request_id, request_json, digest, receipt_id, requested_at,
-                state, code, at, held_at, pending_hold
+                state, code, at, held_at, pending_hold,
+                (SELECT body FROM command_executor_receipts e WHERE e.receipt_id = command_reservations.receipt_id)
          FROM command_reservations WHERE principal = ? AND request_id = ? AND digest = ?",
         params![principal, request_id, digest],
         reservation_row,
@@ -232,13 +247,11 @@ pub(super) struct Transition""",
                 """        let row = store::reservation(&state.conn, &record.principal, request_id)
             .map_err(store_error)?
             .ok_or(Refusal::UNAVAILABLE)?;
-        #[cfg(test)]
-        if to == Phase::Submitting {""",
+        if to == Phase::Submitting && request.executor.is_some() {""",
                 """        let row = store::reservation_with_digest(&state.conn, &record.principal, request_id, &row.digest)
             .map_err(store_error)?
             .ok_or(Refusal::UNAVAILABLE)?;
-        #[cfg(test)]
-        if to == Phase::Submitting {""",
+        if to == Phase::Submitting && request.executor.is_some() {""",
             ),
             edit(
                 COMMAND,
@@ -649,10 +662,10 @@ CASES.update({
         (edit(
             COMMAND,
             """                    self.command_entitled(&state, &record.record_id, &incumbent)?;
-                    if row.digest == digest {""",
+                    if incumbent.client_digest() == client_digest {""",
             """                    self.command_entitled(&state, &record.record_id, &incumbent)?;
                     self.commands.charge_action(&record, at, Charge::Prepare)?;
-                    if row.digest == digest {""",
+                    if incumbent.client_digest() == client_digest {""",
         ),),
     ),
 })
@@ -661,7 +674,8 @@ CASES.update({
     "m02-shipped-gate": (
         'shipped_collector_withholds_all_command_carriers',
         'shipped hello advertised commands',
-        (edit(COMMAND, '        #[cfg(not(test))]\n        {\n            false\n        }\n    }\n\n    #[cfg(test)]\n    pub(super) async fn before_handoff(&self) -> bool {\n        let gate = self\n            .fixture\n            .as_ref()\n            .and_then(|fixture| fixture.handoff.lock().unwrap().take());\n        if let Some(gate) = gate {\n            gate.entered.notify_one();\n            gate.release.notified().await;\n            gate.drop_reply.load(std::sync::atomic::Ordering::SeqCst)\n        } else {\n            false\n        }\n    }\n\n', '        #[cfg(not(test))]\n        {\n            true\n        }\n    }\n\n    #[cfg(test)]\n    pub(super) async fn before_handoff(&self) -> bool {\n        let gate = self\n            .fixture\n            .as_ref()\n            .and_then(|fixture| fixture.handoff.lock().unwrap().take());\n        if let Some(gate) = gate {\n            gate.entered.notify_one();\n            gate.release.notified().await;\n            gate.drop_reply.load(std::sync::atomic::Ordering::SeqCst)\n        } else {\n            false\n        }\n    }\n\n'),),
+        (edit(WEBSOCKET, 'issuer.commands.available_to(&record)',
+              'issuer.commands.available_to(&record) || cfg!(not(test))'),),
     ),
     "m19-work-cap": (
         'mission_control::command_limits_tests::sc14_work_cap_refuses_fresh_commit_but_not_matching_replay',
@@ -686,7 +700,7 @@ CASES.update({
     "m35-machine-capability": (
         'mission_control::command_limits_tests::sc11_machine_hello_never_grants_available_commands',
         'machine must not receive commands when fixture authority is available',
-        (edit(WEBSOCKET, 'super::authority::Class::Machine | super::authority::Class::Viewer', 'super::authority::Class::Viewer'),),
+        (edit(WEBSOCKET, 'issuer.commands.available_to(&record)', 'issuer.commands.available_to(&record) || record.class == super::authority::Class::Machine'),),
     ),
     "m39-intent-cap": (
         'mission_control::command_limits_tests::sc14_intent_cap_refuses_prepare_only_rows_at_exact_bound',

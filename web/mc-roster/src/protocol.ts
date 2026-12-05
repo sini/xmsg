@@ -298,6 +298,8 @@ const ERROR_CODE = new Set([
   "unavailable",
   "internal",
 ]);
+const EXECUTOR_VERBS = new Set(["dispatch", "stop"]);
+const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const CAPABILITIES = new Set(["observe", "activity", "executor", "commands"]);
 
 function asObject(v: unknown, ctx: string, allowed: Set<string>): Record<string, unknown> {
@@ -461,7 +463,12 @@ export interface ExecutorTemplateRow {
   repo_identity: string;
   base_revision: string;
   profile_mode: string;
+  template_identity?: string;
+  policy_revision?: string;
+  profile_id?: string;
 }
+
+export type ExecutorVerb = "dispatch" | "stop";
 
 export interface ExecutorView {
   node: string;
@@ -471,7 +478,39 @@ export interface ExecutorView {
   truncated: boolean;
   sessions: ExecutorSessionRow[];
   templates: ExecutorTemplateRow[];
+  commands?: ExecutorVerb[];
 }
+
+export type PreparedCommand = {
+  v: 1;
+  type: "prepared";
+  re: number;
+  request_id: string;
+  intent: string;
+  expires_at: number;
+  digest: string;
+  presentation: {
+    verb: ExecutorVerb;
+    node: string;
+    selector: Record<string, unknown>;
+    params: { name: string; value: unknown }[];
+    template?: ExecutorTemplateRow;
+    attention?: unknown;
+  };
+};
+
+export type CommandReceipt = {
+  v: 1;
+  type: "receipt";
+  re?: number;
+  request_id: string;
+  receipt_id: string;
+  outcome: "admitted" | "refused" | "effect_unknown" | "held";
+  code?: string;
+  at: number;
+  lookup?: boolean;
+  executor?: unknown;
+};
 
 export type ServerMessage =
   | {
@@ -510,6 +549,8 @@ export type ServerMessage =
     }
   | { v: 1; type: "event"; sub: string; seq: number; cursor: string; replayed?: boolean; at: number; delta: Record<string, unknown> }
   | { v: 1; type: "gap"; sub: string; reason: string; unknown_loss: boolean; reset: boolean }
+  | PreparedCommand
+  | CommandReceipt
   | { v: 1; type: "tick"; server_at: number }
   | { v: 1; type: "error"; re?: number; code: string; fatal: boolean };
 
@@ -776,11 +817,33 @@ const EXECUTOR_SESSION_STATES = new Set([
   "stopped",
 ]);
 
+function decodeExecutorTemplate(item: unknown): ExecutorTemplateRow {
+  const t = asObject(item, "executor.template", new Set([
+    "team_id", "harness", "model", "repo_identity", "base_revision", "profile_mode",
+    "template_identity", "policy_revision", "profile_id",
+  ]));
+  const m = asObject(t.model, "executor.template.model", new Set(["provider", "name"]));
+  return {
+    team_id: asString(t.team_id, "executor.template.team_id"),
+    harness: asString(t.harness, "executor.template.harness"),
+    model: {
+      provider: asString(m.provider, "executor.template.model.provider"),
+      name: asString(m.name, "executor.template.model.name"),
+    },
+    repo_identity: asString(t.repo_identity, "executor.template.repo_identity"),
+    base_revision: asString(t.base_revision, "executor.template.base_revision"),
+    profile_mode: asString(t.profile_mode, "executor.template.profile_mode"),
+    ...(t.template_identity === undefined ? {} : { template_identity: asString(t.template_identity, "executor.template.template_identity") }),
+    ...(t.policy_revision === undefined ? {} : { policy_revision: asString(t.policy_revision, "executor.template.policy_revision") }),
+    ...(t.profile_id === undefined ? {} : { profile_id: asString(t.profile_id, "executor.template.profile_id") }),
+  };
+}
+
 function decodeExecutorView(raw: unknown): ExecutorView {
   const o = asObject(
     raw,
     "executor",
-    new Set(["node", "delivery", "observed_at", "available", "truncated", "sessions", "templates"]),
+    new Set(["node", "delivery", "observed_at", "available", "truncated", "sessions", "templates", "commands"]),
   );
   const availObj = asObject(o.available, "executor.available", new Set(["state", "code"]));
   const availState = asString(availObj.state, "executor.available.state");
@@ -845,25 +908,7 @@ function decodeExecutorView(raw: unknown): ExecutorView {
     if (s.replacement !== undefined) row.replacement = s.replacement;
     return row;
   });
-  const templates = asArray(o.templates, "executor.templates").map((item) => {
-    const t = asObject(
-      item,
-      "executor.template",
-      new Set(["team_id", "harness", "model", "repo_identity", "base_revision", "profile_mode"]),
-    );
-    const m = asObject(t.model, "executor.template.model", new Set(["provider", "name"]));
-    return {
-      team_id: asString(t.team_id, "executor.template.team_id"),
-      harness: asString(t.harness, "executor.template.harness"),
-      model: {
-        provider: asString(m.provider, "executor.template.model.provider"),
-        name: asString(m.name, "executor.template.model.name"),
-      },
-      repo_identity: asString(t.repo_identity, "executor.template.repo_identity"),
-      base_revision: asString(t.base_revision, "executor.template.base_revision"),
-      profile_mode: asString(t.profile_mode, "executor.template.profile_mode"),
-    };
-  });
+  const templates = asArray(o.templates, "executor.templates").map(decodeExecutorTemplate);
   return {
     node: asString(o.node, "executor.node"),
     delivery: asEnum(o.delivery, new Set(["live", "delayed"]), "executor.delivery"),
@@ -872,10 +917,13 @@ function decodeExecutorView(raw: unknown): ExecutorView {
     truncated: asBool(o.truncated, "executor.truncated"),
     sessions,
     templates,
+    commands: o.commands === undefined ? undefined : asArray(o.commands, "executor.commands").map(
+      (verb) => asEnum<ExecutorVerb>(verb, EXECUTOR_VERBS, "executor.commands[]"),
+    ),
   };
 }
 
-export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_MESSAGE_BYTES): ServerMessage {
+export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_MESSAGE_BYTES, commands = false): ServerMessage {
   if (utf8ByteLength(raw) > maxBytes) {
     throw new DecodeError(`server message exceeds ${maxBytes} bytes`);
   }
@@ -995,6 +1043,60 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         reset: asBool(o.reset, "gap.reset"),
       };
     }
+    case "prepared": {
+      if (!commands) throw new DecodeError("unsolicited prepared command");
+      asObject(o, "prepared", new Set(["v", "type", "re", "request_id", "intent", "expires_at", "digest", "presentation"]));
+      const p = asObject(o.presentation, "prepared.presentation", new Set(["verb", "node", "selector", "params", "template", "attention"]));
+      const verb = asEnum<ExecutorVerb>(p.verb, EXECUTOR_VERBS, "prepared.presentation.verb");
+      const selector = asObject(p.selector, "prepared.presentation.selector", new Set(
+        verb === "dispatch" ? ["kind", "team_id"] : ["kind", "session_id", "generation"],
+      ));
+      if (verb === "dispatch") {
+        if (selector.kind !== "team") throw new DecodeError("prepared dispatch requires team selector");
+        asString(selector.team_id, "prepared.selector.team_id");
+      } else {
+        if (selector.kind !== "execution") throw new DecodeError("prepared stop requires execution selector");
+        asString(selector.session_id, "prepared.selector.session_id");
+        asInt(selector.generation, "prepared.selector.generation", 1);
+      }
+      return {
+        v: 1,
+        type: "prepared",
+        re: asInt(o.re, "prepared.re", 1),
+        request_id: asString(o.request_id, "prepared.request_id"),
+        intent: asString(o.intent, "prepared.intent"),
+        expires_at: asInt(o.expires_at, "prepared.expires_at", 0),
+        digest: asString(o.digest, "prepared.digest"),
+        presentation: {
+          verb,
+          node: asString(p.node, "prepared.presentation.node"),
+          selector,
+          params: asArray(p.params, "prepared.presentation.params").map((item) => {
+            const field = asObject(item, "prepared parameter", new Set(["name", "value"]));
+            if (!Object.hasOwn(field, "value")) throw new DecodeError("prepared parameter missing value");
+            return { name: asString(field.name, "prepared parameter name"), value: field.value };
+          }),
+          ...(p.template === undefined ? {} : { template: decodeExecutorTemplate(p.template) }),
+          ...(p.attention === undefined ? {} : { attention: p.attention }),
+        },
+      };
+    }
+    case "receipt": {
+      if (!commands) throw new DecodeError("unsolicited command receipt");
+      asObject(o, "receipt", new Set(["v", "type", "re", "request_id", "receipt_id", "outcome", "code", "at", "lookup", "executor"]));
+      return {
+        v: 1,
+        type: "receipt",
+        re: o.re === undefined ? undefined : asInt(o.re, "receipt.re", 1),
+        request_id: asString(o.request_id, "receipt.request_id"),
+        receipt_id: asString(o.receipt_id, "receipt.receipt_id"),
+        outcome: asEnum(o.outcome, COMMAND_OUTCOMES, "receipt.outcome"),
+        code: o.code === undefined ? undefined : asString(o.code, "receipt.code"),
+        at: asInt(o.at, "receipt.at", 0),
+        lookup: o.lookup === undefined ? undefined : asBool(o.lookup, "receipt.lookup"),
+        executor: o.executor,
+      };
+    }
     case "tick": {
       asObject(o, "tick", new Set(["v", "type", "server_at"]));
       return { v: 1, type: "tick", server_at: asInt(o.server_at, "tick.server_at", 0) };
@@ -1011,7 +1113,6 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
       return out;
     }
     default:
-      // Includes prepare, prepared, commit, receipt, lookup (unsupported/unsolicited in inspect-only v1).
       throw new DecodeError(`unsupported or unsolicited message type: ${type}`);
   }
 }

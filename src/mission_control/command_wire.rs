@@ -35,6 +35,18 @@ pub(super) enum CommandRequest {
 #[serde(rename_all = "snake_case")]
 pub(super) enum Verb {
     Send,
+    Dispatch,
+    Stop,
+}
+
+impl Verb {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Send => "send",
+            Self::Dispatch => "dispatch",
+            Self::Stop => "stop",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -69,8 +81,127 @@ pub(super) struct Params {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum ExecutorSelector {
+    Team { team_id: String },
+    Execution { session_id: String, generation: u64 },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ExecutorTarget {
+    pub node: String,
+    pub selector: ExecutorSelector,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DispatchParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_revision: Option<String>,
+    pub brief: String,
+    pub harness: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StopParams {}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+pub(super) enum ExecutorParams {
+    Dispatch(DispatchParams),
+    Stop(StopParams),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ExecutorRequest {
+    pub target: ExecutorTarget,
+    pub params: ExecutorParams,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<super::executor_wire::TemplateSummary>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecutorPrepare {
+    params: ExecutorParams,
+    request_id: String,
+    requested_at: u64,
+    target: ExecutorTarget,
+    verb: Verb,
+}
+
+fn bounded_id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+}
+
+impl ExecutorPrepare {
+    fn into_request(self) -> Option<PreparedRequest> {
+        if !valid_request_id(&self.request_id) || !authority::valid_node(&self.target.node) {
+            return None;
+        }
+        let (session_id, generation) = match (&self.verb, &self.target.selector, &self.params) {
+            (
+                Verb::Dispatch,
+                ExecutorSelector::Team { team_id },
+                ExecutorParams::Dispatch(params),
+            ) if bounded_id(team_id)
+                && bounded_id(&params.harness)
+                && !params.brief.trim().is_empty()
+                && params.brief.len() <= MAX_EXECUTOR_TEXT_BYTES
+                && params.base_revision.as_deref().is_none_or(|base| {
+                    matches!(base.len(), 40 | 64)
+                        && base
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                }) =>
+            {
+                (team_id.clone(), 0)
+            }
+            (
+                Verb::Stop,
+                ExecutorSelector::Execution {
+                    session_id,
+                    generation,
+                },
+                ExecutorParams::Stop(_),
+            ) if bounded_id(session_id) && *generation != 0 => (session_id.clone(), *generation),
+            _ => return None,
+        };
+        Some(PreparedRequest {
+            target: Target {
+                node: self.target.node.clone(),
+                endpoint: String::new(),
+                incarnation: 0,
+                state_epoch: String::new(),
+                selector: Selector {
+                    generation,
+                    kind: SelectorKind::Execution,
+                    session_id,
+                },
+            },
+            params: Params {
+                text: String::new(),
+            },
+            request_id: self.request_id,
+            requested_at: self.requested_at,
+            verb: self.verb,
+            executor: Some(Box::new(ExecutorRequest {
+                target: self.target,
+                params: self.params,
+                template: None,
+            })),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PreparedRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<Box<ExecutorRequest>>,
     pub params: Params,
     pub request_id: String,
     pub requested_at: u64,
@@ -90,8 +221,23 @@ impl PreparedRequest {
         )
     }
 
+    pub(super) fn client_digest(&self) -> String {
+        if self
+            .executor
+            .as_ref()
+            .is_none_or(|executor| executor.template.is_none())
+        {
+            return self.digest();
+        }
+        let mut unbound = self.clone();
+        unbound.executor.as_mut().unwrap().template = None;
+        unbound.digest()
+    }
+
     fn valid(&self) -> bool {
-        valid_request_id(&self.request_id)
+        self.verb == Verb::Send
+            && self.executor.is_none()
+            && valid_request_id(&self.request_id)
             && authority::valid_endpoint(&self.target.node, &self.target.endpoint)
             && valid_request_id(&self.target.state_epoch)
             && self.target.selector.generation != 0
@@ -161,10 +307,22 @@ pub(super) fn decode(
     let value = Value::Object(fields);
     match kind.as_str() {
         Some("prepare") => {
-            let request: PreparedRequest = serde_json::from_value(value).map_err(|_| bad(id))?;
-            if !request.valid() {
-                return Err(bad(id));
-            }
+            let request = if matches!(value["verb"].as_str(), Some("dispatch" | "stop")) {
+                serde_json::from_value::<ExecutorPrepare>(value)
+                    .map_err(|_| bad(id))?
+                    .into_request()
+                    .ok_or_else(|| bad(id))?
+            } else {
+                if value.get("executor").is_some() {
+                    return Err(bad(id));
+                }
+                let request: PreparedRequest =
+                    serde_json::from_value(value).map_err(|_| bad(id))?;
+                if !request.valid() {
+                    return Err(bad(id));
+                }
+                request
+            };
             Ok(CommandRequest::Prepare { id, request })
         }
         Some("commit") => {

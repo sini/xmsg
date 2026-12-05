@@ -649,13 +649,14 @@ impl Issuer {
     }
 
     pub fn start(prepared: Prepared, authority: Arc<Authority>) -> Arc<Self> {
+        let commands = command::Commands::configured(prepared.config.executor.clone());
         Arc::new(Self {
             devices: device::Devices::default(),
             config: prepared.config,
             provider: prepared.provider,
             authority,
             key: prepared.key,
-            commands: command::Commands::withheld(),
+            commands,
             flows: Mutex::new(HashMap::new()),
             refreshing: Mutex::new(HashMap::new()),
         })
@@ -686,6 +687,10 @@ impl Issuer {
             .expect("new issuer is unique")
             .commands = command::Commands::with_double(fixture, double);
         issuer
+    }
+
+    pub(crate) fn observe_executor(&self, view: &mut executor_wire::ExecutorView) {
+        self.commands.observe_executor(view);
     }
 
     pub(crate) fn recover_commands(&self) -> Result<(), Error> {

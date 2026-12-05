@@ -474,7 +474,6 @@ impl State {
         self.generation.max(record.policy_generation)
     }
 
-    #[cfg(test)]
     pub(super) fn publish_command(&self, record_id: &str, reply: super::command::Reply) {
         for registration in self
             .live

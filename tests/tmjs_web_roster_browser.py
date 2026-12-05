@@ -93,6 +93,8 @@ class FixtureState:
         self.idp_origin = ""
         self.app_origin = ""
         self.grant_executor = False
+        self.grant_commands = False
+        self.prepared_commands = {}
         self.executor_view = None
 
     def wait_for_ws_conns(self, expected: int, timeout: float = 5.0) -> None:
@@ -305,7 +307,9 @@ def make_handler(state: FixtureState):
                                     "type": "hello",
                                     "re": msg["id"],
                                     "protocol": 1,
-                                    "capabilities": ["observe", "activity", "executor"] if state.grant_executor else ["observe", "activity"],
+                                    "capabilities": ["observe", "activity"]
+                                    + (["executor"] if state.grant_executor else [])
+                                    + (["commands"] if state.grant_commands else []),
                                     "connection": f"c_{state.ws_attempts}",
                                     "actor": {"principal": "p_1", "display": "owner", "class": "browser"},
                                     "lease_expires_at": 1795000010000,
@@ -319,6 +323,46 @@ def make_handler(state: FixtureState):
                                     },
                                 }),
                             )
+                        elif msg.get("type") == "prepare" and state.grant_commands:
+                            request_id = msg["request_id"]
+                            state.prepared_commands[request_id] = msg
+                            launch = msg["verb"] == "dispatch"
+                            review = {
+                                "verb": msg["verb"], "node": msg["target"]["node"],
+                                "selector": msg["target"]["selector"],
+                                "params": [
+                                    {"name": "brief", "value": msg["params"]["brief"]},
+                                    {"name": "base", "value": msg["params"].get("base_revision", "configured base")},
+                                ] if launch else [],
+                            }
+                            if launch:
+                                review["template"] = state.executor_view["templates"][0]
+                            else:
+                                review["attention"] = {"state": "unknown"}
+                            ws_send_text(conn, json.dumps({
+                                "v": 1, "type": "prepared", "re": msg["id"], "request_id": request_id,
+                                "intent": "intent_" + request_id, "digest": "sha256:" + "b" * 64,
+                                "expires_at": 1795000060000, "presentation": review,
+                            }))
+                        elif msg.get("type") == "commit" and state.grant_commands:
+                            request_id = msg["request_id"]
+                            prepare = state.prepared_commands[request_id]
+                            assert msg["intent"] == "intent_" + request_id
+                            assert msg["digest"] == "sha256:" + "b" * 64
+                            receipt = {
+                                "v": 1, "type": "receipt", "request_id": request_id,
+                                "receipt_id": "receipt_" + request_id, "at": 1795000000400,
+                            }
+                            ws_send_text(conn, json.dumps({
+                                **receipt, "re": msg["id"], "outcome": "effect_unknown",
+                            }))
+                            executor = {"receipt": {"authorization": "allowed", "admission": "durable",
+                                "submission": "not_attempted"}}
+                            if prepare["verb"] == "dispatch":
+                                executor["session_id"] = "new-session"
+                            ws_send_text(conn, json.dumps({
+                                **receipt, "outcome": "admitted", "executor": executor,
+                            }))
                         elif msg.get("type") == "subscribe":
                             sub = msg["sub"]
                             kind = msg["scope"]["kind"]
@@ -595,7 +639,7 @@ def main():
                             for u in ws_urls:
                                 assert u in ws_allowlist, f"off-allowlist ws: {u}"
                             hello = state.client_hellos[-1]
-                            assert hello["capabilities"] == ["observe", "activity", "executor"]
+                            assert hello["capabilities"] == ["observe", "activity", "executor", "commands"]
                             assert hello["require"] == ["observe"]
                             rows = page.locator("[data-node='laptop-a'] tbody tr")
                             assert rows.nth(0).get_attribute("data-endpoint") == "b-input@laptop-a"
@@ -860,6 +904,8 @@ def main():
                     page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
                     page.locator("[data-node='laptop-a'] button:has-text('Detail')").click()
                     page.wait_for_selector("[data-executor-sessions='laptop-a']", timeout=5000)
+                    assert page.get_by_role("form", name="Prepare launch").count() == 0
+                    assert page.get_by_role("button", name="Stop s-6 generation 1").count() == 0
                     tbl_text = page.locator("[data-executor-sessions='laptop-a']").text_content() or ""
                     for expected_lbl in [
                         "awaiting approval ▲ (review on executor human channel)",
@@ -904,6 +950,91 @@ def main():
                     page.wait_for_selector("text=Executor refused: peer_uid", timeout=5000)
                     assert page.locator("[data-executor-sessions='laptop-a']").count() == 0
                     ctx.close()
+                    # LC-11 command gesture. The ungranted context above exposed only the table.
+                    state.grant_commands = True
+                    state.executor_view = {
+                        "node": "laptop-a", "delivery": "delayed", "observed_at": 1795000000000,
+                        "available": {"state": "ok"}, "truncated": False, "commands": ["dispatch", "stop"],
+                        "sessions": [
+                            *base_sessions,
+                            {**base_sessions[5], "session_id": "never-launched", "pre_launch_failure": "invalid_configuration"},
+                        ],
+                        "templates": [{
+                            "team_id": "<b>team</b>", "harness": "codex",
+                            "model": {"provider": "fixture", "name": "review-model"},
+                            "repo_identity": "<script>template</script>", "base_revision": "a" * 40,
+                            "profile_mode": "manual", "profile_id": "approval-profile",
+                            "policy_revision": "7", "template_identity": "f" * 64,
+                        }],
+                    }
+                    ctx = browser.new_context()
+                    page = ctx.new_page()
+                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.locator("a[href='/login']").click()
+                    page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
+                    page.locator("[data-node='laptop-a'] button:has-text('Detail')").click()
+                    form = page.get_by_role("form", name="Prepare launch")
+                    expect(form).to_be_visible()
+                    assert page.get_by_role("button", name="Stop never-launched generation 1").count() == 0
+                    assert page.get_by_role("button", name="Stop s-4 generation 1").count() == 0
+                    expect(page.get_by_role("button", name="Stop s-6 generation 1")).to_be_visible()
+                    form.get_by_label("Template").select_option("<b>team</b>")
+                    form.get_by_label("Base revision (optional)").fill("d" * 40)
+                    form.get_by_label("Brief").fill("<script>hostile brief</script>\u202e full\nnext line")
+                    frame_start = len(state.client_frames)
+                    form.get_by_role("button", name="Review launch").click()
+                    review = page.get_by_role("region", name="Launch command")
+                    expect(review.get_by_role("button", name="Confirm launch")).to_be_enabled()
+                    review_text = review.locator("pre").text_content() or ""
+                    assert "<script>hostile brief</script>" in review_text and "full" in review_text and "next line" in review_text
+                    assert r"\u{202e}" in review_text and "\u202e" not in review_text
+                    assert "<script>template</script>" in review_text and "review-model" in review_text
+                    assert "approval-profile" in review_text and '"policy_revision": "7"' in review_text
+                    assert review.locator("script").count() == 0
+                    assert not any(f["type"] == "commit" for f in state.client_frames[frame_start:])
+                    review.get_by_role("button", name="Cancel review").click()
+                    form.get_by_role("button", name="Review launch").click()
+                    expect(review.get_by_role("button", name="Confirm launch")).to_be_enabled()
+                    assert not any(f["type"] == "commit" for f in state.client_frames[frame_start:])
+                    review.get_by_role("button", name="Confirm launch").click()
+                    expect(review).to_contain_text("new-session")
+                    expect(review).to_contain_text("admitted")
+                    launch_frames = [f for f in state.client_frames[frame_start:] if f["type"] in ("prepare", "commit")]
+                    assert [f["type"] for f in launch_frames] == ["prepare", "prepare", "commit"]
+                    assert launch_frames[-1]["request_id"] == launch_frames[1]["request_id"]
+                    assert launch_frames[1]["target"] == {
+                        "node": "laptop-a", "selector": {"kind": "team", "team_id": "<b>team</b>"},
+                    }
+                    assert launch_frames[1]["params"]["base_revision"] == "d" * 40
+                    review.get_by_role("button", name="Dismiss command").click()
+
+                    stop_start = len(state.client_frames)
+                    page.get_by_role("button", name="Stop s-6 generation 1").click()
+                    stop_review = page.get_by_role("region", name="Stop command")
+                    expect(stop_review).to_contain_text("s-6")
+                    expect(stop_review).to_contain_text("unknown")
+                    assert not any(f["type"] == "commit" for f in state.client_frames[stop_start:])
+                    stop_review.get_by_role("button", name="Confirm stop").click()
+                    expect(stop_review).to_contain_text("admitted")
+                    stop_frames = [f for f in state.client_frames[stop_start:] if f["type"] in ("prepare", "commit")]
+                    assert [f["type"] for f in stop_frames] == ["prepare", "commit"]
+                    assert stop_frames[0]["target"] == {
+                        "node": "laptop-a", "selector": {"kind": "execution", "session_id": "s-6", "generation": 1},
+                    }
+                    assert stop_frames[0]["params"] == {}
+                    stop_review.get_by_role("button", name="Dismiss command").click()
+                    ws_send_text(
+                        state.ws_conns[-1],
+                        json.dumps({
+                            "v": 1, "type": "event", "sub": "n2", "seq": 1, "cursor": "commands_c2",
+                            "at": 1795000005000,
+                            "delta": {"kind": "executor_changed", **state.executor_view, "commands": ["stop"]},
+                        }),
+                    )
+                    expect(form).to_have_count(0)
+                    expect(page.get_by_role("button", name="Stop s-6 generation 1")).to_be_visible()
+                    ctx.close()
+                    state.grant_commands = False
                     state.grant_executor = False
 
                     print("WR-1..WR-8a + LC-11 browser gate PASS")

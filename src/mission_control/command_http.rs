@@ -59,7 +59,7 @@ async fn inner(
     fence: Arc<Fence>,
 ) -> Result<WebResponse, Refusal> {
     let record = admission::authenticate(issuer, Route::Command, request.headers()).await?;
-    if record.class == Class::Machine {
+    if matches!(record.class, Class::Machine | Class::Viewer) {
         return Err(Refusal::FORBIDDEN);
     }
     let path = request.uri().path();
@@ -71,7 +71,7 @@ async fn inner(
     if request.method() != method || request.uri().query().is_some() {
         return Err(Refusal::INVALID);
     }
-    if !issuer.commands.available() {
+    if !issuer.commands.enabled() {
         return Err(Refusal::UNAVAILABLE);
     }
     let command = if let Some(request_id) = path.strip_prefix(RECEIPTS) {
@@ -105,6 +105,7 @@ async fn inner(
         }
     };
     let reply = issuer.command(&record, "http", command)?;
+    let reply = issuer.await_executor_receipt(&record, reply).await?;
     {
         let state = issuer.authority.locked()?;
         if let Some(request) = &reply.request {
