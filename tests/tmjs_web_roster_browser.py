@@ -1047,9 +1047,70 @@ def main():
                     expect(page.get_by_role("button", name="Stop s-6 generation 1")).to_be_visible()
                     ctx.close()
                     state.grant_commands = False
+
+                    # U2: Owner Requests tab shows awaiting_approval from executor scope (coarse tool_label + expiry, disabled Decide),
+                    # clears when state leaves awaiting_approval, and viewer sees 0 executor request rows.
+                    state.scenario = "auth_ssr_fixture"
+                    state.grant_executor = True
+                    u2_session = {
+                        "session_id": "s-u2", "generation": 2, "team_id": "team-a",
+                        "harness": "claude", "repo_identity": "repo-a", "base_revision": "a" * 40,
+                        "state": "needs_human",
+                        "attention": {
+                            "state": "awaiting_approval", "stop_reason": None,
+                            "not_supported": ["awaiting_answer"], "refused_permissions": 0,
+                            "pending_approval": {"tool_label": "execute", "expires_at": 1795000060},
+                        },
+                        "ready": True, "address": "svc:w@laptop-a", "observed_at": 1795000000000,
+                    }
+                    state.executor_view = {
+                        "node": "laptop-a", "delivery": "delayed", "observed_at": 1795000000000,
+                        "available": {"state": "ok"}, "truncated": False, "sessions": [u2_session], "templates": [],
+                    }
+                    ctx = browser.new_context()
+                    page = ctx.new_page()
+                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
+                    page.locator("button[data-mc-view='requests']").click()
+                    req_row = page.locator("[data-executor-request='laptop-a:s-u2:2']")
+                    expect(req_row).to_have_count(1, timeout=5000)
+                    req_text = req_row.text_content() or ""
+                    assert "laptop-a · s-u2#2 · needs approval (execute) · " in req_text, req_text
+                    assert "expires in " in req_text or "expired" in req_text, req_text
+                    expect(req_row.get_by_role("button", name="Decisions: not yet available")).to_be_disabled()
+                    # Transition away from awaiting_approval -> row disappears.
+                    cleared_session = dict(u2_session)
+                    cleared_session["state"] = "working"
+                    cleared_session["attention"] = {
+                        "state": "working", "stop_reason": None, "not_supported": [], "refused_permissions": 0,
+                    }
+                    ws_send_text(
+                        state.ws_conns[-1],
+                        json.dumps({
+                            "v": 1, "type": "event", "sub": "n2", "seq": 1, "cursor": "ex_u2_2", "at": 1795000005000,
+                            "delta": {
+                                "kind": "executor_changed", "node": "laptop-a", "delivery": "delayed",
+                                "observed_at": 1795000005000, "available": {"state": "ok"},
+                                "truncated": False, "sessions": [cleared_session], "templates": [],
+                            },
+                        }),
+                    )
+                    expect(req_row).to_have_count(0, timeout=5000)
+                    ctx.close()
+
+                    # Viewer never sees executor approvals in Requests.
+                    state.scenario = "requests_viewer"
+                    ctx = browser.new_context()
+                    page = ctx.new_page()
+                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
+                    page.locator("button[data-mc-view='requests']").click()
+                    page.wait_for_selector(".mc-requests", timeout=5000)
+                    assert page.locator("[data-executor-request]").count() == 0
+                    ctx.close()
                     state.grant_executor = False
 
-                    print("WR-1..WR-8a + LC-11 browser gate PASS")
+                    print("WR-1..WR-8a + LC-11 + U2 browser gate PASS")
                 finally:
                     browser.close()
         except Exception:

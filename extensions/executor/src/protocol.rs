@@ -815,6 +815,18 @@ pub struct Attention {
     /// The newest decision recorded for this generation, with who decided it.
     #[serde(default)]
     pub last_decision: Option<crate::approval::LastDecision>,
+    /// Coarse summary of the active parked permission request when `state == AwaitingApproval`.
+    /// Never carries `operation_digest`, `options`, or tool arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approval: Option<PendingApprovalSummary>,
+}
+
+/// Coarse summary of a parked permission request for Mission Control's owner-only Requests view.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PendingApprovalSummary {
+    pub tool_label: String,
+    pub expires_at: i64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

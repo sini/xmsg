@@ -25,6 +25,8 @@ class MissionControlClient {
   private readmit4403Active = false;
   private command: CommandState | null = null;
   private launchDraft: LaunchDraft = { team: "", base: "", brief: "" };
+  private view: "roster" | "requests" = "roster";
+  private readonly requestsExecutorSubs = new Map<string, string>();
 
   constructor(liveRoot: HTMLElement, ssrRoot: HTMLElement | null) {
     this.viewer = liveRoot.dataset.viewer === "true";
@@ -52,7 +54,23 @@ class MissionControlClient {
         this.command = null;
         this.renderNow();
       },
+      onSelectView: (view) => {
+        this.view = view;
+        if (view === "requests") this.syncRequestsExecutorSubs();
+      },
     });
+  }
+
+  private syncRequestsExecutorSubs(): void {
+    if (this.viewer || !this.store.wsOpen || !this.store.capabilities.includes("executor")) return;
+    for (const [nodeName, nv] of this.store.nodes.entries()) {
+      if (nv.status === "removed_retained" || nv.history_hidden) continue;
+      if (this.store.selectedNode === nodeName && this.store.selectedExecutorSub) continue;
+      if (this.requestsExecutorSubs.has(nodeName)) continue;
+      const exRec = this.store.allocSub("executor", nodeName);
+      this.requestsExecutorSubs.set(nodeName, exRec.sub);
+      this.sendSubscribe(exRec.sub, { kind: "executor", node: nodeName }, exRec.cursor);
+    }
   }
 
   private manualReconnect(): void {
@@ -100,7 +118,7 @@ class MissionControlClient {
         };
         if (rec.cursor) msg.cursor = rec.cursor;
         this.sendJson(msg);
-        if (this.store.capabilities.includes("executor")) {
+        if (this.store.capabilities.includes("executor") && !this.requestsExecutorSubs.has(nodeName)) {
           const exRec = this.store.allocSub("executor", nodeName);
           this.store.selectedExecutorSub = exRec.sub;
           this.sendSubscribe(exRec.sub, { kind: "executor", node: nodeName }, exRec.cursor);
@@ -258,6 +276,9 @@ class MissionControlClient {
           this.store.selectedExecutorSub = exRec.sub;
           this.sendSubscribe(exRec.sub, { kind: "executor", node: this.store.selectedNode }, exRec.cursor);
         }
+        if (this.view === "requests") {
+          this.syncRequestsExecutorSubs();
+        }
         if (changed || commandChanged || msg.type === "hello") {
           this.renderNow();
         }
@@ -284,6 +305,7 @@ class MissionControlClient {
       } else if (this.command?.stage === "preparing" || this.command?.stage === "review") {
         this.command = null;
       }
+      this.requestsExecutorSubs.clear();
       if (this.syncResetTimer !== null) {
         clearTimeout(this.syncResetTimer);
         this.syncResetTimer = null;

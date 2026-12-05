@@ -5156,3 +5156,173 @@ fn lc10_command_replies_match_real_wire_vectors() {
             .is_err()
     );
 }
+
+#[test]
+fn u2_list_carries_coarse_pending_approval_and_clears_on_expiry_or_decide() {
+    let mut f = fixture();
+    let secret = "ghp_secret1234567890";
+    let call = pending_decision_titled(
+        &mut f,
+        &format!("Bash: curl -H 'Authorization: Bearer {secret}'"),
+    );
+    let pending = parked(&f);
+    let reply = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: crate::protocol::CONTROL_VERSION,
+                request_id: "u2-list-1".into(),
+                target: None,
+                action: Action::List(crate::protocol::ListArgs { max_sessions: 64 }),
+                deadline: None,
+            },
+            110,
+        )
+        .unwrap();
+    let list = reply.list.as_ref().unwrap();
+    assert_eq!(list.sessions.len(), 1);
+    let att = &list.sessions[0].status.attention;
+    assert_eq!(att.state, crate::protocol::AttentionState::AwaitingApproval);
+    assert_eq!(
+        att.pending_approval,
+        Some(crate::protocol::PendingApprovalSummary {
+            tool_label: "permission".into(),
+            expires_at: pending.expires_at,
+        })
+    );
+    let raw = serde_json::to_string(&reply).unwrap();
+    assert!(!raw.contains(&pending.operation_digest));
+    assert!(!raw.contains("allow_once"));
+    assert!(!raw.contains(secret), "raw title leaked into list: {raw}");
+
+    let status_reply = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: crate::protocol::CONTROL_VERSION,
+                request_id: "u2-status-1".into(),
+                target: Some(Target::Execution {
+                    session_id: "session-1".into(),
+                    generation: 1,
+                }),
+                action: Action::Status(crate::protocol::ReadArgs {
+                    max_events: 16,
+                    max_text_bytes: 1024,
+                }),
+                deadline: None,
+            },
+            110,
+        )
+        .unwrap();
+    let status_raw = serde_json::to_string(&status_reply).unwrap();
+    assert!(
+        !status_raw.contains(secret),
+        "raw title leaked into status: {status_raw}"
+    );
+    assert_eq!(
+        status_reply
+            .status
+            .as_ref()
+            .unwrap()
+            .attention
+            .pending_approval,
+        Some(crate::protocol::PendingApprovalSummary {
+            tool_label: "permission".into(),
+            expires_at: pending.expires_at,
+        })
+    );
+
+    // Known ACP ToolKind ("execute") maps to "execute"; unknown kind falls back to "permission".
+    {
+        let j = f.service.journal.lock().unwrap();
+        let mut p2 = pending.clone();
+        p2.raw = serde_json::json!({
+            "sessionId": "native",
+            "toolCall": {
+                "toolCallId": "tool",
+                "kind": "execute",
+                "title": format!("Bash: curl -H 'Authorization: Bearer {secret}'")
+            }
+        });
+        j.db.execute(
+            "UPDATE native_pending SET record=?1 WHERE approval_id=?2",
+            [
+                serde_json::to_string(&p2).unwrap(),
+                pending.approval_id.clone(),
+            ],
+        )
+        .unwrap();
+    }
+    let exec_reply = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: crate::protocol::CONTROL_VERSION,
+                request_id: "u2-list-kind-exec".into(),
+                target: None,
+                action: Action::List(crate::protocol::ListArgs { max_sessions: 64 }),
+                deadline: None,
+            },
+            110,
+        )
+        .unwrap();
+    assert_eq!(
+        exec_reply.list.as_ref().unwrap().sessions[0]
+            .status
+            .attention
+            .pending_approval,
+        Some(crate::protocol::PendingApprovalSummary {
+            tool_label: "execute".into(),
+            expires_at: pending.expires_at,
+        })
+    );
+    assert!(!serde_json::to_string(&exec_reply).unwrap().contains(secret));
+
+    // Past expiry -> pending_approval cleared and state != AwaitingApproval.
+    let expired = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: crate::protocol::CONTROL_VERSION,
+                request_id: "u2-list-2".into(),
+                target: None,
+                action: Action::List(crate::protocol::ListArgs { max_sessions: 64 }),
+                deadline: None,
+            },
+            pending.expires_at,
+        )
+        .unwrap();
+    let exp_att = &expired.list.as_ref().unwrap().sessions[0].status.attention;
+    assert_ne!(
+        exp_att.state,
+        crate::protocol::AttentionState::AwaitingApproval
+    );
+    assert_eq!(exp_att.pending_approval, None);
+
+    // Decide clears pending_approval.
+    f.service.native_human(peer(), HUMAN, call).unwrap();
+    let decided = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: crate::protocol::CONTROL_VERSION,
+                request_id: "u2-list-3".into(),
+                target: None,
+                action: Action::List(crate::protocol::ListArgs { max_sessions: 64 }),
+                deadline: None,
+            },
+            112,
+        )
+        .unwrap();
+    let dec_att = &decided.list.as_ref().unwrap().sessions[0].status.attention;
+    assert_ne!(
+        dec_att.state,
+        crate::protocol::AttentionState::AwaitingApproval
+    );
+    assert_eq!(dec_att.pending_approval, None);
+}

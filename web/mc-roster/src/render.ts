@@ -29,6 +29,7 @@ export interface RenderCallbacks {
   onPrepare: (command: ExecutorCommand) => void;
   onCommit: () => void;
   onDismissCommand: () => void;
+  onSelectView: (view: "roster" | "requests") => void;
 }
 
 export class RosterRenderer {
@@ -173,6 +174,7 @@ export class RosterRenderer {
       button.setAttribute("aria-pressed", String(this.view === view));
       button.addEventListener("click", () => {
         this.view = view;
+        cb.onSelectView(view);
         this.render(store, Date.now(), cb);
       });
       nav.appendChild(button);
@@ -223,6 +225,43 @@ export class RosterRenderer {
         const row = el("li", undefined, `${item.node} · ${status} · ${age} ago`);
         row.setAttribute("data-coverage-id", item.id);
         coverage.appendChild(row);
+      }
+    }
+    if (!this.viewer && store.capabilities.includes("executor")) {
+      const execNodes = [...store.executors.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+      for (const [nodeName, ev] of execNodes) {
+        const node = store.nodes.get(nodeName);
+        if (!node || node.status === "removed_retained" || node.history_hidden) continue;
+        if (ev.available.state === "refused") continue;
+        for (const sess of ev.sessions) {
+          if (sess.attention.state !== "awaiting_approval") continue;
+          const pa = sess.attention.pending_approval;
+          const toolLabel = pa ? pa.tool_label : "permission";
+          const expiryText = pa
+            ? pa.expires_at * 1000 > serverNowMs
+              ? `expires in ${formatAgeMs(pa.expires_at * 1000 - serverNowMs)}`
+              : "expired"
+            : "expiry unknown";
+          const row = el(
+            "li",
+            undefined,
+            `${nodeName} · ${sess.session_id}#${sess.generation} · needs approval (${toolLabel}) · ${expiryText}`,
+          );
+          row.setAttribute("data-executor-request", `${nodeName}:${sess.session_id}:${sess.generation}`);
+          const detail = el("button", "mc-btn mc-btn-small", "Node detail");
+          detail.type = "button";
+          detail.addEventListener("click", () => {
+            this.view = "roster";
+            cb.onSelectView("roster");
+            cb.onSelectNode(nodeName);
+          });
+          row.appendChild(detail);
+          const decide = el("button", "mc-btn mc-btn-small", "Decisions: not yet available");
+          decide.type = "button";
+          decide.disabled = true;
+          row.appendChild(decide);
+          requests.appendChild(row);
+        }
       }
     }
     panel.appendChild(requests.childElementCount ? requests : el("p", "mc-muted", "No open requests."));

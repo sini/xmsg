@@ -441,6 +441,28 @@ fn attention(
             decided_at,
         })
     }).transpose()?;
+    let pending_approval = if attention_state == AttentionState::AwaitingApproval {
+        let row: Option<(String, i64)> = db
+            .query_row(
+                "SELECT p.record,a.expires_at FROM native_pending p JOIN approvals a ON a.id=p.approval_id WHERE p.session_id=?1 AND p.generation=?2 AND p.state='pending' AND a.expires_at>?3 ORDER BY p.rowid DESC LIMIT 1",
+                params![session, generation, now],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(storage)?;
+        row.map(|(record, expires_at)| {
+            let tool_label = serde_json::from_str::<crate::approval::NativePending>(&record)
+                .ok()
+                .map(|p| coarse_tool_label(&p.raw))
+                .unwrap_or_else(|| "permission".to_owned());
+            crate::protocol::PendingApprovalSummary {
+                tool_label,
+                expires_at,
+            }
+        })
+    } else {
+        None
+    };
     Ok(Attention {
         state: attention_state,
         stop_reason,
@@ -451,7 +473,22 @@ fn attention(
         refused_permissions,
         last_refused_permission,
         last_decision,
+        pending_approval,
     })
+}
+
+fn coarse_tool_label(raw: &serde_json::Value) -> String {
+    match raw
+        .get("toolCall")
+        .and_then(|c| c.get("kind"))
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(
+            kind @ ("read" | "edit" | "delete" | "move" | "search" | "execute" | "think" | "fetch"
+            | "switch_mode" | "other"),
+        ) => kind.to_owned(),
+        _ => "permission".to_owned(),
+    }
 }
 struct DispatchRecord {
     admission_id: i64,

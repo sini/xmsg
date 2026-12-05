@@ -254,6 +254,7 @@
   "lifecycle::tests::status_attention_without_stop_evidence_is_unknown",
   "lifecycle::tests::strict_steer_requires_its_own_capability_outside_reconnect",
   "lifecycle::tests::transport_loss_keeps_turn_and_execution_unknown_without_replay",
+  "lifecycle::tests::u2_list_carries_coarse_pending_approval_and_clears_on_expiry_or_decide",
   "lifecycle::tests::uncertain_stored_conversation_load_never_relaunches_or_claims_success",
   "lifecycle::tests::wedged_native_writer_releases_journal_for_owner_disable_and_status",
   "lifecycle::tests::with_no_notify_list_nothing_is_sent",

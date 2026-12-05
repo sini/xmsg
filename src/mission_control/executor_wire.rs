@@ -75,6 +75,22 @@ impl ExecutorConfig {
     }
 }
 
+fn allow_tool_label(label: &str) -> &'static str {
+    match label {
+        "read" => "read",
+        "edit" => "edit",
+        "delete" => "delete",
+        "move" => "move",
+        "search" => "search",
+        "execute" => "execute",
+        "think" => "think",
+        "fetch" => "fetch",
+        "switch_mode" => "switch_mode",
+        "other" => "other",
+        _ => "permission",
+    }
+}
+
 fn bound_str(value: &str) -> String {
     if value.len() <= MAX_STRING_BYTES {
         return value.to_owned();
@@ -96,11 +112,20 @@ pub(crate) enum ExecutorAvailability {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct PendingApprovalSummary {
+    pub tool_label: String,
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ExecutorAttention {
     pub state: AttentionState,
     pub stop_reason: Option<String>,
     pub not_supported: Vec<AttentionSignal>,
     pub refused_permissions: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approval: Option<PendingApprovalSummary>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -430,6 +455,8 @@ pub(crate) struct Attention {
     pub last_refused_permission: Option<serde_json::Value>,
     #[serde(default)]
     pub last_decision: Option<serde_json::Value>,
+    #[serde(default)]
+    pub pending_approval: Option<PendingApprovalSummary>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -523,6 +550,14 @@ impl ExecutorPoller {
                                     .map(|s| bound_str(&s)),
                                 not_supported: item.status.attention.not_supported,
                                 refused_permissions: item.status.attention.refused_permissions,
+                                pending_approval: (item.status.attention.state
+                                    == AttentionState::AwaitingApproval)
+                                    .then_some(item.status.attention.pending_approval)
+                                    .flatten()
+                                    .map(|p| PendingApprovalSummary {
+                                        tool_label: allow_tool_label(&p.tool_label).to_owned(),
+                                        expires_at: p.expires_at,
+                                    }),
                             },
                             ready: item.status.ready,
                             address: item.status.address.map(|s| bound_str(&s)),
@@ -1287,5 +1322,93 @@ mod tests {
         let mut reply: serde_json::Value = serde_json::from_str(raw).unwrap();
         reply["result"]["receipt"]["authorization"]["unexpected"] = serde_json::json!(true);
         assert!(serde_json::from_value::<WireReply<ControlReply>>(reply).is_err());
+    }
+
+    #[test]
+    fn u2_pending_approval_wire_roundtrip_and_clears_when_not_awaiting() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let sock_path = dir.path().join("lifecycle.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        std::fs::set_permissions(
+            &sock_path,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+
+        let mut waiting: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/vectors/executor-lifecycle/v1/list_reply.json"
+        ))
+        .unwrap();
+        waiting["list"]["sessions"][0]["status"]["state"] = serde_json::json!("needs_human");
+        waiting["list"]["sessions"][0]["status"]["attention"]["state"] =
+            serde_json::json!("awaiting_approval");
+        waiting["list"]["sessions"][0]["status"]["attention"]["pending_approval"] =
+            serde_json::json!({"tool_label": "execute", "expires_at": 1795000060});
+        let waiting_line = format!(
+            "{}\n",
+            serde_json::to_string(&serde_json::json!({"status": "ok", "result": waiting})).unwrap()
+        );
+
+        let mut raw_leaked: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/vectors/executor-lifecycle/v1/list_reply.json"
+        ))
+        .unwrap();
+        raw_leaked["list"]["sessions"][0]["status"]["state"] = serde_json::json!("needs_human");
+        raw_leaked["list"]["sessions"][0]["status"]["attention"]["state"] =
+            serde_json::json!("awaiting_approval");
+        raw_leaked["list"]["sessions"][0]["status"]["attention"]["pending_approval"] = serde_json::json!({"tool_label": "Bash: curl -H 'Authorization: Bearer ghp_secret1234567890'", "expires_at": 1795000060});
+        let leaked_line = format!(
+            "{}\n",
+            serde_json::to_string(&serde_json::json!({"status": "ok", "result": raw_leaked}))
+                .unwrap()
+        );
+
+        let cleared: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/vectors/executor-lifecycle/v1/list_reply.json"
+        ))
+        .unwrap();
+        let cleared_line = format!(
+            "{}\n",
+            serde_json::to_string(&serde_json::json!({"status": "ok", "result": cleared})).unwrap()
+        );
+
+        let server = std::thread::spawn(move || {
+            for line in [waiting_line, leaked_line, cleared_line] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = String::new();
+                BufReader::new(&mut stream).read_line(&mut req).unwrap();
+                stream.write_all(line.as_bytes()).unwrap();
+            }
+        });
+
+        let mut poller = ExecutorPoller::new("cortex".into(), sock_path);
+        let v1 = poller.poll_once(1000);
+        assert_eq!(v1.sessions.len(), 1);
+        assert_eq!(
+            v1.sessions[0].attention.pending_approval,
+            Some(PendingApprovalSummary {
+                tool_label: "execute".into(),
+                expires_at: 1795000060,
+            })
+        );
+        let v2 = poller.poll_once(1500);
+        assert_eq!(
+            v2.sessions[0].attention.pending_approval,
+            Some(PendingApprovalSummary {
+                tool_label: "permission".into(),
+                expires_at: 1795000060,
+            })
+        );
+        assert!(!serde_json::to_string(&v2)
+            .unwrap()
+            .contains("ghp_secret1234567890"));
+        let v3 = poller.poll_once(2000);
+        assert_eq!(v3.sessions[0].attention.pending_approval, None);
+        server.join().unwrap();
     }
 }

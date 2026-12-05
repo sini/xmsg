@@ -433,11 +433,17 @@ export type ExecutorAvailability =
   | { state: "unreachable" }
   | { state: "refused"; code: string };
 
+export interface ExecutorPendingApproval {
+  tool_label: string;
+  expires_at: number;
+}
+
 export interface ExecutorAttention {
   state: "working" | "awaiting_approval" | "turn_ended" | "context_exhausted" | "ended" | "unknown";
   stop_reason: string | null;
   not_supported: ("awaiting_answer" | "scheduled_wake")[];
   refused_permissions: number;
+  pending_approval?: ExecutorPendingApproval;
 }
 
 export interface ExecutorSessionRow {
@@ -880,8 +886,27 @@ function decodeExecutorView(raw: unknown): ExecutorView {
     const att = asObject(
       s.attention,
       "executor.session.attention",
-      new Set(["state", "stop_reason", "not_supported", "refused_permissions"]),
+      new Set(["state", "stop_reason", "not_supported", "refused_permissions", "pending_approval"]),
     );
+    const attention: ExecutorAttention = {
+      state: asEnum(att.state, EXECUTOR_ATTENTION_STATES, "executor.session.attention.state"),
+      stop_reason: att.stop_reason === null ? null : asString(att.stop_reason, "executor.session.attention.stop_reason"),
+      not_supported: asArray(att.not_supported, "executor.session.attention.not_supported").map((sig) =>
+        asEnum(sig, EXECUTOR_SIGNALS, "executor.session.attention.not_supported[]"),
+      ),
+      refused_permissions: asInt(att.refused_permissions, "executor.session.attention.refused_permissions", 0),
+    };
+    if (att.pending_approval !== undefined && att.pending_approval !== null) {
+      const pa = asObject(
+        att.pending_approval,
+        "executor.session.attention.pending_approval",
+        new Set(["tool_label", "expires_at"]),
+      );
+      attention.pending_approval = {
+        tool_label: asString(pa.tool_label, "executor.session.attention.pending_approval.tool_label"),
+        expires_at: asInt(pa.expires_at, "executor.session.attention.pending_approval.expires_at", 0),
+      };
+    }
     const row: ExecutorSessionRow = {
       session_id: asString(s.session_id, "executor.session.session_id"),
       generation: asInt(s.generation, "executor.session.generation", 1),
@@ -890,14 +915,7 @@ function decodeExecutorView(raw: unknown): ExecutorView {
       repo_identity: asString(s.repo_identity, "executor.session.repo_identity"),
       base_revision: asString(s.base_revision, "executor.session.base_revision"),
       state: asEnum(s.state, EXECUTOR_SESSION_STATES, "executor.session.state"),
-      attention: {
-        state: asEnum(att.state, EXECUTOR_ATTENTION_STATES, "executor.session.attention.state"),
-        stop_reason: att.stop_reason === null ? null : asString(att.stop_reason, "executor.session.attention.stop_reason"),
-        not_supported: asArray(att.not_supported, "executor.session.attention.not_supported").map((sig) =>
-          asEnum(sig, EXECUTOR_SIGNALS, "executor.session.attention.not_supported[]"),
-        ),
-        refused_permissions: asInt(att.refused_permissions, "executor.session.attention.refused_permissions", 0),
-      },
+      attention,
       ready: asBool(s.ready, "executor.session.ready"),
       address: s.address === null ? null : asString(s.address, "executor.session.address"),
       observed_at: asInt(s.observed_at, "executor.session.observed_at", 0),
