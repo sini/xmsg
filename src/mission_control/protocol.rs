@@ -191,6 +191,17 @@ impl Delta {
         }
     }
 
+    pub(super) fn history_nodes(&self) -> impl Iterator<Item = &str> {
+        let exchange = match self {
+            Self::Exchange { event, .. } => Some(event),
+            _ => None,
+        };
+        self.contains_history()
+            .then(|| self.node())
+            .into_iter()
+            .chain(exchange.into_iter().flat_map(counterpart_nodes))
+    }
+
     pub(super) fn contains_history(&self) -> bool {
         !matches!(
             self,
@@ -199,7 +210,25 @@ impl Delta {
     }
 }
 
+fn counterpart_nodes(event: &ExportEvent) -> impl Iterator<Item = &str> {
+    [event.from.as_deref(), event.to.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.rsplit_once('@').map(|(_, node)| node))
+}
+
 impl Node {
+    pub(super) fn history_nodes(&self) -> impl Iterator<Item = &str> {
+        (!self.history_hidden)
+            .then_some(self.node.as_str())
+            .into_iter()
+            .chain(
+                self.exchanges
+                    .iter()
+                    .flat_map(|exchange| counterpart_nodes(&exchange.event)),
+            )
+    }
+
     pub(super) fn wire_status(&self) -> NodeStatus {
         NodeStatus {
             node: self.node.clone(),
@@ -267,6 +296,19 @@ impl Projection<'_> {
             && self.endpoint_granted(node, id)
     }
 
+    pub(super) fn observes_mask(&self, node: &str) -> bool {
+        self.node_allowed(node)
+            || (!self.viewer
+                && matches!(self.scope, Scope::Node { .. } | Scope::Session { .. })
+                && self.grants.iter().any(|grant| match grant {
+                    Scope::Fleet => true,
+                    Scope::Node { node: granted } | Scope::Session { node: granted, .. } => {
+                        granted == node
+                    }
+                    _ => false,
+                }))
+    }
+
     fn event_in_scope(&self, node: &str, event: &ExportEvent) -> bool {
         self.node_allowed(node)
             && !(self.masked)(node)
@@ -274,8 +316,8 @@ impl Projection<'_> {
                 Scope::Session { endpoint, .. } => {
                     [event.from.as_deref(), event.to.as_deref()].contains(&Some(endpoint.as_str()))
                 }
-                Scope::Attention | Scope::Executor { .. } | Scope::LiveView { .. } => false,
-                Scope::Fleet | Scope::Node { .. } => true,
+                Scope::Attention | Scope::LiveView { .. } => false,
+                Scope::Fleet | Scope::Node { .. } | Scope::Executor { .. } => true,
             }
     }
 
@@ -288,7 +330,10 @@ impl Projection<'_> {
     }
 
     fn project_exchange(&self, node: &str, event: &ExportEvent) -> Option<ExportEvent> {
-        if self.viewer || !self.event_in_scope(node, event) {
+        if self.viewer
+            || matches!(self.scope, Scope::Executor { .. })
+            || !self.event_in_scope(node, event)
+        {
             return None;
         }
         let mut projected = event.clone();

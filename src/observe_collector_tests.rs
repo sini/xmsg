@@ -3480,6 +3480,52 @@ async fn mission_control_buffered_mask_resets_without_leaking_or_closing() {
 }
 
 #[tokio::test]
+async fn mission_control_queued_cross_node_counterpart_is_fenced() {
+    let oidc =
+        crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (issuer, machine) =
+        crate::mission_control::tests::transport_fixture(&oidc, &directory).await;
+    let gate = crate::mission_control::tests::arm_projection(&issuer, false);
+    let fixture = Fixture::with_issuer(false, true, Some(issuer.clone()), None).await;
+    let mut socket = VectorSocket::open(&fixture, &machine.handle).await;
+    socket.hello().await;
+    socket
+        .send(1, br#"{"v":1,"type":"subscribe","id":1,"sub":"node","scope":{"kind":"node","node":"fixture.node"}}"#, true)
+        .await;
+    assert_eq!(socket.json().await["type"], "subscribed");
+    loop {
+        let snapshot = socket.json().await;
+        assert_eq!(snapshot["type"], "snapshot");
+        if snapshot["final"] == true {
+            break;
+        }
+    }
+
+    fixture
+        .state
+        .read_hub
+        .as_ref()
+        .unwrap()
+        .queue_counterpart_canaries("fixture.node", "remote.node");
+    tokio::time::timeout(Duration::from_secs(3), gate.ready.notified())
+        .await
+        .expect("cross-node exchange never reached handoff");
+    issuer.set_node_masked("remote.node", true);
+    gate.release.notify_one();
+    let reset = socket.json().await;
+    assert_eq!(reset["reason"], "scope_changed", "{reset}");
+    loop {
+        let snapshot = socket.json().await;
+        assert_eq!(snapshot["type"], "snapshot");
+        assert!(!snapshot.to_string().contains("planted-counterpart"));
+        if snapshot["final"] == true {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
 async fn mission_control_lease_ends_silent_websocket_and_idle_stream() {
     let oidc =
         crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs()).await;

@@ -293,6 +293,11 @@ impl ReadHub {
 
     #[cfg(test)]
     pub(crate) fn queue_mask_canaries(&self, node: &str) {
+        self.queue_counterpart_canaries(node, node);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_counterpart_canaries(&self, node: &str, counterpart: &str) {
         let vector: serde_json::Value = serde_json::from_slice(include_bytes!(
             "../../tests/vectors/mission-control/v1/V-E2.json"
         ))
@@ -301,7 +306,7 @@ impl ReadHub {
             serde_json::from_value(vector["delta"]["event"].clone()).unwrap();
         event.kind = EventKind::MessageRecorded;
         event.activity = None;
-        event.from = Some(format!("planted-counterpart@{node}"));
+        event.from = Some(format!("planted-counterpart@{counterpart}"));
         event.to = Some(format!("target@{node}"));
         let mut state = self.state.lock().unwrap();
         for n in 1..=520 {

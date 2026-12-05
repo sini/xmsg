@@ -940,7 +940,7 @@ async fn drain(
             || state
                 .masked
                 .symmetric_difference(&mask)
-                .any(|node| projection.node_allowed(node))
+                .any(|node| projection.observes_mask(node))
         {
             let (snapshot, epoch) = hub.frozen(&projection, false)?.ok_or(())?;
             gap(socket, writer, sub, Reset::ScopeChanged).await?;
@@ -998,11 +998,7 @@ async fn drain(
             if state.replay_through.is_some_and(|max| event.seq <= max) {
                 message["replayed"] = json!(true);
             }
-            let nodes = if event.delta.contains_history() {
-                vec![event.delta.node()]
-            } else {
-                vec![]
-            };
+            let nodes: Vec<_> = event.delta.history_nodes().collect();
             match send(
                 socket,
                 writer,
@@ -1084,12 +1080,8 @@ async fn parts(
         }
         used += frame.len();
         number += 1;
-        let guards: &[&str] = if node.history_hidden {
-            &[]
-        } else {
-            &[node.node.as_str()]
-        };
-        send(socket, writer, guards, None, frame).await?;
+        let guards: Vec<_> = node.history_nodes().collect();
+        send(socket, writer, &guards, None, frame).await?;
     }
     let mut attention = snapshot.attention.as_deref();
     loop {

@@ -470,7 +470,7 @@ impl Reader {
             let changed = self
                 .masked
                 .symmetric_difference(&masked)
-                .any(|node| projection.node_allowed(node));
+                .any(|node| projection.observes_mask(node));
             self.masked.clone_from(&masked);
             if changed && !self.needs_snapshot {
                 self.reset = Some(Reset::ScopeChanged);
@@ -492,8 +492,7 @@ impl Reader {
                 let nodes = snapshot
                     .nodes
                     .iter()
-                    .filter(|node| !node.history_hidden)
-                    .map(|node| node.node.as_str());
+                    .flat_map(super::protocol::Node::history_nodes);
                 let attention = snapshot
                     .attention
                     .iter()
@@ -572,7 +571,7 @@ impl Reader {
                         self.writer
                             .queued_projection_gate(event.delta.contains_history(), false)
                             .await;
-                        let nodes = event.delta.contains_history().then(|| event.delta.node());
+                        let nodes = event.delta.history_nodes();
                         match self.writer.handoff(nodes, Some((&self.hub, event)), || {
                             frame("event", Some(&cursor), &body.to_string())
                         }) {
