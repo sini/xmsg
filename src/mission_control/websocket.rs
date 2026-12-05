@@ -198,7 +198,7 @@ async fn session(
         return;
     }
     let viewer = record.class == super::authority::Class::Viewer;
-    let commands = issuer.commands.available_to(&record);
+    let commands = issuer.commands.advertises_to(&record);
     let observe_executor = !viewer
         && issuer
             .config

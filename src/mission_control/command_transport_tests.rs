@@ -101,7 +101,7 @@ async fn viewer_cookie_cannot_command_or_read_receipts() {
 }
 
 #[tokio::test]
-async fn executor_command_hello_requires_owner_on_the_configured_path() {
+async fn executor_command_hello_requires_owner_but_does_not_wait_for_executor() {
     use super::command::{tests::attested_view, Commands};
     use super::executor_wire::ExecutorConfig;
 
@@ -144,14 +144,12 @@ async fn executor_command_hello_requires_owner_on_the_configured_path() {
         commands: vec!["dispatch".into()],
         poll_ms: 5000,
     }));
-    issuer.observe_executor(&mut attested_view());
-    assert!(issuer.commands.available_to(&native.record));
-    let collector = Fixture::command_fixture(issuer).await;
+    let collector = Fixture::command_fixture(issuer.clone()).await;
     for (label, bearer, cookie, allowed) in [
-        ("owner", Some(native.handle.as_str()), None, true),
         ("viewer", None, Some(cookie.as_str()), false),
         ("machine", Some(machine.handle.as_str()), None, false),
         ("delegated", Some(delegated.handle.as_str()), None, false),
+        ("owner", Some(native.handle.as_str()), None, true),
     ] {
         let mut url = reqwest::Url::parse(&collector.url).unwrap();
         url.set_scheme("ws").unwrap();
@@ -197,6 +195,22 @@ async fn executor_command_hello_requires_owner_on_the_configured_path() {
             allowed,
             "{label} received the wrong executor command capability"
         );
+        if allowed {
+            let request = json!({
+                "v":1,"type":"prepare","verb":"dispatch","request_id":REQUEST_ID,
+                "requested_at":now_epoch_secs() * 1_000,
+                "target":{"node":"fixture.node","selector":{"kind":"team","team_id":"team-a"}},
+                "params":{"harness":"codex","brief":"review"}
+            });
+            let before_poll = ws_exchange(&mut session, 2, request.clone()).await;
+            assert_eq!(before_poll["type"], "error");
+            assert_eq!(before_poll["code"], "unavailable");
+            assert_eq!(command_rows_for_test(&issuer), (0, 0));
+
+            issuer.observe_executor(&mut attested_view());
+            let after_poll = ws_exchange(&mut session, 3, request).await;
+            assert_eq!(after_poll["type"], "prepared", "{after_poll:?}");
+        }
     }
 }
 

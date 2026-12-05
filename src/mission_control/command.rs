@@ -344,26 +344,21 @@ impl Commands {
         self.executor.is_some()
     }
 
-    pub(super) fn available_to(&self, record: &Record) -> bool {
+    pub(super) fn advertises_to(&self, record: &Record) -> bool {
         #[cfg(test)]
         if self.fixture.is_some() {
             return !matches!(record.class, Class::Machine | Class::Viewer);
         }
-        self.executor_view.lock().is_ok_and(|view| {
-            view.as_ref().is_some_and(|view| {
-                self.view_is_fresh(view)
-                    && view.available == ExecutorAvailability::Ok
-                    && view
-                        .commands
-                        .iter()
-                        .any(|verb| self.executor_command_allowed(record, verb, &view.node))
-            })
-        })
+        self.executor.is_some() && Self::executor_command_entitled(record)
+    }
+
+    fn executor_command_entitled(record: &Record) -> bool {
+        matches!(record.grants, Grants::Owner)
+            && matches!(record.class, Class::Browser | Class::Native)
     }
 
     fn executor_command_allowed(&self, record: &Record, verb: &str, node: &str) -> bool {
-        matches!(record.grants, Grants::Owner)
-            && matches!(record.class, Class::Browser | Class::Native)
+        Self::executor_command_entitled(record)
             && self.executor.as_ref().is_some_and(|config| {
                 config.node == node && config.commands.iter().any(|configured| configured == verb)
             })
@@ -1579,9 +1574,8 @@ pub(super) mod tests {
             commands: vec!["dispatch".into()],
             poll_ms: 5000,
         }));
-        assert!(!issuer.commands.available_to(&native.record));
+        assert!(issuer.commands.advertises_to(&native.record));
         issuer.observe_executor(&mut attested_view());
-        assert!(issuer.commands.available_to(&native.record));
         let approved = prepare(
             &issuer,
             &native.record,
