@@ -1422,7 +1422,13 @@ mod tests {
             std::thread::scope(|scope| {
                 let fixture = scope.spawn(|| {
                     let (mut stream, _) = listener.accept().unwrap();
-                    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    // Darwin returns EINVAL from setsockopt once the refused peer has closed.
+                    match stream.set_read_timeout(Some(Duration::from_secs(2))) {
+                        Ok(()) => {}
+                        Err(error)
+                            if !allow_write && error.kind() == io::ErrorKind::InvalidInput => {}
+                        Err(error) => panic!("set_read_timeout failed: {error}"),
+                    }
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let mut proof = String::new();
                     let count = reader.read_line(&mut proof).unwrap();
