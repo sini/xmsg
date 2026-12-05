@@ -33,8 +33,10 @@ const TERMINAL_EXEC: &str = "terminal-exec.json";
 const TERMINAL_ENV: [&str; 4] = ["TERM", "COLORTERM", "TMUX", "TMUX_PANE"];
 /// How long one multiplexer command may take.
 const COMMAND_BOUND: Duration = Duration::from_secs(3);
-/// How long recording a pane's exit waits out a busy journal.
-const SETTLE_BOUND: Duration = Duration::from_secs(30);
+/// How long one round of recording a pane's exit waits out a busy journal. The runtime answers
+/// no supervisor call meanwhile, so this stays well under serve's 3-second call bound; a
+/// journal still busy is tried again next round, until the wall clock ends the runtime.
+const SETTLE_ROUND: Duration = Duration::from_secs(1);
 /// How long a stop waits for the pane's process group after each signal.
 const STOP_BOUND: Duration = Duration::from_secs(2);
 
@@ -464,27 +466,44 @@ fn supervise(
     ready_by: Instant,
 ) -> Result<Ended, SupervisorError> {
     let mut close: Option<Close> = None;
+    // The pane's exit status, once its process is gone and until the journal records it.
+    let mut exited: Option<Option<i32>> = None;
     loop {
         if Instant::now() >= expires {
             return Ok(Ended::Abandoned);
         }
-        if !alive(attach.pid) {
-            let status = adapter.exit_status(attach);
+        if exited.is_none() && !alive(attach.pid) {
+            exited = Some(adapter.exit_status(attach));
             let _ = adapter.stop(attach);
-            settle(journal, identity, status, close.as_ref(), ready_by)?;
-            return Ok(Ended::Settled);
+        }
+        if let Some(status) = exited {
+            let round = expires.min(Instant::now() + SETTLE_ROUND);
+            if busy_later(settle(
+                journal,
+                identity,
+                status,
+                close.as_ref(),
+                ready_by,
+                round,
+            ))?
+            .is_some()
+            {
+                return Ok(Ended::Settled);
+            }
         }
         let deadline = expires.min(Instant::now() + Duration::from_secs(2));
         // A journal busy past this round's bound is read again next round: ending the runtime
         // over it would take the owner's TUI with it.
-        if busy_later(retry_metadata(journal, deadline, |j| {
-            j.administrative_stop_needed(identity)
-        }))?
-        .unwrap_or(false)
+        if exited.is_none()
+            && busy_later(retry_metadata(journal, deadline, |j| {
+                j.administrative_stop_needed(identity)
+            }))?
+            .unwrap_or(false)
         {
             return Ok(Ended::Abandoned);
         }
         match &mut close {
+            _ if exited.is_some() => {}
             None => {
                 close = busy_later(begin_close(
                     journal, identity, adapter, attach, quit_keys, expires,
@@ -693,10 +712,9 @@ fn settle(
     status: Option<i32>,
     close: Option<&Close>,
     ready_by: Instant,
+    deadline: Instant,
 ) -> Result<(), SupervisorError> {
     let generation = i64::try_from(identity.generation).map_err(|_| ErrorCode::Storage)?;
-    // The exit must reach the journal: a busy journal is waited out, not given up on.
-    let deadline = Instant::now() + SETTLE_BOUND;
     // A pane that exits at once can beat serve's running record; settle after it.
     loop {
         let state: String = persist(journal, deadline, |j| {
@@ -709,6 +727,10 @@ fn settle(
         })?;
         if state != "spawn_intent" || Instant::now() >= ready_by {
             break;
+        }
+        if Instant::now() >= deadline {
+            // Not this round: the caller answers its socket and comes back.
+            return Err(ErrorCode::JournalBusy.into());
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -740,8 +762,8 @@ fn settle(
     })
 }
 
-/// Runs a journal write until it lands or `deadline` passes. Some writes report a busy journal
-/// as `storage` when their transaction cannot begin, so both are waited out.
+/// Runs a journal operation until it lands or `deadline` passes, waiting out only a busy
+/// journal; any other fault, storage included, ends it at once.
 fn persist<T>(
     journal: &mut Journal,
     deadline: Instant,
@@ -749,7 +771,7 @@ fn persist<T>(
 ) -> Result<T, SupervisorError> {
     loop {
         match write(journal) {
-            Err(ErrorCode::JournalBusy | ErrorCode::Storage) if Instant::now() < deadline => {
+            Err(ErrorCode::JournalBusy) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(50));
             }
             result => return result.map_err(Into::into),
