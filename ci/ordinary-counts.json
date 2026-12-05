@@ -141,6 +141,10 @@
       {
         "tests": 1,
         "desc": "remote strict leaf rejection notice test"
+      },
+      {
+        "tests": 4,
+        "desc": "Claude Code transcript reader tests"
       }
     ]
   },

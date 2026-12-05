@@ -14,6 +14,8 @@ pub mod build_meta;
 pub mod caller_attribution;
 #[cfg(feature = "daemon")]
 pub mod claim;
+#[cfg(feature = "daemon")]
+pub mod claude_transcript;
 #[cfg(feature = "client")]
 pub mod client;
 #[cfg(feature = "daemon")]
@@ -147,3 +149,6 @@ pub mod ca_health;
 
 #[cfg(feature = "daemon")]
 pub(crate) mod usage;
+
+#[cfg(feature = "daemon")]
+mod transcript;

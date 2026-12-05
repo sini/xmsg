@@ -1,0 +1,356 @@
+//! Common bounded paging and projection schema for node-local harness transcripts.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+const WINDOW_BYTES: u64 = 1024 * 1024;
+pub(crate) const RECORD_BYTES: usize = 128 * 1024;
+const TEXT_BYTES: usize = 2048;
+const PAGE_EVENT_BYTES: usize = 31 * 1024;
+const PAGE_EVENTS: usize = 64;
+const PAGE_RECORDS: usize = 128;
+const MAX_CURSORS: usize = 64;
+const CURSOR_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ReadError {
+    #[error("registered transcript unavailable")]
+    Unavailable,
+    #[error("transcript cursor invalid or expired")]
+    InvalidCursor,
+    #[error("transcript changed")]
+    Changed,
+    #[error("transcript cursor capacity reached")]
+    Busy,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TextField {
+    pub text: String,
+    pub truncated: bool,
+}
+
+impl TextField {
+    pub(crate) fn empty() -> Self {
+        Self {
+            text: String::new(),
+            truncated: false,
+        }
+    }
+
+    pub(crate) fn append(&mut self, text: &str) {
+        if self.truncated {
+            return;
+        }
+        let mut end = text.len().min(TEXT_BYTES - self.text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.text.push_str(&text[..end]);
+        self.truncated = end < text.len();
+    }
+
+    pub(crate) fn new(text: &str) -> Self {
+        let mut field = Self::empty();
+        field.append(text);
+        field
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EventKind {
+    TurnStarted,
+    TurnCompleted,
+    TurnAborted,
+    Message { role: Role, content: TextField },
+    ToolCall { name: String, arguments: TextField },
+    ToolResult { output: TextField },
+}
+
+#[derive(Debug, Serialize)]
+pub struct Event {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+    #[serde(flatten)]
+    pub kind: EventKind,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Page {
+    pub events: Vec<Event>,
+    pub ignored_records: usize,
+    pub oversized_records: usize,
+    pub malformed_records: usize,
+    pub earlier_window_omitted: bool,
+    pub incomplete_tail: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct Window {
+    start: u64,
+    end: u64,
+    first_record: usize,
+    digest: [u8; 32],
+}
+
+fn read_window(file: &File, start: u64, end: u64) -> Result<Vec<u8>, ReadError> {
+    let metadata = file.metadata().map_err(|_| ReadError::Unavailable)?;
+    if metadata.nlink() == 0 || metadata.len() < end {
+        return Err(ReadError::Changed);
+    }
+    let size = end
+        .checked_sub(start)
+        .filter(|size| *size <= WINDOW_BYTES)
+        .ok_or(ReadError::Changed)?;
+    let mut bytes = vec![0; size as usize];
+    file.read_exact_at(&mut bytes, start)
+        .map_err(|_| ReadError::Changed)?;
+    let metadata = file.metadata().map_err(|_| ReadError::Unavailable)?;
+    if metadata.len() < end || metadata.nlink() == 0 {
+        return Err(ReadError::Changed);
+    }
+    Ok(bytes)
+}
+
+impl Window {
+    fn open(file: &File) -> Result<(Self, Vec<u8>), ReadError> {
+        let end = file.metadata().map_err(|_| ReadError::Unavailable)?.len();
+        let start = end.saturating_sub(WINDOW_BYTES);
+        let bytes = read_window(file, start, end)?;
+        let first_record = if start == 0 {
+            0
+        } else {
+            let mut preceding = [0];
+            file.read_exact_at(&mut preceding, start - 1)
+                .map_err(|_| ReadError::Changed)?;
+            if preceding[0] == b'\n' {
+                0
+            } else {
+                bytes
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .map_or(bytes.len(), |end| end + 1)
+            }
+        };
+        let digest = Sha256::digest(&bytes).into();
+        Ok((
+            Self {
+                start,
+                end,
+                first_record,
+                digest,
+            },
+            bytes,
+        ))
+    }
+
+    fn read(self, file: &File) -> Result<Vec<u8>, ReadError> {
+        let bytes = read_window(file, self.start, self.end)?;
+        if self.digest != <[u8; 32]>::from(Sha256::digest(&bytes)) {
+            return Err(ReadError::Changed);
+        }
+        Ok(bytes)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Position {
+    byte: usize,
+    event: usize,
+}
+
+#[derive(Clone)]
+struct Cursor<K, B> {
+    scope: String,
+    key: K,
+    binding: B,
+    position: Position,
+    window: Window,
+    expires: Instant,
+}
+
+pub(crate) struct Pager<K, B> {
+    cursors: HashMap<String, Cursor<K, B>>,
+}
+
+impl<K, B> Default for Pager<K, B> {
+    fn default() -> Self {
+        Self {
+            cursors: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Clone + Eq, B: Clone + Eq> Pager<K, B> {
+    pub(crate) fn read(
+        &mut self,
+        scope: &str,
+        key: K,
+        cursor: Option<&str>,
+        open: impl FnOnce(Option<&B>) -> Result<(File, B), ReadError>,
+        verify: impl FnOnce(&B) -> Result<(), ReadError>,
+        project: impl Fn(&Value) -> Result<Vec<Event>, ReadError>,
+    ) -> Result<Page, ReadError> {
+        let now = Instant::now();
+        self.cursors.retain(|_, saved| saved.expires > now);
+        if scope.is_empty() || scope.len() > 128 {
+            return Err(ReadError::InvalidCursor);
+        }
+        let saved = if let Some(id) = cursor {
+            if id.len() != 32 {
+                return Err(ReadError::InvalidCursor);
+            }
+            let saved = self.cursors.get(id).ok_or(ReadError::InvalidCursor)?;
+            if saved.scope != scope || saved.key != key {
+                return Err(ReadError::InvalidCursor);
+            }
+            Some(saved.clone())
+        } else {
+            None
+        };
+
+        let (file, binding) = open(saved.as_ref().map(|saved| &saved.binding))?;
+        let (window, bytes, position) = if let Some(saved) = saved {
+            if saved.binding != binding {
+                return Err(ReadError::Changed);
+            }
+            (saved.window, saved.window.read(&file)?, saved.position)
+        } else {
+            let (window, bytes) = Window::open(&file)?;
+            let position = Position {
+                byte: window.first_record,
+                event: 0,
+            };
+            (window, bytes, position)
+        };
+        let (mut page, next) = project_page(window, &bytes, position, project)?;
+        window.read(&file)?;
+        verify(&binding)?;
+        if let Some(id) = cursor {
+            self.cursors.remove(id);
+        }
+        if let Some(position) = next {
+            if self.cursors.len() >= MAX_CURSORS {
+                return Err(ReadError::Busy);
+            }
+            let mut random = [0; 16];
+            getrandom::fill(&mut random).map_err(|_| ReadError::Unavailable)?;
+            let id = hex::encode(random);
+            if self.cursors.contains_key(&id) {
+                return Err(ReadError::Busy);
+            }
+            self.cursors.insert(
+                id.clone(),
+                Cursor {
+                    scope: scope.to_owned(),
+                    key,
+                    binding,
+                    position,
+                    window,
+                    expires: now + CURSOR_TTL,
+                },
+            );
+            page.next_cursor = Some(id);
+        }
+        Ok(page)
+    }
+}
+
+fn project_page(
+    window: Window,
+    bytes: &[u8],
+    mut position: Position,
+    project: impl Fn(&Value) -> Result<Vec<Event>, ReadError>,
+) -> Result<(Page, Option<Position>), ReadError> {
+    let mut page = Page {
+        events: Vec::new(),
+        ignored_records: 0,
+        oversized_records: 0,
+        malformed_records: 0,
+        earlier_window_omitted: window.start != 0,
+        incomplete_tail: !bytes.is_empty() && !bytes.ends_with(b"\n"),
+        next_cursor: None,
+    };
+    let complete_end = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |end| end + 1);
+    let mut encoded = 0;
+    'records: for _ in 0..PAGE_RECORDS {
+        if position.byte >= complete_end || page.events.len() >= PAGE_EVENTS {
+            break;
+        }
+        let record_len = bytes[position.byte..complete_end]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .unwrap();
+        let line = &bytes[position.byte..position.byte + record_len];
+        if record_len > RECORD_BYTES {
+            page.oversized_records += 1;
+        } else {
+            match serde_json::from_slice::<Value>(line) {
+                Err(_) => page.malformed_records += 1,
+                Ok(row) => {
+                    let events = project(&row)?;
+                    if events.is_empty() {
+                        page.ignored_records += 1;
+                    }
+                    for event in events.into_iter().skip(position.event) {
+                        let cost = serde_json::to_vec(&event)
+                            .map_err(|_| ReadError::Unavailable)?
+                            .len()
+                            + 1;
+                        if page.events.len() >= PAGE_EVENTS || encoded + cost > PAGE_EVENT_BYTES {
+                            break 'records;
+                        }
+                        encoded += cost;
+                        page.events.push(event);
+                        position.event += 1;
+                    }
+                }
+            }
+        }
+        position.byte += record_len + 1;
+        position.event = 0;
+    }
+    Ok((page, (position.byte < complete_end).then_some(position)))
+}
+
+pub(crate) fn event(row: &Value, kind: EventKind) -> Event {
+    let timestamp = row["timestamp"]
+        .as_str()
+        .filter(|value| {
+            value.len() <= 40
+                && time::OffsetDateTime::parse(
+                    value,
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .is_ok()
+        })
+        .map(str::to_owned);
+    Event { timestamp, kind }
+}
+
+pub(crate) fn valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+}

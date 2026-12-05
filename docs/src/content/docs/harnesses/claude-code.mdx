@@ -12,6 +12,24 @@ Claude Code connects to `xmsg` in three ways:
 - `xmsg register claude --hook`, which gives delegated [subagents](/glossary/#subagent) their
   sub-addresses.
 
+## Transcript drilldown
+
+<Status id="harness.claude-transcript-reader" />
+
+The node-local reader checks that the selected Claude project directory and root
+transcript are owned by the node user. It matches the transcript's session ID to
+the attested Claude session before reading. A fresh read can open a replacement
+file with the same session ID. An existing page cursor resets if Claude replaces
+the file or rewrites bytes in its frozen window.
+
+Pages show user and assistant text, tool names and arguments, text tool results,
+and timestamps. The reader omits system and metadata rows, thinking blocks,
+attachments, paths outside visible text, and token usage fields. It caps each
+visible text field and marks truncation. Secrets inside messages, arguments,
+and tool output remain visible to an authorized owner.
+
+Mission Control access, node opt-in, audit, and the federated route are planned.
+
 ## Session discovery (`--sessions-dir`)
 
 By default, `xmsg serve` finds live Claude Code sessions in `~/.claude/sessions`. A multi-tenant

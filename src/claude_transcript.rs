@@ -1,0 +1,442 @@
+//! Node-local projection of an attested Claude Code root session.
+
+use std::ffi::CString;
+use std::fs::File;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::{Component, Path, PathBuf};
+
+use serde_json::Value;
+
+use crate::transcript::{event, Pager, RECORD_BYTES};
+pub use crate::transcript::{Event, EventKind, Page, ReadError, Role, TextField};
+
+const PROJECT_PATH_BYTES: usize = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Binding {
+    directory: (u64, u64),
+    file: (u64, u64),
+}
+
+/// Holds only bounded, short-lived cursor metadata.
+#[derive(Default)]
+pub struct Reader {
+    pager: Pager<(PathBuf, String), Binding>,
+}
+
+impl Reader {
+    /// The caller must authorize the scope, select an allowed project directory and supply
+    /// the attested native root UUID. A filename or transcript is never a source of authority.
+    pub fn read(
+        &mut self,
+        project_dir: &Path,
+        scope: &str,
+        session_id: &str,
+        cursor: Option<&str>,
+    ) -> Result<Page, ReadError> {
+        if project_dir.as_os_str().as_bytes().len() > PROJECT_PATH_BYTES
+            || !crate::claim::is_uuid_shaped(session_id)
+        {
+            return Err(ReadError::Unavailable);
+        }
+        self.pager.read(
+            scope,
+            (project_dir.to_owned(), session_id.to_owned()),
+            cursor,
+            |_| open_verified(project_dir, session_id),
+            |binding| {
+                if open_verified(project_dir, session_id)?.1 != *binding {
+                    return Err(ReadError::Changed);
+                }
+                Ok(())
+            },
+            |row| project(row, session_id),
+        )
+    }
+}
+
+fn open_component(parent: &File, name: &std::ffi::OsStr, flags: i32) -> Result<File, ReadError> {
+    let name = CString::new(name.as_bytes()).map_err(|_| ReadError::Unavailable)?;
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | flags,
+        )
+    };
+    if fd < 0 {
+        return Err(ReadError::Unavailable);
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn open_verified(project_dir: &Path, session_id: &str) -> Result<(File, Binding), ReadError> {
+    let mut parts = project_dir.components();
+    if parts.next() != Some(Component::RootDir) || parts.as_path().as_os_str().is_empty() {
+        return Err(ReadError::Unavailable);
+    }
+    let mut directory = File::open("/").map_err(|_| ReadError::Unavailable)?;
+    for part in parts {
+        let Component::Normal(name) = part else {
+            return Err(ReadError::Unavailable);
+        };
+        directory = open_component(&directory, name, libc::O_DIRECTORY)?;
+    }
+    let uid = unsafe { libc::geteuid() };
+    let dir = directory.metadata().map_err(|_| ReadError::Unavailable)?;
+    if dir.uid() != uid {
+        return Err(ReadError::Unavailable);
+    }
+
+    let name = format!("{session_id}.jsonl");
+    let file = open_component(&directory, name.as_ref(), 0)?;
+    let meta = file.metadata().map_err(|_| ReadError::Unavailable)?;
+    if !meta.is_file() || meta.uid() != uid || meta.nlink() == 0 {
+        return Err(ReadError::Unavailable);
+    }
+    let mut prefix = vec![0; (RECORD_BYTES as u64).min(meta.len()) as usize];
+    file.read_exact_at(&mut prefix, 0)
+        .map_err(|_| ReadError::Changed)?;
+    let identity = prefix
+        .split_inclusive(|byte| *byte == b'\n')
+        .take_while(|line| line.ends_with(b"\n"))
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .find(|row| message_role(row).is_some() && row["isSidechain"] != true)
+        .ok_or(ReadError::Unavailable)?;
+    if identity["sessionId"].as_str() != Some(session_id) {
+        return Err(ReadError::Unavailable);
+    }
+
+    Ok((
+        file,
+        Binding {
+            directory: (dir.dev(), dir.ino()),
+            file: (meta.dev(), meta.ino()),
+        },
+    ))
+}
+
+fn message_role(row: &Value) -> Option<Role> {
+    match (row["type"].as_str()?, row["message"]["role"].as_str()?) {
+        ("user", "user") => Some(Role::User),
+        ("assistant", "assistant") => Some(Role::Assistant),
+        _ => None,
+    }
+}
+
+fn project(row: &Value, session_id: &str) -> Result<Vec<Event>, ReadError> {
+    let Some(role) = message_role(row) else {
+        return Ok(Vec::new());
+    };
+    if row["isSidechain"] == true || row["isMeta"] == true || row["isCompactSummary"] == true {
+        return Ok(Vec::new());
+    }
+    if row["sessionId"].as_str() != Some(session_id) {
+        return Err(ReadError::Unavailable);
+    }
+    let content = &row["message"]["content"];
+    if let Some(text) = content.as_str() {
+        return Ok(vec![event(
+            row,
+            EventKind::Message {
+                role,
+                content: TextField::new(text),
+            },
+        )]);
+    }
+
+    let Some(parts) = content.as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut events = Vec::new();
+    for part in parts {
+        let kind = match (&role, part["type"].as_str()) {
+            (_, Some("text")) => part["text"].as_str().map(|text| EventKind::Message {
+                role,
+                content: TextField::new(text),
+            }),
+            (Role::Assistant, Some("tool_use")) => tool_call(part),
+            (Role::User, Some("tool_result")) => {
+                tool_output(&part["content"]).map(|output| EventKind::ToolResult { output })
+            }
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            events.push(event(row, kind));
+        }
+    }
+    Ok(events)
+}
+
+fn tool_call(part: &Value) -> Option<EventKind> {
+    let name = part["name"].as_str()?;
+    if !crate::transcript::valid_tool_name(name) || !part["input"].is_object() {
+        return None;
+    }
+    let arguments = serde_json::to_string(&part["input"]).ok()?;
+    Some(EventKind::ToolCall {
+        name: name.to_owned(),
+        arguments: TextField::new(&arguments),
+    })
+}
+
+fn tool_output(value: &Value) -> Option<TextField> {
+    if let Some(text) = value.as_str() {
+        return Some(TextField::new(text));
+    }
+    let mut output = TextField::empty();
+    let mut found = false;
+    for part in value.as_array()? {
+        if part["type"] == "text" {
+            if let Some(text) = part["text"].as_str() {
+                output.append(text);
+                found = true;
+            }
+        }
+    }
+    found.then_some(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+
+    use serde_json::json;
+
+    use super::*;
+
+    const ROOT: &str = "12345678-1234-1234-1234-123456789abc";
+    const OTHER: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+    fn row(id: &str, role: &str, content: Value) -> Value {
+        json!({
+            "type": role, "sessionId": id, "timestamp": "2026-12-05T00:00:00Z",
+            "message": {"role": role, "content": content}
+        })
+    }
+
+    fn fixture() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().canonicalize().unwrap();
+        (dir, project)
+    }
+
+    fn root_file(project: &Path) -> PathBuf {
+        project.join(format!("{ROOT}.jsonl"))
+    }
+
+    fn write(project: &Path, rows: &[Value]) {
+        let mut out = File::create(root_file(project)).unwrap();
+        for row in rows {
+            writeln!(out, "{row}").unwrap();
+        }
+    }
+
+    #[test]
+    fn attested_key_matches_the_open_file_and_each_projected_record() {
+        let (_dir, project) = fixture();
+        let (_other_dir, other) = fixture();
+        let mut reader = Reader::default();
+        write(&project, &[row(OTHER, "user", json!("wrong root"))]);
+        assert_eq!(
+            reader.read(&project, "scope", ROOT, None).unwrap_err(),
+            ReadError::Unavailable
+        );
+        write(
+            &project,
+            &[
+                row(ROOT, "user", json!("matching header")),
+                row(OTHER, "assistant", json!("wrong later record")),
+            ],
+        );
+        assert_eq!(
+            reader.read(&project, "scope", ROOT, None).unwrap_err(),
+            ReadError::Unavailable
+        );
+
+        write(&other, &[row(ROOT, "user", json!("same UUID elsewhere"))]);
+        fs::remove_file(root_file(&project)).unwrap();
+        symlink(root_file(&other), root_file(&project)).unwrap();
+        assert_eq!(
+            reader.read(&project, "scope", ROOT, None).unwrap_err(),
+            ReadError::Unavailable
+        );
+        symlink(&other, project.join("linked")).unwrap();
+        fs::create_dir(other.join("nested")).unwrap();
+        write(
+            &other.join("nested"),
+            &[row(ROOT, "user", json!("same UUID elsewhere"))],
+        );
+        assert_eq!(
+            reader
+                .read(&project.join("linked/nested"), "scope", ROOT, None)
+                .unwrap_err(),
+            ReadError::Unavailable
+        );
+        assert_eq!(
+            reader.read(&other, "scope", "../root", None).unwrap_err(),
+            ReadError::Unavailable
+        );
+    }
+
+    #[test]
+    fn projections_keep_only_text_and_tool_blocks_with_safe_metadata() {
+        let (_dir, project) = fixture();
+        let mut message = row(
+            ROOT,
+            "assistant",
+            json!([
+                {"type": "text", "text": "reply"},
+                {"type": "thinking", "thinking": "CANARY-REASONING"},
+                {"type": "tool_use", "name": "Read", "id": "CANARY-CALL-ID",
+                 "input": {"path": "allowed-argument"}},
+                {"type": "image", "source": "CANARY-IMAGE"}
+            ]),
+        );
+        message["cwd"] = json!("CANARY-CWD");
+        message["message"]["usage"] = json!({"metadata": "CANARY-TOKEN-METADATA"});
+        let mut metadata = row(ROOT, "user", json!("CANARY-META"));
+        metadata["isMeta"] = true.into();
+        let mut result = row(
+            ROOT,
+            "user",
+            json!([{"type": "tool_result", "content": [
+                {"type": "image", "source": "CANARY-RESULT-IMAGE"},
+                {"type": "text", "text": "tool output"}
+            ]}]),
+        );
+        result["toolUseResult"] = json!("CANARY-RAW-RESULT");
+        write(
+            &project,
+            &[
+                json!({"type": "system", "content": "CANARY-SYSTEM"}),
+                message,
+                metadata,
+                result,
+            ],
+        );
+        let page = Reader::default()
+            .read(&project, "scope", ROOT, None)
+            .unwrap();
+        let raw = serde_json::to_string(&page).unwrap();
+        assert!(!raw.contains("CANARY-"), "{raw}");
+        assert!(!raw.contains(ROOT));
+        assert_eq!(page.ignored_records, 2);
+        let events = serde_json::to_value(&page.events).unwrap();
+        assert_eq!(events[0]["kind"], "message");
+        assert_eq!(events[0]["content"]["text"], "reply");
+        assert_eq!(events[0]["role"], "assistant");
+        assert_eq!(events[0]["timestamp"], "2026-12-05T00:00:00Z");
+        assert_eq!(events[1]["kind"], "tool_call");
+        assert_eq!(
+            events[1]["arguments"]["text"],
+            r#"{"path":"allowed-argument"}"#
+        );
+        assert_eq!(events[2]["kind"], "tool_result");
+        assert_eq!(events[2]["output"]["text"], "tool output");
+    }
+
+    #[test]
+    fn cursor_pages_inside_a_record_without_repeating_or_skipping_events() {
+        let (_dir, project) = fixture();
+        let content = (0..91)
+            .map(|i| json!({"type": "text", "text": i.to_string()}))
+            .chain(std::iter::once(
+                json!({"type": "text", "text": "🦀".repeat(700)}),
+            ))
+            .collect::<Vec<_>>();
+        write(&project, &[row(ROOT, "assistant", json!(content))]);
+        let mut reader = Reader::default();
+        let first = reader.read(&project, "scope", ROOT, None).unwrap();
+        assert_eq!(first.events.len(), 64);
+        let cursor = first.next_cursor.unwrap();
+        assert_eq!(
+            reader
+                .read(&project, "another-scope", ROOT, Some(&cursor))
+                .unwrap_err(),
+            ReadError::InvalidCursor
+        );
+        let (_other_dir, other) = fixture();
+        write(&other, &[row(ROOT, "user", json!("other project"))]);
+        assert_eq!(
+            reader
+                .read(&other, "scope", ROOT, Some(&cursor))
+                .unwrap_err(),
+            ReadError::InvalidCursor
+        );
+        let second = reader.read(&project, "scope", ROOT, Some(&cursor)).unwrap();
+        assert!(second.next_cursor.is_none());
+        let mut events = first.events.into_iter().chain(second.events);
+        for i in 0..91 {
+            let EventKind::Message { content, .. } = events.next().unwrap().kind else {
+                panic!()
+            };
+            assert_eq!(content.text, i.to_string());
+        }
+        let EventKind::Message { content, .. } = events.next().unwrap().kind else {
+            panic!()
+        };
+        assert_eq!(content.text.len(), 2048);
+        assert!(content.truncated);
+        assert!(events.next().is_none());
+    }
+
+    #[test]
+    fn atomic_replacement_and_in_place_edits_reset_existing_cursors() {
+        let (_dir, project) = fixture();
+        let rows = |text| {
+            (0..70)
+                .map(|_| row(ROOT, "user", json!(text)))
+                .collect::<Vec<_>>()
+        };
+        write(&project, &rows("one"));
+        let mut reader = Reader::default();
+        let first = reader.read(&project, "scope", ROOT, None).unwrap();
+        let cursor = first.next_cursor.unwrap();
+        let file = root_file(&project);
+        let replacement = project.join("temporary");
+        fs::copy(&file, &replacement).unwrap();
+        fs::rename(&replacement, &file).unwrap();
+        assert_eq!(
+            reader
+                .read(&project, "scope", ROOT, Some(&cursor))
+                .unwrap_err(),
+            ReadError::Changed
+        );
+        let new = reader.read(&project, "scope", ROOT, None).unwrap();
+        let cursor = new.next_cursor.unwrap();
+        writeln!(
+            OpenOptions::new().append(true).open(&file).unwrap(),
+            "{}",
+            row(ROOT, "user", json!("appended"))
+        )
+        .unwrap();
+        let last = reader.read(&project, "scope", ROOT, Some(&cursor)).unwrap();
+        assert_eq!(last.events.len(), 6);
+
+        let new = reader.read(&project, "scope", ROOT, None).unwrap();
+        write(&project, &rows("two"));
+        assert_eq!(
+            reader
+                .read(&project, "scope", ROOT, new.next_cursor.as_deref())
+                .unwrap_err(),
+            ReadError::Changed
+        );
+        let new = reader.read(&project, "scope", ROOT, None).unwrap();
+        let before = fs::read(&file).unwrap();
+        let after = String::from_utf8(before)
+            .unwrap()
+            .replace("\"two\"", "\"new\"");
+        fs::write(&file, after).unwrap();
+        assert_eq!(
+            reader
+                .read(&project, "scope", ROOT, new.next_cursor.as_deref())
+                .unwrap_err(),
+            ReadError::Changed
+        );
+    }
+}
