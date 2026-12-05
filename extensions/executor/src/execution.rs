@@ -654,6 +654,7 @@ impl Journal {
         identity: &ExecutionIdentity,
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
         command: &mut std::process::Command,
+        passed_env_names: &[String],
     ) -> Result<std::process::Child, ErrorCode> {
         let policy = self.runtime_policy.clone().ok_or(ErrorCode::NotSupported)?;
         let tx = self
@@ -676,6 +677,16 @@ impl Journal {
             journal::runtime_disabled(&tx)?,
         )?;
         policy.callers.require(&tx, admission, revision, clock()?)?;
+        if !passed_env_names.is_empty() {
+            let names = serde_json::to_string(passed_env_names).map_err(storage)?;
+            journal::audit(
+                &tx,
+                &row.principal,
+                &row.request.request_id,
+                &format!("launch_env_names:{names}"),
+                clock()?,
+            )?;
+        }
         let mut child =
             xmsg::client::caller_attribution::with_fd_inheritance_gate(|| command.spawn())
                 .map_err(storage)?;

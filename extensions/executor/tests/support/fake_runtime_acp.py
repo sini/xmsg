@@ -11,7 +11,11 @@ base = os.path.splitext(trace)[0]
 with open(base + ".fd-expected", encoding="utf-8") as source:
     expected = json.load(source)
 with open(base + ".native-env", "w", encoding="utf-8") as output:
-    json.dump({key: os.environ.get(key) for key in ("CODEX_PATH", "CLAUDE_CODE_EXECUTABLE")}, output)
+    keys = ["CODEX_PATH", "CLAUDE_CODE_EXECUTABLE"]
+    if "pass-env" in sys.argv[3:]:
+        keys += ["XDG_RUNTIME_DIR", "SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS",
+                 "G3_UNLISTED", "G3_UNSET", "XMSG_EXECUTOR_G3_FIXTURE"]
+    json.dump({key: os.environ.get(key) for key in keys}, output)
 inherited = []
 matching = []
 limit = min(resource.getrlimit(resource.RLIMIT_NOFILE)[0], 65536)
