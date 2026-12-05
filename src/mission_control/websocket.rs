@@ -205,10 +205,16 @@ async fn session(
             .executor
             .as_ref()
             .is_some_and(|exec| exec.observe);
-    let capabilities: Vec<_> = ["observe", "activity", "executor", "commands"]
+    let live_view = issuer
+        .config
+        .live_view
+        .clone()
+        .filter(|_| super::live_view::entitled(&record));
+    let capabilities: Vec<_> = ["observe", "activity", "executor", "commands", "live_view"]
         .into_iter()
         .filter(|name| *name != "executor" || observe_executor)
         .filter(|name| *name != "commands" || commands)
+        .filter(|name| *name != "live_view" || live_view.is_some())
         .filter(|name| offered.iter().any(|item| item == name))
         .collect();
     if !required
@@ -222,6 +228,7 @@ async fn session(
     let observe_activity = capabilities.contains(&"activity");
     let observe_executor = capabilities.contains(&"executor");
     let commands = capabilities.contains(&"commands");
+    let live_view = live_view.filter(|_| capabilities.contains(&"live_view"));
     if commands {
         let (sender, receiver) = tokio::sync::mpsc::channel(issuer.config.receipt_lane_max);
         let overloaded = Arc::new(tokio::sync::Notify::new());
@@ -267,6 +274,11 @@ async fn session(
     let mut ping = tokio::time::interval_at(client_at + ping_period, ping_period);
     let mut pong_deadline = None;
     let mut subscriptions = BTreeMap::<String, Subscription>::new();
+    let mut live = BTreeMap::<String, LiveSubscription>::new();
+    let live_period = Duration::from_millis(live_view.as_ref().map_or(1000, |l| l.poll_ms));
+    let mut live_tick =
+        tokio::time::interval_at(tokio::time::Instant::now() + live_period, live_period);
+    live_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     'session: loop {
         tokio::select! {
             biased;
@@ -308,16 +320,33 @@ async fn session(
                             }
                             Ok(ClientMessage::Unsubscribe { id, sub, .. }) => {
                                 subscriptions.remove(&sub);
+                                live.remove(&sub);
                                 if send_value(&mut socket,&writer,json!({"v":1,"type":"unsubscribed","re":id,"sub":sub})).await.is_err() { break; }
                             }
                             Ok(ClientMessage::Subscribe { id, sub, scope, cursor, .. }) => {
-                                let code = if subscriptions.contains_key(&sub) {
+                                let code = if subscriptions.contains_key(&sub) || live.contains_key(&sub) {
                                     Some(Code::DuplicateSub)
-                                } else if subscriptions.len() >= limits.subscriptions_per_connection {
+                                } else if subscriptions.len() + live.len() >= limits.subscriptions_per_connection {
                                     Some(Code::TooManySubscriptions)
                                 } else { None };
                                 if let Some(code) = code {
                                     if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }
+                                    continue;
+                                }
+                                if let Scope::LiveView { node, session_id, generation } = scope {
+                                    let allowed = live_view.as_ref().is_some_and(|config| config.node == node)
+                                        && issuer.authority.masked_nodes().is_ok_and(|mask| !mask.contains(&node));
+                                    let Some(config) = live_view.as_ref().filter(|_| allowed) else {
+                                        if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() { break; }
+                                        continue;
+                                    };
+                                    if send_value(&mut socket,&writer,json!({"v":1,"type":"subscribed","re":id,"sub":sub,"mode":"snapshot","stream_epoch":"live"})).await.is_err() { break; }
+                                    let mut state = LiveSubscription { node, session_id, generation, after: 0, shown: None };
+                                    match live_poll(&mut socket, &writer, &config.lifecycle_socket, &sub, &mut state).await {
+                                        Ok(true) => { live.insert(sub, state); }
+                                        Ok(false) => {}
+                                        Err(()) => break,
+                                    }
                                     continue;
                                 }
                                 match begin_subscription(&mut socket,&writer,&issuer,&hub,&record,&sub,scope,id,cursor,observe_activity,observe_executor).await {
@@ -378,7 +407,19 @@ async fn session(
                     }
                 }
             }
-            _ = tokio::time::sleep_until(client_at + Duration::from_millis(limits.idle_close_ms)), if subscriptions.is_empty() => {
+            _ = live_tick.tick(), if !live.is_empty() => {
+                let Some(config) = live_view.as_ref() else { break };
+                let mut ended = Vec::new();
+                for (sub, state) in &mut live {
+                    match live_poll(&mut socket, &writer, &config.lifecycle_socket, sub, state).await {
+                        Ok(true) => {}
+                        Ok(false) => ended.push(sub.clone()),
+                        Err(()) => return,
+                    }
+                }
+                for sub in ended { live.remove(&sub); }
+            }
+            _ = tokio::time::sleep_until(client_at + Duration::from_millis(limits.idle_close_ms)), if subscriptions.is_empty() && live.is_empty() => {
                 let _ = close(&mut socket, 1000, "idle").await;
                 break;
             }
@@ -407,6 +448,105 @@ async fn finish_pending(socket: &mut Socket, writer: &SessionWriter) {
     if let Some(Some(change)) = writer.live.change().now_or_never() {
         finish(socket, change).await;
     }
+}
+
+struct LiveSubscription {
+    node: String,
+    session_id: String,
+    generation: u64,
+    after: u64,
+    /// The availability last sent; an unchanged one with no rows sends nothing.
+    shown: Option<String>,
+}
+
+/// Forwards every page after the subscription's cursor, at most a few per call, and stores
+/// none of it. `Ok(false)` ends the subscription: its generation is no longer current.
+async fn live_poll(
+    socket: &mut Socket,
+    writer: &SessionWriter,
+    lifecycle: &std::path::Path,
+    sub: &str,
+    state: &mut LiveSubscription,
+) -> Result<bool, ()> {
+    use super::live_view::{read, Read};
+    for _ in 0..4 {
+        let (path, session, generation, after) = (
+            lifecycle.to_path_buf(),
+            state.session_id.clone(),
+            state.generation,
+            state.after,
+        );
+        let page = tokio::task::spawn_blocking(move || read(&path, &session, generation, after))
+            .await
+            .unwrap_or_else(|_| Read::Failed("internal".into()));
+        let available = match &page {
+            Read::Rows { .. } => "ok".to_owned(),
+            Read::Failed(code) => code.clone(),
+            Read::Fenced => String::new(),
+        };
+        let unchanged = state.shown.as_ref() == Some(&available);
+        let (message, more) = match page {
+            Read::Rows {
+                rows,
+                next_after,
+                more,
+            } => {
+                if rows.is_empty() && unchanged {
+                    return Ok(true);
+                }
+                state.after = next_after;
+                (
+                    json!({"v":1,"type":"live_rows","sub":sub,"generation":state.generation,
+                        "cursor":next_after,"available":"ok","rows":rows}),
+                    more,
+                )
+            }
+            Read::Fenced => {
+                send_value(
+                    socket,
+                    writer,
+                    json!({"v":1,"type":"gap","sub":sub,
+                    "reason":"generation_changed","unknown_loss":false,"reset":true}),
+                )
+                .await?;
+                return Ok(false);
+            }
+            Read::Failed(_) if unchanged => return Ok(true),
+            Read::Failed(code) => (
+                json!({"v":1,"type":"live_rows","sub":sub,"generation":state.generation,
+                    "cursor":state.after,"available":code,"rows":[]}),
+                false,
+            ),
+        };
+        state.shown = Some(available);
+        match send(
+            socket,
+            writer,
+            &[state.node.as_str()],
+            None,
+            message.to_string(),
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(WriteFailure::ScopeBeforeHandoff) => {
+                // The node was masked or the scope moved: end the view with a content-free gap.
+                send_value(
+                    socket,
+                    writer,
+                    json!({"v":1,"type":"gap","sub":sub,
+                    "reason":"scope_changed","unknown_loss":true,"reset":true}),
+                )
+                .await?;
+                return Ok(false);
+            }
+            Err(WriteFailure::Ended) => return Err(()),
+        }
+        if !more {
+            break;
+        }
+    }
+    Ok(true)
 }
 
 fn display(record: &Record) -> &str {

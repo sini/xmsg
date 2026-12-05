@@ -6,11 +6,27 @@ import type {
   ExecutorView,
   ExportEvent,
   ExportGap,
+  LiveRow,
   NodeView,
   ServerMessage,
 } from "./protocol.ts";
 
 export type ScopeKind = "fleet" | "attention" | "node" | "executor";
+
+/** Rows kept per live view; older rows fall off the top. */
+export const LIVE_ROWS_MAX = 500;
+
+/** One owner live view of an executor session generation. Never persisted. */
+export interface LiveState {
+  sub: string;
+  node: string;
+  sessionId: string;
+  generation: number;
+  subscribeId: number;
+  rows: LiveRow[];
+  available: string | null;
+  ended: string | null;
+}
 
 export interface SubRecord {
   sub: string;
@@ -147,6 +163,7 @@ export class RosterStore {
   maxServerMessageBytes: number = CLIENT_DEFAULTS.max_server_message_bytes;
   snapshotMaxBytes: number = CLIENT_DEFAULTS.snapshot_max_bytes;
   capabilities: string[] = [];
+  live: LiveState | null = null;
 
   private initialFleetApplied = false;
   private announcedBlocked = new Set<string>();
@@ -181,6 +198,7 @@ export class RosterStore {
   }
 
   clearAllForReauth(): void {
+    this.live = null;
     this.nodes.clear();
     this.nodeOrder = [];
     this.attention.clear();
@@ -322,7 +340,22 @@ export class RosterStore {
         this.retireSub(msg.sub);
         return false;
       }
+      case "live_rows": {
+        const live = this.live;
+        if (!live || live.sub !== msg.sub || live.generation !== msg.generation || live.ended) return false;
+        const last = live.rows.length ? live.rows[live.rows.length - 1].cursor : 0;
+        for (const row of msg.rows) {
+          if (row.cursor > last) live.rows.push(row);
+        }
+        if (live.rows.length > LIVE_ROWS_MAX) live.rows.splice(0, live.rows.length - LIVE_ROWS_MAX);
+        live.available = msg.available;
+        return true;
+      }
       case "error": {
+        if (this.live && msg.re === this.live.subscribeId) {
+          this.live.ended = msg.code;
+          return true;
+        }
         if (msg.code === "not_found_or_denied" && msg.re !== undefined) {
           // If node detail sub failed, close detail.
           if (this.selectedDetailSub) {
@@ -335,6 +368,10 @@ export class RosterStore {
         return false;
       }
       case "gap": {
+        if (this.live && this.live.sub === msg.sub) {
+          this.live.ended = msg.reason;
+          return true;
+        }
         const rec = this.subs.get(msg.sub);
         if (!rec || !rec.active) return false;
         if (msg.reset) {

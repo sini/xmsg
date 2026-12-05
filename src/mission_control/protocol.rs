@@ -216,7 +216,10 @@ impl Node {
 pub(super) fn scope_node(scope: &Scope) -> Option<&str> {
     match scope {
         Scope::Fleet | Scope::Attention => None,
-        Scope::Node { node } | Scope::Session { node, .. } | Scope::Executor { node } => Some(node),
+        Scope::Node { node }
+        | Scope::Session { node, .. }
+        | Scope::Executor { node }
+        | Scope::LiveView { node, .. } => Some(node),
     }
 }
 
@@ -224,7 +227,8 @@ fn allows_endpoint(scope: &Scope, node: &str, id: &str) -> bool {
     scope_node(scope).is_none_or(|name| name == node)
         && match scope {
             Scope::Session { endpoint, .. } => endpoint == id,
-            _ => true,
+            Scope::LiveView { .. } => false,
+            Scope::Fleet | Scope::Node { .. } | Scope::Executor { .. } | Scope::Attention => true,
         }
 }
 
@@ -273,8 +277,8 @@ impl Projection<'_> {
                 .all(|id| self.endpoint_granted(node, id))
             && match self.scope {
                 Scope::Session { endpoint, .. } => endpoints.contains(&Some(endpoint.as_str())),
-                Scope::Attention => false,
-                _ => true,
+                Scope::Attention | Scope::LiveView { .. } => false,
+                Scope::Fleet | Scope::Node { .. } | Scope::Executor { .. } => true,
             }
     }
 

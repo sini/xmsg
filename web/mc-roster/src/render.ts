@@ -1,6 +1,7 @@
 import { executorCommandEnabled, reviewText } from "./commands.ts";
 import type { CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import {
+  type LiveState,
   activityGlyph,
   formatAgeMs,
   plainReason,
@@ -37,6 +38,7 @@ export interface RenderCallbacks {
   onCommit: () => void;
   onDismissCommand: () => void;
   onSelectView: (view: "roster" | "requests") => void;
+  onStopLive: () => void;
 }
 
 export class RosterRenderer {
@@ -560,6 +562,37 @@ export class RosterRenderer {
     return tr;
   }
 
+  /** Read-only: every row is text through textContent, and the panel has no input control. */
+  private renderLive(live: LiveState, cb: RenderCallbacks): HTMLElement {
+    const box = el("section", "mc-live");
+    box.setAttribute("data-live-session", live.sessionId);
+    const head = el("div", "mc-detail-head");
+    head.appendChild(el("h4", undefined, `Live: ${live.sessionId} (generation ${live.generation})`));
+    const stop = el("button", "mc-btn mc-btn-small", "Stop watching");
+    stop.setAttribute("type", "button");
+    stop.addEventListener("click", () => cb.onStopLive());
+    head.appendChild(stop);
+    box.appendChild(head);
+    if (live.ended) {
+      const why = live.ended === "generation_changed" ? "ended: the session moved to a new generation" : `ended: ${live.ended}`;
+      box.appendChild(el("p", "mc-warn", why));
+    } else if (live.available && live.available !== "ok") {
+      box.appendChild(el("p", "mc-warn", `executor ${live.available}`));
+    } else if (live.available === null) {
+      box.appendChild(el("p", "mc-muted", "connecting…"));
+    }
+    const list = el("ol", "mc-live-rows");
+    for (const row of live.rows) {
+      const item = el("li", `mc-live-row mc-live-${row.kind}`);
+      item.setAttribute("data-cursor", String(row.cursor));
+      item.appendChild(el("span", "mc-tag", row.kind));
+      item.appendChild(el("span", "mc-live-text", row.text));
+      list.appendChild(item);
+    }
+    box.appendChild(list);
+    return box;
+  }
+
   private renderDetail(
     store: RosterStore,
     nv: NodeView,
@@ -587,6 +620,10 @@ export class RosterRenderer {
       manageBox.appendChild(manageBtn);
       manageBox.appendChild(el("span", "mc-muted", "Disabled: inspect-only rollout"));
       panel.appendChild(manageBox);
+    }
+
+    if (store.live && store.live.node === nv.node) {
+      panel.appendChild(this.renderLive(store.live, cb));
     }
 
     if (nv.history_hidden) {

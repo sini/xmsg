@@ -152,10 +152,24 @@ impl Class {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Scope {
     Fleet,
-    Node { node: String },
-    Session { node: String, endpoint: String },
-    Executor { node: String },
+    Node {
+        node: String,
+    },
+    Session {
+        node: String,
+        endpoint: String,
+    },
+    Executor {
+        node: String,
+    },
     Attention,
+    /// One executor session generation's live view. Subscribable by an entitled owner record
+    /// only; never a grant, so no machine or delegated mint may carry it.
+    LiveView {
+        node: String,
+        session_id: String,
+        generation: u64,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -247,7 +261,7 @@ impl Grants {
                 Scope::Node { node: allowed_node } | Scope::Executor { node: allowed_node } => {
                     allowed_node == node
                 }
-                Scope::Session { .. } | Scope::Attention => false,
+                Scope::Session { .. } | Scope::Attention | Scope::LiveView { .. } => false,
             })
         };
         match self {
@@ -285,6 +299,8 @@ pub(super) fn scope_contained(requested: &Scope, allowed: &[Scope]) -> bool {
         Scope::Attention => allowed
             .iter()
             .any(|entry| matches!(entry, Scope::Attention)),
+        // A live view is never a grant, so no mint can carry it.
+        Scope::LiveView { .. } => false,
     }
 }
 
@@ -377,6 +393,7 @@ fn valid_scopes(nodes: &[String], scopes: &[Scope]) -> bool {
                 nodes.contains(node) && valid_endpoint(node, endpoint)
             }
             Scope::Executor { node } => nodes.contains(node),
+            Scope::LiveView { .. } => false,
         })
 }
 
@@ -1906,6 +1923,26 @@ impl Authority {
             id,
             receiver,
         })
+    }
+
+    /// Withdraws `live_view` from these records' open sessions through the same `PolicyChanged`
+    /// invalidation a policy change uses, so an open view ends now, not at the next hello.
+    #[allow(
+        dead_code,
+        reason = "the grants model calls this when a live_view permission is removed"
+    )]
+    pub(crate) fn withdraw_live_view(&self, record_ids: &HashSet<String>) -> Result<()> {
+        let mut state = self.locked()?;
+        state.invalidate(
+            |registration| {
+                record_ids
+                    .contains(&registration.record_id)
+                    .then_some(InvalidationReason::PolicyChanged)
+            },
+            Instant::now(),
+            self.cutoff(),
+        );
+        Ok(())
     }
 
     pub(super) fn masked_nodes(&self) -> Result<HashSet<String>> {
