@@ -1,7 +1,8 @@
 use super::{
     audit, bounded, decode, encode, fresh, generation_after, handle_digest, issue, now, opaque,
     persist_record, set_generation, valid_scopes, Authority, AuthorityConfig, AuthorityError,
-    Class, Grants, InvalidationReason, Issued, NewRecord, Record, Result, Scope, State, Stored,
+    Class, GrantPolicy, Grants, InvalidationReason, Issued, NewRecord, Record, Result, Scope,
+    State, Stored,
 };
 use crate::enroll_ca::VerifiedClaims;
 use rusqlite::{params, OptionalExtension, Transaction};
@@ -148,8 +149,32 @@ impl ViewerPolicy {
         Ok(self)
     }
 
-    fn groups_claim(&self) -> Option<&str> {
+    pub(super) fn groups_claim(&self) -> Option<&str> {
         (!self.viewer_groups.is_empty()).then_some(self.viewer_groups_claim.as_str())
+    }
+
+    pub(super) fn grant_entries(
+        &self,
+    ) -> impl Iterator<Item = super::grant_policy::GrantEntry> + '_ {
+        use super::grant_policy::{GrantEntry, GrantPreset, GrantSelector};
+        self.viewer_allowlist
+            .iter()
+            .map(|entry| GrantEntry {
+                name: format!("viewer_allowlist[{}]", entry.email),
+                selector: GrantSelector::Email(entry.email.clone()),
+                preset: GrantPreset::Viewer,
+                scope: entry.scope.clone(),
+                expires_at: Some(entry.expires_at),
+                legacy_viewer: true,
+            })
+            .chain(self.viewer_groups.iter().map(|entry| GrantEntry {
+                name: format!("viewer_groups[{}]", entry.group),
+                selector: GrantSelector::Group(entry.group.clone()),
+                preset: GrantPreset::Viewer,
+                scope: entry.scope.clone(),
+                expires_at: Some(entry.expires_at),
+                legacy_viewer: true,
+            }))
     }
 
     fn matches<'a>(
@@ -242,7 +267,7 @@ impl ViewerPolicy {
                 if current.scope == grant.scope
                     && current.rules == grant.rules
                     && current.groups_claim == grant.groups_claim
-                    && current.expires_at >= grant.expires_at
+                    && current.expires_at == grant.expires_at
         )
     }
 }
@@ -325,14 +350,6 @@ impl Authority {
             .is_some_and(|entry| entry.record.class == Class::Viewer && fresh(&entry.record, now()))
     }
 
-    pub(crate) fn viewer_groups_claim(&self) -> Result<Option<String>> {
-        Ok(self
-            .locked()?
-            .viewer_policy
-            .groups_claim()
-            .map(str::to_owned))
-    }
-
     pub(crate) fn login_verified(
         &self,
         claims: &VerifiedClaims,
@@ -349,6 +366,9 @@ impl Authority {
             return Err(AuthorityError::Denied);
         }
         let mut state = self.locked()?;
+        if !state.grant_policy.entries.is_empty() {
+            return Err(AuthorityError::Denied);
+        }
         let generation = state.last_generation;
         let configured_viewer = claims.iss == configured_issuer;
         if configured_viewer && groups_claim != state.viewer_policy.groups_claim() {
@@ -543,6 +563,9 @@ impl Authority {
         record: &Record,
         scope: &Scope,
     ) -> Result<()> {
+        if self.locked()?.grant_name(&record.record_id)?.is_some() {
+            return self.audit_grant_use(record, "grant_subscribe", Some(scope));
+        }
         self.audit_viewer_subscription_at(record, scope, now())
     }
 
@@ -577,17 +600,49 @@ impl Authority {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_viewer_policy(&self, policy: ViewerPolicy) -> Result<()> {
+        self.apply_login_policy(policy, None)
+    }
+
+    pub(crate) fn apply_login_policy(
+        &self,
+        policy: ViewerPolicy,
+        grant_policy: Option<GrantPolicy>,
+    ) -> Result<()> {
         let mut state = self.locked()?;
         let at = now();
         let policy = policy.normalized(&self.config, at)?;
+        let grant_policy = grant_policy.unwrap_or_else(|| state.grant_policy.clone());
+        super::general::validate_policy(&self.config, &policy, &grant_policy)?;
         let generation = state.last_generation;
         let State { conn, records, .. } = &mut *state;
         let tx = conn.transaction()?;
         let (generation, revoked) = persist_viewer_policy(&tx, records, &policy, generation, at)?;
+        let (generation, revoked_grants) = super::general::persist_general_policy(
+            &tx,
+            records,
+            &self.config,
+            &policy,
+            &grant_policy,
+            generation,
+            at,
+        )?;
+        let (generation, revoked_owners) = super::general::reconcile_email_owners(
+            &tx,
+            records,
+            &self.config,
+            &grant_policy,
+            generation,
+            at,
+        )?;
         tx.commit()?;
         let mut revoked_ids = HashSet::new();
-        for record in revoked {
+        for record in revoked
+            .into_iter()
+            .chain(revoked_grants)
+            .chain(revoked_owners)
+        {
             revoked_ids.insert(record.record_id.clone());
             let entry = records
                 .get_mut(&record.record_id)
@@ -595,6 +650,7 @@ impl Authority {
             entry.record = record;
         }
         state.viewer_policy = policy;
+        state.grant_policy = grant_policy;
         state.last_generation = generation;
         state.invalidate(
             |registration| {

@@ -56,8 +56,8 @@ mod writer;
 use crate::enroll_oidc::web::{self, Provider};
 use crate::storage::now_epoch_secs;
 use authority::{
-    AllowlistEntry, Authority, AuthorityConfig, AuthorityError, Carrier, Class, GroupEntry, Record,
-    ViewerPolicy,
+    AllowlistEntry, Authority, AuthorityConfig, AuthorityError, Carrier, Class, GrantConfigEntry,
+    GrantPolicy, GroupEntry, Record, ViewerPolicy,
 };
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
@@ -100,6 +100,10 @@ pub struct Config {
     pub signing_algorithms: Vec<openidconnect::core::CoreJwsSigningAlgorithm>,
     pub allowlist: Option<Vec<String>>,
     pub allowlist_file: Option<PathBuf>,
+    #[serde(default)]
+    grants: Vec<GrantConfigEntry>,
+    #[serde(default = "default_viewer_groups_claim")]
+    grants_groups_claim: String,
     #[serde(default)]
     viewer_allowlist: Vec<AllowlistEntry>,
     #[serde(default)]
@@ -281,6 +285,8 @@ fn watchdog() -> u64 {
 pub enum Error {
     #[error("invalid Mission Control configuration: {0}")]
     Configuration(String),
+    #[error("invalid Mission Control grant policy: {0}")]
+    GrantPolicy(String),
     #[error("Mission Control issuer unavailable")]
     Unavailable,
 }
@@ -314,15 +320,33 @@ impl Config {
         let allowlist = match (&self.allowlist, &self.allowlist_file) {
             (Some(inline), None) => inline.clone(),
             (None, Some(file)) => allowlist_file(file)?,
+            (None, None)
+                if !self.grants.is_empty()
+                    || !self.viewer_allowlist.is_empty()
+                    || !self.viewer_groups.is_empty() =>
+            {
+                Vec::new()
+            }
             _ => {
                 return Err(Error::Configuration(
                     "mission_control: set exactly one of allowlist or allowlist_file".into(),
                 ))
             }
         };
+        if allowlist.is_empty()
+            && self.grants.is_empty()
+            && self.viewer_allowlist.is_empty()
+            && self.viewer_groups.is_empty()
+        {
+            return Err(Error::Configuration(
+                "mission_control: configure an allowlist, grants or viewers".into(),
+            ));
+        }
+        let grant_policy = self.grant_policy(&nodes)?;
         Ok(AuthorityConfig {
             allowlist,
             viewer_policy: self.viewer_policy(),
+            grant_policy,
             nodes,
             session_idle_secs: self.session_idle_secs,
             session_absolute_secs: self.session_absolute_secs,
@@ -334,6 +358,11 @@ impl Config {
             revocation_slo_ms: self.revocation_slo_ms,
             authority_watchdog_ms: self.authority_watchdog_ms,
         })
+    }
+
+    pub(crate) fn grant_policy(&self, nodes: &[String]) -> Result<GrantPolicy, Error> {
+        GrantPolicy::new(self.grants.clone(), self.grants_groups_claim.clone(), nodes)
+            .map_err(|error| Error::GrantPolicy(error.to_string()))
     }
 
     fn oidc(&self) -> web::Config {
@@ -796,11 +825,14 @@ impl Issuer {
     }
 
     fn begin(&self) -> Result<WebResponse, Error> {
-        let claim = self
+        let (viewer_claim, grant_claim) = self
             .authority
-            .viewer_groups_claim()
+            .groups_claims()
             .map_err(|_| Error::Unavailable)?;
-        let pending = self.provider.begin(claim).map_err(|_| Error::Unavailable)?;
+        let pending = self
+            .provider
+            .begin_with_grants(viewer_claim, grant_claim)
+            .map_err(|_| Error::Unavailable)?;
         let mut response = redirect(&pending.authorization_url);
         let token = opaque()?;
         let now = now_epoch_secs();
@@ -885,10 +917,12 @@ impl Issuer {
             Ok(refresh) => refresh,
             Err(_) => return unavailable(),
         };
-        let issued = match self.authority.login_verified(
+        let issued = match self.authority.login_with_grants(
             &login.claims,
             &self.config.issuer,
             login.groups_claim.as_deref(),
+            login.grants_groups_claim.as_deref(),
+            &login.grants_groups,
             refresh.as_deref(),
         ) {
             Ok(issued) => issued,
@@ -1066,6 +1100,17 @@ impl Issuer {
                         web_shell::sec_fetch_site(request.headers()),
                         Some("same-origin" | "none")
                     ) {
+                        if self
+                            .authority
+                            .audit_grant_use(
+                                &record,
+                                "grant_roster",
+                                Some(&authority::Scope::Fleet),
+                            )
+                            .is_err()
+                        {
+                            return unavailable();
+                        }
                         let snapshot = hub.and_then(|h| {
                             let grants = transport::grants(&record);
                             if grants.is_empty() {

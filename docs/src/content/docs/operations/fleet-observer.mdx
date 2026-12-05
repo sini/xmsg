@@ -506,6 +506,58 @@ membership change takes effect by the expiry of the existing local session.
 The owner can list viewer access and policy changes with the `audit`
 subcommand.
 
+### Mission Control grants
+
+<Status id="mission-control.grants" />
+
+Set `grants` under `mission_control` to configure email and group admissions.
+Each entry has one `match` selector, one preset, and an explicit expiry.
+An `expires_at` value of `"never"` keeps the grant eligible between sessions.
+Browser and native session deadlines still apply. Provide a scope for
+`operator` and `viewer`. The `owner` preset has fleet scope.
+
+```json
+{
+  "grants": [
+    {
+      "name": "admins",
+      "match": { "group": "admins@idm.example.org" },
+      "preset": "operator",
+      "scope": [{ "kind": "fleet" }],
+      "expires_at": "never"
+    },
+    {
+      "name": "reviewer",
+      "match": { "email": "reviewer@example.org" },
+      "preset": "viewer",
+      "scope": [{ "kind": "node", "node": "build.example.org" }],
+      "expires_at": 1799107200
+    }
+  ]
+}
+```
+
+Keep the existing `allowlist` or `allowlist_file` for the collector owner,
+or spell the owner grant explicitly. Legacy viewer keys retain their expiry
+limits and conflict rules. The collector independently reads the configured
+`grants_groups_claim` and `viewer_groups_claim` keys in the verified ID token.
+Both default to `groups`. Configure Kanidm to send the claim and permit the
+`groups` scope for this client before adding a group grant.
+
+Use `xmsg observe-collector admin --state-dir /path/to/state apply-grant-policy`
+to apply grant changes. The collector re-resolves verified selector inputs
+held with general grants. A changed effective grant revokes the corresponding
+session and its derived native credentials. Existing legacy owner credentials
+keep their original binding. Their next login checks fresh group claims.
+
+Group membership is checked at login. Without upstream refresh checks, an
+existing browser session can last up to `session_absolute_secs` (30 days by
+default), and a native session ends by the parent's deadline. Configure the
+session lifetime to suit how quickly group removal needs to take effect.
+Machine credentials minted under a general owner grant keep the requested
+read scope, end by that owner's credential deadline, and require the minting
+grant to remain valid when used.
+
 ### Native and machine access
 
 The TUI uses Mission Control's device grant. The owner reviews and approves the

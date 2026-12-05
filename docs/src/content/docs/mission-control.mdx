@@ -93,6 +93,26 @@ never see executor approvals. Fleet history is planned separately.
 
 See [viewer configuration and revocation](/operations/fleet-observer/#planned-viewer-access).
 
+## Mission Control grants
+
+<Status id="mission-control.grants" />
+
+Grant presets select the available controls. An owner has fleet access and
+administration. An operator has full observation and device approval within
+the configured scope. A viewer has scoped, coarse observation.
+
+A verified email grant takes precedence over group grants. For example, an
+email grant that gives a reviewer access to one node narrows the fleet operator
+access that reviewer would otherwise receive through an administrator group.
+Identical winning grants use the earliest expiry. Conflicting winning grants
+refuse login. The audit log shows which grants matched.
+
+Any executor effect authorized through Mission Control runs with the executor
+authority of the collector's host user. The collector records the verified
+Mission Control actor and the selected grant for that effect.
+
+See [grant configuration](/operations/fleet-observer/#mission-control-grants).
+
 ## Tool-by-tool comparison
 
 ### RimZ

@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::admission::Refusal;
-use super::authority::{Class, Grants, Record, State};
+use super::authority::{Class, GrantPreset, Grants, Record, Scope, State};
 use super::command_store::{self as store, Intent, Reservation, State as Phase};
 use super::command_wire::{
     CommandRequest, ExecutorParams, ExecutorSelector, PreparedRequest, Target,
@@ -666,7 +666,19 @@ impl Issuer {
                         allowed.node == target.node && allowed.endpoint == target.endpoint
                     })
             }
-            Grants::Machine { .. } => false,
+            Grants::Granted {
+                preset: GrantPreset::Operator,
+                scope,
+                ..
+            } => scope.iter().any(|allowed| match allowed {
+                Scope::Fleet => true,
+                Scope::Node { node } => node == &target.node,
+                Scope::Session { node, endpoint } => {
+                    node == &target.node && endpoint == &target.endpoint
+                }
+                Scope::Attention => false,
+            }),
+            Grants::Machine { .. } | Grants::Granted { .. } => false,
         };
         if !in_grant || !self.commands.allows(&record, target) {
             return Err(Refusal::NOT_FOUND);
@@ -713,12 +725,17 @@ impl Issuer {
         let executor_id = target
             .filter(|request| request.executor.is_some())
             .map(|request| executor_request_id(&record.principal, &request.request_id));
+        let grant_name = state.grant_name(&record.record_id)?;
+        let receipt_id = result
+            .as_ref()
+            .ok()
+            .and_then(|reply| reply.body["receipt_id"].as_str());
         state.conn.execute(
-            "INSERT INTO audit(at, action, principal, record_id, actor, on_behalf_of, node, endpoint, verb, request_id, outcome, executor_request_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO audit(at, action, principal, record_id, actor, on_behalf_of, node, endpoint, verb, request_id, outcome, executor_request_id, grant_name, receipt_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             rusqlite::params![self.commands.now() / 1_000, action, record.principal, record.record_id,
                 actor, owner, target.map(|r| r.target.node.as_str()), target.map(|r| r.target.endpoint.as_str()),
-                target.map(|r| r.verb.name()), id, outcome, executor_id],
+                target.map(|r| r.verb.name()), id, outcome, executor_id, grant_name, receipt_id],
         ).map_err(store_error)?;
         result
     }

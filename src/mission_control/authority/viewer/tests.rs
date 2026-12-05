@@ -368,3 +368,23 @@ fn vr8_group_scope_is_verified_and_ambiguous_sources_do_not_union() {
         .unwrap();
     assert!(names.contains(VIEWER) && names.contains("reviewers"));
 }
+
+#[test]
+fn g10_fresh_legacy_viewer_cannot_switch_to_owner_before_its_lease_ends() {
+    let (directory, config, _) = fixture();
+    let authority = Authority::open(directory.path(), config).unwrap();
+    let viewer = login(&authority, &claims("reviewer@example.test", &["reviewers"])).unwrap();
+    assert_eq!(viewer.record.class, Class::Viewer);
+    assert!(matches!(
+        login(&authority, &claims(OWNER, &[])),
+        Err(AuthorityError::RoleConflict),
+    ));
+    assert!(authority.audit_records().unwrap().iter().any(|row| {
+        row.action == "role_conflict" && row.principal.as_deref() == Some(&viewer.record.principal)
+    }));
+    authority.revoke(&viewer.record.record_id).unwrap();
+    assert_eq!(
+        login(&authority, &claims(OWNER, &[])).unwrap().record.class,
+        Class::Browser
+    );
+}

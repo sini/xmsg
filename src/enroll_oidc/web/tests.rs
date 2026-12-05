@@ -95,7 +95,9 @@ fn verify_with_groups(
             &provider.config.signing_algorithms,
         )
         .map_err(|_| Error::Signature)?;
-    provider.claims(token.payload, "test-nonce", NOW, groups_claim)
+    provider
+        .claims(token.payload, "test-nonce", NOW, groups_claim, None)
+        .map(|(claims, _)| claims)
 }
 
 #[tokio::test]
@@ -139,6 +141,116 @@ async fn viewer_groups_come_from_the_verified_id_token() {
         && value
             .split_ascii_whitespace()
             .any(|scope| scope == "groups")));
+}
+
+#[tokio::test]
+async fn signed_viewer_and_general_group_claims_stay_independent() {
+    use crate::enroll_oidc::signed_fixture::Fixture;
+
+    const VIEWER_CLAIM: &str = "viewer_memberships";
+    const GRANTS_CLAIM: &str = "grant_memberships";
+
+    let fixture = Fixture::new_at(NOW).await;
+    let config = serde_json::from_value(json!({
+        "issuer": fixture.issuer(),
+        "client_id": "web-client",
+        "redirect_uri": "https://collector.example/login/callback",
+    }))
+    .unwrap();
+    let provider = Provider::discover_with_client(
+        config,
+        "https://collector.example",
+        false,
+        fixture.http_client(),
+    )
+    .await
+    .unwrap();
+    let groups_scopes = |pending: &Pending| {
+        reqwest::Url::parse(&pending.authorization_url)
+            .unwrap()
+            .query_pairs()
+            .filter(|(key, _)| key == "scope")
+            .map(|(_, value)| {
+                value
+                    .split_ascii_whitespace()
+                    .filter(|scope| *scope == "groups")
+                    .count()
+            })
+            .sum::<usize>()
+    };
+    assert_eq!(groups_scopes(&provider.begin(None).unwrap()), 0);
+
+    for (viewer, grants, expected_viewer, expected_grants) in [
+        (
+            Some(json!(["reviewers"])),
+            Some(json!(["operators"])),
+            &["reviewers"][..],
+            &["operators"][..],
+        ),
+        (
+            Some(json!(["operators"])),
+            None,
+            &["operators"][..],
+            &[][..],
+        ),
+        (
+            None,
+            Some(json!(["reviewers"])),
+            &[][..],
+            &["reviewers"][..],
+        ),
+        (
+            Some(json!("reviewers")),
+            Some(json!(["operators"])),
+            &[][..],
+            &["operators"][..],
+        ),
+        (
+            Some(json!(["reviewers"])),
+            Some(json!(["operators", 42])),
+            &["reviewers"][..],
+            &[][..],
+        ),
+    ] {
+        let pending = provider
+            .begin_with_grants(Some(VIEWER_CLAIM.into()), Some(GRANTS_CLAIM.into()))
+            .unwrap();
+        assert_eq!(groups_scopes(&pending), 1);
+        let (code, state) = fixture.authorize(&pending.authorization_url);
+        if let Some(viewer) = viewer {
+            fixture.set_code_claim(&code, VIEWER_CLAIM, viewer);
+        }
+        if let Some(grants) = grants {
+            fixture.set_code_claim(&code, GRANTS_CLAIM, grants);
+        }
+        let login = provider
+            .exchange(pending, &code, &state, NOW)
+            .await
+            .unwrap();
+        assert_eq!(login.claims.groups, expected_viewer);
+        assert_eq!(login.groups_claim.as_deref(), Some(VIEWER_CLAIM));
+        assert_eq!(login.grants_groups_claim.as_deref(), Some(GRANTS_CLAIM));
+        assert_eq!(
+            login.grants_groups, expected_grants,
+            "signed general group claim did not match the configured key"
+        );
+    }
+
+    let pending = provider
+        .begin_with_grants(None, Some(GRANTS_CLAIM.into()))
+        .unwrap();
+    assert_eq!(groups_scopes(&pending), 1);
+    let (code, state) = fixture.authorize(&pending.authorization_url);
+    fixture.set_code_claim(&code, "email", serde_json::Value::Null);
+    fixture.set_code_claim(&code, VIEWER_CLAIM, json!(["reviewers"]));
+    fixture.set_code_claim(&code, GRANTS_CLAIM, json!(["operators"]));
+    let login = provider
+        .exchange(pending, &code, &state, NOW)
+        .await
+        .unwrap();
+    assert_eq!(login.claims.email, None);
+    assert!(login.claims.groups.is_empty());
+    assert_eq!(login.grants_groups, ["operators"]);
 }
 
 #[tokio::test]

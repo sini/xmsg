@@ -41,6 +41,8 @@ pub enum Error {
     Configuration(String),
     #[error("invalid Mission Control viewer policy: {0}")]
     ViewerPolicy(&'static str),
+    #[error("invalid Mission Control grant policy: {0}")]
+    GrantPolicy(String),
     #[error("collector storage unavailable")]
     Storage,
     #[error("unsupported collector SQLite engine: required {required}, found {found}")]
@@ -1147,17 +1149,19 @@ pub async fn run(args: Args) -> Result<(), Error> {
             authority::{Authority, AuthorityError},
             Error as McError, Issuer,
         };
-        let nodes = config
+        let nodes: Vec<_> = config
             .sources
             .iter()
             .map(|source| source.node.clone())
             .collect();
-        let authority_config = settings
-            .authority_config(nodes)
-            .map_err(|error| match error {
-                McError::Configuration(reason) => Error::Configuration(reason),
-                other => Error::Configuration(other.to_string()),
-            })?;
+        let authority_config =
+            settings
+                .authority_config(nodes.clone())
+                .map_err(|error| match error {
+                    McError::GrantPolicy(reason) => Error::GrantPolicy(reason),
+                    McError::Configuration(reason) => Error::Configuration(reason),
+                    other => Error::Configuration(other.to_string()),
+                })?;
         let prepared = Issuer::prepare(settings)
             .await
             .map_err(|error| match error {
@@ -1167,6 +1171,7 @@ pub async fn run(args: Args) -> Result<(), Error> {
         let authority =
             Authority::open(&directory, authority_config).map_err(|error| match error {
                 AuthorityError::ViewerPolicy(reason) => Error::ViewerPolicy(reason),
+                AuthorityError::GrantPolicy(reason) => Error::GrantPolicy(reason),
                 _ => Error::Storage,
             })?;
         let listener = admin::bind(&directory, &authority).map_err(Error::Admin)?;
@@ -1187,7 +1192,10 @@ pub async fn run(args: Args) -> Result<(), Error> {
                     .map_err(|_| "fix the collector configuration file".to_owned())?
                     .mission_control
                     .ok_or_else(|| "restore the mission_control section".to_owned())?;
-                Ok(settings.viewer_policy())
+                let grants = settings
+                    .grant_policy(&nodes)
+                    .map_err(|error| error.to_string())?;
+                Ok((settings.viewer_policy(), grants))
             });
             admin::serve(listener, authority, Some(load_viewer_policy))
                 .await

@@ -179,6 +179,13 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		evidence: [{ path: 'src/mission_control.rs', anchor: 'fn browser_reader(' }],
 		plannedSince: '2026-12-04',
 	},
+	'mission-control.grants': {
+		id: 'mission-control.grants',
+		title: 'Mission Control owner, operator, and viewer grants',
+		owner: 'sini',
+		evidence: [{ path: 'src/mission_control/authority/grant_policy.rs', anchor: 'pub(crate) enum GrantPreset' }],
+		plannedSince: '2026-12-04',
+	},
 	'mission-control.delegated-grants': {
 		id: 'mission-control.delegated-grants',
 		title: 'Mission Control delegated grants',
