@@ -1319,6 +1319,101 @@ fn supervisor_request(socket: &Path, request: &Value) -> (Value, Duration) {
 }
 
 #[test]
+fn multiplexer_launch_retries_a_writer_during_workspace_recovery() {
+    let Some(f) = start_with(&["/exit", "Enter"], |_, _, configuration| {
+        let root = configuration.paths.runtime_root.parent().unwrap();
+        let bin = root.join("git-gate-bin");
+        private_dir(&bin);
+        let wrapper = bin.join("git");
+        std::fs::write(
+            &wrapper,
+            format!(
+                r#"#!/bin/sh
+case " $* " in
+  *" worktree list "*)
+    for marker in "{runtime}"/*/startup.json; do
+      if [ -f "$marker" ] && [ ! -e "{root}/git-gate" ]; then
+        printf '%s' "$marker" > "{root}/git-gate.tmp"
+        "{mv}" "{root}/git-gate.tmp" "{root}/git-gate"
+        tries=0
+        while [ ! -e "{root}/git-release" ]; do
+          [ "$tries" -lt 500 ] || exit 1
+          tries=$((tries + 1))
+          "{sleep}" 0.01
+        done
+      fi
+    done
+    ;;
+esac
+exec "{git}" "$@"
+"#,
+                runtime = configuration.paths.runtime_root.display(),
+                root = root.display(),
+                sleep = find("sleep").unwrap().display(),
+                mv = find("mv").unwrap().display(),
+                git = on_path("git").display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        configuration.launch_environment.search_path.insert(0, bin);
+    }) else {
+        return;
+    };
+    let target = json!({"kind":"team","team_id":"team"});
+    let reply = f.call(
+        "dispatch",
+        "dispatch",
+        target,
+        json!({"brief":"attachable teammate"}),
+    );
+    assert_eq!(reply["receipt"]["admission"]["state"], "durable", "{reply}");
+    let gate = f._dir.path().join("git-gate");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let marker = loop {
+        if let Ok(path) = std::fs::read_to_string(&gate) {
+            break PathBuf::from(path);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "runtime did not reach workspace recovery: {}",
+            f.status(0)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let checking: Value = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+    assert_eq!(checking["phase"], "checking");
+    let writer = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+    writer.busy_timeout(Duration::from_secs(3)).unwrap();
+    writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    write_private(&f._dir.path().join("git-release"), b"release");
+    let stderr = marker.with_file_name("stderr.log");
+    let held_until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < held_until
+        && std::fs::read_to_string(&stderr)
+            .unwrap_or_default()
+            .is_empty()
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    writer.execute_batch("ROLLBACK").unwrap();
+
+    f.status_until("running after the checking-phase writer released", |s| {
+        s["attach"].is_object()
+    });
+    let session = reply["dispatch"]["session_id"].as_str().unwrap();
+    let output = f.tmux(&["list-sessions", "-F", "#{session_name}"]).1;
+    assert_eq!(
+        output.lines().collect::<Vec<_>>(),
+        [format!("xmsg-team-{session}-g1")]
+    );
+    f.stop(json!({"mode":"graceful"}));
+    f.status_until("closed after the writer released", |s| {
+        s["state"] == "closed"
+    });
+}
+
+#[test]
 fn multiplexer_runtime_answers_its_socket_while_the_journal_is_busy() {
     let Some(f) = start(&[]) else { return };
     let status = f.dispatch();

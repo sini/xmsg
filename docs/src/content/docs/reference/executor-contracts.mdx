@@ -411,7 +411,8 @@ runtime checks the pinned programs (it hashes the native executable, which for
 Codex is several hundred megabytes), starts the adapter, and completes
 `initialize`, `session/new` and the mode and model selection. All of it shares one
 deadline, `startup_timeout_ms` (30 seconds by default) counted from the spawn; no
-step gets a budget of its own. A warm Codex start measured about 1.5 to 2 seconds
+step gets a budget of its own. Startup metadata reads retry a busy journal
+within that deadline. A warm Codex start measured about 1.5 to 2 seconds
 in a release build, and a debug build spends several seconds on the hash alone.
 The runtime reports ready as soon as it is, so a longer wait only delays noticing
 an adapter that hangs. `serve` launches one execution at a time, so a hung launch

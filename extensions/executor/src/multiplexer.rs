@@ -605,14 +605,16 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         .ok_or(ErrorCode::InvalidConfiguration)?;
     let adapter = adapter(config)?;
     config.executable.verify()?;
-    let team: String = journal
-        .db
-        .query_row(
-            "SELECT team_id FROM sessions WHERE id=?1",
-            [&identity.session_id],
-            |r| r.get(0),
-        )
-        .map_err(|_| ErrorCode::Storage)?;
+    let team: String = retry_metadata(&mut journal, ready_by, |journal| {
+        journal
+            .db
+            .query_row(
+                "SELECT team_id FROM sessions WHERE id=?1",
+                [&identity.session_id],
+                |r| r.get(0),
+            )
+            .map_err(crate::journal::metadata_error)
+    })?;
     let name = session_name(
         &config.session_prefix,
         &team,
@@ -624,7 +626,9 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
     // The reserved variable cannot be inherited or overridden through pass_env.
     environment.retain(|(name, _)| name != "XMSG_EXECUTOR_LAUNCH");
     let terminal_bus = if let Some(bus) = configuration.bus.as_ref() {
-        let (_, request, _) = crate::lifecycle::effect_request(&journal.db, admission)?;
+        let (_, request, _) = retry_metadata(&mut journal, ready_by, |journal| {
+            crate::lifecycle::effect_request(&journal.db, admission)
+        })?;
         let brief = match request.action {
             crate::protocol::Action::Dispatch(args) => Some(args.brief),
             _ => None,

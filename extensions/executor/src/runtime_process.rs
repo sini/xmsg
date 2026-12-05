@@ -226,14 +226,16 @@ fn run_session(
         &selected.workspace.base_revision,
         &workspace.destination_selector,
     )?;
-    let stored: String = journal
-        .db
-        .query_row(
-            "SELECT workspace FROM executions WHERE admission_id=?1",
-            [admission],
-            |r| r.get(0),
-        )
-        .map_err(|_| ErrorCode::Storage)?;
+    let stored: String = retry_metadata(&mut journal, ready_by, |journal| {
+        journal
+            .db
+            .query_row(
+                "SELECT workspace FROM executions WHERE admission_id=?1",
+                [admission],
+                |r| r.get(0),
+            )
+            .map_err(crate::journal::metadata_error)
+    })?;
     let prepared = crate::workspace::PreparedWorkspace::recover(
         &owner,
         serde_json::from_str(&stored).map_err(|_| ErrorCode::Storage)?,

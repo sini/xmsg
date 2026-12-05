@@ -119,7 +119,7 @@ pub(crate) fn effect_request(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
-        .map_err(storage)?;
+        .map_err(crate::journal::metadata_error)?;
     let (principal, request, target, session) = row.ok_or(ErrorCode::UnknownTarget)?;
     let request: ControlRequest = serde_json::from_str(&request).map_err(storage)?;
     let target = if matches!(request.action, Action::Dispatch(_) | Action::Replace(_)) {
@@ -131,7 +131,7 @@ pub(crate) fn effect_request(
                 |r| r.get(0),
             )
             .optional()
-            .map_err(storage)?
+            .map_err(crate::journal::metadata_error)?
             .ok_or(ErrorCode::UnknownTarget)?;
         Target::Execution {
             session_id,
