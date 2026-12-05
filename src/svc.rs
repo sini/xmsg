@@ -296,6 +296,49 @@ pub fn is_svc_session_alive(proc_root: &Path, info: &SvcSessionInfo) -> bool {
         Ok(StartTimeProbe::Known(token)) if info.starttime != "0" && token == info.starttime)
 }
 
+/// The executable trusted to register `name`. An exact `--svc-exe NAME=PATH` entry decides
+/// alone, even when the peer's executable then fails to match it; only a name with no exact entry
+/// consults a prefix entry `PREFIX_*=PATH`, which covers `PREFIX_<id>` for a canonical teammate id
+/// and nothing else. Trust here admits registration only.
+pub fn trusted_executable<'a>(
+    trusted_exes: &'a HashMap<String, PathBuf>,
+    name: &str,
+) -> Option<&'a PathBuf> {
+    if let Some(path) = trusted_exes.get(name) {
+        return Some(path);
+    }
+    trusted_exes.iter().find_map(|(key, path)| {
+        let prefix = key.strip_suffix('*')?;
+        name.strip_prefix(prefix)
+            .filter(|id| prefix.ends_with('_') && is_teammate_id(id))
+            .map(|_| path)
+    })
+}
+
+/// A teammate id as the executor writes it: 16 bytes in unpadded lowercase RFC 4648 base32,
+/// 26 characters whose last one carries no stray low bits.
+pub fn is_teammate_id(id: &str) -> bool {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let value = |b: u8| ALPHABET.iter().position(|&a| a == b);
+    id.len() == 26
+        && id.bytes().all(|b| value(b).is_some())
+        && value(id.as_bytes()[25]).is_some_and(|v| v & 0b11 == 0)
+}
+
+/// Checks a `--svc-exe` key: an exact service name, or `PREFIX_*` with `PREFIX` a valid service
+/// name. Any other use of `*` is refused.
+pub fn validate_svc_exe_key(key: &str) -> Result<(), String> {
+    match key.strip_suffix("_*") {
+        Some(prefix) if !prefix.contains('*') => {
+            crate::client::validate_service_name(prefix).map_err(|e| format!("{key}: {e}"))
+        }
+        _ if key.contains('*') => Err(format!(
+            "{key}: a prefix entry is written PREFIX_*, with a valid service name as PREFIX"
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub fn verify_svc_process(
     proc_root: &Path,
     trusted_exes: &HashMap<String, PathBuf>,
@@ -323,7 +366,7 @@ pub fn verify_svc_process_peer(
         )));
     }
 
-    let trusted_path = match trusted_exes.get(name) {
+    let trusted_path = match trusted_executable(trusted_exes, name) {
         Some(p) => p,
         None => {
             return Err(AppError::BadRequest(format!(
