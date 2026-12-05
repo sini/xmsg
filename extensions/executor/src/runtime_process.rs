@@ -655,6 +655,7 @@ pub(crate) struct RuntimeContent {
     listener: Option<std::os::unix::net::UnixListener>,
     service: Option<crate::content::ContentServiceHandle>,
     recorded_address: Option<String>,
+    recorded_refusal: Option<crate::protocol::RegistrationReport>,
     journal: std::path::PathBuf,
     descriptor: serde_json::Value,
 }
@@ -683,6 +684,7 @@ impl RuntimeContent {
             listener: Some(listener),
             service: None,
             recorded_address: None,
+            recorded_refusal: None,
             journal: configuration.paths.journal.clone(),
             descriptor: serde_json::json!({"name":"xmsg","command":command,"args":["content-mcp","--socket",socket_name],"env":[]}),
         }))
@@ -716,6 +718,14 @@ impl Session {
                     journal.set_bus_address(identity, address.as_deref())
                 })?;
                 content.recorded_address = address;
+            }
+            let refusal = service.registration_refusal();
+            if content.recorded_refusal != refusal {
+                let identity = &self.binding.identity;
+                retry_metadata(&mut self.journal, deadline, |journal| {
+                    journal.set_bus_registration_failure(identity, refusal.as_ref())
+                })?;
+                content.recorded_refusal = refusal;
             }
             return Ok(());
         }
@@ -1569,6 +1579,7 @@ mod tests {
                     listener: None,
                     service: None,
                     recorded_address: None,
+                    recorded_refusal: None,
                     journal: f.configuration.paths.journal.clone(),
                     descriptor: serde_json::Value::Null,
                 }),

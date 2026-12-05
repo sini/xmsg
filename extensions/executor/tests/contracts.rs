@@ -589,6 +589,7 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
         ready: true,
         address: Some("team_a@node".into()),
         replacement: None,
+        registration: None,
     };
     let value = serde_json::to_value(status).unwrap();
     assert_eq!(value["ready"], true);

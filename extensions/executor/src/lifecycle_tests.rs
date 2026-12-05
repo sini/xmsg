@@ -4916,3 +4916,46 @@ fn lc10_list_reply_matches_vector_and_rejects_extra_field() {
         include_str!("../../../tests/vectors/executor-lifecycle/v1/list_reply_extra_field.json");
     assert!(serde_json::from_str::<crate::control::ControlReply>(extra).is_err());
 }
+
+#[test]
+fn lc10_list_reply_with_a_refused_registration_matches_its_vector() {
+    let f = fixture_with_turn_budget_in(false, i64::MAX, Some(4), None);
+    let list = |id: &str| {
+        f.service
+            .lifecycle(
+                peer(),
+                ControlRequest {
+                    version: crate::protocol::CONTROL_VERSION,
+                    request_id: id.into(),
+                    target: None,
+                    action: Action::List(crate::protocol::ListArgs { max_sessions: 64 }),
+                    deadline: None,
+                },
+                105,
+            )
+            .unwrap()
+    };
+    let db = |sql: &str| {
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .execute(sql, [])
+            .unwrap();
+    };
+    // Status names a refusal only for a running execution.
+    db("UPDATE executions SET state='running' WHERE session_id='session-1' AND generation=1");
+    db("INSERT INTO bus_registration_failures VALUES('session-1',1,'{\"state\":\"refused\",\"code\":\"bad_request\"}')");
+    let actual = serde_json::to_string_pretty(&list("vec-list-1")).unwrap() + "\n";
+    let expected = include_str!(
+        "../../../tests/vectors/executor-lifecycle/v1/list_reply_registration_refused.json"
+    );
+    assert_eq!(actual, expected);
+    // A row this build cannot read drops out of status instead of failing the list.
+    db("UPDATE bus_registration_failures SET report='{\"older\":1}'");
+    assert!(list("vec-list-2").list.unwrap().sessions[0]
+        .status
+        .registration
+        .is_none());
+}

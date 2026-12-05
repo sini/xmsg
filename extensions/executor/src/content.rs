@@ -100,6 +100,7 @@ struct Registration {
 pub(crate) struct ContentServiceHandle {
     stop: Arc<AtomicBool>,
     registration: watch::Receiver<Option<Registration>>,
+    refusal: watch::Receiver<Option<crate::protocol::RegistrationReport>>,
     done: mpsc::Receiver<()>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -112,6 +113,10 @@ impl ContentServiceHandle {
             .borrow()
             .as_ref()
             .map(|live| live.address.clone())
+    }
+    /// Why the last registration attempt failed; `None` once one succeeds.
+    pub(crate) fn registration_refusal(&self) -> Option<crate::protocol::RegistrationReport> {
+        self.refusal.borrow().clone()
     }
     /// One bounded send attempt; the caller waits at most one SDK deadline and a margin.
     pub(crate) fn notify(&self, to: &str, text: &str, key: &str) -> crate::approval::NoticeOutcome {
@@ -174,6 +179,7 @@ pub(crate) fn start_content_service<S: ContentStore + Send + 'static>(
     let stop = Arc::new(AtomicBool::new(false));
     let running = stop.clone();
     let (registration_tx, registration) = watch::channel(None);
+    let (refusal_tx, refusal) = watch::channel(None);
     let (done_tx, done) = mpsc::sync_channel(1);
     let handle = thread::Builder::new()
         .name("executor-content".into())
@@ -189,6 +195,7 @@ pub(crate) fn start_content_service<S: ContentStore + Send + 'static>(
                     listener,
                     running,
                     registration_tx,
+                    refusal_tx,
                 ));
             }
             let _ = done_tx.try_send(());
@@ -196,6 +203,7 @@ pub(crate) fn start_content_service<S: ContentStore + Send + 'static>(
     Ok(ContentServiceHandle {
         stop,
         registration,
+        refusal,
         done,
         thread: Some(handle),
     })
@@ -208,12 +216,15 @@ async fn run_content_service<S: ContentStore + Send + 'static>(
     listener: StdListener,
     stop: Arc<AtomicBool>,
     registration: watch::Sender<Option<Registration>>,
+    refusal: watch::Sender<Option<crate::protocol::RegistrationReport>>,
 ) -> Result<(), ContentError> {
     let store = SharedContentStore::new(store);
     let options = config.client_options()?;
     let listener = UnixListener::from_std(listener)?;
     while !stop.load(Ordering::Acquire) {
-        if let Ok(proxy) = ContentProxy::register(options.clone(), binding.clone()).await {
+        let attempt = ContentProxy::register(options.clone(), binding.clone()).await;
+        refusal.send_replace(attempt.as_ref().err().map(registration_report));
+        if let Ok(proxy) = attempt {
             let (notices, notice_rx) = mpsc::sync_channel(crate::approval::MAX_NOTIFY);
             registration.send_replace(Some(Registration {
                 address: proxy.address().to_owned(),
@@ -230,6 +241,36 @@ async fn run_content_service<S: ContentStore + Send + 'static>(
         }
     }
     Ok(())
+}
+
+/// A failed registration as Status reports it: the daemon's own refusal code, or why it could not
+/// be asked. The code is a short token; no daemon detail text is kept.
+fn registration_report(
+    error: &crate::membership::MembershipError,
+) -> crate::protocol::RegistrationReport {
+    use crate::membership::MembershipError;
+    use crate::protocol::{RegistrationReport, RegistrationState};
+    use xmsg::client::ClientError;
+    let (state, code) = match error {
+        MembershipError::Transport(ClientError::Refused { code }) => {
+            (RegistrationState::Refused, code.as_str())
+        }
+        MembershipError::Transport(ClientError::Timeout) => {
+            (RegistrationState::Unavailable, "timeout")
+        }
+        MembershipError::Transport(ClientError::Peer) => {
+            (RegistrationState::Unavailable, "untrusted_socket")
+        }
+        MembershipError::Transport(ClientError::Protocol) => {
+            (RegistrationState::Unavailable, "protocol")
+        }
+        MembershipError::InvalidBinding => (RegistrationState::Refused, "invalid_binding"),
+        _ => (RegistrationState::Unavailable, "transport"),
+    };
+    RegistrationReport {
+        state,
+        code: code.to_owned(),
+    }
 }
 
 async fn serve_registration<S: ContentStore + Send + 'static>(
