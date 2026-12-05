@@ -81,7 +81,7 @@ def main():
         key: pin(command) for key, command in {
             "codex_adapter": "codex-acp", "codex_native": "codex",
             "claude_adapter": "claude-agent-acp", "claude_native": "claude",
-            "tmux": "tmux", "systemd_run": "systemd-run",
+            "agy": "agy", "tmux": "tmux", "systemd_run": "systemd-run",
         }.items()
     })
     fixture = Path(__file__).resolve().parent.parent / "fixtures" / "owner-tmux-executor.json"

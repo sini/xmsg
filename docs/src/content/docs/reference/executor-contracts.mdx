@@ -403,7 +403,7 @@ carries `startup_failure`:
 |---|---|
 | `code` | `startup_timeout` (the deadline passed), `adapter_exited` (the adapter exited during startup), `runtime_exited` (the runtime exited with its adapter still running or never started) or `bootstrap_protocol_error` (the runtime answered, but not with a valid ready report) |
 | `exit_status` | The adapter's exit status for `adapter_exited`, the runtime's for `runtime_exited`; otherwise `null` |
-| `phase` | The last step the runtime began: `checking` (policy and pin checks, including the hash), `initialize`, `session_new` or `configure` (mode and model); `null` if it recorded none |
+| `phase` | The last startup step, such as `checking`, `initialize`, `session_new`, `configure`, or `terminal_composer` when waiting for the interactive composer. |
 | `timeout_ms` | The configured deadline |
 | `elapsed_ms` | How long the launch waited |
 | `local_log` | `true` when the execution's local `stderr.log` is not empty |
@@ -475,7 +475,7 @@ activation flag or a replacement for the CLI's explicit owner configuration.
 
 ## Multiplexer environments
 
-See the [owner-attachable tmux example](/operations/owner-tmux-teammates/) for a configuration with Codex and Claude launch templates.
+See the [owner-attachable tmux example](/operations/owner-tmux-teammates/) for a configuration with Codex, Claude and Antigravity launch templates.
 
 <Status id="teams.multiplexer" />
 
@@ -520,7 +520,13 @@ to the private socket directory. Other Mission Control principals receive
 no attach command.
 
 The `programs` entry is abbreviated: it keeps its usual fields, and `terminal`
-adds the TUI's arguments and the keys a graceful stop sends. The template's
+adds the TUI's arguments and the keys a graceful stop sends. The optional
+`terminal.starter` (default `false`) waits for the terminal composer and sends
+one fixed starter prompt. It requires a configured bus. For Antigravity the
+executor supplies the exact owned worktree in per-launch `--settings`.
+A missing composer is recorded as a startup timeout in the terminal composer
+phase. The dispatch brief still waits for the pane's verified registration.
+The template's
 `resolved.environment.backend` names the adapter.
 
 - **Adapters.** tmux is the only adapter. `zellij` and `herdr` are named, and

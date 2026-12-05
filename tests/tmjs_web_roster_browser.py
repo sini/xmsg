@@ -1423,13 +1423,13 @@ def main():
                     launch_ctx, _, session_panel, publish = begin_following_launch("launch-dead", 2)
                     failed = {
                         **launching, "session_id": "launch-dead", "generation": 2, "state": "failed",
-                        "startup_failure": {"code": "startup_timeout", "phase": "initialize",
+                        "startup_failure": {"code": "startup_timeout", "phase": "terminal_composer",
                                             "exit_status": None},
                     }
                     publish(1, failed)
                     expect(session_panel.get_by_role("heading", name="launch-dead", exact=True)).to_be_visible()
                     expect(session_panel.get_by_text("Startup timed out", exact=True)).to_be_visible()
-                    expect(session_panel.get_by_text("Phase: initializing", exact=True)).to_be_visible()
+                    expect(session_panel.get_by_text("Phase: waiting for terminal composer", exact=True)).to_be_visible()
                     expect(session_panel.get_by_role("button", name="Copy attach command")).to_have_count(0)
                     launch_ctx.close()
                     state.grant_commands = False

@@ -453,7 +453,7 @@ export interface ExecutorAttention {
 export type ExecutorBackend = "headless" | "tmux";
 
 const STARTUP_FAILURE_CODES = new Set(["startup_timeout", "adapter_exited", "runtime_exited", "bootstrap_protocol_error"] as const);
-const STARTUP_PHASES = new Set(["checking", "initialize", "session_new", "configure"] as const);
+const STARTUP_PHASES = new Set(["checking", "initialize", "session_new", "configure", "terminal_composer"] as const);
 
 export interface ExecutorStartupFailure {
   code: typeof STARTUP_FAILURE_CODES extends Set<infer Code> ? Code : never;

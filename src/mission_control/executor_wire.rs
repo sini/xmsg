@@ -572,6 +572,7 @@ enum StartupPhase {
     Initialize,
     SessionNew,
     Configure,
+    TerminalComposer,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

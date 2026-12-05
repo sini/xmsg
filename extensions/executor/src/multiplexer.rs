@@ -41,6 +41,8 @@ const COMMAND_BOUND: Duration = Duration::from_secs(3);
 const JOURNAL_ROUND: Duration = Duration::from_millis(200);
 /// How long one journal attempt blocks inside SQLite while supervising.
 const JOURNAL_ATTEMPT: Duration = Duration::from_millis(100);
+const TERMINAL_INPUT_BOUND: Duration = Duration::from_millis(750);
+const STARTER_PROMPT: &str = "Reply with only READY. Do not use tools.";
 /// How long a stop waits for the pane's process group after each signal.
 const STOP_BOUND: Duration = Duration::from_secs(2);
 
@@ -64,12 +66,14 @@ pub(crate) trait MultiplexerAdapter {
     /// The exit status of a pane whose process has exited, when the multiplexer kept it.
     fn exit_status(&self, attach: &TerminalAttach) -> Option<i32>;
     fn send_keys(&self, attach: &TerminalAttach, keys: &[String]) -> Result<(), SupervisorError>;
-    fn submit_brief(
+    fn composer_ready(&self, attach: &TerminalAttach, deadline: Instant) -> bool;
+    fn submit_line(
         &self,
         attach: &TerminalAttach,
         directory: &Path,
         nonce: &str,
         brief: &str,
+        deadline: Instant,
     ) -> Result<(), SupervisorError>;
     /// Ends the pane's process group, then the session, and confirms the pane's process is gone.
     fn stop(&self, attach: &TerminalAttach) -> Result<(), SupervisorError>;
@@ -279,12 +283,26 @@ impl MultiplexerAdapter for Tmux {
         self.run(&args).map(drop)
     }
 
-    fn submit_brief(
+    fn composer_ready(&self, attach: &TerminalAttach, deadline: Instant) -> bool {
+        self.run_before(
+            &["capture-pane", "-p", "-t", &attach.pane],
+            deadline.min(Instant::now() + TERMINAL_INPUT_BOUND),
+        )
+        .is_ok_and(|pane| {
+            pane.lines().any(|line| line.trim() == ">")
+                && pane
+                    .lines()
+                    .any(|line| line.trim_start().starts_with("? for shortcuts"))
+        })
+    }
+
+    fn submit_line(
         &self,
         attach: &TerminalAttach,
         directory: &Path,
         nonce: &str,
         brief: &str,
+        deadline: Instant,
     ) -> Result<(), SupervisorError> {
         let path = directory.join("terminal-brief");
         let mut input = OpenOptions::new()
@@ -327,8 +345,11 @@ impl MultiplexerAdapter for Tmux {
             attach.pane.as_str(),
             "Enter",
         ]);
+        if Instant::now() >= deadline {
+            return Err(ErrorCode::DeadlineExpired.into());
+        }
         let child = xmsg::client::caller_attribution::with_fd_inheritance_gate(|| command.spawn())?;
-        if finish(child, Instant::now() + Duration::from_millis(750))?.0 {
+        if finish(child, deadline.min(Instant::now() + TERMINAL_INPUT_BOUND))?.0 {
             Ok(())
         } else {
             Err(SupervisorError::BackendUnavailable)
@@ -505,7 +526,13 @@ impl TerminalBus {
         if self.address.is_some() {
             if let Some(brief) = self.brief.take() {
                 if adapter
-                    .submit_brief(attach, directory, &self.nonce, &brief)
+                    .submit_line(
+                        attach,
+                        directory,
+                        &self.nonce,
+                        &brief,
+                        Instant::now() + TERMINAL_INPUT_BOUND,
+                    )
                     .is_err()
                 {
                     eprintln!(
@@ -531,6 +558,7 @@ pub(crate) struct Launch<'a> {
     pub(crate) lock: File,
     pub(crate) expires: Instant,
     pub(crate) ready_by: Instant,
+    pub(crate) startup_marker: &'a mut crate::runtime_process::StartupMarker,
 }
 
 /// Launches the pane, reports ready, then supervises it until it exits or is stopped.
@@ -547,6 +575,7 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         lock: _lock,
         expires,
         ready_by,
+        startup_marker,
     } = launch;
     let identity = &manifest.identity;
     let config = configuration.multiplexer(kind)?;
@@ -599,6 +628,14 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         && !arguments.iter().any(|arg| arg == "--no-daemon")
     {
         arguments.insert(0, "--no-daemon".into());
+    }
+    if terminal.starter && harness == Harness::Agy {
+        let settings = serde_json::json!({
+            "trustedWorkspaces": [&manifest.workspace],
+            "agentMode": "",
+            "toolPermission": "request-review",
+        });
+        arguments.splice(0..0, ["--settings".into(), settings.to_string()]);
     }
     let handoff = directory.join(TERMINAL_EXEC);
     write_handoff(
@@ -671,6 +708,36 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         }
     };
     let supervised = (|| {
+        if terminal.starter {
+            startup_marker.phase = crate::protocol::StartupPhase::TerminalComposer;
+            startup_marker.write(directory)?;
+            loop {
+                if Instant::now() >= ready_by {
+                    startup_marker.timed_out = true;
+                    startup_marker.write(directory)?;
+                    return Err(ErrorCode::DeadlineExpired.into());
+                }
+                if !alive(attach.pid) {
+                    return Err(SupervisorError::BackendUnavailable);
+                }
+                if adapter.composer_ready(&attach, ready_by) {
+                    break;
+                }
+                std::thread::sleep(
+                    ready_by
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(100)),
+                );
+            }
+            retry_metadata(&mut journal, ready_by, |j| {
+                j.validate_bootstrap(admission, identity, &manifest.workspace, unix_now()?)
+            })?;
+            let nonce = &terminal_bus
+                .as_ref()
+                .ok_or(ErrorCode::InvalidConfiguration)?
+                .nonce;
+            adapter.submit_line(&attach, directory, nonce, STARTER_PROMPT, ready_by)?;
+        }
         retry_metadata(&mut journal, ready_by, |j| {
             j.record_terminal(identity, &attach)
         })?;

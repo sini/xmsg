@@ -65,6 +65,8 @@ pub struct TerminalProgram {
     /// Empty means a graceful stop falls back to the hard stop at once.
     #[serde(default)]
     pub quit_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starter: bool,
 }
 
 /// A terminal multiplexer this executor launches sessions into.
@@ -500,6 +502,24 @@ impl RuntimeConfig {
                 {
                     return Some(format!(
                         "team {} cannot use --remote for a bus-enabled Codex multiplexer",
+                        d.team_id
+                    ));
+                }
+                Some(t) if t.starter && self.bus.is_none() => {
+                    return Some(format!(
+                        "team {} needs a bus for its terminal starter",
+                        d.team_id
+                    ));
+                }
+                Some(t)
+                    if t.starter
+                        && d.resolved.harness == crate::protocol::Harness::Agy
+                        && t.arguments
+                            .iter()
+                            .any(|arg| arg == "--settings" || arg.starts_with("--settings=")) =>
+                {
+                    return Some(format!(
+                        "team {} cannot combine --settings with the agy terminal starter",
                         d.team_id
                     ));
                 }

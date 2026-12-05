@@ -1032,7 +1032,7 @@ export class RosterRenderer {
           runtime_exited: "Runtime exited during startup",
           bootstrap_protocol_error: "Runtime returned an invalid startup response",
         };
-        const phases = { checking: "checking", initialize: "initializing", session_new: "opening session", configure: "configuring" };
+        const phases = { checking: "checking", initialize: "initializing", session_new: "opening session", configure: "configuring", terminal_composer: "waiting for terminal composer" };
         panel.appendChild(el("p", undefined, reasons[failure.code]));
         if (failure.phase) panel.appendChild(el("p", "mc-muted", `Phase: ${phases[failure.phase]}`));
         if (failure.exit_status !== null) panel.appendChild(el("p", "mc-muted", `Exit status: ${failure.exit_status}`));

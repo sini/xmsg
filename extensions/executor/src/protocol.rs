@@ -999,6 +999,8 @@ pub enum StartupPhase {
     SessionNew,
     /// Mode and model selection.
     Configure,
+    /// Waiting for the interactive terminal composer.
+    TerminalComposer,
 }
 
 /// A failed bus registration attempt; the supervisor keeps retrying.

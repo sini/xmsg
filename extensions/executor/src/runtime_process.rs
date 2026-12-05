@@ -54,7 +54,7 @@ pub(crate) struct StartupMarker {
 pub(crate) use crate::protocol::StartupPhase;
 pub(crate) const STARTUP_MARKER: &str = "startup.json";
 impl StartupMarker {
-    fn write(&self, directory: &std::path::Path) -> Result<(), SupervisorError> {
+    pub(crate) fn write(&self, directory: &std::path::Path) -> Result<(), SupervisorError> {
         let mut file = OpenOptions::new()
             .create(true)
             .write(true)
@@ -222,6 +222,7 @@ pub(crate) fn run_until(
             lock: _lock,
             expires,
             ready_by,
+            startup_marker: &mut marker,
         });
         if let Err(SupervisorError::SystemdScope(refusal)) = &result {
             marker.scope_failure = Some(*refusal);

@@ -276,6 +276,7 @@ fn configuration(root: &Path, tmux: PinnedExecutable, quit_keys: Vec<String>) ->
             model,
             native_model_id: "fixture-native-model".into(),
             terminal: Some(TerminalProgram {
+                starter: false,
                 arguments: vec![],
                 quit_keys,
             }),
@@ -737,6 +738,7 @@ fn check_config_selects_two_codex_modes_under_one_pin() {
                 terminal: TerminalProgram {
                     arguments: vec!["--sandbox".into(), sandbox.into()],
                     quit_keys: vec![],
+                    starter: false,
                 },
             },
         );
@@ -1416,6 +1418,15 @@ fn multiplexer_records_exit_after_a_reader_blocks_commit() {
 
 #[test]
 fn multiplexer_submits_the_brief_after_its_own_bus_registration() {
+    exercise_multiplexer_brief(false);
+}
+
+#[test]
+fn multiplexer_waits_for_composer_and_submits_starter_once() {
+    exercise_multiplexer_brief(true);
+}
+
+fn exercise_multiplexer_brief(starter: bool) {
     if !cfg!(target_os = "linux") {
         return;
     }
@@ -1505,10 +1516,22 @@ fn multiplexer_submits_the_brief_after_its_own_bus_registration() {
             auto_input: false,
         });
 
+        configuration.programs[0].terminal.as_mut().unwrap().starter = starter;
+        let gate = if starter {
+            format!(
+                "while [ ! -f '{}' ]; do '{}' 0.05; done\nprintf '>\\n? for shortcuts\\n'\n",
+                root.join("composer").display(),
+                on_path("sleep").display(),
+            )
+        } else {
+            String::new()
+        };
+        let first_input = if starter { "Reply with only READY. Do not use tools." } else { "register" };
         let script = format!(r#"#!/bin/sh
 printf 'waiting to register\n'
-IFS= read -r register
-[ "$register" = register ] || exit 7
+{gate}IFS= read -r register
+[ "$register" = '{first_input}' ] || exit 7
+printf 'registration input received\n'
 [ "${{#XMSG_EXECUTOR_LAUNCH}}" = 32 ] || exit 8
 IFS= read -r stat < /proc/$$/stat
 set -- ${{stat##*) }}
@@ -1523,34 +1546,59 @@ done
         *native = pinned(native.path.clone());
     }).unwrap();
 
-    let initial = f.dispatch();
-    assert_eq!(initial["ready"], false, "{initial}");
-    assert!(initial["address"].is_null(), "{initial}");
-    // A held SQLite writer makes the Status admission's BEGIN IMMEDIATE busy.
-    let writer = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
-    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let request = json!({"request":{"version":1,"request_id":"busy-status",
+    let session = "xmsg-team-session-1-g1";
+    if starter {
+        let receipt = f.call(
+            "dispatch",
+            "dispatch",
+            json!({"kind":"team","team_id":"team"}),
+            json!({"brief":"attachable teammate"}),
+        );
+        assert_eq!(receipt["receipt"]["authorization"]["state"], "allowed");
+        let until = Instant::now() + Duration::from_secs(12);
+        while !f.screen(session).contains("waiting to register") {
+            assert!(
+                Instant::now() < until,
+                "fake TUI did not reach its composer gate"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!f.screen(session).contains("Reply with only READY"));
+        let waiting = f.status(99);
+        assert_eq!(waiting["ready"], false, "{waiting}");
+        assert!(waiting["address"].is_null(), "{waiting}");
+        std::fs::write(f.socket.with_file_name("composer"), b"").unwrap();
+    } else {
+        let initial = f.dispatch();
+        assert_eq!(initial["ready"], false, "{initial}");
+        assert!(initial["address"].is_null(), "{initial}");
+        // A held SQLite writer makes the Status admission's BEGIN IMMEDIATE busy.
+        let writer = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let request = json!({"request":{"version":1,"request_id":"busy-status",
         "verb":"status","target":{"kind":"session","session_id":"session-1"},
         "args":{"max_events":1,"max_text_bytes":1024}}});
-    let busy = f.call_once(&request);
-    writer.execute_batch("ROLLBACK").unwrap();
-    assert_eq!(String::from_utf8_lossy(&busy.stderr).trim(), "journal_busy");
-    let resumed = f.call(
-        "busy-status",
-        "status",
-        json!({"kind":"session","session_id":"session-1"}),
-        json!({"max_events":1,"max_text_bytes":1024}),
-    );
-    assert_eq!(resumed["status"]["ready"], false, "{resumed}");
-    let pane = initial["attach"]["pane"].as_str().unwrap();
-    let session = initial["attach"]["session"].as_str().unwrap();
-    let until = Instant::now() + Duration::from_secs(5);
-    while !f.screen(session).contains("waiting to register") {
-        assert!(Instant::now() < until, "fake TUI did not reach its gate");
-        std::thread::sleep(Duration::from_millis(20));
+        let busy = f.call_once(&request);
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(String::from_utf8_lossy(&busy.stderr).trim(), "journal_busy");
+        let resumed = f.call(
+            "busy-status",
+            "status",
+            json!({"kind":"session","session_id":"session-1"}),
+            json!({"max_events":1,"max_text_bytes":1024}),
+        );
+        assert_eq!(resumed["status"]["ready"], false, "{resumed}");
+        let pane = initial["attach"]["pane"].as_str().unwrap();
+        assert_eq!(initial["attach"]["session"], session);
+        let until = Instant::now() + Duration::from_secs(5);
+        while !f.screen(session).contains("waiting to register") {
+            assert!(Instant::now() < until, "fake TUI did not reach its gate");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!f.screen(session).contains("attachable teammate"));
+        assert!(f.tmux(&["send-keys", "-t", pane, "register", "Enter"]).0);
     }
-    assert!(!f.screen(session).contains("attachable teammate"));
-    assert!(f.tmux(&["send-keys", "-t", pane, "register", "Enter"]).0);
     let ready = f.status_until("bus registration", |s| s["ready"] == true);
     assert_eq!(ready["address"], address);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1576,6 +1624,46 @@ done
             .count(),
         1
     );
+    assert_eq!(
+        f.screen(session)
+            .matches("registration input received")
+            .count(),
+        1
+    );
     drop(inbox);
     f.stop(json!({}));
+}
+
+#[test]
+fn multiplexer_starter_timeout_records_composer_phase() {
+    let Some(f) = start_with(&[], |_, socket, configuration| {
+        configuration.startup_timeout_ms = Some(10_000);
+        configuration.programs[0].terminal.as_mut().unwrap().starter = true;
+        configuration.bus = Some(xmsg_executor::content::BusConfig {
+            node: "fixture.local".into(),
+            register_socket: socket.with_file_name("register.sock"),
+            agent_socket: socket.with_file_name("agent.sock"),
+            auto_input: false,
+        });
+    }) else {
+        return;
+    };
+    let reply = f.call(
+        "dispatch",
+        "dispatch",
+        json!({"kind":"team","team_id":"team"}),
+        json!({"brief":"attachable teammate"}),
+    );
+    assert_eq!(reply["receipt"]["authorization"]["state"], "allowed");
+    let failed = f.status_until("composer timeout", |s| s["startup_failure"].is_object());
+    assert_eq!(
+        failed["startup_failure"]["code"], "startup_timeout",
+        "{failed}"
+    );
+    assert_eq!(
+        failed["startup_failure"]["phase"], "terminal_composer",
+        "{failed}"
+    );
+    assert!(failed["attach"].is_null(), "{failed}");
+    assert!(!f.tmux(&["has-session", "-t", "=xmsg-team-session-1-g1"]).0);
 }
