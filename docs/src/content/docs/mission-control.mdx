@@ -30,6 +30,25 @@ of the generated store configuration. The collector reads the file at
 startup. See the [Mission Control issuer setup](/operations/fleet-observer/#mission-control-issuer)
 for file permissions and collector service options.
 
+## Planned fleet tree
+
+The fleet rail groups nodes under hosts and shows each node's endpoints.
+Expand a node to see activity, reachability and attention at a glance. Use
+arrow keys to move or expand the tree, type a label to jump to it, and press
+Enter to select. The **Table** tab keeps the roster table and **Requests**
+keeps the attention list.
+
+Host labels are inferred from node names. A name like `alice.workstation`
+appears under `workstation`. Known service-account names such as
+`genie-guard.genie` appear under `ns:genie`. A pinned-key name has its own
+`host unknown` group. Dotted names alone do not identify which naming scheme
+a node uses.
+
+Owners load executor sessions as they expand nodes in the fleet view.
+Collapsing the branch releases its subscription. The connection allows up
+to 16 subscriptions, including the fleet, attention and detail streams.
+Viewers see the fleet and endpoint tree within their existing scope.
+
 ## Planned Mission Control command protocol
 
 The command protocol is planned. The production collector keeps the command

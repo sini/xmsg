@@ -7,6 +7,7 @@ import {
   RosterStore,
   sortEndpoints,
 } from "./projection.ts";
+import { buildTree } from "./tree.ts";
 import type { EndpointEntry, ExecutorView, NodeView } from "./protocol.ts";
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -23,6 +24,12 @@ function el<K extends keyof HTMLElementTagNameMap>(
 export interface RenderCallbacks {
   onSelectNode: (nodeName: string | null) => void;
   onReconnect: () => void;
+  expandedNodes: ReadonlySet<string>;
+  hiddenHosts: ReadonlySet<string>;
+  treeSelection: { key: string; label: string } | null;
+  onToggleHost: (key: string) => void;
+  onToggleNode: (node: string) => void;
+  onSelectTree: (node: string, key: string, label: string, toggleNode?: boolean) => void;
   command: CommandState | null;
   launchDraft: LaunchDraft;
   onDraft: (draft: LaunchDraft) => void;
@@ -38,6 +45,9 @@ export class RosterRenderer {
   private readonly liveRegion: HTMLElement;
   private readonly viewer: boolean;
   private view: "roster" | "requests" = "roster";
+  private treeFocus: string | null = null;
+  private typeahead = "";
+  private typedAt = 0;
   private announceTimer: number | null = null;
 
   constructor(liveRoot: HTMLElement, ssrRoot: HTMLElement | null) {
@@ -121,35 +131,41 @@ export class RosterRenderer {
           (this.view === "requests" || cb.command.request.target.node !== store.selectedNode)) {
         frag.appendChild(this.renderCommand(cb.command, false, serverNow, cb));
       }
+      const shell = el("div", "mc-tree-shell");
+      shell.appendChild(this.renderTree(store, cb));
+      const main = el("div", "mc-tree-main");
       if (this.view === "requests") {
-        frag.appendChild(this.renderRequests(store, serverNow, cb));
+        main.appendChild(this.renderRequests(store, serverNow, cb));
+      } else if (allNodes.length === 0) {
+        main.appendChild(el("p", "mc-empty", "No nodes configured in scope."));
       } else {
-        if (allNodes.length === 0) {
-          frag.appendChild(el("p", "mc-empty", "No nodes configured in scope."));
-        } else {
-          for (const nv of allNodes) {
-            frag.appendChild(this.renderNodeSection(store, nv, serverNow, cb));
-          }
-        }
-
-        if (store.selectedNode) {
-          const detailNode = store.nodes.get(store.selectedNode);
-          if (detailNode) {
-            frag.appendChild(this.renderDetail(store, detailNode, serverNow, cb));
-          }
-        }
+        for (const nv of allNodes) main.appendChild(this.renderNodeSection(store, nv, serverNow, cb));
       }
+      shell.appendChild(main);
+      const detailNode = store.selectedNode && store.nodes.get(store.selectedNode);
+      if (detailNode && this.view === "roster") {
+        const detail = el("div", "mc-tree-detail");
+        if (cb.treeSelection) detail.appendChild(el("h2", undefined, cb.treeSelection.label));
+        detail.appendChild(this.renderDetail(store, detailNode, serverNow, cb));
+        shell.appendChild(detail);
+        shell.classList.add("mc-tree-shell-detail");
+      }
+      frag.appendChild(shell);
     }
 
     const focused = document.activeElement;
     const insideRoster = focused instanceof HTMLElement && this.liveRoot.contains(focused);
     const focusedView = insideRoster ? focused.getAttribute("data-mc-view") : null;
+    const focusedTree = insideRoster ? focused.dataset.treeKey : undefined;
     const field = insideRoster ? focused.dataset.executorField : undefined;
     this.liveRoot.replaceChildren(frag);
     if (focusedView) {
       const restored = Array.from(this.liveRoot.querySelectorAll<HTMLElement>("[data-mc-view]"))
         .find((button) => button.getAttribute("data-mc-view") === focusedView);
       restored?.focus({ preventScroll: true });
+    }
+    if (focusedTree) {
+      this.liveRoot.querySelector<HTMLElement>("[data-tree-key][tabindex='0']")?.focus({ preventScroll: true });
     }
     if (field) {
       const restored = Array.from(this.liveRoot.querySelectorAll<HTMLElement>("[data-executor-field]"))
@@ -164,10 +180,127 @@ export class RosterRenderer {
     this.flushAnnouncements(store);
   }
 
+  private renderTree(store: RosterStore, cb: RenderCallbacks): HTMLElement {
+    const rail = el("nav", "mc-tree-rail");
+    rail.setAttribute("aria-label", "Fleet navigation");
+    const tree = el("div", "mc-tree");
+    tree.setAttribute("role", "tree");
+    tree.setAttribute("aria-label", "Fleet");
+    rail.appendChild(tree);
+    const rows: {
+      key: string; parent?: string; label: string; item: HTMLElement;
+      expanded?: boolean; toggle?: () => void; activate: () => void;
+    }[] = [];
+    const add = (
+      parent: HTMLElement, level: number, key: string, label: string, badges: string[],
+      activate: () => void, parentKey?: string, expanded?: boolean, toggle?: () => void,
+    ) => {
+      const item = el("div", "mc-tree-item");
+      item.dataset.treeKey = key;
+      item.setAttribute("role", "treeitem");
+      item.setAttribute("aria-level", String(level));
+      item.setAttribute("aria-selected", String(cb.treeSelection?.key === key));
+      item.setAttribute("aria-label", [label, ...badges].join(", "));
+      if (expanded !== undefined) item.setAttribute("aria-expanded", String(expanded));
+      const line = el("div", "mc-tree-line");
+      if (expanded !== undefined) {
+        const glyph = el("span", "mc-tree-toggle", expanded ? "▾" : "▸");
+        glyph.setAttribute("aria-hidden", "true");
+        line.appendChild(glyph);
+      }
+      line.appendChild(el("span", "mc-tree-label", label));
+      for (const badge of badges) line.appendChild(el("span", "mc-tag", badge));
+      item.appendChild(line);
+      line.addEventListener("click", () => { item.focus(); activate(); });
+      parent.appendChild(item);
+      rows.push({ key, parent: parentKey, label, item, expanded, toggle, activate });
+      item.addEventListener("focus", () => {
+        this.treeFocus = key;
+        for (const row of rows) row.item.tabIndex = row.key === key ? 0 : -1;
+      });
+      return item;
+    };
+    const children = (item: HTMLElement) => {
+      const group = el("div", "mc-tree-group");
+      group.setAttribute("role", "group");
+      item.appendChild(group);
+      return group;
+    };
+    const badgesFor = (kinds: string[]) => [...new Set(kinds)].map((kind) => kind.replaceAll("_", " "));
+    for (const host of buildTree(store, this.viewer)) {
+      const open = !cb.hiddenHosts.has(host.key);
+      const toggle = () => cb.onToggleHost(host.key);
+      const hostItem = add(tree, 1, host.key, host.label, [], toggle, undefined, open, toggle);
+      if (!open) continue;
+      const nodes = children(hostItem);
+      for (const branch of host.nodes) {
+        const nv = branch.node;
+        const key = JSON.stringify(["node", nv.node]);
+        const expanded = cb.expandedNodes.has(nv.node);
+        const toggleNode = () => cb.onToggleNode(nv.node);
+        const badges = [nv.status.replaceAll("_", " "), nv.delivery, ...badgesFor(branch.attention)];
+        if (!this.viewer && nv.via_hub) badges.push(`via ${nv.via_hub}`);
+        const nodeItem = add(nodes, 2, key, nv.node, badges,
+          () => cb.onSelectTree(nv.node, key, nv.node, true), host.key, expanded, toggleNode);
+        if (!expanded) continue;
+        const leaves = children(nodeItem);
+        for (const { entry, attention } of branch.endpoints) {
+          const ep = entry.descriptor;
+          const leaf = JSON.stringify(["endpoint", nv.node, ep.id]);
+          const activity = this.displayActivity(entry);
+          add(leaves, 3, leaf, ep.label ?? ep.id,
+            [ep.harness, ep.kind, `${activity.glyph} ${activity.label}`, ...badgesFor(attention)],
+            () => cb.onSelectTree(nv.node, leaf, ep.label ?? ep.id), key);
+        }
+        for (const session of branch.sessions) {
+          const leaf = JSON.stringify(["executor", nv.node, session.session_id, session.generation]);
+          add(leaves, 3, leaf, session.session_id,
+            [session.harness, "executor", session.state, ...badgesFor([session.attention.state])],
+            () => cb.onSelectTree(nv.node, leaf, session.session_id), key);
+        }
+      }
+    }
+    const tabStop = rows.find((row) => row.key === this.treeFocus) ??
+      rows.find((row) => row.key === cb.treeSelection?.key) ?? rows[0];
+    for (const row of rows) row.item.tabIndex = row === tabStop ? 0 : -1;
+    tree.addEventListener("keydown", (event) => {
+      const index = rows.findIndex((row) => row.item === event.target);
+      if (index < 0) return;
+      const row = rows[index];
+      let next: typeof row | undefined;
+      switch (event.key) {
+        case "ArrowDown": next = rows[index + 1]; break;
+        case "ArrowUp": next = rows[index - 1]; break;
+        case "Home": next = rows[0]; break;
+        case "End": next = rows.at(-1); break;
+        case "ArrowRight":
+          if (row.expanded === false) row.toggle?.();
+          else if (rows[index + 1]?.parent === row.key) next = rows[index + 1];
+          break;
+        case "ArrowLeft":
+          if (row.expanded) row.toggle?.();
+          else next = rows.find((candidate) => candidate.key === row.parent);
+          break;
+        case "Enter":
+        case " ": row.activate(); break;
+        default:
+          if (event.key.length !== 1 || event.ctrlKey || event.altKey || event.metaKey) return;
+          if (event.timeStamp - this.typedAt > 700) this.typeahead = "";
+          this.typedAt = event.timeStamp;
+          this.typeahead += event.key.toLocaleLowerCase();
+          next = [...rows.slice(index + 1), ...rows.slice(0, index + 1)]
+            .find((candidate) => candidate.label.toLocaleLowerCase().startsWith(this.typeahead));
+      }
+      event.preventDefault();
+      next?.item.focus();
+    });
+    return rail;
+  }
+
   private renderViewPicker(store: RosterStore, cb: RenderCallbacks): HTMLElement {
     const nav = el("nav", "mc-shell-actions mc-views");
     nav.setAttribute("aria-label", "Mission Control views");
-    for (const [view, label] of [["roster", "Roster"], ["requests", "Requests"]] as const) {
+    for (const [view, label] of [["roster", "Table"], ["requests", "Requests"]] as const) {
       const button = el("button", "mc-btn", label);
       button.type = "button";
       button.setAttribute("data-mc-view", view);
@@ -514,7 +647,9 @@ export class RosterRenderer {
     box.appendChild(el("h4", undefined, "Executor sessions"));
     const ev = store.executors.get(nodeName);
     if (!ev) {
-      box.appendChild(el("p", "mc-muted", "Waiting for executor poll…"));
+      box.appendChild(el("p", "mc-muted", cb.expandedNodes.has(nodeName)
+        ? "Waiting for executor poll or a free subscription slot."
+        : "Expand this node in the fleet tree to load its executor sessions."));
       return box;
     }
     if (ev.available.state === "unreachable") {

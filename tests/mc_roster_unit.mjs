@@ -742,3 +742,48 @@ test("export vocabulary: a collector-shaped snapshot with every export enum valu
     );
   }
 });
+
+test("X1 groups fleet endpoints and projects attention", async () => {
+  const { buildTree, hostGroup } = await import("../web/mc-roster/src/tree.ts");
+  const store = new RosterStore();
+  store.allocSub("fleet");
+  store.allocSub("attention");
+  for (const [name, sub] of [["V-P1", "fleet"], ["V-P2", "att"]]) {
+    const raw = JSON.stringify({ ...JSON.parse(loadVec(name)), sub });
+    store.applyMessage(decodeServerMessage(raw), Buffer.byteLength(raw), 1000);
+  }
+  const [host] = buildTree(store, false);
+  assert.equal(host.label, "laptop");
+  assert.equal(host.nodes[0].node.node, "laptop");
+  assert.equal(host.nodes[0].endpoints[0].entry.descriptor.id, "claude-1@laptop");
+  assert.deepEqual(host.nodes[0].endpoints[0].attention, ["blocked_permission"]);
+  assert.equal(hostGroup("alice.workstation").label, "workstation");
+  assert.equal(hostGroup("genie-guard.genie").label, "ns:genie");
+  assert.equal(hostGroup("abcdefghijklmnop").label, "host unknown");
+  assert.notEqual(hostGroup("abcdefghijklmnop").key, hostGroup("bcdefghijklmnopq").key);
+  store.capabilities = ["executor"];
+  store.executors.set("laptop", { sessions: [{ session_id: "managed" }] });
+  assert.deepEqual(buildTree(store, true)[0].nodes[0].sessions, []);
+  assert.equal(buildTree(store, false)[0].nodes[0].sessions[0].session_id, "managed");
+});
+
+test("X1 executor subscriptions fit the cap and follow visible expansions", async () => {
+  const { executorTargets } = await import("../web/mc-roster/src/tree.ts");
+  const store = new RosterStore();
+  const expanded = new Set();
+  for (let i = 0; i < 20; i++) {
+    const node = `agent.host${i}`;
+    store.nodes.set(node, { node, status: "healthy", history_hidden: false });
+    expanded.add(node);
+  }
+  store.selectedNode = "agent.host9";
+  const hosts = new Set(["host:host0"]);
+  const targets = executorTargets(store, expanded, hosts, false, 16);
+  assert.equal(targets.length, 13);
+  assert.equal(targets[0], store.selectedNode);
+  assert.ok(!targets.includes("agent.host0"));
+  expanded.delete(store.selectedNode);
+  assert.ok(!executorTargets(store, expanded, hosts, false, 16).includes(store.selectedNode));
+  assert.equal(executorTargets(store, new Set(), hosts, false, 16).length, 0);
+  assert.equal(executorTargets(store, expanded, hosts, false, 5).length, 2);
+});

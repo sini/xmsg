@@ -269,3 +269,37 @@ h1, h2, h3, h4, th {
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
+
+.mc-tree-shell {
+  display: grid;
+  grid-template-columns: minmax(12rem, 16rem) minmax(0, 1fr);
+  align-items: start;
+  gap: 1rem;
+}
+.mc-tree-shell-detail {
+  grid-template-columns: minmax(12rem, 16rem) minmax(0, 1fr) minmax(0, 1fr);
+}
+.mc-tree-main, .mc-tree-detail { min-width: 0; overflow-x: auto; }
+.mc-tree-rail { min-width: 0; }
+.mc-tree-group { padding-inline-start: .8rem; }
+.mc-tree-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .3rem;
+  padding: .35rem .4rem;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.mc-tree-item:focus { outline: none; }
+.mc-tree-item:focus > .mc-tree-line { outline: 2px solid currentColor; outline-offset: -2px; }
+.mc-tree-item[aria-selected="true"] > .mc-tree-line { font-weight: 700; }
+.mc-tree-toggle { width: .85rem; }
+@media (max-width: 68rem) {
+  .mc-tree-shell-detail { grid-template-columns: minmax(12rem, 16rem) minmax(0, 1fr); }
+  .mc-tree-detail { grid-column: 2; }
+}
+@media (max-width: 44rem) {
+  .mc-tree-shell, .mc-tree-shell-detail { grid-template-columns: minmax(0, 1fr); }
+  .mc-tree-detail { grid-column: auto; }
+}

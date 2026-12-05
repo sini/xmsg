@@ -4,6 +4,7 @@ import { CLIENT_DEFAULTS, RosterStore } from "./projection.ts";
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "./protocol.ts";
 import type { ServerMessage } from "./protocol.ts";
 import { RosterRenderer } from "./render.ts";
+import { executorTargets, hostGroup } from "./tree.ts";
 
 const RECONNECT_BASE_MS = CLIENT_DEFAULTS.reconnect_base_ms;
 const RECONNECT_CAP_MS = CLIENT_DEFAULTS.reconnect_cap_ms;
@@ -26,7 +27,11 @@ class MissionControlClient {
   private command: CommandState | null = null;
   private launchDraft: LaunchDraft = { team: "", base: "", brief: "" };
   private view: "roster" | "requests" = "roster";
-  private readonly requestsExecutorSubs = new Map<string, string>();
+  private readonly executorSubs = new Map<string, string>();
+  private readonly expandedNodes = new Set<string>();
+  private readonly hiddenHosts = new Set<string>();
+  private subscriptionLimit = 16;
+  private treeSelection: { key: string; label: string } | null = null;
 
   constructor(liveRoot: HTMLElement, ssrRoot: HTMLElement | null) {
     this.viewer = liveRoot.dataset.viewer === "true";
@@ -43,7 +48,32 @@ class MissionControlClient {
 
   private renderNow(): void {
     this.renderer.render(this.store, Date.now(), {
-      onSelectNode: (nodeName) => this.selectNode(nodeName),
+      onSelectNode: (nodeName) => {
+        if (nodeName) {
+          this.hiddenHosts.delete(hostGroup(nodeName).key);
+          this.expandedNodes.add(nodeName);
+        }
+        this.treeSelection = null;
+        this.selectNode(nodeName);
+      },
+      expandedNodes: this.expandedNodes,
+      hiddenHosts: this.hiddenHosts,
+      treeSelection: this.treeSelection,
+      onToggleHost: (key) => {
+        if (!this.hiddenHosts.delete(key)) this.hiddenHosts.add(key);
+        this.syncExecutorSubs();
+        this.renderNow();
+      },
+      onToggleNode: (name) => {
+        if (!this.expandedNodes.delete(name)) this.expandedNodes.add(name);
+        this.syncExecutorSubs();
+        this.renderNow();
+      },
+      onSelectTree: (node, key, label, toggleNode) => {
+        if (toggleNode && !this.expandedNodes.delete(node)) this.expandedNodes.add(node);
+        this.treeSelection = { key, label };
+        this.selectNode(node);
+      },
       onReconnect: () => this.manualReconnect(),
       command: this.command,
       launchDraft: this.launchDraft,
@@ -56,21 +86,30 @@ class MissionControlClient {
       },
       onSelectView: (view) => {
         this.view = view;
-        if (view === "requests") this.syncRequestsExecutorSubs();
+        this.syncExecutorSubs();
       },
     });
   }
 
-  private syncRequestsExecutorSubs(): void {
-    if (this.viewer || !this.store.wsOpen || !this.store.capabilities.includes("executor")) return;
-    for (const [nodeName, nv] of this.store.nodes.entries()) {
-      if (nv.status === "removed_retained" || nv.history_hidden) continue;
-      if (this.store.selectedNode === nodeName && this.store.selectedExecutorSub) continue;
-      if (this.requestsExecutorSubs.has(nodeName)) continue;
-      const exRec = this.store.allocSub("executor", nodeName);
-      this.requestsExecutorSubs.set(nodeName, exRec.sub);
-      this.sendSubscribe(exRec.sub, { kind: "executor", node: nodeName }, exRec.cursor);
+  private syncExecutorSubs(): void {
+    if (!this.store.wsOpen) return;
+    const targets = new Set(!this.viewer && this.store.capabilities.includes("executor")
+      ? executorTargets(this.store, this.expandedNodes, this.hiddenHosts, this.view === "requests", this.subscriptionLimit)
+      : []);
+    for (const [node, sub] of this.executorSubs) {
+      if (targets.has(node)) continue;
+      this.executorSubs.delete(node);
+      this.store.executors.delete(node);
+      this.store.subs.delete(sub);
+      this.sendJson({ v: 1, type: "unsubscribe", id: this.nextId++, sub });
     }
+    for (const node of targets) {
+      if (this.executorSubs.has(node)) continue;
+      const rec = this.store.allocSub("executor", node);
+      this.executorSubs.set(node, rec.sub);
+      this.sendSubscribe(rec.sub, { kind: "executor", node }, rec.cursor);
+    }
+    this.store.selectedExecutorSub = this.executorSubs.get(this.store.selectedNode ?? "") ?? null;
   }
 
   private manualReconnect(): void {
@@ -85,23 +124,20 @@ class MissionControlClient {
   }
 
   private selectNode(nodeName: string | null): void {
-    if (nodeName !== this.store.selectedNode) {
-      this.launchDraft = { team: "", base: "", brief: "" };
-      if (this.command?.stage === "review" || this.command?.stage === "preparing") {
-        this.command = null;
-      }
+    if (nodeName === this.store.selectedNode) {
+      this.syncExecutorSubs();
+      this.renderNow();
+      return;
+    }
+    this.launchDraft = { team: "", base: "", brief: "" };
+    if (this.command?.stage === "review" || this.command?.stage === "preparing") {
+      this.command = null;
     }
     if (this.store.selectedDetailSub) {
       const oldSub = this.store.selectedDetailSub;
-      this.store.retireSub(oldSub);
+      this.store.subs.delete(oldSub);
       this.store.selectedDetailSub = null;
       this.sendJson({ v: 1, type: "unsubscribe", id: this.nextId++, sub: oldSub });
-    }
-    if (this.store.selectedExecutorSub) {
-      const oldExec = this.store.selectedExecutorSub;
-      this.store.retireSub(oldExec);
-      this.store.selectedExecutorSub = null;
-      this.sendJson({ v: 1, type: "unsubscribe", id: this.nextId++, sub: oldExec });
     }
     this.store.selectedNode = nodeName;
     if (nodeName) {
@@ -118,13 +154,9 @@ class MissionControlClient {
         };
         if (rec.cursor) msg.cursor = rec.cursor;
         this.sendJson(msg);
-        if (this.store.capabilities.includes("executor") && !this.requestsExecutorSubs.has(nodeName)) {
-          const exRec = this.store.allocSub("executor", nodeName);
-          this.store.selectedExecutorSub = exRec.sub;
-          this.sendSubscribe(exRec.sub, { kind: "executor", node: nodeName }, exRec.cursor);
-        }
       }
     }
+    this.syncExecutorSubs();
     this.renderNow();
   }
 
@@ -264,21 +296,23 @@ class MissionControlClient {
         const msg = decodeServerMessage(
           ev.data, this.store.maxServerMessageBytes, this.store.capabilities.includes("commands"),
         );
-        if (msg.type === "hello") this.maxClientMessageBytes = msg.limits.max_client_message_bytes;
+        if (msg.type === "hello") {
+          this.maxClientMessageBytes = msg.limits.max_client_message_bytes;
+          this.subscriptionLimit = Math.min(16, msg.limits.subscriptions_per_connection);
+        }
+        const detailBefore = this.store.selectedDetailSub;
         const commandChanged = this.receiveCommand(msg);
         const changed = this.store.applyMessage(msg, rawBytes, Date.now());
         if (msg.type === "snapshot" && msg.final && msg.sub === "fleet") {
           this.readmit4401Active = false;
           this.readmit4403Active = false;
         }
-        if (msg.type === "hello" && this.store.selectedNode && this.store.capabilities.includes("executor") && !this.store.selectedExecutorSub) {
-          const exRec = this.store.allocSub("executor", this.store.selectedNode);
-          this.store.selectedExecutorSub = exRec.sub;
-          this.sendSubscribe(exRec.sub, { kind: "executor", node: this.store.selectedNode }, exRec.cursor);
+        if (detailBefore && !this.store.selectedDetailSub) {
+          this.store.subs.delete(detailBefore);
+          this.sendJson({ v: 1, type: "unsubscribe", id: this.nextId++, sub: detailBefore });
+          this.treeSelection = null;
         }
-        if (this.view === "requests") {
-          this.syncRequestsExecutorSubs();
-        }
+        this.syncExecutorSubs();
         if (changed || commandChanged || msg.type === "hello") {
           this.renderNow();
         }
@@ -293,10 +327,12 @@ class MissionControlClient {
       if (this.ws !== ws) return;
       this.ws = null;
       this.store.wsOpen = false;
-      if (this.store.selectedExecutorSub) {
-        this.store.retireSub(this.store.selectedExecutorSub);
-        this.store.selectedExecutorSub = null;
-      }
+      for (const sub of this.executorSubs.values()) this.store.subs.delete(sub);
+      this.executorSubs.clear();
+      this.store.executors.clear();
+      this.store.selectedExecutorSub = null;
+      if (this.store.selectedDetailSub) this.store.subs.delete(this.store.selectedDetailSub);
+      this.store.selectedDetailSub = null;
       if (this.command?.stage === "committing") {
         this.command = {
           ...this.command, stage: "status",
@@ -305,7 +341,6 @@ class MissionControlClient {
       } else if (this.command?.stage === "preparing" || this.command?.stage === "review") {
         this.command = null;
       }
-      this.requestsExecutorSubs.clear();
       if (this.syncResetTimer !== null) {
         clearTimeout(this.syncResetTimer);
         this.syncResetTimer = null;
@@ -365,6 +400,9 @@ class MissionControlClient {
     if (code === 4403) {
       this.command = null;
       this.launchDraft = { team: "", base: "", brief: "" };
+      this.expandedNodes.clear();
+      this.hiddenHosts.clear();
+      this.treeSelection = null;
       this.store.invalidateOnPolicyOrScope();
       if (this.readmit4403Active) {
         this.stopForReauth();

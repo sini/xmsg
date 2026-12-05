@@ -13,6 +13,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 from pathlib import Path
 
@@ -900,10 +901,42 @@ def main():
                     ctx = browser.new_context()
                     page = ctx.new_page()
                     page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    frame_start = len(state.client_frames)
                     page.locator("a[href='/login']").click()
-                    page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
-                    page.locator("[data-node='laptop-a'] button:has-text('Detail')").click()
+                    tree = page.get_by_role("tree", name="Fleet")
+                    node_item = tree.locator("[aria-level='2'][aria-label^='laptop-a,']")
+                    node_item.wait_for(timeout=5000)
+                    assert node_item.get_attribute("aria-expanded") == "false"
+                    assert not any(frame.get("scope", {}).get("kind") == "executor"
+                                   for frame in state.client_frames[frame_start:])
+                    node_item.focus()
+                    page.keyboard.press("ArrowRight")
+                    leaf = tree.locator("[aria-level='3'][aria-label^='s-6,']")
+                    leaf.wait_for(timeout=5000)
+                    leaf.focus()
+                    page.keyboard.press("ArrowUp")
+                    page.keyboard.press("ArrowDown")
+                    assert leaf.evaluate("(el) => el === document.activeElement")
+                    page.keyboard.press("Enter")
                     page.wait_for_selector("[data-executor-sessions='laptop-a']", timeout=5000)
+                    assert page.locator(".mc-tree-detail h2").first.text_content() == "s-6"
+                    sub = next(frame["sub"] for frame in state.client_frames[frame_start:]
+                               if frame.get("scope", {}).get("kind") == "executor")
+                    node_item.focus()
+                    page.keyboard.press("ArrowLeft")
+                    leaf.wait_for(state="detached")
+                    deadline = time.monotonic() + 5
+                    while not any(frame.get("type") == "unsubscribe" and frame.get("sub") == sub
+                                  for frame in state.client_frames[frame_start:]):
+                        assert time.monotonic() < deadline, "collapsed node kept its executor subscription"
+                        time.sleep(0.01)
+                    node_item.focus()
+                    page.keyboard.press("ArrowRight")
+                    page.wait_for_selector("[data-executor-sessions='laptop-a']", timeout=5000)
+                    resumed = next(frame["sub"] for frame in reversed(state.client_frames[frame_start:])
+                                   if frame.get("scope", {}).get("kind") == "executor")
+                    assert resumed != sub
+                    print("X1 tree expands, navigates, selects, unsubscribes and reopens PASS")
                     assert page.get_by_role("form", name="Prepare launch").count() == 0
                     assert page.get_by_role("button", name="Stop s-6 generation 1").count() == 0
                     tbl_text = page.locator("[data-executor-sessions='laptop-a']").text_content() or ""
@@ -925,7 +958,7 @@ def main():
                     ws_send_text(
                         state.ws_conns[-1],
                         json.dumps({
-                            "v": 1, "type": "event", "sub": "n2", "seq": 1, "cursor": "ex_c2", "at": 1795000005000,
+                            "v": 1, "type": "event", "sub": resumed, "seq": 1, "cursor": "ex_c2", "at": 1795000005000,
                             "delta": {
                                 "kind": "executor_changed", "node": "laptop-a", "delivery": "delayed",
                                 "observed_at": 1795000000000, "available": {"state": "unreachable"},
@@ -939,7 +972,7 @@ def main():
                     ws_send_text(
                         state.ws_conns[-1],
                         json.dumps({
-                            "v": 1, "type": "event", "sub": "n2", "seq": 2, "cursor": "ex_c3", "at": 1795000006000,
+                            "v": 1, "type": "event", "sub": resumed, "seq": 2, "cursor": "ex_c3", "at": 1795000006000,
                             "delta": {
                                 "kind": "executor_changed", "node": "laptop-a", "delivery": "delayed",
                                 "observed_at": 1795000006000, "available": {"state": "refused", "code": "peer_uid"},
@@ -952,7 +985,7 @@ def main():
                     ws_send_text(
                         state.ws_conns[-1],
                         json.dumps({
-                            "v": 1, "type": "event", "sub": "n2", "seq": 3, "cursor": "ex_c4", "at": 1795000007000,
+                            "v": 1, "type": "event", "sub": resumed, "seq": 3, "cursor": "ex_c4", "at": 1795000007000,
                             "delta": {
                                 "kind": "executor_changed", "node": "laptop-a", "delivery": "delayed",
                                 "observed_at": 1795000007000, "available": {"state": "refused", "code": "malformed_frame"},
