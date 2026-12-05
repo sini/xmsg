@@ -138,9 +138,11 @@ Under `owner_trust: true`, `check-config` and `serve` refuse agent approvers.
 `owner`, the principal every same-UID caller gets under owner trust, is never
 an agent approver; removing `human` closes the human door. The parked
 execution itself (`bus_addresses` and sub-addresses) and callers inside its
-runtime process group, session, or Linux `/proc` ancestry are also refused
-(failing closed with `attestation_unavailable` when lineage cannot be
-determined). Decisions by other users are reserved and refused today.
+runtime process group or Linux `/proc` ancestry are also refused (returning
+`attestation_unavailable` if a `/proc` read fails during the ancestry walk; a
+double-fork + `setsid` orphan escapes the ancestry check, which sits inside the
+same-UID trust model since an orphan cannot attest as a listed principal without
+forging a same-UID registration). Decisions by other users are reserved and refused today.
 
 To have someone told when a request parks, list xmsg addresses in `notify`.
 Nobody is told by default. The message only points at the request (session,
