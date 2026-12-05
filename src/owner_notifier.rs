@@ -259,8 +259,27 @@ impl State {
                 body.push_str(preview);
             }
         }
-        let envelope =
-            serde_json::json!({"open_thread":{"room":config.room,"text":body}}).to_string();
+        let mut expires = selected
+            .iter()
+            .map(|notice| {
+                notice
+                    .at
+                    .saturating_add(config.limits.pending_age_secs as i64)
+            })
+            .min()
+            .expect("selected digest is nonempty")
+            .min(at.saturating_add(config.limits.bridge_ttl_secs as i64));
+        if let Some(quiet_at) = config.next_quiet_start(now) {
+            expires = expires.min(quiet_at.as_second());
+        }
+        let envelope = serde_json::json!({
+            "open_thread": {
+                "room": config.room,
+                "text": body,
+                "deadline": expires,
+            }
+        })
+        .to_string();
         let credits = self.credits(config, at) - 60;
         self.bucket = Some((
             self.bucket.map_or(at, |(previous, _)| previous.max(at)),
@@ -273,16 +292,6 @@ impl State {
             .filter(|(date, _)| *date == day)
             .map_or(0, |(_, count)| count);
         self.daily = Some((day, count + 1));
-        let expires = selected
-            .iter()
-            .map(|notice| {
-                notice
-                    .at
-                    .saturating_add(config.limits.pending_age_secs as i64)
-            })
-            .min()
-            .expect("selected digest is nonempty")
-            .min(at.saturating_add(config.limits.bridge_ttl_secs as i64));
         let has_preview =
             immediate_preview.is_some() || selected.iter().any(|notice| notice.preview.is_some());
         self.flight = Some(Flight {
@@ -986,5 +995,67 @@ timezone="UTC"
         .await
         .unwrap();
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn notifier_clips_bridge_deadline_to_next_quiet_period_and_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = format!(
+            "enabled = true\nbridge = 'matrix-xmsg@bridge.node'\nroom = '!private:example.org'\nnode = 'alice.owner'\nstate_dir = '{}'\ntimezone = 'America/Los_Angeles'\nquiet_enabled = true\nquiet_start = '22:00'\nquiet_end = '08:00'\n[limits]\nbridge_ttl_secs = 180\npending_age_secs = 86400\n",
+            dir.path().display()
+        );
+        let config = Config::parse(&raw).unwrap().unwrap();
+        let tz = config.timezone.clone();
+        // 100 seconds before 22:00 local time.
+        let now = "2026-12-05T21:58:20"
+            .parse::<jiff::civil::DateTime>()
+            .unwrap()
+            .to_zoned(tz.clone())
+            .unwrap()
+            .timestamp();
+        let quiet_at = "2026-12-05T22:00:00"
+            .parse::<jiff::civil::DateTime>()
+            .unwrap()
+            .to_zoned(tz)
+            .unwrap()
+            .timestamp();
+
+        let mut state = State::default();
+        let _ = state.accept(
+            &config,
+            now,
+            "m-quiet",
+            "agent".into(),
+            Some("Urgent check".into()),
+        );
+        let envelope: Value = serde_json::from_str(
+            &state
+                .prepare(&config, now, Some(("m-quiet", "Urgent check")))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            envelope["open_thread"]["deadline"].as_i64(),
+            Some(quiet_at.as_second()),
+            "deadline must clip to next quiet start"
+        );
+
+        // Retention bound closer than bridge_ttl_secs and quiet_start.
+        let mut state2 = State::default();
+        let earlier = Timestamp::from_second(now.as_second() - 86400 + 40).unwrap();
+        let _ = state2.accept(
+            &config,
+            earlier,
+            "m-ret",
+            "agent".into(),
+            Some("Old retained".into()),
+        );
+        let envelope2: Value =
+            serde_json::from_str(&state2.prepare(&config, now, None).unwrap()).unwrap();
+        assert_eq!(
+            envelope2["open_thread"]["deadline"].as_i64(),
+            Some(now.as_second() + 40),
+            "deadline must clip to pending retention deadline"
+        );
     }
 }

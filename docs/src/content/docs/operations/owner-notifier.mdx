@@ -96,10 +96,10 @@ or a pending approval. When retained alerts are eligible again, a bounded digest
 limits the number of posts. Deferred alerts can expire or be suppressed when
 pending storage reaches its limit.
 
-The notifier enforces quiet hours and retention when submitting to the bus.
-A notification accepted before quiet hours may arrive late if the Matrix
-bridge was offline. The bridge inbox expires unclaimed alerts after the
-configured lifetime. A deadline checked at the Matrix post itself is deferred.
+The notifier enforces quiet hours and retention when submitting to the bus, and
+clips each bridge request's explicit `deadline` to the next quiet period,
+pending retention deadline, and bridge inbox lifetime. If the Matrix bridge
+receives the request at or after that `deadline`, it refuses to post.
 
 ## Receipts
 

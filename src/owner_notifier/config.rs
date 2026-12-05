@@ -181,7 +181,7 @@ impl Config {
         Self::parse(&input).map_err(Into::into)
     }
 
-    fn parse(input: &str) -> Result<Option<Self>, &'static str> {
+    pub(super) fn parse(input: &str) -> Result<Option<Self>, &'static str> {
         let raw: RawConfig = toml::from_str(input).map_err(|_| "invalid owner notifier config")?;
         if !raw.enabled {
             return Ok(None);
@@ -248,6 +248,39 @@ impl Config {
         } else {
             time >= quiet.start || time < quiet.end
         }
+    }
+
+    pub fn next_quiet_start(&self, now: Timestamp) -> Option<Timestamp> {
+        let quiet = self.quiet.as_ref()?;
+        if self.is_quiet(now) {
+            return Some(now);
+        }
+        let zdt = now.to_zoned(self.timezone.clone());
+        let today = zdt
+            .date()
+            .at(
+                quiet.start.hour(),
+                quiet.start.minute(),
+                quiet.start.second(),
+                quiet.start.subsec_nanosecond(),
+            )
+            .to_zoned(self.timezone.clone())
+            .ok()?;
+        if today.timestamp() > now {
+            return Some(today.timestamp());
+        }
+        zdt.date()
+            .tomorrow()
+            .ok()?
+            .at(
+                quiet.start.hour(),
+                quiet.start.minute(),
+                quiet.start.second(),
+                quiet.start.subsec_nanosecond(),
+            )
+            .to_zoned(self.timezone.clone())
+            .ok()
+            .map(|next| next.timestamp())
     }
 
     pub fn preview(&self, text: &str) -> Option<String> {
