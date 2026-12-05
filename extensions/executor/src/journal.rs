@@ -1231,7 +1231,7 @@ pub(crate) fn control_conflict(
     )))
 }
 
-fn audit(
+pub(crate) fn audit(
     tx: &Transaction<'_>,
     principal: &str,
     id: &str,

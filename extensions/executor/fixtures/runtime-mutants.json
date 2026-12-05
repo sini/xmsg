@@ -252,8 +252,8 @@
   {
     "id": "runtime-env-clear",
     "file": "extensions/executor/src/launch_environment.rs",
-    "needle": "command.env_clear().envs(self.snapshot()?);",
-    "replacement": "command.envs(self.snapshot()?);",
+    "needle": "command.env_clear().envs(entries);",
+    "replacement": "command.envs(entries);",
     "test": "environment_is_fixed_and_has_no_arbitrary_provider_or_model_passthrough",
     "test_module": "launch_environment::tests",
     "test_file": "extensions/executor/src/launch_environment.rs",

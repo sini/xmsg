@@ -542,6 +542,12 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-11-24',
 		note: 'Optional session-scoped capability tags with v3 federation coverage.',
 	},
+	'teams.pass-env': {
+		id: 'teams.pass-env',
+		title: 'Scoped executor environment inheritance',
+		owner: 'sini',
+		evidence: [{ path: 'extensions/executor/src/launch_environment.rs', anchor: 'pub pass_env: Vec<String>' }],
+	},
 	'mission-control.executor-observe': {
 		id: 'mission-control.executor-observe',
 		title: 'Mission Control executor observation',

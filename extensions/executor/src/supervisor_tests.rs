@@ -411,6 +411,41 @@ fn codex_native_exec_uses_pinned_path_despite_inherited_override() {
     real_acp_fixture(AcpScenario::CodexEnvironment);
 }
 
+const PASSED_ENV_FIXTURE: [(&str, &str); 3] = [
+    ("XDG_RUNTIME_DIR", "/tmp/g3-synthetic-runtime"),
+    ("SSH_AUTH_SOCK", "/tmp/g3-synthetic-agent.sock"),
+    (
+        "DBUS_SESSION_BUS_ADDRESS",
+        "unix:path=/tmp/g3-synthetic-user-bus",
+    ),
+];
+
+#[test]
+fn real_acp_receives_only_opted_in_environment_and_journals_names() {
+    const PROBE: &str = "XMSG_EXECUTOR_G3_FIXTURE";
+    if std::env::var_os(PROBE).is_some() {
+        real_acp_fixture(AcpScenario::PassEnvironment);
+        return;
+    }
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "supervisor::tests::real_acp_receives_only_opted_in_environment_and_journals_names",
+            "--nocapture",
+        ])
+        .env(PROBE, "1")
+        .envs(PASSED_ENV_FIXTURE)
+        .env("G3_UNLISTED", "g3-synthetic-unlisted")
+        .env_remove("G3_UNSET")
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "fake ACP environment fixture failed: {}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
 #[test]
 fn continuous_native_frames_service_attach_and_strict_steer_before_batch_end() {
     real_acp_fixture(AcpScenario::Fairness);
@@ -438,6 +473,7 @@ enum AcpScenario {
     SelfEnded,
     Bootstrap,
     CodexEnvironment,
+    PassEnvironment,
     Fairness,
     PrelaunchFailure,
     Reconnect,
@@ -572,6 +608,7 @@ fn acp_failure_snapshot(
 }
 fn real_acp_fixture(scenario: AcpScenario) {
     let codex_environment = matches!(scenario, AcpScenario::CodexEnvironment);
+    let pass_environment = matches!(scenario, AcpScenario::PassEnvironment);
     let fairness = matches!(scenario, AcpScenario::Fairness);
     let prelaunch_failure = matches!(scenario, AcpScenario::PrelaunchFailure);
     let reconnect = matches!(
@@ -738,8 +775,18 @@ fn real_acp_fixture(scenario: AcpScenario) {
                 .find(|directory| directory.join("git").is_file())
                 .unwrap()],
             account_home: None,
+            pass_env: Vec::new(),
         },
     };
+    if pass_environment {
+        let search_path = configuration.launch_environment.search_path.clone();
+        configuration.launch_environment = serde_json::from_value(serde_json::json!({
+            "search_path": search_path,
+            "pass_env": ["XDG_RUNTIME_DIR", "SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "G3_UNSET"]
+        }))
+        .unwrap();
+        configuration.programs[0].arguments.push("pass-env".into());
+    }
     if writer_probe {
         configuration.control.defaults[0]
             .resolved
@@ -1336,6 +1383,48 @@ fn real_acp_fixture(scenario: AcpScenario) {
             "native Claude executable pin was absent or inherited"
         );
         assert!(pin_env["CODEX_PATH"].is_null());
+    }
+    if pass_environment {
+        for (name, value) in PASSED_ENV_FIXTURE {
+            assert_eq!(pin_env[name], value, "configured environment was missing");
+        }
+        assert!(pin_env["G3_UNLISTED"].is_null());
+        assert!(pin_env["G3_UNSET"].is_null());
+        assert!(pin_env["XMSG_EXECUTOR_G3_FIXTURE"].is_null());
+
+        let event: String = service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT event FROM audit WHERE event LIKE 'launch_env_names:%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            event,
+            r#"launch_env_names:["XDG_RUNTIME_DIR","SSH_AUTH_SOCK","DBUS_SESSION_BUS_ADDRESS"]"#
+        );
+        let status = serde_json::to_string(&session_report(&service).0).unwrap();
+        let journal = &configuration.paths.journal;
+        for (_, value) in PASSED_ENV_FIXTURE {
+            assert!(!status.contains(value), "forwarded value in Status");
+            for file in [
+                journal.clone(),
+                journal.with_file_name("real-acp-journal.db-wal"),
+            ] {
+                if let Ok(bytes) = fs::read(file) {
+                    assert!(
+                        !bytes
+                            .windows(value.len())
+                            .any(|window| window == value.as_bytes()),
+                        "forwarded value in SQLite journal"
+                    );
+                }
+            }
+        }
     }
     if prelaunch_failure {
         let mut journal = service.journal.lock().unwrap();
@@ -4434,6 +4523,7 @@ fn replace_harness(delegated: bool) -> ReplaceHarness {
                 .find(|directory| directory.join("git").is_file())
                 .unwrap()],
             account_home: None,
+            pass_env: Vec::new(),
         },
     };
     let digest = configuration
