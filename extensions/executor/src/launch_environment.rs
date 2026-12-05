@@ -1,6 +1,7 @@
 use crate::control::ErrorCode;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     process::Command,
@@ -13,10 +14,21 @@ pub struct LaunchEnvironment {
     pub search_path: Vec<PathBuf>,
     #[serde(default)]
     pub account_home: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass_env: Vec<String>,
 }
 impl LaunchEnvironment {
     pub fn validate(&self) -> Result<(), ErrorCode> {
         self.validate_paths()?;
+        let mut seen = BTreeSet::new();
+        if self.pass_env.len() > 32
+            || self
+                .pass_env
+                .iter()
+                .any(|name| !valid_pass_env(name) || !seen.insert(name))
+        {
+            return Err(ErrorCode::InvalidConfiguration);
+        }
         if let Some(home) = &self.account_home {
             validate_home(home, &passwd_home()?)?;
         }
@@ -34,9 +46,18 @@ impl LaunchEnvironment {
         std::env::join_paths(&self.search_path).map_err(|_| ErrorCode::InvalidConfiguration)?;
         Ok(())
     }
-    pub(crate) fn apply(&self, command: &mut Command) -> Result<(), ErrorCode> {
-        command.env_clear().envs(self.snapshot()?);
-        Ok(())
+    pub(crate) fn apply(&self, command: &mut Command) -> Result<Vec<String>, ErrorCode> {
+        let entries = self.snapshot()?;
+        let names = entries
+            .iter()
+            .filter_map(|(name, _)| {
+                name.to_str()
+                    .filter(|name| !matches!(*name, "PATH" | "HOME"))
+                    .map(str::to_owned)
+            })
+            .collect();
+        command.env_clear().envs(entries);
+        Ok(names)
     }
     pub(crate) fn snapshot(
         &self,
@@ -54,8 +75,48 @@ impl LaunchEnvironment {
                     .into_os_string(),
             ));
         }
+        entries.extend(
+            self.pass_env
+                .iter()
+                .filter_map(|name| std::env::var_os(name).map(|value| (name.into(), value))),
+        );
         Ok(entries)
     }
+}
+
+fn valid_pass_env(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    name.len() <= 64
+        && bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_uppercase() || b == b'_')
+        && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && !["LD_", "DYLD_", "NIX_LD", "XMSG_EXECUTOR_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        && !matches!(
+            name,
+            "PATH"
+                | "HOME"
+                | "CODEX_PATH"
+                | "CLAUDE_CODE_EXECUTABLE"
+                | "BASH_ENV"
+                | "ENV"
+                | "GCONV_PATH"
+                | "LIBPATH"
+                | "SHLIB_PATH"
+                | "PYTHONHOME"
+                | "PYTHONPATH"
+                | "NODE_OPTIONS"
+                | "NODE_PATH"
+                | "RUBYOPT"
+                | "RUBYLIB"
+                | "PERL5OPT"
+                | "PERL5LIB"
+                | "JAVA_TOOL_OPTIONS"
+                | "JDK_JAVA_OPTIONS"
+                | "_JAVA_OPTIONS"
+        )
 }
 
 fn validate_home(configured: &Path, actual: &Path) -> Result<(), ErrorCode> {
@@ -120,6 +181,60 @@ mod tests {
         );
     }
     #[test]
+    fn pass_env_rejects_loader_overrides_invalid_names_and_unbounded_lists() {
+        for name in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "NIX_LD",
+            "PATH",
+            "HOME",
+            "CODEX_PATH",
+            "CLAUDE_CODE_EXECUTABLE",
+            "XMSG_EXECUTOR_BOOTSTRAP",
+            "BASH_ENV",
+            "NODE_OPTIONS",
+            "A=B",
+            "A B",
+            "9VAR",
+            "lowercase",
+            "",
+        ] {
+            assert_eq!(
+                LaunchEnvironment {
+                    pass_env: vec![name.into()],
+                    ..Default::default()
+                }
+                .validate(),
+                Err(ErrorCode::InvalidConfiguration),
+                "{name:?}"
+            );
+        }
+        for names in [
+            vec!["XDG_RUNTIME_DIR".into(); 2],
+            (0..33).map(|i| format!("VAR_{i}")).collect(),
+            vec!["X".repeat(65)],
+        ] {
+            assert!(LaunchEnvironment {
+                pass_env: names,
+                ..Default::default()
+            }
+            .validate()
+            .is_err());
+        }
+        assert!(LaunchEnvironment {
+            pass_env: (0..32).map(|i| format!("VAR_{i}")).collect(),
+            ..Default::default()
+        }
+        .validate()
+        .is_ok());
+        assert!(serde_json::to_value(LaunchEnvironment::default())
+            .unwrap()
+            .get("pass_env")
+            .is_none());
+    }
+
+    #[test]
     fn environment_is_fixed_and_has_no_arbitrary_provider_or_model_passthrough() {
         let root = tempfile::tempdir().unwrap();
         let mut command = Command::new("/fixture/not-run");
@@ -129,6 +244,7 @@ mod tests {
         let environment = LaunchEnvironment {
             search_path: vec![root.path().into()],
             account_home: None,
+            pass_env: Vec::new(),
         };
         environment.apply(&mut command).unwrap();
         let keys: Vec<_> = command
@@ -146,7 +262,7 @@ mod tests {
         .is_err());
         assert!(LaunchEnvironment {
             search_path: vec!["relative".into()],
-            account_home: None
+            ..Default::default()
         }
         .validate()
         .is_err());

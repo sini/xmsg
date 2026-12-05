@@ -63,14 +63,29 @@ refused. See the [non-activating example](/use-cases/#inspect-the-optional-execu
   pins, arguments, native mode, immutable repository/base and approved root.
   Each configured pin has one unified provider/model to `native_model_id` mapping;
   actual native mode and model readback is required before prompting.
-- `launch_environment`: a fixed search path and optional real account home.
-  Configured home must match the current UID's canonical passwd home. It does not
-  copy auth state or provide an arbitrary environment/credential map. Native
+- `launch_environment`: a fixed search path, optional real account home, and
+  optional `pass_env` list of names inherited from the running executor. The
+  configured home must match the current UID's canonical passwd home. Native
   executable overrides come from the pinned paths.
 - `bus`: optional explicit node and agent/registration endpoints; absent by
   default. `auto_input: true` separately authorizes automatic content input.
 - `owner_trust`: optional, `false` by default. `true` turns on
   [owner trust](#owner-trust).
+
+<Status id="teams.pass-env" />
+
+`pass_env` defaults to an empty list. It accepts up to 32 distinct names,
+each matching `[A-Z_][A-Z0-9_]{0,63}`. For example, the list
+`["XDG_RUNTIME_DIR", "SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS"]`
+lets an adapter find the user's runtime directory, SSH agent and session
+bus. An unset variable stays unset. Values are read from the executor
+service's environment at launch. The launch audit records the names
+actually passed, without their values.
+
+The executor rejects `PATH`, `HOME`, pinned-executable overrides, executor
+internal names, dynamic-loader variables such as `LD_PRELOAD` and
+`LD_LIBRARY_PATH`, and interpreter startup overrides such as `BASH_ENV`,
+`PYTHONPATH` and `NODE_OPTIONS`.
 
 ### Control revision at serve start
 
@@ -603,8 +618,11 @@ the effect boundary.
 ## Planned Mission Control boundary
 
 The collector withholds production command capability until it has a
-trusted source of command authority (planned). Same-host Mission Control
-observation (planned) uses the read-only `list` lifecycle verb (`target: null`,
+trusted source of command authority.
+
+<Status id="mission-control.executor-observe" />
+
+Same-host Mission Control observation uses the read-only `list` lifecycle verb (`target: null`,
 `max_sessions` in `1..=256`), which writes no `requests`, `admissions`, or
 `audit` rows and omits briefs and resume data. `list` filters sessions using
 the same per-session predicate as `status` (enabled profile plus a current

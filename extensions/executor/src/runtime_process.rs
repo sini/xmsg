@@ -126,7 +126,7 @@ pub(crate) fn run_until(manifest: ChildManifest, expires: Instant) -> Result<(),
     }
     let program = configuration.program_for(&selected)?;
     let mut command = ProcessCommand::new(&program.adapter.path);
-    configuration.launch_environment.apply(&mut command)?;
+    let passed_env_names = configuration.launch_environment.apply(&mut command)?;
     command
         .args(&program.arguments)
         .current_dir(&manifest.workspace)
@@ -169,8 +169,13 @@ pub(crate) fn run_until(manifest: ChildManifest, expires: Instant) -> Result<(),
         return Err(ErrorCode::DeadlineExpired.into());
     }
     native_descriptors_cloexec(&mut command)?;
-    let mut backend =
-        journal.spawn_native_backend(admission, &manifest.identity, &unix_now, &mut command)?;
+    let mut backend = journal.spawn_native_backend(
+        admission,
+        &manifest.identity,
+        &unix_now,
+        &mut command,
+        &passed_env_names,
+    )?;
     let mut input = backend.stdin.take().ok_or(SupervisorError::Protocol)?;
     let mut output = backend.stdout.take().ok_or(SupervisorError::Protocol)?;
     let output_fd = output.as_raw_fd();
