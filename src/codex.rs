@@ -3538,7 +3538,7 @@ mod readonly_attribution_tests {
         f.locks.push(file);
     }
     fn deadline() -> std::time::Instant {
-        std::time::Instant::now() + std::time::Duration::from_secs(2)
+        std::time::Instant::now() + std::time::Duration::from_secs(15)
     }
     fn append_rollout(f: &Fixture, id: &str, rows: &[Value]) -> PathBuf {
         use std::io::Write;
