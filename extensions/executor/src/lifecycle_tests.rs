@@ -6099,6 +6099,7 @@ fn c12_point_of_effect_recheck_refuses_revoked_reregistered_or_stale_agent_decis
         )
         .unwrap();
     assert!(!consumed);
+    assert_eq!(attention_status(&f).attention.last_decision, None);
     assert!(audit_events(&f)
         .iter()
         .any(|e| e == "native_decision_refused: grant_denied"));
@@ -6183,4 +6184,98 @@ fn c12_point_of_effect_recheck_refuses_revoked_reregistered_or_stale_agent_decis
         )
         .unwrap();
     assert_eq!(refused_decision2, "\"refused\"");
+    assert_eq!(attention_status(&f).attention.last_decision, None);
+}
+
+#[test]
+fn n1_dead_prior_generation_pid_does_not_block_target_generation_approval() {
+    let mut f = fixture();
+    enroll_caller(&f, "fixture-dispatcher@node");
+    set_approvers(&f, &["fixture-dispatcher@node"]);
+    let call = pending_decision(&mut f);
+    let identity = binding(&f.service.journal.lock().unwrap().db, "session-1", 1)
+        .unwrap()
+        .identity;
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .set_bus_address(&identity, Some("team_1@node"))
+        .unwrap();
+    let mut dead_child = std::process::Command::new("true").spawn().unwrap();
+    let dead_pid = dead_child.id();
+    let _ = dead_child.wait();
+    let mut runtime_child = {
+        use std::os::unix::process::CommandExt as _;
+        std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    };
+    {
+        let j = f.service.journal.lock().unwrap();
+        j.db.execute(
+            "INSERT INTO executions(session_id,generation,admission_id,identity,service_id,state,cursor,diagnostic_pid) VALUES('session-1',0,999,'dead-gen0','svc-gen0','stopped',0,?1)",
+            [i64::from(dead_pid)],
+        )
+        .unwrap();
+        j.db.execute(
+            "UPDATE executions SET diagnostic_pid=?1 WHERE session_id='session-1' AND generation=1",
+            [i64::from(runtime_child.id())],
+        )
+        .unwrap();
+    }
+    let mut approver_child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let approver_with_other_pid = crate::auth::TrustedPrincipal::fixture_attested_with_pid(
+        "fixture-dispatcher@node",
+        &hex::encode(Sha256::digest(b"fixture-dispatcher@node")),
+        &"a".repeat(32),
+        approver_child.id(),
+    );
+    let reply = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .admit_attested(
+            &approver_with_other_pid,
+            &serde_json::to_string(&call.request).unwrap(),
+            &call.request,
+            103,
+        )
+        .unwrap();
+    let _ = (
+        approver_child.kill(),
+        approver_child.wait(),
+        runtime_child.kill(),
+        runtime_child.wait(),
+    );
+    assert!(
+        matches!(
+            reply.receipt.authorization,
+            crate::protocol::Authorization::Allowed { .. }
+        ),
+        "expected Allowed when only gen=0 has dead diagnostic_pid, got {:?}",
+        reply.receipt.authorization
+    );
+}
+
+#[test]
+fn ruling_c_unreadable_proc_mid_ancestry_walk_returns_attestation_unavailable() {
+    use crate::journal::{pid_in_execution_lineage_with, ProcStat};
+    let err = pid_in_execution_lineage_with(300, 100, |pid| match pid {
+        100 => Ok(ProcStat { ppid: 1, pgrp: 100 }),
+        300 => Ok(ProcStat {
+            ppid: 200,
+            pgrp: 300,
+        }),
+        200 => Err(ErrorCode::AttestationUnavailable),
+        other => panic!("unexpected pid {other}"),
+    })
+    .unwrap_err();
+    assert_eq!(err, ErrorCode::AttestationUnavailable);
 }
