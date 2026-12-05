@@ -908,12 +908,27 @@ fn validate_dto(body: &[u8], control: &Control, config: &PeerConfig) -> Result<(
             if resp.node != node
                 || resp.v != 2
                 || resp.replies.len() > crate::observe_export::MAX_REPLIES_PER_RESPONSE
-                || resp.replies.iter().any(|r| {
-                    r.text.len() > crate::observe_export::MAX_REPLY_TEXT_BYTES
-                        || !scope.allows(&r.replier_session_id)
-                })
+                || resp
+                    .replies
+                    .iter()
+                    .any(|r| r.text.len() > crate::observe_export::MAX_REPLY_TEXT_BYTES)
             {
                 return Err(Failure::Invalid);
+            }
+            if scope.has_targets()
+                && !resp
+                    .endpoints
+                    .as_ref()
+                    .is_some_and(|(from, to)| scope.allows(from) && scope.allows(to))
+            {
+                return Err(Failure::Denied);
+            }
+            if resp
+                .replies
+                .iter()
+                .any(|r| !scope.allows(&r.replier_session_id))
+            {
+                return Err(Failure::Denied);
             }
         }
     }

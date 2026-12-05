@@ -4173,3 +4173,88 @@ async fn header_only_list_answer_rechecks_deny_after_server_headers_arrive() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gate431_hub_relay_requires_observe_transcript_on_both_hub_and_leaf() {
+    let f = RelayFixture::new().await;
+    {
+        let db = f.leaf_state.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO messages(id,created_at,session_id,from_name,bytes,outcome) VALUES('relay-msg',?1,'receiver','sender',1,'queued')",
+            [xmsg::storage::now_epoch_secs()],
+        )
+        .unwrap();
+        xmsg::storage::insert_reply(
+            &db,
+            "relay-msg",
+            "sender",
+            "RELAY_REPLY_SECRET",
+            Some("stored"),
+            None,
+        )
+        .unwrap();
+    }
+
+    // 1. Leaf has observe_transcript: true, hub has observe_transcript: false -> hub refuses (403).
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]["observe_transcript"] = json!(true);
+    });
+    let uri = format!("{}?v=2&message_id=relay-msg", f.uri("reply"));
+    let (status_off, _) = f.request(&f.collector, "GET", &uri, vec![], &[]).await;
+    assert_eq!(
+        status_off, 403,
+        "hub must refuse relayed reply when hub's observe_transcript is false"
+    );
+
+    // 2. Hub enables observe_transcript: true -> 200 and returns the reply.
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]["observe_transcript"] = json!(true);
+    });
+    let _worker =
+        xmsg::observe_relay::test_hooks::start_worker(f.leaf_state.clone(), f.hub.node.clone());
+    let (status_on, body_on) = f.request(&f.collector, "GET", &uri, vec![], &[]).await;
+    assert_eq!(status_on, 200, "{}", String::from_utf8_lossy(&body_on));
+    let parsed: Value = serde_json::from_slice(&body_on).unwrap();
+    assert_eq!(parsed["replies"][0]["text"], "RELAY_REPLY_SECRET");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gate431_hub_relay_targets_checks_both_original_message_endpoints() {
+    let f = RelayFixture::new().await;
+    {
+        let db = f.leaf_state.db.lock().unwrap();
+        let labeled_from = format!("alice · sender@{}", f.leaf.node);
+        db.execute(
+            "INSERT INTO messages(id,created_at,session_id,from_name,bytes,outcome) VALUES('relay-tgt-msg',?1,'receiver',?2,1,'queued')",
+            rusqlite::params![xmsg::storage::now_epoch_secs(), labeled_from],
+        )
+        .unwrap();
+        xmsg::storage::insert_reply(
+            &db,
+            "relay-tgt-msg",
+            "sender",
+            "RELAY_TARGETS_SECRET",
+            Some("stored"),
+            None,
+        )
+        .unwrap();
+    }
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]["observe_transcript"] = json!(true);
+    });
+    // Hub narrows targets to ["sender"], hiding "receiver" (the original message's session_id).
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]["observe_transcript"] = json!(true);
+        c["peers"][&f.collector.node]["targets"] = json!(["sender"]);
+    });
+    let _worker =
+        xmsg::observe_relay::test_hooks::start_worker(f.leaf_state.clone(), f.hub.node.clone());
+    let uri = format!("{}?v=2&message_id=relay-tgt-msg", f.uri("reply"));
+    let (status, body) = f.request(&f.collector, "GET", &uri, vec![], &[]).await;
+    assert_eq!(
+        status, 403,
+        "hub validate_dto must refuse reply when original message endpoint is outside hub targets: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(!String::from_utf8_lossy(&body).contains("RELAY_TARGETS_SECRET"));
+}

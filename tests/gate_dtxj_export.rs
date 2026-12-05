@@ -1161,5 +1161,53 @@ async fn gate431_reply_response_total_bytes_vs_collector_cap() {
         encoded.len()
     );
     assert_eq!(body["has_more"], true);
-    assert!(body["replies"].as_array().unwrap().len() < 21);
+    let first_page = body["replies"].as_array().unwrap();
+    assert!(first_page.len() < 21);
+    let last_seq = first_page.last().unwrap()["seq"].as_i64().unwrap();
+    let (p2_status, p2_body) = fixture
+        .request(&format!(
+            "/fed/v2/observe/reply?v=2&message_id=message-bulk&after={last_seq}"
+        ))
+        .await;
+    assert_eq!(p2_status, 200);
+    let p2_replies = p2_body["replies"].as_array().unwrap();
+    assert!(!p2_replies.is_empty());
+    assert!(p2_replies
+        .iter()
+        .all(|r| r["seq"].as_i64().unwrap() > last_seq));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gate431_labeled_from_name_is_allowed_by_targets() {
+    let fixture = Fixture::new(&["observe"]).await;
+    let labeled_from = format!("alice · sender@{}", fixture.state.node_name);
+    {
+        let connection = fixture.state.db.lock().unwrap();
+        connection
+            .execute(
+                "INSERT INTO messages(id,created_at,session_id,from_name,bytes,outcome) VALUES('message-labeled',?1,'receiver',?2,1,'queued')",
+                rusqlite::params![xmsg::storage::now_epoch_secs(), labeled_from],
+            )
+            .unwrap();
+        xmsg::storage::insert_reply(
+            &connection,
+            "message-labeled",
+            "receiver",
+            "labeled-reply-ok",
+            Some("stored"),
+            None,
+        )
+        .unwrap();
+    }
+    fixture.configure(|c| {
+        c["observe_transcript"] = json!(true);
+        c["targets"] = json!(["sender", "receiver"]);
+    });
+    let (status, body) = fixture
+        .request("/fed/v2/observe/reply?v=2&message_id=message-labeled")
+        .await;
+    assert_eq!(status, 200);
+    let replies = body["replies"].as_array().unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["text"], "labeled-reply-ok");
 }
