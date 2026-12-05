@@ -62,7 +62,9 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
       CREATE TABLE IF NOT EXISTS execution_content(session_id TEXT NOT NULL,generation INTEGER NOT NULL,message_id TEXT NOT NULL,record TEXT NOT NULL,bytes INTEGER NOT NULL,PRIMARY KEY(session_id,generation,message_id));
       CREATE TABLE IF NOT EXISTS execution_events(session_id TEXT NOT NULL,generation INTEGER NOT NULL,cursor INTEGER NOT NULL,event TEXT NOT NULL,PRIMARY KEY(session_id,generation,cursor));
       CREATE TABLE IF NOT EXISTS pre_launch_failures(admission_id INTEGER PRIMARY KEY,code TEXT NOT NULL,observed_at INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS bus_addresses(session_id TEXT NOT NULL,generation INTEGER NOT NULL,address TEXT NOT NULL,PRIMARY KEY(session_id,generation));").map_err(storage)
+      CREATE TABLE IF NOT EXISTS bus_addresses(session_id TEXT NOT NULL,generation INTEGER NOT NULL,address TEXT NOT NULL,PRIMARY KEY(session_id,generation));
+      CREATE TABLE IF NOT EXISTS replacements(admission_id INTEGER PRIMARY KEY,session_id TEXT NOT NULL,from_generation INTEGER NOT NULL,reason TEXT NOT NULL,note TEXT,state TEXT NOT NULL,record TEXT,next_workspace TEXT,created_at INTEGER NOT NULL);
+      CREATE UNIQUE INDEX IF NOT EXISTS replacements_active ON replacements(session_id) WHERE state IN('admitted','stopped');").map_err(storage)
 }
 
 impl Journal {
@@ -76,8 +78,12 @@ impl Journal {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
-        let eligible:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM admissions a WHERE a.id=?1 AND a.verb='\"dispatch\"' AND NOT EXISTS(SELECT 1 FROM executions e WHERE e.admission_id=a.id))",[admission],|r|r.get(0)).map_err(storage)?;
-        if eligible {
+        let verb: Option<String> = tx.query_row(
+            "SELECT a.verb FROM admissions a WHERE a.id=?1 AND a.verb IN('\"dispatch\"','\"replace\"') AND NOT EXISTS(SELECT 1 FROM executions e WHERE e.admission_id=a.id)",
+            [admission],
+            |r| r.get(0),
+        ).optional().map_err(storage)?;
+        if let Some(_verb) = verb {
             let changed = tx
                 .execute(
                     "INSERT OR IGNORE INTO pre_launch_failures VALUES(?1,?2,?3)",
@@ -101,7 +107,7 @@ pub(crate) fn pre_launch_failure(
     db: &rusqlite::Connection,
     session: &str,
 ) -> Result<Option<crate::control::PreLaunchFailure>, ErrorCode> {
-    let row:Option<(i64,String)>=db.query_row("SELECT f.admission_id,f.code FROM pre_launch_failures f JOIN admissions a ON a.id=f.admission_id WHERE a.session_id=?1",[session],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(storage)?;
+    let row:Option<(i64,String)>=db.query_row("SELECT f.admission_id,f.code FROM pre_launch_failures f JOIN admissions a ON a.id=f.admission_id WHERE a.session_id=?1 ORDER BY f.admission_id DESC LIMIT 1",[session],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(storage)?;
     row.map(|(admission_id, code)| {
         Ok(crate::control::PreLaunchFailure::Failed {
             admission_id,
@@ -132,7 +138,7 @@ pub(crate) fn journal_reports(
         | Target::Turn { session_id, .. } => session_id,
         _ => return Err(ErrorCode::UnknownTarget),
     };
-    let (generation, turn, state): (i64, Option<String>, String) = db
+    let (current_generation, current_turn, current_state): (i64, Option<String>, String) = db
         .query_row(
             "SELECT generation,active_turn,state FROM sessions WHERE id=?1",
             [session],
@@ -141,7 +147,27 @@ pub(crate) fn journal_reports(
         .optional()
         .map_err(storage)?
         .ok_or(ErrorCode::UnknownTarget)?;
-    let generation = u64::try_from(generation).map_err(storage)?;
+    let current_generation = u64::try_from(current_generation).map_err(storage)?;
+    let generation = match target {
+        Target::Execution { generation, .. } | Target::Turn { generation, .. } => *generation,
+        Target::Session { .. } => current_generation,
+        _ => return Err(ErrorCode::UnknownTarget),
+    };
+    let is_historical = generation < current_generation;
+    let (turn, state) = if is_historical {
+        let hist_state: String = db
+            .query_row(
+                "SELECT state FROM executions WHERE session_id=?1 AND generation=?2",
+                params![session, integer(generation)?],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage)?
+            .unwrap_or_else(|| "stopped".to_owned());
+        (None, hist_state)
+    } else {
+        (current_turn, current_state)
+    };
     let (status, outcome, summary, remaining) = match state.as_str() {
         "admitted" | "reserved" | "spawn_intent" => (
             SessionState::Starting,
@@ -193,28 +219,111 @@ pub(crate) fn journal_reports(
         ),
     };
     let attention = attention(db, session, generation, &state, now)?;
-    let (address, running): (Option<String>, bool) = db
-        .query_row(
+    let (address, running): (Option<String>, bool) = if is_historical {
+        (None, false)
+    } else {
+        db.query_row(
             "SELECT (SELECT address FROM bus_addresses WHERE session_id=?1 AND generation=?2),EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND state='running')",
             params![session, integer(generation)?],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .map_err(storage)?;
-    let resolved: Option<String> = db
+        .map_err(storage)?
+    };
+    let replacement_status: Option<(i64, i64, String, String)> = db
         .query_row(
-            "SELECT resolved FROM admissions WHERE session_id=?1 AND verb='\"dispatch\"'",
+            "SELECT admission_id,from_generation,state,reason FROM replacements WHERE session_id=?1 ORDER BY admission_id DESC LIMIT 1",
             [session],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .map_err(storage)?;
-    let base = resolved
-        .map(|raw| {
-            serde_json::from_str::<ResolvedDispatch>(&raw)
-                .map(|r| r.workspace.base_revision)
-                .map_err(storage)
+    let status_replacement = replacement_status
+        .map(|(rep_admission_id, from_gen, st, rsn)| {
+            let from_generation = u64::try_from(from_gen).map_err(storage)?;
+            let state = if st == "recorded" {
+                let pre_launch_failed: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pre_launch_failures WHERE admission_id=?1)",
+                        [rep_admission_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(storage)?;
+                if pre_launch_failed {
+                    crate::protocol::ReplacementState::LaunchFailed
+                } else {
+                    let exec_state: Option<String> = db
+                        .query_row(
+                            "SELECT state FROM executions WHERE admission_id=?1",
+                            [rep_admission_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(storage)?;
+                    match exec_state.as_deref() {
+                        Some("unknown") => crate::protocol::ReplacementState::LaunchUnknown,
+                        Some(_) => crate::protocol::ReplacementState::Launched,
+                        None => crate::protocol::ReplacementState::Recorded,
+                    }
+                }
+            } else {
+                serde_json::from_str(&format!("\"{st}\"")).map_err(storage)?
+            };
+            Ok(crate::protocol::StatusReplacement {
+                from_generation,
+                to_generation: from_generation + 1,
+                state,
+                reason: serde_json::from_str(&rsn).map_err(storage)?,
+            })
         })
         .transpose()?;
+    let incoming_record: Option<crate::protocol::ReplacementRecord> = if generation > 1 {
+        let raw: Option<Option<String>> = db
+            .query_row(
+                "SELECT record FROM replacements WHERE session_id=?1 AND from_generation=?2 AND state='recorded' ORDER BY admission_id DESC LIMIT 1",
+                params![session, integer(generation - 1)?],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage)?;
+        raw.flatten()
+            .map(|r| serde_json::from_str(&r).map_err(storage))
+            .transpose()?
+    } else {
+        None
+    };
+    let outgoing_record: Option<crate::protocol::ReplacementRecord> = {
+        let raw: Option<Option<String>> = db
+            .query_row(
+                "SELECT record FROM replacements WHERE session_id=?1 AND from_generation=?2 AND state='recorded' ORDER BY admission_id DESC LIMIT 1",
+                params![session, integer(generation)?],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage)?;
+        raw.flatten()
+            .map(|r| serde_json::from_str(&r).map_err(storage))
+            .transpose()?
+    };
+    let base = if let Some(rec) = &incoming_record {
+        Some(rec.result_revision.clone())
+    } else {
+        let resolved: Option<String> = db
+            .query_row(
+                "SELECT resolved FROM admissions WHERE session_id=?1 AND verb='\"dispatch\"'",
+                [session],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage)?;
+        resolved
+            .map(|raw| {
+                serde_json::from_str::<ResolvedDispatch>(&raw)
+                    .map(|r| r.workspace.base_revision)
+                    .map_err(storage)
+            })
+            .transpose()?
+    };
+    let result_revision = outgoing_record.map(|r| r.result_revision);
     Ok((
         StatusReport {
             session_id: session.clone(),
@@ -226,6 +335,7 @@ pub(crate) fn journal_reports(
             attention,
             ready: running && address.is_some(),
             address,
+            replacement: status_replacement,
         },
         NormalizedResult {
             session_id: session.clone(),
@@ -236,9 +346,10 @@ pub(crate) fn journal_reports(
             evidence_refs: vec![format!("journal:session:{session}:generation:{generation}")],
             artifact_refs: vec![],
             base_revision: base,
-            result_revision: None,
+            result_revision,
             remaining_work: vec![remaining.into()],
             provenance: "journal".into(),
+            replacement: incoming_record,
         },
     ))
 }
@@ -335,8 +446,41 @@ fn dispatch(tx: &Transaction<'_>, id: i64) -> Result<DispatchRecord, ErrorCode> 
     if failed {
         return Err(ErrorCode::PreLaunchFailed);
     }
-    let row:Option<(String,String,String,String)>=tx.query_row("SELECT principal,payload,resolved,session_id FROM admissions WHERE id=?1 AND verb='\"dispatch\"'",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(storage)?;
-    let (principal, payload, resolved, session_id) = row.ok_or(ErrorCode::UnknownTarget)?;
+    let row: Option<(String, String, String, String, String)> = tx
+        .query_row(
+            "SELECT principal,verb,payload,resolved,session_id FROM admissions WHERE id=?1 AND verb IN('\"dispatch\"','\"replace\"')",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(storage)?;
+    let (principal, verb, payload, resolved, session_id) = row.ok_or(ErrorCode::UnknownTarget)?;
+    let resolved: ResolvedDispatch = if verb == "\"replace\"" {
+        let rec_raw: Option<String> = tx
+            .query_row(
+                "SELECT record FROM replacements WHERE admission_id=?1 AND state='recorded' AND record IS NOT NULL",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage)?;
+        let rec_raw = rec_raw.ok_or(ErrorCode::UnknownTarget)?;
+        let rec: crate::protocol::ReplacementRecord =
+            serde_json::from_str(&rec_raw).map_err(storage)?;
+        let orig_resolved: String = tx
+            .query_row(
+                "SELECT resolved FROM admissions WHERE session_id=?1 AND verb='\"dispatch\"'",
+                [&session_id],
+                |r| r.get(0),
+            )
+            .map_err(storage)?;
+        let mut resolved: ResolvedDispatch =
+            serde_json::from_str(&orig_resolved).map_err(storage)?;
+        resolved.workspace.base_revision = rec.result_revision;
+        resolved
+    } else {
+        serde_json::from_str(&resolved).map_err(storage)?
+    };
     let generation: i64 = tx
         .query_row(
             "SELECT generation FROM sessions WHERE id=?1",
@@ -348,7 +492,7 @@ fn dispatch(tx: &Transaction<'_>, id: i64) -> Result<DispatchRecord, ErrorCode> 
         admission_id: id,
         principal,
         request: serde_json::from_str(&payload).map_err(storage)?,
-        resolved: serde_json::from_str(&resolved).map_err(storage)?,
+        resolved,
         session_id,
         generation: u64::try_from(generation).map_err(storage)?,
     })
@@ -357,7 +501,10 @@ fn authorize(tx: &Transaction<'_>, record: &DispatchRecord, now: i64) -> Result<
     if record.request.deadline.is_some_and(|d| d <= now) {
         return Err(ErrorCode::DeadlineExpired);
     }
-    if !matches!(record.request.action, Action::Dispatch(_)) {
+    if !matches!(
+        record.request.action,
+        Action::Dispatch(_) | Action::Replace(_)
+    ) {
         return Err(ErrorCode::GrantDenied);
     }
     let cfg = journal::config(tx)?;
@@ -583,7 +730,19 @@ impl Journal {
                 nonce()?,
             )
         };
-        tx.execute("INSERT INTO executions(session_id,generation,admission_id,identity,service_id,state) VALUES(?1,?2,?3,?4,?5,'reserved') ON CONFLICT(session_id,generation) DO UPDATE SET identity=excluded.identity",params![identity.session_id,integer(identity.generation)?,id,serde_json::to_string(&identity).map_err(storage)?,hex::encode(service_id)]).map_err(storage)?;
+        let next_workspace: Option<String> = if matches!(row.request.action, Action::Replace(_)) {
+            tx.query_row(
+                "SELECT next_workspace FROM replacements WHERE admission_id=?1 AND state='recorded'",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage)?
+            .flatten()
+        } else {
+            None
+        };
+        tx.execute("INSERT INTO executions(session_id,generation,admission_id,identity,service_id,state,workspace) VALUES(?1,?2,?3,?4,?5,'reserved',?6) ON CONFLICT(session_id,generation) DO UPDATE SET identity=excluded.identity",params![identity.session_id,integer(identity.generation)?,id,serde_json::to_string(&identity).map_err(storage)?,hex::encode(service_id),next_workspace]).map_err(storage)?;
         tx.commit().map_err(storage)?;
         Ok(LaunchLease {
             admission_id: id,
@@ -865,14 +1024,34 @@ impl Journal {
         id: i64,
         now: i64,
     ) -> Result<ExecutionIdentity, ErrorCode> {
+        self.authorize_stop_verb(id, now, false)
+    }
+    pub(crate) fn authorize_stop_for_replace(
+        &mut self,
+        id: i64,
+        now: i64,
+    ) -> Result<ExecutionIdentity, ErrorCode> {
+        self.authorize_stop_verb(id, now, true)
+    }
+    fn authorize_stop_verb(
+        &mut self,
+        id: i64,
+        now: i64,
+        for_replace: bool,
+    ) -> Result<ExecutionIdentity, ErrorCode> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
+        let expected_verb = if for_replace {
+            "\"replace\""
+        } else {
+            "\"stop\""
+        };
         let row: Option<(String, String, String)> = tx
             .query_row(
-                "SELECT principal,payload,target FROM admissions WHERE id=?1 AND verb='\"stop\"'",
-                [id],
+                "SELECT principal,payload,target FROM admissions WHERE id=?1 AND verb=?2",
+                params![id, expected_verb],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
@@ -900,15 +1079,28 @@ impl Journal {
             .map_err(storage)?;
         let cfg = journal::config(&tx)?;
         journal::profile(&cfg, &profile_id.ok_or(ErrorCode::StaleGeneration)?)?;
-        if !journal::has_current_grant(&tx, &cfg, &principal, Verb::Stop, &target)? {
+        let verb = if for_replace {
+            Verb::Replace
+        } else {
+            Verb::Stop
+        };
+        if !journal::has_current_grant(&tx, &cfg, &principal, verb, &target)? {
             return Err(ErrorCode::GrantDenied);
         }
         let identity:String=tx.query_row("SELECT identity FROM executions WHERE session_id=?1 AND generation=?2 AND state IN('running','unknown','spawn_intent')",params![session_id,integer(*generation)?],|r|r.get(0)).optional().map_err(storage)?.ok_or(ErrorCode::UnknownTarget)?;
-        tx.execute(
-            "INSERT INTO execution_effects(admission_id,operation,identity) VALUES(?1,'stop',?2)",
-            params![id, identity],
-        )
-        .map_err(|_| ErrorCode::RequestConflict)?;
+        if !for_replace {
+            tx.execute(
+                "INSERT INTO execution_effects(admission_id,operation,identity) VALUES(?1,'stop',?2)",
+                params![id, identity],
+            )
+            .map_err(|_| ErrorCode::RequestConflict)?;
+        } else {
+            tx.execute(
+                "INSERT OR IGNORE INTO execution_effects(admission_id,operation,identity) VALUES(?1,'replace_stop',?2)",
+                params![id, identity],
+            )
+            .map_err(storage)?;
+        }
         tx.commit().map_err(storage)?;
         serde_json::from_str(&identity).map_err(storage)
     }

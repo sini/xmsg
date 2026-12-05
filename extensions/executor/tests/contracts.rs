@@ -588,6 +588,7 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
         },
         ready: true,
         address: Some("team_a@node".into()),
+        replacement: None,
     };
     let value = serde_json::to_value(status).unwrap();
     assert_eq!(value["ready"], true);
@@ -611,6 +612,7 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
         result_revision: None,
         remaining_work: vec!["not finished".into()],
         provenance: "fake-only fixture".into(),
+        replacement: None,
     };
     let mut wire = serde_json::to_value(result).unwrap();
     wire["outcome"] = json!("done");
@@ -869,4 +871,58 @@ fn prefer_live_send_receipt_can_observe_an_actual_injected_turn() {
         turn_id: "a".into(),
     };
     assert_eq!(receipt.validate(), Err(ContractError::Receipt));
+}
+
+#[test]
+fn r1_replace_decodes_and_validates_only_on_execution_target() {
+    let raw = json!({
+        "version": 1,
+        "request_id": "req-replace-1",
+        "verb": "replace",
+        "target": {"kind": "execution", "session_id": "session-7", "generation": 1},
+        "args": {"reason": "context_exhausted", "note": "context window spent"},
+        "deadline": null
+    });
+    let req: ControlRequest = serde_json::from_value(raw).unwrap();
+    assert_eq!(req.action.verb(), Verb::Replace);
+    assert!(req.validate().is_ok());
+
+    let operator_raw = json!({
+        "version": 1,
+        "request_id": "req-replace-2",
+        "verb": "replace",
+        "target": {"kind": "execution", "session_id": "session-7", "generation": 1},
+        "args": {"reason": "operator"},
+        "deadline": null
+    });
+    let operator_req: ControlRequest = serde_json::from_value(operator_raw).unwrap();
+    assert!(operator_req.validate().is_ok());
+
+    for bad_target in [
+        Target::Team {
+            team_id: "team-a".into(),
+        },
+        Target::Session {
+            session_id: "session-7".into(),
+        },
+        Target::Turn {
+            session_id: "session-7".into(),
+            generation: 1,
+            turn_id: "turn-1".into(),
+        },
+    ] {
+        let mut r = req.clone();
+        r.target = Some(bad_target);
+        assert_eq!(r.validate(), Err(ContractError::Target));
+    }
+
+    let mut zero_gen = req.clone();
+    zero_gen.target = Some(Target::Execution {
+        session_id: "session-7".into(),
+        generation: 0,
+    });
+    assert_eq!(
+        zero_gen.validate(),
+        Err(ContractError::Invalid("generation"))
+    );
 }

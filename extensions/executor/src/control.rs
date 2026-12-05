@@ -140,6 +140,7 @@ impl OwnerConfig {
                         | crate::protocol::Verb::Interrupt
                         | crate::protocol::Verb::Resume
                         | crate::protocol::Verb::Stop
+                        | crate::protocol::Verb::Replace
                         | crate::protocol::Verb::Status
                         | crate::protocol::Verb::Result
                 ) || d.lifecycle_verbs[..index].contains(verb)

@@ -334,6 +334,21 @@ pub(crate) fn serve_pass(
     dispatch_once(service, configuration, launched);
     let _ = crate::resume::process_one(service, configuration, &crate::runtime_process::unix_now);
     let _ = stop_once(service, configuration);
+    let _ = replace_once(service, configuration);
+    reap_ended(launched);
+}
+
+#[cfg(test)]
+pub(crate) fn serve_pass_with_fixture(
+    service: &ControlService,
+    configuration: &RuntimeConfig,
+    launched: &mut Vec<u32>,
+    fixture: Option<crate::supervisor::FixtureProgram>,
+) {
+    let _ = dispatch_once_inner(service, configuration, launched, fixture);
+    let _ = crate::resume::process_one(service, configuration, &crate::runtime_process::unix_now);
+    let _ = stop_once(service, configuration);
+    let _ = replace_once(service, configuration);
     reap_ended(launched);
 }
 
@@ -373,6 +388,326 @@ fn stop_once(
     result.map(|_| ())
 }
 
+fn mark_replacement_terminal(
+    service: &ControlService,
+    admission_id: i64,
+    state: &str,
+) -> Result<(), ErrorCode> {
+    let journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+    journal
+        .db
+        .execute(
+            "UPDATE replacements SET state=?1 WHERE admission_id=?2 AND state IN('admitted','stopped')",
+            rusqlite::params![state, admission_id],
+        )
+        .map_err(|_| ErrorCode::Storage)?;
+    Ok(())
+}
+
+/// Executes the oldest non-terminal Replace: fence (stop N + cancel parked approvals),
+/// record (verify worktree without HEAD-equals-base, capture result_revision/dirty, bump
+/// generation and copy delegations in one transaction). Launch runs via `dispatch_once_inner`.
+pub(crate) fn replace_once(
+    service: &ControlService,
+    configuration: &RuntimeConfig,
+) -> Result<(), crate::supervisor::SupervisorError> {
+    use rusqlite::{OptionalExtension, TransactionBehavior};
+    use sha2::Digest;
+
+    let selected: Option<(String, i64, i64, String, Option<String>)> = {
+        let journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+        journal
+            .db
+            .query_row(
+                "SELECT session_id,from_generation,admission_id,reason,note FROM replacements WHERE state IN('admitted','stopped') ORDER BY admission_id LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(|_| ErrorCode::Storage)?
+    };
+    let Some((session_id, from_gen_i64, admission_id, reason_raw, note)) = selected else {
+        return Ok(());
+    };
+    let from_gen = u64::try_from(from_gen_i64).map_err(|_| ErrorCode::Storage)?;
+    let now = crate::runtime_process::unix_now()?;
+
+    // 1. Fence
+    let already_over = {
+        let journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+        let exec_state: Option<String> = journal
+            .db
+            .query_row(
+                "SELECT state FROM executions WHERE session_id=?1 AND generation=?2",
+                rusqlite::params![session_id, from_gen_i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| ErrorCode::Storage)?;
+        let session_state: String = journal
+            .db
+            .query_row(
+                "SELECT state FROM sessions WHERE id=?1",
+                [&session_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| ErrorCode::Storage)?;
+        match exec_state.as_deref() {
+            Some("stopped" | "ended") => true,
+            None => matches!(session_state.as_str(), "ended" | "stopped" | "failed"),
+            _ => false,
+        }
+    };
+    if !already_over {
+        match crate::supervisor::stop_for_replace(
+            &configuration.paths.runtime_root,
+            service,
+            admission_id,
+            now,
+        ) {
+            Ok(obs) if obs.state == crate::execution::ExecutionState::Stopped => {}
+            Ok(_) => {
+                mark_replacement_terminal(service, admission_id, "stop_unknown")?;
+                return Ok(());
+            }
+            Err(err) if stop_definitively_refused(&err) => {
+                mark_replacement_terminal(service, admission_id, "stop_unknown")?;
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    {
+        let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+        let tx = journal
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ErrorCode::Storage)?;
+        crate::approval::disable_pending_for_execution(&tx, &session_id, from_gen)?;
+        tx.execute(
+            "UPDATE replacements SET state='stopped' WHERE admission_id=?1 AND state='admitted'",
+            [admission_id],
+        )
+        .map_err(|_| ErrorCode::Storage)?;
+        tx.commit().map_err(|_| ErrorCode::Storage)?;
+    }
+
+    // 2. Record
+    let (ws_raw, dispatch_payload, dispatch_resolved): (Option<String>, String, String) = {
+        let journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+        let ws_raw: Option<Option<String>> = journal
+            .db
+            .query_row(
+                "SELECT workspace FROM executions WHERE session_id=?1 AND generation=?2",
+                rusqlite::params![session_id, from_gen_i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| ErrorCode::Storage)?;
+        let (payload, resolved): (String, String) = journal
+            .db
+            .query_row(
+                "SELECT payload,resolved FROM admissions WHERE session_id=?1 AND verb='\"dispatch\"'",
+                [&session_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| ErrorCode::Storage)?;
+        (ws_raw.flatten(), payload, resolved)
+    };
+
+    let facts = (|| -> Result<crate::workspace::ReplacementWorkspaceFacts, ErrorCode> {
+        let ws_raw = ws_raw.ok_or(ErrorCode::InvalidConfiguration)?;
+        let identity: crate::workspace::OwnedWorkspaceIdentity =
+            serde_json::from_str(&ws_raw).map_err(|_| ErrorCode::InvalidConfiguration)?;
+        let resolved: crate::capability::ResolvedDispatch =
+            serde_json::from_str(&dispatch_resolved).map_err(|_| ErrorCode::Storage)?;
+        let workspace = configuration
+            .workspaces
+            .iter()
+            .find(|w| {
+                w.repo_id == resolved.workspace.repo_identity
+                    && w.destination_selector == resolved.workspace.destination_selector
+            })
+            .ok_or(ErrorCode::InvalidConfiguration)?;
+        let binding = crate::workspace::OwnerWorkspaceBinding::new(
+            &workspace.repo_id,
+            &workspace.repository,
+            &workspace.approved_root,
+            &resolved.workspace.base_revision,
+            &workspace.destination_selector,
+        )
+        .map_err(|_| ErrorCode::InvalidConfiguration)?;
+        // Note: if gen N was itself a replacement, its effective base_revision is stored on `identity`
+        // (we also check `resolved.workspace.base_revision` vs `incoming_record` below).
+        let _ = binding;
+        let record_base: Option<String> = if from_gen > 1 {
+            let journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+            let prev: Option<Option<String>> = journal
+                .db
+                .query_row(
+                    "SELECT record FROM replacements WHERE session_id=?1 AND from_generation=?2",
+                    rusqlite::params![
+                        session_id,
+                        i64::try_from(from_gen - 1).map_err(|_| ErrorCode::Storage)?
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|_| ErrorCode::Storage)?;
+            prev.flatten()
+                .map(|r| serde_json::from_str::<crate::protocol::ReplacementRecord>(&r))
+                .transpose()
+                .map_err(|_| ErrorCode::Storage)?
+                .map(|r| r.result_revision)
+        } else {
+            None
+        };
+        let base_rev = record_base.unwrap_or(resolved.workspace.base_revision);
+        let owner = crate::workspace::OwnerWorkspaceBinding::new(
+            &workspace.repo_id,
+            &workspace.repository,
+            &workspace.approved_root,
+            &base_rev,
+            &workspace.destination_selector,
+        )
+        .map_err(|_| ErrorCode::InvalidConfiguration)?;
+        crate::workspace::PreparedWorkspace::inspect_for_replacement(&owner, identity)
+            .map_err(|_| ErrorCode::InvalidConfiguration)
+    })();
+
+    let facts = match facts {
+        Ok(f) => f,
+        Err(_) => {
+            mark_replacement_terminal(service, admission_id, "record_failed")?;
+            return Ok(());
+        }
+    };
+
+    let dispatch_req: crate::protocol::ControlRequest =
+        serde_json::from_str(&dispatch_payload).map_err(|_| ErrorCode::Storage)?;
+    let crate::protocol::Action::Dispatch(dispatch_args) = dispatch_req.action else {
+        mark_replacement_terminal(service, admission_id, "record_failed")?;
+        return Ok(());
+    };
+    let brief = dispatch_args.brief;
+    let sha256 = hex::encode(sha2::Sha256::digest(brief.as_bytes()));
+    let reason: crate::protocol::ReplaceReason =
+        serde_json::from_str(&reason_raw).map_err(|_| ErrorCode::Storage)?;
+    let next_ws_json =
+        serde_json::to_string(&facts.next_identity).map_err(|_| ErrorCode::Storage)?;
+    let mut next_resolved =
+        serde_json::from_str::<crate::capability::ResolvedDispatch>(&dispatch_resolved)
+            .map_err(|_| ErrorCode::Storage)?;
+    next_resolved.workspace.base_revision = facts.result_revision.clone();
+    let next_resolved_json =
+        serde_json::to_string(&next_resolved).map_err(|_| ErrorCode::Storage)?;
+
+    let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+    let tx = journal
+        .db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| ErrorCode::Storage)?;
+    let cfg = crate::journal::config(&tx)?;
+    let to_gen = from_gen + 1;
+    let to_gen_i64 = i64::try_from(to_gen).map_err(|_| ErrorCode::Storage)?;
+    let (status_n, last_result) = crate::execution::journal_reports(
+        &tx,
+        &crate::protocol::Target::Execution {
+            session_id: session_id.clone(),
+            generation: from_gen,
+        },
+        now,
+    )?;
+    let record = crate::protocol::ReplacementRecord {
+        repo_identity: facts.repo_identity,
+        worktree: facts.worktree,
+        base_revision: facts.base_revision,
+        result_revision: facts.result_revision,
+        dirty: facts.dirty,
+        task: crate::protocol::ReplacementTask { brief, sha256 },
+        last_result: Box::new(last_result),
+        last_stop_reason: status_n.attention.stop_reason,
+        reason,
+        note,
+        from_generation: from_gen,
+        to_generation: to_gen,
+        recorded_at: now,
+    };
+    let record_json = serde_json::to_string(&record).map_err(|_| ErrorCode::Storage)?;
+    let bumped = tx
+        .execute(
+            "UPDATE sessions SET generation=?1,state='admitted',active_turn=NULL WHERE id=?2 AND generation=?3",
+            rusqlite::params![to_gen_i64, session_id, from_gen_i64],
+        )
+        .map_err(|_| ErrorCode::Storage)?;
+    if bumped != 1 {
+        return Err(ErrorCode::StaleGeneration.into());
+    }
+    let delegations: Vec<(String, String, String, String, i64, i64)> = {
+        let mut q = tx
+            .prepare("SELECT principal,verb,team_id,profile_id,policy_revision,dispatch_admission FROM session_delegations WHERE session_id=?1 AND generation=?2")
+            .map_err(|_| ErrorCode::Storage)?;
+        let rows = q
+            .query_map(rusqlite::params![session_id, from_gen_i64], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
+            .map_err(|_| ErrorCode::Storage)?;
+        rows.collect::<Result<_, _>>()
+            .map_err(|_| ErrorCode::Storage)?
+    };
+    for (principal, verb_json, team_id, profile_id, _policy_rev, dispatch_adm) in delegations {
+        let Ok(verb) = serde_json::from_str::<crate::protocol::Verb>(&verb_json) else {
+            continue;
+        };
+        let template_allows = cfg.defaults.iter().any(|d| {
+            d.team_id == team_id && d.profile_id == profile_id && d.lifecycle_verbs.contains(&verb)
+        });
+        let dispatch_valid = cfg.grants.iter().any(|g| {
+            g.principal == principal
+                && g.verb == crate::protocol::Verb::Dispatch
+                && g.target.matches(&crate::protocol::Target::Team {
+                    team_id: team_id.clone(),
+                })
+        });
+        let profile_valid = crate::journal::profile(&cfg, &profile_id).is_ok();
+        if template_allows && dispatch_valid && profile_valid {
+            tx.execute(
+                "INSERT INTO session_delegations(principal,session_id,generation,verb,team_id,profile_id,policy_revision,dispatch_admission) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                rusqlite::params![
+                    principal,
+                    session_id,
+                    to_gen_i64,
+                    verb_json,
+                    team_id,
+                    profile_id,
+                    i64::try_from(cfg.revision).map_err(|_| ErrorCode::Storage)?,
+                    dispatch_adm,
+                ],
+            )
+            .map_err(|_| ErrorCode::Storage)?;
+        }
+    }
+    tx.execute(
+        "UPDATE admissions SET resolved=?1 WHERE id=?2",
+        rusqlite::params![next_resolved_json, admission_id],
+    )
+    .map_err(|_| ErrorCode::Storage)?;
+    tx.execute(
+        "UPDATE replacements SET state='recorded',record=?1,next_workspace=?2 WHERE admission_id=?3 AND state='stopped'",
+        rusqlite::params![record_json, next_ws_json, admission_id],
+    )
+    .map_err(|_| ErrorCode::Storage)?;
+    tx.commit().map_err(|_| ErrorCode::Storage)?;
+    Ok(())
+}
+
 /// True only for refusals that a later pass would repeat: the target is gone or ended, the grant,
 /// profile or deadline no longer allow it, or its effect is already recorded. Storage, I/O and
 /// other transient failures leave the stop unrecorded so the next pass retries it.
@@ -404,16 +739,25 @@ pub(crate) fn dispatch_once_inner(
     #[cfg(test)] fixture: Option<crate::supervisor::FixtureProgram>,
 ) -> Result<Option<crate::execution::ExecutionObservation>, ErrorCode> {
     use rusqlite::OptionalExtension;
-    let selected: Result<Option<(i64, String)>, ErrorCode> = (|| {
+    let selected: Result<Option<(i64, String, Option<String>)>, ErrorCode> = (|| {
         let journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
-        journal.db.query_row("SELECT a.id,a.resolved FROM admissions a LEFT JOIN executions e ON e.admission_id=a.id WHERE a.verb='\"dispatch\"' AND e.admission_id IS NULL AND NOT EXISTS(SELECT 1 FROM pre_launch_failures f WHERE f.admission_id=a.id) ORDER BY a.id LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|ErrorCode::Storage)
+        journal.db.query_row(
+            "SELECT a.id,COALESCE(NULLIF(a.resolved,''),(SELECT d.resolved FROM admissions d WHERE d.session_id=a.session_id AND d.verb='\"dispatch\"')),r.record FROM admissions a LEFT JOIN executions e ON e.admission_id=a.id LEFT JOIN replacements r ON r.admission_id=a.id WHERE e.admission_id IS NULL AND NOT EXISTS(SELECT 1 FROM pre_launch_failures f WHERE f.admission_id=a.id) AND (a.verb='\"dispatch\"' OR (a.verb='\"replace\"' AND r.state='recorded' AND r.record IS NOT NULL)) ORDER BY a.id LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).optional().map_err(|_|ErrorCode::Storage)
     })();
-    let Some((id, raw)) = selected? else {
+    let Some((id, raw, record_raw)) = selected? else {
         return Ok(None);
     };
     let result = (|| {
-        let resolved = serde_json::from_str::<crate::capability::ResolvedDispatch>(&raw)
+        let mut resolved = serde_json::from_str::<crate::capability::ResolvedDispatch>(&raw)
             .map_err(|_| ErrorCode::Storage)?;
+        if let Some(rec_raw) = record_raw {
+            let rec = serde_json::from_str::<crate::protocol::ReplacementRecord>(&rec_raw)
+                .map_err(|_| ErrorCode::Storage)?;
+            resolved.workspace.base_revision = rec.result_revision;
+        }
         let workspace = configuration
             .workspaces
             .iter()

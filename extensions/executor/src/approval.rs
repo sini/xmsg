@@ -318,6 +318,25 @@ pub(crate) fn disable_pending(tx: &Transaction<'_>) -> Result<(), ErrorCode> {
     Ok(())
 }
 
+pub(crate) fn disable_pending_for_execution(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    generation: u64,
+) -> Result<(), ErrorCode> {
+    let generation = i64::try_from(generation).map_err(|_| ErrorCode::Storage)?;
+    tx.execute(
+        "UPDATE approvals SET consumed=1 WHERE session_id=?1 AND generation=?2 AND consumed=0",
+        params![session_id, generation],
+    )
+    .map_err(|_| ErrorCode::Storage)?;
+    tx.execute(
+        "UPDATE native_pending SET state='cancelled' WHERE session_id=?1 AND generation=?2 AND state IN('pending','decision_recorded')",
+        params![session_id, generation],
+    )
+    .map_err(|_| ErrorCode::Storage)?;
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum DecisionPhase {
     Human,

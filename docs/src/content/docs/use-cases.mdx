@@ -139,6 +139,19 @@ a child turn. See
 
 A tag never means authority or exclusivity. Holders are visible only within the asker's view. **pi, opencode, hermes and genie pod agents cannot list by tag in this release.**
 
+## Replace a teammate whose context is spent
+
+This workflow is planned and not yet released. When `status` reports
+`attention.state == "context_exhausted"` (or an operator
+wants a fresh generation on the same lane), issue `replace` against the
+current `Target::Execution { session_id, generation }` with
+`reason: "context_exhausted"` (or `"operator"`) and an optional `note` carrying
+handoff context. The executor fences the spent generation, records the
+worktree's `result_revision` and `dirty` state, bumps the session to the next
+generation, and launches the replacement in the same worktree with the
+replacement record rendered as its first prompt. Once `status` reports
+`ready: true`, continue messaging the lane at the new `address`.
+
 ## Let a hosted model talk to your local agents
 
 A hosted model, such as one running in ChatGPT, cannot reach the Unix sockets on your machine. The

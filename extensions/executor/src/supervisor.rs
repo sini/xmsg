@@ -1014,7 +1014,22 @@ impl SupervisorController {
                 |r| r.get(0),
             )
             .map_err(|_| ErrorCode::Storage)?;
+        let shared: bool = journal
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM executions WHERE json_extract(workspace,'$.destination')=json_extract(?1,'$.destination') AND NOT(session_id=?2 AND generation=?3))",
+                rusqlite::params![
+                    data,
+                    session,
+                    i64::try_from(generation).map_err(|_| ErrorCode::InvalidConfiguration)?
+                ],
+                |r| r.get(0),
+            )
+            .map_err(|_| ErrorCode::Storage)?;
         drop(journal);
+        if shared {
+            return Err(SupervisorError::Unknown);
+        }
         PreparedWorkspace::recover(
             &self.config.workspace,
             serde_json::from_str(&data).map_err(|_| SupervisorError::Protocol)?,
@@ -1210,11 +1225,24 @@ fn stop_owned_at(
     admission_id: i64,
     now: i64,
 ) -> Result<ExecutionObservation, SupervisorError> {
-    let identity = service
-        .journal
-        .lock()
-        .map_err(|_| ErrorCode::Storage)?
-        .authorize_stop(admission_id, now)?;
+    stop_owned_at_inner(root, service, admission_id, now, false)
+}
+
+fn stop_owned_at_inner(
+    root: &Path,
+    service: &ControlService,
+    admission_id: i64,
+    now: i64,
+    for_replace: bool,
+) -> Result<ExecutionObservation, SupervisorError> {
+    let identity = {
+        let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+        if for_replace {
+            journal.authorize_stop_for_replace(admission_id, now)?
+        } else {
+            journal.authorize_stop(admission_id, now)?
+        }
+    };
     let socket = root
         .join(component(&identity.session_id, identity.generation))
         .join("supervisor.sock");
@@ -1254,7 +1282,26 @@ pub(crate) fn stop_admitted(
     admission_id: i64,
     now: i64,
 ) -> Result<ExecutionObservation, SupervisorError> {
-    let observation = stop_owned_at(root, service, admission_id, now)?;
+    stop_admitted_inner(root, service, admission_id, now, false)
+}
+
+pub(crate) fn stop_for_replace(
+    root: &Path,
+    service: &ControlService,
+    admission_id: i64,
+    now: i64,
+) -> Result<ExecutionObservation, SupervisorError> {
+    stop_admitted_inner(root, service, admission_id, now, true)
+}
+
+fn stop_admitted_inner(
+    root: &Path,
+    service: &ControlService,
+    admission_id: i64,
+    now: i64,
+    for_replace: bool,
+) -> Result<ExecutionObservation, SupervisorError> {
+    let observation = stop_owned_at_inner(root, service, admission_id, now, for_replace)?;
     let Some(pid) = observation.diagnostic_pid else {
         return Ok(observation);
     };
