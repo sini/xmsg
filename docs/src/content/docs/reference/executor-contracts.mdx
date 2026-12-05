@@ -609,6 +609,34 @@ carries the `replacement` record (`repo_identity`, `worktree`, `base_revision`,
 `result_revision`, `dirty`, `task`, `last_result`, `last_stop_reason`, `reason`,
 `note`, `from_generation`, `to_generation`, `recorded_at`).
 
+### Live events read
+
+The `events` verb is planned. It is a read-only page of one generation's
+journaled ACP events, for the owner's Mission Control live view. Its target is
+`{"kind":"execution","session_id":…,"generation":…}` and its arguments are
+`{"after":<cursor>,"max_events":1..32,"max_text_bytes":1..65536}`.
+
+- It writes nothing: no `requests`, `admissions` or `audit` row, and no replay.
+- It needs the caller's current `status` grant on that generation; otherwise it
+  is refused with `grant_denied`.
+- A generation that is no longer the session's current one is refused with
+  `stale_generation`.
+- The reply's `events` object holds `session_id`, `generation`, `rows`,
+  `next_after` and `more`. Rows come in cursor order, each at most 1024 bytes of
+  text, and a page stays within `max_text_bytes`.
+
+Each row is `{"cursor","kind","text"}`, with `kind` one of `message`, `user`,
+`tool`, `permission`, `turn`, `status` or `unsupported`. Only these become
+text: agent and user message text, a tool call's ACP `kind` and `status` (each
+from ACP's fixed list, otherwise `tool` and nothing), and fixed labels for
+permission requests, turn ends, steering outcomes and session events. A tool
+call's `title` is never read: harnesses put raw arguments there (a shell
+command, a fetched URL), and truncating it does not remove a credential.
+Reasoning, tool arguments and results, permission options and every other
+harness field are never read into a row either. An event the executor does not
+know becomes `unsupported update`, with the update's kind only when it is a
+short lowercase token.
+
 ## Managed content tools
 
 <Status id="teams.supervisor" />

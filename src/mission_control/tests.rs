@@ -601,6 +601,15 @@ pub(super) async fn viewer_fixture(
     directory: &TempDir,
     entry: ViewerEntry,
 ) -> (Arc<Issuer>, String) {
+    viewer_fixture_with_live(oidc, directory, entry, None).await
+}
+
+pub(super) async fn viewer_fixture_with_live(
+    oidc: &Fixture,
+    directory: &TempDir,
+    entry: ViewerEntry,
+    live: Option<live_view::LiveViewConfig>,
+) -> (Arc<Issuer>, String) {
     let mut settings = config(&oidc.issuer());
     settings.executor = Some(executor_wire::ExecutorConfig {
         lifecycle_socket: directory.path().join("executor.sock"),
@@ -609,6 +618,7 @@ pub(super) async fn viewer_fixture(
         commands: Vec::new(),
         poll_ms: 5_000,
     });
+    settings.live_view = live;
     settings.allowlist = Some(vec!["owner@example.org".into()]);
     let expires_at = now_epoch_secs() + 300;
     match entry {
@@ -1769,4 +1779,14 @@ async fn g3_g6_signed_group_grants_keep_conflict_names_in_owner_audit() {
     let headers = request_cookie(&owner, SESSION_COOKIE);
     let (_, owner) = issuer.browser(&headers).await.unwrap();
     assert_eq!(owner.grants, authority::Grants::Owner);
+}
+
+pub(crate) async fn live_view_transport_fixture(
+    oidc: &Fixture,
+    directory: &TempDir,
+    live: Option<live_view::LiveViewConfig>,
+) -> Arc<Issuer> {
+    let mut settings = config(&oidc.issuer());
+    settings.live_view = live;
+    issuer_with_config(oidc, directory, false, settings).await
 }

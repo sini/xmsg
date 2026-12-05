@@ -123,6 +123,56 @@ See [grant configuration](/operations/fleet-observer/#mission-control-grants).
 | Machine and delegated approval grants | <Status id="mission-control.grant-automation-approvals" /> |
 | Per-principal executor attribution | <Status id="mission-control.grant-executor-attribution" /> |
 
+## Planned live view of an executor session
+
+The live view is planned and off by default. It shows the owner what an executor
+teammate is doing while it runs, for any harness the executor drives over ACP. It
+reads the executor's own journal of the session's ACP events. It never attaches
+to a terminal, opens a PTY or sends input, so the locator's read-only rule is
+unchanged.
+
+- **Owner only.** The `live_view` capability is offered only to the owner's own
+  browser and native sessions, and only on a node whose collector enables it.
+  Machine tokens (a `fleet` scope included), delegated grants and viewers never
+  receive it, and no machine or delegated grant can carry the `live_view` scope.
+- **Opt-in.** The web client asks for the capability only while a live view is
+  open. Open one with the address `#live/<node>/<session_id>/<generation>`; the
+  rows appear in that node's detail panel.
+- **User-visible rows only.** The executor reduces each event to a bounded row
+  before it leaves the journal: agent and user message text, a tool call's ACP
+  kind and status (for example `execute · completed`), permission requests
+  (decided in the Requests view, never here), turn ends and steering outcomes.
+  Reasoning is shown as a neutral "reasoning (not shown)" row.
+- **No tool titles.** A tool call's title is never shown or sent. Harnesses put
+  raw arguments in it, such as a shell command or a fetched URL, and a
+  credential can sit in its first few characters, so a shortened title is not
+  safe either. Tool arguments and results, permission options and other harness
+  fields are never sent. An update the executor does not know is one neutral
+  "unsupported update" row.
+- **Nothing stored.** The collector forwards rows to the open view and keeps
+  none of them. Revoking the owner's session closes the view.
+- **One generation.** A view follows one generation. When the session starts a
+  new generation the view ends with a reset gap and shows no row of the new one.
+
+To enable it, add a `live_view` object to the collector's `mission_control`
+configuration:
+
+```json
+"live_view": {
+  "lifecycle_socket": "/run/user/1000/xmsg-executor/lifecycle.sock",
+  "node": "cortex",
+  "poll_ms": 1000
+}
+```
+
+`node` is the collector's own node, where the executor runs. The collector polls
+the executor's [`events` read](/reference/executor-contracts/#live-events-read)
+for open views only, every `poll_ms` (250 to 60000).
+
+Harness support is listed only as verified end to end. None is listed yet: the
+read and the view are tested against fixtures shaped like `claude-agent-acp`,
+`codex-acp` and agy updates, not against a live harness session.
+
 ## Tool-by-tool comparison
 
 ### RimZ

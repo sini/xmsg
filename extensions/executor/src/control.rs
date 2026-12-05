@@ -224,6 +224,8 @@ pub struct ControlReply {
     pub turn_budget_refusal: Option<TurnBudgetRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list: Option<crate::protocol::ListReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<crate::protocol::EventsPage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

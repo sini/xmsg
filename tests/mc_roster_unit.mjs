@@ -26,6 +26,10 @@ test("WR-2 static banned-sink check on web/mc-roster/src", () => {
     /\beval\s*\(/,
     /\bnew\s+Function\b/,
     /javascript:/i,
+    /\bcreateContextualFragment\b/,
+    /\bsetHTMLUnsafe\b/,
+    /\bparseHTMLUnsafe\b/,
+    /\bDOMParser\b/,
     /\bsetAttribute\s*\(\s*["'](?:href|src)["']\s*,\s*(?=\S)(?!["'])/,
     /\.(?:href|src)\s*=\s*(?=\S)(?!["'])/,
   ];
@@ -788,4 +792,53 @@ test("X1 executor subscriptions fit the cap and follow visible expansions", asyn
   assert.equal(executorTargets(store, expanded, hosts, false, 5).length, 2);
   store.executorRejections.set("agent.host1", "not_found_or_denied");
   assert.ok(!executorTargets(store, expanded, hosts, true, 16).includes("agent.host1"));
+});
+
+test("NV-2/NV-6 live_rows decodes strictly and a reset gap ends the live view", () => {
+  const rows = [
+    { cursor: 1, kind: "message", text: "hi" },
+    { cursor: 2, kind: "unsupported", text: "unsupported update (plan)" },
+  ];
+  const ok = decodeServerMessage(
+    JSON.stringify({ v: 1, type: "live_rows", sub: "live", generation: 1, cursor: 2, available: "ok", rows }),
+  );
+  assert.deepEqual(ok.rows, rows);
+  for (const bad of [
+    { v: 1, type: "live_rows", sub: "live", generation: 1, cursor: 1, available: "ok", rows: [{ cursor: 1, kind: "html", text: "x" }] },
+    { v: 1, type: "live_rows", sub: "live", generation: 1, cursor: 1, available: "ok", rows: [{ cursor: 1, kind: "message", text: "x", raw: {} }] },
+    { v: 1, type: "live_rows", sub: "live", generation: 1, cursor: 1, available: "<b>", rows: [] },
+    { v: 1, type: "live_rows", sub: "live", generation: 0, cursor: 1, available: "ok", rows: [] },
+  ]) {
+    assert.throws(() => decodeServerMessage(JSON.stringify(bad)), DecodeError);
+  }
+  const store = new RosterStore();
+  store.live = { sub: "live", node: "n", sessionId: "s", generation: 1, subscribeId: 5, rows: [], available: null, ended: null };
+  store.applyMessage(ok, 0, 0);
+  store.applyMessage(ok, 0, 0);
+  assert.deepEqual(store.live.rows.map((r) => r.cursor), [1, 2], "a repeated page must not duplicate rows");
+  const gap = decodeServerMessage(
+    JSON.stringify({ v: 1, type: "gap", sub: "live", reason: "generation_changed", unknown_loss: false, reset: true }),
+  );
+  store.applyMessage(gap, 0, 0);
+  assert.equal(store.live.ended, "generation_changed");
+  store.applyMessage(
+    decodeServerMessage(JSON.stringify({ v: 1, type: "live_rows", sub: "live", generation: 2, cursor: 3, available: "ok", rows: [{ cursor: 3, kind: "message", text: "new generation" }] })),
+    0,
+    0,
+  );
+  assert.equal(store.live.rows.length, 2, "rows after the fence must not render");
+});
+
+test("NV-6 C2: a frame from an earlier live view never lands in the current one", () => {
+  const store = new RosterStore();
+  store.live = { sub: "live-9", node: "n", sessionId: "session-b", generation: 2, subscribeId: 9, rows: [], available: null, ended: null };
+  const frame = (sub, generation, text) =>
+    decodeServerMessage(
+      JSON.stringify({ v: 1, type: "live_rows", sub, generation, cursor: 5, available: "ok", rows: [{ cursor: 5, kind: "message", text }] }),
+    );
+  store.applyMessage(frame("live-3", 2, "EARLIER-VIEW-SUB"), 0, 0);
+  store.applyMessage(frame("live-9", 1, "EARLIER-GENERATION"), 0, 0);
+  assert.equal(store.live.rows.length, 0, "a stale frame was shown");
+  store.applyMessage(frame("live-9", 2, "CURRENT"), 0, 0);
+  assert.deepEqual(store.live.rows.map((r) => r.text), ["CURRENT"]);
 });

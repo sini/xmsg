@@ -303,3 +303,27 @@ h1, h2, h3, h4, th {
   .mc-tree-shell, .mc-tree-shell-detail { grid-template-columns: minmax(0, 1fr); }
   .mc-tree-detail { grid-column: auto; }
 }
+
+.mc-live-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 24rem;
+  overflow-y: auto;
+}
+
+.mc-live-row {
+  display: flex;
+  gap: 0.5rem;
+  align-items: baseline;
+  padding: 0.15rem 0;
+}
+
+.mc-live-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.mc-live-status .mc-live-text, .mc-live-unsupported .mc-live-text {
+  color: var(--sl-color-gray-3);
+}
