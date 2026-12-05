@@ -223,6 +223,7 @@
   "lifecycle::tests::human_confirmation_id_is_bound_before_native_consumption",
   "lifecycle::tests::human_credential_without_exact_per_request_confirmation_has_no_decision_effect",
   "lifecycle::tests::human_pending_query_is_authenticated_current_and_does_not_confirm_intent",
+  "lifecycle::tests::kill_a_orphaned_setsid_descendant_refused_via_matched_pid",
   "lifecycle::tests::lc10_command_replies_match_real_wire_vectors",
   "lifecycle::tests::lc10_list_reply_matches_vector_and_rejects_extra_field",
   "lifecycle::tests::lc10_list_reply_with_a_startup_failure_matches_its_vector",
