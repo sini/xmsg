@@ -16,6 +16,41 @@ fn config(issuer: &str) -> Config {
     .unwrap()
 }
 
+#[test]
+fn runtime_allowlist_uses_private_owned_file_only() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("allowlist.json");
+    std::fs::write(&path, b"runtime@example.org\n\n second@example.org \n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut settings = config("https://issuer.example");
+    settings.allowlist_file = Some(PathBuf::from("allowlist.json"));
+    settings.resolve_files(directory.path());
+    assert!(settings.authority_config(vec![]).is_err(), "both forms");
+    settings.allowlist = None;
+    assert_eq!(
+        settings.authority_config(vec![]).unwrap().allowlist,
+        ["runtime@example.org", "second@example.org"]
+    );
+
+    let link = directory.path().join("link.json");
+    symlink(&path, &link).unwrap();
+    settings.allowlist_file = Some(link);
+    assert!(settings.authority_config(vec![]).is_err(), "symlink");
+
+    settings.allowlist_file = Some(path.clone());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(settings.authority_config(vec![]).is_err(), "loose mode");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&path, [0xff]).unwrap();
+    assert!(settings.authority_config(vec![]).is_err(), "invalid UTF-8");
+
+    settings.allowlist_file = None;
+    assert!(settings.authority_config(vec![]).is_err(), "no allowlist");
+}
+
 fn token_key() -> LessSafeKey {
     LessSafeKey::new(UnboundKey::new(&aead::AES_256_GCM, &[3; 32]).unwrap())
 }
@@ -52,7 +87,9 @@ async fn prepared_fixture(
     std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let authority = Authority::open(
         directory.path(),
-        config.authority_config(vec!["fixture.node".to_owned()]),
+        config
+            .authority_config(vec!["fixture.node".to_owned()])
+            .unwrap(),
     )
     .unwrap();
     (

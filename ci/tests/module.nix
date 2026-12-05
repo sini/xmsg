@@ -1314,6 +1314,7 @@ in
             lookup_client = "observer-lookup";
             lookup_secret_file = "/run/xmsg-observer/lookup-secret";
           };
+          mission_control.allowlist_file = "/run/secrets/mission-control-allowlist";
           web_tls = {
             cert = "/run/xmsg-observer/server.pem";
             key = "/run/xmsg-observer/server.key";
@@ -1330,6 +1331,11 @@ in
             enable = true;
             config = ocCfg;
             stateDir = "/var/lib/xmsg/collector";
+            listen = "[::1]:9942";
+            extraArgs = [
+              "--help"
+              "literal $VALUE %t"
+            ];
           };
         };
         linuxConfigFile = nixpkgs.legacyPackages.x86_64-linux.writeText "xmsg-observe-collector.json" (
@@ -1339,6 +1345,11 @@ in
           programs.xmsg.observeCollector = {
             enable = true;
             config = ocCfg;
+            listen = "[::1]:9942";
+            extraArgs = [
+              "--help"
+              "literal $VALUE %t"
+            ];
           };
         };
         darwinExe = lib.getExe xmsg.packages.aarch64-darwin.default;
@@ -1432,7 +1443,7 @@ in
           };
           linux = {
             exec = [
-              "${exe} observe-collector --config ${linuxConfigFile} --state-dir /var/lib/xmsg/collector"
+              "${exe} observe-collector --config ${linuxConfigFile} --state-dir /var/lib/xmsg/collector \"--listen\" \"[::1]:9942\" \"--help\" \"literal $$VALUE %%t\""
             ];
             triggers = [
               "${xmsg.packages.x86_64-linux.default}"
@@ -1457,6 +1468,10 @@ in
               "${darwinConfigFile}"
               "--state-dir"
               "/Users/alice/.local/state/xmsg/observe-collector"
+              "--listen"
+              "[::1]:9942"
+              "--help"
+              "literal $VALUE %t"
             ];
             nullArgs = [
               darwinExe
@@ -1476,6 +1491,38 @@ in
             warnings = [ ];
             failed = [ ];
           };
+        };
+      };
+
+    test-observe-collector-allowlist-path =
+      let
+        check =
+          mission_control:
+          failedAssertions (
+            hmEval "x86_64-linux" {
+              programs.xmsg.observeCollector = {
+                enable = true;
+                config = { inherit mission_control; };
+              };
+            }
+          );
+        invalidPath = "programs.xmsg.observeCollector.config.mission_control.allowlist_file: must be an absolute runtime file path outside the Nix store.";
+      in
+      {
+        expr = {
+          store = check { allowlist_file = builtins.toFile "fixture-allowlist" "example"; };
+          relative = check { allowlist_file = "relative"; };
+          both = check {
+            allowlist_file = "/run/secrets/mission-control-allowlist";
+            allowlist = [ ];
+          };
+        };
+        expected = {
+          store = [ invalidPath ];
+          relative = [ invalidPath ];
+          both = [
+            "programs.xmsg.observeCollector.config.mission_control: set either allowlist_file or allowlist."
+          ];
         };
       };
     test-observe-collector-no-secrets = {

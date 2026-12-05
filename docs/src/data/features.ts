@@ -135,6 +135,15 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		evidence: [{ path: 'src/mission_control.rs', anchor: 'pub struct Config' }],
 		plannedSince: '2026-11-21',
 	},
+	'mission-control.runtime-allowlist': {
+		id: 'mission-control.runtime-allowlist',
+		title: 'Collector listener and runtime Mission Control allowlist',
+		owner: 'sini',
+		evidence: [
+			{ path: 'src/mission_control.rs', anchor: 'pub allowlist_file: Option<PathBuf>' },
+			{ path: 'nix/modules/home-manager.nix', anchor: '++ oc.extraArgs' },
+		],
+	},
 	'mission-control.http': {
 		id: 'mission-control.http',
 		title: 'Mission Control snapshot and stream transports',

@@ -94,7 +94,8 @@ pub struct Config {
     pub provider_auth_params: BTreeMap<String, String>,
     #[serde(default = "web::default_signing_algorithms")]
     pub signing_algorithms: Vec<openidconnect::core::CoreJwsSigningAlgorithm>,
-    pub allowlist: Vec<String>,
+    pub allowlist: Option<Vec<String>>,
+    pub allowlist_file: Option<PathBuf>,
     pub native_client_id: String,
     pub upstream_token_key_file: Option<PathBuf>,
     #[serde(default = "day")]
@@ -271,6 +272,7 @@ impl Config {
         for file in [
             &mut self.client_secret_file,
             &mut self.upstream_token_key_file,
+            &mut self.allowlist_file,
         ]
         .into_iter()
         .flatten()
@@ -281,9 +283,14 @@ impl Config {
         }
     }
 
-    pub(crate) fn authority_config(&self, nodes: Vec<String>) -> AuthorityConfig {
-        AuthorityConfig {
-            allowlist: self.allowlist.clone(),
+    pub(crate) fn authority_config(&self, nodes: Vec<String>) -> Result<AuthorityConfig, Error> {
+        let allowlist = match (&self.allowlist, &self.allowlist_file) {
+            (Some(inline), None) => inline.clone(),
+            (None, Some(file)) => allowlist_file(file)?,
+            _ => return Err(Error::Configuration),
+        };
+        Ok(AuthorityConfig {
+            allowlist,
             nodes,
             session_idle_secs: self.session_idle_secs,
             session_absolute_secs: self.session_absolute_secs,
@@ -294,7 +301,7 @@ impl Config {
             delegated_grant_max_secs: self.delegated_grant_max_secs,
             revocation_slo_ms: self.revocation_slo_ms,
             authority_watchdog_ms: self.authority_watchdog_ms,
-        }
+        })
     }
 
     fn oidc(&self) -> web::Config {
@@ -413,7 +420,7 @@ fn opaque() -> Result<String, Error> {
     Ok(hex::encode(random::<32>()?))
 }
 
-fn key_file(file: &Path) -> Result<LessSafeKey, Error> {
+fn private_config_file(file: &Path) -> Result<std::fs::File, Error> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let input = std::fs::OpenOptions::new()
         .read(true)
@@ -422,13 +429,35 @@ fn key_file(file: &Path) -> Result<LessSafeKey, Error> {
         .map_err(|_| Error::Configuration)?;
     let metadata = input.metadata().map_err(|_| Error::Configuration)?;
     if !metadata.is_file()
-        || metadata.mode() & 0o777 != 0o600
+        || metadata.mode() & 0o7777 != 0o600
         || metadata.uid() != crate::agent::current_uid()
     {
         return Err(Error::Configuration);
     }
+    Ok(input)
+}
+
+fn allowlist_file(file: &Path) -> Result<Vec<String>, Error> {
+    const MAX_BYTES: u64 = 1024 * 1024;
+    let mut text = String::new();
+    private_config_file(file)?
+        .take(MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| Error::Configuration)?;
+    if text.len() as u64 > MAX_BYTES {
+        return Err(Error::Configuration);
+    }
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+fn key_file(file: &Path) -> Result<LessSafeKey, Error> {
     let mut bytes = Vec::new();
-    input
+    private_config_file(file)?
         .take(33)
         .read_to_end(&mut bytes)
         .map_err(|_| Error::Configuration)?;

@@ -20,6 +20,16 @@ leaves—which is `xmsg`'s core responsibility.
 Conversely, `xmsg` is not a terminal multiplexer, PTY pool, or SSH session manager, and each of
 these tools is stronger than `xmsg` in its own domain.
 
+## Configure who can sign in
+
+<Status id="mission-control.runtime-allowlist" />
+
+Set `mission_control.allowlist_file` to an owner-only runtime file with one
+verified email address per line. In Home Manager, this keeps the addresses out
+of the generated store configuration. The collector reads the file at
+startup. See the [Mission Control issuer setup](/operations/fleet-observer/#mission-control-issuer)
+for file permissions and collector service options.
+
 ## Planned Mission Control command protocol
 
 The command protocol is planned. The production collector keeps the command

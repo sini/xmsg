@@ -72,8 +72,11 @@ impl Harness {
         )
         .await
         .unwrap();
-        let state =
-            Authority::open(directory.path(), config.authority_config(vec![NODE.into()])).unwrap();
+        let state = Authority::open(
+            directory.path(),
+            config.authority_config(vec![NODE.into()]).unwrap(),
+        )
+        .unwrap();
         let authority = Arc::new(ExactCommandAuthorityFixture::default());
         let double = Arc::new(CommandDouble::default());
         let issuer = Issuer::start_with_command_double_for_test(

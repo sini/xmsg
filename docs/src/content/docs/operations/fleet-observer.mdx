@@ -308,12 +308,18 @@ mode-0600 database. Unsafe existing paths are refused rather than repaired.
 
 With Home Manager, `programs.xmsg.observeCollector` runs `xmsg observe-collector` as a user
 service (systemd on Linux, launchd on macOS), rendering `config` to JSON (`--config`) and
-passing `stateDir` (`--state-dir`, defaulting to `${config.xdg.stateHome}/xmsg/observe-collector`):
+passing `stateDir` (`--state-dir`, defaulting to `${config.xdg.stateHome}/xmsg/observe-collector`).
+
+<Status id="mission-control.runtime-allowlist" />
+
+Set `listen` to pass `--listen`. When omitted, the collector listens on `127.0.0.1:9428`.
+`extraArgs` appends individual arguments to the command line on either platform.
 
 ```nix
 programs.xmsg.observeCollector = {
   enable = true;
   stateDir = "/var/lib/xmsg/observe-collector";
+  listen = "127.0.0.1:9428";
   config = {
     # Same JSON schema as collector.json above
   };
@@ -376,6 +382,14 @@ origin, paths, and allowlisted email for your installation.
   }
 }
 ```
+
+When Home Manager renders the collector config, use
+`config.mission_control.allowlist_file = "/run/secrets/mission-control-allowlist";`
+to keep the email addresses out of the Nix store. Supply a UTF-8 file with one
+email address per line. The collector trims surrounding whitespace and skips
+blank lines. It reads the file at startup. The file must be a regular file
+owned by the collector's service user with mode `0600`. Home Manager requires
+an absolute runtime path. Set exactly one of `allowlist_file` and `allowlist`.
 
 Discovery is pinned to `issuer`. Entries in `accepted_iss` are exact
 aliases accepted in ID tokens from that issuer. The browser exchanges the

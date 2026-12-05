@@ -1061,7 +1061,9 @@ pub async fn run(args: Args) -> Result<(), Error> {
                 .into_iter()
                 .map(|source| source.node)
                 .collect();
-            Ok(issuer.authority_config(nodes))
+            issuer
+                .authority_config(nodes)
+                .map_err(|_| crate::mission_control::admin::AdminError::Configuration)
         })
         .await
         .map_err(Error::Admin);
@@ -1102,7 +1104,9 @@ pub async fn run(args: Args) -> Result<(), Error> {
             .iter()
             .map(|source| source.node.clone())
             .collect();
-        let authority_config = settings.authority_config(nodes);
+        let authority_config = settings
+            .authority_config(nodes)
+            .map_err(|_| Error::Configuration)?;
         let prepared = Issuer::prepare(settings)
             .await
             .map_err(|_| Error::Configuration)?;

@@ -131,13 +131,13 @@
   ],
   "platforms": {
     "linux": {
-      "passed": 2067,
+      "passed": 2068,
       "failed": 0,
       "ignored": 13,
       "summaries": 127
     },
     "darwin": {
-      "passed": 2078,
+      "passed": 2079,
       "failed": 0,
       "ignored": 13,
       "summaries": 127

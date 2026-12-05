@@ -58,8 +58,13 @@ async fn open(
         Provider::discover_with_client(config.oidc(), &config.public_origin, false, client)
             .await
             .unwrap();
-    let authority =
-        Authority::open(root, config.authority_config(vec!["fixture.node".into()])).unwrap();
+    let authority = Authority::open(
+        root,
+        config
+            .authority_config(vec!["fixture.node".into()])
+            .unwrap(),
+    )
+    .unwrap();
     let fixture = Arc::new(ExactCommandAuthorityFixture::default());
     let double = Arc::new(CommandDouble::default());
     let issuer = Issuer::start_with_command_double_for_test(

@@ -456,6 +456,12 @@ let
     "--state-dir"
     oc.stateDir
   ];
+  collectorExtraArgs =
+    lib.optionals (oc.listen != null) [
+      "--listen"
+      oc.listen
+    ]
+    ++ oc.extraArgs;
 
   serveArgs =
     lib.optionals (srv.httpSocket != null) [
@@ -779,6 +785,16 @@ in
         defaultText = lib.literalExpression ''"''${config.xdg.stateHome}/xmsg/observe-collector"'';
         description = "`--state-dir`: directory holding the collector SQLite store (`collector.sqlite`).";
       };
+      listen = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "`--listen`: collector socket address. Null uses the collector default, `127.0.0.1:9428`.";
+      };
+      extraArgs = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "Additional arguments passed to `xmsg observe-collector`.";
+      };
       fleet = mkOption {
         type = types.nullOr (
           types.submodule {
@@ -1002,6 +1018,25 @@ in
             oc.config ? auth && oc.config.auth != null && oc.config.auth ? lookup_secret_file
           ) (pathCheck "auth.lookup_secret_file" oc.config.auth.lookup_secret_file)
           ++
+            lib.optionals
+              (
+                oc.config ? mission_control
+                && oc.config.mission_control != null
+                && oc.config.mission_control ? allowlist_file
+              )
+              [
+                {
+                  assertion =
+                    isRuntimePath oc.config.mission_control.allowlist_file
+                    && lib.hasPrefix "/" oc.config.mission_control.allowlist_file;
+                  message = "programs.xmsg.observeCollector.config.mission_control.allowlist_file: must be an absolute runtime file path outside the Nix store.";
+                }
+                {
+                  assertion = !(oc.config.mission_control ? allowlist);
+                  message = "programs.xmsg.observeCollector.config.mission_control: set either allowlist_file or allowlist.";
+                }
+              ]
+          ++
             lib.optional
               (
                 oc.config ? auth
@@ -1144,7 +1179,14 @@ in
           ];
         };
         Service = {
-          ExecStart = "${exe} observe-collector ${lib.escapeShellArgs collectorArgs}";
+          ExecStart =
+            let
+              inherit (import "${pkgs.path}/nixos/lib/utils.nix" { inherit lib config pkgs; })
+                escapeSystemdExecArgs
+                ;
+            in
+            "${exe} observe-collector ${lib.escapeShellArgs collectorArgs}"
+            + lib.optionalString (collectorExtraArgs != [ ]) " ${escapeSystemdExecArgs collectorExtraArgs}";
           Restart = "on-failure";
           # Safe hardening subset for systemd --user (no CLONE_NEWUSER / CLONE_NEWNS):
           NoNewPrivileges = true;
@@ -1182,7 +1224,8 @@ in
             (if srv.stableExecutable != null then srv.stableExecutable else exe)
             "observe-collector"
           ]
-          ++ collectorArgs;
+          ++ collectorArgs
+          ++ collectorExtraArgs;
           KeepAlive.SuccessfulExit = false;
           RunAtLoad = true;
           StandardOutPath = "${logDir}/observe-collector-stdout.log";
