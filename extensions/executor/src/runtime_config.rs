@@ -67,9 +67,8 @@ pub struct MultiplexerConfig {
     /// The first part of every session name, `<prefix>-<team>-<session>-g<generation>`.
     #[serde(default = "default_session_prefix")]
     pub session_prefix: String,
-    /// `systemd-run`, pinned. When set, each teammate's runtime starts in its own transient
-    /// user scope, outside the executor service's cgroup, so restarting the service ends
-    /// neither the runtime nor a tmux server it starts; the restarted `serve` re-adopts it.
+    /// Pinned `systemd-run`. Teammate runtimes and their shared tmux server run in
+    /// separate user scopes so the restarted executor service can re-adopt the runtimes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub systemd_run: Option<PinnedExecutable>,
 }

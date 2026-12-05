@@ -48,6 +48,8 @@ pub(crate) struct StartupMarker {
     pub(crate) adapter_exited: bool,
     pub(crate) adapter_status: Option<i32>,
     pub(crate) timed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scope_failure: Option<crate::supervisor::SystemdScopeFailure>,
 }
 pub(crate) use crate::protocol::StartupPhase;
 pub(crate) const STARTUP_MARKER: &str = "startup.json";
@@ -125,6 +127,7 @@ pub(crate) fn run_until(
         adapter_status: None,
         adapter_exited: false,
         timed_out: false,
+        scope_failure: None,
     };
     marker.write(&directory)?;
     // An owner-trust fixture runs the production policy, which derives its own records.
@@ -205,7 +208,7 @@ pub(crate) fn run_until(
     if let crate::protocol::EnvironmentBackend::Multiplexer { adapter } =
         selected.environment.backend
     {
-        return crate::multiplexer::run(crate::multiplexer::Launch {
+        let result = crate::multiplexer::run(crate::multiplexer::Launch {
             journal,
             manifest: &manifest,
             configuration,
@@ -217,6 +220,11 @@ pub(crate) fn run_until(
             expires,
             ready_by,
         });
+        if let Err(SupervisorError::SystemdScope(refusal)) = &result {
+            marker.scope_failure = Some(*refusal);
+            marker.write(&directory)?;
+        }
+        return result;
     }
     let mut command = ProcessCommand::new(&program.adapter.path);
     let passed_env_names = configuration.launch_environment.apply(&mut command)?;

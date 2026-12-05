@@ -927,6 +927,9 @@ pub(crate) fn dispatch_once_inner(
                     crate::supervisor::SupervisorError::Workspace(_) => {
                         ErrorCode::InvalidConfiguration
                     }
+                    crate::supervisor::SupervisorError::SystemdScope(_) => {
+                        ErrorCode::PreLaunchFailed
+                    }
                     _ => ErrorCode::AttestationUnavailable,
                 };
                 (code, error.to_string())

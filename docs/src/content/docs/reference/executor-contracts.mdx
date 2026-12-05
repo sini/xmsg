@@ -520,9 +520,9 @@ adds the TUI's arguments and the keys a graceful stop sends. The template's
   line: the runtime writes it to a private file in the execution directory, and
   the pane's first process, `xmsg-executor terminal-exec`, reads and removes
   that file, checks the program's pin and replaces itself with the program; the
-  file is removed even when it cannot be read. tmux itself runs with an empty
-  environment, so a server the executor starts holds none of the launch
-  environment, and the pane inherits nothing from the server's. The journal
+  file is removed even when it cannot be read. The executor starts tmux with
+  only the user-manager environment needed for a scoped launch. The pane
+  receives its launch environment from the handoff file. The journal
   records the session name, the pane ID and the pane's process ID. A launch
   whose `tmux new-session` does not answer within 3 seconds, or answers
   unreadably, is a startup failure, and the runtime removes the session it may
@@ -535,12 +535,18 @@ adds the TUI's arguments and the keys a graceful stop sends. The template's
 - **Restarts.** With `systemd_run` set (pinned like any program), each
   teammate's runtime starts in its own transient user scope,
   `xmsg-teammate-<root hash>-a<admission>`, through `systemd-run --user --scope`.
-  The runtime and a tmux server it starts then live outside the executor
-  service's cgroup, so restarting or stopping the service ends neither,
-  whatever the unit's `KillMode`. The restarted `serve` re-adopts each runtime
-  that answers, so `status` keeps its attach point and `stop` still removes
-  the session. `systemd-run` needs `XDG_RUNTIME_DIR`; the executor passes its
-  own, or `/run/user/<uid>`. Without `systemd_run` (a host without systemd, or
+  The shared tmux server runs in a separate user scope,
+  `xmsg-tmux-<socket hash>`. Stopping a teammate's runtime scope leaves the
+  server and other teammates' panes alive. Scoped launches require a tmux
+  server in the shared scope. Use a dedicated socket if the usual socket
+  already hosts an owner-run server. The shared server stays available when
+  its last session ends. Shut it down separately with `tmux -S <socket>
+  kill-server` when done. The restarted `serve` re-adopts each runtime that
+  answers, so `status` keeps its attach point and `stop` still removes the
+  session. The executor passes its `XDG_RUNTIME_DIR` to the user manager,
+  falling back to `/run/user/<uid>`. A scope-name collision or an unreachable
+  user manager is reported as a pre-launch failure in Status. Without
+  `systemd_run` (a host without systemd, or
   the option unset) the runtime is part of the service: a restart that kills
   the whole cgroup ends the runtime, and a tmux server the executor started,
   with it, and the restarted `serve` records the generation `stopped`. A

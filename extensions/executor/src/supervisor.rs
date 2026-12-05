@@ -32,6 +32,8 @@ const MAX_CONTROL: usize = crate::framing::MAX_FRAME_BYTES;
 pub(crate) enum SupervisorError {
     #[error("backend unavailable")]
     BackendUnavailable,
+    #[error(transparent)]
+    SystemdScope(#[from] SystemdScopeFailure),
     #[error("execution ownership is unknown")]
     Unknown,
     #[error("execution already has an owner")]
@@ -53,6 +55,47 @@ pub(crate) enum SupervisorError {
     #[error("workspace refused execution: {0}")]
     Workspace(#[from] WorkspaceError),
 }
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize, thiserror::Error,
+)]
+pub(crate) enum SystemdScopeFailure {
+    #[error("systemd-run scope unit already exists")]
+    UnitExists,
+    #[error("systemd user manager is unavailable")]
+    ManagerUnavailable,
+    #[error("systemd-run refused to start the scope; see the local runtime log")]
+    Refused,
+    #[error("the tmux server is outside its configured systemd scope")]
+    ServerOutsideScope,
+}
+
+impl SystemdScopeFailure {
+    pub(crate) fn from_log(directory: &Path) -> Option<Self> {
+        let log = crate::runtime_config::private_bytes(&directory.join(STDERR_LOG), MAX_STDERR_LOG)
+            .ok()?;
+        let log = String::from_utf8_lossy(&log).to_ascii_lowercase();
+        if log.contains("already exists")
+            || log.contains("was already loaded")
+            || log.contains("file exists")
+        {
+            Some(Self::UnitExists)
+        } else if log.contains("failed to connect to")
+            && (log.contains("bus") || log.contains("manager"))
+        {
+            Some(Self::ManagerUnavailable)
+        } else if !log.trim().is_empty() {
+            Some(Self::Refused)
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) fn systemd_runtime_dir() -> std::ffi::OsString {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .unwrap_or_else(|| format!("/run/user/{}", xmsg::client::current_uid()).into())
+}
+
 #[derive(Clone)]
 pub(crate) struct OwnerRuntimeConfig {
     root: PathBuf,
@@ -163,6 +206,7 @@ impl OwnerRuntimeConfig {
         if let Some(p) = &self.fixture {
             return Ok(TrustedProgram {
                 executable: p.executable.clone(),
+                scoped: false,
                 args: vec![
                     "--ignored".into(),
                     "--exact".into(),
@@ -228,11 +272,12 @@ impl OwnerRuntimeConfig {
             return Err(SupervisorError::Directory);
         }
         let mut environment = environment;
-        let (executable, args) = match self.scope(&policy.configuration, &selected, admission)? {
+        let scope = self.scope(&policy.configuration, &selected, admission)?;
+        let scoped = scope.is_some();
+        let (executable, args) = match scope {
             Some((scope, args)) => {
                 // systemd-run reaches the user manager through the runtime directory.
-                let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
-                    .unwrap_or_else(|| format!("/run/user/{}", xmsg::client::current_uid()).into());
+                let runtime_dir = systemd_runtime_dir();
                 environment.retain(|(name, _)| name != "XDG_RUNTIME_DIR");
                 environment.push(("XDG_RUNTIME_DIR".into(), runtime_dir));
                 (scope, args)
@@ -241,6 +286,7 @@ impl OwnerRuntimeConfig {
         };
         Ok(TrustedProgram {
             executable,
+            scoped,
             args,
             backend: crate::runtime_process::Backend::Acp {
                 configuration: Box::new(policy.configuration.clone()),
@@ -259,7 +305,7 @@ impl OwnerRuntimeConfig {
 impl OwnerRuntimeConfig {
     /// For a multiplexer teammate with `systemd_run` configured: the pinned `systemd-run` and
     /// the arguments that start the runtime in its own transient user scope, so a restart of
-    /// the executor service ends neither the runtime nor a tmux server it starts.
+    /// the executor service does not end the runtime.
     fn scope(
         &self,
         configuration: &crate::runtime_config::RuntimeConfig,
@@ -350,6 +396,7 @@ pub(crate) struct FixtureBarrier {
 }
 struct TrustedProgram {
     executable: PathBuf,
+    scoped: bool,
     args: Vec<String>,
     backend: crate::runtime_process::Backend,
     /// How long the launch waits for the runtime's ready report.
@@ -698,6 +745,7 @@ pub(crate) fn attach_existing(
 }
 struct OwnedProcessGroup {
     child: Child,
+    scoped: bool,
     startup: UnixStream,
     bootstrap: Option<ChildManifest>,
 }
@@ -818,6 +866,11 @@ impl OwnedProcessGroup {
         if let Some(environment) = program.environment {
             command.env_remove("LANG").envs(environment);
         }
+        if program.scoped {
+            command
+                .env("LC_ALL", "C")
+                .stderr(Stdio::from(open_stderr_log(&lock.directory)?));
+        }
         #[cfg(test)]
         let fixture_entry = command.get_args().any(|arg| arg == "--ignored");
         #[cfg(not(test))]
@@ -864,6 +917,7 @@ impl OwnedProcessGroup {
         };
         Ok(Self {
             child,
+            scoped: program.scoped,
             startup,
             bootstrap,
         })
@@ -989,16 +1043,20 @@ impl SupervisorController {
         let started_at = process_start(group.child.id()).and_then(|t| i64::try_from(t).ok());
         journal.db.execute("UPDATE executions SET diagnostic_pid=?1,diagnostic_start=?4,diagnostic_boot=?5 WHERE session_id=?2 AND generation=?3 AND state='spawn_intent'",rusqlite::params![i64::from(group.child.id()),lease.identity.session_id,i64::try_from(lease.identity.generation).map_err(|_|ErrorCode::InvalidConfiguration)?,started_at,boot_id()]).map_err(|_|ErrorCode::Storage)?;
         drop(journal);
-        if let Err(error) = group.begin_bootstrap() {
-            service
-                .journal
-                .lock()
-                .map_err(|_| ErrorCode::Storage)?
-                .mark_execution(&lease.identity, false)?;
-            return Err(error);
+        let bootstrap = group.begin_bootstrap();
+        if !group.scoped {
+            if let Err(error) = bootstrap {
+                service
+                    .journal
+                    .lock()
+                    .map_err(|_| ErrorCode::Storage)?
+                    .mark_execution(&lease.identity, false)?;
+                return Err(error);
+            }
         }
-        let startup =
-            read_frame_until::<SupervisorHello>(&group.startup, startup_wait + startup_timeout);
+        let startup = bootstrap.and_then(|()| {
+            read_frame_until::<SupervisorHello>(&group.startup, startup_wait + startup_timeout)
+        });
         let hello: SupervisorHello = match startup {
             Ok(hello)
                 if hello.identity == lease.identity
@@ -1027,6 +1085,19 @@ impl SupervisorController {
                 let _ = group.abort_owned();
                 let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
                 journal.mark_execution(&lease.identity, false)?;
+                if group.scoped {
+                    let scope_refusal =
+                        match crate::runtime_process::StartupMarker::read(&lock.directory) {
+                            Some(marker) => marker.scope_failure,
+                            None if failure.exit_status.is_some_and(|status| status != 0) => {
+                                SystemdScopeFailure::from_log(&lock.directory)
+                            }
+                            None => None,
+                        };
+                    if let Some(refusal) = scope_refusal {
+                        return Err(refusal.into());
+                    }
+                }
                 journal.record_startup_failure(&lease.identity, &failure)?;
                 return Err(SupervisorError::Unknown);
             }
