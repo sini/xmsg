@@ -1289,6 +1289,7 @@ def main():
                     page.goto(f"{origin}/", wait_until="domcontentloaded")
                     page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
                     assert page.locator("button[data-mc-view='channel']").count() == 0
+                    assert page.locator("button[data-mc-view='graph']").count() == 0
                     page.locator("button[data-mc-view='requests']").click()
                     page.wait_for_selector(".mc-requests", timeout=5000)
                     assert page.locator("[data-executor-request]").count() == 0
@@ -1378,9 +1379,9 @@ def main():
                             "delta": {
                                 "kind": "exchange", "node": node,
                                 "event": {
-                                    "sequence": seq, "source_at": 1795000010000 + seq * 1000,
-                                    "observed_at": 1795000010000 + seq * 1000,
-                                    "persisted_at": 1795000010000 + seq * 1000,
+                                    "sequence": seq, "source_at": 1795000010 + seq,
+                                    "observed_at": 1795000010 + seq,
+                                    "persisted_at": 1795000010 + seq,
                                     "kind": kind, "from": frm, "to": to,
                                     "message_id": msg_id, "thread_id": thread,
                                     "outcome": "delivered", "available": "not_recorded",
@@ -1403,6 +1404,57 @@ def main():
                     page.locator("[data-channel-filter='agent']").fill("b@laptop-a")
                     expect(page.locator("[data-channel-message]")).to_have_count(1, timeout=5000)
                     expect(page.locator("[data-channel-message='msg-x4-2']")).to_have_count(1, timeout=5000)
+
+                    page.emulate_media(reduced_motion="reduce")
+                    ws_send_text(ws, json.dumps({"v": 1, "type": "tick", "server_at": 1795000030000}))
+                    page.locator("button[data-mc-view='graph']").click()
+                    graph = page.locator("[data-mc-graph='true']")
+                    expect(graph.get_by_role("img", name="Fleet traffic diagram")).to_be_visible()
+                    edges = graph.get_by_role("table", name="Reported traffic edges")
+                    cross_node = edges.get_by_role("row", name="a@laptop-a c@desktop-b 1")
+                    expect(cross_node).to_have_count(1)
+                    expect(graph.locator("svg .mc-traffic-edge title").filter(has_text="arrival: 1")).to_have_count(1)
+                    expect(graph.locator("svg .mc-traffic-hub")).not_to_have_count(0)
+                    expect(graph.get_by_text("Traffic coverage is incomplete.")).to_be_visible()
+                    ws_send_text(ws, json.dumps({
+                        "v": 1, "type": "event", "sub": "fleet", "seq": 14, "cursor": "x5-new",
+                        "at": 1795000030000,
+                        "delta": {"kind": "exchange", "node": "laptop-a", "event": {
+                            "sequence": 14, "observed_at": 1795000029, "persisted_at": 1795000029,
+                            "kind": "message_recorded", "from": "a@laptop-a", "to": "c@desktop-b",
+                            "message_id": "msg-x5-new", "available": "not_recorded",
+                        }},
+                    }))
+                    expect(edges.get_by_role("row", name="a@laptop-a c@desktop-b 2")).to_have_count(1)
+                    expect(graph.locator(".mc-traffic-pulse")).to_have_count(0)
+                    expect(graph.locator("[style]")).to_have_count(0)
+                    page.emulate_media(reduced_motion="no-preference")
+                    page.evaluate("""() => {
+                        const observer = new MutationObserver(() => {
+                            if (document.querySelector(".mc-traffic-pulse")) {
+                                document.body.dataset.graphPulseSeen = "true";
+                                observer.disconnect();
+                            }
+                        });
+                        observer.observe(document.body, {childList: true, subtree: true});
+                    }""")
+                    ws_send_text(ws, json.dumps({
+                        "v": 1, "type": "event", "sub": "fleet", "seq": 15, "cursor": "x5-motion",
+                        "at": 1795000031000,
+                        "delta": {"kind": "exchange", "node": "laptop-a", "event": {
+                            "sequence": 15, "observed_at": 1795000030, "persisted_at": 1795000030,
+                            "kind": "message_recorded", "from": "a@laptop-a", "to": "c@desktop-b",
+                            "message_id": "msg-x5-motion", "available": "not_recorded",
+                        }},
+                    }))
+                    expect(edges.get_by_role("row", name="a@laptop-a c@desktop-b 3")).to_have_count(1)
+                    expect(page.locator("body")).to_have_attribute("data-graph-pulse-seen", "true")
+                    assert page.evaluate("() => window.__pwn === undefined")
+                    page.locator("[data-mc-view='roster']").click()
+                    node_item = page.get_by_role("tree", name="Fleet").locator("[aria-level='2'][aria-label^='laptop-a,']")
+                    node_item.click()
+                    expect(page.locator("[data-detail-node='laptop-a']")).to_be_visible()
+                    print("X5 deterministic traffic graph and reduced-motion browser gate PASS")
                     ctx.close()
 
                     print("WR-1..WR-8a + LC-11 + U2 + NV + X4 browser gate PASS")
