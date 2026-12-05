@@ -1261,17 +1261,25 @@ def main():
                             "team_id": "<b>team</b>", "harness": "codex",
                             "model": {"provider": "fixture", "name": "review-model"},
                             "repo_identity": "<script>template</script>", "base_revision": "a" * 40,
-                            "profile_mode": "manual", "profile_id": "approval-profile",
+                            "profile_mode": "safe", "profile_id": "approval-profile",
                             "policy_revision": "7", "template_identity": "f" * 64,
                             "backend": "tmux",
                         }, {
                             "team_id": "headless-team", "harness": "codex",
                             "model": {"provider": "fixture", "name": "review-model"},
                             "repo_identity": "repo", "base_revision": "a" * 40,
-                            "profile_mode": "manual", "profile_id": "approval-profile",
+                            "profile_mode": "safe", "profile_id": "approval-profile",
                             "policy_revision": "7", "template_identity": "e" * 64,
                         }],
                     }
+                    tmux = state.executor_view["templates"][0]
+                    state.executor_view["templates"] = [
+                        {**tmux, "team_id": f"{harness}-tmux-full", "harness": harness, "profile_mode": "unsafe"}
+                        for harness in ("codex", "claude", "agy")
+                    ] + state.executor_view["templates"] + [
+                        {**tmux, "team_id": f"{harness}-tmux", "harness": harness}
+                        for harness in ("claude", "agy")
+                    ]
                     ctx = browser.new_context()
                     page = ctx.new_page()
                     page.goto(f"{origin}/", wait_until="domcontentloaded")
@@ -1283,9 +1291,20 @@ def main():
                     assert page.get_by_role("button", name="Stop never-launched generation 1").count() == 0
                     assert page.get_by_role("button", name="Stop s-4 generation 1").count() == 0
                     expect(page.get_by_role("button", name="Stop s-6 generation 1")).to_be_visible()
-                    expect(form.locator("optgroup[label='tmux'] option")).to_have_attribute("value", "<b>team</b>")
-                    expect(form.locator("optgroup[label='Headless'] option")).to_have_attribute("value", "headless-team")
-                    form.get_by_label("Template").select_option("<b>team</b>")
+                    picker = form.get_by_label("Template")
+                    warning = form.get_by_text("Full access runs without approval prompts.")
+                    expect(picker).to_have_value("<b>team</b>")
+                    expect(warning).to_have_count(0)
+                    for harness, label in (("codex", "Codex"), ("claude", "Claude"), ("agy", "Antigravity")):
+                        group = picker.locator(f"optgroup[label='{label}']")
+                        expect(group.locator(f"option[value='{harness}-tmux-full']")).to_contain_text(f"{label} · Full access · tmux")
+                        expect(group.get_by_text(f"{label} · Prompting · tmux", exact=False)).to_have_count(1)
+                    expect(picker.locator("option[value='headless-team']")).to_contain_text("Codex · Prompting · headless")
+                    picker.select_option("agy-tmux-full")
+                    expect(warning).to_be_visible()
+                    picker.select_option("<b>team</b>")
+                    expect(warning).to_have_count(0)
+                    print("Launch picker groups harnesses, defaults to prompting and warns on full access PASS")
                     form.get_by_label("Base revision (optional)").fill("d" * 40)
                     form.get_by_label("Brief").fill("<script>hostile brief</script>\u202e full\nnext line")
                     frame_start = len(state.client_frames)

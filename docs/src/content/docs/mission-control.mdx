@@ -49,9 +49,15 @@ Collapsing the branch releases its subscription. The connection allows up
 to 16 subscriptions, including the fleet, attention and detail streams.
 Viewers see the fleet and endpoint tree within their existing scope.
 
+<Status id="mission-control.executor-commands" />
+
 Open **Node detail** for the node that runs the executor. If your connection
 has command access and the executor offers a launch template, use **Launch
-a teammate** there. Choose an approved template marked **tmux** to launch an
+a teammate** there. The picker groups templates by harness and labels their
+approval mode and backend. It selects a **Prompting** template by default
+when one is available. **Full access** runs without approval prompts and
+requires an explicit template selection. Choose an approved template marked
+**tmux** to launch an
 attachable TUI, or choose a headless template to launch through ACP. The
 template determines which backend runs. After Launch is admitted, Mission
 Control opens the new session's detail when its exact execution appears on the

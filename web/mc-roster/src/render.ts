@@ -1396,18 +1396,45 @@ export class RosterRenderer {
     const placeholder = el("option", undefined, "Select a template");
     placeholder.value = "";
     template.appendChild(placeholder);
-    for (const [backend, label] of [["headless", "Headless"], ["tmux", "tmux"]] as const) {
-      const group = el("optgroup");
-      group.label = label;
-      for (const item of view.templates.filter((item) => (item.backend ?? "headless") === backend)) {
-        const option = el("option", undefined,
-          `${item.team_id} · ${item.harness} · ${item.model.provider}/${item.model.name} · ${item.repo_identity}`);
-        option.value = item.team_id;
-        group.appendChild(option);
+    const harnessNames = new Map([
+      ["codex", "Codex"], ["claude", "Claude"], ["agy", "Antigravity"],
+    ]);
+    const groups = new Map<string, HTMLOptGroupElement>();
+    const mode = (profile: string) => {
+      if (profile === "unsafe") return "Full access";
+      if (profile === "safe") return "Prompting";
+      return "Mode unknown";
+    };
+    for (const item of view.templates) {
+      const harness = harnessNames.get(item.harness) ?? item.harness;
+      let group = groups.get(item.harness);
+      if (!group) {
+        group = el("optgroup");
+        group.label = harness;
+        groups.set(item.harness, group);
+        template.appendChild(group);
       }
-      if (group.childElementCount > 0) template.appendChild(group);
+      const option = el("option", undefined,
+        `${item.team_id} · ${harness} · ${mode(item.profile_mode)} · ${item.backend ?? "headless"} · ${item.model.provider}/${item.model.name} · ${item.repo_identity}`);
+      option.value = item.team_id;
+      group.appendChild(option);
     }
-    template.value = cb.launchDraft.team;
+    const selectedTemplate = () => view.templates.find((item) => item.team_id === template.value);
+    template.value = view.templates.some((item) => item.team_id === cb.launchDraft.team)
+      ? cb.launchDraft.team
+      : view.templates.find((item) => mode(item.profile_mode) === "Prompting")?.team_id ?? "";
+
+    const warning = el("p");
+    warning.id = "mc-launch-mode-warning";
+    warning.setAttribute("aria-live", "polite");
+    template.setAttribute("aria-describedby", warning.id);
+    const updateWarning = () => {
+      warning.textContent = selectedTemplate()?.profile_mode === "unsafe"
+        ? "Full access runs without approval prompts."
+        : "";
+    };
+    updateWarning();
+    template.addEventListener("input", updateWarning);
 
     const base = el("input");
     base.type = "text";
@@ -1427,6 +1454,7 @@ export class RosterRenderer {
       const label = el("label", undefined, text);
       label.appendChild(field);
       fields.appendChild(label);
+      if (field === template) fields.appendChild(warning);
       field.addEventListener("input", draft);
     }
     const prepare = el("button", "mc-btn", "Review launch");
@@ -1435,7 +1463,7 @@ export class RosterRenderer {
     form.appendChild(fields);
     form.addEventListener("submit", (event) => {
       event.preventDefault();
-      const selected = view.templates.find((item) => item.team_id === template.value);
+      const selected = selectedTemplate();
       if (!selected || !form.reportValidity()) return;
       cb.onPrepare({
         verb: "dispatch",
