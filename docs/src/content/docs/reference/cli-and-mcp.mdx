@@ -330,6 +330,15 @@ For a quota service, the producer owns the account hashes, the measurement age, 
 stale readings, and the JSON schema. The transport relays that output as it is. Installation and
 enablement for each user are deployment configuration.
 
+### `xmsg service notify`
+
+Planned for the next release. Run an explicitly enabled, one-way owner
+notification service with `xmsg service notify --config ./notifier.toml`.
+`--register-sock` and `--agent-sock` use the same socket selection as
+`xmsg service exec`. See [Owner notifications](/operations/owner-notifier/)
+for the Matrix destination, defaults, retention, and receipt behavior.
+
+
 ### `xmsg serve`
 
 Starts the local IPC and optional mTLS federation daemon:

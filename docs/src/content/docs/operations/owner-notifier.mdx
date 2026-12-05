@@ -1,0 +1,113 @@
+---
+title: Owner notifications
+description: Send an opt-in, one-way notification from xmsg to a private Matrix room.
+---
+
+Planned for the next release. The owner notifier runs as one ordinary
+[xmsg service](/reference/service-client/) on an owner node. Agents can send a
+short alert to its qualified address even when the owner is away from a terminal.
+
+## Configure the notifier
+
+Choose one available owner node and one private owner-only Matrix room. Verify
+the room membership and confirm that matrix-xmsg allows both that room and the
+notifier's origin node for `open_thread`. The notifier uses the bridge's existing
+Matrix session. Its own config contains the canonical bridge address and room
+ID. The bridge daemon and any forwarding hub must support strict service
+delivery. Use a bridge node reachable through an ordinary federation connection.
+A leaf mailbox refuses strict sends.
+
+Configure the owner node's daemon to trust the executable that runs
+`xmsg service notify`. For the default service name, the daemon's
+`--svc-exe` value is `owner=<absolute path to xmsg>`. Use the installed
+executable's actual path and match the service name in both places.
+
+This example uses placeholder addresses and a placeholder room ID. Replace them
+with the values for your private room and owner node. Use an owner-only state
+directory.
+
+```toml
+enabled = true
+channel = "matrix"
+bridge = "matrix-xmsg@bridge.node"
+room = "!example:example.org"
+node = "alice.owner"
+service = "owner"
+state_dir = "/home/alice/.local/state/xmsg-owner-notifier"
+timezone = "America/Los_Angeles"
+preview = "first_line"
+retain_previews = false
+
+quiet_enabled = true
+quiet_start = "22:00"
+quiet_end = "08:00"
+
+[limits]
+global_per_minute = 3
+burst = 3
+sender_per_minute = 1
+daily = 60
+group_secs = 300
+pending_count = 256
+pending_bytes = 262144
+pending_age_secs = 86400
+send_timeout_secs = 10
+retry_window_secs = 300
+bridge_ttl_secs = 180
+```
+
+Run the service on the chosen owner node, then send a shareable, one-line summary
+to its qualified address.
+
+```sh
+xmsg service notify --config ./notifier.toml
+```
+
+```sh
+xmsg send 'owner@alice.owner' 'Blocked on approval for the release'
+```
+
+## Defaults
+
+| Setting | Default and configuration |
+| --- | --- |
+| Delivery channel | Matrix is the v1 default. Set `channel = "matrix"` and configure the qualified bridge address. An ntfy adapter is deferred. |
+| Destination and service | One private owner-only room and one owner node by default. Supply `room` and `node` explicitly. The service name `owner` is the default and is configurable with `service`. |
+| Handler | The dedicated registered service is the default v1 handler. Enable it explicitly with `enabled = true` and run `xmsg service notify`. |
+| Preview | `first_line` is the default after enablement and is configurable. Set `preview = "none"` to send sender metadata only. |
+| Schedule and limits | Quiet hours are 22:00–08:00, default and configurable. Supply an IANA `timezone` such as `America/Los_Angeles`. The default limits are three posts per minute globally, burst three, one per minute per sender, and 60 per local calendar day. Repeated alerts are grouped for five minutes by default. The limits are configurable. An explicit approval-request exception to quiet hours is deferred. |
+| Retention | Pending previews are excluded from local retention by default. Set `retain_previews = true` to retain filtered previews for deferred delivery. The configurable pending defaults are 256 entries, 256 KiB and 24 hours. |
+| Reply direction | One-way is the v1 default. Matrix replies stay in the notifier exchange. Routing replies to the original sender is deferred. |
+| Uncertain delivery | Bounded retries use stable request keys. The default limits are ten seconds per send attempt and a five-minute retry window and a three-minute bridge inbox lifetime, all configurable. An unresolved channel outcome is reported as `delivery_unknown`. |
+
+## What reaches the room
+
+Each alert identifies the sender using the bus-attested service or session
+address. First-line mode reads only the first physical line. The service withholds
+overlong or suspicious lines, including common credential markers, URLs and
+absolute paths, and bounds the preview to 160 characters and 512 bytes. It sends
+no attachments or later lines. Treat the first line as shareable text. A filter
+can miss personal details or unlabeled credentials. Use metadata-only mode if
+phone previews or room copies are a concern.
+
+Quiet hours use the configured timezone, including daylight-saving changes.
+Rate limits and quiet hours apply even when the message describes an emergency
+or a pending approval. When retained alerts are eligible again, a bounded digest
+limits the number of posts. Deferred alerts can expire or be suppressed when
+pending storage reaches its limit.
+
+The notifier enforces quiet hours and retention when submitting to the bus.
+A notification accepted before quiet hours may arrive late if the Matrix
+bridge was offline. The bridge inbox expires unclaimed alerts after the
+configured lifetime. A deadline checked at the Matrix post itself is deferred.
+
+## Receipts
+
+A bus receipt describes processing by the notifier. `forwarded` means the
+configured Matrix bridge confirmed acceptance. `deferred` records local
+acceptance for possible later delivery. `suppressed` means the notifier withheld
+the alert. `failed` represents a confirmed failure, and `delivery_unknown`
+represents an unresolved send. None of these outcomes confirms that the owner
+saw the alert. The notifier consumes correlated bridge replies and keeps room
+permalinks out of its receipts. The stable reference in the notification helps
+identify duplicates after an interrupted send.
