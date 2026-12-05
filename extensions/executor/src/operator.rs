@@ -411,22 +411,49 @@ pub(crate) fn replace_once(
     service: &ControlService,
     configuration: &RuntimeConfig,
 ) -> Result<(), crate::supervisor::SupervisorError> {
+    replace_once_inner(
+        service,
+        configuration,
+        #[cfg(test)]
+        None,
+        #[cfg(test)]
+        false,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn replace_once_with_hooks(
+    service: &ControlService,
+    configuration: &RuntimeConfig,
+    after_fence: Option<&dyn Fn()>,
+    stop_after_fence_commit: bool,
+) -> Result<(), crate::supervisor::SupervisorError> {
+    replace_once_inner(service, configuration, after_fence, stop_after_fence_commit)
+}
+
+fn replace_once_inner(
+    service: &ControlService,
+    configuration: &RuntimeConfig,
+    #[cfg(test)] after_fence: Option<&dyn Fn()>,
+    #[cfg(test)] stop_after_fence_commit: bool,
+) -> Result<(), crate::supervisor::SupervisorError> {
     use rusqlite::{OptionalExtension, TransactionBehavior};
     use sha2::Digest;
 
-    let selected: Option<(String, i64, i64, String, Option<String>)> = {
+    let selected: Option<(String, i64, i64, String, Option<String>, String)> = {
         let journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
         journal
             .db
             .query_row(
-                "SELECT session_id,from_generation,admission_id,reason,note FROM replacements WHERE state IN('admitted','stopped') ORDER BY admission_id LIMIT 1",
+                "SELECT session_id,from_generation,admission_id,reason,note,state FROM replacements WHERE state IN('admitted','stopped') ORDER BY admission_id LIMIT 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .optional()
             .map_err(|_| ErrorCode::Storage)?
     };
-    let Some((session_id, from_gen_i64, admission_id, reason_raw, note)) = selected else {
+    let Some((session_id, from_gen_i64, admission_id, reason_raw, note, initial_state)) = selected
+    else {
         return Ok(());
     };
     let from_gen = u64::try_from(from_gen_i64).map_err(|_| ErrorCode::Storage)?;
@@ -477,19 +504,32 @@ pub(crate) fn replace_once(
             Err(err) => return Err(err),
         }
     }
+    #[cfg(test)]
+    if let Some(hook) = after_fence {
+        hook();
+    }
     {
         let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
         let tx = journal
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| ErrorCode::Storage)?;
+        let changed = tx
+            .execute(
+                "UPDATE replacements SET state='stopped' WHERE admission_id=?1 AND state IN('admitted','stopped')",
+                [admission_id],
+            )
+            .map_err(|_| ErrorCode::Storage)?;
+        if changed != 1 {
+            return Ok(());
+        }
+        let _ = initial_state;
         crate::approval::disable_pending_for_execution(&tx, &session_id, from_gen)?;
-        tx.execute(
-            "UPDATE replacements SET state='stopped' WHERE admission_id=?1 AND state='admitted'",
-            [admission_id],
-        )
-        .map_err(|_| ErrorCode::Storage)?;
         tx.commit().map_err(|_| ErrorCode::Storage)?;
+    }
+    #[cfg(test)]
+    if stop_after_fence_commit {
+        return Ok(());
     }
 
     // 2. Record
@@ -715,11 +755,15 @@ pub(crate) fn replace_once(
         rusqlite::params![next_resolved_json, admission_id],
     )
     .map_err(|_| ErrorCode::Storage)?;
-    tx.execute(
-        "UPDATE replacements SET state='recorded',record=?1,next_workspace=?2 WHERE admission_id=?3 AND state='stopped'",
-        rusqlite::params![record_json, next_ws_json, admission_id],
-    )
-    .map_err(|_| ErrorCode::Storage)?;
+    let rec_changed = tx
+        .execute(
+            "UPDATE replacements SET state='recorded',record=?1,next_workspace=?2 WHERE admission_id=?3 AND state='stopped'",
+            rusqlite::params![record_json, next_ws_json, admission_id],
+        )
+        .map_err(|_| ErrorCode::Storage)?;
+    if rec_changed != 1 {
+        return Ok(());
+    }
     tx.commit().map_err(|_| ErrorCode::Storage)?;
     Ok(())
 }

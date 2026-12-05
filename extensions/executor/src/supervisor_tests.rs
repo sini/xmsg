@@ -4629,7 +4629,10 @@ fn r2_replace_same_lane_next_generation() {
     );
     assert_eq!(status.session_id, "session-1");
     assert_eq!(status.generation, 2);
-    let rep_status = status.replacement.expect("status.replacement missing");
+    let rep_status = status
+        .replacement
+        .as_ref()
+        .expect("status.replacement missing");
     assert_eq!(rep_status.from_generation, 1);
     assert_eq!(rep_status.to_generation, 2);
     assert_eq!(
@@ -4666,11 +4669,23 @@ fn r2_replace_same_lane_next_generation() {
         "result-2",
     );
     let rec = res2.replacement.expect("gen2 result.replacement missing");
+    assert_eq!(
+        res2.base_revision.as_deref(),
+        Some(rec.result_revision.as_str())
+    );
     assert_eq!(rec.from_generation, 1);
     assert_eq!(rec.to_generation, 2);
     assert_eq!(rec.task.brief, "initial brief");
     assert_eq!(rec.note.as_deref(), Some("spent"));
     assert_eq!(rec.last_result.generation, 1);
+    let status_val = serde_json::to_value(&status).unwrap();
+    let rep_obj = status_val["replacement"].as_object().unwrap();
+    assert_eq!(rep_obj.len(), 4);
+    assert!(
+        rep_obj.get("note").is_none()
+            && rep_obj.get("task").is_none()
+            && rep_obj.get("last_result").is_none()
+    );
 
     let stale_status1 = h
         .service
@@ -5567,40 +5582,41 @@ fn amendment_12_replace_stop_effect_row_and_redo_on_restart() {
     h.service
         .lifecycle(peer(), replace_req("rep-12", 1, None), h.now)
         .unwrap();
-    let obs = crate::supervisor::stop_for_replace(
-        &h.configuration.paths.runtime_root,
-        &h.service,
-        2,
-        h.now,
-    )
-    .unwrap();
-    assert_eq!(obs.state, ExecutionState::Stopped);
+    // Real crash right after fence commits state='stopped' (no manual SQL UPDATE).
+    crate::operator::replace_once_with_hooks(&h.service, &h.configuration, None, true).unwrap();
     {
         let j = h.service.journal.lock().unwrap();
-        let eff: String =
-            j.db.query_row(
-                "SELECT operation FROM execution_effects WHERE admission_id=2",
+        let (eff, rep_st): (String, String) = j
+            .db
+            .query_row(
+                "SELECT e.operation, r.state FROM execution_effects e JOIN replacements r ON r.admission_id=e.admission_id WHERE e.admission_id=2",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(eff, "replace_stop");
-        j.db.execute(
-            "UPDATE replacements SET state='stopped' WHERE admission_id=2",
-            [],
-        )
-        .unwrap();
+        assert_eq!((eff.as_str(), rep_st.as_str()), ("replace_stop", "stopped"));
     }
-    crate::operator::replace_once(&h.service, &h.configuration).unwrap();
+    let reopened = ControlService::open(
+        &h.configuration.paths.journal,
+        xmsg::client::current_uid(),
+        h.configuration.control.clone(),
+        ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+    )
+    .unwrap()
+    .fixture_attributed("worker");
+    reopened.journal.lock().unwrap().runtime_policy =
+        h.service.journal.lock().unwrap().runtime_policy.clone();
+    crate::supervisor::reconcile_on_start(&h.configuration.paths.runtime_root, &reopened, h.now)
+        .unwrap();
+    crate::operator::replace_once(&reopened, &h.configuration).unwrap();
     crate::operator::dispatch_once_inner(
-        &h.service,
+        &reopened,
         &h.configuration,
         &mut h.launched,
         Some(h.fixture.clone()),
     )
     .unwrap();
-    let gen_now: i64 = h
-        .service
+    let gen_now: i64 = reopened
         .journal
         .lock()
         .unwrap()
@@ -5710,5 +5726,285 @@ fn l1_replacement_inherits_turn_cap_and_content_budget() {
     let rep: ResolvedDispatch = serde_json::from_str(&rep_resolved).unwrap();
     assert_eq!(rep.budget.max_prompt_turns, orig.budget.max_prompt_turns);
     assert_eq!(rep.budget.max_content_bytes, orig.budget.max_content_bytes);
+
+    // Launch gen 2 and prove content admission on gen 2 enforces the inherited max_content_bytes.
+    let obs2 = crate::operator::dispatch_once_inner(
+        &h.service,
+        &h.configuration,
+        &mut h.launched,
+        Some(h.fixture.clone()),
+    )
+    .unwrap()
+    .unwrap();
+    let binding = h
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .proxy_binding(&obs2.identity)
+        .unwrap();
+    let oversized = crate::membership::ContentRecord {
+        message_id: "m-over".into(),
+        from_name: "sender".into(),
+        text: "x".repeat(orig.budget.max_content_bytes as usize + 1),
+        envelope: "data".into(),
+        origin: xmsg::client::Origin {
+            node: "node".into(),
+            id: None,
+            service: Some("sender".into()),
+            label: None,
+        },
+        attachments: vec![],
+        in_reply_to: None,
+    };
+    let mut store = &h.service;
+    assert!(matches!(
+        crate::membership::ContentStore::commit(&mut store, &binding, &oversized),
+        Err(crate::membership::MembershipError::ContentLimit)
+    ));
+    cleanup_launched(&mut h);
+}
+
+#[test]
+fn f1_stop_admitted_during_fence_cancels_without_bumping_generation() {
+    let mut h = replace_harness(false);
+    let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
+    h.service
+        .lifecycle(peer(), replace_req("rep-f1", 1, None), h.now)
+        .unwrap();
+
+    // Hook fires right after stop_for_replace finishes, before fence/record commits.
+    let service_ref = &h.service;
+    let now = h.now;
+    let admit_stop = || {
+        let stop = service_ref
+            .lifecycle(
+                peer(),
+                ControlRequest {
+                    version: 1,
+                    request_id: "stop-during-fence".into(),
+                    target: Some(Target::Execution {
+                        session_id: "session-1".into(),
+                        generation: 1,
+                    }),
+                    action: Action::Stop(EmptyArgs::default()),
+                    deadline: None,
+                },
+                now,
+            )
+            .unwrap();
+        assert!(matches!(
+            stop.receipt.authorization,
+            crate::protocol::Authorization::Allowed { .. }
+        ));
+    };
+    crate::operator::replace_once_with_hooks(
+        &h.service,
+        &h.configuration,
+        Some(&admit_stop),
+        false,
+    )
+    .unwrap();
+    crate::operator::serve_pass_with_fixture(
+        &h.service,
+        &h.configuration,
+        &mut h.launched,
+        Some(h.fixture.clone()),
+    );
+
+    let status = read_status(
+        &h,
+        Target::Session {
+            session_id: "session-1".into(),
+        },
+        "status-f1",
+    );
+    assert_eq!(status.generation, 1);
+    assert_eq!(
+        status.replacement.unwrap().state,
+        crate::protocol::ReplacementState::Cancelled
+    );
+    let gen2_execs: i64 = h
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT COUNT(*) FROM executions WHERE session_id='session-1' AND generation=2",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(gen2_execs, 0);
+    cleanup_launched(&mut h);
+}
+
+#[test]
+fn f2_revoke_between_admission_and_launch_blocks_gen2() {
+    for revoke_verb in [Verb::Dispatch, Verb::Replace] {
+        let mut h = replace_harness(false);
+        let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
+        h.service
+            .lifecycle(peer(), replace_req("rep-f2", 1, None), h.now)
+            .unwrap();
+        crate::operator::replace_once(&h.service, &h.configuration).unwrap();
+
+        // Revoke the grant between admission/record and launch.
+        {
+            let mut cfg = h.configuration.control.clone();
+            cfg.grants.retain(|g| g.verb != revoke_verb);
+            let j = h.service.journal.lock().unwrap();
+            j.db.execute(
+                "UPDATE configuration SET body=?1 WHERE singleton=1",
+                [serde_json::to_string(&cfg).unwrap()],
+            )
+            .unwrap();
+        }
+
+        crate::operator::serve_pass_with_fixture(
+            &h.service,
+            &h.configuration,
+            &mut h.launched,
+            Some(h.fixture.clone()),
+        );
+        let gen2_execs: i64 = h
+            .service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM executions WHERE session_id='session-1' AND generation=2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            gen2_execs, 0,
+            "revoking {revoke_verb:?} between admission and launch still launched gen 2"
+        );
+        cleanup_launched(&mut h);
+    }
+}
+
+#[test]
+fn g1_definitive_fence_refusal_is_not_treated_as_already_over() {
+    let mut h = replace_harness(false);
+    let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
+
+    // Admit replace with a 1s deadline, let it expire before replace_once runs -> stop_for_replace
+    // returns definitive refusal DeadlineExpired -> must become stop_unknown, never launch gen 2.
+    let t = crate::runtime_process::unix_now().unwrap();
+    let mut req = replace_req("rep-g1", 1, None);
+    req.deadline = Some(t + 1);
+    h.service.lifecycle(peer(), req, t).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    crate::operator::replace_once(&h.service, &h.configuration).unwrap();
+    let status = read_status(
+        &h,
+        Target::Session {
+            session_id: "session-1".into(),
+        },
+        "st-g1",
+    );
+    assert_eq!(status.generation, 1);
+    assert_eq!(
+        status.replacement.unwrap().state,
+        crate::protocol::ReplacementState::StopUnknown
+    );
+    // Retry after stop_unknown with a fresh valid request succeeds when gen 1 is stopped.
+    let retry = h
+        .service
+        .lifecycle(peer(), replace_req("rep-g1-retry", 1, None), t + 2)
+        .unwrap();
+    assert!(matches!(
+        retry.receipt.authorization,
+        crate::protocol::Authorization::Allowed { .. }
+    ));
+    crate::operator::replace_once(&h.service, &h.configuration).unwrap();
+    let st2 = read_status(
+        &h,
+        Target::Session {
+            session_id: "session-1".into(),
+        },
+        "st-g1-2",
+    );
+    assert_eq!(st2.generation, 2);
+    cleanup_launched(&mut h);
+}
+
+#[test]
+fn g6_unknown_execution_is_not_already_over() {
+    let mut h = replace_harness(false);
+    let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
+    {
+        let j = h.service.journal.lock().unwrap();
+        j.db.execute(
+            "UPDATE executions SET state='unknown' WHERE session_id='session-1' AND generation=1",
+            [],
+        )
+        .unwrap();
+    }
+    // Remove supervisor socket so stop_for_replace cannot prove the unknown execution gone.
+    let sock = h
+        .configuration
+        .paths
+        .runtime_root
+        .join(component("session-1", 1))
+        .join("supervisor.sock");
+    let _ = fs::remove_file(sock);
+
+    h.service
+        .lifecycle(peer(), replace_req("rep-g6", 1, None), h.now)
+        .unwrap();
+    crate::operator::replace_once(&h.service, &h.configuration).unwrap();
+
+    let status = read_status(
+        &h,
+        Target::Session {
+            session_id: "session-1".into(),
+        },
+        "st-g6",
+    );
+    assert_eq!(status.generation, 1);
+    assert_eq!(
+        status.replacement.unwrap().state,
+        crate::protocol::ReplacementState::StopUnknown
+    );
+    cleanup_launched(&mut h);
+}
+
+#[test]
+fn r1b_team_replace_grant_authorizes_nothing() {
+    let mut h = replace_harness(false);
+    let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
+    {
+        let mut cfg = h.configuration.control.clone();
+        cfg.grants.retain(|g| g.verb != Verb::Replace);
+        cfg.grants.push(Grant {
+            principal: "worker".into(),
+            verb: Verb::Replace,
+            target: GrantTarget::Team {
+                team_id: "team-a".into(),
+            },
+        });
+        let j = h.service.journal.lock().unwrap();
+        j.db.execute(
+            "UPDATE configuration SET body=?1 WHERE singleton=1",
+            [serde_json::to_string(&cfg).unwrap()],
+        )
+        .unwrap();
+    }
+    let denied = h
+        .service
+        .lifecycle(peer(), replace_req("rep-r1b", 1, None), h.now)
+        .unwrap();
+    assert_eq!(
+        denied.receipt.authorization,
+        crate::protocol::Authorization::Denied {
+            code: "grant_denied".into()
+        }
+    );
     cleanup_launched(&mut h);
 }

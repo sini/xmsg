@@ -402,6 +402,8 @@ When an execution's context is spent (`context_exhausted`) or an operator reques
 a fresh generation, `replace` targets `Target::Execution { session_id, generation: N }`
 with `reason` (`context_exhausted` or `operator`) and an optional `note`
 (`<= MAX_TEXT_BYTES`). `replace` is never automatic; a caller issues it explicitly.
+A `Team` grant for `replace` authorizes nothing (`replace` requires an `Execution`
+or `Session` grant, or template delegation).
 Only one active replacement is allowed per session at a time, and an explicitly
 admitted `stop` on the same generation cancels a pending replacement.
 
@@ -417,9 +419,10 @@ admitted `stop` on the same generation cancels a pending replacement.
    If ownership fails, it enters terminal `record_failed` without bumping.
 3. **Launch:** `dispatch` selection launches generation `N + 1` once, reusing
    `N`'s worktree with `base_revision` set to `result_revision` and rendering the
-   replacement record as the first prompt. Pre-launch failures derive
-   `launch_failed` and interrupted launches derive `launch_unknown` without
-   automatic retry; a deliberate retry targets the current generation.
+   replacement record as the first prompt. Pre-launch failures (including template
+   or policy drift between admission and launch) derive `launch_failed` and
+   interrupted launches derive `launch_unknown` without automatic retry; a
+   deliberate retry targets the current generation.
 
 `StatusReport` includes `replacement: { from_generation, to_generation, state, reason } | null`
 (the newest replacement for the session), where `state` is `admitted`, `stopped`,
