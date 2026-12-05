@@ -63,6 +63,7 @@ autocancel = len(sys.argv) > 3 and sys.argv[3] == "autocancel"
 close_self = len(sys.argv) > 3 and sys.argv[3] == "close-self"
 close_advertised = len(sys.argv) > 3 and sys.argv[3] == "close-advertised"
 ignore_eof = len(sys.argv) > 3 and sys.argv[3] == "close-ignore-eof"
+idle_notify = len(sys.argv) > 3 and sys.argv[3] == "idlenotify"
 prompt_id = None
 
 def configuration():
@@ -175,6 +176,16 @@ for raw in sys.stdin:
                 "code": -32601, "message": "unsupported fake method"}}), flush=True)
         continue
     print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": result}), flush=True)
+    if idle_notify and method == "session/prompt":
+        # The turn has ended; once the test holds the journal, emit an idle notification.
+        with socket.socket(socket.AF_UNIX) as gate:
+            gate.connect(sys.argv[4])
+            gate.sendall(b"I")
+            if gate.recv(1) != b"G":
+                sys.exit(2)
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": session, "update": {"sessionUpdate": "available_commands_update",
+            "availableCommands": []}}}), flush=True)
 
 if len(sys.argv) > 3 and sys.argv[3].startswith("close-"):
     with open(base + ".close-eof", "w", encoding="utf-8") as output:
