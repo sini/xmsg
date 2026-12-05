@@ -315,6 +315,7 @@
   "multiplexer_live_tui_survives_a_busy_journal",
   "multiplexer_pane_does_not_inherit_the_tmux_server_environment",
   "multiplexer_prompt_verbs_are_refused_not_supported",
+  "multiplexer_runtime_answers_its_socket_while_the_journal_is_busy",
   "multiplexer_runtime_starts_in_the_configured_systemd_scope",
   "multiplexer_teammate_is_readopted_by_a_restarted_serve",
   "multiplexer_tui_exit_settles_the_generation",
