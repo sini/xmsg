@@ -86,11 +86,16 @@ class FixtureState:
         self.client_hellos = []
         self.client_frames = []
         self.ws_conns = []
+        self.ws_cond = threading.Condition()
         self.login_hits = 0
         self.records = {}  # cookie -> {"revoked": bool}
         self.idp_auto_approve = False
         self.idp_origin = ""
         self.app_origin = ""
+
+    def wait_for_ws_conns(self, expected: int, timeout: float = 5.0) -> None:
+        with self.ws_cond:
+            self.ws_cond.wait_for(lambda: len(self.ws_conns) >= expected, timeout=timeout)
 
     def ssr_html(self, signed_in: bool, cross_site: bool = False) -> str:
         if not signed_in:
@@ -204,7 +209,9 @@ def make_handler(state: FixtureState):
                 self.send_header("Sec-WebSocket-Protocol", "xmsg.mission-control.v1")
                 self.end_headers()
                 conn = self.connection
-                state.ws_conns.append(conn)
+                with state.ws_cond:
+                    state.ws_conns.append(conn)
+                    state.ws_cond.notify_all()
                 self._serve_ws(conn)
                 return
 
@@ -624,7 +631,7 @@ def main():
                     state.client_frames.clear()
                     conns_before = len(state.ws_conns)
                     ws_send_close(state.ws_conns[-1], 4401, "auth expired")
-                    page.wait_for_timeout(150)
+                    state.wait_for_ws_conns(conns_before + 1)
                     page.wait_for_selector("[data-connection-badge='Delayed']", timeout=5000)
                     assert len(state.ws_conns) == conns_before + 1
                     fleet_4401 = [f for f in state.client_frames if f.get("type") == "subscribe" and f.get("sub") == "fleet"]
@@ -634,7 +641,7 @@ def main():
                     state.client_frames.clear()
                     conns_before = len(state.ws_conns)
                     ws_send_close(state.ws_conns[-1], 4403, "policy changed")
-                    page.wait_for_timeout(150)
+                    state.wait_for_ws_conns(conns_before + 1)
                     page.wait_for_selector("[data-connection-badge='Delayed']", timeout=5000)
                     assert len(state.ws_conns) == conns_before + 1
                     subs_4403 = [f for f in state.client_frames if f.get("type") == "subscribe"]
