@@ -1106,14 +1106,18 @@ pub async fn run_leaf_inbox_task(
                     continue;
                 }
 
+                let service_only = msg.v == Some(crate::fed::SERVICE_ONLY_WIRE_VERSION);
                 let leaf_name = crate::surface::leaf_service_name(&leaf_principal);
                 let target_session_id = msg.to.clone().unwrap_or_else(|| leaf_name.to_string());
                 // Replies go back to the hub this message came from (A-2).
                 let ret_host = peer_name.clone();
 
-                // F1 (liveness): If target is not the leaf principal, do not enqueue it locally.
-                // Ack at the hub and reply not_found to the sender.
-                if target_session_id != leaf_name {
+                // F1 (liveness): If target is not the leaf principal (or a strict service send
+                // targets a non-service leaf), do not enqueue it locally. Ack at the hub and
+                // reply not_found to the sender.
+                if (service_only && !leaf_principal.starts_with("svc:"))
+                    || target_session_id != leaf_name
+                {
                     tracing::warn!(
                         "message {} target '{target_session_id}' does not match leaf principal '{leaf_principal}'; rejecting and acking at hub",
                         msg.id
@@ -1292,8 +1296,9 @@ pub async fn run_leaf_inbox_task(
                         storage::insert_message(&tx, &msg_record)
                     }
                     .map_err(|e| AppError::Internal(e.to_string()))?;
-                    let queued = storage::insert_svc_message_with_cap(&tx, &svc_msg, cap)
-                        .map_err(|e| AppError::Internal(e.to_string()))?;
+                    let queued =
+                        storage::insert_svc_message_with_expiry(&tx, &svc_msg, cap, msg.expires_at)
+                            .map_err(|e| AppError::Internal(e.to_string()))?;
                     if !queued {
                         return Err(AppError::ServiceUnavailable(
                             "svc message queue is full".to_string(),

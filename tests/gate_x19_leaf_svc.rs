@@ -3382,3 +3382,305 @@ async fn leaf_replay_acks_pruned_delivery_and_waits_for_unacked_service_message(
     assert!(storage::is_svc_message_acked(&conn, fresh).unwrap());
     worker.abort();
 }
+
+async fn send_service_via_agent_sock(
+    sock_path: &Path,
+    to: &str,
+    text: &str,
+    expires_at: Option<i64>,
+) -> serde_json::Value {
+    let stream = UnixStream::connect(sock_path).await.unwrap();
+    let (reader, mut writer) = stream.into_split();
+    let mut reader = BufReader::new(reader);
+    let mut frame = serde_json::json!({
+        "action": "send_service",
+        "to": to,
+        "text": text,
+    });
+    if let Some(deadline) = expires_at {
+        frame["expires_at"] = serde_json::json!(deadline);
+    }
+    writer
+        .write_all(format!("{frame}\n").as_bytes())
+        .await
+        .unwrap();
+    read_json_line(&mut reader).await
+}
+
+#[tokio::test]
+async fn strict_service_delivery_through_leaf_mailbox_succeeds_and_enforces_expiry() {
+    let creds_hub = generate_self_signed_ed25519("hub").unwrap();
+    let creds_leaf = generate_self_signed_ed25519("leaf").unwrap();
+
+    let hub = create_hub_test_node(
+        "hub",
+        vec![PeerConfig {
+            observe_labels: false,
+            name: "leaf".to_string(),
+            address: "127.0.0.1:0".to_string(),
+            pin: Some(creds_leaf.2.clone()),
+            ca: None,
+            identities: None,
+            allow: vec!["send".to_string(), "reply".to_string()],
+            from: None,
+            leaf: true,
+            principals: Vec::new(),
+            targets: None,
+            dial: None,
+        }],
+        creds_hub.clone(),
+    )
+    .await;
+
+    let leaf = create_leaf_test_node(
+        "leaf",
+        vec![PeerConfig {
+            observe_labels: false,
+            name: "hub".to_string(),
+            address: hub.fed_addr.to_string(),
+            pin: Some(creds_hub.2.clone()),
+            ca: None,
+            identities: None,
+            allow: vec!["send".to_string(), "reply".to_string()],
+            from: None,
+            leaf: false,
+            principals: Vec::new(),
+            targets: None,
+            dial: None,
+        }],
+        creds_leaf.clone(),
+        "svc:guard",
+    )
+    .await;
+
+    let (_sock, _claude_rx) =
+        create_claude_session_fixture(&hub.proc_root, &hub.sessions_dir, "sess-alice", "alice");
+
+    let expired = send_service_via_agent_sock(
+        &hub.agent_sock,
+        "guard@leaf",
+        "too late",
+        Some(xmsg::storage::now_epoch_secs() - 1),
+    )
+    .await;
+    assert_eq!(expired["status"], "error", "{expired}");
+
+    let deadline = xmsg::storage::now_epoch_secs() + 60;
+    let resp = send_service_via_agent_sock(
+        &hub.agent_sock,
+        "guard@leaf",
+        "Strict guard task",
+        Some(deadline),
+    )
+    .await;
+    assert_eq!(resp["status"], "ok", "{resp}");
+    assert_eq!(resp["outcome"], "queued", "{resp}");
+    let msg_id = resp["message_id"].as_str().unwrap().to_string();
+
+    let (mut reader, mut writer) = connect_svc(&leaf.reg_sock).await;
+    writer
+        .write_all(b"{\"harness\":\"svc\",\"name\":\"guard\"}\n")
+        .await
+        .unwrap();
+    assert_eq!(read_json_line(&mut reader).await["status"], "ok");
+
+    writer
+        .write_all(b"{\"action\":\"poll\",\"waitSecs\":10}\n")
+        .await
+        .unwrap();
+    let delivery = read_json_line(&mut reader).await;
+    assert_eq!(delivery["action"], "deliver", "{delivery}");
+    assert_eq!(delivery["messageId"], msg_id);
+    assert_eq!(delivery["text"], "Strict guard task");
+
+    let ack = serde_json::json!({"action": "ack", "messageId": msg_id});
+    writer
+        .write_all(format!("{ack}\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_json_line(&mut reader).await["status"], "ok");
+    assert_eq!(
+        xmsg::storage::get_message(&leaf.db.lock().unwrap(), &msg_id)
+            .unwrap()
+            .unwrap()
+            .outcome,
+        "delivered"
+    );
+}
+
+#[tokio::test]
+async fn strict_service_delivery_to_leaf_label_refused_without_fallback() {
+    let creds_hub = generate_self_signed_ed25519("hub").unwrap();
+    let creds_leaf = generate_self_signed_ed25519("leaf").unwrap();
+
+    let hub = create_hub_test_node(
+        "hub",
+        vec![PeerConfig {
+            observe_labels: false,
+            name: "leaf".to_string(),
+            address: "127.0.0.1:0".to_string(),
+            pin: Some(creds_leaf.2.clone()),
+            ca: None,
+            identities: None,
+            allow: vec!["send".to_string(), "reply".to_string()],
+            from: None,
+            leaf: true,
+            principals: Vec::new(),
+            targets: None,
+            dial: None,
+        }],
+        creds_hub.clone(),
+    )
+    .await;
+
+    // Leaf configured with a non-service principal (`label-only`, no `svc:` prefix).
+    let leaf = create_leaf_test_node(
+        "leaf",
+        vec![PeerConfig {
+            observe_labels: false,
+            name: "hub".to_string(),
+            address: hub.fed_addr.to_string(),
+            pin: Some(creds_hub.2.clone()),
+            ca: None,
+            identities: None,
+            allow: vec!["send".to_string(), "reply".to_string()],
+            from: None,
+            leaf: false,
+            principals: Vec::new(),
+            targets: None,
+            dial: None,
+        }],
+        creds_leaf,
+        "label-only",
+    )
+    .await;
+
+    let (_sock, claude_rx) =
+        create_claude_session_fixture(&hub.proc_root, &hub.sessions_dir, "sess-alice", "alice");
+
+    let resp = send_service_via_agent_sock(
+        &hub.agent_sock,
+        "label-only@leaf",
+        "must not reach label-only leaf",
+        None,
+    )
+    .await;
+    assert_eq!(resp["status"], "ok", "{resp}");
+    let msg_id = resp["message_id"].as_str().unwrap().to_string();
+
+    let mut got_rejection = false;
+    for _ in 0..100 {
+        let lines = claude_rx.lock().unwrap().clone();
+        if lines
+            .iter()
+            .any(|l| l.contains("not_found") && l.contains(&msg_id))
+        {
+            got_rejection = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        got_rejection,
+        "expected not_found rejection reply for {msg_id}"
+    );
+    assert!(
+        !xmsg::storage::has_svc_message(&leaf.db.lock().unwrap(), &msg_id).unwrap(),
+        "label-only leaf must not enqueue strict service message"
+    );
+}
+
+#[tokio::test]
+async fn strict_service_delivery_refuses_old_leaf_without_downgrade() {
+    let creds_hub = generate_self_signed_ed25519("hub").unwrap();
+    let creds_leaf = generate_self_signed_ed25519("leaf").unwrap();
+
+    let hub = create_hub_test_node(
+        "hub",
+        vec![PeerConfig {
+            observe_labels: false,
+            name: "leaf".to_string(),
+            address: "127.0.0.1:0".to_string(),
+            pin: Some(creds_leaf.2.clone()),
+            ca: None,
+            identities: None,
+            allow: vec!["send".to_string(), "reply".to_string()],
+            from: None,
+            leaf: true,
+            principals: Vec::new(),
+            targets: None,
+            dial: None,
+        }],
+        creds_hub.clone(),
+    )
+    .await;
+
+    let (_sock, _claude_rx) =
+        create_claude_session_fixture(&hub.proc_root, &hub.sessions_dir, "sess-alice", "alice");
+
+    // Queue a strict message while the leaf is offline.
+    let queued =
+        send_service_via_agent_sock(&hub.agent_sock, "guard@leaf", "strict before poll", None)
+            .await;
+    assert_eq!(queued["status"], "ok", "{queued}");
+    assert_eq!(queued["outcome"], "queued", "{queued}");
+
+    // An old leaf polls `/fed/v2/inbox` without `strict_service=1`: hub must refuse (OpDenied)
+    // and never downgrade the queued strict message.
+    let mut old_peers = PeersMap::empty();
+    old_peers
+        .insert(PeerConfig {
+            observe_labels: false,
+            name: "hub".to_string(),
+            address: hub.fed_addr.to_string(),
+            pin: Some(creds_hub.2.clone()),
+            ca: None,
+            identities: None,
+            allow: vec!["send".to_string(), "reply".to_string()],
+            from: None,
+            leaf: false,
+            principals: Vec::new(),
+            targets: None,
+            dial: None,
+        })
+        .unwrap();
+    let old_leaf_fed = FedState {
+        discovery: Default::default(),
+        max_attachment_bytes: xmsg::attachments::DEFAULT_MAX_ATTACHMENT_BYTES,
+        node_name: "leaf".to_string(),
+        peers: (Arc::new(old_peers)).into(),
+        cert_der: creds_leaf.0,
+        cert_chain_der: Vec::new(),
+        key_der: creds_leaf.1,
+        rate_limiter: Arc::new(RateLimiter::new(60, 20)),
+        db: hub.db.clone(),
+        sessions_dirs: vec![PathBuf::new()],
+        agy_config: AgyConfig::default(),
+        agy_store: new_agy_store(),
+        pi_store: new_pi_store(),
+        pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+        svc_store: new_svc_store(),
+        svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+        notify_tx: tokio::sync::broadcast::channel(16).0,
+        max_body: 65536,
+        is_leaf: true,
+        leaf_principal: Some("svc:guard".to_string()),
+        outbound_replies_pushed: Arc::new(AtomicU64::new(0)),
+        dynamic_tls: Default::default(),
+        reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
+        list_queries: Default::default(),
+    };
+    let poll_resp =
+        xmsg::fed::get_federated_inbox_without_strict_service(&old_leaf_fed, "hub", 0).await;
+    assert!(
+        matches!(poll_resp, Err(AppError::OpDenied(_))),
+        "old leaf poll without strict_service=1 must be refused, got: {poll_resp:?}"
+    );
+
+    // Subsequent strict sends to the known-old leaf are refused immediately at queue time.
+    let refused =
+        send_service_via_agent_sock(&hub.agent_sock, "guard@leaf", "strict after old poll", None)
+            .await;
+    assert_eq!(refused["status"], "error", "{refused}");
+    assert_eq!(refused["error"], "denied", "{refused}");
+}

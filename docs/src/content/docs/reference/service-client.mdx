@@ -130,8 +130,11 @@ The service client uses the `agent.sock` action `send_service` with `to`, `text`
 `idempotency_key`. The attachment API adds the optional `attachments` array. Older
 local daemons refuse an unsupported action or field. Federation carries the service-only
 mode in a send envelope with `v: 3` on `/fed/v2/messages`. Existing send and reply envelopes
-keep `v: 2`. An older destination or forwarding hub refuses the newer envelope. Strict service
-sends through a leaf mailbox are refused while that transport lacks a service-only mode.
+keep `v: 2`. An older destination or forwarding hub refuses the newer envelope. For a leaf
+mailbox, the leaf advertises `strict_service=1` on `/fed/v2/inbox`, and the hub delivers
+the strict envelope (`v: 3` and optional `expires_at`) only to the leaf's registered
+`svc:` service (never falling back to a label). An older leaf without `strict_service=1`
+is refused cleanly and never downgraded.
 
 Planned attachment support uses `send_service_with_attachments(to, text, key, refs)`.
 Pass staged attachment references as you would for an ordinary send. The exact service

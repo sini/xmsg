@@ -1344,6 +1344,30 @@ pub async fn deliver_with_in_reply_to(
     origin: Origin,
     in_reply_to: Option<&str>,
 ) -> Result<(String, String, &'static str), AppError> {
+    deliver_with_in_reply_to_until(
+        local,
+        target,
+        from_name,
+        message_id,
+        body,
+        origin,
+        in_reply_to,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn deliver_with_in_reply_to_until(
+    local: &Local<'_>,
+    target: &ResolvedTarget,
+    from_name: &str,
+    message_id: &str,
+    body: &str,
+    origin: Origin,
+    in_reply_to: Option<&str>,
+    expires_at: Option<i64>,
+) -> Result<(String, String, &'static str), AppError> {
     deliver_impl(
         local,
         target,
@@ -1351,7 +1375,7 @@ pub async fn deliver_with_in_reply_to(
         message_id,
         body,
         origin,
-        (in_reply_to, None),
+        (in_reply_to, expires_at),
     )
     .await
 }

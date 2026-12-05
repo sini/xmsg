@@ -475,6 +475,8 @@ async fn f5_hub_pull_and_handoff_step_enforce_check_origin_and_control_chars() {
         body: "hello".to_string(),
         to: Some(VALID_UUID_2.to_string()),
         in_reply_to: None,
+        v: None,
+        expires_at: None,
     };
     assert!(
         xmsg::fed::validate_pulled_message(&valid_pulled).is_ok(),

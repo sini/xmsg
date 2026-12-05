@@ -3182,6 +3182,23 @@ pub fn validate_pulled_message(msg: &FedInboxMessage) -> Result<(), AppError> {
         }
         validate_no_control_chars("in_reply_to", in_reply_to)?;
     }
+    match msg.v {
+        None | Some(WIRE_VERSION) => {
+            if msg.expires_at.is_some() {
+                return Err(AppError::BadRequest(
+                    "a delivery deadline requires a service-only send".into(),
+                ));
+            }
+        }
+        Some(SERVICE_ONLY_WIRE_VERSION) => {
+            crate::surface::validate_service_expiry(msg.expires_at)?;
+        }
+        Some(other) => {
+            return Err(AppError::BadRequest(format!(
+                "unsupported pulled message version {other}"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -3285,6 +3302,10 @@ pub struct FedInboxMessage {
     pub in_reply_to: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
 }
 
 /// One item of a dial-out client's mailbox: a message, or a `list` query it answers on its
@@ -3438,6 +3459,7 @@ pub const LIST_ERROR: &str = "error";
 pub struct ListQueries {
     pending: Mutex<HashMap<String, Vec<PendingList>>>,
     waiting: Mutex<HashMap<String, ListWaiter>>,
+    strict_service_peers: Mutex<HashMap<String, bool>>,
 }
 
 /// A queued `list` query: its ID, whether it is read-only, for a routed list the member
@@ -3451,6 +3473,19 @@ type ListOutcome = Result<(FedListAnswer, String), String>;
 type ListWaiter = (String, tokio::sync::oneshot::Sender<ListOutcome>);
 
 impl ListQueries {
+    pub fn record_leaf_strict_service(&self, peer: &str, supported: bool) {
+        if let Ok(mut map) = self.strict_service_peers.lock() {
+            map.insert(peer.to_string(), supported);
+        }
+    }
+
+    fn leaf_strict_service(&self, peer: &str) -> Option<bool> {
+        self.strict_service_peers
+            .lock()
+            .ok()
+            .and_then(|map| map.get(peer).copied())
+    }
+
     fn ask(
         &self,
         peer: &str,
@@ -5754,6 +5789,8 @@ pub struct FedInboxQuery {
     pub observe_relay: Option<u8>,
     /// `1` when the client answers routed `list` queries under its route's policy.
     pub routed_list: Option<u8>,
+    /// `1` when the client preserves strict `service_only` (`v: 3`, `expires_at`) semantics.
+    pub strict_service: Option<u8>,
 }
 
 async fn fed_get_inbox_handler(
@@ -5769,6 +5806,9 @@ async fn fed_get_inbox_handler(
     if !peer_cfg.leaf {
         return Err(AppError::OpDenied("peer is not a leaf".to_string()));
     }
+    fed_state
+        .list_queries
+        .record_leaf_strict_service(&peer.name, query.strict_service == Some(1));
 
     let admitted = if query.control == Some(true) {
         fed_state.rate_limiter.check_control(&peer.name)
@@ -5874,6 +5914,20 @@ async fn fed_get_inbox_handler(
                     .flatten()
                     .map(|r| r.message_id)
             });
+        let wire_v = wire
+            .get("v")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let expires_at = wire
+            .get("to")
+            .and_then(|to| to.get("expires_at"))
+            .and_then(Value::as_i64);
+        let service_only = wire_v == Some(SERVICE_ONLY_WIRE_VERSION);
+        if (service_only || expires_at.is_some()) && query.strict_service != Some(1) {
+            return Err(AppError::OpDenied(
+                "service-only delivery requires strict_service=1".into(),
+            ));
+        }
         Ok(Some(FedInboxItem::Message(FedInboxMessage {
             id: msg.id,
             origin: msg.origin,
@@ -5881,6 +5935,8 @@ async fn fed_get_inbox_handler(
             attachments: refs,
             to: Some(msg.target_ref),
             in_reply_to,
+            v: service_only.then_some(SERVICE_ONLY_WIRE_VERSION),
+            expires_at,
         })))
     };
 
@@ -6042,9 +6098,18 @@ fn queue_leaf_mailbox_message_in(
     from_name: &str,
     in_reply_to: Option<&str>,
 ) -> Result<DeliveryResponse, AppError> {
-    if envelope.v == SERVICE_ONLY_WIRE_VERSION || envelope.to.expires_at.is_some() {
-        return Err(AppError::OpDenied(
-            "service-only delivery is unavailable through a leaf mailbox".into(),
+    let service_only = envelope.v == SERVICE_ONLY_WIRE_VERSION;
+    if service_only {
+        crate::surface::validate_service_expiry(envelope.to.expires_at)?;
+        if fed_state.list_queries.leaf_strict_service(peer_name) == Some(false) {
+            return Err(AppError::OpDenied(
+                "service-only delivery is unavailable to an older leaf without strict_service support"
+                    .into(),
+            ));
+        }
+    } else if envelope.to.expires_at.is_some() {
+        return Err(AppError::BadRequest(
+            "a delivery deadline requires a service-only send".into(),
         ));
     }
     let current_peers = fed_state.current_peers();
@@ -6903,6 +6968,26 @@ pub async fn get_federated_inbox(
     get_federated_inbox_with_peers(fed_state, &current_peers, peer_name, wait_secs).await
 }
 
+#[doc(hidden)]
+pub async fn get_federated_inbox_without_strict_service(
+    fed_state: &FedState,
+    peer_name: &str,
+    wait_secs: u64,
+) -> Result<Option<FedInboxItem>, AppError> {
+    let current_peers = fed_state.current_peers();
+    Ok(get_federated_inbox_witnessed_with_strict(
+        fed_state,
+        &current_peers,
+        peer_name,
+        wait_secs,
+        None,
+        false,
+        false,
+    )
+    .await?
+    .0)
+}
+
 async fn get_federated_inbox_with_peers(
     fed_state: &FedState,
     current_peers: &PeersMap,
@@ -6955,6 +7040,33 @@ pub(crate) async fn get_federated_inbox_witnessed(
     wait_secs: u64,
     control: Option<bool>,
     advertise: bool,
+) -> Result<
+    (
+        Option<FedInboxItem>,
+        Option<crate::observe_relay::PollWitness>,
+    ),
+    AppError,
+> {
+    get_federated_inbox_witnessed_with_strict(
+        fed_state,
+        current_peers,
+        peer_name,
+        wait_secs,
+        control,
+        advertise,
+        true,
+    )
+    .await
+}
+
+async fn get_federated_inbox_witnessed_with_strict(
+    fed_state: &FedState,
+    current_peers: &PeersMap,
+    peer_name: &str,
+    wait_secs: u64,
+    control: Option<bool>,
+    advertise: bool,
+    strict_service: bool,
 ) -> Result<
     (
         Option<FedInboxItem>,
@@ -7016,7 +7128,12 @@ pub(crate) async fn get_federated_inbox_witnessed(
         } else {
             ""
         };
-        let uri = format!("/fed/v2/inbox?wait={wait_secs}{mode}{capability}&routed_list=1");
+        let strict = if strict_service {
+            "&strict_service=1"
+        } else {
+            ""
+        };
+        let uri = format!("/fed/v2/inbox?wait={wait_secs}{mode}{capability}&routed_list=1{strict}");
         let req = hyper::Request::builder()
             .method("GET")
             .uri(uri)
@@ -7519,7 +7636,13 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                     continue;
                 }
 
+                let service_only = msg.v == Some(SERVICE_ONLY_WIRE_VERSION);
                 let resolved = match authorization {
+                    Ok(()) if service_only => crate::http::resolve_service_target(
+                        &fed_state.agy_config.proc_root,
+                        &fed_state.svc_store,
+                        target_ref,
+                    ),
                     Ok(()) => resolve_target_session_fed(&fed_state, target_ref).await,
                     Err(error) => Err(error),
                 };
@@ -7657,7 +7780,7 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                             continue;
                         }
 
-                        let deliver_res = crate::surface::deliver_with_in_reply_to(
+                        let deliver_res = crate::surface::deliver_with_in_reply_to_until(
                             &fed_state.local(),
                             &target,
                             &from_name,
@@ -7665,6 +7788,7 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                             &msg.body,
                             msg.origin.clone(),
                             msg.in_reply_to.as_deref(),
+                            msg.expires_at,
                         )
                         .await;
 
