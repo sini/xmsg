@@ -264,56 +264,40 @@ async fn spawn_test_node(name: &str, cert_pem: &str, key_pem: &str, peers_json: 
     let stdout = short_sock::StdoutCapture::from_tokio(child.stdout.take().expect("piped stdout"));
     let mut guard = ChildGuard::new(child);
 
-    let http_port = stdout
-        .try_wait_for_port("bound tcp http server", Duration::from_secs(10))
-        .unwrap_or_else(|| {
-            panic!(
-                "node '{name}' did not log 'bound tcp http server' within 10s; stdout:\n{}",
-                stdout.snapshot()
-            )
-        });
-    let fed_port = stdout
-        .try_wait_for_port("bound federation mTLS listener", Duration::from_secs(10))
-        .unwrap_or_else(|| {
-            panic!(
-                "node '{name}' did not log 'bound federation mTLS listener' within 10s; stdout:\n{}",
-                stdout.snapshot()
-            )
-        });
-
-    let mut ready = false;
-    let mut exited = None;
-    for _ in 0..600 {
-        if let Ok(Some(status)) = guard.child_mut().try_wait() {
-            exited = Some(status);
-            break;
+    // Port zero makes the daemon's bind reports the source of the assigned ports.
+    let (http_port, fed_port) = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(status) = guard.child_mut().try_wait().expect("check test node") {
+                let mut err = String::new();
+                if let Some(mut stderr) = guard.child_mut().stderr.take() {
+                    let _ = stderr.read_to_string(&mut err).await;
+                }
+                panic!("node '{name}' exited prematurely with {status}: {err}");
+            }
+            let http = stdout.try_wait_for_port("bound tcp http server", Duration::ZERO);
+            let fed = stdout.try_wait_for_port("bound federation mTLS listener", Duration::ZERO);
+            if let (Some(http_port), Some(fed_port)) = (http, fed) {
+                if UnixStream::connect(&agent_sock).await.is_ok()
+                    && tokio::net::TcpStream::connect(("127.0.0.1", fed_port))
+                        .await
+                        .is_ok()
+                    && tokio::net::TcpStream::connect(("127.0.0.1", http_port))
+                        .await
+                        .is_ok()
+                {
+                    break (http_port, fed_port);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        if std::os::unix::net::UnixStream::connect(&agent_sock).is_ok()
-            && tokio::net::TcpStream::connect(("127.0.0.1", fed_port))
-                .await
-                .is_ok()
-            && tokio::net::TcpStream::connect(("127.0.0.1", http_port))
-                .await
-                .is_ok()
-        {
-            ready = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    if !ready {
-        let mut err = String::new();
-        if let Some(mut stderr) = guard.child_mut().stderr.take() {
-            use tokio::io::AsyncReadExt;
-            let _ = stderr.read_to_string(&mut err).await;
-        }
-        if let Some(status) = exited {
-            panic!("node '{name}' exited prematurely with {status}: {err}");
-        } else {
-            panic!("node '{name}' failed to become ready: {err}");
-        }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "node '{name}' did not become ready; stdout:\n{}",
+            stdout.snapshot()
+        )
+    });
 
     TestNode {
         _tmp: tmp,
