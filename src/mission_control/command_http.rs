@@ -59,7 +59,15 @@ async fn inner(
     fence: Arc<Fence>,
 ) -> Result<WebResponse, Refusal> {
     let record = admission::authenticate(issuer, Route::Command, request.headers()).await?;
-    if matches!(record.class, Class::Machine | Class::Viewer) {
+    if record.class == Class::Viewer
+        || (record.class == Class::Machine
+            && !record
+                .grants
+                .has_permission(super::authority::Permission::Send)
+            && !record
+                .grants
+                .has_permission(super::authority::Permission::Operate))
+    {
         return Err(Refusal::FORBIDDEN);
     }
     let path = request.uri().path();

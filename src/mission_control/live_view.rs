@@ -361,6 +361,7 @@ mod tests {
                 name: "m".into(),
                 scope: vec![super::super::authority::Scope::Fleet],
                 rate: 1,
+                permissions: Vec::new(),
             }
         ));
     }

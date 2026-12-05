@@ -72,7 +72,7 @@ fn g6_an_email_bound_to_another_subject_does_not_hide_a_valid_group_grant() {
     let allowed = login(&authority, Some("a@example.test"), "different", &["ops"])
         .expect("a binding mismatch excludes the email entry, not the group entry");
     assert!(matches!(allowed.record.grants, Grants::Granted {
-        preset: GrantPreset::Operator, grant_name, ..
+        preset: Some(GrantPreset::Operator), grant_name, ..
     } if grant_name == "ops"));
     assert!(matches!(
         login(&authority, Some("a@example.test"), "different", &[]),
@@ -286,4 +286,425 @@ fn g10_extending_a_legacy_viewer_in_mixed_policy_keeps_its_session() {
         .apply_login_policy(viewer_policy(expiry - 60), None)
         .unwrap();
     assert!(authority.admit(&viewer.handle, Carrier::Cookie).is_err());
+}
+
+#[test]
+fn g2_subject_selector_narrows_email_owner_and_revokes_on_apply() {
+    let (dir, mut config) = fixture(policy(json!([
+        {"name":"email-owner", "match":{"email":"owner@example.test"}, "preset":"owner", "expires_at":"never"},
+        {"name":"other-owner", "match":{"email":"other@example.test"}, "preset":"owner", "expires_at":"never"}
+    ])));
+    config.allowlist.clear();
+    let authority = Authority::open(dir.path(), config).unwrap();
+    let issued = authority
+        .login_with_grants(
+            &claims(ISSUER, Some("owner@example.test"), "sub-1", &[]),
+            ISSUER,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+    assert_eq!(issued.record.grants, Grants::Owner);
+
+    authority
+        .apply_login_policy(
+            ViewerPolicy::default(),
+            Some(policy(json!([
+                {"name":"email-owner", "match":{"email":"owner@example.test"}, "preset":"owner", "expires_at":"never"},
+                {"name":"other-owner", "match":{"email":"other@example.test"}, "preset":"owner", "expires_at":"never"},
+                {"name":"sub-narrow", "match":{"subject":{"iss":ISSUER,"sub":"sub-1"}},
+                 "permissions":["observe","send"], "scope":[{"kind":"node","node":"here"}], "expires_at":"never"}
+            ]))),
+        )
+        .unwrap();
+    assert!(authority.admit(&issued.handle, Carrier::Cookie).is_err());
+
+    let narrowed = authority
+        .login_with_grants(
+            &claims(ISSUER, Some("owner@example.test"), "sub-1", &[]),
+            ISSUER,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+    assert_eq!(narrowed.record.class, Class::Browser);
+    assert!(narrowed
+        .record
+        .grants
+        .is_coarse_projection(narrowed.record.class));
+    assert!(!narrowed.record.grants.allows_device());
+    assert!(narrowed.record.grants.has_permission(Permission::Send));
+    assert!(!narrowed.record.grants.has_permission(Permission::Admin));
+    assert!(authority
+        .mint_machine(&narrowed.record.principal, "m", vec![Scope::Fleet], None, 1)
+        .is_err());
+
+    let other_sub = authority
+        .login_with_grants(
+            &claims(ISSUER, Some("other@example.test"), "sub-2", &[]),
+            ISSUER,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+    assert_eq!(other_sub.record.grants, Grants::Owner);
+}
+
+#[test]
+fn g2_arbitrary_permissions_enforce_admin_device_and_projection() {
+    let expiry = now() + 300;
+    let (dir, mut config) = fixture(policy(json!([
+        {"name":"custom-admin", "match":{"subject":{"iss":ISSUER,"sub":"admin-sub"}},
+         "permissions":["admin","observe_full","observe"], "scope":[{"kind":"node","node":"here"}], "expires_at":expiry},
+        {"name":"coarse-admin", "match":{"subject":{"iss":ISSUER,"sub":"coarse-sub"}},
+         "permissions":["admin","observe"], "scope":[{"kind":"node","node":"here"}], "expires_at":expiry},
+        {"name":"custom-device", "match":{"subject":{"iss":ISSUER,"sub":"dev-sub"}},
+         "permissions":["device","observe"], "scope":[{"kind":"node","node":"here"}], "expires_at":"never"}
+    ])));
+    config.allowlist.clear();
+    let authority = Authority::open(dir.path(), config).unwrap();
+
+    let admin_user = authority
+        .login_with_grants(
+            &claims(ISSUER, None, "admin-sub", &[]),
+            ISSUER,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+    assert!(!admin_user
+        .record
+        .grants
+        .is_coarse_projection(admin_user.record.class));
+    assert!(!admin_user.record.grants.allows_device());
+    assert!(matches!(
+        authority.mint_machine_with_permissions(
+            &admin_user.record.principal,
+            "m-send-escalate",
+            vec![Scope::Node {
+                node: "here".into(),
+            }],
+            None,
+            2,
+            Some(vec![Permission::Send]),
+        ),
+        Err(AuthorityError::Denied)
+    ));
+    assert!(matches!(
+        authority.mint_machine_with_permissions(
+            &admin_user.record.principal,
+            "m-fleet-escalate",
+            vec![Scope::Fleet],
+            None,
+            2,
+            Some(vec![Permission::ObserveFull]),
+        ),
+        Err(AuthorityError::Denied)
+    ));
+    let machine = authority
+        .mint_machine_with_permissions(
+            &admin_user.record.principal,
+            "m-obs",
+            vec![Scope::Node {
+                node: "here".into(),
+            }],
+            None,
+            2,
+            Some(vec![Permission::ObserveFull]),
+        )
+        .unwrap();
+    assert!(authority.admit(&machine.handle, Carrier::Bearer).is_ok());
+
+    let coarse_user = authority
+        .login_with_grants(
+            &claims(ISSUER, None, "coarse-sub", &[]),
+            ISSUER,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+    let coarse_machine = authority
+        .mint_machine(
+            &coarse_user.record.principal,
+            "m-coarse",
+            vec![Scope::Node {
+                node: "here".into(),
+            }],
+            None,
+            2,
+        )
+        .unwrap();
+    assert!(coarse_machine
+        .record
+        .grants
+        .is_coarse_projection(coarse_machine.record.class));
+
+    let dev_user = authority
+        .login_with_grants(
+            &claims(ISSUER, None, "dev-sub", &[]),
+            ISSUER,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+    assert!(dev_user
+        .record
+        .grants
+        .is_coarse_projection(dev_user.record.class));
+    assert!(dev_user.record.grants.allows_device());
+    assert!(authority
+        .mint_machine(&dev_user.record.principal, "m", vec![Scope::Fleet], None, 1)
+        .is_err());
+}
+
+#[test]
+fn g2_subject_narrows_allowlist_owner_and_revokes_machine_and_delegated() {
+    let (dir, config) = fixture(GrantPolicy::default());
+    let authority = Authority::open(dir.path(), config.clone()).unwrap();
+    let owner = authority
+        .login_with_grants(
+            &claims(ISSUER, Some("owner@example.test"), "sub-1", &[]),
+            ISSUER,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+    let machine = authority
+        .mint_machine(&owner.record.principal, "m1", vec![Scope::Fleet], None, 2)
+        .unwrap();
+    let delegated = authority
+        .mint_delegated(
+            &owner.record.principal,
+            crate::mission_control::authority::DelegatedGrant {
+                holder: "agent".into(),
+                verbs: vec!["send".into()],
+                targets: vec![crate::mission_control::authority::Target {
+                    node: "here".into(),
+                    endpoint: "a@here".into(),
+                }],
+                presenter: None,
+                expires_at: now() + 300,
+                rate: 1,
+                read_scope: None,
+                confirm_verbs: Vec::new(),
+            },
+        )
+        .unwrap();
+    assert!(authority.admit(&machine.handle, Carrier::Bearer).is_ok());
+
+    let mut narrowed_config = config;
+    narrowed_config.grant_policy = policy(json!([
+        {"name":"narrow-sub", "match":{"subject":{"iss":ISSUER,"sub":"sub-1"}},
+         "preset":"operator", "scope":[{"kind":"node","node":"here"}], "expires_at":"never"}
+    ]));
+    authority
+        .apply_login_policy(
+            ViewerPolicy::default(),
+            Some(narrowed_config.grant_policy.clone()),
+        )
+        .unwrap();
+    assert!(matches!(
+        authority.admit(&machine.handle, Carrier::Bearer),
+        Err(AuthorityError::Denied)
+    ));
+    assert!(matches!(
+        authority.admit(&delegated.handle, Carrier::Bearer),
+        Err(AuthorityError::Denied)
+    ));
+    assert!(authority
+        .mint_machine(&owner.record.principal, "m2", vec![Scope::Fleet], None, 2)
+        .is_err());
+    drop(authority);
+
+    let reopened = Authority::open(dir.path(), narrowed_config).unwrap();
+    assert!(matches!(
+        reopened.admit(&owner.handle, Carrier::Cookie),
+        Err(AuthorityError::Denied)
+    ));
+    assert!(matches!(
+        reopened.admit(&machine.handle, Carrier::Bearer),
+        Err(AuthorityError::Denied)
+    ));
+}
+
+#[test]
+fn g2_subject_selector_requires_matching_issuer() {
+    let (dir, mut config) = fixture(policy(json!([
+        {"name":"other-iss-sub", "match":{"subject":{"iss":"https://other.example.test","sub":"sub-1"}},
+         "preset":"viewer", "scope":[{"kind":"node","node":"here"}], "expires_at":"never"},
+        {"name":"email-owner", "match":{"email":"owner@example.test"},
+         "preset":"owner", "expires_at":"never"}
+    ])));
+    config.allowlist.clear();
+    let authority = Authority::open(dir.path(), config).unwrap();
+    let logged = authority
+        .login_with_grants(
+            &claims(ISSUER, Some("owner@example.test"), "sub-1", &[]),
+            ISSUER,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+    assert_eq!(logged.record.grants, Grants::Owner);
+}
+
+#[test]
+fn g2_email_owner_regranted_without_admin_loses_machine_and_mint() {
+    let (dir, mut config) = fixture(policy(json!([
+        {"name":"email-owner", "match":{"email":"owner@example.test"},
+         "preset":"owner", "expires_at":"never"}
+    ])));
+    config.allowlist.clear();
+    let authority = Authority::open(dir.path(), config).unwrap();
+    let owner = authority
+        .login_with_grants(
+            &claims(ISSUER, Some("owner@example.test"), "sub-1", &[]),
+            ISSUER,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+    let machine = authority
+        .mint_machine(&owner.record.principal, "m1", vec![Scope::Fleet], None, 2)
+        .unwrap();
+    assert!(authority.admit(&machine.handle, Carrier::Bearer).is_ok());
+
+    authority
+        .apply_login_policy(
+            ViewerPolicy::default(),
+            Some(policy(json!([
+                {"name":"email-op", "match":{"email":"owner@example.test"},
+                 "preset":"operator", "scope":[{"kind":"node","node":"here"}], "expires_at":"never"}
+            ]))),
+        )
+        .unwrap();
+    assert!(matches!(
+        authority.admit(&machine.handle, Carrier::Bearer),
+        Err(AuthorityError::Denied)
+    ));
+    assert!(authority
+        .mint_machine(&owner.record.principal, "m2", vec![Scope::Fleet], None, 2)
+        .is_err());
+}
+
+#[test]
+fn g2_upgrade_from_g1_decision_without_permissions_survives_restart() {
+    let (dir, mut config) = fixture(policy(json!([
+        {"name":"operators", "match":{"group":"ops"},
+         "preset":"operator", "scope":[{"kind":"node","node":"here"}], "expires_at":"never"}
+    ])));
+    config.allowlist.clear();
+    let authority = Authority::open(dir.path(), config.clone()).unwrap();
+    let logged = login(&authority, None, "op-1", &["ops"]).unwrap();
+    drop(authority);
+
+    let conn = rusqlite::Connection::open(dir.path().join("authority.sqlite")).unwrap();
+    let raw: String = conn
+        .query_row(
+            "SELECT decision FROM general_records WHERE record_id = ?1",
+            [&logged.record.record_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    parsed["chosen"]
+        .as_object_mut()
+        .unwrap()
+        .remove("permissions");
+    conn.execute(
+        "UPDATE general_records SET decision = ?1 WHERE record_id = ?2",
+        rusqlite::params![parsed.to_string(), &logged.record.record_id],
+    )
+    .unwrap();
+    drop(conn);
+
+    let reopened = Authority::open(dir.path(), config).unwrap();
+    let admitted = reopened.admit(&logged.handle, Carrier::Cookie).unwrap();
+    assert!(admitted.grants.has_permission(Permission::Operate));
+    assert!(!admitted.grants.is_coarse_projection(admitted.class));
+}
+
+#[test]
+fn g2_narrowed_minter_revokes_out_of_scope_machine_and_keeps_in_scope_control() {
+    let (dir, mut config) = fixture(policy(json!([
+        {"name":"fleet-owner", "match":{"email":"owner@example.test"},
+         "preset":"owner", "expires_at":"never"}
+    ])));
+    config.allowlist.clear();
+    let authority = Authority::open(dir.path(), config).unwrap();
+    let owner = authority
+        .login_with_grants(
+            &claims(ISSUER, Some("owner@example.test"), "sub-1", &[]),
+            ISSUER,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+
+    let fleet_machine = authority
+        .mint_machine_with_permissions(
+            &owner.record.principal,
+            "m-fleet",
+            vec![Scope::Fleet],
+            None,
+            2,
+            Some(vec![Permission::Send]),
+        )
+        .unwrap();
+    let here_machine = authority
+        .mint_machine_with_permissions(
+            &owner.record.principal,
+            "m-here",
+            vec![Scope::Node {
+                node: "here".into(),
+            }],
+            None,
+            2,
+            Some(vec![Permission::Send]),
+        )
+        .unwrap();
+    assert!(authority
+        .admit(&fleet_machine.handle, Carrier::Bearer)
+        .is_ok());
+    assert!(authority
+        .admit(&here_machine.handle, Carrier::Bearer)
+        .is_ok());
+
+    authority
+        .apply_login_policy(
+            ViewerPolicy::default(),
+            Some(policy(json!([
+                {"name":"here-admin", "match":{"email":"owner@example.test"},
+                 "permissions":["admin","send","observe_full","observe"],
+                 "scope":[{"kind":"node","node":"here"}], "expires_at":"never"}
+            ]))),
+        )
+        .unwrap();
+    assert!(matches!(
+        authority.admit(&fleet_machine.handle, Carrier::Bearer),
+        Err(AuthorityError::Denied)
+    ));
+    assert!(authority
+        .admit(&here_machine.handle, Carrier::Bearer)
+        .is_ok());
 }
