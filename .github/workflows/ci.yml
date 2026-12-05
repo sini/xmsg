@@ -61,7 +61,7 @@ env:
 # evaluator divergence is not what its CI tests.
 jobs:
   pairing-acceptance:
-    if: ${{ !inputs.client_build_probe && github.event_name != 'schedule' }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -80,7 +80,7 @@ jobs:
         run: python3 scripts/pairing-two-daemon-acceptance.py target/debug/xmsg
 
   pairing-mutants:
-    if: ${{ !inputs.client_build_probe && github.event_name != 'schedule' }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -109,7 +109,7 @@ jobs:
           if-no-files-found: error
 
   pairing-mutants-completion:
-    if: ${{ always() && !inputs.client_build_probe && github.event_name != 'schedule' }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always() && !inputs.client_build_probe && github.event_name != 'schedule') }}
     needs: [pairing-mutants]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -131,7 +131,7 @@ jobs:
             pairing-mutants-results/pairing-mutants-*/pairing-mutants-completion.json
 
   mission-control-command-mutants:
-    if: ${{ !inputs.client_build_probe && github.event_name != 'schedule' }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
@@ -150,7 +150,7 @@ jobs:
         run: python3 scripts/mission-control-recovery-mutants.py
 
   mission-control-state-mutants:
-    if: ${{ !inputs.client_build_probe && github.event_name != 'schedule' }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -170,7 +170,7 @@ jobs:
         run: python3 scripts/mission-control-state-mutants.py --shard "${{ matrix.shard }}/4"
 
   tailnet-discovery-mutants:
-    if: ${{ !inputs.client_build_probe && github.event_name != 'schedule' }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     strategy:
@@ -198,7 +198,7 @@ jobs:
           overwrite: true
 
   tailnet-discovery-mutants-completion:
-    if: ${{ always() && !inputs.client_build_probe && github.event_name != 'schedule' }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always() && !inputs.client_build_probe && github.event_name != 'schedule') }}
     needs: [tailnet-discovery-mutants]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -218,6 +218,7 @@ jobs:
             tailnet-mutants-results/tailnet-mutants-*/tailnet-mutants-completion.json
 
   msrv:
+    if: ${{ github.event_name != 'pull_request' || vars.PR_CI == 'on' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -234,7 +235,7 @@ jobs:
           cargo +"$msrv" check --locked --features test-hooks --bin xmsg
 
   deps:
-    if: ${{ !inputs.client_build_probe }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -321,7 +322,7 @@ jobs:
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   package:
-    if: ${{ !inputs.client_build_probe }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
     needs: [deps]
     runs-on: ubuntu-latest
     timeout-minutes: 180
@@ -380,7 +381,7 @@ jobs:
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   shared-client:
-    if: ${{ !inputs.client_build_probe }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
     needs: [deps]
     runs-on: ubuntu-latest
     timeout-minutes: 180
@@ -440,7 +441,7 @@ jobs:
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   tests:
-    if: ${{ !inputs.client_build_probe }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
     needs: [deps]
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -500,7 +501,7 @@ jobs:
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   shared-client-compat:
-    if: ${{ !inputs.client_build_probe }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
     needs: [deps]
     runs-on: ubuntu-latest
     timeout-minutes: 180
@@ -565,7 +566,7 @@ jobs:
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   shared-client-compat-completion:
-    if: ${{ always() && !inputs.client_build_probe }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always() && !inputs.client_build_probe) }}
     needs: [shared-client-compat]
     runs-on: ubuntu-latest
     steps:
@@ -585,7 +586,7 @@ jobs:
             compat-results/shared-client-compat-1/completion.json
 
   fmt:
-    if: ${{ !inputs.client_build_probe }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -596,7 +597,7 @@ jobs:
         working-directory: ci
 
   client-build-probe:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.client_build_probe }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (github.event_name == 'workflow_dispatch' && inputs.client_build_probe) }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -642,7 +643,7 @@ jobs:
           PY
 
   e2e-mutants:
-    if: ${{ !inputs.client_build_probe && github.event_name != 'schedule' }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
     needs: [deps]
     runs-on: ubuntu-latest
     timeout-minutes: 30

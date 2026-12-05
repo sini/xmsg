@@ -13,6 +13,7 @@ permissions:
   contents: read
 jobs:
   contracts:
+    if: ${{ github.event_name != 'pull_request' || vars.PR_CI == 'on' }}
     strategy:
       fail-fast: false
       matrix:
@@ -64,6 +65,7 @@ jobs:
           path: .artifacts/executor
           if-no-files-found: error
   runtime-source-faults:
+    if: ${{ github.event_name != 'pull_request' || vars.PR_CI == 'on' }}
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -160,7 +162,7 @@ jobs:
           if-no-files-found: error
   runtime-source-completion:
     needs: runtime-source-faults
-    if: always()
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always()) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

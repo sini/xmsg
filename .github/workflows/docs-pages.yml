@@ -27,6 +27,7 @@ concurrency:
 
 jobs:
   build:
+    if: ${{ github.event_name != 'pull_request' || vars.PR_CI == 'on' }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -60,7 +61,7 @@ jobs:
 
   # Split from the build so pull requests get the build signal without a deploy.
   deploy:
-    if: github.event_name != 'pull_request'
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (github.event_name != 'pull_request') }}
     needs: build
     runs-on: ubuntu-latest
     # Never cancel a Pages deploy in flight; serialize deploys on the github-pages environment.

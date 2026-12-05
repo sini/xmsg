@@ -99,3 +99,7 @@ nix build .#default --no-link
 nix build .#image --no-link
 nix flake check ./ci
 ```
+
+PR CI is opt-in via the repository variable `PR_CI` while landings use local checks.
+Set `PR_CI` to `on` to run eligible GitHub Actions jobs on pull requests.
+Main pushes and configured schedules and manual dispatches keep their existing checks.
