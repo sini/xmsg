@@ -39,6 +39,9 @@ pub(crate) fn state(root: &std::path::Path) -> Arc<AppState> {
         fed_state: None,
     })
 }
+// The readiness byte follows process startup and SQLite setup.
+const FIXTURE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
 struct OwnedFixtureChild(Child);
 impl Drop for OwnedFixtureChild {
     fn drop(&mut self) {
@@ -50,7 +53,7 @@ fn helper(role: &str, root: &std::path::Path) -> (OwnedFixtureChild, UnixStream)
     use std::os::unix::process::CommandExt;
     let (parent, child) = UnixStream::pair().unwrap();
     parent
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(FIXTURE_HANDSHAKE_TIMEOUT))
         .unwrap();
     parent
         .set_write_timeout(Some(Duration::from_secs(5)))
@@ -96,12 +99,12 @@ fn fixture_process() {
         .unwrap();
     let mut control = unsafe { UnixStream::from_raw_fd(fd) };
     control
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(FIXTURE_HANDSHAKE_TIMEOUT))
         .unwrap();
     if role == "caller" {
         let mut stream = UnixStream::connect(root.join("life.sock")).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(FIXTURE_HANDSHAKE_TIMEOUT))
             .unwrap();
         stream.write_all(b"R").unwrap();
         control.write_all(b"R").unwrap();
@@ -244,7 +247,9 @@ fn roundtrip_with_peer(role: &str) -> (Reply, u32) {
         "sessionId":id,"pid":caller.0.id(),"procStart":start,"cwd":"/","status":"idle","kind":"interactive","startedAt":1,"updatedAt":1,"messagingSocketPath":directory.path().join("caller-inbox.sock")
     }).to_string()).unwrap();
     let (daemon, mut daemon_control) = helper(role, directory.path());
-    daemon_control.read_exact(&mut ready).unwrap();
+    daemon_control
+        .read_exact(&mut ready)
+        .expect("caller attribution daemon did not initialize");
     let before = authority_snapshot(&directory.path().join("state.db"));
     let deadline = Instant::now() + AUTHORITY_BUDGET;
     let stream = wire::connect(&directory.path().join("query.sock"), deadline).unwrap();
