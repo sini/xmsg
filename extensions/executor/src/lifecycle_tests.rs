@@ -5585,6 +5585,25 @@ fn c1_named_dispatcher_approves_teammate_request_and_records_agent_decider() {
         .set_bus_address(&identity, Some("teammate@node"))
         .unwrap();
 
+    let mut runtime_child = {
+        use std::os::unix::process::CommandExt as _;
+        std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    };
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE executions SET diagnostic_pid=?1 WHERE session_id='session-1' AND generation=1",
+            [i64::from(runtime_child.id())],
+        )
+        .unwrap();
+
     let dispatcher_digest = hex::encode(Sha256::digest(b"dispatcher@node"));
     let dispatcher = crate::auth::TrustedPrincipal::fixture_attested(
         "dispatcher@node",
@@ -5642,6 +5661,7 @@ fn c1_named_dispatcher_approves_teammate_request_and_records_agent_decider() {
     let response: serde_json::Value = serde_json::from_slice(&wire).unwrap();
     assert_eq!(response["id"], 77);
     assert_eq!(response["result"]["outcome"]["optionId"], "once");
+    let _ = (runtime_child.kill(), runtime_child.wait());
 }
 
 #[test]
@@ -5738,7 +5758,7 @@ fn c8_same_execution_sub_address_and_setsid_descendant_denied_while_dispatcher_s
     use std::os::unix::process::CommandExt as _;
     let mut runtime_child = std::process::Command::new("sh")
         .arg("-c")
-        .arg("setsid sleep 30 >/dev/null 2>&1 & echo $!; wait")
+        .arg("(setsid sleep 30 || python3 -c 'import os, time; os.setsid(); time.sleep(30)') >/dev/null 2>&1 & echo $!; wait")
         .process_group(0)
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -6012,6 +6032,24 @@ fn c12_point_of_effect_recheck_refuses_revoked_reregistered_or_stale_agent_decis
         .unwrap()
         .set_bus_address(&identity, Some("teammate@node"))
         .unwrap();
+    let mut runtime_child = {
+        use std::os::unix::process::CommandExt as _;
+        std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    };
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE executions SET diagnostic_pid=?1 WHERE session_id='session-1' AND generation=1",
+            [i64::from(runtime_child.id())],
+        )
+        .unwrap();
     let dispatcher_v1 = crate::auth::TrustedPrincipal::fixture_attested(
         "dispatcher@node",
         &hex::encode(Sha256::digest(b"dispatcher@node")),
@@ -6185,6 +6223,7 @@ fn c12_point_of_effect_recheck_refuses_revoked_reregistered_or_stale_agent_decis
         .unwrap();
     assert_eq!(refused_decision2, "\"refused\"");
     assert_eq!(attention_status(&f).attention.last_decision, None);
+    let _ = (runtime_child.kill(), runtime_child.wait());
 }
 
 #[test]
@@ -6266,16 +6305,29 @@ fn n1_dead_prior_generation_pid_does_not_block_target_generation_approval() {
 
 #[test]
 fn ruling_c_unreadable_proc_mid_ancestry_walk_returns_attestation_unavailable() {
-    use crate::journal::{pid_in_execution_lineage_with, ProcStat};
+    use crate::journal::{pid_in_execution_lineage_with, ProcStat, ProcStatError};
     let err = pid_in_execution_lineage_with(300, 100, |pid| match pid {
         100 => Ok(ProcStat { ppid: 1, pgrp: 100 }),
         300 => Ok(ProcStat {
             ppid: 200,
             pgrp: 300,
         }),
-        200 => Err(ErrorCode::AttestationUnavailable),
+        200 => Err(ProcStatError::Unreadable),
         other => panic!("unexpected pid {other}"),
     })
     .unwrap_err();
     assert_eq!(err, ErrorCode::AttestationUnavailable);
+
+    // Namespace/missing-parent boundary (NotFound mid-walk) ends the walk as not-in-lineage.
+    let not_in_lineage = pid_in_execution_lineage_with(300, 100, |pid| match pid {
+        100 => Ok(ProcStat { ppid: 1, pgrp: 100 }),
+        300 => Ok(ProcStat {
+            ppid: 200,
+            pgrp: 300,
+        }),
+        200 => Err(ProcStatError::NotFound),
+        other => panic!("unexpected pid {other}"),
+    })
+    .unwrap();
+    assert!(!not_in_lineage);
 }
