@@ -676,13 +676,25 @@ impl Journal {
         .map_err(storage)?;
         tx.commit().map_err(storage)
     }
-    /// Records the bus address the teammate registered under; ignored for a superseded identity.
-    pub(crate) fn record_bus_address(
+    pub(crate) fn set_bus_address(
         &mut self,
         id: &ExecutionIdentity,
-        address: &str,
+        address: Option<&str>,
     ) -> Result<(), ErrorCode> {
-        self.db.execute("INSERT OR IGNORE INTO bus_addresses SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?4)",params![id.session_id,integer(id.generation)?,address,serde_json::to_string(id).map_err(storage)?]).map(drop).map_err(journal::metadata_error)
+        let generation = integer(id.generation)?;
+        let identity = serde_json::to_string(id).map_err(storage)?;
+        match address {
+            Some(address) => self.db.execute(
+                "INSERT INTO bus_addresses SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?4) ON CONFLICT(session_id,generation) DO UPDATE SET address=excluded.address",
+                params![id.session_id, generation, address, identity],
+            ),
+            None => self.db.execute(
+                "DELETE FROM bus_addresses WHERE session_id=?1 AND generation=?2 AND EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?3)",
+                params![id.session_id, generation, identity],
+            ),
+        }
+        .map(drop)
+        .map_err(journal::metadata_error)
     }
     pub(crate) fn mark_execution(
         &mut self,

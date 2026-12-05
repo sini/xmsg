@@ -20,10 +20,12 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
+    sync::watch,
 };
 use xmsg::client::{AgentClient, ClientError, ClientOptions, ListQuery};
 
 const PREAMBLE: &[u8] = b"XMSG-EXECUTOR-CONTENT/1\n";
+const REGISTRATION_RETRY: Duration = Duration::from_millis(250);
 const SDK_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_WORKERS: usize = 4;
@@ -82,14 +84,6 @@ pub enum ContentError {
     ShutdownUnknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ContentStatus {
-    Starting,
-    Ready { address: String },
-    Failed,
-    Stopped,
-}
-
 /// An executor-originated pointer message, sent once on the teammate's bus client.
 struct Notice {
     to: String,
@@ -98,33 +92,26 @@ struct Notice {
     outcome: mpsc::SyncSender<crate::approval::NoticeOutcome>,
 }
 
+struct Registration {
+    address: String,
+    notices: mpsc::SyncSender<Notice>,
+}
+
 pub(crate) struct ContentServiceHandle {
     stop: Arc<AtomicBool>,
-    notices: mpsc::SyncSender<Notice>,
-    ready: mpsc::Receiver<Result<String, ()>>,
+    registration: watch::Receiver<Option<Registration>>,
     done: mpsc::Receiver<()>,
     thread: Option<thread::JoinHandle<()>>,
-    status: ContentStatus,
 }
 impl ContentServiceHandle {
-    pub(crate) fn status(&mut self) -> ContentStatus {
-        match self.ready.try_recv() {
-            Ok(Ok(address)) => self.status = ContentStatus::Ready { address },
-            Ok(Err(())) => self.status = ContentStatus::Failed,
-            Err(_) => {}
+    pub(crate) fn registered_address(&self) -> Option<String> {
+        if self.registration.has_changed().is_err() {
+            return None;
         }
-        if self
-            .thread
+        self.registration
+            .borrow()
             .as_ref()
-            .is_some_and(|thread| thread.is_finished())
-        {
-            self.status = if self.stop.load(Ordering::Acquire) {
-                ContentStatus::Stopped
-            } else {
-                ContentStatus::Failed
-            };
-        }
-        self.status.clone()
+            .map(|live| live.address.clone())
     }
     /// One bounded send attempt; the caller waits at most one SDK deadline and a margin.
     pub(crate) fn notify(&self, to: &str, text: &str, key: &str) -> crate::approval::NoticeOutcome {
@@ -135,7 +122,12 @@ impl ContentServiceHandle {
             key: key.into(),
             outcome,
         };
-        if self.notices.try_send(notice).is_err() {
+        let notices = self
+            .registration
+            .borrow()
+            .as_ref()
+            .map(|live| live.notices.clone());
+        if notices.is_none_or(|notices| notices.try_send(notice).is_err()) {
             return crate::approval::NoticeOutcome::BusUnavailable;
         }
         received
@@ -181,33 +173,31 @@ pub(crate) fn start_content_service<S: ContentStore + Send + 'static>(
     listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let running = stop.clone();
-    let (ready_tx, ready) = mpsc::sync_channel(1);
+    let (registration_tx, registration) = watch::channel(None);
     let (done_tx, done) = mpsc::sync_channel(1);
-    let (notices, notice_rx) = mpsc::sync_channel(crate::approval::MAX_NOTIFY);
     let handle = thread::Builder::new()
         .name("executor-content".into())
         .spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build();
-            let result = match runtime {
-                Ok(runtime) => runtime.block_on(run_content_service(
-                    config, binding, store, listener, running, &ready_tx, notice_rx,
-                )),
-                Err(_) => Err(ContentError::Bus),
-            };
-            if result.is_err() {
-                let _ = ready_tx.try_send(Err(()));
+            if let Ok(runtime) = runtime {
+                let _ = runtime.block_on(run_content_service(
+                    config,
+                    binding,
+                    store,
+                    listener,
+                    running,
+                    registration_tx,
+                ));
             }
             let _ = done_tx.try_send(());
         })?;
     Ok(ContentServiceHandle {
         stop,
-        notices,
-        ready,
+        registration,
         done,
         thread: Some(handle),
-        status: ContentStatus::Starting,
     })
 }
 
@@ -217,16 +207,43 @@ async fn run_content_service<S: ContentStore + Send + 'static>(
     store: S,
     listener: StdListener,
     stop: Arc<AtomicBool>,
-    ready: &mpsc::SyncSender<Result<String, ()>>,
-    notices: mpsc::Receiver<Notice>,
+    registration: watch::Sender<Option<Registration>>,
 ) -> Result<(), ContentError> {
     let store = SharedContentStore::new(store);
-    let mut proxy = ContentProxy::register(config.client_options()?, binding.clone())
-        .await
-        .map_err(|_| ContentError::Bus)?;
-    let bus = proxy.agent_client().map_err(|_| ContentError::Bus)?;
+    let options = config.client_options()?;
     let listener = UnixListener::from_std(listener)?;
-    let _ = ready.try_send(Ok(proxy.address().to_owned()));
+    while !stop.load(Ordering::Acquire) {
+        if let Ok(proxy) = ContentProxy::register(options.clone(), binding.clone()).await {
+            let (notices, notice_rx) = mpsc::sync_channel(crate::approval::MAX_NOTIFY);
+            registration.send_replace(Some(Registration {
+                address: proxy.address().to_owned(),
+                notices,
+            }));
+            serve_registration(
+                &config, &binding, &store, &listener, &stop, proxy, notice_rx,
+            )
+            .await;
+            registration.send_replace(None);
+        }
+        if !stop.load(Ordering::Acquire) {
+            tokio::time::sleep(REGISTRATION_RETRY).await;
+        }
+    }
+    Ok(())
+}
+
+async fn serve_registration<S: ContentStore + Send + 'static>(
+    config: &BusConfig,
+    binding: &ProxyBinding,
+    store: &SharedContentStore<S>,
+    listener: &UnixListener,
+    stop: &Arc<AtomicBool>,
+    mut proxy: ContentProxy,
+    notices: mpsc::Receiver<Notice>,
+) {
+    let Ok(bus) = proxy.agent_client() else {
+        return;
+    };
     let mut input_task = None;
     let retained_proxy;
     if config.auto_input {
@@ -249,13 +266,7 @@ async fn run_content_service<S: ContentStore + Send + 'static>(
     let mut workers = Vec::<tokio::task::JoinHandle<()>>::new();
     while !stop.load(Ordering::Acquire) {
         if bus.health().is_err() || input_task.as_ref().is_some_and(|task| task.is_finished()) {
-            for worker in workers {
-                worker.abort();
-            }
-            if let Some(task) = input_task {
-                task.abort();
-            }
-            return Err(ContentError::Bus);
+            break;
         }
         workers.retain(|worker| !worker.is_finished());
         while let Ok(notice) = notices.try_recv() {
@@ -288,7 +299,7 @@ async fn run_content_service<S: ContentStore + Send + 'static>(
                     .await;
                 }));
             }
-            Ok(Err(_)) => return Err(ContentError::Bus),
+            Ok(Err(_)) => break,
             _ => {}
         }
     }
@@ -297,9 +308,9 @@ async fn run_content_service<S: ContentStore + Send + 'static>(
     }
     if let Some(task) = input_task {
         task.abort();
+        let _ = task.await;
     }
     drop(retained_proxy);
-    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
