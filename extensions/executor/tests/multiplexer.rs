@@ -187,7 +187,7 @@ fn configuration(root: &Path, tmux: PinnedExecutable, quit_keys: Vec<String>) ->
             owner_selection_required: false,
             protections: ProtectionReport {
                 hard_denials: unknown.clone(),
-                human_checkpoints: unknown,
+                approval_checkpoints: unknown,
             },
         },
         qualification: QualificationKey {
@@ -197,7 +197,7 @@ fn configuration(root: &Path, tmux: PinnedExecutable, quit_keys: Vec<String>) ->
             protocol_version: 1,
             profile: TrustProfile::Safe,
             native_mode: "default".into(),
-            review_mode: ReviewMode::HumanOnly,
+            review_mode: ReviewMode::ApprovalChannelOnly,
             protocol_schema: "fixture-schema".into(),
             model: model.clone(),
             effective_config_digest: "a".repeat(64),
@@ -259,11 +259,11 @@ fn configuration(root: &Path, tmux: PinnedExecutable, quit_keys: Vec<String>) ->
             journal: root.join("journal"),
             lifecycle_socket: root.join("life.sock"),
             owner_socket: root.join("owner.sock"),
-            human_socket: root.join("human.sock"),
+            approval_socket: root.join("approval.sock"),
             attribution_socket: root.join("attribution.sock"),
             runtime_root: root.join("runtime"),
             owner_credential_file: root.join("owner-proof"),
-            human_credential_file: root.join("human-proof"),
+            approval_credential_file: root.join("approval-proof"),
         },
         programs: vec![ProgramConfig {
             pin_id: pin.id,
@@ -342,7 +342,7 @@ fn start_with(
     let socket = configuration.multiplexers[0].socket.clone().unwrap();
     prepare(&tmux, &socket, &mut configuration);
     write_private(&configuration.paths.owner_credential_file, &[b'o'; 40]);
-    write_private(&configuration.paths.human_credential_file, &[b'h'; 40]);
+    write_private(&configuration.paths.approval_credential_file, &[b'h'; 40]);
     let config = write_config(&root, &configuration);
     let mut nonce = [0u8; 8];
     getrandom::fill(&mut nonce).unwrap();

@@ -75,6 +75,8 @@ pub struct RelayConfig {
 pub enum Error {
     #[error("invalid collector configuration")]
     Configuration,
+    #[error("collector configuration: mission_control.executor.{0} was replaced by {1}")]
+    ApprovalSettingRenamed(&'static str, &'static str),
     #[error("observation exporter unavailable")]
     Unavailable,
     #[error("observation endpoint not found/unsupported or misconfigured")]
@@ -117,6 +119,29 @@ fn relative(base: &Path, path: &mut PathBuf) {
 impl Config {
     pub fn load(path: &Path) -> Result<Self, Error> {
         let bytes = read_file(path, 1024 * 1024)?;
+        let raw: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| Error::Configuration)?;
+        let executor = &raw["mission_control"]["executor"];
+        for (retired, replacement) in [
+            ("human_socket", "approval_socket"),
+            ("human_credential_file", "approval_credential_file"),
+        ] {
+            if executor.get(retired).is_some() {
+                return Err(Error::ApprovalSettingRenamed(retired, replacement));
+            }
+        }
+        for (key, retired, replacement) in [
+            ("approval_socket", "human.sock", "approval.sock"),
+            ("approval_credential_file", "human-proof", "approval-proof"),
+        ] {
+            if executor[key]
+                .as_str()
+                .and_then(|path| Path::new(path).file_name())
+                == Some(retired.as_ref())
+            {
+                return Err(Error::ApprovalSettingRenamed(retired, replacement));
+            }
+        }
         let mut config: Self = serde_json::from_slice(&bytes).map_err(|_| Error::Configuration)?;
         if (config.auth.is_none() && config.mission_control.is_none())
             || config.sources.len() > 64

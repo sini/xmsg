@@ -84,23 +84,23 @@
     "file": "extensions/executor/src/control.rs",
     "needle": "        self.authorize_role(peer, credential, CredentialRole::Owner)?;",
     "replacement": "        let _ = (peer, credential);",
-    "test": "owner_and_human_credentials_are_distinct",
-    "assertion": "human proof changed owner policy"
+    "test": "owner_and_approval_credentials_are_distinct",
+    "assertion": "approval proof changed owner policy"
   },
   {
-    "id": "human-credential-role",
+    "id": "approval-credential-role",
     "file": "extensions/executor/src/control.rs",
-    "needle": "    pub(crate) fn human(\n        &self,\n        peer: PeerWitness,\n        credential: &[u8],\n        request: ControlRequest,\n        now: i64,\n    ) -> Result<ControlReply, ErrorCode> {\n        self.authorize_role(peer, credential, CredentialRole::Human)?;",
-    "replacement": "    pub(crate) fn human(\n        &self,\n        peer: PeerWitness,\n        credential: &[u8],\n        request: ControlRequest,\n        now: i64,\n    ) -> Result<ControlReply, ErrorCode> {\n        let _ = (peer, credential);",
-    "test": "human_channel_rejects_owner_credential_without_consumption",
-    "assertion": "owner proof consumed human pending action"
+    "needle": "    pub(crate) fn approval(\n        &self,\n        peer: PeerWitness,\n        credential: &[u8],\n        request: ControlRequest,\n        now: i64,\n    ) -> Result<ControlReply, ErrorCode> {\n        self.authorize_role(peer, credential, CredentialRole::ApprovalChannel)?;",
+    "replacement": "    pub(crate) fn approval(\n        &self,\n        peer: PeerWitness,\n        credential: &[u8],\n        request: ControlRequest,\n        now: i64,\n    ) -> Result<ControlReply, ErrorCode> {\n        let _ = (peer, credential);",
+    "test": "approval_channel_rejects_owner_credential_without_consumption",
+    "assertion": "owner proof consumed pending approval action"
   },
   {
     "id": "agent-cannot-approve",
     "file": "extensions/executor/src/journal.rs",
     "needle": "if matches!(request.action, Action::Approve(_)) {",
     "replacement": "if false && matches!(request.action, Action::Approve(_)) {",
-    "test": "agent_grant_cannot_replace_human_channel",
+    "test": "agent_grant_cannot_replace_approval_channel",
     "assertion": "unauthorized admission effect reached journal"
   },
   {
@@ -108,7 +108,7 @@
     "file": "extensions/executor/src/journal.rs",
     "needle": "        || p.3 != args.operation_digest\n",
     "replacement": "",
-    "test": "human_pending_digest_is_bound_to_exact_operation",
+    "test": "approval_pending_digest_is_bound_to_exact_operation",
     "assertion": "wrong operation consumed pending action"
   },
   {
@@ -116,23 +116,23 @@
     "file": "extensions/executor/src/journal.rs",
     "needle": "        || p.4 != configuration.revision.to_string()\n",
     "replacement": "",
-    "test": "human_pending_policy_revision_is_current",
+    "test": "approval_pending_policy_revision_is_current",
     "assertion": "stale policy consumed pending action"
   },
   {
-    "id": "human-generation",
+    "id": "approval-generation",
     "file": "extensions/executor/src/journal.rs",
     "needle": "if current.0 != *generation {",
     "replacement": "if false && current.0 != *generation {",
-    "test": "human_pending_generation_is_current",
+    "test": "approval_pending_generation_is_current",
     "assertion": "stale generation consumed pending action"
   },
   {
-    "id": "human-turn",
+    "id": "approval-turn",
     "file": "extensions/executor/src/journal.rs",
     "needle": "if current.1.as_deref() != Some(turn_id) {",
     "replacement": "if false && current.1.as_deref() != Some(turn_id) {",
-    "test": "human_pending_turn_is_current",
+    "test": "approval_pending_turn_is_current",
     "assertion": "stale turn consumed pending action"
   },
   {
@@ -152,19 +152,19 @@
     "assertion": "resolved admission payload was not durable"
   },
   {
-    "id": "human-decision-persistence",
+    "id": "approval-decision-persistence",
     "file": "extensions/executor/src/journal.rs",
     "needle": "serde_json::to_string(&args.decision).map_err(storage)?",
     "replacement": "serde_json::to_string(&crate::protocol::Decision::Deny).map_err(storage)?",
-    "test": "exact_human_decisions_survive_reopen_without_credentials",
-    "assertion": "exact human meaning was lost"
+    "test": "exact_approval_decisions_survive_reopen_without_credentials",
+    "assertion": "exact approval meaning was lost"
   },
   {
     "id": "pending-expiry",
     "file": "extensions/executor/src/journal.rs",
     "needle": " || args.expires_at <= now",
     "replacement": "",
-    "test": "human_pending_expiry_is_checked_at_consumption",
+    "test": "approval_pending_expiry_is_checked_at_consumption",
     "assertion": "expired pending action was consumed"
   },
   {

@@ -668,10 +668,10 @@ impl State {
         Ok(record.clone())
     }
 
-    pub(super) fn human_decision_carrier(
+    pub(super) fn approval_decision_carrier(
         &self,
         record_id: &str,
-    ) -> Result<Option<super::executor_wire::HumanDecisionCarrier>> {
+    ) -> Result<Option<super::executor_wire::ApprovalChannelDecisionCarrier>> {
         let record = self.command_record(record_id)?;
         if record.class != Class::Browser || record.on_behalf_of.is_some() {
             return Err(AuthorityError::Denied);
@@ -693,7 +693,7 @@ impl State {
             return Err(AuthorityError::Denied);
         }
         Ok(Some(
-            super::executor_wire::HumanDecisionCarrier::MissionControl {
+            super::executor_wire::ApprovalChannelDecisionCarrier::MissionControl {
                 issuer,
                 subject,
                 actor: record.principal,
@@ -2155,7 +2155,7 @@ mod tests {
 
     #[test]
     fn g3_decision_carrier_uses_current_browser_identity() {
-        use super::super::executor_wire::HumanDecisionCarrier;
+        use super::super::executor_wire::ApprovalChannelDecisionCarrier;
         let directory = state_dir();
         let mut config = configured();
         config.grant_policy = GrantPolicy::new(
@@ -2198,9 +2198,9 @@ mod tests {
             let state = authority.locked().unwrap();
             assert_eq!(
                 state
-                    .human_decision_carrier(&owner.record.record_id)
+                    .approval_decision_carrier(&owner.record.record_id)
                     .unwrap(),
-                Some(HumanDecisionCarrier::MissionControl {
+                Some(ApprovalChannelDecisionCarrier::MissionControl {
                     issuer: ISSUER.into(),
                     subject: "actor-subject".into(),
                     actor: owner.record.principal.clone(),
@@ -2208,23 +2208,23 @@ mod tests {
             );
             assert_eq!(
                 state
-                    .human_decision_carrier(&grantee.record.record_id)
+                    .approval_decision_carrier(&grantee.record.record_id)
                     .unwrap(),
-                Some(HumanDecisionCarrier::MissionControl {
+                Some(ApprovalChannelDecisionCarrier::MissionControl {
                     issuer: ISSUER.into(),
                     subject: "group-subject".into(),
                     actor: grantee.record.principal.clone(),
                 })
             );
             assert!(state
-                .human_decision_carrier(&native.record.record_id)
+                .approval_decision_carrier(&native.record.record_id)
                 .is_err());
         }
         authority.revoke(&owner.record.record_id).unwrap();
         assert!(authority
             .locked()
             .unwrap()
-            .human_decision_carrier(&owner.record.record_id)
+            .approval_decision_carrier(&owner.record.record_id)
             .is_err());
     }
 

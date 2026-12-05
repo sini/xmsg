@@ -113,11 +113,13 @@ pub struct ServicePaths {
     pub journal: PathBuf,
     pub lifecycle_socket: PathBuf,
     pub owner_socket: PathBuf,
-    pub human_socket: PathBuf,
+    #[serde(alias = "human_socket")]
+    pub approval_socket: PathBuf,
     pub attribution_socket: PathBuf,
     pub runtime_root: PathBuf,
     pub owner_credential_file: PathBuf,
-    pub human_credential_file: PathBuf,
+    #[serde(alias = "human_credential_file")]
+    pub approval_credential_file: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +146,59 @@ pub struct RuntimeConfig {
     /// Multiplexers a template's `multiplexer` environment launches into.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub multiplexers: Vec<MultiplexerConfig>,
+}
+
+fn retired_approval_setting(value: &serde_json::Value) -> Option<(&'static str, &'static str)> {
+    let paths = &value["paths"];
+    for (retired, replacement) in [
+        ("human_socket", "approval_socket"),
+        ("human_credential_file", "approval_credential_file"),
+    ] {
+        if paths.get(retired).is_some() {
+            return Some((retired, replacement));
+        }
+    }
+    for (key, retired, replacement) in [
+        ("approval_socket", "human.sock", "approval.sock"),
+        ("approval_credential_file", "human-proof", "approval-proof"),
+    ] {
+        if paths[key]
+            .as_str()
+            .and_then(|path| Path::new(path).file_name())
+            == Some(retired.as_ref())
+        {
+            return Some((retired, replacement));
+        }
+    }
+    let control = &value["control"];
+    if control["approval"]["approvers"]
+        .as_array()
+        .is_some_and(|approvers| approvers.iter().any(|approver| approver["kind"] == "human"))
+    {
+        return Some(("approvers[].kind = human", "approvers[].kind = operator"));
+    }
+    for default in control["defaults"].as_array().into_iter().flatten() {
+        let resolved = &default["resolved"];
+        if resolved["qualification"]["review_mode"] == "human_only" {
+            return Some((
+                "review_mode = human_only",
+                "review_mode = approval_channel_only",
+            ));
+        }
+        if resolved["profile"]["protections"]
+            .get("human_checkpoints")
+            .is_some()
+        {
+            return Some(("human_checkpoints", "approval_checkpoints"));
+        }
+        if resolved["required_capabilities"]
+            .as_array()
+            .is_some_and(|caps| caps.iter().any(|cap| cap == "human_mandatory_provenance"))
+        {
+            return Some(("human_mandatory_provenance", "approval_required_provenance"));
+        }
+    }
+    None
 }
 
 impl PinnedExecutable {
@@ -460,11 +515,11 @@ impl RuntimeConfig {
             &self.paths.journal,
             &self.paths.lifecycle_socket,
             &self.paths.owner_socket,
-            &self.paths.human_socket,
+            &self.paths.approval_socket,
             &self.paths.attribution_socket,
             &self.paths.runtime_root,
             &self.paths.owner_credential_file,
-            &self.paths.human_credential_file,
+            &self.paths.approval_credential_file,
         ];
         let mut distinct = std::collections::HashSet::new();
         for path in paths {
@@ -537,7 +592,7 @@ impl RuntimeConfig {
                 || p.model != d.resolved.model
                 || q.model != d.resolved.model
                 || q.profile != d.resolved.profile.mode
-                || q.review_mode != crate::capability::ReviewMode::HumanOnly
+                || q.review_mode != crate::capability::ReviewMode::ApprovalChannelOnly
                 || !self.workspaces.iter().any(|w| {
                     w.repo_id == d.resolved.workspace.repo_identity
                         && w.base_revision == d.resolved.workspace.base_revision
@@ -552,6 +607,11 @@ impl RuntimeConfig {
 
     pub fn read(path: &Path) -> Result<Self, ErrorCode> {
         let bytes = private_bytes(path, MAX_CONFIG)?;
+        let raw = serde_json::from_slice(&bytes).map_err(|_| ErrorCode::InvalidConfiguration)?;
+        if let Some((old, new)) = retired_approval_setting(&raw) {
+            eprintln!("xmsg-executor: {old} was replaced by {new}");
+            return Err(ErrorCode::InvalidConfiguration);
+        }
         let config: Self =
             serde_json::from_slice(&bytes).map_err(|_| ErrorCode::InvalidConfiguration)?;
         config.validate()?;
@@ -568,11 +628,11 @@ impl RuntimeConfig {
 
     pub fn credentials(&self) -> Result<ProvisionedCredentials, ErrorCode> {
         let owner = private_bytes(&self.paths.owner_credential_file, 128)?;
-        let human = private_bytes(&self.paths.human_credential_file, 128)?;
-        ProvisionedCredentials::from_bytes(&owner, &human)
+        let approval = private_bytes(&self.paths.approval_credential_file, 128)?;
+        ProvisionedCredentials::from_bytes(&owner, &approval)
     }
-    pub(crate) fn human_proof(&self) -> Result<Vec<u8>, ErrorCode> {
-        credential_proof(&self.paths.human_credential_file)
+    pub(crate) fn approval_proof(&self) -> Result<Vec<u8>, ErrorCode> {
+        credential_proof(&self.paths.approval_credential_file)
     }
     pub(crate) fn owner_proof(&self) -> Result<Vec<u8>, ErrorCode> {
         credential_proof(&self.paths.owner_credential_file)
@@ -722,11 +782,11 @@ mod tests {
                 journal: path("journal"),
                 lifecycle_socket: path("lifecycle"),
                 owner_socket: path("owner"),
-                human_socket: path("human"),
+                approval_socket: path("approval.sock"),
                 attribution_socket: path("attribution"),
                 runtime_root: path("runtime"),
                 owner_credential_file: path("owner-proof"),
-                human_credential_file: path("human-proof"),
+                approval_credential_file: path("approval-proof"),
             },
             programs: vec![program.clone()],
             workspaces: vec![],
@@ -735,6 +795,51 @@ mod tests {
             startup_timeout_ms: None,
             multiplexers: vec![],
         }
+    }
+
+    #[test]
+    fn startup_refuses_retired_approval_config_with_replacements() {
+        for (value, replacement) in [
+            (
+                serde_json::json!({"paths":{"human_socket":"/tmp/a"}}),
+                "approval_socket",
+            ),
+            (
+                serde_json::json!({"paths":{"human_credential_file":"/tmp/a"}}),
+                "approval_credential_file",
+            ),
+            (
+                serde_json::json!({"paths":{"approval_socket":"/tmp/human.sock"}}),
+                "approval.sock",
+            ),
+            (
+                serde_json::json!({"paths":{"approval_credential_file":"/tmp/human-proof"}}),
+                "approval-proof",
+            ),
+            (
+                serde_json::json!({"control":{"approval":{"approvers":[{"kind":"human"}]}}}),
+                "approvers[].kind = operator",
+            ),
+            (
+                serde_json::json!({"control":{"defaults":[{"resolved":{"qualification":{"review_mode":"human_only"}}}]}}),
+                "review_mode = approval_channel_only",
+            ),
+        ] {
+            assert_eq!(retired_approval_setting(&value).unwrap().1, replacement);
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut config = serde_json::to_value(minimal(root.path())).unwrap();
+        assert_eq!(retired_approval_setting(&config), None);
+        // Journal decoding accepts this selector, but the service config path refuses it.
+        config["control"]["approval"] = serde_json::json!({"approvers":[{"kind":"human"}]});
+        assert!(serde_json::from_value::<RuntimeConfig>(config.clone()).is_ok());
+        let file = root.path().join("config.json");
+        std::fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            RuntimeConfig::read(&file),
+            Err(ErrorCode::InvalidConfiguration)
+        ));
     }
 
     #[test]
@@ -800,7 +905,7 @@ mod tests {
     }
 
     #[test]
-    fn check_admits_only_the_human_approver_and_names_each_refusal() {
+    fn check_admits_only_the_approval_approver_and_names_each_refusal() {
         use crate::approval::ApprovalPolicy;
         use serde_json::{json, Value};
         let root = tempfile::tempdir().unwrap();
@@ -815,21 +920,21 @@ mod tests {
             RuntimeConfig::read(&file).map(drop)
         };
         assert_eq!(check(&Value::Null), Ok(()));
-        assert_eq!(check(&json!({"approvers":[{"kind":"human"}]})), Ok(()));
+        assert_eq!(check(&json!({"approvers":[{"kind":"operator"}]})), Ok(()));
         assert_eq!(
-            check(&json!({"approvers":[{"kind":"human"}],"notify":["orchestrator@node"]})),
+            check(&json!({"approvers":[{"kind":"operator"}],"notify":["orchestrator@node"]})),
             Ok(())
         );
         assert_eq!(
             check(
-                &json!({"approvers":[{"kind":"human"},{"kind":"agent","principal":"team_a@node"}]})
+                &json!({"approvers":[{"kind":"operator"},{"kind":"agent","principal":"team_a@node"}]})
             ),
             Ok(())
         );
         let mut owner_trust_cfg = serde_json::to_value(minimal(root.path())).unwrap();
         owner_trust_cfg["owner_trust"] = json!(true);
         owner_trust_cfg["control"]["approval"] =
-            json!({"approvers":[{"kind":"human"},{"kind":"agent","principal":"team_a@node"}]});
+            json!({"approvers":[{"kind":"operator"},{"kind":"agent","principal":"team_a@node"}]});
         std::fs::write(&file, serde_json::to_vec(&owner_trust_cfg).unwrap()).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(
@@ -839,7 +944,7 @@ mod tests {
         assert_eq!(
             ApprovalPolicy {
                 approvers: vec![
-                    crate::approval::ApproverSelector::Human {},
+                    crate::approval::ApproverSelector::Operator {},
                     crate::approval::ApproverSelector::Agent {
                         principal: "team_a@node".into()
                     }
@@ -853,7 +958,7 @@ mod tests {
         let refused = [
             (json!({"approvers":[]}), Some("empty_approvers")),
             (
-                json!({"approvers":[{"kind":"human"},{"kind":"human"}]}),
+                json!({"approvers":[{"kind":"operator"},{"kind":"operator"}]}),
                 Some("duplicate_approver"),
             ),
             (
@@ -861,7 +966,7 @@ mod tests {
                 Some("wildcard_approver"),
             ),
             (
-                json!({"approvers":[{"kind":"human"},{"kind":"agent","principal":"owner"}]}),
+                json!({"approvers":[{"kind":"operator"},{"kind":"agent","principal":"owner"}]}),
                 Some("owner_is_never_an_agent_approver"),
             ),
             (
@@ -869,14 +974,20 @@ mod tests {
                 Some("remote_user_unavailable"),
             ),
             (
-                json!({"approvers":[{"kind":"human"}],"notify":["a@node","a@node"]}),
+                json!({"approvers":[{"kind":"operator"}],"notify":["a@node","a@node"]}),
                 Some("invalid_notify_address"),
             ),
             // Refused at parse: an unknown kind, a bare wildcard, remote-user fields elsewhere.
             (json!({"approvers":[{"kind":"group"}]}), None),
             (json!({"approvers":["*"]}), None),
-            (json!({"approvers":[{"kind":"human","user":"vic"}]}), None),
-            (json!({"approvers":[{"kind":"human"}],"user":"vic"}), None),
+            (
+                json!({"approvers":[{"kind":"operator","user":"vic"}]}),
+                None,
+            ),
+            (
+                json!({"approvers":[{"kind":"operator"}],"user":"vic"}),
+                None,
+            ),
         ];
         for (approval, reason) in refused {
             assert_eq!(

@@ -665,8 +665,8 @@ pub(super) async fn viewer_fixture_with_live(
         observe: true,
         commands: Vec::new(),
         poll_ms: 5_000,
-        human_socket: None,
-        human_credential_file: None,
+        approval_socket: None,
+        approval_credential_file: None,
     });
     settings.live_view = live;
     settings.allowlist = Some(vec!["owner@example.org".into()]);

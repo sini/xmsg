@@ -229,7 +229,7 @@ impl ControlService {
         })();
         reply(&mut stream, result)
     }
-    pub fn handle_human_connection(&self, mut stream: UnixStream) -> Result<(), ErrorCode> {
+    pub fn handle_approval_connection(&self, mut stream: UnixStream) -> Result<(), ErrorCode> {
         prepare(&stream)?;
         let peer = peer(&stream)?;
         let mut reader = BufReader::new(stream.try_clone().map_err(|_| ErrorCode::Storage)?);
@@ -238,12 +238,15 @@ impl ControlService {
             let body = line(&mut reader, MAX_FRAME_BYTES)?;
             let request: ControlRequest =
                 serde_json::from_slice(&body).map_err(|_| ErrorCode::MalformedFrame)?;
-            self.human(peer, &proof, request, now())
+            self.approval(peer, &proof, request, now())
         })();
         reply(&mut stream, result)
     }
 
-    pub fn handle_native_human_connection(&self, mut stream: UnixStream) -> Result<(), ErrorCode> {
+    pub fn handle_native_approval_connection(
+        &self,
+        mut stream: UnixStream,
+    ) -> Result<(), ErrorCode> {
         prepare(&stream)?;
         let peer = peer(&stream)?;
         let mut reader = BufReader::new(stream.try_clone().map_err(|_| ErrorCode::Storage)?);
@@ -255,13 +258,15 @@ impl ControlService {
             Ok(body) => body,
             Err(code) => return reply::<ControlReply>(&mut stream, Err(code)),
         };
-        if let Ok(query) = serde_json::from_slice::<crate::approval::HumanPendingQuery>(&body) {
-            return reply(&mut stream, self.pending_human(peer, &proof, query));
+        if let Ok(query) =
+            serde_json::from_slice::<crate::approval::ApprovalChannelPendingQuery>(&body)
+        {
+            return reply(&mut stream, self.pending_approval(peer, &proof, query));
         }
         let result = (|| {
-            let call: crate::approval::HumanDecisionCall =
+            let call: crate::approval::ApprovalChannelDecisionCall =
                 serde_json::from_slice(&body).map_err(|_| ErrorCode::MalformedFrame)?;
-            self.native_human(peer, &proof, call)
+            self.native_approval(peer, &proof, call)
         })();
         reply(&mut stream, result)
     }

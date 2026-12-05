@@ -97,7 +97,7 @@ impl Journal {
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
         writer: &mut crate::supervisor::DeadlineIo<'_, impl std::io::Write + std::os::fd::AsRawFd>,
     ) -> Result<bool, ErrorCode> {
-        if driver.active_turn_id().is_some() || !driver.human_mode_observed() {
+        if driver.active_turn_id().is_some() || !driver.approval_mode_observed() {
             return Ok(false);
         }
         let Some((message_id, turn_id, command)) = self.reserve_content(native, clock)? else {

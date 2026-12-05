@@ -1,6 +1,7 @@
 use crate::{
     approval::{
-        HumanConfirmation, HumanDecisionCall, HumanPendingQuery, HumanQueryKind, NativePending,
+        ApprovalChannelConfirmation, ApprovalChannelDecisionCall, ApprovalChannelPendingQuery,
+        ApprovalChannelQueryKind, NativePending,
     },
     control::{ControlReply, ErrorCode},
     protocol::{Action, ApproveArgs, ControlRequest, Decision, Target},
@@ -13,7 +14,7 @@ use std::{
 };
 
 fn failure(_: impl std::fmt::Display) -> ErrorCode {
-    ErrorCode::HumanRequired
+    ErrorCode::ApprovalChannelRequired
 }
 
 pub(crate) fn run(
@@ -21,14 +22,14 @@ pub(crate) fn run(
     session: String,
     generation: u64,
 ) -> Result<(), ErrorCode> {
-    let proof = configuration.human_proof()?;
-    let query = HumanPendingQuery {
-        operation: HumanQueryKind::Pending,
+    let proof = configuration.approval_proof()?;
+    let query = ApprovalChannelPendingQuery {
+        operation: ApprovalChannelQueryKind::Pending,
         session_id: session,
         generation,
     };
     let Some(pending) =
-        request::<_, Option<NativePending>>(&configuration.paths.human_socket, &proof, &query)?
+        request::<_, Option<NativePending>>(&configuration.paths.approval_socket, &proof, &query)?
     else {
         println!("no pending native request");
         return Ok(());
@@ -39,7 +40,7 @@ pub(crate) fn run(
         .open("/dev/tty")
         .map_err(failure)?;
     if unsafe { libc::isatty(tty.as_raw_fd()) } != 1 {
-        return Err(ErrorCode::HumanRequired);
+        return Err(ErrorCode::ApprovalChannelRequired);
     }
     let remaining = pending
         .expires_at
@@ -59,12 +60,12 @@ pub(crate) fn run(
         &mut writer,
         &crate::runtime_process::unix_now,
     )?;
-    let reply: ControlReply = request(&configuration.paths.human_socket, &proof, &call)?;
+    let reply: ControlReply = request(&configuration.paths.approval_socket, &proof, &call)?;
     if !matches!(
         reply.receipt.authorization,
         crate::protocol::Authorization::Allowed { .. }
     ) {
-        return Err(ErrorCode::HumanRequired);
+        return Err(ErrorCode::ApprovalChannelRequired);
     }
     println!("native decision recorded; response effect is not yet confirmed");
     Ok(())
@@ -137,7 +138,7 @@ pub(crate) fn confirm(
     input: &mut impl BufRead,
     output: &mut impl Write,
     clock: &dyn Fn() -> Result<i64, ErrorCode>,
-) -> Result<HumanDecisionCall, ErrorCode> {
+) -> Result<ApprovalChannelDecisionCall, ErrorCode> {
     use crate::acp::PermissionKind;
     let options: Vec<_> = pending
         .options
@@ -187,12 +188,12 @@ pub(crate) fn confirm(
         .read_until(b'\n', &mut line)
         .map_err(failure)?;
     if line.last() != Some(&b'\n') || line.len() >= 512 {
-        return Err(ErrorCode::HumanRequired);
+        return Err(ErrorCode::ApprovalChannelRequired);
     }
     let text = std::str::from_utf8(&line).map_err(failure)?;
     let fields: Vec<_> = text.split_whitespace().collect();
     if fields.len() != 3 || fields[0] != "confirm" || fields[1] != pending.approval_id {
-        return Err(ErrorCode::HumanRequired);
+        return Err(ErrorCode::ApprovalChannelRequired);
     }
     let selection = fields[2].parse::<usize>().map_err(failure)?;
     let (option_id, decision) = if selection == options.len() + 1 {
@@ -201,7 +202,7 @@ pub(crate) fn confirm(
         let option = selection
             .checked_sub(1)
             .and_then(|i| options.get(i))
-            .ok_or(ErrorCode::HumanRequired)?;
+            .ok_or(ErrorCode::ApprovalChannelRequired)?;
         (
             option.option_id.clone(),
             if option.kind == PermissionKind::AllowOnce {
@@ -217,11 +218,11 @@ pub(crate) fn confirm(
     }
     let mut nonce = [0; 16];
     getrandom::fill(&mut nonce).map_err(failure)?;
-    Ok(HumanDecisionCall {
+    Ok(ApprovalChannelDecisionCall {
         carrier: None,
         request: ControlRequest {
             version: 1,
-            request_id: format!("human-{}", hex::encode(nonce)),
+            request_id: format!("approval-{}", hex::encode(nonce)),
             target: Some(Target::Turn {
                 session_id: pending.binding.identity.session_id.clone(),
                 generation: pending.binding.identity.generation,
@@ -237,7 +238,7 @@ pub(crate) fn confirm(
             }),
             deadline: Some(pending.expires_at),
         },
-        confirmation: HumanConfirmation {
+        confirmation: ApprovalChannelConfirmation {
             approval_id: pending.approval_id.clone(),
             operation_digest: pending.operation_digest.clone(),
             confirmed_at: now,
@@ -373,7 +374,7 @@ mod tests {
                 },
             ],
             raw: serde_json::json!({"title":"synthetic request\u{1b}[2J"}),
-            human_mandatory_provenance: crate::acp::HumanMandatoryProvenance::Unproven,
+            approval_required_provenance: crate::acp::ApprovalRequiredProvenance::Unproven,
         }
     }
     #[test]
@@ -426,7 +427,7 @@ mod tests {
                     &|| Ok(100)
                 )
                 .is_err(),
-                "typed human confirmation did not name the exact pending request"
+                "typed approval confirmation did not name the exact pending request"
             );
         }
         assert!(matches!(

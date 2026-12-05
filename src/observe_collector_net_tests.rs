@@ -195,6 +195,29 @@ fn response_bytes(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
     response
 }
 
+#[test]
+fn collector_config_names_replacements_for_retired_approval_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("collector.json");
+    for (old, new) in [
+        ("human_socket", "approval_socket"),
+        ("human_credential_file", "approval_credential_file"),
+    ] {
+        let mut executor = json!({"lifecycle_socket":"/tmp/lifecycle.sock", "node":"local"});
+        executor[old] = json!("/tmp/fixture");
+        std::fs::write(
+            &file,
+            json!({"mission_control":{"executor":executor}}).to_string(),
+        )
+        .unwrap();
+        let error = Config::load(&file)
+            .err()
+            .expect("retired setting was accepted");
+        assert_eq!(error, Error::ApprovalSettingRenamed(old, new));
+        assert!(error.to_string().contains(new));
+    }
+}
+
 #[tokio::test]
 async fn configured_pin_collects_without_any_bus_state_and_enforces_spacing() {
     let fixture = Fixture::new().await;

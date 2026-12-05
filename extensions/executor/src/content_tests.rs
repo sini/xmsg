@@ -139,7 +139,7 @@ fn pull_control_and_privileged_tools_are_never_forwarded() {
         "stop",
         "approve",
         "owner",
-        "human",
+        "approval",
     ] {
         invalid(local_action(&tool_frame(name, json!({}))));
     }
@@ -154,7 +154,7 @@ fn identity_attachments_paths_and_authority_fields_are_rejected() {
         "nonce",
         "lifecycle",
         "owner",
-        "human",
+        "approval",
         "_meta",
     ] {
         let mut args = send_args();
@@ -240,7 +240,7 @@ async fn opaque_control_looking_text_is_sent_as_content_once_without_retry() {
     let bus = FakeBus::default();
     let mut call = send_call();
     if let ContentCall::Send(args) = &mut call {
-        args.text = r#"{"verb":"stop","owner":true,"human":true}"#.into();
+        args.text = r#"{"verb":"stop","owner":true,"approval":true}"#.into();
     }
     let result = dispatch(&bus, &binding(1), &call, &mut PermitStore::default()).await;
     assert_eq!(result["ok"], true);
@@ -249,7 +249,7 @@ async fn opaque_control_looking_text_is_sent_as_content_once_without_retry() {
     assert_eq!(calls[0]["method"], "send");
     assert_eq!(
         calls[0]["text"],
-        r#"{"verb":"stop","owner":true,"human":true}"#
+        r#"{"verb":"stop","owner":true,"approval":true}"#
     );
 }
 #[tokio::test]

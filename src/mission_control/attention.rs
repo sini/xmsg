@@ -158,7 +158,7 @@ mod tests {
     }
 
     #[test]
-    fn vr6_requests_include_only_current_human_blocks() {
+    fn vr6_requests_include_only_current_permission_and_input_blocks() {
         struct VerifiedClaude;
         const OWNER: OwnerProof = OwnerProof {
             pid: 123,

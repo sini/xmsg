@@ -48,7 +48,7 @@
           }
         },
         {
-          "capability": "human_mandatory_provenance",
+          "capability": "approval_required_provenance",
           "state": {
             "state": "unproven",
             "reason": "Source/package presence is not runtime conformance."
@@ -85,7 +85,7 @@
               "state": "unknown",
               "reason": "No runtime protection conformance has been executed for this tuple."
             },
-            "human_checkpoints": {
+            "approval_checkpoints": {
               "state": "unknown",
               "reason": "No runtime protection conformance has been executed for this tuple."
             }
@@ -99,7 +99,7 @@
               "state": "unknown",
               "reason": "No runtime protection conformance has been executed for this tuple."
             },
-            "human_checkpoints": {
+            "approval_checkpoints": {
               "state": "unknown",
               "reason": "No runtime protection conformance has been executed for this tuple."
             }
@@ -160,7 +160,7 @@
           }
         },
         {
-          "capability": "human_mandatory_provenance",
+          "capability": "approval_required_provenance",
           "state": {
             "state": "unproven",
             "reason": "Source/package presence is not runtime conformance."
@@ -197,7 +197,7 @@
               "state": "unknown",
               "reason": "No runtime protection conformance has been executed for this tuple."
             },
-            "human_checkpoints": {
+            "approval_checkpoints": {
               "state": "unknown",
               "reason": "No runtime protection conformance has been executed for this tuple."
             }
@@ -211,7 +211,7 @@
               "state": "unknown",
               "reason": "No runtime protection conformance has been executed for this tuple."
             },
-            "human_checkpoints": {
+            "approval_checkpoints": {
               "state": "unknown",
               "reason": "No runtime protection conformance has been executed for this tuple."
             }
@@ -272,7 +272,7 @@
           }
         },
         {
-          "capability": "human_mandatory_provenance",
+          "capability": "approval_required_provenance",
           "state": {
             "state": "unproven",
             "reason": "Source/package presence is not runtime conformance."
@@ -309,7 +309,7 @@
               "state": "unknown",
               "reason": "No runtime protection conformance has been executed for this tuple."
             },
-            "human_checkpoints": {
+            "approval_checkpoints": {
               "state": "unknown",
               "reason": "No runtime protection conformance has been executed for this tuple."
             }
@@ -323,7 +323,7 @@
               "state": "unknown",
               "reason": "No runtime protection conformance has been executed for this tuple."
             },
-            "human_checkpoints": {
+            "approval_checkpoints": {
               "state": "unknown",
               "reason": "No runtime protection conformance has been executed for this tuple."
             }

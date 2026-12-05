@@ -1,5 +1,5 @@
 use crate::{
-    acp::{HumanMandatoryProvenance, PermissionOption},
+    acp::{ApprovalRequiredProvenance, PermissionOption},
     control::ErrorCode,
     framing::RequestId,
     lifecycle::NativeBinding,
@@ -11,15 +11,15 @@ use sha2::Digest;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct HumanConfirmation {
+pub struct ApprovalChannelConfirmation {
     pub approval_id: String,
     pub operation_digest: String,
     pub confirmed_at: i64,
 }
-impl HumanConfirmation {
+impl ApprovalChannelConfirmation {
     pub(crate) fn validate(&self, request: &ControlRequest, now: i64) -> Result<(), ErrorCode> {
         let Action::Approve(args) = &request.action else {
-            return Err(ErrorCode::HumanRequired);
+            return Err(ErrorCode::ApprovalChannelRequired);
         };
         if self.approval_id != args.approval_id
             || self.operation_digest != args.operation_digest
@@ -27,14 +27,14 @@ impl HumanConfirmation {
                 .checked_sub(self.confirmed_at)
                 .is_some_and(|age| (0..=30).contains(&age))
         {
-            return Err(ErrorCode::HumanRequired);
+            return Err(ErrorCode::ApprovalChannelRequired);
         }
         Ok(())
     }
 }
 
 /// Who may answer a parked native permission request, and who is told that one waits.
-/// Absent from the owner configuration, it is human-only with nobody notified.
+/// Absent from the owner configuration, it is approval-channel-only with nobody notified.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalPolicy {
@@ -45,7 +45,7 @@ pub struct ApprovalPolicy {
 impl Default for ApprovalPolicy {
     fn default() -> Self {
         Self {
-            approvers: vec![ApproverSelector::Human {}],
+            approvers: vec![ApproverSelector::Operator {}],
             notify: vec![],
         }
     }
@@ -54,8 +54,9 @@ impl Default for ApprovalPolicy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ApproverSelector {
-    /// The human door: the human socket, the human credential and a fresh confirmation.
-    Human {},
+    /// The approval channel: the approval socket, the approval credential and a fresh confirmation.
+    #[serde(alias = "human")]
+    Operator {},
     /// A verified, named xmsg principal on the lifecycle door. Not admissible yet.
     Agent { principal: String },
     /// Another user's decision. Reserved: no verified remote decision path exists.
@@ -79,7 +80,7 @@ impl ApprovalPolicy {
                 return Some("duplicate_approver");
             }
             match selector {
-                ApproverSelector::Human {} => {}
+                ApproverSelector::Operator {} => {}
                 ApproverSelector::Agent { principal } if principal == "*" => {
                     return Some("wildcard_approver")
                 }
@@ -112,14 +113,15 @@ impl ApprovalPolicy {
     }
 }
 
-/// Who recorded a decision. Provenance is human or agent; one is never written as the other.
+/// Who recorded a decision. Provenance is approval or agent; one is never written as the other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DecisionAuthority {
-    Human {
+    #[serde(alias = "human")]
+    ApprovalChannel {
         door: DecisionDoor,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        carrier: Option<HumanCarrier>,
+        carrier: Option<ApprovalChannelCarrier>,
     },
     Agent {
         door: DecisionDoor,
@@ -130,11 +132,12 @@ pub enum DecisionAuthority {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecisionDoor {
-    Human,
+    #[serde(alias = "human")]
+    ApprovalChannel,
     Lifecycle,
 }
-pub(crate) const HUMAN_DECIDER: DecisionAuthority = DecisionAuthority::Human {
-    door: DecisionDoor::Human,
+pub(crate) const APPROVAL_CHANNEL_DECIDER: DecisionAuthority = DecisionAuthority::ApprovalChannel {
+    door: DecisionDoor::ApprovalChannel,
     carrier: None,
 };
 /// The newest recorded decision of a generation, as Status shows it.
@@ -162,7 +165,7 @@ pub enum NoticeOutcome {
 /// option, digest or call shape, so nothing in it can be acted on as a decision.
 pub(crate) fn notice_text(pending: &NativePending) -> String {
     format!(
-        "xmsg-executor: a permission request waits for review. session={} generation={} approval_id={} expires_at={}. Review it through the executor's human door (`xmsg-executor human`), or Mission Control's Requests view where deployed. This message carries no authority: a reply to it decides nothing.",
+        "xmsg-executor: a permission request waits for review. session={} generation={} approval_id={} expires_at={}. Review it through the executor's approval channel (`xmsg-executor approval`), or Mission Control's Requests view where deployed. This message carries no authority: a reply to it decides nothing.",
         pending.binding.identity.session_id,
         pending.binding.identity.generation,
         pending.approval_id,
@@ -172,16 +175,16 @@ pub(crate) fn notice_text(pending: &NativePending) -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct HumanDecisionCall {
+pub struct ApprovalChannelDecisionCall {
     pub request: ControlRequest,
-    pub confirmation: HumanConfirmation,
+    pub confirmation: ApprovalChannelConfirmation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub carrier: Option<HumanCarrier>,
+    pub carrier: Option<ApprovalChannelCarrier>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum HumanCarrier {
+pub enum ApprovalChannelCarrier {
     MissionControl {
         issuer: String,
         subject: String,
@@ -189,7 +192,7 @@ pub enum HumanCarrier {
     },
 }
 
-impl HumanCarrier {
+impl ApprovalChannelCarrier {
     pub(crate) fn validate(&self) -> Result<&str, ErrorCode> {
         let Self::MissionControl {
             issuer,
@@ -230,7 +233,7 @@ pub struct AgentAuthorization {
 impl AgentAuthorization {
     pub(crate) fn validate(&self, request: &ControlRequest, now: i64) -> Result<(), ErrorCode> {
         let Action::Approve(args) = &request.action else {
-            return Err(ErrorCode::HumanRequired);
+            return Err(ErrorCode::ApprovalChannelRequired);
         };
         if args.approval_id != self.approval_id
             || args.operation_digest != self.operation_digest
@@ -256,7 +259,7 @@ pub(crate) struct AgentDecisionCall {
 
 #[derive(Debug, Clone)]
 pub(crate) enum StoredDecisionCall {
-    Human(HumanDecisionCall),
+    ApprovalChannel(ApprovalChannelDecisionCall),
     Agent(AgentDecisionCall),
 }
 
@@ -265,8 +268,8 @@ impl StoredDecisionCall {
         let probe: serde_json::Value =
             serde_json::from_str(payload).map_err(|_| ErrorCode::Storage)?;
         if probe.get("confirmation").is_some() {
-            serde_json::from_str::<HumanDecisionCall>(payload)
-                .map(Self::Human)
+            serde_json::from_str::<ApprovalChannelDecisionCall>(payload)
+                .map(Self::ApprovalChannel)
                 .map_err(|_| ErrorCode::Storage)
         } else if probe.get("authorization").is_some() {
             serde_json::from_str::<AgentDecisionCall>(payload)
@@ -280,19 +283,19 @@ impl StoredDecisionCall {
 
 #[derive(Clone, Copy)]
 pub(crate) enum DecisionCallAuthority<'a> {
-    Human(Option<&'a HumanConfirmation>),
+    ApprovalChannel(Option<&'a ApprovalChannelConfirmation>),
     Agent(&'a AgentAuthorization),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum HumanQueryKind {
+pub(crate) enum ApprovalChannelQueryKind {
     Pending,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct HumanPendingQuery {
-    pub(crate) operation: HumanQueryKind,
+pub(crate) struct ApprovalChannelPendingQuery {
+    pub(crate) operation: ApprovalChannelQueryKind,
     pub(crate) session_id: String,
     pub(crate) generation: u64,
 }
@@ -311,7 +314,8 @@ pub(crate) struct NativePending {
     pub(crate) expires_at: i64,
     pub(crate) options: Vec<PermissionOption>,
     pub(crate) raw: serde_json::Value,
-    pub(crate) human_mandatory_provenance: HumanMandatoryProvenance,
+    #[serde(alias = "human_mandatory_provenance")]
+    pub(crate) approval_required_provenance: ApprovalRequiredProvenance,
 }
 
 pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
@@ -327,11 +331,12 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
         )
         .map_err(|_| ErrorCode::Storage)?;
     if !has_decider {
-        // Only the human door existed before the column, so every older decision is human.
+        // Only the approval channel existed before the column, so every older decision is approval.
         // The decision insert is positional, so a writer cannot fall back on this default.
-        let human = serde_json::to_string(&HUMAN_DECIDER).map_err(|_| ErrorCode::Storage)?;
+        let approval =
+            serde_json::to_string(&APPROVAL_CHANNEL_DECIDER).map_err(|_| ErrorCode::Storage)?;
         db.execute_batch(&format!(
-            "ALTER TABLE decisions ADD COLUMN decider TEXT NOT NULL DEFAULT '{human}'"
+            "ALTER TABLE decisions ADD COLUMN decider TEXT NOT NULL DEFAULT '{approval}'"
         ))
         .map_err(|_| ErrorCode::Storage)?;
     }
@@ -454,7 +459,7 @@ pub(crate) fn disable_pending_for_execution(
 
 #[derive(Clone, Copy)]
 pub(crate) enum DecisionPhase {
-    Human,
+    ApprovalChannel,
     Response,
 }
 
@@ -468,7 +473,7 @@ pub(crate) fn prepare_decision(
 ) -> Result<bool, ErrorCode> {
     let now = clock()?;
     let Action::Approve(args) = &request.action else {
-        return Err(ErrorCode::HumanRequired);
+        return Err(ErrorCode::ApprovalChannelRequired);
     };
     let stored: Option<(String, String)> = tx
         .query_row(
@@ -479,7 +484,7 @@ pub(crate) fn prepare_decision(
         .optional()
         .map_err(|_| ErrorCode::Storage)?;
     let Some((raw, state)) = stored else {
-        return if matches!(authority, DecisionCallAuthority::Human(Some(_))) {
+        return if matches!(authority, DecisionCallAuthority::ApprovalChannel(Some(_))) {
             Err(ErrorCode::PendingMismatch)
         } else {
             if let DecisionCallAuthority::Agent(auth) = authority {
@@ -489,9 +494,9 @@ pub(crate) fn prepare_decision(
         };
     };
     match authority {
-        DecisionCallAuthority::Human(confirmation) => {
+        DecisionCallAuthority::ApprovalChannel(confirmation) => {
             confirmation
-                .ok_or(ErrorCode::HumanRequired)?
+                .ok_or(ErrorCode::ApprovalChannelRequired)?
                 .validate(request, now)?;
         }
         DecisionCallAuthority::Agent(auth) => {
@@ -544,7 +549,7 @@ pub(crate) fn prepare_decision(
         }
     }
     let expected = match phase {
-        DecisionPhase::Human => state == "pending",
+        DecisionPhase::ApprovalChannel => state == "pending",
         DecisionPhase::Response => {
             matches!(state.as_str(), "decision_recorded" | "response_submitting")
         }
@@ -656,9 +661,9 @@ fn require_current_pending(
 }
 
 impl crate::journal::Journal {
-    pub(crate) fn pending_human(
+    pub(crate) fn pending_approval(
         &mut self,
-        query: &HumanPendingQuery,
+        query: &ApprovalChannelPendingQuery,
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
     ) -> Result<Option<NativePending>, ErrorCode> {
         if query.session_id.is_empty()
@@ -761,10 +766,10 @@ impl crate::journal::Journal {
                 return Err(ErrorCode::PendingMismatch);
             }
             let recheck = match &stored_call {
-                StoredDecisionCall::Human(c) => prepare_decision(
+                StoredDecisionCall::ApprovalChannel(c) => prepare_decision(
                     &tx,
                     &c.request,
-                    DecisionCallAuthority::Human(Some(&c.confirmation)),
+                    DecisionCallAuthority::ApprovalChannel(Some(&c.confirmation)),
                     clock,
                     policy.as_deref(),
                     DecisionPhase::Response,
@@ -818,11 +823,11 @@ impl crate::journal::Journal {
             (pending, stored_call)
         };
         let call_request = match &call {
-            StoredDecisionCall::Human(c) => &c.request,
+            StoredDecisionCall::ApprovalChannel(c) => &c.request,
             StoredDecisionCall::Agent(c) => &c.request,
         };
         let Action::Approve(args) = &call_request.action else {
-            return Err(ErrorCode::HumanRequired);
+            return Err(ErrorCode::ApprovalChannelRequired);
         };
         let choice =
             if args.decision == crate::protocol::Decision::Deny && args.option_id == "@cancel" {
@@ -860,10 +865,10 @@ impl crate::journal::Journal {
                 return Err(ErrorCode::AlreadyConsumed);
             }
             match &call {
-                StoredDecisionCall::Human(c) => prepare_decision(
+                StoredDecisionCall::ApprovalChannel(c) => prepare_decision(
                     &tx,
                     &c.request,
-                    DecisionCallAuthority::Human(Some(&c.confirmation)),
+                    DecisionCallAuthority::ApprovalChannel(Some(&c.confirmation)),
                     clock,
                     policy.as_deref(),
                     DecisionPhase::Response,
@@ -976,14 +981,14 @@ impl crate::journal::Journal {
             tool_call_id,
             options,
             raw,
-            human_mandatory_provenance,
+            approval_required_provenance,
         }) = driver.outstanding_permission(id)
         else {
             return Err(ErrorCode::PendingMismatch);
         };
         if native_session_id != native.native_session_id
             || driver.observed_model_id() != Some(native.native_model_id.as_str())
-            || !driver.human_mode_observed()
+            || !driver.approval_mode_observed()
         {
             return Err(ErrorCode::PendingMismatch);
         }
@@ -1084,7 +1089,7 @@ impl crate::journal::Journal {
             expires_at,
             options,
             raw,
-            human_mandatory_provenance,
+            approval_required_provenance,
         };
         let encoded = serde_json::to_string(&pending).map_err(|_| ErrorCode::Storage)?;
         if encoded.len() > crate::framing::MAX_FRAME_BYTES / 2
@@ -1122,7 +1127,7 @@ impl crate::journal::Journal {
         )
         .map_err(|_| ErrorCode::Storage)?;
         tx.execute(
-            "UPDATE sessions SET state='needs_human' WHERE id=?1 AND generation=?2",
+            "UPDATE sessions SET state='awaiting_approval' WHERE id=?1 AND generation=?2",
             params![native.identity.session_id, generation],
         )
         .map_err(|_| ErrorCode::Storage)?;
@@ -1156,7 +1161,7 @@ mod tests {
             }),
             deadline: Some(200),
         };
-        let mut confirmation = HumanConfirmation {
+        let mut confirmation = ApprovalChannelConfirmation {
             approval_id: "approval".into(),
             operation_digest: "digest".into(),
             confirmed_at: 100,
@@ -1165,12 +1170,12 @@ mod tests {
         confirmation.operation_digest = "other".into();
         assert_eq!(
             confirmation.validate(&request, 100),
-            Err(ErrorCode::HumanRequired)
+            Err(ErrorCode::ApprovalChannelRequired)
         );
         confirmation.operation_digest = "digest".into();
         assert!(confirmation.validate(&request, 131).is_err());
         assert!(confirmation.validate(&request, 99).is_err());
-        assert!(serde_json::from_value::<HumanDecisionCall>(
+        assert!(serde_json::from_value::<ApprovalChannelDecisionCall>(
             serde_json::json!({"request":request,"yes":true})
         )
         .is_err());

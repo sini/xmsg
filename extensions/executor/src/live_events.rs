@@ -348,7 +348,7 @@ mod tests {
         ));
         assert_eq!(thought, (LiveKind::Status, "reasoning (not shown)".into()));
         let permission = project(&stored(
-            json!({"event":"pending_permission","request_id":1,"native_session_id":"n","turn_id":"t","tool_call_id":"c","options":[{"optionId":"o","name":"option-secret","kind":"allow_once"}],"raw":{"toolCall":{"rawInput":"perm-secret"}},"human_mandatory_provenance":"unproven"}),
+            json!({"event":"pending_permission","request_id":1,"native_session_id":"n","turn_id":"t","tool_call_id":"c","options":[{"optionId":"o","name":"option-secret","kind":"allow_once"}],"raw":{"toolCall":{"rawInput":"perm-secret"}},"approval_required_provenance":"unproven"}),
         ));
         assert_eq!(permission.0, LiveKind::Permission);
         assert!(!permission.1.contains("secret"));

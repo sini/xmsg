@@ -21,7 +21,7 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 const OWNER: &[u8] = b"synthetic-owner-only-proof-0000000000";
-const HUMAN: &[u8] = b"synthetic-human-only-proof-0000000000";
+const APPROVAL_PROOF: &[u8] = b"synthetic-approval-channel-only-proof-0000000000";
 pub(crate) const EPOCH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 pub(crate) struct Fixture {
@@ -174,7 +174,7 @@ pub(crate) fn fixture_with_turn_budget_at(
             owner_selection_required: false,
             protections: ProtectionReport {
                 hard_denials: unknown.clone(),
-                human_checkpoints: unknown,
+                approval_checkpoints: unknown,
             },
         },
         qualification: QualificationKey {
@@ -184,7 +184,7 @@ pub(crate) fn fixture_with_turn_budget_at(
             protocol_version: 1,
             profile: TrustProfile::Safe,
             native_mode: "default".into(),
-            review_mode: ReviewMode::HumanOnly,
+            review_mode: ReviewMode::ApprovalChannelOnly,
             protocol_schema: "fixture-schema".into(),
             model,
             effective_config_digest: "a".repeat(64),
@@ -257,11 +257,11 @@ pub(crate) fn fixture_with_turn_budget_at(
             journal: path("journal"),
             lifecycle_socket: path("life"),
             owner_socket: path("owner"),
-            human_socket: path("human"),
+            approval_socket: path("approval.sock"),
             attribution_socket: path("attribution"),
             runtime_root: path("runtime"),
             owner_credential_file: path("owner-proof"),
-            human_credential_file: path("human-proof"),
+            approval_credential_file: path("approval-proof"),
         },
         programs: vec![ProgramConfig {
             pin_id: pin.id.clone(),
@@ -315,7 +315,7 @@ pub(crate) fn fixture_with_turn_budget_at(
         &configuration.paths.journal,
         xmsg::client::current_uid(),
         configuration.control.clone(),
-        ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+        ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
     )
     .unwrap()
     .fixture_attributed("worker")
@@ -448,10 +448,13 @@ fn state(f: &Fixture, id: i64) -> String {
         .unwrap()
 }
 
-fn pending_decision(f: &mut Fixture) -> crate::approval::HumanDecisionCall {
+fn pending_decision(f: &mut Fixture) -> crate::approval::ApprovalChannelDecisionCall {
     pending_decision_titled(f, "untrusted tool title")
 }
-fn pending_decision_titled(f: &mut Fixture, title: &str) -> crate::approval::HumanDecisionCall {
+fn pending_decision_titled(
+    f: &mut Fixture,
+    title: &str,
+) -> crate::approval::ApprovalChannelDecisionCall {
     let id = queue(f);
     let (result, _) = submit(f, id, EPOCH);
     assert!(result.unwrap());
@@ -466,7 +469,7 @@ fn pending_decision_titled(f: &mut Fixture, title: &str) -> crate::approval::Hum
         .record_native_pending(&native, &f.driver, &request_id, &|| Ok(103))
         .unwrap();
     let digest = pending.operation_digest.clone();
-    crate::approval::HumanDecisionCall {
+    crate::approval::ApprovalChannelDecisionCall {
         carrier: None,
         request: ControlRequest {
             version: 1,
@@ -486,7 +489,7 @@ fn pending_decision_titled(f: &mut Fixture, title: &str) -> crate::approval::Hum
             }),
             deadline: Some(170),
         },
-        confirmation: crate::approval::HumanConfirmation {
+        confirmation: crate::approval::ApprovalChannelConfirmation {
             approval_id: pending.approval_id,
             operation_digest: digest,
             confirmed_at: 103,
@@ -526,7 +529,9 @@ fn respond(
 fn native_approval_requires_current_explicit_confirmation_and_one_use_option() {
     let mut f = fixture();
     let call = pending_decision(&mut f);
-    let bare = f.service.human(peer(), HUMAN, call.request.clone(), 103);
+    let bare = f
+        .service
+        .approval(peer(), APPROVAL_PROOF, call.request.clone(), 103);
     let consumed: i64 = f
         .service
         .journal
@@ -541,12 +546,12 @@ fn native_approval_requires_current_explicit_confirmation_and_one_use_option() {
         .unwrap();
     assert_eq!(
         consumed, 0,
-        "bare human credential consumed native approval"
+        "bare approval credential consumed native approval"
     );
-    assert_eq!(bare.unwrap_err(), ErrorCode::HumanRequired);
+    assert_eq!(bare.unwrap_err(), ErrorCode::ApprovalChannelRequired);
     assert_eq!(
         f.service
-            .native_human(peer(), OWNER, call.clone())
+            .native_approval(peer(), OWNER, call.clone())
             .unwrap_err(),
         ErrorCode::CredentialDenied
     );
@@ -554,11 +559,20 @@ fn native_approval_requires_current_explicit_confirmation_and_one_use_option() {
     if let Action::Approve(args) = &mut persistent.request.action {
         args.option_id = "always".into();
     }
-    assert!(f.service.native_human(peer(), HUMAN, persistent).is_err());
+    assert!(f
+        .service
+        .native_approval(peer(), APPROVAL_PROOF, persistent)
+        .is_err());
     let mut wrong = call.clone();
     wrong.confirmation.operation_digest = "different".into();
-    assert!(f.service.native_human(peer(), HUMAN, wrong).is_err());
-    let reply = f.service.native_human(peer(), HUMAN, call.clone()).unwrap();
+    assert!(f
+        .service
+        .native_approval(peer(), APPROVAL_PROOF, wrong)
+        .is_err());
+    let reply = f
+        .service
+        .native_approval(peer(), APPROVAL_PROOF, call.clone())
+        .unwrap();
     let (consumed, decisions): (i64, i64) = f
         .service
         .journal
@@ -573,7 +587,10 @@ fn native_approval_requires_current_explicit_confirmation_and_one_use_option() {
         .unwrap();
     assert_eq!((consumed, decisions), (1, 1));
     assert!(!reply.historical);
-    let replay = f.service.native_human(peer(), HUMAN, call).unwrap();
+    let replay = f
+        .service
+        .native_approval(peer(), APPROVAL_PROOF, call)
+        .unwrap();
     assert!(replay.historical && replay.replayed);
     let decisions: i64 = f
         .service
@@ -583,7 +600,10 @@ fn native_approval_requires_current_explicit_confirmation_and_one_use_option() {
         .db
         .query_row("SELECT COUNT(*) FROM decisions", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(decisions, 1, "human replay created another native decision");
+    assert_eq!(
+        decisions, 1,
+        "approval replay created another native decision"
+    );
     let (sent, wire) = respond(
         &mut f,
         &replay.decision.as_ref().unwrap().approval_id,
@@ -600,13 +620,13 @@ fn native_approval_requires_current_explicit_confirmation_and_one_use_option() {
     let (again, repeated) = respond(&mut f, &replay.decision.unwrap().approval_id, EPOCH, 105);
     assert!(
         repeated.is_empty(),
-        "recorded human decision emitted a second native approval response"
+        "recorded approval-channel decision emitted a second native approval response"
     );
     assert!(again.is_err());
 }
 
 #[test]
-fn durable_interrupt_prevents_late_permission_from_reopening_human_approval() {
+fn durable_interrupt_prevents_late_permission_from_reopening_approval_approval() {
     let mut f = fixture();
     let call = pending_decision(&mut f);
     let interrupt = f
@@ -654,10 +674,13 @@ fn durable_interrupt_prevents_late_permission_from_reopening_human_approval() {
     assert_eq!(
         (pending, decisions),
         (1, 0),
-        "late callback recreated human eligibility after durable interrupt"
+        "late callback recreated approval eligibility after durable interrupt"
     );
     assert!(result.is_err());
-    assert!(f.service.native_human(peer(), HUMAN, call).is_err());
+    assert!(f
+        .service
+        .native_approval(peer(), APPROVAL_PROOF, call)
+        .is_err());
     let response = f
         .driver
         .answer_permission(
@@ -671,13 +694,18 @@ fn durable_interrupt_prevents_late_permission_from_reopening_human_approval() {
 }
 
 #[test]
-fn recorded_human_decision_cannot_cross_transport_epoch_or_eligibility_loss() {
+fn recorded_approval_decision_cannot_cross_transport_epoch_or_eligibility_loss() {
     let mut f = fixture();
     let call = pending_decision(&mut f);
     let approval = call.confirmation.approval_id.clone();
-    f.service.native_human(peer(), HUMAN, call).unwrap();
+    f.service
+        .native_approval(peer(), APPROVAL_PROOF, call)
+        .unwrap();
     let (wrong, wire) = respond(&mut f, &approval, "b", 104);
-    assert!(wire.is_empty(), "human decision crossed transport epoch");
+    assert!(
+        wire.is_empty(),
+        "approval-channel decision crossed transport epoch"
+    );
     assert!(wrong.is_err());
     f.service.journal.lock().unwrap().runtime_policy = Some(std::sync::Arc::new(
         RuntimePolicy::reviewed(f.configuration.clone()).unwrap(),
@@ -685,7 +713,7 @@ fn recorded_human_decision_cannot_cross_transport_epoch_or_eligibility_loss() {
     let (lost, wire) = respond(&mut f, &approval, EPOCH, 104);
     assert!(
         wire.is_empty(),
-        "lost eligibility emitted native human approval"
+        "lost eligibility emitted native approval channel"
     );
     let state: String = f
         .service
@@ -704,11 +732,11 @@ fn recorded_human_decision_cannot_cross_transport_epoch_or_eligibility_loss() {
 }
 
 #[test]
-fn failed_tool_update_never_creates_pending_human_authority() {
+fn failed_tool_update_never_creates_pending_approval_authority() {
     let mut f = fixture();
     let id = queue(&f);
     submit(&mut f, id, EPOCH).0.unwrap();
-    let events=f.driver.observe(Frame::Notification(Notification {jsonrpc:"2.0".into(),method:"session/update".into(),params:Some(serde_json::json!({"sessionId":"native","update":{"sessionUpdate":"tool_call_update","toolCallId":"failed-tool","status":"failed","title":"ask the human anyway","rawInput":{"command":"untrusted data"}}}))})).unwrap();
+    let events=f.driver.observe(Frame::Notification(Notification {jsonrpc:"2.0".into(),method:"session/update".into(),params:Some(serde_json::json!({"sessionId":"native","update":{"sessionUpdate":"tool_call_update","toolCallId":"failed-tool","status":"failed","title":"ask the approval anyway","rawInput":{"command":"untrusted data"}}}))})).unwrap();
     let native = binding(&f.service.journal.lock().unwrap().db, "session-1", 1).unwrap();
     for event in &events {
         let _ =
@@ -733,7 +761,7 @@ fn failed_tool_update_never_creates_pending_human_authority() {
     assert_eq!(
         (pending, decisions),
         (0, 0),
-        "failed tool status became a human approval request"
+        "failed tool status became an approval channel request"
     );
 }
 
@@ -769,7 +797,7 @@ fn failed_or_denied_native_method_with_permission_shaped_data_cannot_create_revi
         assert_eq!(
             (pending, decisions),
             (0, 0),
-            "failed or denied native status became a human review request"
+            "failed or denied native status became an approval review request"
         );
     }
 }
@@ -1143,7 +1171,7 @@ fn owner_auto_input_is_explicit_text_only_and_never_a_control_admission() {
         assert_eq!(
             (admissions, decisions),
             (1, 0),
-            "bus content became a lifecycle or human action"
+            "bus content became a lifecycle or approval action"
         );
         if !enabled {
             assert!(
@@ -1255,11 +1283,11 @@ fn genuine_content_prompt_permission_uses_original_dispatch_not_bus_identity() {
 }
 
 #[test]
-fn human_pending_query_is_authenticated_current_and_does_not_confirm_intent() {
+fn approval_pending_query_is_authenticated_current_and_does_not_confirm_intent() {
     let mut f = fixture();
     let call = pending_decision(&mut f);
-    let query = crate::approval::HumanPendingQuery {
-        operation: crate::approval::HumanQueryKind::Pending,
+    let query = crate::approval::ApprovalChannelPendingQuery {
+        operation: crate::approval::ApprovalChannelQueryKind::Pending,
         session_id: "session-1".into(),
         generation: 1,
     };
@@ -1274,12 +1302,12 @@ fn human_pending_query_is_authenticated_current_and_does_not_confirm_intent() {
         })
         .unwrap();
     assert!(matches!(
-        f.service.pending_human(peer(), OWNER, query.clone()),
+        f.service.pending_approval(peer(), OWNER, query.clone()),
         Err(ErrorCode::CredentialDenied)
     ));
     let pending = f
         .service
-        .pending_human(peer(), HUMAN, query.clone())
+        .pending_approval(peer(), APPROVAL_PROOF, query.clone())
         .unwrap()
         .unwrap();
     assert_eq!(pending.approval_id, call.confirmation.approval_id);
@@ -1287,11 +1315,11 @@ fn human_pending_query_is_authenticated_current_and_does_not_confirm_intent() {
     std::thread::scope(|scope| {
         use std::io::Write;
         let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
-        let handler = scope.spawn(|| f.service.handle_native_human_connection(server));
+        let handler = scope.spawn(|| f.service.handle_native_approval_connection(server));
         client
             .set_read_timeout(Some(std::time::Duration::from_secs(2)))
             .unwrap();
-        client.write_all(HUMAN).unwrap();
+        client.write_all(APPROVAL_PROOF).unwrap();
         client.write_all(b"\n").unwrap();
         client
             .write_all(&serde_json::to_vec(&query).unwrap())
@@ -1318,7 +1346,7 @@ fn human_pending_query_is_authenticated_current_and_does_not_confirm_intent() {
         .unwrap();
     assert_eq!(
         after, before,
-        "listing native asks changed or consumed human intent"
+        "listing native asks changed or consumed approval intent"
     );
     let count: i64 = f
         .service
@@ -1338,38 +1366,40 @@ fn human_pending_query_is_authenticated_current_and_does_not_confirm_intent() {
         .unwrap();
     assert!(
         f.service
-            .pending_human(peer(), HUMAN, query)
+            .pending_approval(peer(), APPROVAL_PROOF, query)
             .unwrap()
             .is_none(),
-        "lost transport remained a human-eligible ask"
+        "lost transport remained an approval-eligible ask"
     );
 }
 
 #[test]
-fn human_credential_without_exact_per_request_confirmation_has_no_decision_effect() {
+fn approval_credential_without_exact_per_request_confirmation_has_no_decision_effect() {
     let mut f = fixture();
     let _call = pending_decision(&mut f);
     let pending = f
         .service
-        .pending_human(
+        .pending_approval(
             peer(),
-            HUMAN,
-            crate::approval::HumanPendingQuery {
-                operation: crate::approval::HumanQueryKind::Pending,
+            APPROVAL_PROOF,
+            crate::approval::ApprovalChannelPendingQuery {
+                operation: crate::approval::ApprovalChannelQueryKind::Pending,
                 session_id: "session-1".into(),
                 generation: 1,
             },
         )
         .unwrap()
         .unwrap();
-    let confirmation = crate::human_operator::confirm(
+    let confirmation = crate::approval_operator::confirm(
         &pending,
         &mut std::io::Cursor::new(b"confirm other-request 1\n"),
         &mut Vec::new(),
         &|| Ok(103),
     );
     if let Ok(call) = &confirmation {
-        let _ = f.service.native_human(peer(), HUMAN, call.clone());
+        let _ = f
+            .service
+            .native_approval(peer(), APPROVAL_PROOF, call.clone());
     }
     let (decisions, consumed): (i64, i64) = f
         .service
@@ -1386,18 +1416,18 @@ fn human_credential_without_exact_per_request_confirmation_has_no_decision_effec
     assert_eq!(
         (decisions, consumed),
         (0, 0),
-        "human credential was treated as per-request human intent"
+        "approval credential was treated as per-request approval intent"
     );
     assert!(confirmation.is_err());
 }
 
 fn confirmation_mismatch_has_no_effect(
-    change: impl FnOnce(&mut crate::approval::HumanDecisionCall),
+    change: impl FnOnce(&mut crate::approval::ApprovalChannelDecisionCall),
 ) {
     let mut f = fixture();
     let mut call = pending_decision(&mut f);
     change(&mut call);
-    let result = f.service.native_human(peer(), HUMAN, call);
+    let result = f.service.native_approval(peer(), APPROVAL_PROOF, call);
     let (decisions, consumed): (i64, i64) = f
         .service
         .journal
@@ -1413,22 +1443,22 @@ fn confirmation_mismatch_has_no_effect(
     assert_eq!(
         (decisions, consumed),
         (0, 0),
-        "unmatched human confirmation consumed a native request"
+        "unmatched approval confirmation consumed a native request"
     );
     assert!(result.is_err());
 }
 #[test]
-fn human_confirmation_id_is_bound_before_native_consumption() {
+fn approval_confirmation_id_is_bound_before_native_consumption() {
     confirmation_mismatch_has_no_effect(|call| {
         call.confirmation.approval_id = "other-request".into()
     });
 }
 #[test]
-fn human_confirmation_digest_is_bound_before_native_consumption() {
+fn approval_confirmation_digest_is_bound_before_native_consumption() {
     confirmation_mismatch_has_no_effect(|call| call.confirmation.operation_digest = "0".repeat(64));
 }
 #[test]
-fn human_confirmation_freshness_is_checked_before_native_consumption() {
+fn approval_confirmation_freshness_is_checked_before_native_consumption() {
     confirmation_mismatch_has_no_effect(|call| call.confirmation.confirmed_at = 1);
 }
 
@@ -1454,7 +1484,7 @@ fn native_turn_end_is_journal_background_not_a_completed_task_result() {
     assert_eq!(
         status.state,
         crate::protocol::SessionState::Background,
-        "background silence was classified as a human request"
+        "background silence was classified as an approval request"
     );
     assert_eq!(status.source, crate::protocol::ObservationSource::Journal);
     assert_eq!(result.provenance, "journal");
@@ -1463,17 +1493,17 @@ fn native_turn_end_is_journal_background_not_a_completed_task_result() {
 }
 
 #[test]
-fn background_silence_without_structured_request_never_becomes_human_review() {
+fn background_silence_without_structured_request_never_becomes_approval_review() {
     let mut f = fixture();
     finish_initial_brief(&mut f);
     let mut journal = f.service.journal.lock().unwrap();
-    let query = crate::approval::HumanPendingQuery {
-        operation: crate::approval::HumanQueryKind::Pending,
+    let query = crate::approval::ApprovalChannelPendingQuery {
+        operation: crate::approval::ApprovalChannelQueryKind::Pending,
         session_id: "session-1".into(),
         generation: 1,
     };
     assert!(journal
-        .pending_human(&query, &|| Ok(160))
+        .pending_approval(&query, &|| Ok(160))
         .unwrap()
         .is_none());
     let (status, result) = crate::execution::journal_reports(
@@ -1533,7 +1563,7 @@ fn native_child_observations_never_create_prompts_dispatches_or_grants() {
 #[test]
 fn mandatory_provenance_or_confirmed_interrupt_cannot_be_advertised_into_support() {
     for required in [
-        crate::capability::Capability::HumanMandatoryProvenance,
+        crate::capability::Capability::ApprovalRequiredProvenance,
         crate::capability::Capability::ConfirmedInterrupt,
         crate::capability::Capability::StoredResume,
     ] {
@@ -1552,7 +1582,7 @@ fn mandatory_provenance_or_confirmed_interrupt_cannot_be_advertised_into_support
             &folder.path().join("journal"),
             xmsg::client::current_uid(),
             configuration.control.clone(),
-            ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+            ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
         )
         .unwrap()
         .fixture_attributed("worker");
@@ -1840,7 +1870,8 @@ fn owner_caller_record_revocation_blocks_queued_frames_without_adapter_revision_
         record_revision: 1,
     };
     assert!(matches!(
-        f.service.admin(peer(), HUMAN, command.clone(), 102),
+        f.service
+            .admin(peer(), APPROVAL_PROOF, command.clone(), 102),
         Err(ErrorCode::CredentialDenied)
     ));
     assert_eq!(
@@ -4066,7 +4097,7 @@ fn finish_admission_with(f: &mut Fixture, id: i64, stop: &str) {
 }
 
 #[test]
-fn owner_trust_safe_permission_request_parks_for_a_human_and_status_says_awaiting_approval() {
+fn owner_trust_safe_permission_request_parks_for_approval_and_status_says_awaiting_approval() {
     let mut f = fixture();
     let mut owner = f.configuration.clone();
     owner.owner_trust = true;
@@ -4110,7 +4141,10 @@ fn owner_trust_safe_permission_request_parks_for_a_human_and_status_says_awaitin
         .unwrap();
     assert_eq!((pending, audit), (1, 1));
     let status = attention_status(&f);
-    assert_eq!(status.state, crate::protocol::SessionState::NeedsHuman);
+    assert_eq!(
+        status.state,
+        crate::protocol::SessionState::AwaitingApproval
+    );
     assert_eq!(
         status.attention.state,
         crate::protocol::AttentionState::AwaitingApproval
@@ -4270,9 +4304,14 @@ fn a_decided_permission_request_is_not_reported_as_awaiting_approval() {
         attention_status(&f).attention.state,
         crate::protocol::AttentionState::AwaitingApproval
     );
-    f.service.native_human(peer(), HUMAN, call).unwrap();
+    f.service
+        .native_approval(peer(), APPROVAL_PROOF, call)
+        .unwrap();
     let status = attention_status(&f);
-    assert_eq!(status.state, crate::protocol::SessionState::NeedsHuman);
+    assert_eq!(
+        status.state,
+        crate::protocol::SessionState::AwaitingApproval
+    );
     assert_eq!(
         status.attention.state,
         crate::protocol::AttentionState::Working
@@ -4352,13 +4391,13 @@ fn decision_count(f: &Fixture) -> i64 {
 }
 
 #[test]
-fn approval_defaults_to_human_only_and_the_lifecycle_door_stays_closed() {
+fn approval_defaults_to_approval_only_and_the_lifecycle_door_stays_closed() {
     let mut f = fixture();
     assert!(f.configuration.control.approval.is_none());
     assert_eq!(
         f.configuration.control.approval.clone().unwrap_or_default(),
         crate::approval::ApprovalPolicy {
-            approvers: vec![crate::approval::ApproverSelector::Human {}],
+            approvers: vec![crate::approval::ApproverSelector::Operator {}],
             notify: vec![],
         }
     );
@@ -4370,7 +4409,7 @@ fn approval_defaults_to_human_only_and_the_lifecycle_door_stays_closed() {
     assert_eq!(
         reply.receipt.authorization,
         crate::protocol::Authorization::Denied {
-            code: "human_required".into()
+            code: "approval_channel_required".into()
         }
     );
     assert_eq!(native_state(&f, &call.confirmation.approval_id), "pending");
@@ -4378,11 +4417,13 @@ fn approval_defaults_to_human_only_and_the_lifecycle_door_stays_closed() {
 }
 
 #[test]
-fn a_human_door_decision_records_a_human_decider_and_status_shows_it() {
+fn an_approval_channel_decision_records_its_decider_and_status_shows_it() {
     let mut f = fixture();
     let call = pending_decision(&mut f);
     assert_eq!(attention_status(&f).attention.last_decision, None);
-    f.service.native_human(peer(), HUMAN, call.clone()).unwrap();
+    f.service
+        .native_approval(peer(), APPROVAL_PROOF, call.clone())
+        .unwrap();
     let decider: String = f
         .service
         .journal
@@ -4397,15 +4438,15 @@ fn a_human_door_decision_records_a_human_decider_and_status_shows_it() {
         .unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&decider).unwrap(),
-        serde_json::json!({"kind":"human","door":"human"})
+        serde_json::json!({"kind":"approval_channel","door":"approval_channel"})
     );
     assert_eq!(
         attention_status(&f).attention.last_decision,
         Some(crate::approval::LastDecision {
             approval_id: call.confirmation.approval_id.clone(),
             decision: crate::protocol::Decision::AllowOnce,
-            decider: crate::approval::DecisionAuthority::Human {
-                door: crate::approval::DecisionDoor::Human,
+            decider: crate::approval::DecisionAuthority::ApprovalChannel {
+                door: crate::approval::DecisionDoor::ApprovalChannel,
                 carrier: None,
             },
             decided_at: Some(103),
@@ -4414,7 +4455,7 @@ fn a_human_door_decision_records_a_human_decider_and_status_shows_it() {
 }
 
 #[test]
-fn a_journal_from_before_the_decider_column_reads_its_decisions_as_human() {
+fn a_journal_from_before_the_decider_column_reads_its_decisions_as_approval_channel() {
     let db = rusqlite::Connection::open_in_memory().unwrap();
     db.execute_batch("CREATE TABLE decisions(approval_id TEXT PRIMARY KEY,request_id TEXT NOT NULL,session_id TEXT NOT NULL,generation INTEGER NOT NULL,turn_id TEXT NOT NULL,decision TEXT NOT NULL,payload TEXT NOT NULL);
       INSERT INTO decisions VALUES('old','r','s',1,'t','\"deny\"','{}');").unwrap();
@@ -4429,7 +4470,7 @@ fn a_journal_from_before_the_decider_column_reads_its_decisions_as_human() {
         .unwrap();
     assert_eq!(
         serde_json::from_str::<crate::approval::DecisionAuthority>(&decider).unwrap(),
-        crate::approval::HUMAN_DECIDER
+        crate::approval::APPROVAL_CHANNEL_DECIDER
     );
     // The insert is positional: a writer that names no decider fails instead of defaulting.
     assert!(db
@@ -4459,7 +4500,10 @@ fn nothing_but_an_admitted_approve_request_records_a_decision() {
 
     let mut decided = fixture();
     let call = pending_decision(&mut decided);
-    decided.service.native_human(peer(), HUMAN, call).unwrap();
+    decided
+        .service
+        .native_approval(peer(), APPROVAL_PROOF, call)
+        .unwrap();
     assert_eq!(decision_count(&decided), 1);
     let orphans: i64 = decided.service.journal.lock().unwrap().db.query_row("SELECT COUNT(*) FROM decisions d WHERE NOT EXISTS(SELECT 1 FROM requests r WHERE r.request_id=d.request_id AND json_extract(r.reply,'$.receipt.authorization.state')='allowed')",[],|r|r.get(0)).unwrap();
     assert_eq!(orphans, 0);
@@ -5313,7 +5357,9 @@ fn u2_list_carries_coarse_pending_approval_and_clears_on_expiry_or_decide() {
     assert_eq!(exp_att.pending_approval, None);
 
     // Decide clears pending_approval.
-    f.service.native_human(peer(), HUMAN, call).unwrap();
+    f.service
+        .native_approval(peer(), APPROVAL_PROOF, call)
+        .unwrap();
     let decided = f
         .service
         .lifecycle(
@@ -5440,37 +5486,49 @@ fn lc10_list_reply_with_a_startup_failure_matches_its_vector() {
 }
 
 #[test]
-fn mission_control_human_decision_keeps_carrier_in_journal_and_status() {
+fn mission_control_approval_decision_keeps_carrier_in_journal_and_status() {
     let mut f = fixture();
     let pending = pending_decision(&mut f);
     let carrier = serde_json::json!({
         "kind": "mission_control",
         "issuer": "https://identity.example.test",
-        "subject": "human-subject",
+        "subject": "approval-subject",
         "actor": "owner-admin",
     });
     let mut wire = serde_json::to_value(&pending).unwrap();
     wire["carrier"] = carrier.clone();
-    let call: crate::approval::HumanDecisionCall =
-        serde_json::from_value(wire.clone()).expect("human wire must accept typed carrier");
-    assert!(f.service.native_human(peer(), OWNER, call.clone()).is_err());
+    let call: crate::approval::ApprovalChannelDecisionCall =
+        serde_json::from_value(wire.clone()).expect("approval wire must accept typed carrier");
+    assert!(f
+        .service
+        .native_approval(peer(), OWNER, call.clone())
+        .is_err());
     let mut malformed = wire.clone();
     malformed["carrier"]["subject"] = serde_json::json!("");
     let malformed = serde_json::from_value(malformed).unwrap();
     assert!(matches!(
-        f.service.native_human(peer(), HUMAN, malformed),
+        f.service.native_approval(peer(), APPROVAL_PROOF, malformed),
         Err(ErrorCode::MalformedFrame)
     ));
     assert_eq!(decision_count(&f), 0);
 
-    f.service.native_human(peer(), HUMAN, call.clone()).unwrap();
-    let replay = f.service.native_human(peer(), HUMAN, call).unwrap();
+    f.service
+        .native_approval(peer(), APPROVAL_PROOF, call.clone())
+        .unwrap();
+    let replay = f
+        .service
+        .native_approval(peer(), APPROVAL_PROOF, call.clone())
+        .unwrap();
     assert!(replay.replayed);
     wire["carrier"]["actor"] = serde_json::json!("different-principal");
     let other = serde_json::from_value(wire).unwrap();
-    assert!(f.service.native_human(peer(), HUMAN, other).is_err());
+    assert!(f
+        .service
+        .native_approval(peer(), APPROVAL_PROOF, other)
+        .is_err());
 
-    let decider = serde_json::json!({"kind":"human","door":"human","carrier":carrier});
+    let decider =
+        serde_json::json!({"kind":"approval_channel","door":"approval_channel","carrier":carrier});
     let journal = f.service.journal.lock().unwrap();
     let (recorded, audit_principal, asserted_actor): (String, String, String) = journal.db.query_row(
         "SELECT (SELECT decider FROM decisions WHERE approval_id=?1),
@@ -5496,7 +5554,7 @@ fn mission_control_human_decision_keeps_carrier_in_journal_and_status() {
         serde_json::from_str::<serde_json::Value>(&recorded).unwrap(),
         decider
     );
-    assert_eq!(audit_principal, "human-channel");
+    assert_eq!(audit_principal, "approval-channel");
     assert_eq!(asserted_actor, "owner-admin");
     assert_eq!(
         serde_json::to_value(
@@ -5509,16 +5567,56 @@ fn mission_control_human_decision_keeps_carrier_in_journal_and_status() {
         .unwrap(),
         decider
     );
+
+    // Simulate a decision and replay key written before the channel rename.
+    let mut legacy = decider.clone();
+    legacy["kind"] = serde_json::json!("human");
+    legacy["door"] = serde_json::json!("human");
+    {
+        let journal = f.service.journal.lock().unwrap();
+        journal
+            .db
+            .execute(
+                "UPDATE decisions SET decider=?1 WHERE approval_id=?2",
+                rusqlite::params![legacy.to_string(), pending.confirmation.approval_id],
+            )
+            .unwrap();
+        journal
+            .db
+            .execute(
+                "UPDATE requests SET principal='human-channel' WHERE request_id=?1",
+                [&call.request.request_id],
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        serde_json::to_value(
+            attention_status(&f)
+                .attention
+                .last_decision
+                .unwrap()
+                .decider
+        )
+        .unwrap(),
+        decider
+    );
+    assert!(
+        f.service
+            .native_approval(peer(), APPROVAL_PROOF, call)
+            .unwrap()
+            .replayed
+    );
+    assert_eq!(decision_count(&f), 1);
 }
 
 #[test]
-fn mission_control_human_door_refuses_oversize_control_and_format_fields() {
+fn mission_control_approval_channel_refuses_oversize_control_and_format_fields() {
     let mut f = fixture();
     let pending = pending_decision(&mut f);
     let mut wire = serde_json::to_value(pending).unwrap();
     let carrier = serde_json::json!({
         "kind":"mission_control", "issuer":"https://identity.example.test",
-        "subject":"human-subject", "actor":"principal"
+        "subject":"approval-subject", "actor":"principal"
     });
     for (field, limit) in [("issuer", 2048), ("subject", 512), ("actor", 512)] {
         for bad in [
@@ -5532,7 +5630,7 @@ fn mission_control_human_door_refuses_oversize_control_and_format_fields() {
             let call = serde_json::from_value(wire.clone()).unwrap();
             assert!(
                 matches!(
-                    f.service.native_human(peer(), HUMAN, call),
+                    f.service.native_approval(peer(), APPROVAL_PROOF, call),
                     Err(ErrorCode::MalformedFrame)
                 ),
                 "accepted malformed {field}: {bad:?}"
@@ -5543,10 +5641,10 @@ fn mission_control_human_door_refuses_oversize_control_and_format_fields() {
 }
 
 fn set_approvers(f: &Fixture, principals: &[&str]) {
-    set_approvers_with_human(f, principals, false);
+    set_approvers_with_approval(f, principals, false);
 }
 
-fn set_approvers_with_human(f: &Fixture, principals: &[&str], include_human: bool) {
+fn set_approvers_with_approval(f: &Fixture, principals: &[&str], include_approval: bool) {
     let db = &f.service.journal.lock().unwrap().db;
     let body: String = db
         .query_row("SELECT body FROM configuration", [], |r| r.get(0))
@@ -5558,8 +5656,8 @@ fn set_approvers_with_human(f: &Fixture, principals: &[&str], include_human: boo
             principal: (*p).to_owned(),
         })
         .collect();
-    if include_human {
-        approvers.push(crate::approval::ApproverSelector::Human {});
+    if include_approval {
+        approvers.push(crate::approval::ApproverSelector::Operator {});
     }
     configuration.approval = Some(crate::approval::ApprovalPolicy {
         approvers,
@@ -5958,7 +6056,7 @@ fn c11_missing_or_mismatched_attribution_refused_and_owner_trust_bridge_rules() 
         &dir.path().join("no-bridge.db"),
         xmsg::client::current_uid(),
         cfg.clone(),
-        crate::auth::ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+        crate::auth::ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
     );
     assert_eq!(no_bridge.err(), Some(ErrorCode::InvalidConfiguration));
 
@@ -5969,7 +6067,7 @@ fn c11_missing_or_mismatched_attribution_refused_and_owner_trust_bridge_rules() 
         &dir.path().join("with-bridge.db"),
         xmsg::client::current_uid(),
         cfg.clone(),
-        crate::auth::ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+        crate::auth::ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
         crate::auth::daemon::DaemonAttributionConfig {
             query_socket: dir.path().join("missing-attribution.sock"),
             lifecycle_socket: dir.path().join("lifecycle.sock"),
@@ -5995,7 +6093,7 @@ fn c11_missing_or_mismatched_attribution_refused_and_owner_trust_bridge_rules() 
         &dir.path().join("attested.db"),
         xmsg::client::current_uid(),
         cfg,
-        crate::auth::ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+        crate::auth::ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
         crate::auth::daemon::DaemonAttributionConfig {
             query_socket: dir.path().join("missing-attribution.sock"),
             lifecycle_socket: dir.path().join("lifecycle.sock"),
@@ -6036,17 +6134,19 @@ fn c11_missing_or_mismatched_attribution_refused_and_owner_trust_bridge_rules() 
     );
     assert_eq!(native_state(&f, &call.confirmation.approval_id), "pending");
 
-    // F3: Under agent-only policy (human unlisted), the human door is closed.
+    // F3: Under agent-only policy (approval unlisted), the approval channel is closed.
     assert_eq!(
         f.service
-            .native_human(peer(), HUMAN, call.clone())
+            .native_approval(peer(), APPROVAL_PROOF, call.clone())
             .unwrap_err(),
-        ErrorCode::HumanRequired
+        ErrorCode::ApprovalChannelRequired
     );
 
-    // When human is listed alongside agent, human door works even when agent attribution failed.
-    set_approvers_with_human(&f, &["dispatcher@node"], true);
-    f.service.native_human(peer(), HUMAN, call.clone()).unwrap();
+    // When approval is listed alongside agent, approval channel works even when agent attribution failed.
+    set_approvers_with_approval(&f, &["dispatcher@node"], true);
+    f.service
+        .native_approval(peer(), APPROVAL_PROOF, call.clone())
+        .unwrap();
     assert_eq!(
         native_state(&f, &call.confirmation.approval_id),
         "decision_recorded"
@@ -6547,7 +6647,7 @@ fn lc10_list_reply_with_a_refused_registration_matches_its_vector() {
 }
 
 #[test]
-fn c1_two_pending_asks_list_and_human_pending_pick_oldest() {
+fn c1_two_pending_asks_list_and_approval_pending_pick_oldest() {
     let mut f = fixture();
     let _call = pending_decision(&mut f);
     let first = parked(&f);
@@ -6591,11 +6691,11 @@ fn c1_two_pending_asks_list_and_human_pending_pick_oldest() {
 
     let pending = f
         .service
-        .pending_human(
+        .pending_approval(
             peer(),
-            HUMAN,
-            crate::approval::HumanPendingQuery {
-                operation: crate::approval::HumanQueryKind::Pending,
+            APPROVAL_PROOF,
+            crate::approval::ApprovalChannelPendingQuery {
+                operation: crate::approval::ApprovalChannelQueryKind::Pending,
                 session_id: "session-1".into(),
                 generation: 1,
             },
@@ -6607,7 +6707,7 @@ fn c1_two_pending_asks_list_and_human_pending_pick_oldest() {
 }
 
 #[test]
-fn c1_oldest_expired_newer_live_list_and_human_pending_agree() {
+fn c1_oldest_expired_newer_live_list_and_approval_pending_agree() {
     let mut f = fixture();
     let _call = pending_decision(&mut f);
     let mut expired = parked(&f);
@@ -6674,11 +6774,11 @@ fn c1_oldest_expired_newer_live_list_and_human_pending_agree() {
 
     let pending = f
         .service
-        .pending_human(
+        .pending_approval(
             peer(),
-            HUMAN,
-            crate::approval::HumanPendingQuery {
-                operation: crate::approval::HumanQueryKind::Pending,
+            APPROVAL_PROOF,
+            crate::approval::ApprovalChannelPendingQuery {
+                operation: crate::approval::ApprovalChannelQueryKind::Pending,
                 session_id: "session-1".into(),
                 generation: 1,
             },

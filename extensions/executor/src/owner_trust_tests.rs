@@ -12,7 +12,7 @@ use crate::{
 };
 
 const OWNER_PROOF: &[u8] = b"owner-trust-fixture-owner-proof-000000";
-const HUMAN_PROOF: &[u8] = b"owner-trust-fixture-human-proof-000000";
+const APPROVAL_PROOF: &[u8] = b"owner-trust-fixture-approval-proof-000000";
 const NOW: i64 = 100;
 
 fn base() -> Fixture {
@@ -27,7 +27,7 @@ fn configuration(f: &Fixture, owner_trust: bool) -> RuntimeConfig {
     c
 }
 fn credentials() -> ProvisionedCredentials {
-    ProvisionedCredentials::from_bytes(OWNER_PROOF, HUMAN_PROOF).unwrap()
+    ProvisionedCredentials::from_bytes(OWNER_PROOF, APPROVAL_PROOF).unwrap()
 }
 fn service(c: &RuntimeConfig) -> ControlService {
     let open = if c.owner_trust {
@@ -119,7 +119,7 @@ fn a_dispatch_the_client_gave_up_on_is_admitted_and_its_replay_returns_the_recei
             std::thread::sleep(std::time::Duration::from_millis(2_500));
             let _ = service.handle_lifecycle_connection(stream);
         });
-        crate::human_operator::lifecycle_request(&socket, &call)
+        crate::approval_operator::lifecycle_request(&socket, &call)
     });
     assert_eq!(first.unwrap_err(), ErrorCode::OutcomeUnknown);
     let admitted: i64 = journal_db(&configuration(&f, true))
@@ -136,7 +136,7 @@ fn a_dispatch_the_client_gave_up_on_is_admitted_and_its_replay_returns_the_recei
             let (stream, _) = listener.accept().unwrap();
             service.handle_lifecycle_connection(stream).unwrap();
         });
-        crate::human_operator::lifecycle_request(&socket, &call)
+        crate::approval_operator::lifecycle_request(&socket, &call)
     })
     .unwrap();
     assert!(replay.replayed, "the replay admitted the request again");
@@ -447,7 +447,7 @@ fn owner_trust_unsafe_profile_selects_the_configured_native_posture_at_launch() 
     unsafe_selected.profile.mode = crate::capability::TrustProfile::Unsafe;
     let adapter =
         crate::runtime_process::launch_adapter(&pin, &c, &unsafe_selected, &c.programs[0]).unwrap();
-    assert!(adapter.human_mode("bypassPermissions"));
+    assert!(adapter.approval_mode("bypassPermissions"));
     assert_eq!(
         adapter.session_params(None, "/w", &[])["_meta"]["claudeCode"]["options"]
             ["allowDangerouslySkipPermissions"],
@@ -455,7 +455,7 @@ fn owner_trust_unsafe_profile_selects_the_configured_native_posture_at_launch() 
     );
 }
 #[test]
-fn without_owner_trust_or_unsafe_profile_launch_keeps_human_native_modes() {
+fn without_owner_trust_or_unsafe_profile_launch_keeps_approval_native_modes() {
     let f = base();
     for (owner_trust, mode) in [
         (false, crate::capability::TrustProfile::Unsafe),
@@ -474,7 +474,7 @@ fn without_owner_trust_or_unsafe_profile_launch_keeps_human_native_modes() {
             .pin;
         let adapter =
             crate::runtime_process::launch_adapter(&pin, &c, &selected, &c.programs[0]).unwrap();
-        assert!(!adapter.human_mode("bypassPermissions"), "{owner_trust}");
+        assert!(!adapter.approval_mode("bypassPermissions"), "{owner_trust}");
         assert_eq!(
             adapter.session_params(None, "/w", &[])["_meta"]["claudeCode"]["options"]
                 ["allowDangerouslySkipPermissions"],
@@ -530,7 +530,7 @@ fn serve_opens_owner_trust_only_when_the_configuration_sets_it() {
             .with_file_name(format!("serve-journal-{owner_trust}"));
         for (file, proof) in [
             (&c.paths.owner_credential_file, OWNER_PROOF),
-            (&c.paths.human_credential_file, HUMAN_PROOF),
+            (&c.paths.approval_credential_file, APPROVAL_PROOF),
         ] {
             std::fs::write(file, proof).unwrap();
             std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -568,7 +568,7 @@ fn serve_configuration(f: &Fixture) -> RuntimeConfig {
     let c = configuration(f, true);
     for (file, proof) in [
         (&c.paths.owner_credential_file, OWNER_PROOF),
-        (&c.paths.human_credential_file, HUMAN_PROOF),
+        (&c.paths.approval_credential_file, APPROVAL_PROOF),
     ] {
         std::fs::write(file, proof).unwrap();
         std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -579,7 +579,7 @@ fn serve_sockets(c: &RuntimeConfig) -> [std::path::PathBuf; 3] {
     [
         c.paths.lifecycle_socket.clone(),
         c.paths.owner_socket.clone(),
-        c.paths.human_socket.clone(),
+        c.paths.approval_socket.clone(),
     ]
 }
 /// Waits until every serve socket answers, failing early with serve's own result if it ended.

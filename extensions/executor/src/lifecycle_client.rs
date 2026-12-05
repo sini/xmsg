@@ -20,15 +20,15 @@ pub(crate) fn run(configuration: &std::path::Path) -> Result<(), ErrorCode> {
     let call = decode(&bytes)?;
     let configuration = RuntimeConfig::read(configuration)?;
     let reply =
-        crate::human_operator::lifecycle_request(&configuration.paths.lifecycle_socket, &call)
+        crate::approval_operator::lifecycle_request(&configuration.paths.lifecycle_socket, &call)
             .inspect_err(|code| {
-                if *code == ErrorCode::OutcomeUnknown {
-                    eprintln!(
+            if *code == ErrorCode::OutcomeUnknown {
+                eprintln!(
                     "no reply in time: the outcome is unknown and the request may be admitted; \
                      send it again with the same request_id to read its receipt"
                 );
-                }
-            })?;
+            }
+        })?;
     let output = serde_json::to_vec(&reply).map_err(|_| ErrorCode::Storage)?;
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(&output).map_err(|_| ErrorCode::Storage)?;
@@ -103,7 +103,7 @@ mod tests {
                     .write_all(b"{\"status\":\"error\",\"code\":\"attestation_unavailable\"}\n")
                     .unwrap();
             });
-            let result = crate::human_operator::lifecycle_request(&socket, &call);
+            let result = crate::approval_operator::lifecycle_request(&socket, &call);
             server.join().unwrap();
             result
         });

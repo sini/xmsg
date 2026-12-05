@@ -100,47 +100,47 @@
     "assertion": "strict steer was delayed until the native batch-end marker was processed"
   },
   {
-    "id": "runtime-human-confirmation-id",
+    "id": "runtime-approval-confirmation-id",
     "file": "extensions/executor/src/approval.rs",
     "needle": "self.approval_id != args.approval_id",
     "replacement": "false",
-    "test": "human_confirmation_id_is_bound_before_native_consumption",
+    "test": "approval_confirmation_id_is_bound_before_native_consumption",
     "test_module": "lifecycle::tests",
     "test_file": "extensions/executor/src/lifecycle_tests.rs",
-    "assertion": "unmatched human confirmation consumed a native request"
+    "assertion": "unmatched approval confirmation consumed a native request"
   },
   {
-    "id": "runtime-human-confirmation-digest",
+    "id": "runtime-approval-confirmation-digest",
     "file": "extensions/executor/src/approval.rs",
     "needle": "self.operation_digest != args.operation_digest",
     "replacement": "false",
-    "test": "human_confirmation_digest_is_bound_before_native_consumption",
+    "test": "approval_confirmation_digest_is_bound_before_native_consumption",
     "test_module": "lifecycle::tests",
     "test_file": "extensions/executor/src/lifecycle_tests.rs",
-    "assertion": "unmatched human confirmation consumed a native request"
+    "assertion": "unmatched approval confirmation consumed a native request"
   },
   {
-    "id": "runtime-human-confirmation-freshness",
+    "id": "runtime-approval-confirmation-freshness",
     "file": "extensions/executor/src/approval.rs",
     "needle": "            || !now\n                .checked_sub(self.confirmed_at)\n                .is_some_and(|age| (0..=30).contains(&age))",
     "replacement": "            || false",
-    "test": "human_confirmation_freshness_is_checked_before_native_consumption",
+    "test": "approval_confirmation_freshness_is_checked_before_native_consumption",
     "test_module": "lifecycle::tests",
     "test_file": "extensions/executor/src/lifecycle_tests.rs",
-    "assertion": "unmatched human confirmation consumed a native request"
+    "assertion": "unmatched approval confirmation consumed a native request"
   },
   {
-    "id": "runtime-human-typed-request-id",
-    "file": "extensions/executor/src/human_operator.rs",
+    "id": "runtime-approval-typed-request-id",
+    "file": "extensions/executor/src/approval_operator.rs",
     "needle": " || fields[1] != pending.approval_id",
     "replacement": "",
     "test": "no_blanket_yes_stale_confirmation_or_persistent_permission",
-    "test_module": "human_operator::tests",
-    "test_file": "extensions/executor/src/human_operator.rs",
-    "assertion": "typed human confirmation did not name the exact pending request"
+    "test_module": "approval_operator::tests",
+    "test_file": "extensions/executor/src/approval_operator.rs",
+    "assertion": "typed approval confirmation did not name the exact pending request"
   },
   {
-    "id": "runtime-human-once-wire-option",
+    "id": "runtime-approval-once-wire-option",
     "file": "extensions/executor/src/acp/transport.rs",
     "needle": "json!({\"outcome\":\"selected\",\"optionId\":option_id})",
     "replacement": "json!({\"outcome\":\"selected\",\"optionId\":\"always\"})",
@@ -157,7 +157,7 @@
     "test": "failed_or_denied_native_method_with_permission_shaped_data_cannot_create_review",
     "test_module": "lifecycle::tests",
     "test_file": "extensions/executor/src/lifecycle_tests.rs",
-    "assertion": "failed or denied native status became a human review request"
+    "assertion": "failed or denied native status became an approval review request"
   },
   {
     "id": "runtime-cancel-submitted-as-terminal",

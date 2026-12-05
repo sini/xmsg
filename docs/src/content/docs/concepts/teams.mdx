@@ -51,13 +51,13 @@ With owner trust on, the executor:
   bind every launch, so a changed or replaced program is refused.
 - for an owner-selected UNSAFE profile, passes the program's configured native
   mode and lets Claude skip its permission prompts. A SAFE profile keeps the
-  human-only native modes: when the harness asks for permission, the request is
-  recorded and the teammate parks in `needs_human` until a person decides it on
-  the [human channel](/reference/executor-contracts/#the-human-door).
+  approval-channel-only native modes: when the harness asks for permission, the request is
+  recorded and the teammate parks in `awaiting_approval` until a person decides it on
+  the [approval channel](/reference/executor-contracts/#the-approval-channel).
   Nothing approves it automatically. A request nobody decides before it expires
   is answered with Cancel, so the teammate is not left waiting on it.
 - runs Antigravity only under an owner-selected UNSAFE profile, because agy has
-  no human-only mode. Its configured model is declared, not observed: agy does
+  no approval-channel-only mode. Its configured model is declared, not observed: agy does
   not support a model-selection request, so none is sent.
 
 Grants, profiles and lifecycle verbs still apply, so the configuration grants
@@ -80,7 +80,7 @@ separates dispatch, send, steer, interrupt, resume, stop, status and result.
 Lifecycle calls require the local peer UID and an owner-configured verb/target
 grant bound to the attested caller for that call. Parentage and text that looks
 like a command confer no grant; no per-agent control credentials are minted.
-Owner administration and human approval decisions use separate credentials.
+Owner administration and approval channel decisions use separate credentials.
 
 The meanings are precise:
 
@@ -108,27 +108,27 @@ report unsupported placement rather than switch host or harness.
 
 ## Approvals and trust profiles
 
-The product baseline is SAFE with human-only approval. Only a genuinely
+SAFE profiles use the approval channel by default. Only a genuinely
 pending structured ACP permission request can enter review. A native hard denial
 stays terminal; failed tool status and ordinary messages never become approval
-requests. A known human-mandatory request remains human-only.
+requests. A request that requires the approval channel stays on that channel.
 
 Who may answer a parked request is the owner's
 [approval policy](/reference/executor-contracts/#the-approval-policy),
-`control.approval`. The default is human-only:
+`control.approval`. The default is approval-channel-only:
 
 ```json
-"approval": { "approvers": [ { "kind": "human" } ], "notify": [] }
+"approval": { "approvers": [ { "kind": "operator" } ], "notify": [] }
 ```
 
-Mission Control decisions use the same human credential and record the
+Mission Control decisions use the same approval credential and record the
 signed-in principal as [carrier provenance](/reference/executor-contracts/#who-decided).
 
-Within one UID, human-only is a contract with well-behaved agents, not a
-boundary against them. The human credential is a file every process of that
+Within one UID, approval-channel-only is a contract with well-behaved agents, not a
+boundary against them. The approval credential is a file every process of that
 UID can read; the UID is the boundary. What the policy guarantees is that no
-path records an agent's decision as a person's: each decision stores who made
-it, and Status shows the newest as `last_decision`.
+path records a lifecycle decision as an approval-channel decision. Each decision
+stores its provenance, and Status shows the newest as `last_decision`.
 
 To delegate approval to a named agent, list
 `{ "kind": "agent", "principal": "<xmsg principal>" }` in `control.approval.approvers`.
@@ -136,7 +136,7 @@ This admits that one principal on the lifecycle door, and only with a verified
 attribution from the daemon caller-attribution bridge (`owner_trust: false`).
 Under `owner_trust: true`, `check-config` and `serve` refuse agent approvers.
 `owner`, the principal every same-UID caller gets under owner trust, is never
-an agent approver; removing `human` closes the human door. The parked
+an agent approver; removing `operator` closes the approval channel. The parked
 execution itself (`bus_addresses` and sub-addresses) and callers whose peer PID
 or attested harness `matched_pid` sits inside its runtime process group or
 Linux `/proc` ancestry are also refused (returning `attestation_unavailable` if
@@ -152,7 +152,7 @@ Nobody is told by default. The message only points at the request (session,
 generation, approval id, expiry); it does not carry the request, and a reply
 to it decides nothing.
 
-An optional overseer comes after human-only local parity. It is a dedicated
+An optional overseer comes after approval-channel-only local parity. It is a dedicated
 reviewer with no tools or messaging authority and a fixed policy snapshot.
 Child-controlled titles, arguments, paths, patches and output remain untrusted
 data. Empty MCP configuration alone does not establish isolation; each pinned
@@ -161,7 +161,7 @@ made safe merely by a model's approval.
 
 The owner will also have an explicitly labelled **UNSAFE full-trust** path on
 every pin. Agents cannot select or edit it. Receipts, status and documentation
-must identify which native hard rules and human-only protections are proved
+must identify which native hard rules and approval-channel-only protections are proved
 retained, unknown or lost for that pin. Unknown protection does not disable the
 owner's UNSAFE path, and must never be presented as retained. Revocation stops
 the runtime. Full trust is not containment and cannot roll back side effects.
@@ -208,7 +208,7 @@ and pre-launch failures without exposing briefs).
 
 Capabilities belong to a harness, adapter/runtime version, mode and session.
 Fake fixtures test contracts; they do not prove that a real adapter can inject
-into a turn, interrupt it, resume it or preserve human-only approval provenance.
+into a turn, interrupt it, resume it or preserve approval-channel provenance.
 Unsupported and unknown outcomes are part of the interface.
 
 Harness-owned ACP child sessions will be observed, not turned into managed
@@ -234,7 +234,7 @@ Workspaces are prepared from an immutable base under owner-approved roots and
 revalidated before use. Stopping does not discard changed work. Bus membership
 uses ordinary service recipients: incoming messages become durable content,
 never control or approval authority. An explicitly configured content sidecar
-has only text `list`, `send` and `reply`; it does not expose lifecycle or human
+has only text `list`, `send` and `reply`; it does not expose lifecycle or approval
 credentials. Owner-enabled automatic input is the sole inbound content consumer.
 Only fake ACP subprocesses have been exercised; no real tuple is qualified.
 
@@ -266,7 +266,7 @@ is not automatically protected from its caller. Missing scope, protected-store
 or artifact evidence therefore leaves effects disabled, unless the owner has
 turned on [owner trust](#owner-trust) for same-UID callers.
 
-Every new native effect, queued input, human response and reconnect rechecks
+Every new native effect, queued input, approval response and reconnect rechecks
 current eligibility and its exact record revision, grant, generation/turn,
 epoch and expiry. Replacement or loss does not silently substitute a newer
 record. A task may outlive its parent, but it does not re-query an old PID to
@@ -276,7 +276,7 @@ restore/enable command and does not itself confirm native stop.
 The parent facade is CLI-first, with one actual socket peer per call. A shared
 MCP server cannot claim ambient parent authority. The optional content MCP
 sidecar is not a control facade. The [command reference](/reference/executor-contracts/#optional-executor-commands)
-describes the separate lifecycle, owner and human channels.
+describes the separate lifecycle, owner and approval channels.
 
 A real parity pilot needs a reviewed host/runtime envelope and per-capability
 outcomes, no production secrets/data or external task targets, no ambient
@@ -285,5 +285,5 @@ The owner supplies a hard provider account/project cap; the executor separately
 bounds wall time, content bytes, and per-generation prompt turns
 (`max_prompt_turns`, planned; real execution remains unavailable). Native
 per-session token control is proved or unsupported per adapter, never estimated
-from bytes. Codex's unproved human-mandatory subtype is unsupported for the
-narrow human-only row, not passed.
+from bytes. Codex's unproved approval-mandatory subtype is unsupported for the
+narrow approval-channel-only row, not passed.

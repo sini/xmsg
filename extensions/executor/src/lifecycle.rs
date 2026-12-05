@@ -704,7 +704,8 @@ impl Journal {
         if native.expires_at <= now {
             return Err(ErrorCode::DeadlineExpired);
         }
-        if native.native_mode != selected.qualification.native_mode || !driver.human_mode_observed()
+        if native.native_mode != selected.qualification.native_mode
+            || !driver.approval_mode_observed()
         {
             return Err(ErrorCode::ProfileDenied);
         }

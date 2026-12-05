@@ -125,20 +125,20 @@ export const FEATURES: Record<string, FeatureEntry> = {
 	},
 	'teams.control-journal': {
 		id: 'teams.control-journal',
-		title: 'Default-deny executor lifecycle and human decision journal',
+		title: 'Default-deny executor lifecycle and approval-channel decision journal',
 		owner: 'sini',
 		evidence: [
 			{ path: 'extensions/executor/src/control.rs', anchor: 'pub struct ControlService' },
-			{ path: 'extensions/executor/src/approval.rs', anchor: 'pub struct HumanDecisionCall' },
+			{ path: 'extensions/executor/src/approval.rs', anchor: 'pub struct ApprovalChannelDecisionCall' },
 		],
 		plannedSince: '2026-11-20',
-		note: 'Human-only mechanism; caller and adapter qualification remain empty/default-deny.',
+		note: 'ApprovalChannel-only mechanism; caller and adapter qualification remain empty/default-deny.',
 	},
-	'teams.human-carrier': {
-		id: 'teams.human-carrier',
-		title: 'Mission Control provenance for executor human decisions',
+	'teams.approval-carrier': {
+		id: 'teams.approval-carrier',
+		title: 'Mission Control provenance for executor approval-channel decisions',
 		owner: 'sini',
-		evidence: [{ path: 'extensions/executor/src/approval.rs', anchor: 'pub enum HumanCarrier' }],
+		evidence: [{ path: 'extensions/executor/src/approval.rs', anchor: 'pub enum ApprovalChannelCarrier' }],
 		plannedSince: '2026-12-04',
 	},
 	'fleet-observer.activity-export': {

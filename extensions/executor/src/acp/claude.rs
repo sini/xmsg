@@ -8,6 +8,6 @@ pub(super) fn session_meta(skip_permissions: bool) -> Value {
     json!({"claudeCode":{"options":{"allowDangerouslySkipPermissions":skip_permissions}}})
 }
 
-pub(super) fn human_mode(mode: &str) -> bool {
+pub(super) fn approval_mode(mode: &str) -> bool {
     mode == "default"
 }

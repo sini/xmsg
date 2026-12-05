@@ -111,7 +111,7 @@ mod tests {
             protocol_version: 1,
             profile: TrustProfile::Safe,
             native_mode: "manual".into(),
-            review_mode: ReviewMode::HumanOnly,
+            review_mode: ReviewMode::ApprovalChannelOnly,
             protocol_schema: "schema".into(),
             model: Model {
                 provider: "fixture".into(),

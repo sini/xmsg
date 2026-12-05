@@ -4,13 +4,13 @@ use crate::protocol::{Action, Authorization, Harness, SendArgs, Verb};
 use std::os::unix::fs::PermissionsExt;
 
 const OWNER: &[u8] = b"synthetic-owner-only-proof-0000000000";
-const HUMAN: &[u8] = b"synthetic-human-only-proof-0000000000";
+const APPROVAL_PROOF: &[u8] = b"synthetic-approval-channel-only-proof-0000000000";
 
 #[test]
-fn owner_disable_transport_is_independent_of_runtime_qualification_and_human_role() {
+fn owner_disable_transport_is_independent_of_runtime_qualification_and_approval_role() {
     use std::os::fd::AsRawFd;
     let f = fixture(config(vec![]));
-    for (proof, expected) in [(HUMAN, false), (OWNER, true)] {
+    for (proof, expected) in [(APPROVAL_PROOF, false), (OWNER, true)] {
         let socket = f._dir.path().join(if expected {
             "owner-good"
         } else {
@@ -37,7 +37,7 @@ fn owner_disable_transport_is_independent_of_runtime_qualification_and_human_rol
                 let (stream, _) = listener.accept().unwrap();
                 f.service.handle_owner_connection(stream)
             });
-            let result = crate::human_operator::request::<_, u64>(&socket, proof, &command);
+            let result = crate::approval_operator::request::<_, u64>(&socket, proof, &command);
             server.join().unwrap().unwrap();
             result
         });
@@ -56,7 +56,7 @@ fn owner_disable_transport_is_independent_of_runtime_qualification_and_human_rol
         assert_eq!(
             disabled,
             i64::from(expected),
-            "human role changed the owner emergency-disable fence"
+            "approval role changed the owner emergency-disable fence"
         );
         if expected {
             assert_eq!(result.unwrap(), 2)
@@ -105,7 +105,7 @@ fn fixture(configuration: OwnerConfig) -> Fixture {
         &dir.path().join("journal.db"),
         uid(),
         configuration,
-        ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+        ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
     )
     .unwrap();
     service.attestor = Box::new(FakeAttestor {
@@ -649,11 +649,11 @@ fn denied_id_does_not_reopen_when_policy_changes() {
     assert_eq!(count(&f.service, "admissions"), 1);
 }
 #[test]
-fn owner_and_human_credentials_are_distinct() {
+fn owner_and_approval_credentials_are_distinct() {
     let f = fixture(config(vec![]));
     let result = f.service.admin(
         peer(),
-        HUMAN,
+        APPROVAL_PROOF,
         AdminCommand::RevokeProfile {
             request_id: "admin".into(),
             expected_revision: 1,
@@ -669,7 +669,7 @@ fn owner_and_human_credentials_are_distinct() {
         .db
         .query_row("SELECT revision FROM configuration", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(revision, 1, "human proof changed owner policy");
+    assert_eq!(revision, 1, "approval proof changed owner policy");
     assert_eq!(result.unwrap_err(), ErrorCode::CredentialDenied);
 }
 #[test]
@@ -737,54 +737,62 @@ fn consumed(f: &Fixture) -> i64 {
         .unwrap()
 }
 #[test]
-fn agent_grant_cannot_replace_human_channel() {
+fn agent_grant_cannot_replace_approval_channel() {
     let f = fixture(config(vec![grant(Verb::Approve, "session-a", 1)]));
     pending(&f);
     assert_denied(&f, approve("agent"));
     assert_eq!(consumed(&f), 0);
 }
 #[test]
-fn human_channel_rejects_owner_credential_without_consumption() {
+fn approval_channel_rejects_owner_credential_without_consumption() {
     let f = fixture(config(vec![]));
     pending(&f);
-    let result = f.service.human(peer(), OWNER, approve("wrong-role"), 100);
-    assert_eq!(consumed(&f), 0, "owner proof consumed human pending action");
+    let result = f
+        .service
+        .approval(peer(), OWNER, approve("wrong-role"), 100);
+    assert_eq!(
+        consumed(&f),
+        0,
+        "owner proof consumed pending approval action"
+    );
     assert_eq!(result.unwrap_err(), ErrorCode::CredentialDenied);
 }
 #[test]
-fn human_pending_digest_is_bound_to_exact_operation() {
+fn approval_pending_digest_is_bound_to_exact_operation() {
     let f = fixture(config(vec![]));
     pending(&f);
     let mut r = approve("digest");
     if let Action::Approve(a) = &mut r.action {
         a.operation_digest = "b".repeat(64)
     };
-    let result = f.service.human(peer(), HUMAN, r, 100);
+    let result = f.service.approval(peer(), APPROVAL_PROOF, r, 100);
     assert_eq!(consumed(&f), 0, "wrong operation consumed pending action");
     assert_eq!(result.unwrap_err(), ErrorCode::PendingMismatch);
 }
 #[test]
-fn human_pending_deadline_cannot_expire_before_consumption() {
+fn approval_pending_deadline_cannot_expire_before_consumption() {
     let f = fixture(config(vec![]));
     pending(&f);
     let mut r = approve("expiry");
     r.deadline = Some(99);
-    let result = f.service.human(peer(), HUMAN, r, 100);
+    let result = f.service.approval(peer(), APPROVAL_PROOF, r, 100);
     assert_eq!(consumed(&f), 0, "expired envelope consumed pending action");
     assert_eq!(result.unwrap_err(), ErrorCode::DeadlineExpired);
 }
 #[test]
-fn human_pending_policy_revision_is_current() {
+fn approval_pending_policy_revision_is_current() {
     let mut c = config(vec![]);
     c.revision = 2;
     let f = fixture(c);
     pending(&f);
-    let result = f.service.human(peer(), HUMAN, approve("policy"), 100);
+    let result = f
+        .service
+        .approval(peer(), APPROVAL_PROOF, approve("policy"), 100);
     assert_eq!(consumed(&f), 0, "stale policy consumed pending action");
     assert_eq!(result.unwrap_err(), ErrorCode::PendingMismatch);
 }
 #[test]
-fn human_pending_generation_is_current() {
+fn approval_pending_generation_is_current() {
     let f = fixture(config(vec![]));
     pending(&f);
     f.service
@@ -794,12 +802,14 @@ fn human_pending_generation_is_current() {
         .db
         .execute("UPDATE sessions SET generation=2", [])
         .unwrap();
-    let result = f.service.human(peer(), HUMAN, approve("generation"), 100);
+    let result = f
+        .service
+        .approval(peer(), APPROVAL_PROOF, approve("generation"), 100);
     assert_eq!(consumed(&f), 0, "stale generation consumed pending action");
     assert_eq!(result.unwrap_err(), ErrorCode::StaleGeneration);
 }
 #[test]
-fn human_pending_turn_is_current() {
+fn approval_pending_turn_is_current() {
     let f = fixture(config(vec![]));
     pending(&f);
     f.service
@@ -809,26 +819,30 @@ fn human_pending_turn_is_current() {
         .db
         .execute("UPDATE sessions SET active_turn='turn-b'", [])
         .unwrap();
-    let result = f.service.human(peer(), HUMAN, approve("turn"), 100);
+    let result = f
+        .service
+        .approval(peer(), APPROVAL_PROOF, approve("turn"), 100);
     assert_eq!(consumed(&f), 0, "stale turn consumed pending action");
     assert_eq!(result.unwrap_err(), ErrorCode::StaleTurn);
 }
 #[test]
-fn human_pending_consumed_once_and_replay_is_historical() {
+fn approval_pending_consumed_once_and_replay_is_historical() {
     let f = fixture(config(vec![]));
     pending(&f);
     let first = f
         .service
-        .human(peer(), HUMAN, approve("decision"), 100)
+        .approval(peer(), APPROVAL_PROOF, approve("decision"), 100)
         .unwrap();
     assert!(!first.historical);
     let second = f
         .service
-        .human(peer(), HUMAN, approve("decision"), 101)
+        .approval(peer(), APPROVAL_PROOF, approve("decision"), 101)
         .unwrap();
     assert!(second.historical);
     assert_eq!(consumed(&f), 1);
-    let result = f.service.human(peer(), HUMAN, approve("fresh"), 102);
+    let result = f
+        .service
+        .approval(peer(), APPROVAL_PROOF, approve("fresh"), 102);
     assert_eq!(
         count(&f.service, "requests"),
         1,
@@ -837,12 +851,14 @@ fn human_pending_consumed_once_and_replay_is_historical() {
     assert_eq!(result.unwrap_err(), ErrorCode::AlreadyConsumed);
 }
 #[test]
-fn human_pending_requires_enabled_profile() {
+fn approval_pending_requires_enabled_profile() {
     let mut c = config(vec![]);
     c.profiles[0].enabled = false;
     let f = fixture(c);
     pending(&f);
-    let result = f.service.human(peer(), HUMAN, approve("profile"), 100);
+    let result = f
+        .service
+        .approval(peer(), APPROVAL_PROOF, approve("profile"), 100);
     assert_eq!(consumed(&f), 0, "revoked profile consumed pending action");
     assert_eq!(result.unwrap_err(), ErrorCode::ProfileDenied);
 }
@@ -868,10 +884,10 @@ fn production_unix_handler_denies_without_host_attestation() {
 }
 #[test]
 fn credentials_and_database_permissions_have_transport_bounds() {
-    assert!(ProvisionedCredentials::from_bytes(&[b'x'; 129], HUMAN).is_err());
+    assert!(ProvisionedCredentials::from_bytes(&[b'x'; 129], APPROVAL_PROOF).is_err());
     let mut proof = OWNER.to_vec();
     proof[5] = b'\n';
-    assert!(ProvisionedCredentials::from_bytes(&proof, HUMAN).is_err());
+    assert!(ProvisionedCredentials::from_bytes(&proof, APPROVAL_PROOF).is_err());
     let f = fixture(config(vec![]));
     assert_eq!(
         std::fs::metadata(f._dir.path().join("journal.db"))
@@ -916,7 +932,7 @@ fn template() -> DispatchTemplate {
                 owner_selection_required: false,
                 protections: ProtectionReport {
                     hard_denials: unknown.clone(),
-                    human_checkpoints: unknown,
+                    approval_checkpoints: unknown,
                 },
             },
             qualification: QualificationKey {
@@ -926,7 +942,7 @@ fn template() -> DispatchTemplate {
                 protocol_version: 1,
                 profile: TrustProfile::Safe,
                 native_mode: "fake".into(),
-                review_mode: ReviewMode::HumanOnly,
+                review_mode: ReviewMode::ApprovalChannelOnly,
                 protocol_schema: "fake".into(),
                 model: Model {
                     provider: "fake".into(),
@@ -1020,7 +1036,7 @@ fn reopen(f: Fixture, configuration: OwnerConfig) -> Fixture {
         &_dir.path().join("journal.db"),
         uid(),
         configuration,
-        ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+        ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
     )
     .unwrap();
     service.attestor = Box::new(FakeAttestor {
@@ -1095,7 +1111,7 @@ fn resolved_admission_survives_policy_change_and_reopen() {
     assert_eq!(session_id, expected.session_id);
 }
 #[test]
-fn exact_human_decisions_survive_reopen_without_credentials() {
+fn exact_approval_decisions_survive_reopen_without_credentials() {
     use crate::protocol::Decision;
     for decision in [Decision::AllowOnce, Decision::Deny, Decision::Escalate] {
         let f = fixture(config(vec![]));
@@ -1105,7 +1121,7 @@ fn exact_human_decisions_survive_reopen_without_credentials() {
             a.decision = decision.clone()
         };
         f.service
-            .human(peer(), HUMAN, request.clone(), 100)
+            .approval(peer(), APPROVAL_PROOF, request.clone(), 100)
             .unwrap();
         let f = reopen(f, config(vec![]));
         let (stored, body): (String, String) = f
@@ -1121,15 +1137,18 @@ fn exact_human_decisions_survive_reopen_without_credentials() {
         assert_eq!(
             serde_json::from_str::<Decision>(&stored).unwrap(),
             decision,
-            "exact human meaning was lost"
+            "exact approval meaning was lost"
         );
         assert_eq!(
             serde_json::from_str::<ControlRequest>(&body).unwrap(),
             request
         );
-        assert!(!body.contains(std::str::from_utf8(HUMAN).unwrap()));
+        assert!(!body.contains(std::str::from_utf8(APPROVAL_PROOF).unwrap()));
         assert!(!body.contains(std::str::from_utf8(OWNER).unwrap()));
-        let receipt = f.service.human(peer(), HUMAN, request, 101).unwrap();
+        let receipt = f
+            .service
+            .approval(peer(), APPROVAL_PROOF, request, 101)
+            .unwrap();
         assert!(receipt.historical);
         assert_eq!(receipt.decision.unwrap().decision, decision);
         assert_eq!(consumed(&f), 1);
@@ -1170,7 +1189,7 @@ fn environment_and_executor_selectors_are_distinct() {
 }
 
 #[test]
-fn human_pending_expiry_is_checked_at_consumption() {
+fn approval_pending_expiry_is_checked_at_consumption() {
     let f = fixture(config(vec![]));
     pending(&f);
     f.service
@@ -1184,7 +1203,7 @@ fn human_pending_expiry_is_checked_at_consumption() {
     if let Action::Approve(a) = &mut request.action {
         a.expires_at = 99
     };
-    let result = f.service.human(peer(), HUMAN, request, 100);
+    let result = f.service.approval(peer(), APPROVAL_PROOF, request, 100);
     assert_eq!(consumed(&f), 0, "expired pending action was consumed");
     assert_eq!(result.unwrap_err(), ErrorCode::DeadlineExpired);
 }
@@ -1508,7 +1527,8 @@ fn owner_emergency_disable_blocks_new_effect_admissions_without_agent_authority(
         expected_revision: 1,
     };
     assert_eq!(
-        f.service.admin(peer(), HUMAN, command.clone(), 100),
+        f.service
+            .admin(peer(), APPROVAL_PROOF, command.clone(), 100),
         Err(ErrorCode::CredentialDenied)
     );
     assert_eq!(f.service.admin(peer(), OWNER, command, 100), Ok(2));
@@ -1592,7 +1612,7 @@ fn owner_emergency_disable_blocks_new_effect_admissions_without_agent_authority(
         &f._dir.path().join("journal.db"),
         uid(),
         replacement,
-        ProvisionedCredentials::from_bytes(OWNER, HUMAN).unwrap(),
+        ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
     )
     .unwrap();
     assert!(
@@ -1974,11 +1994,11 @@ fn configured_runtime_with_empty_registry_has_zero_dispatch_effects() {
             journal: path("journal.db"),
             lifecycle_socket: path("lifecycle"),
             owner_socket: path("owner"),
-            human_socket: path("human"),
+            approval_socket: path("approval.sock"),
             attribution_socket: path("attribution"),
             runtime_root: path("runtime"),
             owner_credential_file: path("owner-proof"),
-            human_credential_file: path("human-proof"),
+            approval_credential_file: path("approval-proof"),
         },
         programs: vec![ProgramConfig {
             pin_id: pin.id,

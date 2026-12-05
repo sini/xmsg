@@ -235,10 +235,10 @@ pub(crate) fn journal_reports(
             "journal records an active native turn",
             "verify task outcome and artifacts",
         ),
-        "needs_human" => (
-            SessionState::NeedsHuman,
-            Outcome::NeedsHuman,
-            "journal records a native request awaiting human review",
+        "awaiting_approval" | "needs_human" => (
+            SessionState::AwaitingApproval,
+            Outcome::AwaitingApproval,
+            "journal records a native request awaiting approval review",
             "check current request eligibility before review",
         ),
         "running" => (
@@ -502,8 +502,8 @@ fn attention(
         None
     };
     let attention_state = match (state, stop_reason.as_deref()) {
-        // needs_human is never cleared by a decision or at expiry, so ask the pending record.
-        ("needs_human", _) => {
+        // awaiting_approval is never cleared by a decision or at expiry, so ask the pending record.
+        ("awaiting_approval" | "needs_human", _) => {
             let live: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM native_pending p JOIN approvals a ON a.id=p.approval_id WHERE p.session_id=?1 AND p.generation=?2 AND p.state='pending' AND a.expires_at>?3)",params![session,generation,now],|r|r.get(0)).map_err(storage)?;
             let newest: Option<String> = db.query_row("SELECT state FROM native_pending WHERE session_id=?1 AND generation=?2 ORDER BY rowid DESC LIMIT 1",params![session,generation],|r|r.get(0)).optional().map_err(storage)?;
             match (live, newest.as_deref()) {
@@ -981,7 +981,7 @@ impl Journal {
         self.record_running(id, pid, cursor, now, false)
     }
     /// Re-adopts a live supervisor's execution. The session keeps the state it recorded
-    /// (working, background, needs_human); only one still reading `unknown` becomes running.
+    /// (working, background, awaiting_approval); only one still reading `unknown` becomes running.
     pub(crate) fn readopt_running(
         &mut self,
         id: &ExecutionIdentity,

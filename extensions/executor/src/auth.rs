@@ -206,7 +206,7 @@ impl TrustedPrincipal {
 
 pub struct ProvisionedCredentials {
     owner: [u8; 32],
-    human: [u8; 32],
+    approval: [u8; 32],
 }
 impl std::fmt::Debug for ProvisionedCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -214,27 +214,27 @@ impl std::fmt::Debug for ProvisionedCredentials {
     }
 }
 impl ProvisionedCredentials {
-    pub fn from_bytes(owner: &[u8], human: &[u8]) -> Result<Self, crate::control::ErrorCode> {
+    pub fn from_bytes(owner: &[u8], approval: &[u8]) -> Result<Self, crate::control::ErrorCode> {
         if !(32..=128).contains(&owner.len())
-            || !(32..=128).contains(&human.len())
-            || owner == human
+            || !(32..=128).contains(&approval.len())
+            || owner == approval
             || owner
                 .iter()
-                .chain(human)
+                .chain(approval)
                 .any(|b| matches!(b, b'\r' | b'\n'))
         {
             return Err(crate::control::ErrorCode::InvalidConfiguration);
         }
         Ok(Self {
             owner: Sha256::digest(owner).into(),
-            human: Sha256::digest(human).into(),
+            approval: Sha256::digest(approval).into(),
         })
     }
     pub(crate) fn verify(&self, provided: &[u8], role: CredentialRole) -> bool {
         let candidate: [u8; 32] = Sha256::digest(provided).into();
         let expected = match role {
             CredentialRole::Owner => self.owner,
-            CredentialRole::Human => self.human,
+            CredentialRole::ApprovalChannel => self.approval,
         };
         candidate
             .iter()
@@ -246,7 +246,7 @@ impl ProvisionedCredentials {
 #[derive(Clone, Copy)]
 pub(crate) enum CredentialRole {
     Owner,
-    Human,
+    ApprovalChannel,
 }
 
 #[cfg(test)]

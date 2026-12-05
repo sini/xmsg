@@ -351,7 +351,7 @@ pub(crate) fn run_until(
             )?;
             finish_initialization(&mut reader, &mut driver, &id, &mut input, ready_by)?;
         }
-        if !driver.human_mode_observed()
+        if !driver.approval_mode_observed()
             || driver.observed_model_id() != Some(program.native_model_id.as_str())
         {
             return Err(ErrorCode::NotSupported.into());
@@ -2064,7 +2064,7 @@ mod tests {
                 }),
                 refresh_caller_fixtures: false,
             };
-            assert!(session.driver.human_mode_observed());
+            assert!(session.driver.approval_mode_observed());
             let err = session
                 .schedule(Instant::now() + Duration::from_secs(2))
                 .unwrap_err();

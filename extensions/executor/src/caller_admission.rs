@@ -171,7 +171,7 @@ impl CallerAuthority {
             caller_configuration_sha256: "d".repeat(64),
             caller_pin_id: "fixture-caller-pin".into(),
             caller_runtime_version: "fixture-runtime".into(),
-            caller_mode: "fixture-human-only".into(),
+            caller_mode: "fixture-approval-channel-only".into(),
             caller_protocol: "fixture-cli-v1".into(),
         };
         let (provider, _, _) =
