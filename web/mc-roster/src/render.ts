@@ -11,7 +11,7 @@ import {
   sortEndpoints,
 } from "./projection.ts";
 import { buildTree } from "./tree.ts";
-import { sessionPanel } from "./session-panel.ts";
+import { executorSelection, sessionPanel } from "./session-panel.ts";
 import type { TreeSelection } from "./session-panel.ts";
 import type { ChannelMessageRow, ChannelRow } from "./projection.ts";
 import type { EndpointEntry, ExecutorSessionRow, ExecutorView, NodeView } from "./protocol.ts";
@@ -300,10 +300,10 @@ export class RosterRenderer {
             () => cb.onSelectTree(nv.node, { kind: "endpoint", key: leaf, id: ep.id }), key);
         }
         for (const session of branch.sessions) {
-          const leaf = JSON.stringify(["executor", nv.node, session.session_id, session.generation]);
-          add(leaves, 3, leaf, session.session_id,
+          const selection = executorSelection(nv.node, session.session_id, session.generation);
+          add(leaves, 3, selection.key, session.session_id,
             [session.harness, "executor", session.state, ...badgesFor([session.attention.state])],
-            () => cb.onSelectTree(nv.node, { kind: "executor", key: leaf, id: session.session_id, generation: session.generation }), key);
+            () => cb.onSelectTree(nv.node, selection), key);
         }
       }
     }
@@ -1024,7 +1024,29 @@ export class RosterRenderer {
     }
     if (executor) {
       panel.appendChild(el("p", "mc-mono", `${executor.session_id}#${executor.generation} · ${executor.harness} · ${executor.team_id}`));
-      if (data.address && !descriptor) panel.appendChild(el("p", "mc-mono", data.address));
+      const failure = executor.startup_failure;
+      if (failure) {
+        const reasons = {
+          startup_timeout: "Startup timed out",
+          adapter_exited: "Adapter exited during startup",
+          runtime_exited: "Runtime exited during startup",
+          bootstrap_protocol_error: "Runtime returned an invalid startup response",
+        };
+        const phases = { checking: "checking", initialize: "initializing", session_new: "opening session", configure: "configuring" };
+        panel.appendChild(el("p", undefined, reasons[failure.code]));
+        if (failure.phase) panel.appendChild(el("p", "mc-muted", `Phase: ${phases[failure.phase]}`));
+        if (failure.exit_status !== null) panel.appendChild(el("p", "mc-muted", `Exit status: ${failure.exit_status}`));
+      } else if (executor.pre_launch_failure) {
+        panel.appendChild(el("p", undefined, `Launch failed: ${executor.pre_launch_failure.replaceAll("_", " ")}`));
+      } else {
+        const readiness = !data.executorLive ? "Readiness unavailable"
+          : executor.ready ? "Ready"
+          : executor.state === "starting" ? "Starting"
+          : executor.state === "working" ? "Waiting for bus registration"
+          : "Not ready";
+        panel.appendChild(el("p", undefined, readiness));
+      }
+      if (data.executorLive && executor.ready && data.address && !descriptor) panel.appendChild(el("p", "mc-mono", data.address));
       panel.appendChild(el("p", "mc-muted", `${executor.repo_identity} · base ${executor.base_revision}`));
       if (!this.viewer && data.executorLive && executor.backend === "tmux" && executor.attach_command) {
         panel.appendChild(this.renderAttachCommand(executor.attach_command));

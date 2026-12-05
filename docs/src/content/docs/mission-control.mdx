@@ -53,7 +53,11 @@ Open **Node detail** for the node that runs the executor. If your connection
 has command access and the executor offers a launch template, use **Launch
 a teammate** there. Choose an approved template marked **tmux** to launch an
 attachable TUI, or choose a headless template to launch through ACP. The
-template determines which backend runs. **Stop** on a tmux session sends the
+template determines which backend runs. After Launch is admitted, Mission
+Control opens the new session's detail when its exact execution appears on the
+executor poll. The detail shows startup and readiness, the address when ready,
+and the owner's copyable attach command for tmux. A failed launch shows its
+recorded failure reason. **Stop** on a tmux session sends the
 configured quit keys first. If the pane does not exit within the executor's
 close timeout, the executor stops it and reports the fallback. Bus endpoints
 listed only in the roster are observe-only. Node detail explains when the

@@ -5,6 +5,10 @@ export type TreeSelection =
   | { kind: "endpoint"; key: string; id: string }
   | { kind: "executor"; key: string; id: string; generation: number };
 
+export function executorSelection(node: string, id: string, generation: number): TreeSelection {
+  return { kind: "executor", key: JSON.stringify(["executor", node, id, generation]), id, generation };
+}
+
 export function sessionPanel(store: RosterStore, nodeName: string, selection: TreeSelection, viewer: boolean) {
   const node = store.nodes.get(nodeName);
   if (!node || node.history_hidden || node.status === "removed_retained" || selection.kind === "node") return null;

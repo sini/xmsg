@@ -1,4 +1,4 @@
-import type { TreeSelection } from "./session-panel.ts";
+import { executorSelection, type TreeSelection } from "./session-panel.ts";
 import { executorCommandEnabled, reviewMatches } from "./commands.ts";
 import type { CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import { CLIENT_DEFAULTS, RosterStore } from "./projection.ts";
@@ -31,6 +31,11 @@ class MissionControlClient {
   private readmit4401Active = false;
   private readmit4403Active = false;
   private command: CommandState | null = null;
+  private pendingLaunch: {
+    requestId: string;
+    node: string;
+    execution?: { id: string; generation: number };
+  } | null = null;
   private launchDraft: LaunchDraft = { team: "", base: "", brief: "" };
   private view: "roster" | "channel" | "graph" | "requests" = "roster";
   private readonly executorSubs = new Map<string, string>();
@@ -66,6 +71,7 @@ class MissionControlClient {
   private renderNow(): void {
     this.renderer.render(this.store, Date.now(), {
       onSelectNode: (nodeName) => {
+        this.pendingLaunch = null;
         if (nodeName) {
           this.hiddenHosts.delete(hostGroup(nodeName).key);
           this.expandedNodes.add(nodeName);
@@ -87,6 +93,7 @@ class MissionControlClient {
         this.renderNow();
       },
       onSelectTree: (node, selection) => {
+        this.pendingLaunch = null;
         if (selection.kind === "node" && !this.expandedNodes.delete(node)) this.expandedNodes.add(node);
         this.treeSelection = selection;
         this.selectNode(node);
@@ -102,6 +109,7 @@ class MissionControlClient {
         this.renderNow();
       },
       onSelectView: (view) => {
+        if (view !== "roster") this.pendingLaunch = null;
         this.view = view;
         this.syncExecutorSubs();
       },
@@ -378,6 +386,9 @@ class MissionControlClient {
     if (this.store.nowServerMs(Date.now()) >= pending.prepared.expires_at) return;
     const correlation = this.nextId++;
     this.command = { stage: "committing", correlation, request: pending.request, requestId: pending.requestId };
+    this.pendingLaunch = pending.request.verb === "dispatch"
+      ? { requestId: pending.requestId, node: pending.request.target.node }
+      : null;
     this.sendJson({
       v: 1, type: "commit", id: correlation, request_id: pending.requestId,
       intent: pending.prepared.intent, digest: pending.prepared.digest,
@@ -399,14 +410,45 @@ class MissionControlClient {
         ((pending.stage === "committing" && msg.re === pending.correlation) ||
          (pending.stage === "receipt" && msg.re === undefined && msg.receipt_id === pending.receipt.receipt_id))) {
       this.command = { request: pending.request, requestId: pending.requestId, stage: "receipt", receipt: msg };
+      const launch = this.pendingLaunch;
+      if (launch?.requestId === msg.request_id) {
+        if (msg.outcome === "admitted") {
+          const executor = msg.executor as {
+            session_id?: unknown;
+            receipt?: { admission?: { state?: unknown; generation?: unknown } };
+          } | undefined;
+          const admission = executor?.receipt?.admission;
+          if (typeof executor?.session_id === "string" && executor.session_id.length > 0 &&
+              admission?.state === "durable" && typeof admission.generation === "number" &&
+              Number.isSafeInteger(admission.generation) && admission.generation > 0) {
+            launch.execution = { id: executor.session_id, generation: admission.generation };
+          }
+        } else if (msg.outcome === "refused") {
+          this.pendingLaunch = null;
+        }
+      }
       return true;
     }
     if (msg.type === "error" && (pending.stage === "preparing" || pending.stage === "committing") &&
         msg.re === pending.correlation) {
+      if (this.pendingLaunch?.requestId === pending.requestId) this.pendingLaunch = null;
       this.command = { ...pending, stage: "status", message: `Command request error: ${msg.code}` };
       return true;
     }
     return false;
+  }
+
+  private followLaunchedSession(): boolean {
+    const launch = this.pendingLaunch;
+    if (!launch?.execution || this.store.selectedNode !== launch.node || !this.store.selectedExecutorSub) return false;
+    const sub = this.store.subs.get(this.store.selectedExecutorSub);
+    const view = this.store.executors.get(launch.node);
+    if (!sub?.active || !sub.synced || view?.available.state !== "ok") return false;
+    const { id, generation } = launch.execution;
+    if (!view.sessions.some((row) => row.session_id === id && row.generation === generation)) return false;
+    this.treeSelection = executorSelection(launch.node, id, generation);
+    this.pendingLaunch = null;
+    return true;
   }
 
   private connect(): void {
@@ -585,7 +627,8 @@ class MissionControlClient {
           this.store.live = null;
           this.followHash();
         }
-        if (changed || subscriptionChanged || commandChanged || msg.type === "hello") {
+        const followedLaunch = this.followLaunchedSession();
+        if (changed || subscriptionChanged || commandChanged || followedLaunch || msg.type === "hello") {
           this.renderNow();
         }
       } catch (err) {
@@ -675,6 +718,7 @@ class MissionControlClient {
     }
     if (code === 4403) {
       this.command = null;
+      this.pendingLaunch = null;
       this.launchDraft = { team: "", base: "", brief: "" };
       this.expandedNodes.clear();
       this.hiddenHosts.clear();
@@ -703,6 +747,7 @@ class MissionControlClient {
     this.store.stoppedAuth = true;
     this.store.reconnecting = false;
     this.command = null;
+    this.pendingLaunch = null;
     this.launchDraft = { team: "", base: "", brief: "" };
     this.store.clearAllForReauth();
     this.renderNow();

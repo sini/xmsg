@@ -452,6 +452,15 @@ export interface ExecutorAttention {
 
 export type ExecutorBackend = "headless" | "tmux";
 
+const STARTUP_FAILURE_CODES = new Set(["startup_timeout", "adapter_exited", "runtime_exited", "bootstrap_protocol_error"] as const);
+const STARTUP_PHASES = new Set(["checking", "initialize", "session_new", "configure"] as const);
+
+export interface ExecutorStartupFailure {
+  code: typeof STARTUP_FAILURE_CODES extends Set<infer Code> ? Code : never;
+  phase: (typeof STARTUP_PHASES extends Set<infer Phase> ? Phase : never) | null;
+  exit_status: number | null;
+}
+
 export interface ExecutorSessionRow {
   session_id: string;
   generation: number;
@@ -469,6 +478,7 @@ export interface ExecutorSessionRow {
   exit_code?: number;
   close_fallback?: "stop";
   pre_launch_failure?: string;
+  startup_failure?: ExecutorStartupFailure;
   replacement?: unknown;
 }
 
@@ -924,6 +934,7 @@ function decodeExecutorView(raw: unknown): ExecutorView {
         "attach_command",
         "close_fallback",
         "pre_launch_failure",
+        "startup_failure",
         "replacement",
       ]),
     );
@@ -976,6 +987,16 @@ function decodeExecutorView(raw: unknown): ExecutorView {
     }
     if (s.pre_launch_failure !== undefined) {
       row.pre_launch_failure = asString(s.pre_launch_failure, "executor.session.pre_launch_failure");
+    }
+    if (s.startup_failure !== undefined) {
+      const failure = asObject(s.startup_failure, "executor.session.startup_failure",
+        new Set(["code", "phase", "exit_status"]));
+      row.startup_failure = {
+        code: asEnum(failure.code, STARTUP_FAILURE_CODES, "executor.session.startup_failure.code"),
+        phase: failure.phase === null ? null : asEnum(failure.phase, STARTUP_PHASES, "executor.session.startup_failure.phase"),
+        exit_status: failure.exit_status === null ? null : asInt(failure.exit_status,
+          "executor.session.startup_failure.exit_status", -2147483648, 2147483647),
+      };
     }
     if (s.exit_code !== undefined) {
       row.exit_code = asInt(s.exit_code, "executor.session.exit_code", -2147483648, 2147483647);

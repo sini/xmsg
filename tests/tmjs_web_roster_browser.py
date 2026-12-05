@@ -101,6 +101,7 @@ class FixtureState:
         self.prepared_commands = {}
         self.grant_live_view = False
         self.next_decide_refusal = None
+        self.next_launch_session = None
         self.executor_view = None
 
     def wait_for_ws_conns(self, expected: int, timeout: float = 5.0) -> None:
@@ -402,7 +403,21 @@ def make_handler(state: FixtureState):
                                 executor = {"receipt": {"authorization": "allowed", "admission": "durable",
                                     "submission": "not_attempted"}}
                                 if prepare["verb"] == "dispatch":
-                                    executor["session_id"] = "new-session"
+                                    if state.next_launch_session is None:
+                                        executor["session_id"] = "new-session"
+                                    else:
+                                        session_id, generation = state.next_launch_session
+                                        state.next_launch_session = None
+                                        executor["session_id"] = session_id
+                                        executor["receipt"] = {
+                                            "request_id": request_id,
+                                            "target": prepare["target"]["selector"],
+                                            "authorization": {"state": "allowed", "policy_revision": "7"},
+                                            "admission": {"state": "durable", "admission_id": "admission_" + request_id,
+                                                          "generation": generation},
+                                            "submission": "not_attempted",
+                                            "observed_effect": {"state": "not_observed"},
+                                        }
                                 ws_send_text(conn, json.dumps({
                                     **receipt, "outcome": "admitted", "executor": executor,
                                 }))
@@ -1330,7 +1345,95 @@ def main():
                     expect(form).to_have_count(0)
                     expect(page.get_by_role("button", name="Stop s-6 generation 1")).to_be_visible()
                     ctx.close()
+
+                    # A Launch follows the exact admitted execution while the owner waits to attach.
+                    launch_view = dict(state.executor_view, sessions=[])
+                    command = "tmux -S /run/user/1000/xmsg-tmux attach -t launch-ready"
+
+                    def begin_following_launch(session_id, generation):
+                        state.next_launch_session = (session_id, generation)
+                        state.executor_view = launch_view
+                        launch_ctx = browser.new_context()
+                        launch_page = launch_ctx.new_page()
+                        frame_start = len(state.client_frames)
+                        launch_page.goto(f"{origin}/", wait_until="domcontentloaded")
+                        launch_page.locator("a[href='/login']").click()
+                        launch_page.locator("[data-node='laptop-a'] button:has-text('Detail')").click()
+                        launch_form = launch_page.get_by_role("form", name="Prepare launch")
+                        launch_form.get_by_label("Template").select_option("<b>team</b>")
+                        launch_form.get_by_label("Base revision (optional)").fill("a" * 40)
+                        launch_form.get_by_label("Brief").fill("Launch and follow this teammate")
+                        launch_form.get_by_role("button", name="Review launch").click()
+                        launch_page.get_by_role("button", name="Confirm launch").click()
+                        session_panel = launch_page.locator("[data-session-panel='executor']")
+                        expect(launch_page.get_by_role("region", name="Launch command")).to_contain_text(session_id)
+                        expect(session_panel).to_have_count(0)
+                        executor_sub = next(frame["sub"] for frame in state.client_frames[frame_start:]
+                                            if frame.get("type") == "subscribe"
+                                            and frame.get("scope", {}).get("kind") == "executor"
+                                            and frame["scope"]["node"] == "laptop-a")
+                        ws = state.ws_conns[-1]
+
+                        def publish(seq, *rows):
+                            ws_send_text(ws, json.dumps({
+                                "v": 1, "type": "event", "sub": executor_sub, "seq": seq,
+                                "cursor": f"launch-row-{seq}", "at": 1795000001000 + seq,
+                                "delta": dict(launch_view, kind="executor_changed", sessions=list(rows)),
+                            }))
+
+                        return launch_ctx, launch_page, session_panel, publish
+
+                    launch_ctx, launch_page, session_panel, publish = begin_following_launch("launch-ready", 3)
+                    launching = {
+                        **base_sessions[5], "session_id": "launch-ready", "generation": 3,
+                        "team_id": "<b>team</b>", "state": "starting", "backend": "tmux",
+                        "ready": False, "address": None,
+                    }
+                    launching.pop("attach_command", None)
+                    wrong_session = {**launching, "session_id": "same-team-decoy", "state": "working",
+                                     "ready": True, "address": "wrong-session@laptop-a"}
+                    wrong_generation = {**launching, "generation": 2, "state": "working",
+                                        "ready": True, "address": "wrong-generation@laptop-a"}
+                    publish(1, wrong_session, wrong_generation)
+                    tree = launch_page.get_by_role("tree", name="Fleet")
+                    for session_id, generation in [("same-team-decoy", 3), ("launch-ready", 2)]:
+                        tree_key = json.dumps(["executor", "laptop-a", session_id, generation], separators=(",", ":"))
+                        expect(tree.locator(f"[data-tree-key='{tree_key}']")).to_be_visible()
+                    expect(session_panel).to_have_count(0)
+                    expect(launch_page.get_by_role("region", name="Launch command")).to_contain_text("launch-ready")
+
+                    publish(2, wrong_session, wrong_generation, launching)
+                    expect(session_panel.get_by_role("heading", name="launch-ready", exact=True)).to_be_visible()
+                    expect(session_panel.get_by_text("Starting", exact=True)).to_be_visible()
+                    expect(session_panel.get_by_role("button", name="Copy attach command")).to_have_count(0)
+
+                    ready = {**launching, "state": "working", "ready": True,
+                             "address": "launched@laptop-a", "attach_command": command}
+                    publish(3, wrong_session, wrong_generation, ready)
+                    expect(session_panel.get_by_text("Ready", exact=True)).to_be_visible()
+                    expect(session_panel).to_contain_text("launched@laptop-a")
+                    expect(session_panel).not_to_contain_text("wrong-generation@laptop-a")
+                    launch_page.evaluate("""() => {
+                        navigator.clipboard.writeText = (text) => { window.__copiedLaunch = text; return Promise.resolve(); };
+                    }""")
+                    session_panel.get_by_role("button", name="Copy attach command").click()
+                    assert launch_page.evaluate("() => window.__copiedLaunch") == command
+                    launch_ctx.close()
+
+                    launch_ctx, _, session_panel, publish = begin_following_launch("launch-dead", 2)
+                    failed = {
+                        **launching, "session_id": "launch-dead", "generation": 2, "state": "failed",
+                        "startup_failure": {"code": "startup_timeout", "phase": "initialize",
+                                            "exit_status": None},
+                    }
+                    publish(1, failed)
+                    expect(session_panel.get_by_role("heading", name="launch-dead", exact=True)).to_be_visible()
+                    expect(session_panel.get_by_text("Startup timed out", exact=True)).to_be_visible()
+                    expect(session_panel.get_by_text("Phase: initializing", exact=True)).to_be_visible()
+                    expect(session_panel.get_by_role("button", name="Copy attach command")).to_have_count(0)
+                    launch_ctx.close()
                     state.grant_commands = False
+                    print("Launch follows the exact execution through readiness or startup failure PASS")
 
                     # U2: Owner Requests tab shows awaiting_approval from executor scope (coarse tool_label + expiry, disabled Decide),
                     # clears when state leaves awaiting_approval, and viewer sees 0 executor request rows.

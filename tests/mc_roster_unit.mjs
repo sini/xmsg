@@ -1109,6 +1109,9 @@ test("tmux metadata is decoded for executor snapshots and rejects invalid wire v
   const legacy = decode({}, {});
   assert.equal(legacy.sessions[0].attach_command, undefined);
   assert.equal(legacy.templates[0].backend, undefined);
+  const failure = { code: "startup_timeout", phase: "initialize", exit_status: null };
+  assert.deepEqual(decode({ startup_failure: failure }, {}).sessions[0].startup_failure, failure);
+  assert.throws(() => decode({ startup_failure: { ...failure, local_log: true } }, {}), DecodeError);
   assert.throws(() => decode({ attach_command: ["tmux"] }, {}), DecodeError);
   assert.throws(() => decode({}, { backend: "unknown" }), DecodeError);
 });

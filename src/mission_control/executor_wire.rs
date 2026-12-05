@@ -214,6 +214,8 @@ pub(crate) struct ExecutorSessionRow {
     pub close_fallback: Option<CloseFallback>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pre_launch_failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_failure: Option<ExecutorStartupFailure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replacement: Option<serde_json::Value>,
 }
@@ -516,9 +518,8 @@ pub(crate) struct StatusReport {
     pub close_fallback: Option<CloseFallback>,
     #[serde(default)]
     pub replacement: Option<serde_json::Value>,
-    /// Accepted so a failed launch cannot make the node unreadable; not shown in the viewer row.
     #[serde(default)]
-    pub startup_failure: Option<serde_json::Value>,
+    pub startup_failure: Option<ExecutorStartupFailure>,
     /// Accepted so a refused registration cannot make the node unreadable; not in the viewer row.
     #[serde(default)]
     pub registration: Option<serde_json::Value>,
@@ -543,6 +544,32 @@ impl TerminalAttach {
             && !self.command.chars().any(char::is_control))
         .then_some(self.command)
     }
+}
+
+/// Bounded startup diagnostics. Runtime logs stay local to the executor.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct ExecutorStartupFailure {
+    code: StartupFailureCode,
+    phase: Option<StartupPhase>,
+    exit_status: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum StartupFailureCode {
+    StartupTimeout,
+    AdapterExited,
+    RuntimeExited,
+    BootstrapProtocolError,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum StartupPhase {
+    Checking,
+    Initialize,
+    SessionNew,
+    Configure,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -692,6 +719,7 @@ impl ExecutorPoller {
                             exit_code: item.status.exit_code,
                             close_fallback: item.status.close_fallback,
                             pre_launch_failure,
+                            startup_failure: item.status.startup_failure,
                             replacement: item.status.replacement,
                         });
                     }
@@ -1502,10 +1530,13 @@ mod tests {
         let failed = include_str!(
             "../../tests/vectors/executor-lifecycle/v1/list_reply_startup_failure.json"
         );
-        let reply: Result<ControlReply, _> = serde_json::from_str(failed);
-        assert!(
-            reply.is_ok_and(|reply| reply.list.unwrap().sessions.len() == 1),
-            "a session's startup failure made the whole list unreadable"
+        let reply: ControlReply = serde_json::from_str(failed)
+            .expect("a session's startup failure made the whole list unreadable");
+        let list = reply.list.unwrap();
+        assert_eq!(list.sessions.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&list.sessions[0].status.startup_failure).unwrap(),
+            serde_json::json!({"code":"startup_timeout","phase":"session_new","exit_status":null}),
         );
 
         let refused = include_str!(
