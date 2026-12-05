@@ -296,10 +296,14 @@ pub fn is_svc_session_alive(proc_root: &Path, info: &SvcSessionInfo) -> bool {
         Ok(StartTimeProbe::Known(token)) if info.starttime != "0" && token == info.starttime)
 }
 
+/// The one prefix entry: executor teammates, `team_<id>`.
+pub const TEAM_PREFIX_KEY: &str = "team_*";
+
 /// The executable trusted to register `name`. An exact `--svc-exe NAME=PATH` entry decides
 /// alone, even when the peer's executable then fails to match it; only a name with no exact entry
-/// consults a prefix entry `PREFIX_*=PATH`, which covers `PREFIX_<id>` for a canonical teammate id
-/// and nothing else. Trust here admits registration only.
+/// consults the `team_*=PATH` entry, which covers `team_<id>` for a canonical teammate id and
+/// nothing else. Trust here admits registration only; it names an executable, not an executor
+/// generation.
 pub fn trusted_executable<'a>(
     trusted_exes: &'a HashMap<String, PathBuf>,
     name: &str,
@@ -307,12 +311,9 @@ pub fn trusted_executable<'a>(
     if let Some(path) = trusted_exes.get(name) {
         return Some(path);
     }
-    trusted_exes.iter().find_map(|(key, path)| {
-        let prefix = key.strip_suffix('*')?;
-        name.strip_prefix(prefix)
-            .filter(|id| prefix.ends_with('_') && is_teammate_id(id))
-            .map(|_| path)
-    })
+    name.strip_prefix("team_")
+        .filter(|id| is_teammate_id(id))
+        .and_then(|_| trusted_exes.get(TEAM_PREFIX_KEY))
 }
 
 /// A teammate id as the executor writes it: 16 bytes in unpadded lowercase RFC 4648 base32,
@@ -325,17 +326,15 @@ pub fn is_teammate_id(id: &str) -> bool {
         && value(id.as_bytes()[25]).is_some_and(|v| v & 0b11 == 0)
 }
 
-/// Checks a `--svc-exe` key: an exact service name, or `PREFIX_*` with `PREFIX` a valid service
-/// name. Any other use of `*` is refused.
+/// Checks a `--svc-exe` key: an exact service name, or the literal `team_*`. Any other use of
+/// `*` is refused.
 pub fn validate_svc_exe_key(key: &str) -> Result<(), String> {
-    match key.strip_suffix("_*") {
-        Some(prefix) if !prefix.contains('*') => {
-            crate::client::validate_service_name(prefix).map_err(|e| format!("{key}: {e}"))
-        }
-        _ if key.contains('*') => Err(format!(
-            "{key}: a prefix entry is written PREFIX_*, with a valid service name as PREFIX"
-        )),
-        _ => Ok(()),
+    if key == TEAM_PREFIX_KEY || !key.contains('*') {
+        Ok(())
+    } else {
+        Err(format!(
+            "{key}: the only prefix entry is {TEAM_PREFIX_KEY}, for executor teammates"
+        ))
     }
 }
 
