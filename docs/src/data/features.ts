@@ -23,6 +23,13 @@ export interface SiblingAllowlistEntry {
 }
 
 export const FEATURES: Record<string, FeatureEntry> = {
+	'teams.graceful-stop': {
+		id: 'teams.graceful-stop',
+		title: 'Graceful executor session close',
+		owner: 'sini',
+		evidence: [{ path: 'extensions/executor/src/protocol.rs', anchor: 'pub struct GracefulStopArgs' }],
+		plannedSince: '2026-12-05',
+	},
 	'teams.attribution-bridge': {
 		id: 'teams.attribution-bridge',
 		title: 'Default-unqualified local executor caller attribution',

@@ -5,6 +5,7 @@ import resource
 import socket
 import stat
 import sys
+import time
 
 trace = sys.argv[1]
 base = os.path.splitext(trace)[0]
@@ -43,6 +44,9 @@ unsupported = len(sys.argv) > 3 and sys.argv[3] == "unsupported"
 notified = len(sys.argv) > 3 and sys.argv[3] == "notified"
 permission = len(sys.argv) > 3 and sys.argv[3] in ("permission", "notified")
 autocancel = len(sys.argv) > 3 and sys.argv[3] == "autocancel"
+close_self = len(sys.argv) > 3 and sys.argv[3] == "close-self"
+close_advertised = len(sys.argv) > 3 and sys.argv[3] == "close-advertised"
+ignore_eof = len(sys.argv) > 3 and sys.argv[3] == "close-ignore-eof"
 prompt_id = None
 
 def configuration():
@@ -76,6 +80,8 @@ for raw in sys.stdin:
         continue
     if method == "initialize":
         result = {"protocolVersion": 1, "agentCapabilities": {}, "_meta": {"steering": {"supported": True}}}
+        if close_advertised:
+            result["agentCapabilities"]["sessionCapabilities"] = {"close": {}}
     elif method == "session/new":
         result = {"sessionId": session}
     elif method == "session/set_mode":
@@ -95,6 +101,15 @@ for raw in sys.stdin:
                 barrier.sendall(b"P")
                 if barrier.recv(1) != b"R":
                     sys.exit(2)
+        if close_self:
+            with socket.socket(socket.AF_UNIX) as lifecycle:
+                lifecycle.connect(sys.argv[4])
+                lifecycle.sendall((json.dumps({
+                    "version": 1, "request_id": "self-close",
+                    "target": {"kind": "execution", "session_id": "session-1", "generation": 1},
+                    "verb": "stop", "args": {"mode": "graceful", "timeout_ms": 5000},
+                    "deadline": None,
+                }) + "\n").encode())
         if unsupported:
             print(json.dumps({"jsonrpc": "2.0", "id": 900, "method": "_session/tool_error", "params": {
                 "sessionId": session, "toolCall": {"toolCallId": "failed-tool", "status": "failed", "title": "denied"},
@@ -126,6 +141,10 @@ for raw in sys.stdin:
                 sys.exit(4)
             continue
         result = {"stopReason": "end_turn"}
+    elif method == "session/close" and close_advertised:
+        if frame["params"] != {"sessionId": session}:
+            sys.exit(5)
+        result = {}
     elif method == "_session/steering":
         if fairness:
             with socket.socket(socket.AF_UNIX) as receipt:
@@ -138,3 +157,10 @@ for raw in sys.stdin:
                 "code": -32601, "message": "unsupported fake method"}}), flush=True)
         continue
     print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": result}), flush=True)
+
+if len(sys.argv) > 3 and sys.argv[3].startswith("close-"):
+    with open(base + ".close-eof", "w", encoding="utf-8") as output:
+        output.write("eof\n")
+    if ignore_eof:
+        while True:
+            time.sleep(1)

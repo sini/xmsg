@@ -453,11 +453,13 @@ export interface ExecutorSessionRow {
   harness: string;
   repo_identity: string;
   base_revision: string;
-  state: "starting" | "working" | "needs_human" | "background" | "unknown" | "stopped";
+  state: "starting" | "working" | "needs_human" | "background" | "unknown" | "stopped" | "closed";
   attention: ExecutorAttention;
   ready: boolean;
   address: string | null;
   observed_at: number;
+  exit_code?: number;
+  close_fallback?: "stop";
   pre_launch_failure?: string;
   replacement?: unknown;
 }
@@ -821,7 +823,9 @@ const EXECUTOR_SESSION_STATES = new Set([
   "background",
   "unknown",
   "stopped",
+  "closed",
 ]);
+const EXECUTOR_CLOSE_FALLBACKS = new Set(["stop"]);
 
 function decodeExecutorTemplate(item: unknown): ExecutorTemplateRow {
   const t = asObject(item, "executor.template", new Set([
@@ -879,6 +883,8 @@ function decodeExecutorView(raw: unknown): ExecutorView {
         "ready",
         "address",
         "observed_at",
+        "exit_code",
+        "close_fallback",
         "pre_launch_failure",
         "replacement",
       ]),
@@ -922,6 +928,12 @@ function decodeExecutorView(raw: unknown): ExecutorView {
     };
     if (s.pre_launch_failure !== undefined) {
       row.pre_launch_failure = asString(s.pre_launch_failure, "executor.session.pre_launch_failure");
+    }
+    if (s.exit_code !== undefined) {
+      row.exit_code = asInt(s.exit_code, "executor.session.exit_code", -2147483648, 2147483647);
+    }
+    if (s.close_fallback !== undefined) {
+      row.close_fallback = asEnum(s.close_fallback, EXECUTOR_CLOSE_FALLBACKS, "executor.session.close_fallback");
     }
     if (s.replacement !== undefined) row.replacement = s.replacement;
     return row;

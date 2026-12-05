@@ -142,6 +142,10 @@ pub(crate) struct ExecutorSessionRow {
     pub ready: bool,
     pub address: Option<String>,
     pub observed_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_fallback: Option<CloseFallback>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pre_launch_failure: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -430,6 +434,10 @@ pub(crate) struct StatusReport {
     pub ready: bool,
     pub address: Option<String>,
     #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub close_fallback: Option<CloseFallback>,
+    #[serde(default)]
     pub replacement: Option<serde_json::Value>,
 }
 
@@ -442,6 +450,13 @@ pub(crate) enum SessionState {
     Background,
     Unknown,
     Stopped,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CloseFallback {
+    Stop,
 }
 
 #[derive(Debug, Deserialize)]
@@ -562,6 +577,8 @@ impl ExecutorPoller {
                             ready: item.status.ready,
                             address: item.status.address.map(|s| bound_str(&s)),
                             observed_at: item.status.observed_at.saturating_mul(1000),
+                            exit_code: item.status.exit_code,
+                            close_fallback: item.status.close_fallback,
                             pre_launch_failure,
                             replacement: item.status.replacement,
                         });
@@ -1046,6 +1063,11 @@ mod tests {
         crate::client::caller_attribution::private_socket(&sock_path, crate::agent::current_uid())
             .unwrap();
         let reply: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let mut closed = reply.clone();
+        let status = &mut closed["list"]["sessions"][0]["status"];
+        status["state"] = serde_json::json!("closed");
+        status["ready"] = serde_json::json!(false);
+        status["exit_code"] = serde_json::json!(0);
         let server = std::thread::spawn(move || {
             // 1. Valid Ok reply
             let (mut s1, _) = listener.accept().unwrap();
@@ -1053,11 +1075,11 @@ mod tests {
             BufReader::new(&mut s1).read_line(&mut req).unwrap();
             assert!(req.contains("\"verb\":\"list\""));
             write_poll_reply(&mut s1, &req, reply.clone());
-            // 2. Valid Ok reply (seed before Unreachable)
+            // 2. A graceful close retains its exit code in the projection.
             let (mut s2, _) = listener.accept().unwrap();
             let mut req2 = String::new();
             BufReader::new(&mut s2).read_line(&mut req2).unwrap();
-            write_poll_reply(&mut s2, &req2, reply.clone());
+            write_poll_reply(&mut s2, &req2, closed);
             // A valid denial is an Ok wire reply with a denied receipt and no list.
             let (mut denied, _) = listener.accept().unwrap();
             let mut req_denied = String::new();
@@ -1083,10 +1105,12 @@ mod tests {
         assert_eq!(v1.sessions.len(), 1);
         assert_eq!(v1.sessions[0].session_id, "session-1");
 
-        // Unreachable after Ok preserves last sessions as stale.
         let v2 = poller.poll_once(1500);
         assert_eq!(v2.available, ExecutorAvailability::Ok);
         assert_eq!(v2.sessions.len(), 1);
+        assert_eq!(v2.sessions[0].state, SessionState::Closed);
+        assert_eq!(v2.sessions[0].exit_code, Some(0));
+        assert!(!v2.sessions[0].ready);
 
         // Refused clears cached sessions and templates.
         let denied = poller.poll_once(1750);

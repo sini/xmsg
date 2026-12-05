@@ -49,6 +49,9 @@ fn initialized(harness: Harness) -> Driver {
     initialized_with(Adapter::for_pin(&pin(harness)).unwrap())
 }
 fn initialized_with(adapter: Adapter) -> Driver {
+    initialized_with_capabilities(adapter, json!({"loadSession":true}))
+}
+fn initialized_with_capabilities(adapter: Adapter, capabilities: Value) -> Driver {
     let mut driver = Driver::new(adapter);
     let init = request(
         driver
@@ -60,14 +63,16 @@ fn initialized_with(adapter: Adapter) -> Driver {
     driver
         .observe(reply(
             init.id,
-            json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true},
+            json!({"protocolVersion":1,"agentCapabilities":capabilities,
         "_meta":{"steering":{"supported":true}}}),
         ))
         .unwrap();
     driver
 }
 fn session(harness: Harness) -> Driver {
-    let mut driver = initialized(harness);
+    start_session(initialized(harness))
+}
+fn start_session(mut driver: Driver) -> Driver {
     let new = request(
         driver
             .begin(Command::NewSession {
@@ -83,6 +88,93 @@ fn session(harness: Harness) -> Driver {
         ))
         .unwrap();
     driver
+}
+
+fn close_capable_session() -> Driver {
+    start_session(initialized_with_capabilities(
+        Adapter::for_pin(&pin(Harness::Claude)).unwrap(),
+        json!({"sessionCapabilities":{"close":{}}}),
+    ))
+}
+
+#[test]
+fn close_waits_for_prompt_completion_and_correlates_its_reply() {
+    let mut driver = close_capable_session();
+    let mode = request(
+        driver
+            .begin(Command::SetMode {
+                native_session_id: "native".into(),
+                mode_id: "default".into(),
+            })
+            .unwrap(),
+    );
+    driver.observe(reply(mode.id, json!({}))).unwrap();
+    driver.observe(mode_update("default")).unwrap();
+    select_model(&mut driver, "fixture-model", "default");
+    let prompt = prompt(&mut driver, "turn-1");
+    assert!(matches!(driver.begin_close(), Err(Error::Turn)));
+    driver
+        .observe(reply(prompt.id, json!({"stopReason":"end_turn"})))
+        .unwrap();
+    let close = request(driver.begin_close().unwrap().unwrap());
+    assert_eq!(close.method, "session/close");
+    assert_eq!(close.params, Some(json!({"sessionId":"native"})));
+    assert_eq!(driver.close_result(), None);
+    assert!(matches!(driver.begin_close(), Err(Error::Unavailable)));
+    assert!(matches!(
+        driver.begin(Command::Prompt {
+            native_session_id: "native".into(),
+            turn_id: "turn-2".into(),
+            text: "must not start".into(),
+        }),
+        Err(Error::Unavailable)
+    ));
+    assert!(driver
+        .observe(reply(close.id, json!({})))
+        .unwrap()
+        .is_empty());
+    assert_eq!(driver.close_result(), Some(true));
+}
+
+#[test]
+fn close_requires_advertisement_and_rejects_false_acknowledgements() {
+    let mut eof = session(Harness::Claude);
+    assert!(eof.begin_close().unwrap().is_none());
+    assert!(matches!(eof.begin_close(), Err(Error::Unavailable)));
+
+    let mut denied = close_capable_session();
+    let close = request(denied.begin_close().unwrap().unwrap());
+    let events = denied
+        .observe(Frame::Failure(Failure {
+            jsonrpc: "2.0".into(),
+            id: close.id,
+            error: RpcError {
+                code: -32601,
+                message: "method not found".into(),
+                data: None,
+            },
+        }))
+        .unwrap();
+    assert!(
+        matches!(&events[..], [Event::RequestFailed { operation, .. }] if operation == "close")
+    );
+    assert_eq!(denied.close_result(), Some(false));
+
+    let mut wrong = close_capable_session();
+    wrong.begin_close().unwrap().unwrap();
+    assert!(matches!(
+        wrong.observe(reply(RequestId::Number(100), json!({}))),
+        Err(Error::Protocol)
+    ));
+    assert_eq!(wrong.close_result(), None);
+
+    let mut malformed = close_capable_session();
+    let close = request(malformed.begin_close().unwrap().unwrap());
+    assert!(matches!(
+        malformed.observe(reply(close.id, json!({"unexpected":true}))),
+        Err(Error::Protocol)
+    ));
+    assert_eq!(malformed.close_result(), None);
 }
 fn mode_update(mode: &str) -> Frame {
     Frame::Notification(Notification {

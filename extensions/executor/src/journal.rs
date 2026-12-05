@@ -265,7 +265,10 @@ impl Journal {
             if let Some(policy) = &runtime_policy {
                 if !matches!(
                     request.action,
-                    Action::Status(_) | Action::Result(_) | Action::Stop(_)
+                    Action::Status(_)
+                        | Action::Result(_)
+                        | Action::Stop(_)
+                        | Action::GracefulStop(_)
                 ) {
                     let mut selected = if matches!(request.action, Action::Dispatch(_)) {
                         serde_json::from_str(&resolved).map_err(storage)?
@@ -365,7 +368,7 @@ impl Journal {
                 });
             }
             if let (
-                Action::Stop(_),
+                Action::Stop(_) | Action::GracefulStop(_),
                 Target::Execution {
                     session_id,
                     generation: stop_gen,
@@ -1430,7 +1433,7 @@ pub(crate) fn admit_new(
     }
     if !matches!(
         request.action,
-        Action::Status(_) | Action::Result(_) | Action::Stop(_)
+        Action::Status(_) | Action::Result(_) | Action::Stop(_) | Action::GracefulStop(_)
     ) && runtime_disabled(tx)?
     {
         return Err(ErrorCode::ProfileDenied);
