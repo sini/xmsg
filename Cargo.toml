@@ -92,6 +92,11 @@ path = "tests/svc_liveness.rs"
 required-features = ["daemon"]
 
 [[test]]
+name = "svc_exe_prefix"
+path = "tests/svc_exe_prefix.rs"
+required-features = ["daemon"]
+
+[[test]]
 name = "agent_sock"
 path = "tests/agent_sock.rs"
 required-features = ["daemon"]

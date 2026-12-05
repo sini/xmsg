@@ -15,6 +15,19 @@ A random process must not take a service name. Thus `xmsg serve` needs
 `--svc-exe <NAME>=<PATH>` (or `XMSG_SVC_EXE`) on host nodes. In container leaf mode, it needs
 `--leaf --leaf-principal svc:<NAME>`.
 
+A prefix entry `--svc-exe <PREFIX>_*=<PATH>` trusts one executable for a family of names: it
+admits registration of `<PREFIX>_<id>` where `<id>` is exactly 26 characters of lowercase base32
+(16 bytes, the shape of an executor teammate id, as in `team_6fmsnohqyhvyzchsfefczvlg7m`). It
+claims no other name. An exact entry for a name always decides that name, even when the peer's
+executable does not match it; the prefix is never consulted for a name with an exact entry.
+`<PREFIX>` must itself be a valid service name, and `xmsg serve` refuses to start on any other use
+of `*`. A prefix entry admits registration only: the registered service sends and receives like
+any other, with no wider authority. The usual registration rules still hold, so a name with a live
+registration is not handed to another process, and a registration ends with its connection.
+
+The daemon binds a name to an executable; it does not know which executor generation is current.
+Any live process running that executable under the same UID can register a matching name.
+
 1. **Registration frame:**
    The service connects to `$XDG_RUNTIME_DIR/xmsg/register.sock` and sends:
    ```json
