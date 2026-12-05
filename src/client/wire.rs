@@ -222,6 +222,8 @@ pub enum AgentFrame {
         schema_version: Option<u32>,
         to: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<AttachmentRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires_at: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

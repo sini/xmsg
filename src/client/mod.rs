@@ -458,6 +458,19 @@ impl RegisteredService {
         self.agent_client().send_service(to, text, key).await
     }
 
+    /// Sends text and staged attachment references to an exact registered service.
+    pub async fn send_service_with_attachments(
+        &self,
+        to: &str,
+        text: &str,
+        key: Option<&str>,
+        attachments: &[AttachmentRef],
+    ) -> Result<SendResult, ClientError> {
+        self.agent_client()
+            .send_service_with_attachments(to, text, key, attachments)
+            .await
+    }
+
     /// Sends text to an exact service with an exclusive Unix-seconds delivery deadline.
     pub async fn send_service_until(
         &self,
@@ -592,7 +605,19 @@ impl AgentClient {
         text: &str,
         key: Option<&str>,
     ) -> Result<SendResult, ClientError> {
-        self.send_service_inner(to, text, key, None).await
+        self.send_service_with_attachments(to, text, key, &[]).await
+    }
+
+    /// Sends text and staged attachment references to an exact registered service.
+    pub async fn send_service_with_attachments(
+        &self,
+        to: &str,
+        text: &str,
+        key: Option<&str>,
+        attachments: &[AttachmentRef],
+    ) -> Result<SendResult, ClientError> {
+        self.send_service_inner(to, text, key, attachments, None)
+            .await
     }
 
     /// Sends text to an exact service with an exclusive Unix-seconds delivery deadline.
@@ -604,7 +629,7 @@ impl AgentClient {
         key: Option<&str>,
         expires_at: i64,
     ) -> Result<SendResult, ClientError> {
-        self.send_service_inner(to, text, key, Some(expires_at))
+        self.send_service_inner(to, text, key, &[], Some(expires_at))
             .await
     }
 
@@ -613,10 +638,12 @@ impl AgentClient {
         to: &str,
         text: &str,
         key: Option<&str>,
+        attachments: &[AttachmentRef],
         expires_at: Option<i64>,
     ) -> Result<SendResult, ClientError> {
         self.send_frame(AgentFrame::SendService {
             expires_at,
+            attachments: attachments.to_vec(),
             schema_version: Some(SCHEMA_VERSION),
             to: to.to_owned(),
             text: text.to_owned(),

@@ -438,6 +438,7 @@ async fn socket_specific_exact_frame_keys() {
             json!({"status":"ok","message_id":"strict","address":"receiver@fixture","outcome":"queued"}),
             json!({"status":"error","error":"bad_request","detail":"unknown variant send_service"}),
             json!({"status":"ok","message_id":"deadline","address":"receiver@fixture","outcome":"queued"}),
+            json!({"status":"ok","message_id":"with-file","address":"receiver@fixture","outcome":"queued"}),
         ] {
             let mut stream = BufReader::new(agent.accept().await.unwrap().0);
             frames.push(request(&mut stream, response).await);
@@ -522,6 +523,21 @@ async fn socket_specific_exact_frame_keys() {
             .message_id,
         "deadline",
     );
+    let references =
+        json!([{"name":"note.txt","sha256":"aa".repeat(32),"size":4,"media_type":"text/plain"}]);
+    assert_eq!(
+        client
+            .send_service_with_attachments(
+                "receiver@fixture",
+                "with file",
+                Some("file-key"),
+                &serde_json::from_value::<Vec<_>>(references.clone()).unwrap(),
+            )
+            .await
+            .unwrap()
+            .message_id,
+        "with-file",
+    );
     release_tx.send(()).unwrap();
     let (reg, poll, ack) = svc.await.unwrap();
     assert_eq!(reg, json!({"harness":"svc","name":"bridge","cwd":"/"}));
@@ -552,6 +568,10 @@ async fn socket_specific_exact_frame_keys() {
     assert_eq!(
         frames[6],
         json!({"action":"send_service","schema_version":2,"to":"receiver@fixture","text":"expiring","idempotency_key":"deadline-key","expires_at":1_900_000_000})
+    );
+    assert_eq!(
+        frames[7],
+        json!({"action":"send_service","schema_version":2,"to":"receiver@fixture","text":"with file","idempotency_key":"file-key","attachments":references})
     );
 }
 

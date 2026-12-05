@@ -2678,6 +2678,7 @@ pub(crate) async fn send_service(
     to: &str,
     text: &str,
     idempotency_key: Option<&str>,
+    refs: &[AttachmentRef],
     expires_at: Option<i64>,
 ) -> Result<SendResult, AppError> {
     send_impl(
@@ -2686,7 +2687,7 @@ pub(crate) async fn send_service(
         to,
         text,
         idempotency_key,
-        &[],
+        refs,
         SendMode::Service(expires_at),
     )
     .await
@@ -2756,11 +2757,21 @@ async fn send_impl(
     let from_name = sender.label(&state.node_name)?;
     let principal = sender.idempotency_principal();
     let refs = attachments::normalize_refs(refs, state.max_attachment_bytes)?;
+    let digest = attachment_digest(&refs)?;
     let refs_digest = match mode {
-        SendMode::Ordinary => attachment_digest(&refs)?,
-        // The delivery mode and deadline are part of the keyed submission.
-        SendMode::Service(None) => Some("service-only".to_string()),
-        SendMode::Service(Some(expires_at)) => Some(format!("service-only:{expires_at}")),
+        SendMode::Ordinary => digest,
+        SendMode::Service(expires_at) => {
+            // Existing text-only keys keep their original digest.
+            let mut identity = match expires_at {
+                Some(deadline) => format!("service-only:{deadline}"),
+                None => "service-only".to_string(),
+            };
+            if let Some(digest) = digest {
+                identity.push_str(":refs:");
+                identity.push_str(&digest);
+            }
+            Some(identity)
+        }
     };
 
     let message_id = match idempotency_key {

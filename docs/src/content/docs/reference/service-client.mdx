@@ -127,10 +127,15 @@ ordinary `send` keeps its existing [resolution rules](/concepts/addressing/#loca
 Reusing an idempotency key across ordinary and exact service sends returns a conflict.
 
 The service client uses the `agent.sock` action `send_service` with `to`, `text`, and optional
-`idempotency_key`. Older local daemons refuse the action. Federation carries the service-only
+`idempotency_key`. The attachment API adds the optional `attachments` array. Older
+local daemons refuse an unsupported action or field. Federation carries the service-only
 mode in a send envelope with `v: 3` on `/fed/v2/messages`. Existing send and reply envelopes
 keep `v: 2`. An older destination or forwarding hub refuses the newer envelope. Strict service
 sends through a leaf mailbox are refused while that transport lacks a service-only mode.
+
+Planned attachment support uses `send_service_with_attachments(to, text, key, refs)`.
+Pass staged attachment references as you would for an ordinary send. The exact service
+constraint still applies. A keyed retry must carry the same attachment references.
 
 For an alert that should expire in the queue, call
 `send_service_until(to, text, key, expires_at)`. The absolute Unix-seconds deadline is

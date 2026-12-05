@@ -1027,3 +1027,58 @@ async fn service_deadline_filters_pending_rows_without_changing_ordinary_inbox()
     );
     assert!(!xmsg::storage::is_svc_message_acked(&db, expiring_id).unwrap());
 }
+
+#[tokio::test]
+async fn strict_service_attachments_preserve_custody_and_key_identity() {
+    let node = create_full_test_node("receiver", "guard", Vec::new(), None, None, "guard").await;
+    let attachment = request_via_agent_sock(
+        &node.agent_sock,
+        serde_json::json!({"action":"attach","name":"note.txt","data":"bm90ZQ=="}),
+    )
+    .await;
+    assert_eq!(attachment["status"], "ok", "{attachment}");
+    let reference = attachment["attachment"].clone();
+    let submit = |reference: Value| {
+        request_via_agent_sock(
+            &node.agent_sock,
+            serde_json::json!({
+                "action":"send_service", "to":"guard@receiver", "text":"owner alert",
+                "idempotency_key":"strict-attachment", "attachments":[reference],
+            }),
+        )
+    };
+    let absent = submit(reference.clone()).await;
+    assert_eq!(absent["error"], "not_found", "{absent}");
+    let (mut reader, mut writer) = register_guard(&node).await;
+    let accepted = submit(reference.clone()).await;
+    assert_eq!(accepted["address"], "guard@receiver", "{accepted}");
+    assert_eq!(accepted["outcome"], "queued", "{accepted}");
+    assert_eq!(submit(reference.clone()).await, accepted);
+    let mut changed = reference.clone();
+    changed["name"] = "different.txt".into();
+    let different = submit(changed).await;
+    assert_eq!(different["error"], "conflict", "{different}");
+    let text_only = send_frame_via_agent_sock(
+        &node.agent_sock,
+        "send_service",
+        "guard@receiver",
+        "owner alert",
+        Some("strict-attachment"),
+    )
+    .await;
+    assert_eq!(text_only["error"], "conflict", "{text_only}");
+
+    writer
+        .write_all(b"{\"action\":\"poll\",\"waitSecs\":0}\n")
+        .await
+        .unwrap();
+    let delivery = read_json_line(&mut reader).await;
+    assert_eq!(delivery["action"], "deliver", "{delivery}");
+    assert_eq!(delivery["messageId"], accepted["message_id"]);
+    assert_eq!(delivery["attachments"], serde_json::json!([reference]));
+    writer
+        .write_all(b"{\"action\":\"poll\",\"waitSecs\":0}\n")
+        .await
+        .unwrap();
+    assert_eq!(read_json_line(&mut reader).await["action"], "timeout");
+}
