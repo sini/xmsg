@@ -121,7 +121,7 @@ fn a_dispatch_the_client_gave_up_on_is_admitted_and_its_replay_returns_the_recei
         });
         crate::human_operator::lifecycle_request(&socket, &call)
     });
-    assert_eq!(first.unwrap_err(), ErrorCode::DeadlineExpired);
+    assert_eq!(first.unwrap_err(), ErrorCode::OutcomeUnknown);
     let admitted: i64 = journal_db(&configuration(&f, true))
         .db
         .query_row(

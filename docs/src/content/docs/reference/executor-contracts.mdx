@@ -46,12 +46,14 @@ represented native session/root; it is not identity or qualification. Unknown
 fields, caller-provided principals, role proofs and qualification record IDs are
 refused. See the [non-activating example](/use-cases/#inspect-the-optional-executor-boundary).
 
-`call` waits two seconds for the broker's reply. A reply that does not arrive in
-time fails with `deadline_expired`, not `malformed_frame`. The request was already
-sent, so its outcome is unknown: the broker may still admit it (a `serve` that is
-still starting answers late). Reconcile by sending the same request again with the
-same `request_id`; the reply is the original receipt, marked `replayed`, and the
-request is not admitted twice. `call` says so on stderr.
+`call` waits two seconds for the broker's reply. If the request was sent and no
+reply arrives in time, `call` fails with `outcome_unknown`: the broker may still
+admit the request (a `serve` that is still starting answers late), or may not.
+This is the client's own code; `deadline_expired` from the broker means the
+request was not admitted. Reconcile an `outcome_unknown` by sending the same
+request again with the same `request_id`. The reply is then the original receipt,
+marked `replayed`, if the first was admitted, and the request is never admitted
+twice. `call` says so on stderr.
 
 ## Owner configuration and qualification
 
@@ -340,11 +342,12 @@ carries `startup_failure`:
 | `elapsed_ms` | How long the launch waited |
 | `local_log` | `true` when the execution's local `stderr.log` is not empty |
 
-Status carries no runtime or adapter output. The runtime's stderr and its
-adapter's go to `stderr.log` in the execution's directory under
-`paths.runtime_root`, mode 0600, for the owner to read on the host. Adapter output
-past 64 KiB is read and dropped, so the log stays bounded and a chatty adapter
-never blocks. Nothing filters it, so treat it as you would the adapter's own logs.
+Status carries no runtime or adapter output. The adapter's stderr goes to
+`stderr.log` in the execution's directory under `paths.runtime_root`, mode 0600,
+for the owner to read on the host, and a runtime that fails adds one line of its
+own (`xmsg-executor runtime: …`, at most 512 bytes). Adapter output past 64 KiB is
+read and dropped, so the log stays bounded and a chatty adapter never blocks. An
+unreadable stored failure is left out of status rather than failing it. Nothing filters it, so treat it as you would the adapter's own logs.
 
 The adapter runs with only the `launch_environment` variables (`PATH`, and `HOME`
 when `account_home` is set) and the pinned native path. Codex finds its sign-in

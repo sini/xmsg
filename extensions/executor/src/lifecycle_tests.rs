@@ -5327,3 +5327,74 @@ fn u2_list_carries_coarse_pending_approval_and_clears_on_expiry_or_decide() {
     );
     assert_eq!(dec_att.pending_approval, None);
 }
+
+#[test]
+fn lc10_list_reply_with_a_startup_failure_matches_its_vector() {
+    let f = fixture_with_turn_budget_in(false, i64::MAX, Some(4), None);
+    let failure = crate::protocol::StartupFailure {
+        code: crate::protocol::StartupFailureCode::StartupTimeout,
+        exit_status: None,
+        phase: Some(crate::protocol::StartupPhase::SessionNew),
+        timeout_ms: 30_000,
+        elapsed_ms: 30_004,
+        local_log: true,
+    };
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "INSERT INTO startup_failures VALUES('session-1',1,?1)",
+            [serde_json::to_string(&failure).unwrap()],
+        )
+        .unwrap();
+    let reply = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: crate::protocol::CONTROL_VERSION,
+                request_id: "vec-list-1".into(),
+                target: None,
+                action: Action::List(crate::protocol::ListArgs { max_sessions: 64 }),
+                deadline: None,
+            },
+            105,
+        )
+        .unwrap();
+    let actual = serde_json::to_string_pretty(&reply).unwrap() + "\n";
+    let expected = include_str!(
+        "../../../tests/vectors/executor-lifecycle/v1/list_reply_startup_failure.json"
+    );
+    assert_eq!(actual, expected);
+    // A row this build cannot read drops out of status instead of failing the list.
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE startup_failures SET failure='{\"stderr_tail\":\"older shape\"}'",
+            [],
+        )
+        .unwrap();
+    let reply = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: crate::protocol::CONTROL_VERSION,
+                request_id: "vec-list-2".into(),
+                target: None,
+                action: Action::List(crate::protocol::ListArgs { max_sessions: 64 }),
+                deadline: None,
+            },
+            105,
+        )
+        .unwrap();
+    assert!(reply.list.unwrap().sessions[0]
+        .status
+        .startup_failure
+        .is_none());
+}

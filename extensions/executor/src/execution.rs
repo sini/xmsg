@@ -280,8 +280,8 @@ pub(crate) fn journal_reports(
         )
         .optional()
         .map_err(storage)?
-        .map(|raw| serde_json::from_str(&raw).map_err(storage))
-        .transpose()?;
+        // A row this build cannot read is dropped from status, never an error for the session.
+        .and_then(|raw| serde_json::from_str(&raw).ok());
     let replacement_status: Option<(i64, i64, String, String)> = db
         .query_row(
             "SELECT admission_id,from_generation,state,reason FROM replacements WHERE session_id=?1 ORDER BY admission_id DESC LIMIT 1",

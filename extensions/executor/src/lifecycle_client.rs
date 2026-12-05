@@ -22,7 +22,7 @@ pub(crate) fn run(configuration: &std::path::Path) -> Result<(), ErrorCode> {
     let reply =
         crate::human_operator::lifecycle_request(&configuration.paths.lifecycle_socket, &call)
             .inspect_err(|code| {
-                if *code == ErrorCode::DeadlineExpired {
+                if *code == ErrorCode::OutcomeUnknown {
                     eprintln!(
                     "no reply in time: the outcome is unknown and the request may be admitted; \
                      send it again with the same request_id to read its receipt"

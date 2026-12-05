@@ -76,6 +76,9 @@ pub enum ErrorCode {
     Storage,
     #[error("malformed_frame")]
     MalformedFrame,
+    /// The client sent the request but got no reply in time: it may or may not be admitted.
+    #[error("outcome_unknown")]
+    OutcomeUnknown,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
