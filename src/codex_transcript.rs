@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::transcript::{event, Pager};
+use crate::transcript::{event, Pager, Record, Source};
 pub use crate::transcript::{Event, EventKind, Page, ReadError, Role, TextField};
 
 use super::{open_readonly_rollout, CodexConfig, CodexStore};
@@ -62,10 +62,10 @@ impl Reader {
                 if (meta.rollout_dev, meta.rollout_ino) != (root.rollout_dev, root.rollout_ino) {
                     return Err(ReadError::Changed);
                 }
-                Ok((file, root.generation))
+                Ok((Source::File(file), root.generation))
             },
             |_| verify(),
-            |row| Ok(project_event(row).into_iter().collect()),
+            |row| Ok(Record::Events(project_event(row).into_iter().collect())),
         )
     }
 }

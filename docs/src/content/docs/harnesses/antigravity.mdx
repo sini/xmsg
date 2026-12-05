@@ -11,6 +11,24 @@ An ephemeral CSRF token for each session protects it. Two variables hold these v
 interactive harness and the `run_command` subshells that it starts. MCP server children and
 external hooks do not get them. Thus `xmsg` registers an Antigravity session in two stages.
 
+## Transcript drilldown
+
+<Status id="harness.agy-transcript-reader" />
+
+The node-local reader resolves a registered Antigravity session to its native
+conversation UUID and checks it against the SQLite store's cascade ID. It
+opens the store read-only and uses a short read transaction for each page.
+Existing write-ahead log state can be visible during concurrent writes.
+
+Pages show bounded user and assistant text, tool names and arguments, text
+tool results, and timestamps. The reader omits unsupported step formats,
+thinking, system fields, files, and usage metadata. Secrets inside the visible
+message or tool text remain visible to an authorized owner. A cursor keeps
+the original step range and resets when the file, registration, or saved steps
+inside that range change.
+
+Mission Control access, node opt-in, audit, and the federated route are planned.
+
 ## Two-stage registration lifecycle
 
 1. **Stage 1 — Identity at MCP start:**

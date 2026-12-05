@@ -1,18 +1,16 @@
 //! Node-local projection of an attested Claude Code root session.
 
-use std::ffi::CString;
 use std::fs::File;
-use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::transcript::{event, Pager, RECORD_BYTES};
+use crate::transcript::{event, Pager, Record, Source, RECORD_BYTES};
 pub use crate::transcript::{Event, EventKind, Page, ReadError, Role, TextField};
 
-const PROJECT_PATH_BYTES: usize = 4096;
+use crate::transcript_fs::{open_owned_directory, open_owned_file, PROJECT_PATH_BYTES};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Binding {
@@ -45,57 +43,27 @@ impl Reader {
             scope,
             (project_dir.to_owned(), session_id.to_owned()),
             cursor,
-            |_| open_verified(project_dir, session_id),
+            |_| {
+                open_verified(project_dir, session_id)
+                    .map(|(file, binding)| (Source::File(file), binding))
+            },
             |binding| {
                 if open_verified(project_dir, session_id)?.1 != *binding {
                     return Err(ReadError::Changed);
                 }
                 Ok(())
             },
-            |row| project(row, session_id),
+            |row| project(row, session_id).map(Record::Events),
         )
     }
-}
-
-fn open_component(parent: &File, name: &std::ffi::OsStr, flags: i32) -> Result<File, ReadError> {
-    let name = CString::new(name.as_bytes()).map_err(|_| ReadError::Unavailable)?;
-    let fd = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | flags,
-        )
-    };
-    if fd < 0 {
-        return Err(ReadError::Unavailable);
-    }
-    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 fn open_verified(project_dir: &Path, session_id: &str) -> Result<(File, Binding), ReadError> {
-    let mut parts = project_dir.components();
-    if parts.next() != Some(Component::RootDir) || parts.as_path().as_os_str().is_empty() {
-        return Err(ReadError::Unavailable);
-    }
-    let mut directory = File::open("/").map_err(|_| ReadError::Unavailable)?;
-    for part in parts {
-        let Component::Normal(name) = part else {
-            return Err(ReadError::Unavailable);
-        };
-        directory = open_component(&directory, name, libc::O_DIRECTORY)?;
-    }
-    let uid = unsafe { libc::geteuid() };
+    let directory = open_owned_directory(project_dir)?;
     let dir = directory.metadata().map_err(|_| ReadError::Unavailable)?;
-    if dir.uid() != uid {
-        return Err(ReadError::Unavailable);
-    }
-
     let name = format!("{session_id}.jsonl");
-    let file = open_component(&directory, name.as_ref(), 0)?;
+    let file = open_owned_file(&directory, name.as_ref())?;
     let meta = file.metadata().map_err(|_| ReadError::Unavailable)?;
-    if !meta.is_file() || meta.uid() != uid || meta.nlink() == 0 {
-        return Err(ReadError::Unavailable);
-    }
     let mut prefix = vec![0; (RECORD_BYTES as u64).min(meta.len()) as usize];
     file.read_exact_at(&mut prefix, 0)
         .map_err(|_| ReadError::Changed)?;

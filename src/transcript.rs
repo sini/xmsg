@@ -5,16 +5,16 @@ use std::fs::File;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-const WINDOW_BYTES: u64 = 1024 * 1024;
+pub(crate) const WINDOW_BYTES: u64 = 1024 * 1024;
 pub(crate) const RECORD_BYTES: usize = 128 * 1024;
 const TEXT_BYTES: usize = 2048;
 const PAGE_EVENT_BYTES: usize = 31 * 1024;
 const PAGE_EVENTS: usize = 64;
-const PAGE_RECORDS: usize = 128;
+pub(crate) const PAGE_RECORDS: usize = 128;
 const MAX_CURSORS: usize = 64;
 const CURSOR_TTL: Duration = Duration::from_secs(60);
 
@@ -30,7 +30,7 @@ pub enum ReadError {
     Busy,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct TextField {
     pub text: String,
     pub truncated: bool,
@@ -63,14 +63,14 @@ impl TextField {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     User,
     Assistant,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EventKind {
     TurnStarted,
@@ -81,7 +81,7 @@ pub enum EventKind {
     ToolResult { output: TextField },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
@@ -101,11 +101,43 @@ pub struct Page {
     pub next_cursor: Option<String>,
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) enum Record {
+    Events(Vec<Event>),
+    Oversized,
+    Malformed,
+}
+
+pub(crate) enum Source {
+    File(File),
+    Snapshot { bytes: Vec<u8>, earlier: bool },
+}
+
+impl Source {
+    fn end(&self) -> Result<u64, ReadError> {
+        match self {
+            Self::File(file) => Ok(file.metadata().map_err(|_| ReadError::Unavailable)?.len()),
+            Self::Snapshot { bytes, .. } => Ok(bytes.len() as u64),
+        }
+    }
+
+    fn read(&self, start: u64, end: u64) -> Result<Vec<u8>, ReadError> {
+        match self {
+            Self::File(file) => read_window(file, start, end),
+            Self::Snapshot { bytes, .. } => bytes
+                .get(start as usize..end as usize)
+                .map(<[u8]>::to_vec)
+                .ok_or(ReadError::Changed),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Window {
     start: u64,
     end: u64,
     first_record: usize,
+    earlier: bool,
     digest: [u8; 32],
 }
 
@@ -129,17 +161,14 @@ fn read_window(file: &File, start: u64, end: u64) -> Result<Vec<u8>, ReadError> 
 }
 
 impl Window {
-    fn open(file: &File) -> Result<(Self, Vec<u8>), ReadError> {
-        let end = file.metadata().map_err(|_| ReadError::Unavailable)?.len();
+    fn open(source: &Source) -> Result<(Self, Vec<u8>), ReadError> {
+        let end = source.end()?;
         let start = end.saturating_sub(WINDOW_BYTES);
-        let bytes = read_window(file, start, end)?;
+        let bytes = source.read(start, end)?;
         let first_record = if start == 0 {
             0
         } else {
-            let mut preceding = [0];
-            file.read_exact_at(&mut preceding, start - 1)
-                .map_err(|_| ReadError::Changed)?;
-            if preceding[0] == b'\n' {
+            if source.read(start - 1, start)? == b"\n" {
                 0
             } else {
                 bytes
@@ -154,14 +183,15 @@ impl Window {
                 start,
                 end,
                 first_record,
+                earlier: start != 0 || matches!(source, Source::Snapshot { earlier: true, .. }),
                 digest,
             },
             bytes,
         ))
     }
 
-    fn read(self, file: &File) -> Result<Vec<u8>, ReadError> {
-        let bytes = read_window(file, self.start, self.end)?;
+    fn read(self, source: &Source) -> Result<Vec<u8>, ReadError> {
+        let bytes = source.read(self.start, self.end)?;
         if self.digest != <[u8; 32]>::from(Sha256::digest(&bytes)) {
             return Err(ReadError::Changed);
         }
@@ -203,9 +233,9 @@ impl<K: Clone + Eq, B: Clone + Eq> Pager<K, B> {
         scope: &str,
         key: K,
         cursor: Option<&str>,
-        open: impl FnOnce(Option<&B>) -> Result<(File, B), ReadError>,
+        open: impl FnOnce(Option<&B>) -> Result<(Source, B), ReadError>,
         verify: impl FnOnce(&B) -> Result<(), ReadError>,
-        project: impl Fn(&Value) -> Result<Vec<Event>, ReadError>,
+        project: impl Fn(&Value) -> Result<Record, ReadError>,
     ) -> Result<Page, ReadError> {
         let now = Instant::now();
         self.cursors.retain(|_, saved| saved.expires > now);
@@ -225,14 +255,14 @@ impl<K: Clone + Eq, B: Clone + Eq> Pager<K, B> {
             None
         };
 
-        let (file, binding) = open(saved.as_ref().map(|saved| &saved.binding))?;
+        let (source, binding) = open(saved.as_ref().map(|saved| &saved.binding))?;
         let (window, bytes, position) = if let Some(saved) = saved {
             if saved.binding != binding {
                 return Err(ReadError::Changed);
             }
-            (saved.window, saved.window.read(&file)?, saved.position)
+            (saved.window, saved.window.read(&source)?, saved.position)
         } else {
-            let (window, bytes) = Window::open(&file)?;
+            let (window, bytes) = Window::open(&source)?;
             let position = Position {
                 byte: window.first_record,
                 event: 0,
@@ -240,7 +270,9 @@ impl<K: Clone + Eq, B: Clone + Eq> Pager<K, B> {
             (window, bytes, position)
         };
         let (mut page, next) = project_page(window, &bytes, position, project)?;
-        window.read(&file)?;
+        if matches!(source, Source::File(_)) {
+            window.read(&source)?;
+        }
         verify(&binding)?;
         if let Some(id) = cursor {
             self.cursors.remove(id);
@@ -276,14 +308,14 @@ fn project_page(
     window: Window,
     bytes: &[u8],
     mut position: Position,
-    project: impl Fn(&Value) -> Result<Vec<Event>, ReadError>,
+    project: impl Fn(&Value) -> Result<Record, ReadError>,
 ) -> Result<(Page, Option<Position>), ReadError> {
     let mut page = Page {
         events: Vec::new(),
         ignored_records: 0,
         oversized_records: 0,
         malformed_records: 0,
-        earlier_window_omitted: window.start != 0,
+        earlier_window_omitted: window.earlier,
         incomplete_tail: !bytes.is_empty() && !bytes.ends_with(b"\n"),
         next_cursor: None,
     };
@@ -307,7 +339,19 @@ fn project_page(
             match serde_json::from_slice::<Value>(line) {
                 Err(_) => page.malformed_records += 1,
                 Ok(row) => {
-                    let events = project(&row)?;
+                    let events = match project(&row)? {
+                        Record::Events(events) => events,
+                        Record::Oversized => {
+                            page.oversized_records += 1;
+                            position.byte += record_len + 1;
+                            continue;
+                        }
+                        Record::Malformed => {
+                            page.malformed_records += 1;
+                            position.byte += record_len + 1;
+                            continue;
+                        }
+                    };
                     if events.is_empty() {
                         page.ignored_records += 1;
                     }

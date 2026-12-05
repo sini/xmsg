@@ -37,6 +37,13 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		evidence: [{ path: 'src/claude_transcript.rs', anchor: 'pub struct Reader' }],
 		plannedSince: '2026-12-05',
 	},
+	'harness.agy-transcript-reader': {
+		id: 'harness.agy-transcript-reader',
+		title: 'Antigravity transcript drilldown',
+		owner: 'sini',
+		evidence: [{ path: 'src/agy_transcript.rs', anchor: 'pub struct Reader' }],
+		plannedSince: '2026-12-05',
+	},
 	'service.hello-capabilities': {
 		id: 'service.hello-capabilities',
 		title: 'Registered service capability advertisement',

@@ -7,6 +7,8 @@ pub mod agent;
 #[cfg(feature = "daemon")]
 pub mod agy;
 #[cfg(feature = "daemon")]
+pub mod agy_transcript;
+#[cfg(feature = "daemon")]
 pub mod attachments;
 #[cfg(feature = "daemon")]
 pub mod backup;
@@ -154,3 +156,5 @@ pub(crate) mod usage;
 
 #[cfg(feature = "daemon")]
 mod transcript;
+#[cfg(feature = "daemon")]
+mod transcript_fs;
