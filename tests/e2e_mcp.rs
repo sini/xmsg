@@ -617,3 +617,110 @@ async fn test_shipped_binary_mcp_initialize_and_tool_call() {
         status
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn executor_launch_lookup_is_private_and_incarnation_scoped() {
+    use std::process::{Command, Stdio};
+    use xmsg::client::{lookup_executor_launch, ClientOptions};
+
+    const NONCE: &str = "0123456789abcdef0123456789abcdef";
+    const OTHER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const ROOT: &str = "0199cecf-5000-7000-8000-000000005000";
+    let harness = start_mcp_harness().await;
+    write_proc_stat(&harness.proc_root, std::process::id(), 1, "200");
+    let mut options = ClientOptions {
+        register_socket: harness.agent_sock.with_file_name("unused.sock"),
+        agent_socket: harness.agent_sock.clone(),
+        max_frame_bytes: 4096,
+        operation_timeout: Duration::from_secs(3),
+        service: String::new(),
+        expected_node: Some("test-host".to_owned()),
+        daemon_uid: xmsg::client::current_uid(),
+    };
+
+    assert_eq!(
+        lookup_executor_launch(&options, NONCE, 5000).await.unwrap(),
+        None
+    );
+    let socket = harness.agent_sock.clone();
+    let unattested = tokio::task::spawn_blocking(move || {
+        xmsg::mcp::call_agent_sock(
+            &socket,
+            &serde_json::json!({
+                "action": "mcp_start",
+                "executor_launch": NONCE
+            }),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(unattested.starts_with("unattested:"), "{unattested}");
+    assert_eq!(
+        lookup_executor_launch(&options, NONCE, 5000).await.unwrap(),
+        None
+    );
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_xmsg"));
+    spawn::scrub_xmsg_env(&mut command);
+    let mut child = command
+        .env("XMSG_EXECUTOR_LAUNCH", NONCE)
+        .arg("mcp")
+        .arg("--sessions-dir")
+        .arg(&harness.sessions_dir)
+        .arg("--agent-sock")
+        .arg(&harness.agent_sock)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let input = child.stdin.take().unwrap();
+    write_proc_stat(&harness.proc_root, child.id(), 5000, "201");
+    // The MCP worker retries initial connection errors while the fixture installs its proc entry.
+    let address = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(found) = lookup_executor_launch(&options, NONCE, 5000).await.unwrap() {
+                break found;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(address.unwrap(), format!("{ROOT}@test-host"));
+    assert_eq!(
+        lookup_executor_launch(&options, OTHER, 5000).await.unwrap(),
+        None
+    );
+
+    assert_eq!(
+        lookup_executor_launch(&options, NONCE, 5001).await.unwrap(),
+        None,
+        "a matching tag on a different root must not make the pane ready"
+    );
+
+    let listing = reqwest::get(format!("{}/v1/recipients", harness.base_url))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(listing.contains(ROOT), "{listing}");
+    assert!(!listing.contains(NONCE), "{listing}");
+
+    options.expected_node = Some("wrong-node".to_owned());
+    assert!(matches!(
+        lookup_executor_launch(&options, NONCE, 5000).await,
+        Err(xmsg::client::ClientError::Protocol)
+    ));
+    options.expected_node = Some("test-host".to_owned());
+    fs::remove_file(harness.sessions_dir.join("5000.json")).unwrap();
+    assert_eq!(
+        lookup_executor_launch(&options, NONCE, 5000).await.unwrap(),
+        None
+    );
+}

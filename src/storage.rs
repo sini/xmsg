@@ -135,6 +135,7 @@ const MESSAGE_STATE_TABLES: &[&str] = &[
     "codex_handoff",
     "codex_roots",
     "locator_metadata",
+    "executor_launch_tags",
     "session_tag",
 ];
 
@@ -351,6 +352,14 @@ pub(crate) const SCHEMA_N: &str = r#"
             harness TEXT NOT NULL,
             native_id TEXT NOT NULL,
             env TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS executor_launch_tags (
+            nonce TEXT NOT NULL,
+            address TEXT NOT NULL,
+            harness TEXT NOT NULL,
+            registration TEXT NOT NULL,
+            UNIQUE (nonce, address, harness, registration)
         );
 
         CREATE TABLE IF NOT EXISTS instance_seen (

@@ -84,6 +84,12 @@ pub fn parse_agent_frame(line: &str) -> Result<AgentFrame, AppError> {
     }
 }
 
+pub(crate) fn own_executor_launch() -> Option<String> {
+    std::env::var("XMSG_EXECUTOR_LAUNCH")
+        .ok()
+        .filter(|nonce| crate::client::valid_executor_launch_nonce(nonce))
+}
+
 pub use crate::client::current_uid;
 
 /// Creates `dir` and any missing parents at mode 0700 in the `mkdir` call itself, so no
@@ -572,6 +578,143 @@ pub async fn run_agent_server(
     run_agent_server_with_listener(listener, state, my_uid).await
 }
 
+fn record_codex_executor_launch(
+    state: &AppState,
+    peer: &process::PeerCred,
+    root_id: &str,
+    payload: &serde_json::Value,
+) {
+    let Some(nonce) = payload
+        .get("xmsg_executor_launch")
+        .and_then(|nonce| nonce.as_str())
+        .filter(|nonce| crate::client::valid_executor_launch_nonce(nonce))
+    else {
+        return;
+    };
+    let Ok((owner_pid, owner_starttime)) = find_trusted_codex_owner_for_hook(state, peer) else {
+        return;
+    };
+    if let Some(root) = crate::codex::resolve_codex_root(&state.db, root_id)
+        .filter(|root| root.owner_pid == owner_pid && root.owner_starttime == owner_starttime)
+    {
+        record_executor_launch(
+            state,
+            Some(nonce),
+            &root.root_id,
+            "codex",
+            &format!("codex:{}", root.generation),
+        );
+    }
+}
+
+fn record_executor_launch(
+    state: &AppState,
+    nonce: Option<&str>,
+    address: &str,
+    harness: &str,
+    registration: &str,
+) {
+    let Some(nonce) = nonce.filter(|n| crate::client::valid_executor_launch_nonce(n)) else {
+        return;
+    };
+    let result = (|| -> rusqlite::Result<()> {
+        let db = state.db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let inserted = db.execute(
+            "INSERT OR IGNORE INTO executor_launch_tags(nonce,address,harness,registration)
+             VALUES (?1,?2,?3,?4)",
+            rusqlite::params![nonce, address, harness, registration],
+        )?;
+        if inserted != 0 {
+            db.execute(
+                "DELETE FROM executor_launch_tags WHERE rowid IN
+                 (SELECT rowid FROM executor_launch_tags ORDER BY rowid DESC LIMIT -1 OFFSET 2048)",
+                [],
+            )?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        tracing::warn!("failed to record executor launch tag");
+    }
+}
+
+async fn lookup_executor_launch(
+    state: &AppState,
+    nonce: &str,
+    pane_pid: u32,
+) -> Result<serde_json::Value, AppError> {
+    if !crate::client::valid_executor_launch_nonce(nonce) || pane_pid <= 1 {
+        return Err(AppError::BadRequest(
+            "invalid executor launch lookup".to_owned(),
+        ));
+    }
+    let db_err = |e: rusqlite::Error| AppError::Internal(e.to_string());
+    let tags: Vec<(String, String, String)> = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let mut query = db
+            .prepare("SELECT address,harness,registration FROM executor_launch_tags WHERE nonce=?1")
+            .map_err(db_err)?;
+        let rows = query
+            .query_map([nonce], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(db_err)?;
+        rows.collect::<Result<_, _>>().map_err(db_err)?
+    };
+    let claims = if tags.iter().any(|(_, harness, _)| harness == "claude") {
+        crate::claim::sync_claims(
+            &state.db,
+            &state.agy_config.proc_root,
+            &state.sessions_dirs,
+            &state.node_name,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+    let awaiting = if tags.iter().any(|(_, harness, _)| harness == "codex") {
+        crate::codex::awaiting_startup_recovery(&state.db)
+    } else {
+        Default::default()
+    };
+    let mut live = None;
+    for (address, harness, registration) in tags {
+        let registered = match harness.as_str() {
+            "claude" => claims.iter().any(|(claim, _)| {
+                claim.pid == pane_pid && claim.address() == address && claim.reg() == registration
+            }),
+            "codex" => {
+                !awaiting.contains(&address)
+                    && crate::codex::resolve_codex_root(&state.db, &address).is_some_and(|root| {
+                        root.owner_pid == pane_pid
+                            && format!("codex:{}", root.generation) == registration
+                    })
+            }
+            "agy" => state
+                .agy_store
+                .read()
+                .unwrap()
+                .get(&address)
+                .is_some_and(|info| {
+                    info.pid == pane_pid
+                        && info.reg == registration
+                        && crate::agy::is_agy_session_alive(&state.agy_config.proc_root, info)
+                }),
+            _ => false,
+        };
+        if registered {
+            // Inherited tags on multiple live roots do not identify a single pane.
+            if live.is_some() {
+                live = None;
+                break;
+            }
+            live = Some(format!("{address}@{}", state.node_name));
+        }
+    }
+    Ok(serde_json::json!({"status":"ok","address":live,"node":state.node_name}))
+}
+
 pub async fn run_agent_server_with_listener(
     listener: UnixListener,
     state: Arc<AppState>,
@@ -787,6 +930,7 @@ pub async fn run_agent_server_with_listener(
                     .await
                     {
                         Ok(outcome) => {
+                            record_codex_executor_launch(&state_clone, &peer, &outcome.root_id, &payload);
                             if let Some(rt) = crate::activity::runtime_for_db(&state_clone.db) {
                                 if let Some(sid) = payload.get("session_id").and_then(|v| v.as_str()) {
                                     let bg = if outcome.stdout.contains("\"decision\"")
@@ -952,6 +1096,15 @@ pub async fn run_agent_server_with_listener(
                     continue;
                 }
 
+                if let AgentFrame::ExecutorLaunchLookup { nonce, pane_pid, .. } = frame {
+                    let response = match lookup_executor_launch(&state_clone, &nonce, pane_pid).await {
+                        Ok(value) => value,
+                        Err(error) => error.frame(),
+                    };
+                    let _ = writer.write_all(format!("{response}\n").as_bytes()).await;
+                    continue;
+                }
+
                 let _ = crate::claim::sync_claims(
                     &state_clone.db,
                     &state_clone.agy_config.proc_root,
@@ -962,12 +1115,13 @@ pub async fn run_agent_server_with_listener(
                 let caller_trace = trace_caller_or_codex_owner(&state_clone, &peer);
 
                 let resp: Result<serde_json::Value, AppError> = match frame {
-                    AgentFrame::CodexHook { .. } | AgentFrame::CodexRevoke { .. } => unreachable!(),
+                    AgentFrame::CodexHook { .. } | AgentFrame::CodexRevoke { .. } | AgentFrame::ExecutorLaunchLookup { .. } => unreachable!(),
                     AgentFrame::McpStart {
                         ls_address,
                         csrf_token,
                         label,
                         registered_at,
+                        executor_launch,
                         ..
                     } => {
                         let has_escrow_fields = ls_address.is_some()
@@ -1124,6 +1278,23 @@ pub async fn run_agent_server_with_listener(
                                     &state_clone.node_name,
                                 )
                                 .await;
+                                if executor_launch.is_some() {
+                                    let registration = state_clone
+                                        .agy_store
+                                        .read()
+                                        .unwrap()
+                                        .get(&session_key)
+                                        .map(|info| info.reg.clone());
+                                    if let Some(registration) = registration {
+                                        record_executor_launch(
+                                            &state_clone,
+                                            executor_launch.as_deref(),
+                                            &session_key,
+                                            "agy",
+                                            &registration,
+                                        );
+                                    }
+                                }
                                 attested_agy_peer = Some((
                                     session_key.clone(),
                                     reg.pid,
@@ -1192,13 +1363,20 @@ pub async fn run_agent_server_with_listener(
                                                             &st,
                                                             &c.proc_start,
                                                         ))
-                                                    .then(|| c.address())
+                                                    .then(|| (c.address(), c.reg()))
                                                 })
                                             })
                                     })
                                 };
 
-                                if let Some(address) = claude_res {
+                                if let Some((address, registration)) = claude_res {
+                                    record_executor_launch(
+                                        &state_clone,
+                                        executor_launch.as_deref(),
+                                        &address,
+                                        "claude",
+                                        &registration,
+                                    );
                                     let resp = serde_json::json!({
                                         "status": "ok",
                                         "sessionId": address,
@@ -1283,8 +1461,10 @@ pub async fn handle_agent_frame(
             crate::session_context::clear(&state.db, &session)?;
             Ok(serde_json::json!({ "status": "ok" }))
         }
-        AgentFrame::McpStart { .. } | AgentFrame::CodexHook { .. } => Err(AppError::BadRequest(
-            "mcp_start and codex_hook are handled at stream level".to_string(),
+        AgentFrame::McpStart { .. }
+        | AgentFrame::CodexHook { .. }
+        | AgentFrame::ExecutorLaunchLookup { .. } => Err(AppError::BadRequest(
+            "registration and launch lookup are handled at stream level".to_string(),
         )),
         AgentFrame::List {
             name,
@@ -3862,6 +4042,13 @@ pub fn run_codex_hook<W: std::io::Write>(
         "payload": payload_val,
     });
     if let Some(payload) = frame["payload"].as_object_mut() {
+        payload.remove("xmsg_executor_launch");
+        if let Some(nonce) = own_executor_launch() {
+            payload.insert(
+                "xmsg_executor_launch".to_owned(),
+                serde_json::Value::String(nonce),
+            );
+        }
         payload.insert(
             "xmsg_env".to_string(),
             serde_json::to_value(crate::locator::own_environment()).map_err(|e| e.to_string())?,
