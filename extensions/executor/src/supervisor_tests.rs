@@ -2979,7 +2979,7 @@ fn start_readiness_daemon(
         Command::new(fixture_daemon_binary())
             .env_clear()
             .env("HOME", root)
-            .env("XDG_RUNTIME_DIR", &bus_dir)
+            .env("XDG_RUNTIME_DIR", bus_dir)
             .args(["serve", "--db-path"])
             .arg(root.join("bus.db"))
             .arg("--sessions-dir")
