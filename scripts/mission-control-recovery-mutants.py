@@ -239,6 +239,7 @@ def main():
             shutil.copyfile(ROOT / name, tree / name)
         for name in ("src", "tests", "assets"):
             shutil.copytree(ROOT / name, tree / name)
+        shutil.copytree(ROOT / "web/mc-roster/src", tree / "web/mc-roster/src")
         for name in selected:
             test, _, _ = CASES[name]
             RUN(tree, artifacts, f"{name}-control", test)

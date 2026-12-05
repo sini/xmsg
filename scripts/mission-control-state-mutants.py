@@ -55,6 +55,9 @@ FRESH_BINDING = """                let presentation = if request.executor.is_som
                             Some(request.clone()),
                         );
                     }
+                    Err("executor_unreachable" | "executor_refused") => {
+                        return Err(Refusal::UNAVAILABLE)
+                    }
                     Err(_) => return Err(Refusal::NOT_FOUND),
                 };
 """
@@ -750,6 +753,35 @@ CASES.update({
 })
 
 
+CASES.update({
+    "mc-stop-pre-launch-failure": (
+        STATE_TEST + "lifecycle_failed_launch_and_stale_prepare_do_not_submit",
+        "server prepared Stop for a pre-launch failure",
+        (edit(COMMAND, """                if row.pre_launch_failure.is_some() {
+                    return Err("denied");
+                }
+""", ""),),
+    ),
+    "mc-executor-command-without-owner": (
+        TRANSPORT_TEST + "executor_command_hello_requires_owner_on_the_configured_path",
+        "received the wrong executor command capability",
+        (edit(COMMAND,
+              """        matches!(record.grants, Grants::Owner)
+            && matches!(record.class, Class::Browser | Class::Native)
+            && self.executor.as_ref().is_some_and(|config| {""",
+              """        let _ = record;
+        self.executor.as_ref().is_some_and(|config| {"""),),
+    ),
+    "mc-executor-list-ignores-denial": (
+        "mission_control::executor_wire::tests::lc10_executor_lifecycle_vectors_and_socket_decode",
+        "denied list receipt did not surface its refusal",
+        (edit("src/mission_control/executor_wire.rs",
+              "Authorization::Denied { ref code } => return self.refused(code, now_ms),",
+              "Authorization::Denied { .. } => {},"),),
+    ),
+})
+
+
 def apply(tree, edits):
     originals = {}
     rewritten = {}
@@ -817,6 +849,7 @@ def main():
             shutil.copyfile(ROOT / name, tree / name)
         for name in ("src", "tests", "assets"):
             shutil.copytree(ROOT / name, tree / name)
+        shutil.copytree(ROOT / "web/mc-roster/src", tree / "web/mc-roster/src")
         for name in selected:
             test, _, _ = CASES[name]
             run_case(tree, artifacts, f"{name}-control", test)

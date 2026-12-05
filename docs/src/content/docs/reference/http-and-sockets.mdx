@@ -836,6 +836,9 @@ and empty parameters. The `node` must be local to the collector. Prepare
 returns a short-lived intent bound to the credential record and carrier, with
 the complete reviewed template and brief for dispatch. The executor request
 ID is `mc-` plus a deterministic prefix of a hash of the owner and request ID.
+Mission Control includes that executor ID in its command audit. A prepare
+against an unavailable or stale executor view returns `unavailable` before
+creating an intent, so the client can retry with the same request ID.
 
 A correlated executor `ok` reply with `allowed` and `durable` means
 `admitted`, with the executor receipt and any dispatch session ID. A durable

@@ -481,7 +481,11 @@ export class RosterRenderer {
     if (ev.available.state === "unreachable") {
       box.appendChild(el("p", "mc-muted", "Executor unreachable (showing stale rows)."));
     } else if (ev.available.state === "refused") {
-      box.appendChild(el("p", "mc-muted", `Executor refused: ${ev.available.code}`));
+      const code = ev.available.code;
+      const label = ["malformed_frame", "attestation_unavailable", "attestation_binding", "unattested"].includes(code)
+        ? "Executor not in owner-trust or bridge mode."
+        : `Executor refused: ${code}`;
+      box.appendChild(el("p", "mc-muted", label));
     }
     const canDispatch = !this.viewer && executorCommandEnabled(store, nodeName, "dispatch");
     const canStop = !this.viewer && executorCommandEnabled(store, nodeName, "stop");
