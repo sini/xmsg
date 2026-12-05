@@ -13,6 +13,7 @@ enum Operation {
     SetModel(String),
     Prompt(String),
     Steer(String),
+    Close,
 }
 impl Operation {
     fn name(&self) -> &'static str {
@@ -24,6 +25,7 @@ impl Operation {
             Self::SetModel(_) => "set_model",
             Self::Prompt(_) => "prompt",
             Self::Steer(_) => "steer",
+            Self::Close => "close",
         }
     }
     fn turn(&self) -> Option<String> {
@@ -61,6 +63,9 @@ pub struct Driver {
     observed_model: Option<String>,
     steering_advertised: bool,
     load_advertised: bool,
+    close_advertised: bool,
+    close_requested: bool,
+    close_result: Option<bool>,
 }
 
 impl Driver {
@@ -82,6 +87,9 @@ impl Driver {
             observed_model: None,
             steering_advertised: false,
             load_advertised: false,
+            close_advertised: false,
+            close_requested: false,
+            close_result: None,
         }
     }
     pub fn native_session_id(&self) -> Option<&str> {
@@ -92,6 +100,29 @@ impl Driver {
     }
     pub fn turn_is_unknown(&self) -> bool {
         self.turn_unknown
+    }
+    pub(crate) fn close_result(&self) -> Option<bool> {
+        self.close_result
+    }
+    pub(crate) fn begin_close(&mut self) -> Result<Option<Frame>, Error> {
+        if self.unavailable || self.close_requested {
+            return Err(Error::Unavailable);
+        }
+        if self.active_turn.is_some() || self.turn_unknown || !self.pending.is_empty() {
+            return Err(Error::Turn);
+        }
+        let session = self.session.as_ref().ok_or(Error::Session)?;
+        let frame = if self.close_advertised {
+            Some(self.begin_request(
+                "session/close",
+                json!({"sessionId": session}),
+                Operation::Close,
+            )?)
+        } else {
+            None
+        };
+        self.close_requested = true;
+        Ok(frame)
     }
     /// The host supplies a separately qualified quiescence witness, never a caller RPC.
     pub fn confirm_turn_quiescent(&mut self, session: &str, turn: &str) -> Result<(), Error> {
@@ -142,7 +173,7 @@ impl Driver {
     }
 
     pub fn begin(&mut self, command: Command) -> Result<Frame, Error> {
-        if self.unavailable {
+        if self.unavailable || self.close_requested {
             return Err(Error::Unavailable);
         }
         if !matches!(command, Command::Initialize { .. }) && !self.initialized {
@@ -294,6 +325,15 @@ impl Driver {
                 return Ok(frame);
             }
         };
+        self.begin_request(method, params, operation)
+    }
+
+    fn begin_request(
+        &mut self,
+        method: &str,
+        params: Value,
+        operation: Operation,
+    ) -> Result<Frame, Error> {
         if self.pending.len() >= MAX_PENDING_REQUESTS {
             return Err(Error::PendingLimit);
         }
@@ -436,6 +476,9 @@ impl Driver {
                     == Some(true);
                 self.load_advertised =
                     capabilities.get("loadSession").and_then(Value::as_bool) == Some(true);
+                self.close_advertised = capabilities
+                    .pointer("/sessionCapabilities/close")
+                    .is_some_and(Value::is_object);
                 self.initialized = true;
                 Event::Initialized {
                     advertised_capabilities: reply.result,
@@ -518,6 +561,17 @@ impl Driver {
                     raw: reply.result,
                 }
             }
+            Operation::Close => {
+                if !reply
+                    .result
+                    .as_object()
+                    .is_some_and(|fields| fields.is_empty())
+                {
+                    return Err(Error::Protocol);
+                }
+                self.close_result = Some(true);
+                return Ok(Vec::new());
+            }
         }])
     }
     fn failure(&mut self, reply: Failure) -> Result<Vec<Event>, Error> {
@@ -535,6 +589,9 @@ impl Driver {
         if matches!(operation, Operation::SetModel(_)) {
             self.requested_model = None;
             self.observed_model = None;
+        }
+        if matches!(operation, Operation::Close) {
+            self.close_result = Some(false);
         }
         Ok(vec![Event::RequestFailed {
             operation: operation.name().into(),

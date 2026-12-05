@@ -59,6 +59,7 @@ fn integer(n: u64) -> Result<i64, ErrorCode> {
 pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS executions(session_id TEXT NOT NULL,generation INTEGER NOT NULL,admission_id INTEGER NOT NULL UNIQUE,identity TEXT NOT NULL,service_id TEXT NOT NULL,state TEXT NOT NULL,cursor INTEGER NOT NULL DEFAULT 0,diagnostic_pid INTEGER,workspace TEXT,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS execution_effects(admission_id INTEGER PRIMARY KEY,operation TEXT NOT NULL,identity TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS execution_closes(session_id TEXT NOT NULL,generation INTEGER NOT NULL,exit_code INTEGER,fallback INTEGER NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS execution_content(session_id TEXT NOT NULL,generation INTEGER NOT NULL,message_id TEXT NOT NULL,record TEXT NOT NULL,bytes INTEGER NOT NULL,PRIMARY KEY(session_id,generation,message_id));
       CREATE TABLE IF NOT EXISTS execution_events(session_id TEXT NOT NULL,generation INTEGER NOT NULL,cursor INTEGER NOT NULL,event TEXT NOT NULL,PRIMARY KEY(session_id,generation,cursor));
       CREATE TABLE IF NOT EXISTS pre_launch_failures(admission_id INTEGER PRIMARY KEY,code TEXT NOT NULL,observed_at INTEGER NOT NULL,detail TEXT);
@@ -195,6 +196,15 @@ pub(crate) fn journal_reports(
     } else {
         (current_turn, current_state)
     };
+    let close: Option<(Option<i32>, bool)> = db
+        .query_row(
+            "SELECT exit_code,fallback FROM execution_closes WHERE session_id=?1 AND generation=?2",
+            params![session, integer(generation)?],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(storage)?;
+    let (exit_code, fallback) = close.unwrap_or_default();
     let (status, outcome, summary, remaining) = match state.as_str() {
         "admitted" | "reserved" | "spawn_intent" => (
             SessionState::Starting,
@@ -231,6 +241,12 @@ pub(crate) fn journal_reports(
             Outcome::Failed,
             "journal records a terminal pre-launch failure",
             "resolve configuration before a deliberately new request",
+        ),
+        "ended" | "stopped" if exit_code.is_some() && !fallback => (
+            SessionState::Closed,
+            Outcome::Unknown,
+            "adapter exited after graceful close",
+            "verify final task outcome and artifacts",
         ),
         "ended" | "stopped" => (
             SessionState::Stopped,
@@ -374,6 +390,8 @@ pub(crate) fn journal_reports(
             address,
             replacement: status_replacement,
             startup_failure,
+            exit_code,
+            close_fallback: fallback.then_some(crate::protocol::CloseFallback::Stop),
         },
         NormalizedResult {
             session_id: session.clone(),
@@ -1128,7 +1146,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(journal::metadata_error)?;
         let expected_verb = if for_replace {
             "\"replace\""
         } else {
@@ -1175,11 +1193,24 @@ impl Journal {
         }
         let identity:String=tx.query_row("SELECT identity FROM executions WHERE session_id=?1 AND generation=?2 AND state IN('running','unknown','spawn_intent')",params![session_id,integer(*generation)?],|r|r.get(0)).optional().map_err(storage)?.ok_or(ErrorCode::UnknownTarget)?;
         if !for_replace {
-            tx.execute(
-                "INSERT INTO execution_effects(admission_id,operation,identity) VALUES(?1,'stop',?2)",
-                params![id, identity],
+            let operation = if matches!(request.action, Action::GracefulStop(_)) {
+                "close"
+            } else {
+                "stop"
+            };
+            let recorded = tx.execute(
+                "INSERT INTO execution_effects(admission_id,operation,identity) VALUES(?1,?2,?3)
+                 ON CONFLICT(admission_id) DO UPDATE SET operation=
+                   CASE execution_effects.operation WHEN 'close_fallback_pending' THEN 'stop' ELSE excluded.operation END
+                 WHERE (execution_effects.operation='close_fallback_pending'
+                    OR (execution_effects.operation='close' AND excluded.operation='close'))
+                   AND execution_effects.identity=excluded.identity",
+                params![id, operation, identity],
             )
-            .map_err(|_| ErrorCode::RequestConflict)?;
+            .map_err(storage)?;
+            if recorded != 1 {
+                return Err(ErrorCode::RequestConflict);
+            }
         } else {
             tx.execute(
                 "INSERT OR IGNORE INTO execution_effects(admission_id,operation,identity) VALUES(?1,'replace_stop',?2)",
@@ -1187,12 +1218,66 @@ impl Journal {
             )
             .map_err(storage)?;
         }
-        tx.commit().map_err(storage)?;
+        tx.commit().map_err(journal::metadata_error)?;
         serde_json::from_str(&identity).map_err(storage)
     }
 }
 
 impl Journal {
+    pub(crate) fn close_fallback(
+        &mut self,
+        admission: i64,
+        identity: &ExecutionIdentity,
+    ) -> Result<(), ErrorCode> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(journal::metadata_error)?;
+        let changed = tx.execute(
+            "UPDATE execution_effects SET operation='close_fallback_pending' WHERE admission_id=?1 AND identity=?2 AND operation='close'",
+            params![admission, serde_json::to_string(identity).map_err(storage)?],
+        ).map_err(journal::metadata_error)?;
+        if changed != 1 {
+            return Err(ErrorCode::RequestConflict);
+        }
+        tx.execute(
+            "INSERT INTO execution_closes VALUES(?1,?2,NULL,1)",
+            params![identity.session_id, integer(identity.generation)?],
+        )
+        .map_err(journal::metadata_error)?;
+        tx.commit().map_err(journal::metadata_error)
+    }
+
+    pub(crate) fn close_finished(
+        &mut self,
+        identity: &ExecutionIdentity,
+        exit_code: i32,
+    ) -> Result<(), ErrorCode> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(journal::metadata_error)?;
+        let generation = integer(identity.generation)?;
+        let changed = tx.execute(
+            "UPDATE executions SET state='stopped' WHERE session_id=?1 AND generation=?2 AND identity=?3 AND state='running'",
+            params![identity.session_id, generation, serde_json::to_string(identity).map_err(storage)?],
+        ).map_err(journal::metadata_error)?;
+        if changed != 1 {
+            return Err(ErrorCode::RequestConflict);
+        }
+        tx.execute(
+            "UPDATE sessions SET state='ended', active_turn=NULL WHERE id=?1 AND generation=?2",
+            params![identity.session_id, generation],
+        )
+        .map_err(storage)?;
+        tx.execute(
+            "INSERT INTO execution_closes VALUES(?1,?2,?3,0)",
+            params![identity.session_id, generation, exit_code],
+        )
+        .map_err(journal::metadata_error)?;
+        tx.commit().map_err(journal::metadata_error)
+    }
+
     pub(crate) fn administrative_stop_needed(
         &mut self,
         id: &ExecutionIdentity,

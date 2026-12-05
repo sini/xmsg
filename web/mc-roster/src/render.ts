@@ -482,7 +482,10 @@ export class RosterRenderer {
       tr.appendChild(el("td", "mc-mono", row.repo_identity));
       tr.appendChild(el("td", "mc-mono", row.base_revision.slice(0, 8)));
       tr.appendChild(el("td", "mc-mono", `${row.session_id}#${row.generation}`));
-      const stateText = row.pre_launch_failure ? `${row.state} (${row.pre_launch_failure})` : row.state;
+      let stateText: string = row.state;
+      if (row.pre_launch_failure) stateText += ` (${row.pre_launch_failure})`;
+      if (row.exit_code !== undefined) stateText += ` (exit ${row.exit_code})`;
+      if (row.close_fallback === "stop") stateText += " (close fell back to stop)";
       tr.appendChild(el("td", "mc-mono", stateText));
 
       const attTd = el("td");

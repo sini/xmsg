@@ -10,7 +10,7 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
-    io::BufReader,
+    io::{BufReader, Read},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{
@@ -376,7 +376,8 @@ pub(crate) fn run_until(
         journal,
         driver,
         backend,
-        input,
+        input: Some(input),
+        closing: None,
         binding,
         expires,
         content: content.take(),
@@ -392,12 +393,18 @@ pub(crate) fn run_until(
     drop(startup);
     #[cfg(test)]
     let mut held_buffer = false;
+    let mut drained_output = false;
     loop {
+        if session.advance_close()? {
+            return Ok(());
+        }
         if Instant::now() >= expires {
             let _ = crate::supervisor::terminate_owned_backend_group(&mut session.backend);
             return Err(SupervisorError::Unknown);
         }
-        if !crate::supervisor::backend_live(&mut session.backend, output_fd)? {
+        if session.closing.is_none()
+            && !crate::supervisor::backend_live(&mut session.backend, output_fd)?
+        {
             session.driver.transport_lost();
             session.journal.native_transport_unknown(&session.binding)?;
             return Err(SupervisorError::Unknown);
@@ -410,7 +417,8 @@ pub(crate) fn run_until(
             session.journal.native_transport_unknown(&session.binding)?;
             return Err(SupervisorError::Unknown);
         }
-        let buffered = !reader.inner_mut().buffer().is_empty();
+        let drain = session.draining_close();
+        let buffered = !drain && !reader.inner_mut().buffer().is_empty();
         #[cfg(test)]
         if buffered && !held_buffer {
             fixture_notice(&manifest, b'B', true, expires)?;
@@ -434,7 +442,7 @@ pub(crate) fn run_until(
         }
         let mut ready = [
             libc::pollfd {
-                fd: output_fd,
+                fd: if drained_output { -1 } else { output_fd },
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -458,8 +466,27 @@ pub(crate) fn run_until(
             }
             return Err(std::io::Error::last_os_error().into());
         }
-        if !buffered && ready[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            let frame = native_frame(&mut reader, expires)?;
+        if drain && ready[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            let mut output = [0; 4096];
+            if !matches!(reader.inner_mut().read(&mut output), Ok(read) if read > 0) {
+                drained_output = true;
+            }
+        } else if !buffered
+            && ready[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+        {
+            let frame = match native_frame(&mut reader, expires) {
+                Ok(frame) => frame,
+                Err(_)
+                    if session
+                        .closing
+                        .as_ref()
+                        .is_some_and(|close| close.stage == CloseStage::Reply) =>
+                {
+                    drained_output = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             #[cfg(test)]
             let is_end = fixture_batch_end(&frame);
             #[cfg(test)]
@@ -490,8 +517,14 @@ pub(crate) fn run_until(
                 }
             }
         }
-        session.schedule(authority_deadline)?;
-        session.expire_permissions()?;
+        if session
+            .closing
+            .as_ref()
+            .is_none_or(|close| close.stage == CloseStage::Turn)
+        {
+            session.schedule(authority_deadline)?;
+            session.expire_permissions()?;
+        }
         session.start_content(authority_deadline)?;
     }
 }
@@ -728,7 +761,8 @@ struct Session {
     journal: Journal,
     driver: Driver,
     backend: Child,
-    input: ChildStdin,
+    input: Option<ChildStdin>,
+    closing: Option<GracefulClose>,
     binding: NativeBinding,
     expires: Instant,
     content: Option<RuntimeContent>,
@@ -747,6 +781,21 @@ pub(crate) fn notice_via(
         Some(None) => crate::approval::NoticeOutcome::BusUnavailable,
         Some(Some(service)) => service.notify(to, text, key),
     }
+}
+
+#[derive(PartialEq, Eq)]
+enum CloseStage {
+    Turn,
+    Reply,
+    Eof,
+    Fallback,
+}
+
+struct GracefulClose {
+    admission: i64,
+    deadline: Instant,
+    exit_timeout: Duration,
+    stage: CloseStage,
 }
 
 pub(crate) struct RuntimeContent {
@@ -842,6 +891,167 @@ impl Session {
         );
         Ok(())
     }
+    fn draining_close(&self) -> bool {
+        self.closing
+            .as_ref()
+            .is_some_and(|close| matches!(close.stage, CloseStage::Eof | CloseStage::Fallback))
+    }
+
+    fn close_metadata<T>(
+        &mut self,
+        mut action: impl FnMut(
+            &mut Journal,
+            &crate::execution::ExecutionIdentity,
+        ) -> Result<T, ErrorCode>,
+    ) -> Result<T, SupervisorError> {
+        let identity = &self.binding.identity;
+        retry_metadata(
+            &mut self.journal,
+            self.expires.min(Instant::now() + Duration::from_secs(2)),
+            |journal| action(journal, identity),
+        )
+    }
+
+    fn authorize_close(&mut self, admission: i64) -> Result<(), SupervisorError> {
+        let claimed =
+            self.close_metadata(|journal, _| journal.authorize_stop(admission, unix_now()?))?;
+        if claimed != self.binding.identity {
+            return Err(SupervisorError::Protocol);
+        }
+        Ok(())
+    }
+
+    fn fallback_close(&mut self, close: &mut GracefulClose) -> Result<(), SupervisorError> {
+        self.close_metadata(|journal, identity| journal.close_fallback(close.admission, identity))?;
+        close.stage = CloseStage::Fallback;
+        Ok(())
+    }
+
+    fn begin_admitted_close(&mut self) -> Result<Option<GracefulClose>, SupervisorError> {
+        let identity = &self.binding.identity;
+        let next: Option<(i64, String)> = retry_metadata(
+            &mut self.journal,
+            self.expires.min(Instant::now() + Duration::from_secs(2)),
+            |journal| {
+                journal.db.query_row(
+                "SELECT a.id,a.payload FROM admissions a
+                 WHERE a.verb='\"stop\"' AND json_extract(a.payload,'$.args.mode')='graceful'
+                   AND json_extract(a.target,'$.session_id')=?1 AND json_extract(a.target,'$.generation')=?2
+                   AND NOT EXISTS(SELECT 1 FROM execution_effects e WHERE e.admission_id=a.id)
+                 ORDER BY a.id LIMIT 1",
+                rusqlite::params![identity.session_id,i64::try_from(identity.generation).map_err(|_|ErrorCode::Storage)?],
+                |row| Ok((row.get(0)?,row.get(1)?)),
+            ).optional().map_err(crate::journal::metadata_error)
+            },
+        )?;
+        let Some((admission, payload)) = next else {
+            return Ok(None);
+        };
+        let request: crate::protocol::ControlRequest =
+            serde_json::from_str(&payload).map_err(|_| SupervisorError::Protocol)?;
+        let crate::protocol::Action::GracefulStop(args) = request.action else {
+            return Err(SupervisorError::Protocol);
+        };
+        match self.authorize_close(admission) {
+            Ok(()) => Ok(Some(GracefulClose {
+                admission,
+                deadline: self
+                    .expires
+                    .min(Instant::now() + Duration::from_millis(args.turn_wait_ms())),
+                exit_timeout: Duration::from_millis(args.timeout_ms()),
+                stage: CloseStage::Turn,
+            })),
+            Err(SupervisorError::Journal(
+                ErrorCode::GrantDenied
+                | ErrorCode::ProfileDenied
+                | ErrorCode::DeadlineExpired
+                | ErrorCode::StaleGeneration
+                | ErrorCode::UnknownTarget,
+            )) => {
+                self.refuse_close(admission)?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn refuse_close(&mut self, admission: i64) -> Result<(), SupervisorError> {
+        self.close_metadata(|journal, _| journal.db.execute(
+            "INSERT INTO execution_effects(admission_id,operation,identity) VALUES(?1,'close_refused','')
+             ON CONFLICT(admission_id) DO UPDATE SET operation='close_refused' WHERE execution_effects.operation='close'",
+            [admission],
+        ).map(drop).map_err(crate::journal::metadata_error))
+    }
+
+    fn advance_close(&mut self) -> Result<bool, SupervisorError> {
+        let mut close = match self.closing.take() {
+            Some(close) => close,
+            None => match self.begin_admitted_close()? {
+                Some(close) => close,
+                None => return Ok(false),
+            },
+        };
+        if close.stage == CloseStage::Fallback {
+            self.closing = Some(close);
+            return Ok(false);
+        }
+        if let Some(status) = self.backend.try_wait()? {
+            if matches!(close.stage, CloseStage::Reply | CloseStage::Eof) {
+                if let Some(code) = status.code().filter(|code| *code != 143) {
+                    self.close_metadata(|journal, identity| {
+                        journal.close_finished(identity, code)
+                    })?;
+                    return Ok(true);
+                }
+            }
+            self.journal.native_transport_unknown(&self.binding)?;
+            return Err(SupervisorError::Unknown);
+        }
+        if Instant::now() >= close.deadline {
+            self.fallback_close(&mut close)?;
+        } else if close.stage == CloseStage::Turn && self.driver.active_turn_id().is_none() {
+            match self.authorize_close(close.admission) {
+                Ok(()) => {}
+                Err(SupervisorError::Journal(
+                    ErrorCode::GrantDenied
+                    | ErrorCode::ProfileDenied
+                    | ErrorCode::DeadlineExpired
+                    | ErrorCode::StaleGeneration
+                    | ErrorCode::UnknownTarget,
+                )) => {
+                    self.refuse_close(close.admission)?;
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            }
+            match self.driver.begin_close() {
+                Ok(frame) => {
+                    close.deadline = self.expires.min(Instant::now() + close.exit_timeout);
+                    if let Some(frame) = frame {
+                        let input = self.input.as_mut().ok_or(SupervisorError::Protocol)?;
+                        if write_native(input, &frame, close.deadline).is_ok() {
+                            close.stage = CloseStage::Reply;
+                        } else {
+                            self.fallback_close(&mut close)?;
+                        }
+                    } else {
+                        self.input.take();
+                        close.stage = CloseStage::Eof;
+                    }
+                }
+                Err(crate::acp::Error::Turn) => {}
+                Err(_) => {
+                    self.fallback_close(&mut close)?;
+                }
+            }
+        } else if close.stage == CloseStage::Reply && self.driver.close_result().is_some() {
+            self.input.take();
+            close.stage = CloseStage::Eof;
+        }
+        self.closing = Some(close);
+        Ok(false)
+    }
+
     fn hello(&mut self, deadline: Instant) -> Result<SupervisorHello, SupervisorError> {
         let identity = &self.binding.identity;
         let cursor: i64 = retry_metadata(&mut self.journal, deadline, |journal| {
@@ -876,7 +1086,11 @@ impl Session {
                 pending.request_id.clone(),
                 crate::acp::PermissionDecision::Cancel,
             ) {
-                write_native(&mut self.input, &frame, self.expires)?;
+                write_native(
+                    self.input.as_mut().ok_or(SupervisorError::Protocol)?,
+                    &frame,
+                    self.expires,
+                )?;
             }
             self.refuse_permission(
                 Some(&pending.turn_id),
@@ -921,7 +1135,27 @@ impl Session {
             _ => None,
         };
         let events = match self.driver.observe(frame) {
+            Ok(_)
+                if self
+                    .closing
+                    .as_ref()
+                    .is_some_and(|close| close.stage == CloseStage::Reply)
+                    && self.driver.close_result().is_some() =>
+            {
+                return Ok(())
+            }
             Ok(events) => events,
+            Err(_)
+                if self
+                    .closing
+                    .as_ref()
+                    .is_some_and(|close| close.stage == CloseStage::Reply) =>
+            {
+                let mut close = self.closing.take().unwrap();
+                self.fallback_close(&mut close)?;
+                self.closing = Some(close);
+                return Ok(());
+            }
             Err(_) => {
                 self.driver.transport_lost();
                 self.journal.native_transport_unknown(&self.binding)?;
@@ -930,7 +1164,11 @@ impl Session {
         };
         for event in events {
             if let Some(response) = negative_native_reply(&event) {
-                write_native(&mut self.input, &response, self.expires)?;
+                write_native(
+                    self.input.as_mut().ok_or(SupervisorError::Protocol)?,
+                    &response,
+                    self.expires,
+                )?;
                 if matches!(event, Event::PermissionAutoCancelled { .. }) {
                     self.refuse_permission(None, None, "turn_not_live")?;
                 }
@@ -960,7 +1198,11 @@ impl Session {
                             request_id.clone(),
                             crate::acp::PermissionDecision::Cancel,
                         ) {
-                            write_native(&mut self.input, &frame, self.expires)?;
+                            write_native(
+                                self.input.as_mut().ok_or(SupervisorError::Protocol)?,
+                                &frame,
+                                self.expires,
+                            )?;
                         }
                         let reason = serde_json::to_value(error)
                             .ok()
@@ -997,7 +1239,7 @@ impl Session {
         }
         self.journal.queue_native(id, &unix_now)?;
         let mut writer = DeadlineIo::new(
-            &mut self.input,
+            self.input.as_mut().ok_or(SupervisorError::Protocol)?,
             self.expires.min(Instant::now() + Duration::from_secs(2)),
         )?;
         self.journal.submit_native(
@@ -1025,7 +1267,7 @@ impl Session {
             return Err(ErrorCode::PendingMismatch.into());
         }
         let mut writer = DeadlineIo::new(
-            &mut self.input,
+            self.input.as_mut().ok_or(SupervisorError::Protocol)?,
             self.expires.min(Instant::now() + Duration::from_secs(2)),
         )?;
         self.journal.submit_native_decision(
@@ -1064,6 +1306,9 @@ impl Session {
         if let Some(id) = decision {
             let _ = self.decide(&id);
         }
+        if self.closing.is_some() {
+            return Ok(());
+        }
         let next: Option<i64> = retry_metadata(&mut self.journal, deadline, |journal| {
             journal.db.query_row("SELECT a.id FROM admissions a LEFT JOIN native_operations n ON n.admission_id=a.id WHERE n.admission_id IS NULL AND (a.session_id=?1 OR json_extract(a.target,'$.session_id')=?1) AND ((a.verb IN('\"dispatch\"','\"replace\"') AND EXISTS(SELECT 1 FROM executions e WHERE e.admission_id=a.id AND e.session_id=?1 AND e.generation=?2)) OR a.verb IN('\"send\"','\"steer\"','\"interrupt\"')) ORDER BY CASE a.verb WHEN '\"interrupt\"' THEN 0 WHEN '\"steer\"' THEN 1 ELSE 2 END,a.id LIMIT 1",rusqlite::params![&identity.session_id,i64::try_from(identity.generation).map_err(|_|ErrorCode::Storage)?],|r|r.get(0)).optional().map_err(crate::journal::metadata_error)
         })?;
@@ -1084,7 +1329,7 @@ impl Session {
             .is_some_and(|content| content.config.auto_input)
         {
             let mut writer = DeadlineIo::new(
-                &mut self.input,
+                self.input.as_mut().ok_or(SupervisorError::Protocol)?,
                 self.expires.min(Instant::now() + Duration::from_secs(2)),
             )?;
             let submitted = self.journal.submit_content(
@@ -1134,7 +1379,7 @@ impl Session {
                 transport_epoch,
                 ..
             } => {
-                if transport_epoch != self.binding.transport_epoch {
+                if self.closing.is_some() || transport_epoch != self.binding.transport_epoch {
                     return Err(ErrorCode::PendingMismatch.into());
                 }
                 self.submit(admission_id)?;
@@ -1144,7 +1389,12 @@ impl Session {
                 transport_epoch,
                 ..
             } => {
-                if transport_epoch != self.binding.transport_epoch {
+                if self
+                    .closing
+                    .as_ref()
+                    .is_some_and(|close| close.stage != CloseStage::Turn)
+                    || transport_epoch != self.binding.transport_epoch
+                {
                     return Err(ErrorCode::PendingMismatch.into());
                 }
                 self.decide(&approval_id)?;
@@ -1660,7 +1910,8 @@ mod tests {
                 journal,
                 driver: f.driver,
                 backend,
-                input,
+                input: Some(input),
+                closing: None,
                 binding: native,
                 expires: Instant::now() + Duration::from_secs(5),
                 content: Some(RuntimeContent {
@@ -1749,7 +2000,8 @@ mod tests {
                 journal,
                 driver: f.driver,
                 backend,
-                input,
+                input: Some(input),
+                closing: None,
                 binding: native,
                 expires: Instant::now() + Duration::from_secs(5),
                 content: None,
@@ -1805,7 +2057,8 @@ mod tests {
             journal,
             driver: f.driver,
             backend,
-            input,
+            input: Some(input),
+            closing: None,
             binding: native,
             expires: Instant::now() + Duration::from_secs(5),
             content: None,

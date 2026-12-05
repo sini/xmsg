@@ -380,7 +380,7 @@ fn stop_once(
     configuration: &RuntimeConfig,
 ) -> Result<(), crate::supervisor::SupervisorError> {
     use rusqlite::OptionalExtension;
-    let selected: Option<i64> = service.journal.lock().map_err(|_| ErrorCode::Storage)?.db.query_row("SELECT a.id FROM admissions a WHERE a.verb='\"stop\"' AND NOT EXISTS(SELECT 1 FROM execution_effects e WHERE e.admission_id=a.id) ORDER BY a.id LIMIT 1",[],|r|r.get(0)).optional().map_err(|_|ErrorCode::Storage)?;
+    let selected: Option<i64> = service.journal.lock().map_err(|_| ErrorCode::Storage)?.db.query_row("SELECT a.id FROM admissions a WHERE a.verb='\"stop\"' AND ((json_extract(a.payload,'$.args.mode') IS NULL AND NOT EXISTS(SELECT 1 FROM execution_effects e WHERE e.admission_id=a.id)) OR EXISTS(SELECT 1 FROM execution_effects e WHERE e.admission_id=a.id AND e.operation='close_fallback_pending')) ORDER BY a.id LIMIT 1",[],|r|r.get(0)).optional().map_err(|_|ErrorCode::Storage)?;
     let Some(id) = selected else {
         return Ok(());
     };
@@ -392,7 +392,7 @@ fn stop_once(
     );
     if result.as_ref().is_err_and(stop_definitively_refused) {
         // A stop refused before its effect was recorded would otherwise be selected on every pass.
-        service.journal.lock().map_err(|_| ErrorCode::Storage)?.db.execute("INSERT OR IGNORE INTO execution_effects(admission_id,operation,identity) VALUES(?1,'stop_refused','')",[id]).map_err(|_|ErrorCode::Storage)?;
+        service.journal.lock().map_err(|_| ErrorCode::Storage)?.db.execute("INSERT INTO execution_effects(admission_id,operation,identity) VALUES(?1,'stop_refused','') ON CONFLICT(admission_id) DO UPDATE SET operation='stop_refused' WHERE execution_effects.operation='close_fallback_pending'",[id]).map_err(|_|ErrorCode::Storage)?;
     }
     result.map(|_| ())
 }

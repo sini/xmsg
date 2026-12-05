@@ -567,6 +567,50 @@ fn fake_method_unsupported_has_no_harness_or_prompt_fallback() {
 }
 
 #[test]
+fn graceful_stop_preserves_the_stop_verb_and_validates_its_deadline() {
+    let mut request = json!({
+        "version": 1,
+        "request_id": "close",
+        "verb": "stop",
+        "target": {"kind":"execution", "session_id":"s", "generation":1},
+        "args": {},
+        "deadline": null
+    });
+    for args in [
+        json!({}),
+        json!({"mode":"graceful"}),
+        json!({"mode":"graceful","turn_wait_ms":1,"timeout_ms":1}),
+        json!({"mode":"graceful","turn_wait_ms":3_600_000,"timeout_ms":30_000}),
+    ] {
+        request["args"] = args;
+        let decoded = serde_json::from_value::<ControlRequest>(request.clone())
+            .expect("valid stop mode was refused");
+        if request["args"] == json!({"mode":"graceful"}) {
+            let Action::GracefulStop(args) = &decoded.action else {
+                panic!("graceful stop decoded as immediate stop");
+            };
+            assert_eq!((args.turn_wait_ms(), args.timeout_ms()), (120_000, 5_000));
+        }
+        assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+    }
+    for args in [
+        json!({"timeout_ms":5_000}),
+        json!({"mode":"immediate"}),
+        json!({"mode":"graceful","timeout_ms":0}),
+        json!({"mode":"graceful","timeout_ms":30_001}),
+        json!({"mode":"graceful","turn_wait_ms":0}),
+        json!({"mode":"graceful","turn_wait_ms":3_600_001}),
+        json!({"mode":"graceful","timeout_ms":1,"extra":true}),
+    ] {
+        request["args"] = args;
+        assert!(serde_json::from_value::<ControlRequest>(request.clone()).is_err());
+    }
+    request["args"] = json!({"mode":"graceful"});
+    request["target"] = json!({"kind":"session","session_id":"s"});
+    assert!(serde_json::from_value::<ControlRequest>(request).is_err());
+}
+
+#[test]
 fn status_freshness_background_and_normalized_result_are_explicit() {
     let status = StatusReport {
         session_id: "s".into(),
@@ -588,15 +632,41 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
         },
         ready: true,
         address: Some("team_a@node".into()),
+        exit_code: None,
+        close_fallback: None,
         replacement: None,
         startup_failure: None,
     };
+    let closed = serde_json::to_value(StatusReport {
+        state: SessionState::Closed,
+        exit_code: Some(0),
+        ready: false,
+        ..status.clone()
+    })
+    .unwrap();
+    assert_eq!(closed["state"], "closed");
+    assert_eq!(closed["exit_code"], 0);
+    assert!(closed.get("close_fallback").is_none());
+
+    let fallback = serde_json::to_value(StatusReport {
+        state: SessionState::Stopped,
+        close_fallback: Some(CloseFallback::Stop),
+        ready: false,
+        ..status.clone()
+    })
+    .unwrap();
+    assert_eq!(fallback["state"], "stopped");
+    assert_eq!(fallback["close_fallback"], "stop");
+    assert!(fallback.get("exit_code").is_none());
+
     let value = serde_json::to_value(status).unwrap();
     assert_eq!(value["ready"], true);
     assert_eq!(value["address"], "team_a@node");
     assert_eq!(value["state"], "background");
     assert_eq!(value["source"], "native_frame");
     assert_eq!(value["observed_at"], 100);
+    assert!(value.get("exit_code").is_none());
+    assert!(value.get("close_fallback").is_none());
     assert_eq!(
         value["attention"],
         json!({"state":"turn_ended","stop_reason":"end_turn","not_supported":["awaiting_answer","scheduled_wake"],"refused_permissions":0,"last_refused_permission":null,"last_decision":null})

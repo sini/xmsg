@@ -252,6 +252,29 @@ retried. A transient failure, such as a busy journal, records nothing, so the
 next pass retries the stop. `serve` reaps each supervisor it launched once it
 exits, stopped or ended on its own, so none lingers as a zombie process.
 
+### Graceful session close
+
+<Status id="teams.graceful-stop" />
+
+Use the existing `stop` verb and grant with an execution target and
+`"args": {"mode":"graceful"}`. Empty arguments still request an immediate
+stop. A graceful stop waits for the current prompt to finish and prevents
+another turn from starting. `turn_wait_ms` limits that wait to 120,000 ms by
+default and accepts 1 through 3,600,000 ms.
+
+After the turn, the supervisor uses ACP `session/close` if the adapter
+advertised it and closes the adapter's stdin. Otherwise, stdin EOF requests
+the exit. `timeout_ms` limits this phase to 5,000 ms by default and accepts
+1 through 30,000 ms. The execution's wall limit still applies. If either
+phase times out, the supervisor falls back to the ordinary stop path and
+Status includes `"close_fallback":"stop"`.
+
+When the adapter exits normally after a graceful close, Status reports
+`"state":"closed"` and its numeric `exit_code`. A session can request its
+own close. Admission acknowledges the request, and another authorized caller
+can use Status to read the journaled outcome even if the session exits before
+reading the reply.
+
 When `serve` binds its lifecycle, owner and human sockets, it removes a socket file
 that no listener answers on (one a killed `serve` left behind), refuses to start
 with `already_running` if a listener answers, and refuses a path that is not its
@@ -497,6 +520,7 @@ first turn reports state `working`.
 | Running while the bus reconnects | `working` (or the turn's state) | `false` | `null` |
 | Running without a configured bus | `working` (or the turn's state) | `false` | `null` |
 | Stopped | `stopped` | `false` | the recorded address |
+| Gracefully closed | `closed` | `false` | the recorded address |
 
 ### Lane replacement
 
