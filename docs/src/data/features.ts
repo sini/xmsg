@@ -543,8 +543,8 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		note: 'Optional session-scoped capability tags with v3 federation coverage.',
 	},
 	'mission-control.executor-observe': {
-		status: 'planned',
-		surface: 'http',
+		id: 'mission-control.executor-observe',
+		title: 'Mission Control executor session observation',
 		owner: 'sini',
 		evidence: [
 			{ path: 'extensions/executor/src/journal.rs', anchor: 'pub(crate) fn list_attested' },

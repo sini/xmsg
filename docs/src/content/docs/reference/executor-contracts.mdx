@@ -603,8 +603,8 @@ the effect boundary.
 ## Planned Mission Control boundary
 
 The collector withholds production command capability until it has a
-trusted source of command authority (planned). Same-host Mission Control
-observation (planned) uses the read-only `list` lifecycle verb (`target: null`,
+trusted source of command authority. Same-host Mission Control
+observation <Status id="mission-control.executor-observe" /> uses the read-only `list` lifecycle verb (`target: null`,
 `max_sessions` in `1..=256`), which writes no `requests`, `admissions`, or
 `audit` rows and omits briefs and resume data. `list` filters sessions using
 the same per-session predicate as `status` (enabled profile plus a current
