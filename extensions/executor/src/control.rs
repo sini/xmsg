@@ -456,6 +456,14 @@ impl ControlService {
         if std::time::Instant::now() >= deadline {
             return Err(ErrorCode::DeadlineExpired);
         }
+        if let crate::protocol::Action::List(args) = &call.request.action {
+            return journal.list_attested(
+                principal.id(),
+                &call.request.request_id,
+                args,
+                self.clock.now(),
+            );
+        }
         let old_timeout: u32 = journal
             .db
             .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
