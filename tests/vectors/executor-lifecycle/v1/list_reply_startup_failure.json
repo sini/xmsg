@@ -1,0 +1,76 @@
+{
+  "request_id": "vec-list-1",
+  "replayed": false,
+  "historical": false,
+  "receipt": {
+    "request_id": "vec-list-1",
+    "target": null,
+    "authorization": {
+      "state": "allowed",
+      "policy_revision": "1"
+    },
+    "admission": {
+      "state": "not_admitted"
+    },
+    "submission": "not_attempted",
+    "observed_effect": {
+      "state": "not_observed"
+    }
+  },
+  "dispatch": null,
+  "decision": null,
+  "list": {
+    "observed_at": 105,
+    "truncated": false,
+    "sessions": [
+      {
+        "team_id": "team",
+        "harness": "claude",
+        "repo_identity": "repo",
+        "base_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "status": {
+          "session_id": "session-1",
+          "generation": 1,
+          "turn_id": null,
+          "state": "working",
+          "observed_at": 105,
+          "source": "journal",
+          "attention": {
+            "state": "working",
+            "stop_reason": null,
+            "not_supported": [
+              "awaiting_answer",
+              "scheduled_wake"
+            ],
+            "refused_permissions": 0,
+            "last_refused_permission": null,
+            "last_decision": null
+          },
+          "ready": false,
+          "address": null,
+          "startup_failure": {
+            "code": "startup_timeout",
+            "exit_status": null,
+            "phase": "session_new",
+            "timeout_ms": 30000,
+            "elapsed_ms": 30004,
+            "local_log": true
+          }
+        }
+      }
+    ],
+    "templates": [
+      {
+        "team_id": "team",
+        "harness": "claude",
+        "model": {
+          "provider": "fixture",
+          "name": "no-model"
+        },
+        "repo_identity": "repo",
+        "base_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "profile_mode": "safe"
+      }
+    ]
+  }
+}

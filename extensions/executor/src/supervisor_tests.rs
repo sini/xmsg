@@ -442,6 +442,10 @@ fn a_runtime_whose_adapter_dies_at_startup_names_the_exit_in_status() {
     real_acp_fixture(AcpScenario::StartupStderr);
 }
 #[test]
+fn a_flooding_adapter_is_drained_and_its_log_stays_bounded() {
+    real_acp_fixture(AcpScenario::StderrFlood);
+}
+#[test]
 fn one_startup_deadline_covers_every_bootstrap_reply() {
     real_acp_fixture(AcpScenario::StartupTotal);
 }
@@ -451,6 +455,7 @@ enum AcpScenario {
     SlowStartup,
     StartupStderr,
     StartupTotal,
+    StderrFlood,
     Bootstrap,
     CodexEnvironment,
     Fairness,
@@ -622,6 +627,7 @@ fn real_acp_fixture(scenario: AcpScenario) {
     let slow_startup = matches!(scenario, AcpScenario::SlowStartup);
     let startup_stderr = matches!(scenario, AcpScenario::StartupStderr);
     let startup_total = matches!(scenario, AcpScenario::StartupTotal);
+    let stderr_flood = matches!(scenario, AcpScenario::StderrFlood);
     // A slow start then runs like a teammate that ends on its own, which reaps it.
     let self_ended = matches!(scenario, AcpScenario::SelfEnded) || slow_startup;
     let mut launched = Vec::new();
@@ -780,6 +786,11 @@ fn real_acp_fixture(scenario: AcpScenario) {
         configuration.programs[0]
             .arguments
             .push("stderr-die".into());
+    }
+    if stderr_flood {
+        configuration.programs[0]
+            .arguments
+            .push("stderr-flood".into());
     }
     if startup_total {
         // Four replies of 1.2 s each: every one inside 3 s, the whole startup well past it.
@@ -1270,7 +1281,7 @@ fn real_acp_fixture(scenario: AcpScenario) {
     } else {
         controller.start_admitted_at(&service, 1, &crate::runtime_process::unix_now)
     };
-    if startup_stderr || startup_total {
+    if startup_stderr || startup_total || stderr_flood {
         use crate::protocol::{StartupFailureCode, StartupPhase};
         assert!(
             matches!(started, Err(SupervisorError::Unknown)),
@@ -1294,23 +1305,37 @@ fn real_acp_fixture(scenario: AcpScenario) {
             ],
             "status carries more than the structured startup fields"
         );
-        if startup_stderr {
+        let log = fs::read(
+            runtime
+                .root
+                .join(component("session-1", 1))
+                .join(crate::supervisor::STDERR_LOG),
+        )
+        .unwrap_or_default();
+        if stderr_flood {
+            assert_eq!(failure.code, StartupFailureCode::AdapterExited);
+            assert_eq!(failure.exit_status, Some(7));
+            let cap = crate::supervisor::MAX_STDERR_LOG as usize;
+            assert!(
+                log.len() >= cap && log.len() <= cap + 512 + 1,
+                "the log is not bounded at the cap: {} bytes",
+                log.len()
+            );
+        } else if startup_stderr {
             assert_eq!(failure.code, StartupFailureCode::AdapterExited);
             assert_eq!(failure.exit_status, Some(7));
             assert_eq!(failure.phase, Some(StartupPhase::Initialize));
             assert_eq!(failure.timeout_ms, 30_000);
             assert!(failure.elapsed_ms < failure.timeout_ms);
             assert!(failure.local_log);
-            let log = fs::read_to_string(
-                runtime
-                    .root
-                    .join(component("session-1", 1))
-                    .join(crate::supervisor::STDERR_LOG),
-            )
-            .unwrap();
+            let log = String::from_utf8_lossy(&log);
             assert!(
                 log.contains("fake adapter: refusing to start"),
                 "the local log lost the adapter's stderr: {log:?}"
+            );
+            assert!(
+                log.contains("xmsg-executor runtime: "),
+                "the local log lost the runtime's own error: {log:?}"
             );
         } else {
             assert_eq!(failure.code, StartupFailureCode::StartupTimeout);

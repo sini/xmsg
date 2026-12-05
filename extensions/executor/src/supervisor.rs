@@ -615,6 +615,8 @@ struct OwnedProcessGroup {
 pub(crate) const STDERR_LOG: &str = "stderr.log";
 /// Adapter output past this many bytes is read and dropped, so the log stays bounded.
 pub(crate) const MAX_STDERR_LOG: u64 = 64 * 1024;
+/// The runtime's own error line in that log is cut to this many bytes.
+const MAX_RUNTIME_LINE: usize = 512;
 
 pub(crate) fn open_stderr_log(directory: &Path) -> std::io::Result<File> {
     OpenOptions::new()
@@ -715,7 +717,7 @@ impl OwnedProcessGroup {
             .current_dir(workspace)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::from(open_stderr_log(&lock.directory)?))
+            .stderr(Stdio::null())
             .process_group(0);
         if let Some(environment) = program.environment {
             command.env_remove("LANG").envs(environment);
@@ -1465,7 +1467,21 @@ fn run_supervisor_process_at(
             .map(|trace| PathBuf::from(trace).with_extension("runtime-result")),
         _ => None,
     };
+    let log_directory = manifest.socket.parent().map(Path::to_path_buf);
     let result = run_supervisor_until(manifest, expires, started);
+    if let (Err(error), Some(directory)) = (&result, log_directory) {
+        // The runtime's own last word, one bounded line, beside its adapter's output.
+        let mut line = format!("xmsg-executor runtime: {error}");
+        let mut cut = line.len().min(MAX_RUNTIME_LINE);
+        while !line.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        line.truncate(cut);
+        line.push('\n');
+        if let Ok(mut log) = open_stderr_log(&directory) {
+            let _ = log.write_all(line.as_bytes());
+        }
+    }
     #[cfg(test)]
     if let Some(destination) = diagnostic_path {
         let receipt = serde_json::json!({"error":result.as_ref().err().map(|e|format!("{e:?}")),"elapsed_ms":started.elapsed().as_millis(),"pid":std::process::id()});

@@ -116,7 +116,7 @@ fn exchange<B: serde::Serialize, R: serde::de::DeserializeOwned>(
         .fill_buf()
         .map_err(|error| {
             if error.kind() == std::io::ErrorKind::TimedOut {
-                ErrorCode::DeadlineExpired
+                ErrorCode::OutcomeUnknown
             } else {
                 ErrorCode::MalformedFrame
             }
@@ -249,7 +249,7 @@ mod tests {
     use super::*;
     // A broker still working past the client's deadline may yet admit the request.
     #[test]
-    fn a_reply_that_misses_the_deadline_is_deadline_expired_not_malformed() {
+    fn a_reply_that_misses_the_deadline_is_outcome_unknown_not_malformed() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let private = root.path().join("private");
@@ -264,7 +264,7 @@ mod tests {
         });
         let started = Instant::now();
         let result = exchange::<_, serde_json::Value>(&socket, None, &serde_json::json!({}));
-        assert_eq!(result.unwrap_err(), ErrorCode::DeadlineExpired);
+        assert_eq!(result.unwrap_err(), ErrorCode::OutcomeUnknown);
         assert!(started.elapsed() < Duration::from_secs(3));
         held.join().unwrap();
     }

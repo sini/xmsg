@@ -175,11 +175,8 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> Result<(), ErrorCod
         }
         Invocation::Serve(file) => serve(RuntimeConfig::read(&file)?),
         Invocation::Runtime { fd, max_wall_ms } => {
-            crate::supervisor::run_inherited(fd, max_wall_ms).map_err(|error| {
-                // serve gives this stderr the execution's log, which a startup failure reports.
-                eprintln!("xmsg-executor runtime: {error}");
-                ErrorCode::AttestationUnavailable
-            })
+            crate::supervisor::run_inherited(fd, max_wall_ms)
+                .map_err(|_| ErrorCode::AttestationUnavailable)
         }
     }
 }

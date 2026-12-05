@@ -267,6 +267,9 @@ pub(crate) struct StatusReport {
     pub address: Option<String>,
     #[serde(default)]
     pub replacement: Option<serde_json::Value>,
+    /// Accepted so a failed launch cannot make the node unreadable; not shown in the viewer row.
+    #[serde(default)]
+    pub startup_failure: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -539,6 +542,15 @@ mod tests {
         let extra =
             include_str!("../../tests/vectors/executor-lifecycle/v1/list_reply_extra_field.json");
         assert!(serde_json::from_str::<ControlReply>(extra).is_err());
+
+        let failed = include_str!(
+            "../../tests/vectors/executor-lifecycle/v1/list_reply_startup_failure.json"
+        );
+        let reply: Result<ControlReply, _> = serde_json::from_str(failed);
+        assert!(
+            reply.is_ok_and(|reply| reply.list.unwrap().sessions.len() == 1),
+            "a session's startup failure made the whole list unreadable"
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("lifecycle.sock");
