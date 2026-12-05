@@ -425,7 +425,9 @@ impl Fixture {
             }
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
-                stderr.contains("outcome_unknown") || stderr.trim() == "journal_busy",
+                stderr.contains("outcome_unknown")
+                    || stderr.trim() == "journal_busy"
+                    || (verb == "status" && stderr.trim() == "deadline_expired"),
                 "{verb}: {output:?}"
             );
         }
@@ -1637,7 +1639,7 @@ done
 #[test]
 fn multiplexer_starter_timeout_records_composer_phase() {
     let Some(f) = start_with(&[], |_, socket, configuration| {
-        configuration.startup_timeout_ms = Some(10_000);
+        configuration.startup_timeout_ms = Some(15_000);
         configuration.programs[0].terminal.as_mut().unwrap().starter = true;
         configuration.bus = Some(xmsg_executor::content::BusConfig {
             node: "fixture.local".into(),
@@ -1655,6 +1657,39 @@ fn multiplexer_starter_timeout_records_composer_phase() {
         json!({"brief":"attachable teammate"}),
     );
     assert_eq!(reply["receipt"]["authorization"]["state"], "allowed");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let waiting = walk(&f.configuration.paths.runtime_root)
+            .iter()
+            .any(|file| {
+                file.ends_with("startup.json")
+                    && std::fs::read(file)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                        .is_some_and(|marker| marker["phase"] == "terminal_composer")
+            });
+        if waiting {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "runtime did not reach the composer wait"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let journal = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+    let pid: i32 = journal
+        .query_row(
+            "SELECT diagnostic_pid FROM executions WHERE session_id='session-1' AND generation=1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(pid > 1);
+    // Force the parent to abort while the runtime can't clean its launched pane.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    assert!(f.tmux(&["has-session", "-t", "=xmsg-team-session-1-g1"]).0);
+
     let failed = f.status_until("composer timeout", |s| s["startup_failure"].is_object());
     assert_eq!(
         failed["startup_failure"]["code"], "startup_timeout",

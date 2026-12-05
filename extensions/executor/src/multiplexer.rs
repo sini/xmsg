@@ -77,6 +77,7 @@ pub(crate) trait MultiplexerAdapter {
     ) -> Result<(), SupervisorError>;
     /// Ends the pane's process group, then the session, and confirms the pane's process is gone.
     fn stop(&self, attach: &TerminalAttach) -> Result<(), SupervisorError>;
+    fn stop_failed_startup(&self, attach: &TerminalAttach) -> Result<(), SupervisorError>;
     /// Removes session `name` after a launch whose outcome this runtime could not read.
     fn abandon(&self, name: &str);
 }
@@ -359,6 +360,23 @@ impl MultiplexerAdapter for Tmux {
     fn abandon(&self, name: &str) {
         // Exact match only; a duplicate name fails at once, so this never meets another session.
         let _ = self.run(&["kill-session", "-t", &format!("={name}")]);
+    }
+
+    fn stop_failed_startup(&self, attach: &TerminalAttach) -> Result<(), SupervisorError> {
+        let current = self.run(&[
+            "display-message",
+            "-p",
+            "-t",
+            &attach.pane,
+            "#{session_name} #{pane_pid} #{pane_dead}",
+        ])?;
+        let expected = format!("{} {}", attach.session, attach.pid);
+        if current.trim() == format!("{expected} 0") {
+            self.stop(attach)?;
+        } else if current.trim() == format!("{expected} 1") {
+            self.run(&["kill-session", "-t", &format!("={}", attach.session)])?;
+        }
+        Ok(())
     }
 
     fn stop(&self, attach: &TerminalAttach) -> Result<(), SupervisorError> {
@@ -708,6 +726,9 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         }
     };
     let supervised = (|| {
+        retry_metadata(&mut journal, ready_by, |j| {
+            j.record_terminal(identity, &attach)
+        })?;
         if terminal.starter {
             startup_marker.phase = crate::protocol::StartupPhase::TerminalComposer;
             startup_marker.write(directory)?;
@@ -738,9 +759,6 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
                 .nonce;
             adapter.submit_line(&attach, directory, nonce, STARTER_PROMPT, ready_by)?;
         }
-        retry_metadata(&mut journal, ready_by, |j| {
-            j.record_terminal(identity, &attach)
-        })?;
         let listener = crate::unix::bind_private_socket(&manifest.socket)?;
         listener.set_nonblocking(true)?;
         let hello_deadline = ready_by.min(Instant::now() + Duration::from_secs(2));
@@ -766,6 +784,28 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         Ended::Settled | Ended::Stopped => Ok(()),
         Ended::Abandoned => Err(SupervisorError::Unknown),
     })
+}
+
+pub(crate) fn cleanup_failed_startup(
+    service: &crate::control::ControlService,
+    identity: &ExecutionIdentity,
+) -> Result<(), SupervisorError> {
+    let (attach, config) = {
+        let journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+        let Some(attach) = journal.terminal_attach(identity)? else {
+            return Ok(());
+        };
+        let config = journal
+            .runtime_policy
+            .as_ref()
+            .ok_or(ErrorCode::NotSupported)?
+            .configuration
+            .multiplexer(attach.kind)?
+            .clone();
+        (attach, config)
+    };
+    config.executable.verify()?;
+    adapter(&config)?.stop_failed_startup(&attach)
 }
 
 fn write_handoff(path: &Path, handoff: &TerminalExec) -> Result<(), SupervisorError> {

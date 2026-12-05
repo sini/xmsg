@@ -1095,6 +1095,14 @@ impl SupervisorController {
                     elapsed,
                 );
                 let _ = group.abort_owned();
+                if matches!(
+                    lease.resolved.environment.backend,
+                    crate::protocol::EnvironmentBackend::Multiplexer { .. }
+                ) && crate::multiplexer::cleanup_failed_startup(service, &lease.identity)
+                    .is_err()
+                {
+                    eprintln!("executor: could not confirm terminal cleanup after startup failure");
+                }
                 let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
                 journal.mark_execution(&lease.identity, false)?;
                 if group.scoped {

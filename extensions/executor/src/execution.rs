@@ -1026,6 +1026,21 @@ impl Journal {
     }
     /// Records where a multiplexer launch put its session, while the launch is still the
     /// current spawn intent.
+    pub(crate) fn terminal_attach(
+        &self,
+        id: &ExecutionIdentity,
+    ) -> Result<Option<crate::protocol::TerminalAttach>, ErrorCode> {
+        let record: Option<String> = self.db.query_row(
+            "SELECT t.record FROM execution_terminals t JOIN executions e USING(session_id,generation)
+             WHERE t.session_id=?1 AND t.generation=?2 AND e.identity=?3",
+            params![id.session_id, integer(id.generation)?, serde_json::to_string(id).map_err(storage)?],
+            |row| row.get(0),
+        ).optional().map_err(journal::metadata_error)?;
+        record
+            .map(|value| serde_json::from_str(&value).map_err(storage))
+            .transpose()
+    }
+
     pub(crate) fn record_terminal(
         &mut self,
         id: &ExecutionIdentity,
