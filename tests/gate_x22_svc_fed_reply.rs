@@ -804,6 +804,11 @@ async fn service_only_federation_refuses_label_and_leaf_fallbacks() {
     let ordinary_leaf =
         send_via_agent_sock(&sender.agent_sock, "guard@leaf", "mailbox control").await;
     assert_eq!(ordinary_leaf["outcome"], "queued", "{ordinary_leaf}");
+    // Simulate an older leaf that polls without `strict_service=1`.
+    sender
+        .fed_state
+        .list_queries
+        .record_leaf_strict_service("leaf", false);
     let refused_leaf = send_frame_via_agent_sock(
         &sender.agent_sock,
         "send_service",

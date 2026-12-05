@@ -1328,7 +1328,7 @@ pub(crate) async fn deliver_until(
         message_id,
         body,
         origin,
-        (None, expires_at),
+        (None, expires_at, true),
     )
     .await
 }
@@ -1344,6 +1344,30 @@ pub async fn deliver_with_in_reply_to(
     origin: Origin,
     in_reply_to: Option<&str>,
 ) -> Result<(String, String, &'static str), AppError> {
+    deliver_with_in_reply_to_until(
+        local,
+        target,
+        from_name,
+        message_id,
+        body,
+        origin,
+        in_reply_to,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn deliver_with_in_reply_to_until(
+    local: &Local<'_>,
+    target: &ResolvedTarget,
+    from_name: &str,
+    message_id: &str,
+    body: &str,
+    origin: Origin,
+    in_reply_to: Option<&str>,
+    expires_at: Option<i64>,
+) -> Result<(String, String, &'static str), AppError> {
     deliver_impl(
         local,
         target,
@@ -1351,7 +1375,7 @@ pub async fn deliver_with_in_reply_to(
         message_id,
         body,
         origin,
-        (in_reply_to, None),
+        (in_reply_to, expires_at, false),
     )
     .await
 }
@@ -1363,7 +1387,7 @@ async fn deliver_impl(
     message_id: &str,
     body: &str,
     origin: Origin,
-    (in_reply_to, expires_at): (Option<&str>, Option<i64>),
+    (in_reply_to, expires_at, check_expiry_ceiling): (Option<&str>, Option<i64>, bool),
 ) -> Result<(String, String, &'static str), AppError> {
     crate::fed::check_origin(&origin)?;
     crate::fed::validate_no_control_chars("from_name", from_name)?;
@@ -1755,7 +1779,11 @@ async fn deliver_impl(
             {
                 let cap = storage::svc_queue_cap_for_db(local.db);
                 let db = local.db.lock().map_err(db_err)?;
-                validate_service_expiry(expires_at)?;
+                if check_expiry_ceiling {
+                    validate_service_expiry(expires_at)?;
+                } else {
+                    validate_service_not_expired(expires_at)?;
+                }
                 if !storage::insert_svc_message_with_expiry(&db, &svc_msg, cap, expires_at)
                     .map_err(db_err)?
                 {
@@ -2706,6 +2734,17 @@ impl SendMode {
             Self::Service(expires_at) => expires_at,
         }
     }
+}
+
+pub(crate) fn validate_service_not_expired(expires_at: Option<i64>) -> Result<(), AppError> {
+    if let Some(deadline) = expires_at {
+        if deadline <= storage::now_epoch_secs() {
+            return Err(AppError::BadRequest(
+                "service delivery deadline has expired".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_service_expiry(expires_at: Option<i64>) -> Result<(), AppError> {
