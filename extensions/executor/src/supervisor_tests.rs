@@ -541,7 +541,17 @@ enum AcpScenario {
     AutoCancelledPermission,
     UnrecordedRefusal,
     Readiness,
+    ReadinessPrefix,
+    RegistrationRefused,
     ExplicitBase,
+}
+#[test]
+fn a_teammate_trusted_by_a_daemon_prefix_entry_becomes_ready() {
+    real_acp_fixture(AcpScenario::ReadinessPrefix);
+}
+#[test]
+fn a_refused_registration_is_named_in_status_and_never_falls_back_to_a_prefix() {
+    real_acp_fixture(AcpScenario::RegistrationRefused);
 }
 #[test]
 fn a_launched_teammate_withdraws_and_restores_readiness_across_bus_restart() {
@@ -699,11 +709,20 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
     );
     let auto_cancelled = matches!(scenario, AcpScenario::AutoCancelledPermission);
     let unrecorded_refusal = matches!(scenario, AcpScenario::UnrecordedRefusal);
-    let readiness = matches!(scenario, AcpScenario::Readiness);
+    let readiness = matches!(
+        scenario,
+        AcpScenario::Readiness | AcpScenario::ReadinessPrefix
+    );
+    let prefix_trust = matches!(scenario, AcpScenario::ReadinessPrefix);
+    let registration_refused = matches!(scenario, AcpScenario::RegistrationRefused);
     let explicit_base = matches!(scenario, AcpScenario::ExplicitBase);
     let stop_scenario = matches!(
         scenario,
-        AcpScenario::Stop | AcpScenario::Readiness | AcpScenario::ExplicitBase
+        AcpScenario::Stop
+            | AcpScenario::Readiness
+            | AcpScenario::ReadinessPrefix
+            | AcpScenario::RegistrationRefused
+            | AcpScenario::ExplicitBase
     );
     let close = match scenario {
         AcpScenario::GracefulClose(kind) => Some(kind),
@@ -973,7 +992,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
         }
     }
     let bus_dir = root.join("bus");
-    let live_bus = readiness || notified;
+    let live_bus = readiness || notified || registration_refused;
     if live_bus {
         fs::create_dir(&bus_dir).unwrap();
         fs::set_permissions(&bus_dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1359,8 +1378,20 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
         fs::create_dir(&sessions).unwrap();
         fs::set_permissions(&sessions, fs::Permissions::from_mode(0o700)).unwrap();
         let bus = configuration.bus.as_ref().unwrap();
-        let daemon = start_readiness_daemon(root, bus, &name);
-        (daemon, name)
+        let this = std::env::current_exe().unwrap();
+        let trust = if prefix_trust {
+            vec![("team_*".to_string(), this)]
+        } else if registration_refused {
+            // An exact entry naming another executable decides alone; the prefix is not consulted.
+            vec![
+                (name.clone(), PathBuf::from("/bin/sh")),
+                ("team_*".to_string(), this),
+            ]
+        } else {
+            vec![(name.clone(), this)]
+        };
+        let daemon = start_readiness_daemon(root, bus, &trust);
+        (daemon, name, trust)
     });
     // The notify address: a real service on the scratch bus, registered before any request parks.
     let watcher_runtime = tokio::runtime::Builder::new_current_thread()
@@ -1701,7 +1732,26 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
     let mut reached = [0];
     prompt.read_exact(&mut reached).unwrap();
     assert_eq!(reached, [b'P']);
-    if let Some((daemon, name)) = bus_daemon.as_mut().filter(|_| readiness) {
+    if let Some((_, name, _)) = bus_daemon.as_ref().filter(|_| registration_refused) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            let status = session_report(&service).0;
+            if status.registration.is_some() || std::time::Instant::now() >= deadline {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            status.registration,
+            Some(crate::protocol::RegistrationReport {
+                state: crate::protocol::RegistrationState::Refused,
+                code: "bad_request".into(),
+            }),
+            "a refused registration of {name} was not named in status: {status:?}"
+        );
+        assert!(!status.ready && status.address.is_none(), "{status:?}");
+    }
+    if let Some((daemon, name, trust)) = bus_daemon.as_mut().filter(|_| readiness) {
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let status = loop {
             let status = session_report(&service).0;
@@ -1713,6 +1763,10 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
         assert!(
             status.ready,
             "a running teammate never became ready: {status:?}"
+        );
+        assert_eq!(
+            status.registration, None,
+            "a ready teammate reports a refusal"
         );
         assert!(
             status
@@ -1741,7 +1795,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             std::thread::sleep(Duration::from_millis(20));
         }
 
-        *daemon = start_readiness_daemon(root, configuration.bus.as_ref().unwrap(), name);
+        *daemon = start_readiness_daemon(root, configuration.bus.as_ref().unwrap(), trust);
         let deadline = std::time::Instant::now() + Duration::from_secs(12);
         loop {
             let status = session_report(&service).0;
@@ -3505,7 +3559,7 @@ impl std::ops::DerefMut for FixtureDaemon {
 fn start_readiness_daemon(
     root: &Path,
     bus: &crate::content::BusConfig,
-    name: &str,
+    trust: &[(String, PathBuf)],
 ) -> FixtureDaemon {
     let sessions = root.join("bus-sessions");
     let bus_dir = bus.register_socket.parent().unwrap();
@@ -3524,11 +3578,9 @@ fn start_readiness_daemon(
             .arg(&bus.register_socket)
             .arg("--agent-sock")
             .arg(&bus.agent_socket)
-            .arg("--svc-exe")
-            .arg(format!(
-                "{name}={}",
-                std::env::current_exe().unwrap().display()
-            ))
+            .args(trust.iter().flat_map(|(key, exe)| {
+                ["--svc-exe".to_string(), format!("{key}={}", exe.display())]
+            }))
             .arg("--svc-exe")
             .arg(format!(
                 "approval_watcher={}",

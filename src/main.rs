@@ -1761,6 +1761,10 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
                 .unwrap_or(name.trim())
                 .to_string();
             let path = PathBuf::from(path.trim());
+            if let Err(error) = xmsg::svc::validate_svc_exe_key(&name) {
+                eprintln!("xmsg: invalid --svc-exe entry {error}");
+                std::process::exit(2);
+            }
             trusted_svc_exes.insert(name, path);
         }
     }

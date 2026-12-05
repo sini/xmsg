@@ -442,6 +442,9 @@ pub(crate) struct StatusReport {
     /// Accepted so a failed launch cannot make the node unreadable; not shown in the viewer row.
     #[serde(default)]
     pub startup_failure: Option<serde_json::Value>,
+    /// Accepted so a refused registration cannot make the node unreadable; not in the viewer row.
+    #[serde(default)]
+    pub registration: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1062,6 +1065,15 @@ mod tests {
         assert!(
             reply.is_ok_and(|reply| reply.list.unwrap().sessions.len() == 1),
             "a session's startup failure made the whole list unreadable"
+        );
+
+        let refused = include_str!(
+            "../../tests/vectors/executor-lifecycle/v1/list_reply_registration_refused.json"
+        );
+        let reply: Result<ControlReply, _> = serde_json::from_str(refused);
+        assert!(
+            reply.is_ok_and(|reply| reply.list.unwrap().sessions.len() == 1),
+            "a session's refused registration made the whole list unreadable"
         );
 
         let dir = tempfile::tempdir().unwrap();
