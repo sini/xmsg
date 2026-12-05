@@ -2447,6 +2447,100 @@ mod tests {
     }
 
     #[test]
+    fn alternating_command_inventory_dedupes_across_the_generation() {
+        let f = idle_fixture(1_048_576);
+        let mut session = runtime_session(&f.service, &f.configuration.paths.journal, f.driver);
+        let a = command_inventory(0);
+        let b = command_inventory(1);
+        for frame in [&a, &b] {
+            let Frame::Notification(n) = frame else {
+                unreachable!()
+            };
+            assert!(serde_json::to_vec(&n.params).unwrap().len() > 70_000);
+        }
+        session.observe(a.clone()).unwrap();
+        session.observe(a.clone()).unwrap();
+        assert_eq!(
+            inventory_rows(&f.service).0,
+            1,
+            "the first A is recorded once"
+        );
+        session.observe(b.clone()).unwrap();
+        let pair = inventory_rows(&f.service);
+        assert_eq!(pair.0, 2, "the first A and B are recorded");
+        assert!(pair.1 > 140_000, "both inventories were recorded: {pair:?}");
+        let (initial_cursor, initial_total_rows): (i64, i64) = {
+            let journal = f.service.journal.lock().unwrap();
+            let cursor = journal
+                .db
+                .query_row(
+                    "SELECT cursor FROM executions WHERE session_id='session-1' AND generation=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let rows = journal
+                .db
+                .query_row(
+                    "SELECT COUNT(*) FROM execution_events WHERE session_id='session-1' AND generation=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (cursor, rows)
+        };
+        for cycle in 1..20 {
+            for (step, frame) in [&a, &a, &b].into_iter().enumerate() {
+                if let Err(err) = session.observe(frame.clone()) {
+                    panic!(
+                        "alternating inventory cycle {cycle} step {step} ended the runtime: {err:?}"
+                    );
+                }
+                assert_eq!(
+                    inventory_rows(&f.service),
+                    pair,
+                    "alternating inventory cycle {cycle} step {step} stored or charged a repeat"
+                );
+            }
+        }
+        let (final_cursor, final_total_rows): (i64, i64) = {
+            let journal = f.service.journal.lock().unwrap();
+            let cursor = journal
+                .db
+                .query_row(
+                    "SELECT cursor FROM executions WHERE session_id='session-1' AND generation=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let rows = journal
+                .db
+                .query_row(
+                    "SELECT COUNT(*) FROM execution_events WHERE session_id='session-1' AND generation=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (cursor, rows)
+        };
+        assert_eq!(
+            final_cursor, initial_cursor,
+            "repeats advanced the generation cursor"
+        );
+        assert_eq!(
+            final_total_rows, initial_total_rows,
+            "repeats stored additional rows"
+        );
+        assert!(
+            session.backend.try_wait().unwrap().is_none(),
+            "runtime ended"
+        );
+        status_answers(&f.service);
+        let _ = session.backend.kill();
+        let _ = session.backend.wait();
+    }
+
+    #[test]
     fn an_oversize_command_inventory_is_omitted_and_the_last_valid_list_kept() {
         const INVENTORY_BOUND: i64 = 256 * 1024;
         let f = idle_fixture(1_048_576);

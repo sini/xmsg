@@ -8,15 +8,16 @@ use crate::{
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 const MAX_QUEUED: i64 = 32;
 
 /// Stored bytes of command-inventory updates (`available_commands_update`) per generation. The
 /// inventory is adapter state that agents re-announce while idle, so it is charged here instead of
-/// against `max_content_bytes`: an identical repeat is not stored, and a changed list that would
-/// cross this bound replaces the earlier lists, so only the latest is kept. A list larger than the
-/// bound on its own is not stored: the last valid list stays, and the omission is counted in
-/// `command_inventory_omissions`.
+/// against `max_content_bytes`: a repeat matching any inventory still stored for the generation is
+/// not stored, and a new list that would cross this bound replaces the earlier lists, so only the
+/// latest is kept. A list larger than the bound on its own is not stored: the last valid list
+/// stays, and the omission is counted in `command_inventory_omissions`.
 pub(crate) const MAX_COMMAND_INVENTORY_BYTES: i64 = 256 * 1024;
 const COMMAND_INVENTORY_ROW: &str = "COALESCE(json_extract(event,'$.native_event.event') IN('unknown_notification','native_child_observed') AND json_extract(event,'$.native_event.raw.update.sessionUpdate')='available_commands_update',0)";
 
@@ -29,6 +30,10 @@ fn command_inventory(event: &crate::acp::Event) -> bool {
     raw.pointer("/update/sessionUpdate")
         .and_then(serde_json::Value::as_str)
         == Some("available_commands_update")
+}
+
+fn command_inventory_hash(value: &serde_json::Value) -> Result<[u8; 32], ErrorCode> {
+    Ok(Sha256::digest(serde_json::to_vec(value).map_err(storage)?).into())
 }
 
 pub(crate) fn require_action_capability(
@@ -237,12 +242,21 @@ impl Journal {
         });
         let inventory = command_inventory(event);
         if inventory {
-            let last:Option<String>=tx.query_row(&format!("SELECT json_extract(event,'$.native_event') FROM execution_events WHERE session_id=?1 AND generation=?2 AND {COMMAND_INVENTORY_ROW} ORDER BY cursor DESC LIMIT 1"),params![native.identity.session_id,generation],|r|r.get(0)).optional().map_err(storage)?;
-            if let Some(last) = last {
-                if serde_json::from_str::<serde_json::Value>(&last).ok()
-                    == Some(serde_json::to_value(event).map_err(storage)?)
-                {
-                    return Ok(None);
+            let incoming = command_inventory_hash(&serde_json::to_value(event).map_err(storage)?)?;
+            let mut stored = tx
+                .prepare(&format!(
+                    "SELECT json_extract(event,'$.native_event') FROM execution_events WHERE session_id=?1 AND generation=?2 AND {COMMAND_INVENTORY_ROW}"
+                ))
+                .map_err(storage)?;
+            let mut rows = stored
+                .query(params![native.identity.session_id, generation])
+                .map_err(storage)?;
+            while let Some(row) = rows.next().map_err(storage)? {
+                let raw: String = row.get(0).map_err(storage)?;
+                if let Ok(existing) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if command_inventory_hash(&existing)? == incoming {
+                        return Ok(None);
+                    }
                 }
             }
         }

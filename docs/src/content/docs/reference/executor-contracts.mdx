@@ -366,12 +366,12 @@ with `resource_limit`. One kind is exempt: the adapter's command inventory
 re-announce the whole command and skill list, tens of kilobytes each time,
 while the session sits idle. The inventory is state, not content, so:
 
-- an announcement identical to the generation's last stored inventory is not
-  stored and not charged;
-- a changed inventory is stored and charged against a separate bound of 256 KiB
+- an announcement whose content matches any inventory row still stored for that
+  generation (compared by content hash) is not stored and not charged;
+- a distinct inventory is stored and charged against a separate bound of 256 KiB
   of inventory per generation. When a new list would cross that bound, the
-  earlier lists are removed and only the latest is kept. The bound never ends a
-  session.
+  earlier lists are removed and only the latest is kept; replay cursors may have
+  gaps after pruning removes earlier rows. The bound never ends a session.
 - an inventory larger than 256 KiB on its own is not stored: the last valid
   list stays, and the omission is counted per generation in the journal's
   `command_inventory_omissions` table (count, size of the last omitted list).
