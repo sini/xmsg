@@ -162,8 +162,15 @@ jobs:
           if-no-files-found: error
   runtime-source-completion:
     needs: runtime-source-faults
-    if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
-    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always()) }}
+    runs-on: >-
+      ${{ vars.LINUX_RUNNER == '' && github.repository != '' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'pull_request' &&
+            github.event.pull_request.head.repo.full_name != '' &&
+            github.event.pull_request.head.repo.full_name == github.repository) ||
+           github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
+          fromJSON('["self-hosted","Linux","X64","nix"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

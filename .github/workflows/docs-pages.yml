@@ -26,8 +26,15 @@ concurrency:
 
 jobs:
   build:
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
-    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
+    if: ${{ github.event_name != 'pull_request' || vars.PR_CI == 'on' }}
+    runs-on: >-
+      ${{ vars.LINUX_RUNNER == '' && github.repository != '' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'pull_request' &&
+            github.event.pull_request.head.repo.full_name != '' &&
+            github.event.pull_request.head.repo.full_name == github.repository) ||
+           github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
+          fromJSON('["self-hosted","Linux","X64","nix"]') || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: docs

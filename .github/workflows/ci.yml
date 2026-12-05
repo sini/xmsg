@@ -109,9 +109,16 @@ jobs:
           if-no-files-found: error
 
   pairing-mutants-completion:
-    if: ${{ always() && !inputs.client_build_probe && github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always() && !inputs.client_build_probe && github.event_name != 'schedule') }}
     needs: [pairing-mutants]
-    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
+    runs-on: &linux-runner >-
+      ${{ vars.LINUX_RUNNER == '' && github.repository != '' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'pull_request' &&
+            github.event.pull_request.head.repo.full_name != '' &&
+            github.event.pull_request.head.repo.full_name == github.repository) ||
+           github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
+          fromJSON('["self-hosted","Linux","X64","nix"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -201,9 +208,9 @@ jobs:
           overwrite: true
 
   tailnet-discovery-mutants-completion:
-    if: ${{ always() && !inputs.client_build_probe && github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always() && !inputs.client_build_probe && github.event_name != 'schedule') }}
     needs: [tailnet-discovery-mutants]
-    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
+    runs-on: *linux-runner
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -224,8 +231,8 @@ jobs:
             tailnet-mutants-results/tailnet-mutants-*/tailnet-mutants-completion.json
 
   msrv:
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
-    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
+    if: ${{ github.event_name != 'pull_request' || vars.PR_CI == 'on' }}
+    runs-on: *linux-runner
     timeout-minutes: 15
     env:
       CARGO_BUILD_JOBS: 4
@@ -245,8 +252,8 @@ jobs:
           '
 
   deps:
-    if: ${{ !inputs.client_build_probe && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
-    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
+    runs-on: *linux-runner
     defaults:
       run:
         shell: bash
@@ -325,9 +332,9 @@ jobs:
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   package:
-    if: ${{ !inputs.client_build_probe && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
     needs: [deps]
-    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
+    runs-on: *linux-runner
     timeout-minutes: 180
     defaults:
       run:
@@ -377,9 +384,9 @@ jobs:
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   shared-client:
-    if: ${{ !inputs.client_build_probe && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
     needs: [deps]
-    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
+    runs-on: *linux-runner
     timeout-minutes: 180
     defaults:
       run:
@@ -430,9 +437,9 @@ jobs:
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   tests:
-    if: ${{ !inputs.client_build_probe && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
     needs: [deps]
-    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
+    runs-on: *linux-runner
     timeout-minutes: 90
     defaults:
       run:
@@ -483,9 +490,9 @@ jobs:
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   shared-client-compat:
-    if: ${{ !inputs.client_build_probe && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
     needs: [deps]
-    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
+    runs-on: *linux-runner
     timeout-minutes: 180
     strategy:
       fail-fast: false
@@ -541,9 +548,9 @@ jobs:
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   shared-client-compat-completion:
-    if: ${{ always() && !inputs.client_build_probe && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always() && !inputs.client_build_probe) }}
     needs: [shared-client-compat]
-    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
+    runs-on: *linux-runner
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -564,8 +571,8 @@ jobs:
             compat-results/shared-client-compat-1/completion.json
 
   fmt:
-    if: ${{ !inputs.client_build_probe && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
-    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
+    runs-on: *linux-runner
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -621,11 +628,7 @@ jobs:
           PY
 
   e2e-mutants:
-    if: >-
-      ${{ !cancelled() && !inputs.client_build_probe && github.event_name != 'schedule' &&
-          (needs.deps.result == 'success' ||
-           (needs.deps.result == 'skipped' && github.event_name == 'pull_request' &&
-            github.event.pull_request.head.repo.full_name != github.repository)) }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
     needs: [deps]
     runs-on: ubuntu-latest
     timeout-minutes: 30
