@@ -255,6 +255,7 @@ impl Hub {
 
     pub(super) fn scope_available(&self, projection: &Projection<'_>) -> bool {
         match projection.scope {
+            Scope::LiveView { .. } => false,
             Scope::Fleet | Scope::Attention => !projection.grants.is_empty(),
             Scope::Node { node } => self.nodes.get(node).is_some_and(|view| {
                 view.status != Status::RemovedRetained

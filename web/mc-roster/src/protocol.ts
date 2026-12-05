@@ -271,6 +271,7 @@ const STREAM_GAP_REASON = new Set([
   "scope_changed",
   "slow_consumer",
   "coalesced",
+  "generation_changed",
 ]);
 const ATTENTION_KIND = new Set([
   "blocked_input",
@@ -298,7 +299,9 @@ const ERROR_CODE = new Set([
   "unavailable",
   "internal",
 ]);
-const CAPABILITIES = new Set(["observe", "activity", "executor", "commands"]);
+const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "live_view"]);
+const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
+const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 
 function asObject(v: unknown, ctx: string, allowed: Set<string>): Record<string, unknown> {
   if (typeof v !== "object" || v === null || Array.isArray(v)) {
@@ -473,6 +476,11 @@ export interface ExecutorView {
   templates: ExecutorTemplateRow[];
 }
 
+export interface LiveRow {
+  cursor: number;
+  kind: "message" | "user" | "tool" | "permission" | "turn" | "status" | "unsupported";
+  text: string;
+}
 export type ServerMessage =
   | {
       v: 1;
@@ -511,6 +519,15 @@ export type ServerMessage =
   | { v: 1; type: "event"; sub: string; seq: number; cursor: string; replayed?: boolean; at: number; delta: Record<string, unknown> }
   | { v: 1; type: "gap"; sub: string; reason: string; unknown_loss: boolean; reset: boolean }
   | { v: 1; type: "tick"; server_at: number }
+  | {
+      v: 1;
+      type: "live_rows";
+      sub: string;
+      generation: number;
+      cursor: number;
+      available: string;
+      rows: LiveRow[];
+    }
   | { v: 1; type: "error"; re?: number; code: string; fatal: boolean };
 
 const SESSION_CTX_KEYS = new Set(["repo", "branch", "worktree", "task", "pr", "updated_at", "generation", "stale"]);
@@ -993,6 +1010,30 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         reason: asEnum(o.reason, STREAM_GAP_REASON, "gap.reason"),
         unknown_loss: asBool(o.unknown_loss, "gap.unknown_loss"),
         reset: asBool(o.reset, "gap.reset"),
+      };
+    }
+    case "live_rows": {
+      asObject(o, "live_rows", new Set(["v", "type", "sub", "generation", "cursor", "available", "rows"]));
+      const sub = asString(o.sub, "live_rows.sub");
+      if (!SUB_RE.test(sub)) throw new DecodeError("live_rows.sub grammar");
+      const available = asString(o.available, "live_rows.available");
+      if (!LIVE_AVAILABLE_RE.test(available)) throw new DecodeError("live_rows.available grammar");
+      const rows = asArray(o.rows, "live_rows.rows").map((r) => {
+        const row = asObject(r, "live_rows.rows[]", new Set(["cursor", "kind", "text"]));
+        return {
+          cursor: asInt(row.cursor, "live_rows.rows[].cursor", 1),
+          kind: asEnum<LiveRow["kind"]>(row.kind, LIVE_KINDS, "live_rows.rows[].kind"),
+          text: asString(row.text, "live_rows.rows[].text"),
+        };
+      });
+      return {
+        v: 1,
+        type: "live_rows",
+        sub,
+        generation: asInt(o.generation, "live_rows.generation", 1),
+        cursor: asInt(o.cursor, "live_rows.cursor", 0),
+        available,
+        rows,
       };
     }
     case "tick": {

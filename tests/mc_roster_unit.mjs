@@ -742,3 +742,38 @@ test("export vocabulary: a collector-shaped snapshot with every export enum valu
     );
   }
 });
+
+test("NV-2/NV-6 live_rows decodes strictly and a reset gap ends the live view", () => {
+  const rows = [
+    { cursor: 1, kind: "message", text: "hi" },
+    { cursor: 2, kind: "unsupported", text: "unsupported update (plan)" },
+  ];
+  const ok = decodeServerMessage(
+    JSON.stringify({ v: 1, type: "live_rows", sub: "live", generation: 1, cursor: 2, available: "ok", rows }),
+  );
+  assert.deepEqual(ok.rows, rows);
+  for (const bad of [
+    { v: 1, type: "live_rows", sub: "live", generation: 1, cursor: 1, available: "ok", rows: [{ cursor: 1, kind: "html", text: "x" }] },
+    { v: 1, type: "live_rows", sub: "live", generation: 1, cursor: 1, available: "ok", rows: [{ cursor: 1, kind: "message", text: "x", raw: {} }] },
+    { v: 1, type: "live_rows", sub: "live", generation: 1, cursor: 1, available: "<b>", rows: [] },
+    { v: 1, type: "live_rows", sub: "live", generation: 0, cursor: 1, available: "ok", rows: [] },
+  ]) {
+    assert.throws(() => decodeServerMessage(JSON.stringify(bad)), DecodeError);
+  }
+  const store = new RosterStore();
+  store.live = { sub: "live", node: "n", sessionId: "s", generation: 1, subscribeId: 5, rows: [], available: null, ended: null };
+  store.applyMessage(ok, 0, 0);
+  store.applyMessage(ok, 0, 0);
+  assert.deepEqual(store.live.rows.map((r) => r.cursor), [1, 2], "a repeated page must not duplicate rows");
+  const gap = decodeServerMessage(
+    JSON.stringify({ v: 1, type: "gap", sub: "live", reason: "generation_changed", unknown_loss: false, reset: true }),
+  );
+  store.applyMessage(gap, 0, 0);
+  assert.equal(store.live.ended, "generation_changed");
+  store.applyMessage(
+    decodeServerMessage(JSON.stringify({ v: 1, type: "live_rows", sub: "live", generation: 2, cursor: 3, available: "ok", rows: [{ cursor: 3, kind: "message", text: "new generation" }] })),
+    0,
+    0,
+  );
+  assert.equal(store.live.rows.length, 2, "rows after the fence must not render");
+});

@@ -71,6 +71,10 @@ impl Fixture {
         Self::with_issuer(false, true, Some(issuer), None).await
     }
 
+    pub(crate) fn files_path(&self) -> &std::path::Path {
+        self.files.path()
+    }
+
     pub(crate) fn command_read_hub(&self) -> &Arc<crate::mission_control::upstream::ReadHub> {
         self.state.read_hub.as_ref().unwrap()
     }

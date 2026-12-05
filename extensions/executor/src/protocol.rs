@@ -213,6 +213,16 @@ pub struct ReadArgs {
     pub max_events: u16,
     pub max_text_bytes: u32,
 }
+/// A read-only page of one generation's journaled ACP events, rendered as live rows.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EventsArgs {
+    pub after: u64,
+    pub max_events: u16,
+    pub max_text_bytes: u32,
+}
+pub const MAX_EVENTS_PAGE: u16 = 32;
+pub const MAX_EVENTS_TEXT_BYTES: u32 = 64 * 1024;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
@@ -260,6 +270,7 @@ pub enum Verb {
     Result,
     Approve,
     List,
+    Events,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -275,6 +286,7 @@ pub enum Action {
     Result(ReadArgs),
     Approve(ApproveArgs),
     List(ListArgs),
+    Events(EventsArgs),
 }
 
 impl Action {
@@ -291,6 +303,7 @@ impl Action {
             Self::Result(_) => Verb::Result,
             Self::Approve(_) => Verb::Approve,
             Self::List(_) => Verb::List,
+            Self::Events(_) => Verb::Events,
         }
     }
     fn args(&self) -> Result<Box<serde_json::value::RawValue>, serde_json::Error> {
@@ -304,6 +317,7 @@ impl Action {
             Self::Status(a) | Self::Result(a) => serde_json::value::to_raw_value(a),
             Self::Approve(a) => serde_json::value::to_raw_value(a),
             Self::List(a) => serde_json::value::to_raw_value(a),
+            Self::Events(a) => serde_json::value::to_raw_value(a),
         }
     }
 }
@@ -480,6 +494,16 @@ impl ControlRequest {
                     return Err(ContractError::Invalid("max_sessions"));
                 }
             }
+            Action::Events(a) => {
+                if !matches!(self.target, Some(Target::Execution { .. })) {
+                    return Err(ContractError::Target);
+                }
+                if !(1..=MAX_EVENTS_PAGE).contains(&a.max_events)
+                    || !(1..=MAX_EVENTS_TEXT_BYTES).contains(&a.max_text_bytes)
+                {
+                    return Err(ContractError::Invalid("read_limit"));
+                }
+            }
         }
         if let Action::Approve(a) = &self.action {
             token(&a.approval_id, "approval_id")?;
@@ -544,6 +568,9 @@ impl<'de> Deserialize<'de> for ControlRequest {
             }
             Verb::List => {
                 Action::List(serde_json::from_str(r.args.get()).map_err(D::Error::custom)?)
+            }
+            Verb::Events => {
+                Action::Events(serde_json::from_str(r.args.get()).map_err(D::Error::custom)?)
             }
         };
         let request = Self {
@@ -845,7 +872,6 @@ pub struct ReconnectReport {
     pub observed_at: i64,
     pub source: ObservationSource,
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ListReport {
@@ -876,4 +902,35 @@ pub struct TemplateSummary {
     pub repo_identity: String,
     pub base_revision: String,
     pub profile_mode: crate::capability::TrustProfile,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveKind {
+    Message,
+    User,
+    Tool,
+    Permission,
+    Turn,
+    Status,
+    Unsupported,
+}
+
+/// One user-visible row of a live view. `text` is a bounded summary, never a raw payload.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LiveRow {
+    pub cursor: u64,
+    pub kind: LiveKind,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EventsPage {
+    pub session_id: String,
+    pub generation: u64,
+    pub rows: Vec<LiveRow>,
+    pub next_after: u64,
+    pub more: bool,
 }
