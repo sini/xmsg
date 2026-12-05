@@ -649,7 +649,7 @@ async fn exercise_end_to_end_leaf_svc(unavailable: bool) {
 
     // Verify Claude session on hub receives pushed reply
     let mut got_reply = false;
-    for _ in 0..50 {
+    for _ in 0..200 {
         let lines = claude_rx.lock().unwrap().clone();
         if let Some(line) = lines.iter().find(|l| l.contains("Task completed by guard")) {
             assert!(line.contains(&format!("reply to message_id={msg_id}")));
@@ -1784,7 +1784,8 @@ async fn test_oracle_11_leaf_svc_send_and_reply() {
         register_socket: leaf.reg_sock.clone(),
         agent_socket: leaf.agent_sock.clone(),
         max_frame_bytes: 65536,
-        operation_timeout: Duration::from_secs(5),
+        // Exceeds FED_SEND_CONNECT_TIMEOUT * 2 + FED_SEND_REQUEST_TIMEOUT (15s) plus load headroom.
+        operation_timeout: Duration::from_secs(30),
         service: service.to_string(),
         expected_node: Some("leaf".to_string()),
         daemon_uid: current_uid(),
@@ -1928,7 +1929,7 @@ async fn test_oracle_11_leaf_svc_send_and_reply() {
     assert_eq!(reply2.pushed_message_id, reply1.pushed_message_id);
 
     let mut got_reply = false;
-    for _ in 0..50 {
+    for _ in 0..200 {
         let lines = claude_rx.lock().unwrap().clone();
         if let Some(line) = lines.iter().find(|l| l.contains("Answer from leaf guard")) {
             assert!(line.contains(&format!("reply to message_id={inbound_id}")));
