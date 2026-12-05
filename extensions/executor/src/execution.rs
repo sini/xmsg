@@ -62,6 +62,7 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
       CREATE TABLE IF NOT EXISTS execution_closes(session_id TEXT NOT NULL,generation INTEGER NOT NULL,exit_code INTEGER,fallback INTEGER NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS execution_content(session_id TEXT NOT NULL,generation INTEGER NOT NULL,message_id TEXT NOT NULL,record TEXT NOT NULL,bytes INTEGER NOT NULL,PRIMARY KEY(session_id,generation,message_id));
       CREATE TABLE IF NOT EXISTS execution_events(session_id TEXT NOT NULL,generation INTEGER NOT NULL,cursor INTEGER NOT NULL,event TEXT NOT NULL,PRIMARY KEY(session_id,generation,cursor));
+      CREATE TABLE IF NOT EXISTS observe_drops(session_id TEXT NOT NULL,generation INTEGER NOT NULL,count INTEGER NOT NULL,last_at INTEGER NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS pre_launch_failures(admission_id INTEGER PRIMARY KEY,code TEXT NOT NULL,observed_at INTEGER NOT NULL,detail TEXT);
       CREATE TABLE IF NOT EXISTS startup_failures(session_id TEXT NOT NULL,generation INTEGER NOT NULL,failure TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS bus_registration_failures(session_id TEXT NOT NULL,generation INTEGER NOT NULL,report TEXT NOT NULL,PRIMARY KEY(session_id,generation));

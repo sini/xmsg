@@ -464,6 +464,12 @@ fn qualified_reconnect_attaches_same_live_owned_lease_without_native_session_or_
 fn admitted_stop_is_executed_by_the_serve_pass_and_reports_stopped() {
     real_acp_fixture(AcpScenario::Stop);
 }
+/// An idle notification arriving while another writer holds the journal is dropped and counted,
+/// and the session keeps serving; it is never a reason to end the runtime.
+#[test]
+fn a_busy_journal_drops_an_idle_notification_without_ending_the_session() {
+    real_acp_fixture(AcpScenario::IdleNotifyBusy);
+}
 #[test]
 fn serve_reaps_a_supervisor_it_launched_that_ended_on_its_own() {
     real_acp_fixture(AcpScenario::SelfEnded);
@@ -519,6 +525,7 @@ fn one_startup_deadline_covers_every_bootstrap_reply() {
     real_acp_fixture(AcpScenario::StartupTotal);
 }
 enum AcpScenario {
+    IdleNotifyBusy,
     Stop,
     GracefulClose(CloseFixture),
     SelfEnded,
@@ -734,6 +741,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
     let stderr_flood = matches!(scenario, AcpScenario::StderrFlood);
     // A slow start then runs like a teammate that ends on its own, which reaps it.
     let self_ended = matches!(scenario, AcpScenario::SelfEnded) || slow_startup;
+    let idle_busy = matches!(scenario, AcpScenario::IdleNotifyBusy);
     let mut launched = Vec::new();
     use crate::runtime_config::{
         PinnedExecutable, ProgramConfig, RuntimeConfig, ServicePaths, WorkspaceConfig,
@@ -909,6 +917,12 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             .worker_slots = 1;
         configuration.programs[0].arguments.extend([
             "journal-contention".into(),
+            buffer_path.to_string_lossy().into_owned(),
+        ]);
+    }
+    if idle_busy {
+        configuration.programs[0].arguments.extend([
+            "idlenotify".into(),
             buffer_path.to_string_lossy().into_owned(),
         ]);
     }
@@ -2401,6 +2415,54 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
     });
     if short_writer || !writer_probe {
         prompt.write_all(b"R").unwrap();
+    }
+    if idle_busy {
+        use rusqlite::OptionalExtension;
+        let mut idle = accept_fixture(&buffer_barrier, "idle turn end").unwrap();
+        let mut notice = [0];
+        idle.read_exact(&mut notice).unwrap();
+        assert_eq!(notice, [b'I']);
+        // A second writer holds the journal's write lock (readers still proceed) for longer
+        // than the runtime's busy window while the adapter emits an idle notification.
+        let writer = rusqlite::Connection::open(&configuration.paths.journal).unwrap();
+        writer.busy_timeout(Duration::from_secs(10)).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        idle.write_all(b"G").unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        writer.execute_batch("ROLLBACK").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let dropped = loop {
+            let dropped: Option<i64> = service
+                .journal
+                .lock()
+                .unwrap()
+                .db
+                .query_row(
+                    "SELECT count FROM observe_drops WHERE session_id=?1 AND generation=?2",
+                    rusqlite::params![started.identity.session_id, 1],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            if dropped.is_some() || std::time::Instant::now() >= deadline {
+                break dropped;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let result = fs::read_to_string(trace.with_extension("runtime-result")).ok();
+        assert_eq!(
+            (
+                dropped,
+                acp_lease_state(&runtime.root, &started.identity),
+                result.clone()
+            ),
+            (Some(1), "held:WouldBlock".to_owned(), None),
+            "a busy journal ended the session over an idle notification (runtime result {result:?})"
+        );
+        let leader = i32::try_from(started.diagnostic_pid.unwrap()).unwrap();
+        unsafe { libc::kill(-leader, libc::SIGKILL) };
+        unsafe { libc::waitpid(leader, std::ptr::null_mut(), 0) };
+        return;
     }
     if unsupported {
         let mut denied =

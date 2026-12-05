@@ -172,7 +172,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(journal::metadata_error)?;
         if binding(&tx, &native.identity.session_id, native.identity.generation)? != *native {
             return Err(ErrorCode::PendingMismatch);
         }
@@ -299,7 +299,7 @@ impl Journal {
             }
             _ => {}
         }
-        tx.commit().map_err(storage)?;
+        tx.commit().map_err(journal::metadata_error)?;
         Ok(None)
     }
     pub(crate) fn native_transport_unknown(
