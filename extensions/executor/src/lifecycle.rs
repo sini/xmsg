@@ -14,10 +14,12 @@ const MAX_QUEUED: i64 = 32;
 
 /// Stored bytes of command-inventory updates (`available_commands_update`) per generation. The
 /// inventory is adapter state that agents re-announce while idle, so it is charged here instead of
-/// against `max_content_bytes`: a repeat matching any inventory still stored for the generation is
-/// not stored, and a new list that would cross this bound replaces the earlier lists, so only the
-/// latest is kept. A list larger than the bound on its own is not stored: the last valid list
-/// stays, and the omission is counted in `command_inventory_omissions`.
+/// against `max_content_bytes`: an announcement matching the last stored inventory is skipped, one
+/// matching an earlier stored inventory for the generation replaces that older row at the latest
+/// cursor without growing stored bytes, and a new list that would cross this bound replaces the
+/// earlier lists so only the latest is kept. A list larger than the bound on its own is not
+/// stored: the last valid list stays, and the omission is counted in
+/// `command_inventory_omissions`.
 pub(crate) const MAX_COMMAND_INVENTORY_BYTES: i64 = 256 * 1024;
 const COMMAND_INVENTORY_ROW: &str = "COALESCE(json_extract(event,'$.native_event.event') IN('unknown_notification','native_child_observed') AND json_extract(event,'$.native_event.raw.update.sessionUpdate')='available_commands_update',0)";
 
@@ -241,23 +243,31 @@ impl Journal {
             .is_ok()
         });
         let inventory = command_inventory(event);
+        let mut replace_inventory_cursor: Option<i64> = None;
         if inventory {
             let incoming = command_inventory_hash(&serde_json::to_value(event).map_err(storage)?)?;
             let mut stored = tx
                 .prepare(&format!(
-                    "SELECT json_extract(event,'$.native_event') FROM execution_events WHERE session_id=?1 AND generation=?2 AND {COMMAND_INVENTORY_ROW}"
+                    "SELECT cursor,json_extract(event,'$.native_event') FROM execution_events WHERE session_id=?1 AND generation=?2 AND {COMMAND_INVENTORY_ROW} ORDER BY cursor DESC"
                 ))
                 .map_err(storage)?;
             let mut rows = stored
                 .query(params![native.identity.session_id, generation])
                 .map_err(storage)?;
+            let mut is_latest = true;
             while let Some(row) = rows.next().map_err(storage)? {
-                let raw: String = row.get(0).map_err(storage)?;
+                let row_cursor: i64 = row.get(0).map_err(storage)?;
+                let raw: String = row.get(1).map_err(storage)?;
                 if let Ok(existing) = serde_json::from_str::<serde_json::Value>(&raw) {
                     if command_inventory_hash(&existing)? == incoming {
-                        return Ok(None);
+                        if is_latest {
+                            return Ok(None);
+                        }
+                        replace_inventory_cursor = Some(row_cursor);
+                        break;
                     }
                 }
+                is_latest = false;
             }
         }
         let at = clock()?;
@@ -268,6 +278,13 @@ impl Journal {
             tx.execute("INSERT INTO command_inventory_omissions VALUES(?1,?2,1,?3,?4) ON CONFLICT(session_id,generation) DO UPDATE SET count=count+1,bytes=excluded.bytes,last_at=excluded.last_at",params![native.identity.session_id,generation,size,at]).map_err(storage)?;
             tx.commit().map_err(journal::metadata_error)?;
             return Ok(None);
+        }
+        if let Some(old_cursor) = replace_inventory_cursor {
+            tx.execute(
+                "DELETE FROM execution_events WHERE session_id=?1 AND generation=?2 AND cursor=?3",
+                params![native.identity.session_id, generation, old_cursor],
+            )
+            .map_err(storage)?;
         }
         let bytes:i64=tx.query_row(&format!("SELECT COALESCE(SUM(length(CAST(event AS BLOB))),0) FROM execution_events WHERE session_id=?1 AND generation=?2 AND {COMMAND_INVENTORY_ROW}=?3"),params![native.identity.session_id,generation,inventory],|r|r.get(0)).map_err(storage)?;
         let limit = if inventory {

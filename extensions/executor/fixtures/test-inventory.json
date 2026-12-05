@@ -391,6 +391,7 @@
   "runtime_process::tests::content_limit_ends_generation",
   "runtime_process::tests::content_overflow_is_terminal",
   "runtime_process::tests::repeated_identical_command_inventory_keeps_an_idle_session_up",
+  "runtime_process::tests::returning_to_an_earlier_command_inventory_updates_latest_without_growth",
   "runtime_process::tests::startup_waits_for_an_exclusive_journal_writer",
   "safe_approval_only_is_the_default_not_an_ambient_overseer",
   "status_freshness_background_and_normalized_result_are_explicit",

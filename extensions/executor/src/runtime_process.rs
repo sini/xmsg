@@ -2458,8 +2458,40 @@ mod tests {
             };
             assert!(serde_json::to_vec(&n.params).unwrap().len() > 70_000);
         }
+        let latest_name = || -> String {
+            f.service
+                .journal
+                .lock()
+                .unwrap()
+                .db
+                .query_row(
+                    &format!("SELECT json_extract(event,'$.native_event.raw.update.availableCommands[0].name') {INVENTORY_ROWS} ORDER BY cursor DESC LIMIT 1"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let current_cursor = || -> i64 {
+            f.service
+                .journal
+                .lock()
+                .unwrap()
+                .db
+                .query_row(
+                    "SELECT cursor FROM executions WHERE session_id='session-1' AND generation=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
         session.observe(a.clone()).unwrap();
+        let after_first_a = current_cursor();
         session.observe(a.clone()).unwrap();
+        assert_eq!(
+            current_cursor(),
+            after_first_a,
+            "consecutive identical A should be skipped without advancing cursor"
+        );
         assert_eq!(
             inventory_rows(&f.service).0,
             1,
@@ -2469,28 +2501,26 @@ mod tests {
         let pair = inventory_rows(&f.service);
         assert_eq!(pair.0, 2, "the first A and B are recorded");
         assert!(pair.1 > 140_000, "both inventories were recorded: {pair:?}");
-        let (initial_cursor, initial_total_rows): (i64, i64) = {
-            let journal = f.service.journal.lock().unwrap();
-            let cursor = journal
-                .db
-                .query_row(
-                    "SELECT cursor FROM executions WHERE session_id='session-1' AND generation=1",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            let rows = journal
-                .db
-                .query_row(
-                    "SELECT COUNT(*) FROM execution_events WHERE session_id='session-1' AND generation=1",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            (cursor, rows)
-        };
+        assert_eq!(latest_name(), "skill-1-0");
+        let initial_total_rows: i64 = f
+            .service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM execution_events WHERE session_id='session-1' AND generation=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         for cycle in 1..20 {
-            for (step, frame) in [&a, &a, &b].into_iter().enumerate() {
+            for (step, (frame, expected_latest)) in
+                [(&a, "skill-0-0"), (&a, "skill-0-0"), (&b, "skill-1-0")]
+                    .into_iter()
+                    .enumerate()
+            {
+                let before_cursor = current_cursor();
                 if let Err(err) = session.observe(frame.clone()) {
                     panic!(
                         "alternating inventory cycle {cycle} step {step} ended the runtime: {err:?}"
@@ -2499,43 +2529,79 @@ mod tests {
                 assert_eq!(
                     inventory_rows(&f.service),
                     pair,
-                    "alternating inventory cycle {cycle} step {step} stored or charged a repeat"
+                    "alternating inventory cycle {cycle} step {step} grew stored inventory"
                 );
+                assert_eq!(
+                    latest_name(),
+                    expected_latest,
+                    "alternating inventory cycle {cycle} step {step} left stale latest inventory"
+                );
+                if step == 1 {
+                    assert_eq!(
+                        current_cursor(),
+                        before_cursor,
+                        "consecutive repeat A at cycle {cycle} advanced cursor"
+                    );
+                }
             }
         }
-        let (final_cursor, final_total_rows): (i64, i64) = {
-            let journal = f.service.journal.lock().unwrap();
-            let cursor = journal
-                .db
-                .query_row(
-                    "SELECT cursor FROM executions WHERE session_id='session-1' AND generation=1",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            let rows = journal
-                .db
-                .query_row(
-                    "SELECT COUNT(*) FROM execution_events WHERE session_id='session-1' AND generation=1",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            (cursor, rows)
-        };
-        assert_eq!(
-            final_cursor, initial_cursor,
-            "repeats advanced the generation cursor"
-        );
+        let final_total_rows: i64 = f
+            .service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM execution_events WHERE session_id='session-1' AND generation=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_eq!(
             final_total_rows, initial_total_rows,
-            "repeats stored additional rows"
+            "repeats grew total stored event rows"
         );
         assert!(
             session.backend.try_wait().unwrap().is_none(),
             "runtime ended"
         );
         status_answers(&f.service);
+        let _ = session.backend.kill();
+        let _ = session.backend.wait();
+    }
+
+    #[test]
+    fn returning_to_an_earlier_command_inventory_updates_latest_without_growth() {
+        let f = idle_fixture(1_048_576);
+        let mut session = runtime_session(&f.service, &f.configuration.paths.journal, f.driver);
+        let a = command_inventory(0);
+        let b = command_inventory(1);
+        session.observe(a.clone()).unwrap();
+        session.observe(b.clone()).unwrap();
+        let pair = inventory_rows(&f.service);
+        assert_eq!(pair.0, 2, "A and B should both be stored");
+        session.observe(a).unwrap();
+        assert_eq!(
+            inventory_rows(&f.service),
+            pair,
+            "returning to A should keep 2 rows and unchanged bytes"
+        );
+        let latest: String = f
+            .service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                &format!("SELECT json_extract(event,'$.native_event.raw.update.availableCommands[0].name') {INVENTORY_ROWS} ORDER BY cursor DESC LIMIT 1"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            latest, "skill-0-0",
+            "after A -> B -> A the newest inventory row by cursor must be A"
+        );
         let _ = session.backend.kill();
         let _ = session.backend.wait();
     }
