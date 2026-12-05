@@ -83,7 +83,7 @@ CASES = {
     }""",
                 """    pub(crate) fn recover_commands(self: &Arc<Self>) -> Result<(), Error> {
         #[cfg(test)]
-        if self.commands.available() {
+        if self.commands.enabled() {
             self.mutant_redrive_submitting();
         }
         let mut state = self.authority.locked().map_err(|_| Error::Unavailable)?;
