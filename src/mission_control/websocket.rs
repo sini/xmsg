@@ -199,11 +199,12 @@ async fn session(
     }
     let viewer = record.class == super::authority::Class::Viewer;
     let commands = issuer.commands.available_to(&record);
-    let observe_executor = issuer
-        .config
-        .executor
-        .as_ref()
-        .is_some_and(|exec| exec.observe);
+    let observe_executor = !viewer
+        && issuer
+            .config
+            .executor
+            .as_ref()
+            .is_some_and(|exec| exec.observe);
     let capabilities: Vec<_> = ["observe", "activity", "executor", "commands"]
         .into_iter()
         .filter(|name| *name != "executor" || observe_executor)
