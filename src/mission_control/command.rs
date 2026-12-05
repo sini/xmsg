@@ -2181,7 +2181,7 @@ pub(super) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut issuer, _) = super::super::tests::transport_fixture(&oidc, &dir).await;
         let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
-        let socket = dir.path().join("executor.sock");
+        let socket = dir.path().canonicalize().unwrap().join("executor.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
         Arc::get_mut(&mut issuer).unwrap().commands = Commands::configured(Some(ExecutorConfig {
@@ -2249,7 +2249,7 @@ pub(super) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut issuer, _) = super::super::tests::transport_fixture(&oidc, &dir).await;
         let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
-        let socket = dir.path().join("executor.sock");
+        let socket = dir.path().canonicalize().unwrap().join("executor.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
         Arc::get_mut(&mut issuer).unwrap().commands = Commands::configured(Some(ExecutorConfig {
@@ -2315,7 +2315,7 @@ pub(super) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut issuer, _) = super::super::tests::transport_fixture(&oidc, &dir).await;
         let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
-        let socket = dir.path().join("executor.sock");
+        let socket = dir.path().canonicalize().unwrap().join("executor.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
         Arc::get_mut(&mut issuer).unwrap().commands = Commands::configured(Some(ExecutorConfig {
@@ -3277,8 +3277,9 @@ pub(super) mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let sock = dir.path().join("approval.sock");
-        let cred = dir.path().join("approval-proof");
+        let root = dir.path().canonicalize().unwrap();
+        let sock = root.join("approval.sock");
+        let cred = root.join("approval-proof");
         std::fs::write(&cred, b"synthetic-approval-proof\n").unwrap();
         std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
         let listener = UnixListener::bind(&sock).unwrap();

@@ -202,7 +202,7 @@ pub(crate) mod fake {
             use std::os::unix::fs::PermissionsExt;
             let dir = tempfile::tempdir().unwrap();
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-            let socket = dir.path().join("lifecycle.sock");
+            let socket = dir.path().canonicalize().unwrap().join("lifecycle.sock");
             let listener = UnixListener::bind(&socket).unwrap();
             std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
             let reads = Arc::new(AtomicUsize::new(0));

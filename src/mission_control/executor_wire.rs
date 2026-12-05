@@ -1898,7 +1898,7 @@ mod tests {
             std::os::unix::fs::PermissionsExt::from_mode(0o700),
         )
         .unwrap();
-        let sock_path = dir.path().join("lifecycle.sock");
+        let sock_path = dir.path().canonicalize().unwrap().join("lifecycle.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
         std::fs::set_permissions(
             &sock_path,
