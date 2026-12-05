@@ -230,6 +230,7 @@ async fn backlog_case(overflow: bool) {
         grants: &[Scope::Fleet],
         masked: &|_| false,
         activity: false,
+        viewer: false,
     };
     let (snapshot, _) = hub.frozen(&projection, false).unwrap().unwrap();
     test.authority

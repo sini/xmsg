@@ -1,6 +1,6 @@
 use hyper::{header, HeaderMap, StatusCode};
 
-use super::authority::{AuthorityError, Carrier, Record};
+use super::authority::{AuthorityError, Carrier, Class, Record};
 use super::request::Code;
 use super::{cookie, Issuer, SESSION_COOKIE};
 
@@ -37,7 +37,8 @@ impl From<AuthorityError> for Refusal {
     fn from(error: AuthorityError) -> Self {
         match error {
             AuthorityError::Invalid | AuthorityError::Denied => Self::UNAUTHENTICATED,
-            AuthorityError::Forbidden => Self::FORBIDDEN,
+            AuthorityError::Forbidden | AuthorityError::RoleConflict => Self::FORBIDDEN,
+            AuthorityError::ViewerPolicy(_) => Self::INVALID,
             AuthorityError::Busy | AuthorityError::Storage => Self::UNAVAILABLE,
         }
     }
@@ -48,8 +49,18 @@ pub(super) async fn authenticate(
     route: Route,
     headers: &HeaderMap,
 ) -> Result<Record, Refusal> {
+    if route == Route::Command
+        && !headers.contains_key(header::AUTHORIZATION)
+        && cookie(headers, SESSION_COOKIE)
+            .is_some_and(|handle| issuer.authority.viewer_cookie(handle))
+    {
+        return Err(Refusal::FORBIDDEN);
+    }
     let (carrier, handle) = credential(route, headers, &issuer.config.public_origin)?;
     let record = issuer.authority.admit(handle, carrier)?;
+    if record.class == Class::Viewer && route != Route::Upgrade {
+        return Err(Refusal::FORBIDDEN);
+    }
     if matches!(
         record.class,
         super::authority::Class::Browser | super::authority::Class::Native

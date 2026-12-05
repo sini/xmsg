@@ -7,7 +7,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use futures_util::{Sink, SinkExt, StreamExt};
+use futures_util::{FutureExt, Sink, SinkExt, StreamExt};
 use hyper::{header, Method, Request, StatusCode};
 use serde_json::{json, Value};
 use tokio_tungstenite::{
@@ -46,6 +46,7 @@ struct Subscription {
     scope: Scope,
     partition: Partition,
     seq: u64,
+    viewer_seq: u64,
     replay_through: Option<u64>,
     masked: HashSet<String>,
 }
@@ -196,7 +197,12 @@ async fn session(
         let _ = close(&mut socket, 4409, "version_mismatch").await;
         return;
     }
-    let commands = issuer.commands.available() && record.class != super::authority::Class::Machine;
+    let viewer = record.class == super::authority::Class::Viewer;
+    let commands = issuer.commands.available()
+        && !matches!(
+            record.class,
+            super::authority::Class::Machine | super::authority::Class::Viewer
+        );
     let capabilities: Vec<_> = ["observe", "activity", "commands"]
         .into_iter()
         .filter(|name| *name != "commands" || commands)
@@ -239,6 +245,9 @@ async fn session(
         .await
         .is_err()
     {
+        if viewer {
+            finish_pending(&mut socket, &writer).await;
+        }
         return;
     }
 
@@ -254,12 +263,12 @@ async fn session(
     let mut ping = tokio::time::interval_at(client_at + ping_period, ping_period);
     let mut pong_deadline = None;
     let mut subscriptions = BTreeMap::<String, Subscription>::new();
-    loop {
+    'session: loop {
         tokio::select! {
             biased;
             invalidated = writer.live.change() => {
                 if let Some(change) = invalidated { finish(&mut socket, change).await; }
-                break;
+                return;
             }
             _ = async { writer.commands.as_ref().unwrap().overloaded.notified().await }, if commands => {
                 let _ = close(&mut socket, 4408, "slow_consumer").await;
@@ -287,7 +296,7 @@ async fn session(
                         }
                         refused = 0;
                         client_tokens -= 1.0;
-                        match request::decode(text.as_bytes(),limits.max_json_depth,limits.max_string_bytes) {
+                        match request::decode_for_role(text.as_bytes(),limits.max_json_depth,limits.max_string_bytes,viewer) {
                             Ok(ClientMessage::Hello { id, .. }) => {
                                 let _ = send_error(&mut socket,Some(id),Code::BadMessage,true).await;
                                 let _ = close(&mut socket,4400,"bad_message").await;
@@ -361,7 +370,7 @@ async fn session(
             _ = changes.changed(), if !subscriptions.is_empty() => {
                 for (sub, state) in &mut subscriptions {
                     if drain(&mut socket,&writer,&issuer,&hub,&record,sub,state,observe_activity).await.is_err() {
-                        return;
+                        break 'session;
                     }
                 }
             }
@@ -384,6 +393,15 @@ async fn session(
                 if send_value(&mut socket,&writer,json!({"v":1,"type":"tick","server_at":stamp()})).await.is_err() { break; }
             }
         }
+    }
+    if viewer {
+        finish_pending(&mut socket, &writer).await;
+    }
+}
+
+async fn finish_pending(socket: &mut Socket, writer: &SessionWriter) {
+    if let Some(Some(change)) = writer.live.change().now_or_never() {
+        finish(socket, change).await;
     }
 }
 
@@ -465,7 +483,7 @@ async fn send(
             reader.issuer.commands.pause_data_send_for_test().await;
         }
         for _ in 0..reader.issuer.config.receipt_lane_max {
-            if futures_util::FutureExt::now_or_never(reader.overloaded.notified()).is_some() {
+            if reader.overloaded.notified().now_or_never().is_some() {
                 let _ = close(socket, 4408, "slow_consumer").await;
                 return Err(WriteFailure::Ended);
             }
@@ -615,17 +633,31 @@ async fn begin_subscription(
 ) -> Result<Option<Subscription>, ()> {
     let mask = issuer.authority.masked_nodes().map_err(|_| ())?;
     let projection = Projection {
+        viewer: record.class == super::authority::Class::Viewer,
         scope: &scope,
         grants: grants(record),
         masked: &|node| mask.contains(node),
         activity,
     };
     let Some((snapshot, epoch)) = hub.frozen(&projection, true)? else {
-        send_error(socket, Some(id), Code::NotFoundOrDenied, false)
-            .await
-            .map_err(|_| ())?;
+        if projection.viewer {
+            send_value(
+                socket,
+                writer,
+                json!({"v":1,"type":"error","re":id,"code":Code::NotFoundOrDenied,"fatal":false}),
+            )
+            .await?;
+        } else {
+            send_error(socket, Some(id), Code::NotFoundOrDenied, false)
+                .await
+                .map_err(|_| ())?;
+        }
         return Ok(None);
     };
+    issuer
+        .authority
+        .audit_viewer_subscription(record, &scope)
+        .map_err(|_| ())?;
     let partition = partition(&scope, record).map_err(|_| ())?;
     let resume = cursor
         .as_deref()
@@ -645,10 +677,12 @@ async fn begin_subscription(
         scope,
         partition,
         seq: snapshot.watermark,
+        viewer_seq: 0,
         replay_through: None,
         masked: mask.clone(),
     };
     let projection = Projection {
+        viewer: record.class == super::authority::Class::Viewer,
         scope: &subscription.scope,
         grants: grants(record),
         masked: &|node| mask.contains(node),
@@ -737,6 +771,7 @@ async fn drain(
     'batch: loop {
         let mask = issuer.authority.masked_nodes().map_err(|_| ())?;
         let projection = Projection {
+            viewer: record.class == super::authority::Class::Viewer,
             scope: &state.scope,
             grants: grants(record),
             masked: &|node| mask.contains(node),
@@ -795,7 +830,12 @@ async fn drain(
         }
         for event in batch.events {
             let cursor = hub.cursor(event.seq, &state.partition)?;
-            let mut message = json!({"v":1,"type":"event","sub":sub,"seq":event.seq,"cursor":cursor,"at":event.at,"delta":event.delta});
+            let seq = if projection.viewer {
+                state.viewer_seq + 1
+            } else {
+                event.seq
+            };
+            let mut message = json!({"v":1,"type":"event","sub":sub,"seq":seq,"cursor":cursor,"at":event.at,"delta":event.delta});
             if state.replay_through.is_some_and(|max| event.seq <= max) {
                 message["replayed"] = json!(true);
             }
@@ -813,7 +853,11 @@ async fn drain(
             )
             .await
             {
-                Ok(()) => {}
+                Ok(()) => {
+                    if projection.viewer {
+                        state.viewer_seq = seq;
+                    }
+                }
                 Err(WriteFailure::ScopeBeforeHandoff) => {
                     scope_fenced = true;
                     continue 'batch;
@@ -909,3 +953,6 @@ async fn parts(
 fn stamp() -> i64 {
     crate::storage::now_epoch_secs().saturating_mul(1000)
 }
+
+#[cfg(test)]
+mod viewer_tests;

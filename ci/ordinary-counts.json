@@ -1,7 +1,7 @@
 {
   "baseline": {
-    "linux": "Baseline 7bbff021273726ce2d3068b3b63a79364dec35bc plus 53 platform-independent Mission Control command tests and 24 platform-independent tailnet discovery tests and 18 platform-independent tailnet review tests and 12 standalone adapter tests and 11 standalone extension adapter tests and 3 doctor LaunchAgent tests and 9 harness usage parser tests and 7 transparent routing tests and 8 routed list tests and 2 collector snapshot retry tests and 13 bounded federated list tests and 1 web client export vocabulary test",
-    "darwin": "Baseline 7bbff021273726ce2d3068b3b63a79364dec35bc plus 53 platform-independent Mission Control command tests and 24 platform-independent tailnet discovery tests and 18 platform-independent tailnet review tests and 12 standalone adapter tests and 11 standalone extension adapter tests and 3 doctor LaunchAgent tests and 9 harness usage parser tests and 7 transparent routing tests and 8 routed list tests and 2 collector snapshot retry tests and 13 bounded federated list tests and 1 web client export vocabulary test"
+    "linux": "Baseline 7bbff021273726ce2d3068b3b63a79364dec35bc plus 53 platform-independent Mission Control command tests and 24 platform-independent tailnet discovery tests and 18 platform-independent tailnet review tests and 12 standalone adapter tests and 11 standalone extension adapter tests and 3 doctor LaunchAgent tests and 9 harness usage parser tests and 7 transparent routing tests and 8 routed list tests and 2 collector snapshot retry tests and 13 bounded federated list tests and 1 web client export vocabulary test and 15 platform-independent Mission Control viewer and Requests tests",
+    "darwin": "Baseline 7bbff021273726ce2d3068b3b63a79364dec35bc plus 53 platform-independent Mission Control command tests and 24 platform-independent tailnet discovery tests and 18 platform-independent tailnet review tests and 12 standalone adapter tests and 11 standalone extension adapter tests and 3 doctor LaunchAgent tests and 9 harness usage parser tests and 7 transparent routing tests and 8 routed list tests and 2 collector snapshot retry tests and 13 bounded federated list tests and 1 web client export vocabulary test and 15 platform-independent Mission Control viewer and Requests tests"
   },
   "integration_targets": [
     "tests/agent_sock.rs",
@@ -131,13 +131,13 @@
   ],
   "platforms": {
     "linux": {
-      "passed": 2069,
+      "passed": 2084,
       "failed": 0,
       "ignored": 13,
       "summaries": 127
     },
     "darwin": {
-      "passed": 2080,
+      "passed": 2095,
       "failed": 0,
       "ignored": 13,
       "summaries": 127

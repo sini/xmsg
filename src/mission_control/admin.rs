@@ -11,6 +11,7 @@ use tokio::net::{UnixListener, UnixStream};
 
 use super::authority::{
     Audit, Authority, AuthorityConfig, AuthorityError, Class, DelegatedGrant, Record, Scope,
+    ViewerPolicy,
 };
 
 const SOCKET: &str = "admin.sock";
@@ -46,6 +47,7 @@ enum Action {
         subject: String,
     },
     Audit,
+    ApplyViewerPolicy,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -94,6 +96,7 @@ enum Operation {
         subject: String,
     },
     Audit {},
+    ApplyViewerPolicy {},
 }
 
 #[derive(Serialize, Deserialize)]
@@ -104,6 +107,7 @@ enum Reply {
     Audited { records: Vec<Audit> },
     Done {},
     Refused {},
+    ViewerPolicyRefused { reason: String },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -138,6 +142,8 @@ pub enum AdminError {
     Socket,
     #[error("Mission Control administrative request refused")]
     Refused,
+    #[error("Mission Control viewer policy was not applied: {0}")]
+    ViewerPolicy(String),
     #[error("Mission Control admin exchange interrupted; result may be unknown")]
     Interrupted,
     #[error("Mission Control administrative output unavailable")]
@@ -198,11 +204,22 @@ impl TryFrom<Action> for Operation {
                 subject,
             },
             Action::Audit => Self::Audit {},
+            Action::ApplyViewerPolicy => Self::ApplyViewerPolicy {},
         })
     }
 }
 
 fn apply(authority: &Authority, operation: Operation) -> Reply {
+    apply_with_viewer_policy(authority, operation, None)
+}
+
+type LoadViewerPolicy = dyn Fn() -> Result<ViewerPolicy, String> + Send + Sync;
+
+fn apply_with_viewer_policy(
+    authority: &Authority,
+    operation: Operation,
+    load_viewer_policy: Option<&LoadViewerPolicy>,
+) -> Reply {
     let label = match &operation {
         Operation::MintMachine { .. } => "mint_machine",
         Operation::MintDelegated { .. } => "mint_delegated",
@@ -210,6 +227,7 @@ fn apply(authority: &Authority, operation: Operation) -> Reply {
         Operation::Revoke { .. } => "revoke",
         Operation::Rebind { .. } => "rebind",
         Operation::Audit {} => "audit",
+        Operation::ApplyViewerPolicy {} => "apply_viewer_policy",
     };
     let result =
         match operation {
@@ -243,6 +261,23 @@ fn apply(authority: &Authority, operation: Operation) -> Reply {
             Operation::Audit {} => authority
                 .audit_records()
                 .map(|records| Reply::Audited { records }),
+            Operation::ApplyViewerPolicy {} => {
+                let result = load_viewer_policy
+                    .ok_or_else(|| "start the collector with a configuration file".to_owned())
+                    .and_then(|load| load())
+                    .and_then(|policy| {
+                        authority
+                            .apply_viewer_policy(policy)
+                            .map_err(|error| error.to_string())
+                    });
+                return match result {
+                    Ok(()) => Reply::Done {},
+                    Err(reason) => {
+                        let _ = authority.audit_admin_refusal(label);
+                        Reply::ViewerPolicyRefused { reason }
+                    }
+                };
+            }
         };
     result.unwrap_or_else(|_| {
         let _ = authority.audit_admin_refusal(label);
@@ -340,7 +375,11 @@ async fn write_frame<T: Serialize>(stream: &mut UnixStream, frame: &T) -> Result
         .map_err(|_| AdminError::Interrupted)
 }
 
-pub(crate) async fn serve(listener: Listener, authority: Arc<Authority>) -> Result<(), AdminError> {
+pub(crate) async fn serve(
+    listener: Listener,
+    authority: Arc<Authority>,
+    load_viewer_policy: Option<Arc<LoadViewerPolicy>>,
+) -> Result<(), AdminError> {
     loop {
         let (mut stream, _) = listener
             .inner
@@ -355,9 +394,12 @@ pub(crate) async fn serve(listener: Listener, authority: Arc<Authority>) -> Resu
             continue;
         };
         let authority = authority.clone();
-        let reply = tokio::task::spawn_blocking(move || apply(&authority, operation))
-            .await
-            .map_err(|_| AdminError::Interrupted)?;
+        let load_viewer_policy = load_viewer_policy.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            apply_with_viewer_policy(&authority, operation, load_viewer_policy.as_deref())
+        })
+        .await
+        .map_err(|_| AdminError::Interrupted)?;
         let _ = tokio::time::timeout(IPC_TIMEOUT, write_frame(&mut stream, &reply)).await;
     }
 }
@@ -390,6 +432,7 @@ fn print_reply(reply: Reply, mut output: impl Write) -> Result<(), AdminError> {
         }
         Reply::Done {} => Ok(()),
         Reply::Refused {} => Err(AdminError::Refused),
+        Reply::ViewerPolicyRefused { reason } => Err(AdminError::ViewerPolicy(reason)),
     }
 }
 
@@ -398,6 +441,9 @@ async fn execute(
     operation: Operation,
     load_config: impl FnOnce() -> Result<AuthorityConfig, AuthorityError>,
 ) -> Result<(Reply, bool), AdminError> {
+    if matches!(operation, Operation::ApplyViewerPolicy {}) {
+        return Ok((call_live(directory, &operation).await?, false));
+    }
     match Authority::open_with_config(directory, load_config) {
         Ok(authority) => Ok((apply(&authority, operation), true)),
         Err(AuthorityError::Busy) => Ok((call_live(directory, &operation).await?, false)),
@@ -452,6 +498,43 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
         directory
+    }
+
+    #[tokio::test]
+    async fn viewer_policy_apply_uses_the_collectors_policy_loader() {
+        let directory = state_dir();
+        let authority = Authority::open(directory.path(), AuthorityConfig::default()).unwrap();
+        let listener = bind(directory.path(), &authority).unwrap();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = attempts.clone();
+        let load = Arc::new(move || {
+            let attempt = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if attempt == 0 {
+                return Err("invalid viewer fixture".into());
+            }
+            Ok(ViewerPolicy::default())
+        });
+        let server = tokio::spawn(serve(listener, authority, Some(load)));
+
+        let apply = || async {
+            execute(directory.path(), Operation::ApplyViewerPolicy {}, || {
+                panic!("client must use the running collector's configuration file")
+            })
+            .await
+            .unwrap()
+        };
+        let (reply, offline) = apply().await;
+        assert!(!offline);
+        assert!(matches!(
+            reply,
+            Reply::ViewerPolicyRefused { reason } if reason == "invalid viewer fixture"
+        ));
+        let (reply, offline) = apply().await;
+        assert!(!offline);
+        assert!(matches!(reply, Reply::Done {}));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        server.abort();
+        let _ = server.await;
     }
 
     #[test]
@@ -544,7 +627,7 @@ mod tests {
                 & 0o7777,
             0o600
         );
-        let server = tokio::spawn(serve(listener, authority.clone()));
+        let server = tokio::spawn(serve(listener, authority.clone(), None));
 
         let (reply, offline) = execute(
             directory.path(),

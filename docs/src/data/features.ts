@@ -165,6 +165,13 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		evidence: [{ path: 'src/mission_control/authority.rs', anchor: 'fn mint_machine(' }],
 		plannedSince: '2026-11-21',
 	},
+	'mission-control.viewers': {
+		id: 'mission-control.viewers',
+		title: 'Mission Control scoped viewers and Requests',
+		owner: 'sini',
+		evidence: [{ path: 'src/mission_control.rs', anchor: 'fn browser_reader(' }],
+		plannedSince: '2026-12-04',
+	},
 	'mission-control.delegated-grants': {
 		id: 'mission-control.delegated-grants',
 		title: 'Mission Control delegated grants',

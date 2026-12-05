@@ -116,6 +116,9 @@ class FixtureState:
                 "<nav class=\"mc-shell-actions\"><a class=\"mc-btn\" href=\"/\">Open Mission Control</a></nav>"
                 "</header><p class=\"mc-muted\">Open Mission Control directly.</p></main></body></html>"
             )
+        viewer = self.scenario == "requests_viewer"
+        device = '' if viewer else '<a class="mc-btn" href="/device">Connect a device</a>'
+        role = ' data-viewer="true"' if viewer else ''
         return (
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
             "<title>Mission Control</title>"
@@ -123,10 +126,10 @@ class FixtureState:
             f"<script defer src=\"/assets/{self.js_name}\"></script>"
             "</head><body><main>"
             "<header class=\"mc-shell-bar\"><h1>Mission Control</h1>"
-            "<nav class=\"mc-shell-actions\"><a class=\"mc-btn\" href=\"/device\">Connect a device</a>"
+            f'<nav class="mc-shell-actions">{device}'
             "<form method=\"post\" action=\"/logout\"><input type=\"hidden\" name=\"csrf\" value=\"tok\">"
             "<button class=\"mc-btn\" type=\"submit\">Sign out</button></form></nav></header>"
-            "<div id=\"mc-live\"></div>"
+            f'<div id="mc-live"{role}></div>'
             "<div id=\"mc-ssr\"><section class=\"mc-node\" data-ssr-node=\"sentinel-node\">"
             "<h2>sentinel-node</h2><p>SSR sentinel row</p></section></div>"
             "</main></body></html>"
@@ -336,13 +339,27 @@ def make_handler(state: FixtureState):
 
         def _send_initial_snapshot(self, conn, sub, kind, node_name):
             if kind == "attention":
+                items = [{"id": "att_1", "kind": "node_unreachable", "node": "laptop-stale",
+                          "since": 1794999990000, "detail": {"delivery": "delayed"}}]
+                if state.scenario in ("requests_owner", "requests_viewer"):
+                    permission_detail = {"delivery": "delayed"}
+                    if state.scenario == "requests_owner":
+                        permission_detail["reason"] = "contradictory"
+                    items.extend([
+                        {"id": "att_permission", "kind": "blocked_permission", "node": "laptop-a",
+                         "endpoint": "<img src=x>@laptop-a", "since": 1794999990002,
+                         "detail": permission_detail},
+                        {"id": "att_input", "kind": "blocked_input", "node": "laptop-a",
+                         "endpoint": "b-input@laptop-a", "since": 1794999990001,
+                         "detail": {"delivery": "delayed"}},
+                    ])
                 ws_send_text(
                     conn,
                     json.dumps({
                         "v": 1, "type": "snapshot", "sub": sub, "part": 0, "final": True,
                         "stream_epoch": "e1", "cursor": "att_c1", "server_at": 1795000000100,
                         "truncated": False, "nodes": [],
-                        "attention": [{"id": "att_1", "kind": "node_unreachable", "node": "laptop-stale", "since": 1794999990000, "detail": {"delivery": "delayed"}}],
+                        "attention": items,
                     }),
                 )
                 return
@@ -359,7 +376,8 @@ def make_handler(state: FixtureState):
                             "history_hidden": False, "activity_authority": "complete",
                             "endpoints": [{
                                 "descriptor": {
-                                    "id": f"claude-1@{node_name}", "node": node_name, "kind": "instance", "harness": "claude", "state": "seen",
+                                    "id": f"claude-1@{node_name}", "node": node_name, "kind": "instance", "harness": "claude",
+                                    "state": "released" if state.scenario == "requests_viewer" else "seen",
                                     "label": "<script>window.__pwn=1</script>agent",
                                     "context": {"repo": "<img src=x onerror=\"window.__pwn=2\">", "branch": "javascript:alert(1)", "updated_at": 1794999990, "generation": 1, "stale": False},
                                 },
@@ -435,6 +453,40 @@ def check_positive_controls(browser, origin):
         assert caught, f"positive control {pos_path} was NOT caught under bypass_csp=True"
 
 
+def check_requests(browser, origin, state):
+    for viewer in (False, True):
+        state.scenario = "requests_viewer" if viewer else "requests_owner"
+        ctx = browser.new_context()
+        try:
+            page = ctx.new_page()
+            page.goto(f"{origin}/", wait_until="domcontentloaded")
+            page.get_by_role("button", name="Requests", exact=True).click(timeout=5000)
+            requests = page.locator("[data-request-id]")
+            expect(requests).to_have_count(2)
+            expect(page.locator("[data-coverage-id]")).to_have_count(1)
+            expect(requests.nth(0)).to_contain_text("needs input")
+            expect(requests.nth(1)).to_contain_text("needs approval")
+            expect(requests.nth(1)).to_contain_text("<img src=x>@laptop-a")
+            expect(page.locator("img")).to_have_count(0)
+            decide = page.get_by_role("button", name="Decisions: not yet available")
+            expect(decide).to_have_count(0 if viewer else 2)
+            if not viewer:
+                expect(decide.first).to_be_disabled()
+                expect(requests.nth(1)).to_contain_text("contradictory")
+            else:
+                expect(page.get_by_text("contradictory", exact=True)).to_have_count(0)
+                expect(page.locator('a[href="/device"]')).to_have_count(0)
+            requests.first.get_by_role("button", name="Node detail").click()
+            expect(page.locator("[data-detail-node='laptop-a']")).to_be_visible()
+            expect(page.get_by_role("button", name="Manage", exact=True)).to_have_count(0 if viewer else 1)
+            if viewer:
+                expect(page.locator("[data-detail-node='laptop-a']")).to_contain_text("ended")
+            expect(page.get_by_role("button", name="Terminal", exact=True)).to_have_count(0)
+        finally:
+            ctx.close()
+    print("VR-6 Requests browser gate PASS")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--chromium", required=True)
@@ -503,6 +555,8 @@ def main():
                 try:
                     # WR-1 positive controls
                     check_positive_controls(browser, origin)
+
+                    check_requests(browser, origin, state)
 
                     # WR-1, WR-2, WR-6, WR-7 under bypass_csp=False and True
                     state.scenario = "auth_ssr_fixture"

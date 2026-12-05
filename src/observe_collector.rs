@@ -39,6 +39,8 @@ pub enum Action {
 pub enum Error {
     #[error("invalid collector configuration")]
     Configuration,
+    #[error("invalid Mission Control viewer policy: {0}")]
+    ViewerPolicy(&'static str),
     #[error("collector storage unavailable")]
     Storage,
     #[error("unsupported collector SQLite engine: required {required}, found {found}")]
@@ -1098,7 +1100,11 @@ pub async fn run(args: Args) -> Result<(), Error> {
     let directory = args.state_dir.ok_or(Error::Configuration)?;
     let mut issuer_tasks = tokio::task::JoinSet::new();
     let issuer = if let Some(settings) = config.mission_control.take() {
-        use crate::mission_control::{admin, authority::Authority, Issuer};
+        use crate::mission_control::{
+            admin,
+            authority::{Authority, AuthorityError},
+            Issuer,
+        };
         let nodes = config
             .sources
             .iter()
@@ -1111,7 +1117,10 @@ pub async fn run(args: Args) -> Result<(), Error> {
             .await
             .map_err(|_| Error::Configuration)?;
         let authority =
-            Authority::open(&directory, authority_config).map_err(|_| Error::Storage)?;
+            Authority::open(&directory, authority_config).map_err(|error| match error {
+                AuthorityError::ViewerPolicy(reason) => Error::ViewerPolicy(reason),
+                _ => Error::Storage,
+            })?;
         let listener = admin::bind(&directory, &authority).map_err(Error::Admin)?;
         let issuer = Issuer::start(prepared, authority.clone());
         issuer.recover_commands().map_err(|_| Error::Storage)?;
@@ -1125,7 +1134,14 @@ pub async fn run(args: Args) -> Result<(), Error> {
         let watchdog = authority.clone();
         issuer_tasks.spawn(async move { watchdog.watchdog().await.map_err(|_| Error::Storage) });
         issuer_tasks.spawn(async move {
-            admin::serve(listener, authority)
+            let load_viewer_policy = Arc::new(move || {
+                let settings = Config::load(&config_file)
+                    .map_err(|_| "fix the collector configuration file".to_owned())?
+                    .mission_control
+                    .ok_or_else(|| "restore the mission_control section".to_owned())?;
+                Ok(settings.viewer_policy())
+            });
+            admin::serve(listener, authority, Some(load_viewer_policy))
                 .await
                 .map_err(Error::Admin)
         });

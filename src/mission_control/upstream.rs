@@ -118,7 +118,7 @@ impl ReadHub {
 
     pub(super) fn cursor(&self, seq: u64, partition: &Partition) -> Result<String, ()> {
         let state = self.state.lock().map_err(|_| ())?;
-        Ok(state.hub.cursor(seq, partition))
+        state.hub.cursor(seq, partition).map_err(|_| ())
     }
 
     pub(super) fn resume(&self, cursor: &str, partition: &Partition) -> Result<u64, Reset> {
@@ -565,6 +565,7 @@ mod tests {
             events: Vec::new(),
         };
         let projection = Projection {
+            viewer: false,
             scope: &Scope::Fleet,
             grants: &[Scope::Fleet],
             masked: &|_| false,

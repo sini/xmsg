@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 
 use super::authority::Scope;
 use crate::activity::{ActivityDescriptor, ActivityReason};
-use crate::observe_export::{EndpointDescriptor, ExportEvent, ExportGap};
+use crate::observe_export::{
+    EndpointDescriptor, ExportEvent, ExportGap, Harness, RegistrationState,
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -218,6 +220,7 @@ fn allows_endpoint(scope: &Scope, node: &str, id: &str) -> bool {
 }
 
 pub(super) struct Projection<'a> {
+    pub viewer: bool,
     pub scope: &'a Scope,
     pub grants: &'a [Scope],
     pub masked: &'a (dyn Fn(&str) -> bool + Sync),
@@ -269,12 +272,20 @@ impl Projection<'_> {
     pub(super) fn project_delta(&self, delta: &Delta) -> Option<Delta> {
         if self.scope == &Scope::Attention {
             return match delta {
-                Delta::AttentionUpserted { item }
-                | Delta::AttentionCleared { removed: item, .. }
-                    if self.attention_allowed(&item.node, item.endpoint.as_deref()) =>
-                {
-                    Some(delta.clone())
-                }
+                Delta::AttentionUpserted { item } => self
+                    .project_attention(item)
+                    .map(|item| Delta::AttentionUpserted { item }),
+                Delta::AttentionCleared {
+                    id,
+                    cleared_at,
+                    removed,
+                } => self
+                    .project_attention(removed)
+                    .map(|removed| Delta::AttentionCleared {
+                        id: id.clone(),
+                        cleared_at: *cleared_at,
+                        removed,
+                    }),
                 _ => None,
             };
         }
@@ -282,54 +293,159 @@ impl Projection<'_> {
             Delta::NodeStatus(status) if self.node_allowed(&status.node) => {
                 let mut status = status.clone();
                 status.history_hidden |= (self.masked)(&status.node);
+                if self.viewer {
+                    status = NodeStatus {
+                        node: status.node,
+                        status: status.status,
+                        delivery: status.delivery,
+                        history_hidden: status.history_hidden,
+                        last_success_at: None,
+                        last_source_at: None,
+                        via_hub: None,
+                    };
+                }
                 Some(Delta::NodeStatus(status))
             }
             Delta::EndpointUpserted { node, endpoint }
                 if self.endpoint_allowed(node, &endpoint.descriptor.id) =>
             {
-                let mut endpoint = endpoint.clone();
-                self.project_activity(&mut endpoint);
                 Some(Delta::EndpointUpserted {
                     node: node.clone(),
-                    endpoint,
+                    endpoint: self.project_endpoint(node, endpoint),
                 })
             }
             Delta::EndpointRemoved { node, id } if self.endpoint_allowed(node, id) => {
                 Some(delta.clone())
             }
-            Delta::Exchange { node, event } if self.event_allowed(node, event) => {
+            Delta::Exchange { node, event } if !self.viewer && self.event_allowed(node, event) => {
                 Some(delta.clone())
             }
             Delta::ActivityChanged { node, event }
-                if self.activity && self.event_allowed(node, event) =>
+                if !self.viewer && self.activity && self.event_allowed(node, event) =>
             {
                 Some(delta.clone())
             }
-            Delta::SourceGap { node, .. } if self.node_allowed(node) && !(self.masked)(node) => {
+            Delta::SourceGap { node, .. }
+                if !self.viewer && self.node_allowed(node) && !(self.masked)(node) =>
+            {
                 Some(delta.clone())
             }
             _ => None,
         }
     }
 
-    fn project_activity(&self, endpoint: &mut Endpoint) {
+    fn project_endpoint(&self, node: &str, endpoint: &Endpoint) -> Endpoint {
+        if self.viewer {
+            let source = &endpoint.descriptor;
+            let activity = endpoint.activity.as_ref().filter(|value| {
+                self.activity
+                    && endpoint.activity_stale != Some(true)
+                    && source.state != RegistrationState::Released
+                    && value.is_valid()
+            });
+            return Endpoint {
+                descriptor: EndpointDescriptor {
+                    id: source.id.clone(),
+                    node: node.to_owned(),
+                    kind: source.kind,
+                    harness: match &source.harness {
+                        Harness::Declared(_) => Harness::Unknown,
+                        kind => kind.clone(),
+                    },
+                    state: source.state,
+                    source_at: None,
+                    label: None,
+                    context: None,
+                    activity: None,
+                },
+                activity: activity.map(|value| ActivityDescriptor {
+                    state: value.state,
+                    block: value.block,
+                    reason: None,
+                    state_epoch: "00000000000000000000000000000000".into(),
+                    incarnation: 0,
+                    revision: value.changed_at as u64,
+                    changed_at: value.changed_at,
+                    fresh_at: value.changed_at,
+                }),
+                activity_stale: None,
+            };
+        }
+        let mut endpoint = endpoint.clone();
         if !self.activity {
             endpoint.activity = None;
             endpoint.activity_stale = None;
             endpoint.descriptor.activity = None;
         }
+        endpoint
     }
 
-    pub(super) fn attention_allowed(&self, node: &str, endpoint: Option<&str>) -> bool {
+    fn attention_allowed(&self, node: &str, endpoint: Option<&str>) -> bool {
         self.scope == &Scope::Attention
             && self.node_allowed(node)
             && endpoint.is_none_or(|id| self.activity && self.endpoint_allowed(node, id))
+    }
+
+    pub(super) fn project_attention(&self, item: &Attention) -> Option<Attention> {
+        if !self.attention_allowed(&item.node, item.endpoint.as_deref()) {
+            return None;
+        }
+        if !self.viewer {
+            return Some(item.clone());
+        }
+        if item.kind == AttentionKind::CoverageGap
+            && !self.grants.iter().any(|grant| {
+                !matches!(grant, Scope::Session { .. })
+                    && scope_node(grant).is_none_or(|node| node == item.node)
+            })
+        {
+            return None;
+        }
+        Some(Attention {
+            id: item.id.clone(),
+            kind: item.kind,
+            node: item.node.clone(),
+            endpoint: item.endpoint.clone(),
+            since: item.since,
+            detail: AttentionDetail {
+                reason: None,
+                unknown_loss: None,
+                delivery: item.detail.delivery,
+            },
+        })
     }
 
     pub(super) fn project_node(&self, node: &Node) -> Option<Node> {
         let name = &node.node;
         if self.scope == &Scope::Attention || !self.node_allowed(name) {
             return None;
+        }
+        if self.viewer {
+            let history_hidden = node.history_hidden || (self.masked)(name);
+            let endpoints = if history_hidden || node.status == Status::RemovedRetained {
+                Vec::new()
+            } else {
+                node.endpoints
+                    .iter()
+                    .filter(|ep| self.endpoint_allowed(name, &ep.descriptor.id))
+                    .map(|ep| self.project_endpoint(name, ep))
+                    .collect()
+            };
+            return Some(Node {
+                node: name.clone(),
+                status: node.status,
+                delivery: node.delivery,
+                last_success_at: None,
+                last_source_at: None,
+                via_hub: None,
+                history_hidden,
+                last_activity_at: None,
+                activity_authority: None,
+                endpoints,
+                endpoints_truncated: false,
+                exchanges: Vec::new(),
+                source_gaps: Vec::new(),
+            });
         }
         let mut projected = node.clone();
         projected.history_hidden |= (self.masked)(name);
@@ -354,7 +470,7 @@ impl Projection<'_> {
         if !self.activity {
             projected.activity_authority = None;
             for endpoint in &mut projected.endpoints {
-                self.project_activity(endpoint);
+                *endpoint = self.project_endpoint(name, endpoint);
             }
         }
         Some(projected)
@@ -398,6 +514,7 @@ mod tests {
             (&[Scope::Fleet][..], true, false),
         ] {
             let projection = Projection {
+                viewer: false,
                 scope: &session,
                 grants,
                 masked: &|_| masked,

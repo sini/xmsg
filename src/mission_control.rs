@@ -54,7 +54,10 @@ mod writer;
 
 use crate::enroll_oidc::web::{self, Provider};
 use crate::storage::now_epoch_secs;
-use authority::{Authority, AuthorityConfig, Carrier, Class, Record};
+use authority::{
+    AllowlistEntry, Authority, AuthorityConfig, AuthorityError, Carrier, Class, GroupEntry, Record,
+    ViewerPolicy,
+};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::{header, Method, Request, Response, StatusCode};
@@ -96,6 +99,14 @@ pub struct Config {
     pub signing_algorithms: Vec<openidconnect::core::CoreJwsSigningAlgorithm>,
     pub allowlist: Option<Vec<String>>,
     pub allowlist_file: Option<PathBuf>,
+    #[serde(default)]
+    viewer_allowlist: Vec<AllowlistEntry>,
+    #[serde(default)]
+    viewer_groups: Vec<GroupEntry>,
+    #[serde(default = "default_viewer_groups_claim")]
+    viewer_groups_claim: String,
+    #[serde(default = "quarter")]
+    viewer_max_secs: u64,
     pub native_client_id: String,
     pub upstream_token_key_file: Option<PathBuf>,
     #[serde(default = "day")]
@@ -162,6 +173,10 @@ pub struct Config {
     pub(crate) receipt_retention_secs: u64,
     #[serde(default = "confirm_ttl_secs")]
     pub(crate) confirm_ttl_secs: u64,
+}
+
+fn default_viewer_groups_claim() -> String {
+    "groups".into()
 }
 
 fn command_work_max_global() -> usize {
@@ -268,6 +283,15 @@ pub enum Error {
 }
 
 impl Config {
+    pub(crate) fn viewer_policy(&self) -> ViewerPolicy {
+        ViewerPolicy {
+            viewer_allowlist: self.viewer_allowlist.clone(),
+            viewer_groups: self.viewer_groups.clone(),
+            viewer_groups_claim: self.viewer_groups_claim.clone(),
+            viewer_max_secs: self.viewer_max_secs,
+        }
+    }
+
     pub fn resolve_files(&mut self, base: &Path) {
         for file in [
             &mut self.client_secret_file,
@@ -291,6 +315,7 @@ impl Config {
         };
         Ok(AuthorityConfig {
             allowlist,
+            viewer_policy: self.viewer_policy(),
             nodes,
             session_idle_secs: self.session_idle_secs,
             session_absolute_secs: self.session_absolute_secs,
@@ -687,7 +712,11 @@ impl Issuer {
     }
 
     fn begin(&self) -> Result<WebResponse, Error> {
-        let pending = self.provider.begin().map_err(|_| Error::Unavailable)?;
+        let claim = self
+            .authority
+            .viewer_groups_claim()
+            .map_err(|_| Error::Unavailable)?;
+        let pending = self.provider.begin(claim).map_err(|_| Error::Unavailable)?;
         let mut response = redirect(&pending.authorization_url);
         let token = opaque()?;
         let now = now_epoch_secs();
@@ -762,14 +791,6 @@ impl Issuer {
         else {
             return denied();
         };
-        let Some(email) = login
-            .claims
-            .email
-            .as_deref()
-            .filter(|_| login.claims.email_verified)
-        else {
-            return denied();
-        };
         let refresh = match self
             .key
             .as_ref()
@@ -780,13 +801,21 @@ impl Issuer {
             Ok(refresh) => refresh,
             Err(_) => return unavailable(),
         };
-        let Ok(issued) = self.authority.login(
-            email,
-            &login.claims.iss,
-            &login.claims.sub,
+        let issued = match self.authority.login_verified(
+            &login.claims,
+            &self.config.issuer,
+            login.groups_claim.as_deref(),
             refresh.as_deref(),
-        ) else {
-            return denied();
+        ) {
+            Ok(issued) => issued,
+            Err(AuthorityError::RoleConflict) => {
+                return response(StatusCode::FORBIDDEN, "text/plain", "role_conflict\n");
+            }
+            Err(AuthorityError::ViewerPolicy(reason)) => {
+                tracing::warn!(reason, "Mission Control viewer login refused");
+                return denied();
+            }
+            Err(_) => return denied(),
         };
         let mut response = response(
             StatusCode::OK,
@@ -798,7 +827,10 @@ impl Issuer {
             SESSION_COOKIE,
             &issued.handle,
             "Strict",
-            self.config.session_absolute_secs,
+            issued
+                .record
+                .absolute_expires_at
+                .saturating_sub(issued.record.created_at) as u64,
         );
         response
     }
@@ -860,13 +892,24 @@ impl Issuer {
         Ok(record)
     }
 
-    async fn browser(&self, headers: &header::HeaderMap) -> Option<(String, Record)> {
+    async fn browser_reader(&self, headers: &header::HeaderMap) -> Option<(String, Record)> {
         if headers.contains_key(header::AUTHORIZATION) {
             return None;
         }
         let handle = cookie(headers, SESSION_COOKIE)?;
         let record = self.admit(handle, Carrier::Cookie).await.ok()?;
         Some((handle.to_owned(), record))
+    }
+
+    async fn browser(&self, headers: &header::HeaderMap) -> Result<(String, Record), StatusCode> {
+        let session = self
+            .browser_reader(headers)
+            .await
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        if session.1.class != Class::Browser {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(session)
     }
 
     fn synchronizer(&self, handle: &str, supplied: &str) -> bool {
@@ -920,6 +963,12 @@ impl Issuer {
         if route != "/login/callback" && request.uri().query().is_some() {
             return response(StatusCode::BAD_REQUEST, "text/plain", "unexpected query\n");
         }
+        if matches!(route, "/oauth/device_authorization" | "/oauth/token")
+            && cookie(request.headers(), SESSION_COOKIE)
+                .is_some_and(|handle| self.authority.viewer_cookie(handle))
+        {
+            return forbidden();
+        }
         match (method, route) {
             (Method::GET, "/login") => self.begin().unwrap_or_else(|_| unavailable()),
             (Method::GET, "/login/callback") => {
@@ -927,7 +976,7 @@ impl Issuer {
                     .await
             }
             (Method::POST, "/logout") => self.logout(request).await,
-            (Method::GET, "/") => match self.browser(request.headers()).await {
+            (Method::GET, "/") => match self.browser_reader(request.headers()).await {
                 Some((handle, record)) => {
                     if matches!(
                         web_shell::sec_fetch_site(request.headers()),
@@ -945,13 +994,21 @@ impl Issuer {
                                 grants,
                                 masked: &|node| masked.contains(node),
                                 activity: true,
+                                viewer: record.class == Class::Viewer,
                             };
                             h.snapshot(&projection).ok().flatten().map(|(s, _)| s)
                         });
                         response(
                             StatusCode::OK,
                             "text/html; charset=utf-8",
-                            web_shell::authenticated_shell(&csrf(&handle), snapshot.as_ref()),
+                            if record.class == Class::Viewer {
+                                web_shell::authenticated_shell_for_viewer(
+                                    &csrf(&handle),
+                                    snapshot.as_ref(),
+                                )
+                            } else {
+                                web_shell::authenticated_shell(&csrf(&handle), snapshot.as_ref())
+                            },
                         )
                     } else {
                         response(
@@ -990,7 +1047,7 @@ impl Issuer {
         if !self.exact_origin(request.headers()) {
             return forbidden();
         }
-        let Some((handle, record)) = self.browser(request.headers()).await else {
+        let Some((handle, record)) = self.browser_reader(request.headers()).await else {
             return denied();
         };
         let Some(payload): Option<Logout> = form(request).await else {

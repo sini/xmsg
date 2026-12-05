@@ -93,6 +93,25 @@ h1, h2, h3, h4, th {
   align-items: center;
 }
 
+.mc-views {
+  margin-bottom: 1rem;
+}
+
+.mc-views [aria-pressed="true"] {
+  border-color: var(--sl-color-accent);
+  color: var(--sl-color-accent);
+}
+
+.mc-requests li {
+  margin-block: 0.65rem;
+  overflow-wrap: anywhere;
+}
+
+.mc-requests .mc-btn {
+  margin-inline-start: 0.6rem;
+  margin-block: 0.15rem;
+}
+
 .mc-banner {
   display: flex;
   flex-wrap: wrap;

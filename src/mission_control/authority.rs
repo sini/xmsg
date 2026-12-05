@@ -17,6 +17,9 @@ use std::{
 };
 use tokio::sync::watch;
 
+mod viewer;
+pub(crate) use viewer::{AllowlistEntry, GroupEntry, ViewerPolicy};
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum AuthorityError {
     #[error("invalid authority request or configuration")]
@@ -25,6 +28,10 @@ pub(crate) enum AuthorityError {
     Denied,
     #[error("authority principal no longer entitled")]
     Forbidden,
+    #[error("role_conflict")]
+    RoleConflict,
+    #[error("{0}")]
+    ViewerPolicy(&'static str),
     #[error("authority lock held")]
     Busy,
     #[error("authority storage unavailable")]
@@ -43,6 +50,7 @@ type Result<T> = std::result::Result<T, AuthorityError>;
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct AuthorityConfig {
     pub allowlist: Vec<String>,
+    pub viewer_policy: ViewerPolicy,
     pub nodes: Vec<String>,
     pub session_idle_secs: u64,
     pub session_absolute_secs: u64,
@@ -59,6 +67,7 @@ impl Default for AuthorityConfig {
     fn default() -> Self {
         Self {
             allowlist: Vec::new(),
+            viewer_policy: ViewerPolicy::default(),
             nodes: Vec::new(),
             session_idle_secs: 604_800,
             session_absolute_secs: 2_592_000,
@@ -108,6 +117,7 @@ impl AuthorityConfig {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Class {
     Browser,
+    Viewer,
     Native,
     Machine,
     Delegated,
@@ -122,11 +132,11 @@ pub(crate) enum Carrier {
 
 impl Class {
     pub(super) fn matches_carrier(self, carrier: Carrier) -> bool {
-        (self == Self::Browser) == (carrier == Carrier::Cookie)
+        matches!(self, Self::Browser | Self::Viewer) == (carrier == Carrier::Cookie)
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Scope {
     Fleet,
@@ -215,6 +225,8 @@ pub(crate) struct Audit {
     pub request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_scope: Option<Vec<Scope>>,
 }
 
 pub(crate) struct Refresh {
@@ -230,6 +242,18 @@ fn now() -> i64 {
 
 fn bounded(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+}
+
+fn valid_scopes(nodes: &[String], scopes: &[Scope]) -> bool {
+    !scopes.is_empty()
+        && scopes.len() <= 256
+        && scopes.iter().all(|scope| match scope {
+            Scope::Fleet | Scope::Attention => true,
+            Scope::Node { node } => nodes.contains(node),
+            Scope::Session { node, endpoint } => {
+                nodes.contains(node) && valid_endpoint(node, endpoint)
+            }
+        })
 }
 
 pub(super) fn valid_node(node: &str) -> bool {
@@ -334,6 +358,19 @@ CREATE TABLE IF NOT EXISTS owners (
 CREATE TABLE IF NOT EXISTS records (
     id TEXT PRIMARY KEY, digest BLOB UNIQUE NOT NULL, record TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS viewer_policy (
+    id INTEGER PRIMARY KEY CHECK(id = 1), policy TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS viewers (
+    principal TEXT PRIMARY KEY, issuer TEXT NOT NULL, subject TEXT NOT NULL,
+    UNIQUE(issuer, subject)
+);
+CREATE TABLE IF NOT EXISTS viewer_emails (
+    email TEXT PRIMARY KEY, principal TEXT NOT NULL REFERENCES viewers(principal)
+);
+CREATE TABLE IF NOT EXISTS viewer_records (
+    record_id TEXT PRIMARY KEY REFERENCES records(id), grant TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS refresh_tokens (
     owner TEXT PRIMARY KEY REFERENCES owners(principal), ciphertext BLOB NOT NULL,
     checked_at INTEGER NOT NULL
@@ -342,6 +379,7 @@ CREATE TABLE IF NOT EXISTS audit (
     sequence INTEGER PRIMARY KEY, at INTEGER NOT NULL, action TEXT NOT NULL,
     principal TEXT, record_id TEXT
 );
+CREATE INDEX IF NOT EXISTS audit_record_action_at ON audit(record_id, action, at);
 ";
 
 struct Stored {
@@ -352,8 +390,11 @@ struct Stored {
 pub(super) struct State {
     pub(super) conn: Connection,
     generation: i64,
+    // Viewer policy applies allocate an epoch without changing the global generation floor.
+    last_generation: i64,
     records: HashMap<String, Stored>,
     by_digest: HashMap<[u8; 32], String>,
+    viewer_policy: ViewerPolicy,
     #[cfg(test)]
     suppress_push: bool,
     #[cfg(test)]
@@ -427,6 +468,10 @@ fn entitled(conn: &Connection, owner: &str) -> Result<bool> {
 }
 
 impl State {
+    fn record_generation(&self, record: &Record) -> i64 {
+        self.generation.max(record.policy_generation)
+    }
+
     #[cfg(test)]
     pub(super) fn publish_command(&self, record_id: &str, reply: super::command::Reply) {
         for registration in self
@@ -442,10 +487,21 @@ impl State {
 
     pub(super) fn command_record(&self, id: &str) -> Result<Record> {
         let record = &self.records.get(id).ok_or(AuthorityError::Denied)?.record;
-        if !fresh(record, now()) || !entitled(&self.conn, owner_for(record))? {
+        if record.class == Class::Viewer
+            || !fresh(record, now())
+            || !entitled(&self.conn, owner_for(record))?
+        {
             return Err(AuthorityError::Denied);
         }
         Ok(record.clone())
+    }
+
+    fn native_parent(&self, id: &str, at: i64) -> Result<&Record> {
+        self.records
+            .get(id)
+            .map(|entry| &entry.record)
+            .filter(|record| record.class == Class::Browser && fresh(record, at))
+            .ok_or(AuthorityError::Denied)
     }
 }
 
@@ -473,6 +529,8 @@ impl Authority {
         let lock = authority_lock(state_dir)?;
         let mut config = config()?;
         config.validate()?;
+        let at = now();
+        let viewer_policy = std::mem::take(&mut config.viewer_policy).normalized(&config, at)?;
         config.allowlist.sort_unstable();
         config.allowlist.dedup();
         config.nodes.sort_unstable();
@@ -508,6 +566,7 @@ impl Authority {
                 "verb",
                 "request_id",
                 "outcome",
+                "read_scope",
             ] {
                 let present: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('audit') WHERE name = ?)",
@@ -603,13 +662,23 @@ impl Authority {
             }
             audit(&tx, now(), "owner_removed", Some(&principal), None)?;
         }
+        let (generation, revoked_viewers) =
+            viewer::persist_viewer_policy(&tx, &records, &viewer_policy, generation, at)?;
         tx.commit()?;
+        for record in revoked_viewers {
+            let entry = records
+                .get_mut(&record.record_id)
+                .expect("record was loaded");
+            entry.record = record;
+        }
         Ok(Arc::new(Self {
             state: Mutex::new(State {
                 conn,
                 generation,
+                last_generation: generation,
                 records,
                 by_digest,
+                viewer_policy,
                 #[cfg(test)]
                 suppress_push: false,
                 #[cfg(test)]
@@ -679,7 +748,9 @@ fn issue(
         "INSERT INTO records(id, digest, record) VALUES (?1, ?2, ?3)",
         params![record.record_id, digest.as_slice(), encode(&record)?],
     )?;
-    audit(tx, at, "issue", Some(owner), Some(&record.record_id))?;
+    if record.class != Class::Viewer {
+        audit(tx, at, "issue", Some(owner), Some(&record.record_id))?;
+    }
     Ok((Issued { handle, record }, digest))
 }
 
@@ -694,6 +765,7 @@ impl State {
 }
 
 impl Authority {
+    #[cfg(test)]
     pub(crate) fn login(
         &self,
         email: &str,
@@ -704,8 +776,22 @@ impl Authority {
         self.login_at(email, iss, sub, refresh, now())
     }
 
+    #[cfg(test)]
     fn login_at(
         &self,
+        email: &str,
+        iss: &str,
+        sub: &str,
+        refresh: Option<&[u8]>,
+        at: i64,
+    ) -> Result<Issued> {
+        let mut state = self.locked()?;
+        self.login_owner(&mut state, email, iss, sub, refresh, at)
+    }
+
+    fn login_owner(
+        &self,
+        state: &mut State,
         email: &str,
         iss: &str,
         sub: &str,
@@ -715,7 +801,6 @@ impl Authority {
         if !bounded(email, 320) || !bounded(iss, 2_048) || !bounded(sub, 512) {
             return Err(AuthorityError::Denied);
         }
-        let mut state = self.locked()?;
         let mut generation = state.generation;
         let tx = state.conn.transaction()?;
         let bound: Option<(String, String, bool)> = tx
@@ -736,7 +821,7 @@ impl Authority {
                     "UPDATE owners SET entitled=1 WHERE principal=?1",
                     [&principal],
                 )?;
-                generation = generation_after(generation)?;
+                generation = generation_after(state.last_generation)?;
                 set_generation(&tx, generation)?;
                 audit(&tx, at, "owner_restored", Some(&principal), None)?;
             }
@@ -759,7 +844,7 @@ impl Authority {
                 "INSERT INTO owners VALUES (?1, ?2, ?3, ?4, 1)",
                 params![principal, email, iss, sub],
             )?;
-            generation = generation_after(generation)?;
+            generation = generation_after(state.last_generation)?;
             set_generation(&tx, generation)?;
             audit(&tx, at, "owner_bound", Some(&principal), None)?;
             principal
@@ -789,14 +874,7 @@ impl Authority {
     pub(crate) fn issue_native(&self, parent: &str) -> Result<Issued> {
         let at = now();
         let mut state = self.locked()?;
-        let owner = state
-            .records
-            .get(parent)
-            .map(|entry| &entry.record)
-            .filter(|record| record.class == Class::Browser && fresh(record, at))
-            .ok_or(AuthorityError::Denied)?
-            .principal
-            .clone();
+        let owner = state.native_parent(parent, at)?.principal.clone();
         self.issue_for_owner(
             &mut state,
             &owner,
@@ -912,15 +990,7 @@ impl Authority {
     }
 
     fn valid_scope(&self, scopes: &[Scope]) -> bool {
-        !scopes.is_empty()
-            && scopes.len() <= 256
-            && scopes.iter().all(|scope| match scope {
-                Scope::Fleet | Scope::Attention => true,
-                Scope::Node { node } => self.config.nodes.contains(node),
-                Scope::Session { node, endpoint } => {
-                    self.config.nodes.contains(node) && valid_endpoint(node, endpoint)
-                }
-            })
+        valid_scopes(&self.config.nodes, scopes)
     }
 
     pub(crate) fn admit(&self, handle: &str, carrier: Carrier) -> Result<Record> {
@@ -946,20 +1016,20 @@ impl Authority {
         if !fresh(&record, at) || !record.class.matches_carrier(carrier) || delegated_disabled {
             return Err(AuthorityError::Denied);
         }
-        if !entitled(&state.conn, owner_for(&record))? {
+        if record.class != Class::Viewer && !entitled(&state.conn, owner_for(&record))? {
             return Err(match record.class {
                 Class::Browser | Class::Native => AuthorityError::Forbidden,
-                Class::Machine | Class::Delegated => AuthorityError::Denied,
+                Class::Viewer | Class::Machine | Class::Delegated => AuthorityError::Denied,
             });
         }
         let idle = match record.class {
-            Class::Browser => self.config.session_idle_secs as i64,
+            Class::Browser | Class::Viewer => self.config.session_idle_secs as i64,
             Class::Native => self.config.native_idle_secs as i64,
             Class::Machine | Class::Delegated => record.absolute_expires_at.saturating_sub(at),
         };
         record.last_used_at = record.last_used_at.max(at);
         record.idle_expires_at = at.saturating_add(idle).min(record.absolute_expires_at);
-        record.policy_generation = state.generation;
+        record.policy_generation = state.record_generation(&record);
         let tx = state.conn.transaction()?;
         persist_record(&tx, &digest, &record)?;
         tx.commit()?;
@@ -995,7 +1065,7 @@ impl Authority {
         audit(&tx, now(), "audit_list", None, None)?;
         let rows = {
             let mut stmt = tx.prepare(
-                "SELECT at, action, principal, record_id, actor, on_behalf_of, via, node, endpoint, verb, request_id, outcome FROM audit ORDER BY sequence DESC LIMIT 1000",
+                "SELECT at, action, principal, record_id, actor, on_behalf_of, via, node, endpoint, verb, request_id, outcome, read_scope FROM audit ORDER BY sequence DESC LIMIT 1000",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok(Audit {
@@ -1011,6 +1081,17 @@ impl Authority {
                     verb: row.get(9)?,
                     request_id: row.get(10)?,
                     outcome: row.get(11)?,
+                    read_scope: row
+                        .get::<_, Option<String>>(12)?
+                        .map(|scope| serde_json::from_str(&scope))
+                        .transpose()
+                        .map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                12,
+                                rusqlite::types::Type::Text,
+                                Box::new(error),
+                            )
+                        })?,
                 })
             })?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
@@ -1156,7 +1237,7 @@ impl Authority {
 
     fn revoke_owner_records(&self, owner: &str, action: RevokeOwner<'_>) -> Result<()> {
         let mut state = self.locked()?;
-        let generation = generation_after(state.generation)?;
+        let generation = generation_after(state.last_generation)?;
         let changed: Vec<_> = state
             .records
             .values()
@@ -1391,6 +1472,7 @@ impl State {
             return;
         }
         self.generation = generation;
+        self.last_generation = generation;
         self.invalidate(|_| Some(InvalidationReason::PolicyChanged), changed_at, slo);
     }
 }
@@ -1412,7 +1494,7 @@ impl Authority {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| AuthorityError::Denied)?;
         let monotonic = Instant::now();
-        if record.policy_generation != state.generation
+        if record.policy_generation != state.record_generation(&current.record)
             || !fresh(&current.record, wall_since_epoch.as_secs() as i64)
             || lease <= monotonic
         {
@@ -1570,12 +1652,10 @@ impl Live {
         let mut state = state;
         let reg = state.live.get(&self.id).ok_or(AuthorityError::Denied)?;
         if reg.invalidation.is_some()
-            || reg.generation != state.generation
             || Instant::now() >= reg.lease
-            || !state
-                .records
-                .get(&reg.record_id)
-                .is_some_and(|entry| !entry.record.revoked)
+            || !state.records.get(&reg.record_id).is_some_and(|entry| {
+                !entry.record.revoked && reg.generation == state.record_generation(&entry.record)
+            })
             || nodes
                 .into_iter()
                 .any(|name| state.masked_nodes.contains(name))

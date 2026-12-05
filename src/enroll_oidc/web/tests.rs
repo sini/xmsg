@@ -80,6 +80,14 @@ pub(crate) fn signed(header: Value, claims: Value, key: &EcdsaKeyPair) -> String
 }
 
 fn verify(provider: &Provider, token: &str) -> Result<VerifiedClaims, Error> {
+    verify_with_groups(provider, token, None)
+}
+
+fn verify_with_groups(
+    provider: &Provider,
+    token: &str,
+    groups_claim: Option<&str>,
+) -> Result<VerifiedClaims, Error> {
     let token = SignedToken::parse(token)?;
     token
         .verify(
@@ -87,7 +95,50 @@ fn verify(provider: &Provider, token: &str) -> Result<VerifiedClaims, Error> {
             &provider.config.signing_algorithms,
         )
         .map_err(|_| Error::Signature)?;
-    provider.claims(token.payload, "test-nonce", NOW)
+    provider.claims(token.payload, "test-nonce", NOW, groups_claim)
+}
+
+#[tokio::test]
+async fn viewer_groups_come_from_the_verified_id_token() {
+    let key = signing_key();
+    let flow = provider(ISSUER, &key);
+    let header = json!({"alg": "ES256", "kid": "fixture"});
+    let mut token_claims = claims(ISSUER);
+    token_claims["memberships"] = json!(["reviewers"]);
+    let token = signed(header.clone(), token_claims.clone(), &key);
+    assert!(verify(&flow, &token).unwrap().groups.is_empty());
+    assert_eq!(
+        verify_with_groups(&flow, &token, Some("memberships"))
+            .unwrap()
+            .groups,
+        ["reviewers"]
+    );
+    assert!(verify_with_groups(&flow, &token, Some("groups"))
+        .unwrap()
+        .groups
+        .is_empty());
+
+    token_claims.as_object_mut().unwrap().remove("email");
+    let group_only = signed(header.clone(), token_claims.clone(), &key);
+    let verified = verify_with_groups(&flow, &group_only, Some("memberships")).unwrap();
+    assert_eq!(verified.groups, ["reviewers"]);
+    assert_eq!(verified.email, None);
+    assert!(verify(&flow, &group_only).is_err());
+
+    token_claims["memberships"] = json!(["reviewers", 42]);
+    token_claims["email"] = json!("owner@example.test");
+    let malformed = signed(header, token_claims, &key);
+    assert!(verify_with_groups(&flow, &malformed, Some("memberships"))
+        .unwrap()
+        .groups
+        .is_empty());
+
+    let pending = flow.begin(Some("memberships".into())).unwrap();
+    let url = reqwest::Url::parse(&pending.authorization_url).unwrap();
+    assert!(url.query_pairs().any(|(key, value)| key == "scope"
+        && value
+            .split_ascii_whitespace()
+            .any(|scope| scope == "groups")));
 }
 
 #[tokio::test]
@@ -170,7 +221,7 @@ async fn token_checks_refuse_unusable_claims_and_signing_profiles() {
 async fn authorization_request_binds_code_flow_and_offline_switch() {
     let key = signing_key();
     let mut flow = provider(ISSUER, &key);
-    let pending = flow.begin().unwrap();
+    let pending = flow.begin(None).unwrap();
     let url = reqwest::Url::parse(&pending.authorization_url).unwrap();
     let query: BTreeMap<_, _> = url.query_pairs().collect();
     assert_eq!(query["response_type"], "code");
@@ -187,7 +238,7 @@ async fn authorization_request_binds_code_flow_and_offline_switch() {
     assert_eq!(query["code_challenge"], challenge.as_str());
 
     flow.offline = false;
-    let pending = flow.begin().unwrap();
+    let pending = flow.begin(None).unwrap();
     let url = reqwest::Url::parse(&pending.authorization_url).unwrap();
     let query: BTreeMap<_, _> = url.query_pairs().collect();
     assert!(query["scope"]
@@ -238,7 +289,7 @@ async fn https_discovery_exchange_and_refresh_use_the_fixture_provider() {
     )
     .await
     .unwrap();
-    let pending = provider.begin().unwrap();
+    let pending = provider.begin(None).unwrap();
     let (code, _) = fixture.authorize(&pending.authorization_url);
     assert!(matches!(
         provider.exchange(pending, &code, "wrong-state", NOW).await,
@@ -246,7 +297,7 @@ async fn https_discovery_exchange_and_refresh_use_the_fixture_provider() {
     ));
     assert!(!fixture.request_paths().iter().any(|path| path == "/token"));
 
-    let pending = provider.begin().unwrap();
+    let pending = provider.begin(None).unwrap();
     let (code, state) = fixture.authorize(&pending.authorization_url);
     fixture.set_code_claim(&code, "iss", json!(ALIAS));
     let login = provider

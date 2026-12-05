@@ -430,6 +430,55 @@ through a loopback HTTPS reverse proxy, a cross-site HTTPS OIDC IdP, and a real
 `xmsg observe-collector` polling a mTLS source node; `mission-control.web`
 remains planned until the two-MacBook live gate completes.
 
+### Planned viewer access
+
+`viewer_allowlist` matches verified email addresses. `viewer_groups` matches
+exact group names from the verified ID token. The issuer requests the
+`groups` OIDC scope when a group rule is configured and reads the
+`viewer_groups_claim` claim, which defaults to `groups`.
+
+Each entry requires a nonempty `scope` array and a Unix timestamp in
+`expires_at`. For a 30-day grant, set that timestamp to 2,592,000 seconds
+after the current time. `viewer_max_secs` limits how far into the future
+an entry can expire when the configuration is loaded. It defaults to the
+90-day maximum and can be set lower. The excerpt below uses one node scope for
+both admission methods. Replace the timestamp with the desired deadline.
+
+```json
+{
+  "viewer_allowlist": [
+    {
+      "email": "reviewer@example.org",
+      "scope": [{ "kind": "node", "node": "build.example.org" }],
+      "expires_at": 1799107200
+    }
+  ],
+  "viewer_groups": [
+    {
+      "group": "fleet-reviewers",
+      "scope": [{ "kind": "node", "node": "build.example.org" }],
+      "expires_at": 1799107200
+    }
+  ]
+}
+```
+
+An owner email from `allowlist` or `allowlist_file` cannot appear in
+`viewer_allowlist`. Signing in as an owner
+while matching a viewer group returns `role_conflict`. Multiple matching
+viewer rules must agree on scope. The earliest expiry applies.
+
+After editing the collector configuration, apply the viewer policy to
+the running collector with
+`xmsg observe-collector admin --state-dir /path/to/state apply-viewer-policy`.
+The collector reads its configured file and validates the viewer policy
+against its active owner allowlist before applying it. Applying a scope
+reduction or removal closes affected viewer
+connections and invalidates their replay cursors. An upstream group
+membership change takes effect by the expiry of the existing local session.
+The owner can list viewer access and policy changes with the `audit`
+subcommand.
+
 ### Native and machine access
 
 The TUI uses Mission Control's device grant. The owner reviews and approves the

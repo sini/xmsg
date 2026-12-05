@@ -34,6 +34,24 @@ fn runtime_allowlist_uses_private_owned_file_only() {
         settings.authority_config(vec![]).unwrap().allowlist,
         ["runtime@example.org", "second@example.org"]
     );
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let authority =
+        Authority::open(directory.path(), settings.authority_config(vec![]).unwrap()).unwrap();
+    settings.viewer_allowlist = serde_json::from_value(json!([{
+        "email": "runtime@example.org",
+        "scope": [{"kind": "fleet"}],
+        "expires_at": now_epoch_secs() + 300,
+    }]))
+    .unwrap();
+    assert!(matches!(
+        authority.apply_viewer_policy(settings.viewer_policy()),
+        Err(AuthorityError::ViewerPolicy(_)),
+    ));
+    drop(authority);
+    assert!(matches!(
+        Authority::open(directory.path(), settings.authority_config(vec![]).unwrap()),
+        Err(AuthorityError::ViewerPolicy(_)),
+    ));
 
     let link = directory.path().join("link.json");
     symlink(&path, &link).unwrap();
@@ -307,7 +325,7 @@ pub(crate) async fn suppress_and_revoke_scoped(
     record_id: &str,
 ) -> (std::time::Instant, WatchdogAbortGuard) {
     let listener = admin::bind(directory.path(), &issuer.authority).unwrap();
-    let admin = tokio::spawn(admin::serve(listener, issuer.authority.clone()));
+    let admin = tokio::spawn(admin::serve(listener, issuer.authority.clone(), None));
     let tick = issuer.authority.watchdog_tick_for_test();
     let watchdog = tokio::spawn(issuer.authority.clone().watchdog());
     issuer.authority.suppress_push_for_test();
@@ -427,13 +445,147 @@ fn request_cookie(response: &WebResponse, name: &str) -> header::HeaderMap {
     headers
 }
 
-async fn login(issuer: &Issuer, oidc: &Fixture) -> WebResponse {
+pub(super) async fn login(issuer: &Issuer, oidc: &Fixture) -> WebResponse {
+    login_with_claims(issuer, oidc, &[]).await
+}
+
+async fn login_with_claims(
+    issuer: &Issuer,
+    oidc: &Fixture,
+    claims: &[(&str, Value)],
+) -> WebResponse {
     let begin = issuer.begin().unwrap();
     let headers = request_cookie(&begin, FLOW_COOKIE);
     let (code, state) = oidc.authorize(begin.headers()[header::LOCATION].to_str().unwrap());
+    for (claim, value) in claims {
+        oidc.set_code_claim(&code, claim, value.clone());
+    }
     issuer
         .callback(Some(&format!("code={code}&state={state}")), &headers)
         .await
+}
+
+#[tokio::test]
+async fn signed_group_login_admits_only_the_bound_viewer_and_audits_role_conflict() {
+    let oidc = Fixture::new_at(now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut settings = config(&oidc.issuer());
+    settings.viewer_groups_claim = "memberships".into();
+    settings.viewer_groups = serde_json::from_value(json!([{
+        "group": "reviewers",
+        "scope": [{"kind": "node", "node": "fixture.node"}],
+        "expires_at": now_epoch_secs() + 300,
+    }]))
+    .unwrap();
+    let issuer = issuer_with_config(&oidc, &directory, false, settings).await;
+
+    let wrong_issuer = login_with_claims(
+        &issuer,
+        &oidc,
+        &[
+            ("memberships", json!(["reviewers"])),
+            ("iss", json!("https://elsewhere.example")),
+        ],
+    )
+    .await;
+    assert_eq!(wrong_issuer.status(), StatusCode::UNAUTHORIZED);
+    for claim in [Value::Null, json!(["unrelated"]), json!(["reviewers", 42])] {
+        let refused = login_with_claims(
+            &issuer,
+            &oidc,
+            &[("memberships", claim), ("email", Value::Null)],
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    }
+    let conflict =
+        login_with_claims(&issuer, &oidc, &[("memberships", json!(["reviewers"]))]).await;
+    assert_eq!(conflict.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        conflict.into_body().collect().await.unwrap().to_bytes(),
+        "role_conflict\n",
+    );
+    assert!(issuer.authority.list().unwrap().is_empty());
+    assert!(issuer
+        .authority
+        .audit_records()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.action == "role_conflict"));
+
+    let viewer = login_with_claims(
+        &issuer,
+        &oidc,
+        &[
+            ("memberships", json!(["reviewers"])),
+            ("email", Value::Null),
+        ],
+    )
+    .await;
+    assert_eq!(viewer.status(), StatusCode::OK);
+    let headers = request_cookie(&viewer, SESSION_COOKIE);
+    let (_, record) = issuer.browser_reader(&headers).await.unwrap();
+    assert_eq!(record.class, Class::Viewer);
+    assert_eq!(
+        transport::grants(&record),
+        &[authority::Scope::Node {
+            node: "fixture.node".into()
+        }],
+    );
+}
+
+pub(super) async fn viewer_fixture(oidc: &Fixture, directory: &TempDir) -> (Arc<Issuer>, String) {
+    let mut settings = config(&oidc.issuer());
+    settings.allowlist = Some(vec!["owner@example.org".into()]);
+    settings.viewer_allowlist = serde_json::from_value(json!([{
+        "email": "alice@example.org",
+        "scope": [{"kind": "node", "node": "fixture.node"}],
+        "expires_at": now_epoch_secs() + 300,
+    }]))
+    .unwrap();
+    let (prepared, authority) = prepared_fixture(oidc, directory, false, settings).await;
+    let issuer = Issuer::start_with_command_authority_for_test(
+        prepared,
+        authority,
+        Arc::new(command::ExactCommandAuthorityFixture::default()),
+    );
+    let callback = login(&issuer, oidc).await;
+    assert_eq!(callback.status(), StatusCode::OK);
+    let cookie = set_cookie_header(&callback, SESSION_COOKIE);
+    let cookie_header = cookie.split(';').next().unwrap().to_owned();
+    (issuer, cookie_header)
+}
+
+#[tokio::test]
+async fn viewer_cookie_cannot_open_or_review_device_grants() {
+    let oidc = Fixture::new_at(now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (issuer, cookie_header) = viewer_fixture(&oidc, &directory).await;
+    let handle = cookie_header.split_once('=').unwrap().1;
+    let body = format!("csrf={}&action=review&user_code=ABCD1234", csrf(handle));
+    for (method, path) in [
+        (Method::GET, "/device"),
+        (Method::POST, "/device"),
+        (Method::POST, "/oauth/device_authorization"),
+        (Method::POST, "/oauth/token"),
+    ] {
+        let (status, _, _) = send_to_issuer(
+            &issuer,
+            None,
+            method,
+            path,
+            vec![
+                ("cookie", &cookie_header),
+                ("origin", "https://collector.example"),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            body.as_bytes(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(issuer.authority.list().unwrap().len(), 1);
+    assert_eq!(issuer.devices.review_counts(), (0, 0));
 }
 
 #[tokio::test]

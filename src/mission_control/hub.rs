@@ -89,7 +89,11 @@ impl Hub {
         self.key.epoch()
     }
 
-    pub(super) fn cursor(&self, seq: u64, partition: &Partition) -> String {
+    pub(super) fn cursor(
+        &self,
+        seq: u64,
+        partition: &Partition,
+    ) -> Result<String, ring::error::Unspecified> {
         self.key.issue(seq, partition)
     }
 
@@ -257,8 +261,7 @@ impl Hub {
             let mut items: Vec<_> = self
                 .attention
                 .values()
-                .filter(|item| projection.attention_allowed(&item.node, item.endpoint.as_deref()))
-                .cloned()
+                .filter_map(|item| projection.project_attention(item))
                 .collect();
             items.sort_by(|a, b| (a.since, &a.id).cmp(&(b.since, &b.id)));
             items
@@ -374,11 +377,18 @@ impl Hub {
             .iter()
             .filter(|entry| entry.update.seq > seq && self.current(&entry.update))
         {
-            if projection.project_delta(&entry.update.delta).is_none() {
+            let Some(delta) = projection.project_delta(&entry.update.delta) else {
                 continue;
-            }
-            bytes = bytes.saturating_add(entry.bytes);
-            history.push(entry);
+            };
+            let projected_bytes = if projection.viewer {
+                serde_json::to_vec(&delta)
+                    .map_err(|_| Reset::SlowConsumer)?
+                    .len()
+            } else {
+                entry.bytes
+            };
+            bytes = bytes.saturating_add(projected_bytes);
+            history.push((entry, projected_bytes));
         }
         let original = history.len();
         if !replaying
@@ -387,14 +397,14 @@ impl Hub {
         {
             let mut keys = std::collections::HashSet::new();
             history.reverse();
-            history.retain(|&entry| {
+            history.retain(|&(entry, projected_bytes)| {
                 let keep = entry
                     .update
                     .delta
                     .coalesce_key()
                     .is_none_or(|key| keys.insert(key));
                 if !keep {
-                    bytes -= entry.bytes;
+                    bytes -= projected_bytes;
                 }
                 keep
             });
@@ -409,14 +419,14 @@ impl Hub {
         let mut events = Vec::new();
         let mut through = seq;
         let mut queued_bytes = 0usize;
-        for entry in history {
+        for (entry, projected_bytes) in history {
             if events.len() == cap
                 || (!events.is_empty()
-                    && queued_bytes.saturating_add(entry.bytes) > self.limits.queue_bytes)
+                    && queued_bytes.saturating_add(projected_bytes) > self.limits.queue_bytes)
             {
                 break;
             }
-            queued_bytes = queued_bytes.saturating_add(entry.bytes);
+            queued_bytes = queued_bytes.saturating_add(projected_bytes);
             through = entry.update.seq;
             let Some(delta) = projection.project_delta(&entry.update.delta) else {
                 continue;
@@ -476,6 +486,120 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vr3_viewer_projection_filters_snapshot_attention_live_and_replay() {
+        use serde_json::json;
+
+        let mut hub = Hub::new(ReplayLimits {
+            events: 128,
+            bytes: 256 * 1024,
+            window: Duration::from_secs(120),
+            queue_bytes: 256 * 1024,
+            queue_messages: 128,
+        })
+        .unwrap();
+        let now = Instant::now();
+        let node: Node = serde_json::from_value(json!({
+            "node": "a", "status": "healthy", "delivery": "live", "history_hidden": false,
+            "via_hub": "private-peer", "endpoints_truncated": true,
+            "endpoints": [{
+                "descriptor": {
+                    "id": "runner@a", "node": "a", "kind": "instance",
+                    "harness": "claude", "state": "registered", "label": "private-label",
+                    "context": {"worktree": "/private/worktree", "generation": 1,
+                        "updated_at": 3, "stale": false}
+                },
+                "activity": {
+                    "state": "blocked", "block": "input", "reason": "contradictory",
+                    "state_epoch": "0123456789abcdef0123456789abcdef",
+                    "incarnation": 2, "revision": 17, "changed_at": 3, "fresh_at": 4
+                }
+            }],
+            "exchanges": [{"event": {
+                "sequence": 1, "observed_at": 5, "persisted_at": 5,
+                "kind": "message_recorded", "available": "not_recorded",
+                "from": "runner@a", "to": "peer@b", "message_id": "private-message"
+            }}],
+            "source_gaps": []
+        }))
+        .unwrap();
+        let other = Node {
+            node: "b".into(),
+            endpoints: vec![],
+            exchanges: vec![],
+            ..node.clone()
+        };
+        let item: Attention = serde_json::from_value(json!({
+            "id": "first", "kind": "blocked_input", "node": "a", "endpoint": "runner@a",
+            "since": 3, "detail": {"reason": "contradictory", "delivery": "live"}
+        }))
+        .unwrap();
+        let hidden = Attention {
+            id: "private-attention".into(),
+            node: "b".into(),
+            endpoint: Some("peer@b".into()),
+            ..item.clone()
+        };
+        let exchange = Delta::Exchange {
+            node: "a".into(),
+            event: node.exchanges[0].event.clone(),
+        };
+        hub.apply(node, vec![item], vec![exchange], 5, now).unwrap();
+        hub.apply(other, vec![hidden], vec![], 5, now).unwrap();
+
+        let grants = [Scope::Node { node: "a".into() }];
+        let fleet = Projection {
+            viewer: true,
+            scope: &Scope::Fleet,
+            grants: &grants,
+            masked: &|_| false,
+            activity: true,
+        };
+        let detail = Projection {
+            scope: &grants[0],
+            ..fleet
+        };
+        let attention = Projection {
+            scope: &Scope::Attention,
+            ..fleet
+        };
+        let assert_safe = |wire: String| {
+            for canary in ["private-", "/private/", "peer@b", "contradictory"] {
+                assert!(!wire.contains(canary), "viewer leaked {canary}: {wire}");
+            }
+        };
+        for projection in [&fleet, &detail] {
+            let snapshot = hub.snapshot(projection);
+            assert_eq!(snapshot.nodes.len(), 1);
+            assert_eq!(snapshot.nodes[0].endpoints.len(), 1);
+            assert!(!snapshot.nodes[0].endpoints_truncated);
+            assert!(snapshot.nodes[0].exchanges.is_empty());
+            assert_safe(serde_json::to_string(&snapshot.nodes).unwrap());
+        }
+        let requests = hub.snapshot(&attention).attention.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_safe(serde_json::to_string(&requests).unwrap());
+        for projection in [&detail, &attention] {
+            for replaying in [false, true] {
+                let batch = hub
+                    .project_after(0, projection, 10, replaying, now)
+                    .unwrap();
+                assert!(!batch.events.is_empty());
+                for event in batch.events {
+                    assert_eq!(event.delta.node(), "a");
+                    assert_safe(serde_json::to_string(&event.delta).unwrap());
+                }
+            }
+        }
+        for node in ["b", "missing"] {
+            let denied = Projection {
+                scope: &Scope::Node { node: node.into() },
+                ..fleet
+            };
+            assert!(!hub.scope_available(&denied));
+        }
+    }
+
+    #[test]
     fn snapshot_watermark_is_followed_by_ordered_replay_or_reset() {
         let mut hub = Hub::new(ReplayLimits {
             events: 2,
@@ -493,12 +617,13 @@ mod tests {
         };
         hub.append(event(), 12, now).unwrap();
         let snapshot = hub.snapshot(&Projection {
+            viewer: false,
             scope: &Scope::Fleet,
             grants: &[Scope::Fleet],
             masked: &|_| false,
             activity: true,
         });
-        let cursor = hub.cursor(snapshot.watermark, &partition);
+        let cursor = hub.cursor(snapshot.watermark, &partition).unwrap();
         hub.append(event(), 13, now).unwrap();
         hub.append(event(), 14, now).unwrap();
         let after = hub.resume(&cursor, &partition, now).unwrap();
@@ -528,6 +653,7 @@ mod tests {
         .unwrap();
         let now = Instant::now();
         let projection = Projection {
+            viewer: false,
             scope: &Scope::Fleet,
             grants: &[Scope::Fleet],
             masked: &|_| false,
@@ -577,6 +703,7 @@ mod tests {
             endpoint: "agent@laptop".into(),
         };
         let scoped = Projection {
+            viewer: false,
             scope: &Scope::Fleet,
             grants: std::slice::from_ref(&restricted),
             masked: &|_| false,

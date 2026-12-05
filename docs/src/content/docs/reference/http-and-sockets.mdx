@@ -730,6 +730,14 @@ returns `access_token`, `token_type`, and `expires_in` with
 `Cache-Control: no-store`. Early polls get `slow_down`. Each early poll
 increases the required interval by five seconds.
 
+### Planned viewer credential
+
+The viewer class uses the browser's `__Host-mc_session` cookie for the
+roster, logout, and WebSocket upgrade. The WebSocket exposes scoped,
+coarse roster and attention metadata. Device review and commands refuse a
+viewer cookie. Viewer sessions have no `commands` or `executor` capability.
+The history request is reserved for a later release.
+
 ### Issuer defaults
 
 | Setting under `mission_control` | Default |

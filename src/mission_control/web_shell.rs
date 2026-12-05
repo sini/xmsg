@@ -1,6 +1,8 @@
 use super::assets::{CSS_PATH, JS_PATH};
 use super::hub::Snapshot;
-use super::protocol::{Delivery, Status};
+use super::protocol::{Delivery, Endpoint, Status};
+use crate::activity::{ActivityState, BlockKind};
+use crate::observe_export::RegistrationState;
 use hyper::header::HeaderMap;
 use std::fmt::Write as _;
 
@@ -50,6 +52,38 @@ pub(super) fn callback_bridge() -> &'static str {
 }
 
 pub(super) fn authenticated_shell(csrf_token: &str, snapshot: Option<&Snapshot>) -> String {
+    render_authenticated_shell(csrf_token, snapshot, false)
+}
+
+pub(super) fn authenticated_shell_for_viewer(
+    csrf_token: &str,
+    snapshot: Option<&Snapshot>,
+) -> String {
+    render_authenticated_shell(csrf_token, snapshot, true)
+}
+
+fn viewer_state(endpoint: &Endpoint) -> &'static str {
+    if endpoint.descriptor.state == RegistrationState::Released {
+        return "ended";
+    }
+    match endpoint
+        .activity
+        .as_ref()
+        .map(|activity| (activity.state, activity.block))
+    {
+        Some((ActivityState::Working, _)) => "working",
+        Some((ActivityState::Idle, _)) => "idle",
+        Some((ActivityState::Blocked, Some(BlockKind::Permission))) => "needs approval",
+        Some((ActivityState::Blocked, Some(BlockKind::Input))) => "needs input",
+        _ => "unknown",
+    }
+}
+
+fn render_authenticated_shell(
+    csrf_token: &str,
+    snapshot: Option<&Snapshot>,
+    viewer: bool,
+) -> String {
     let mut ssr = String::new();
     if let Some(snap) = snapshot {
         if snap.nodes.is_empty() {
@@ -84,28 +118,59 @@ pub(super) fn authenticated_shell(csrf_token: &str, snapshot: Option<&Snapshot>)
                 } else if node.endpoints.is_empty() {
                     ssr.push_str("<p class=\"mc-muted\">No active endpoints.</p>");
                 } else {
-                    ssr.push_str("<table class=\"mc-table\"><thead><tr><th scope=\"col\">Agent</th><th scope=\"col\">Harness</th><th scope=\"col\">State</th><th scope=\"col\">Manage</th></tr></thead><tbody>");
+                    ssr.push_str("<table class=\"mc-table\"><thead><tr><th scope=\"col\">Agent</th><th scope=\"col\">Harness</th><th scope=\"col\">State</th>");
+                    if viewer {
+                        ssr.push_str("<th scope=\"col\">Changed</th>");
+                    } else {
+                        ssr.push_str("<th scope=\"col\">Manage</th>");
+                    }
+                    ssr.push_str("</tr></thead><tbody>");
                     for ep in &node.endpoints {
-                        let label = ep
-                            .descriptor
-                            .label
-                            .as_deref()
-                            .map(|l| {
-                                format!("{} ({})", escape_html(l), escape_html(&ep.descriptor.id))
-                            })
-                            .unwrap_or_else(|| escape_html(&ep.descriptor.id));
+                        let label = if viewer {
+                            escape_html(&ep.descriptor.id)
+                        } else {
+                            ep.descriptor
+                                .label
+                                .as_deref()
+                                .map(|l| {
+                                    format!(
+                                        "{} ({})",
+                                        escape_html(l),
+                                        escape_html(&ep.descriptor.id)
+                                    )
+                                })
+                                .unwrap_or_else(|| escape_html(&ep.descriptor.id))
+                        };
                         let harness_json = serde_json::to_string(&ep.descriptor.harness)
                             .unwrap_or_else(|_| "\"unknown\"".to_owned());
                         let harness = escape_html(harness_json.trim_matches('"'));
-                        let state = ep
-                            .activity
-                            .as_ref()
-                            .map(|a| format!("{:?}", a.state).to_lowercase())
-                            .unwrap_or_else(|| "unknown".to_owned());
+                        let state = if viewer {
+                            viewer_state(ep).to_owned()
+                        } else {
+                            ep.activity
+                                .as_ref()
+                                .map(|a| format!("{:?}", a.state).to_lowercase())
+                                .unwrap_or_else(|| "unknown".to_owned())
+                        };
                         let _ = write!(
                             ssr,
-                            "<tr><td>{label}</td><td class=\"mc-mono\">{harness}</td><td>{state}</td><td class=\"mc-muted\">Disabled: inspect-only rollout</td></tr>"
+                            "<tr><td>{label}</td><td class=\"mc-mono\">{harness}</td><td>{state}</td>"
                         );
+                        if viewer {
+                            let changed = ep.activity.as_ref().and_then(|activity| {
+                                chrono::DateTime::from_timestamp(activity.changed_at, 0)
+                            });
+                            if let Some(changed) = changed {
+                                let _ = write!(ssr, "<td>{}</td>", changed.to_rfc3339());
+                            } else {
+                                ssr.push_str("<td>—</td>");
+                            }
+                        } else {
+                            ssr.push_str(
+                                "<td class=\"mc-muted\">Disabled: inspect-only rollout</td>",
+                            );
+                        }
+                        ssr.push_str("</tr>");
                     }
                     ssr.push_str("</tbody></table>");
                 }
@@ -113,7 +178,15 @@ pub(super) fn authenticated_shell(csrf_token: &str, snapshot: Option<&Snapshot>)
             }
         }
     }
+    let (device, role) = if viewer {
+        ("", " data-viewer=\"true\"")
+    } else {
+        (
+            "<a class=\"mc-btn\" href=\"/device\">Connect a device</a>",
+            "",
+        )
+    };
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Mission Control</title><link rel=\"stylesheet\" href=\"{CSS_PATH}\"><script defer src=\"{JS_PATH}\"></script></head><body><main><header class=\"mc-shell-bar\"><h1>Mission Control</h1><nav class=\"mc-shell-actions\"><a class=\"mc-btn\" href=\"/device\">Connect a device</a><form method=\"post\" action=\"/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf_token}\"><button class=\"mc-btn\" type=\"submit\">Sign out</button></form></nav></header><div id=\"mc-live\"></div><div id=\"mc-ssr\">{ssr}</div></main></body></html>"
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Mission Control</title><link rel=\"stylesheet\" href=\"{CSS_PATH}\"><script defer src=\"{JS_PATH}\"></script></head><body><main><header class=\"mc-shell-bar\"><h1>Mission Control</h1><nav class=\"mc-shell-actions\">{device}<form method=\"post\" action=\"/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf_token}\"><button class=\"mc-btn\" type=\"submit\">Sign out</button></form></nav></header><div id=\"mc-live\"{role}></div><div id=\"mc-ssr\">{ssr}</div></main></body></html>"
     )
 }

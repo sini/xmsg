@@ -65,6 +65,7 @@ pub struct Pending {
     verifier: PkceCodeVerifier,
     provider: Arc<Keys>,
     metadata: CoreProviderMetadata,
+    groups_claim: Option<String>,
 }
 
 impl Pending {
@@ -75,6 +76,7 @@ impl Pending {
 
 pub struct Login {
     pub claims: VerifiedClaims,
+    pub groups_claim: Option<String>,
     pub refresh_token: Option<String>,
 }
 
@@ -262,7 +264,7 @@ impl Provider {
         })
     }
 
-    pub fn begin(&self) -> Result<Pending, Error> {
+    pub fn begin(&self, groups_claim: Option<String>) -> Result<Pending, Error> {
         let metadata = self.keys.snapshot()?;
         let client = OidcClient::from_provider_metadata(
             metadata.clone(),
@@ -280,6 +282,9 @@ impl Provider {
             .set_pkce_challenge(challenge)
             .add_scope(Scope::new("email".into()))
             .add_extra_param("response_mode", "query");
+        if groups_claim.is_some() {
+            request = request.add_scope(Scope::new("groups".into()));
+        }
         if self.offline {
             if metadata.scopes_supported().is_some_and(|scopes| {
                 scopes
@@ -300,6 +305,7 @@ impl Provider {
             verifier,
             provider: Arc::clone(&self.keys),
             metadata,
+            groups_claim,
         })
     }
 
@@ -336,9 +342,15 @@ impl Provider {
             verified = signed.verify(&updated, &self.config.signing_algorithms);
         }
         verified.map_err(|_| Error::Signature)?;
-        let claims = self.claims(signed.payload, pending.nonce.secret(), now)?;
+        let claims = self.claims(
+            signed.payload,
+            pending.nonce.secret(),
+            now,
+            pending.groups_claim.as_deref(),
+        )?;
         Ok(Login {
             claims,
+            groups_claim: pending.groups_claim,
             refresh_token: response
                 .refresh_token
                 .filter(|value| self.offline && !value.is_empty()),
@@ -420,7 +432,13 @@ impl Provider {
         })
     }
 
-    fn claims(&self, payload: &str, nonce: &str, now: i64) -> Result<VerifiedClaims, Error> {
+    fn claims(
+        &self,
+        payload: &str,
+        nonce: &str,
+        now: i64,
+        groups_claim: Option<&str>,
+    ) -> Result<VerifiedClaims, Error> {
         let bytes = URL_SAFE_NO_PAD.decode(payload).map_err(|_| Error::Token)?;
         let claims: Claims = serde_json::from_slice(&bytes).map_err(|_| Error::Token)?;
         if claims.iss != self.config.issuer && !self.config.accepted_iss.contains(&claims.iss) {
@@ -450,16 +468,22 @@ impl Provider {
         }
         let email = claims
             .email
-            .filter(|email| claims.email_verified && !email.is_empty())
-            .ok_or(Error::Token)?;
+            .filter(|email| claims.email_verified && !email.is_empty());
+        let groups = groups_claim
+            .and_then(|name| claims.extra.get(name))
+            .and_then(|value| Vec::<String>::deserialize(value).ok())
+            .unwrap_or_default();
+        if email.is_none() && groups.is_empty() {
+            return Err(Error::Token);
+        }
         Ok(VerifiedClaims {
             provider: self.config.issuer.clone(),
             iss: claims.iss,
             sub: claims.sub,
-            email: Some(email),
-            email_verified: true,
+            email_verified: email.is_some(),
+            email,
             hd: None,
-            groups: Vec::new(),
+            groups,
             preferred_username: None,
         })
     }
@@ -584,6 +608,8 @@ struct Claims {
     email: Option<String>,
     #[serde(default)]
     email_verified: bool,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[cfg(test)]

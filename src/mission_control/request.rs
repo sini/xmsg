@@ -69,6 +69,15 @@ pub(super) struct RequestError {
 }
 
 pub(super) fn decode(bytes: &[u8], depth: usize, strings: usize) -> Result<Request, RequestError> {
+    decode_for_role(bytes, depth, strings, false)
+}
+
+pub(super) fn decode_for_role(
+    bytes: &[u8],
+    depth: usize,
+    strings: usize,
+    viewer: bool,
+) -> Result<Request, RequestError> {
     let bad = |reply| RequestError {
         code: Code::BadMessage,
         reply,
@@ -91,6 +100,12 @@ pub(super) fn decode(bytes: &[u8], depth: usize, strings: usize) -> Result<Reque
         .ok_or_else(|| bad(reply))?
     {
         "hello" | "subscribe" | "unsubscribe" => {}
+        "prepare" | "commit" | "lookup" | "history" if viewer => {
+            return Err(RequestError {
+                code: Code::Forbidden,
+                reply,
+            })
+        }
         "prepare" | "commit" | "lookup" => {
             return Err(RequestError {
                 code: Code::Unsupported,

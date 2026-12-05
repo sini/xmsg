@@ -27,11 +27,14 @@ export class RosterRenderer {
   private readonly liveRoot: HTMLElement;
   private readonly ssrRoot: HTMLElement | null;
   private readonly liveRegion: HTMLElement;
+  private readonly viewer: boolean;
+  private view: "roster" | "requests" = "roster";
   private announceTimer: number | null = null;
 
   constructor(liveRoot: HTMLElement, ssrRoot: HTMLElement | null) {
     this.liveRoot = liveRoot;
     this.ssrRoot = ssrRoot;
+    this.viewer = liveRoot.dataset.viewer === "true";
     this.liveRegion = el("div", "mc-sr-only");
     this.liveRegion.setAttribute("aria-live", "polite");
     this.liveRegion.setAttribute("aria-atomic", "true");
@@ -104,24 +107,114 @@ export class RosterRenderer {
 
     // Roster body (suppressed when stoppedAuth)
     if (!store.stoppedAuth && hasSynced) {
-      if (allNodes.length === 0) {
-        frag.appendChild(el("p", "mc-empty", "No nodes configured in scope."));
+      frag.appendChild(this.renderViewPicker(store, cb));
+      if (this.view === "requests") {
+        frag.appendChild(this.renderRequests(store, serverNow, cb));
       } else {
-        for (const nv of allNodes) {
-          frag.appendChild(this.renderNodeSection(store, nv, serverNow, cb));
+        if (allNodes.length === 0) {
+          frag.appendChild(el("p", "mc-empty", "No nodes configured in scope."));
+        } else {
+          for (const nv of allNodes) {
+            frag.appendChild(this.renderNodeSection(store, nv, serverNow, cb));
+          }
         }
-      }
 
-      if (store.selectedNode) {
-        const detailNode = store.nodes.get(store.selectedNode);
-        if (detailNode) {
-          frag.appendChild(this.renderDetail(store, detailNode, serverNow, cb));
+        if (store.selectedNode) {
+          const detailNode = store.nodes.get(store.selectedNode);
+          if (detailNode) {
+            frag.appendChild(this.renderDetail(store, detailNode, serverNow, cb));
+          }
         }
       }
     }
 
+    const focusedView = document.activeElement?.getAttribute("data-mc-view");
     this.liveRoot.replaceChildren(frag);
+    if (focusedView) {
+      for (const button of this.liveRoot.querySelectorAll<HTMLElement>("[data-mc-view]")) {
+        if (button.getAttribute("data-mc-view") === focusedView) button.focus();
+      }
+    }
     this.flushAnnouncements(store);
+  }
+
+  private renderViewPicker(store: RosterStore, cb: RenderCallbacks): HTMLElement {
+    const nav = el("nav", "mc-shell-actions mc-views");
+    nav.setAttribute("aria-label", "Mission Control views");
+    for (const [view, label] of [["roster", "Roster"], ["requests", "Requests"]] as const) {
+      const button = el("button", "mc-btn", label);
+      button.type = "button";
+      button.setAttribute("data-mc-view", view);
+      button.setAttribute("aria-pressed", String(this.view === view));
+      button.addEventListener("click", () => {
+        this.view = view;
+        this.render(store, Date.now(), cb);
+      });
+      nav.appendChild(button);
+    }
+    return nav;
+  }
+
+  private renderRequests(store: RosterStore, serverNowMs: number, cb: RenderCallbacks): HTMLElement {
+    const panel = el("section", "mc-node");
+    panel.appendChild(el("h2", "mc-node-name", "Requests"));
+    if (!store.subs.get("att")?.synced) {
+      panel.appendChild(el("p", "mc-muted", "Waiting for attention data."));
+      return panel;
+    }
+
+    const requests = el("ul", "mc-requests");
+    const coverage = el("ul");
+    const items = [...store.attention.values()].sort((a, b) => a.since - b.since || a.id.localeCompare(b.id));
+    for (const item of items) {
+      const age = formatAgeMs(serverNowMs - item.since);
+      if (item.kind === "blocked_input" || item.kind === "blocked_permission") {
+        if (!item.endpoint || store.nodes.get(item.node)?.history_hidden) continue;
+        const label = item.kind === "blocked_input" ? "needs input" : "needs approval";
+        const row = el("li", undefined, `${item.node} · ${item.endpoint} · ${label} · ${age} ago`);
+        row.setAttribute("data-request-id", item.id);
+        if (!this.viewer && item.detail.reason) {
+          row.appendChild(el("span", "mc-muted", ` — ${item.detail.reason}`));
+        }
+        const node = store.nodes.get(item.node);
+        if (node && node.status !== "removed_retained") {
+          const detail = el("button", "mc-btn mc-btn-small", "Node detail");
+          detail.type = "button";
+          detail.addEventListener("click", () => {
+            this.view = "roster";
+            cb.onSelectNode(item.node);
+          });
+          row.appendChild(detail);
+        }
+        if (!this.viewer) {
+          const decide = el("button", "mc-btn mc-btn-small", "Decisions: not yet available");
+          decide.type = "button";
+          decide.disabled = true;
+          row.appendChild(decide);
+        }
+        requests.appendChild(row);
+      } else {
+        const status = item.kind.replaceAll("_", " ");
+        const row = el("li", undefined, `${item.node} · ${status} · ${age} ago`);
+        row.setAttribute("data-coverage-id", item.id);
+        coverage.appendChild(row);
+      }
+    }
+    panel.appendChild(requests.childElementCount ? requests : el("p", "mc-muted", "No open requests."));
+    if (coverage.childElementCount) {
+      panel.appendChild(el("h3", undefined, "Coverage"));
+      panel.appendChild(coverage);
+    }
+    return panel;
+  }
+
+  private displayActivity(ep: EndpointEntry): { glyph: string; label: string } {
+    if (!this.viewer) return activityGlyph(ep.activity, ep.descriptor.kind);
+    if (ep.descriptor.state === "released" || ep.descriptor.state === "closed") {
+      return { glyph: "·", label: "ended" };
+    }
+    if (ep.activity?.block === "permission") return { glyph: "▲", label: "needs approval" };
+    return activityGlyph(ep.activity && { ...ep.activity, reason: undefined });
   }
 
   private renderNodeSection(
@@ -184,7 +277,7 @@ export class RosterRenderer {
     }
 
     const sorted = sortEndpoints(nv.endpoints, nodeStale);
-    const showEvidenceCol = sorted.some((ep) => {
+    const showEvidenceCol = !this.viewer && sorted.some((ep) => {
       if (!ep.activity) return false;
       return Math.abs(ep.activity.fresh_at - ep.activity.changed_at) > 60;
     });
@@ -194,7 +287,7 @@ export class RosterRenderer {
     const headRow = el("tr");
     const cols = ["Agent", "Harness", "Activity", "Changed"];
     if (showEvidenceCol) cols.push("Evidence");
-    cols.push("Manage");
+    if (!this.viewer) cols.push("Manage");
     for (const c of cols) {
       const th = el("th", undefined, c);
       th.setAttribute("scope", "col");
@@ -245,10 +338,10 @@ export class RosterRenderer {
 
     // Activity: glyph + state label + plain reason + stale tag
     const actTd = el("td");
-    const g = activityGlyph(ep.activity, ep.descriptor.kind);
+    const g = this.displayActivity(ep);
     actTd.appendChild(el("span", "mc-glyph", g.glyph));
     actTd.appendChild(el("span", "mc-act-label", ` ${g.label}`));
-    if (ep.activity?.reason) {
+    if (!this.viewer && ep.activity?.reason) {
       actTd.appendChild(el("span", "mc-muted", ` — ${plainReason(ep.activity.reason)}`));
     }
     if (stale) {
@@ -266,8 +359,7 @@ export class RosterRenderer {
       tr.appendChild(el("td", "mc-mono", evText));
     }
 
-    // Manage: one-line disabled reason in roster
-    tr.appendChild(el("td", "mc-muted", "Disabled: inspect-only rollout"));
+    if (!this.viewer) tr.appendChild(el("td", "mc-muted", "Disabled: inspect-only rollout"));
     return tr;
   }
 
@@ -288,15 +380,16 @@ export class RosterRenderer {
     head.appendChild(closeBtn);
     panel.appendChild(head);
 
-    // Single disabled Manage control (inspect-only rollout)
-    const manageBox = el("div", "mc-manage-box");
-    const manageBtn = el("button", "mc-btn", "Manage");
-    manageBtn.setAttribute("type", "button");
-    manageBtn.disabled = true;
-    manageBtn.setAttribute("aria-disabled", "true");
-    manageBox.appendChild(manageBtn);
-    manageBox.appendChild(el("span", "mc-muted", "Disabled: inspect-only rollout"));
-    panel.appendChild(manageBox);
+    if (!this.viewer) {
+      const manageBox = el("div", "mc-manage-box");
+      const manageBtn = el("button", "mc-btn", "Manage");
+      manageBtn.type = "button";
+      manageBtn.disabled = true;
+      manageBtn.setAttribute("aria-disabled", "true");
+      manageBox.appendChild(manageBtn);
+      manageBox.appendChild(el("span", "mc-muted", "Disabled: inspect-only rollout"));
+      panel.appendChild(manageBox);
+    }
 
     if (nv.history_hidden) {
       panel.appendChild(el("p", "mc-muted", "History masked."));
@@ -308,7 +401,10 @@ export class RosterRenderer {
     const table = el("table", "mc-table");
     const thead = el("thead");
     const hr = el("tr");
-    for (const c of ["Agent", "Harness", "Activity", "Wire reason", "Changed", "Evidence"]) {
+    const columns = this.viewer
+      ? ["Agent", "Harness", "Activity", "Changed"]
+      : ["Agent", "Harness", "Activity", "Wire reason", "Changed", "Evidence"];
+    for (const c of columns) {
       const th = el("th", undefined, c);
       th.setAttribute("scope", "col");
       hr.appendChild(th);
@@ -321,11 +417,12 @@ export class RosterRenderer {
       const tr = el("tr");
       tr.appendChild(el("td", "mc-mono", ep.descriptor.label ? `${ep.descriptor.label} (${ep.descriptor.id})` : ep.descriptor.id));
       tr.appendChild(el("td", "mc-mono", ep.descriptor.harness));
-      const g = activityGlyph(ep.activity, ep.descriptor.kind);
-      tr.appendChild(el("td", undefined, `${g.glyph} ${g.label}${ep.activity?.reason ? ` — ${plainReason(ep.activity.reason)}` : ""}`));
-      tr.appendChild(el("td", "mc-mono", ep.activity?.reason ?? "—"));
+      const g = this.displayActivity(ep);
+      const reason = this.viewer ? undefined : ep.activity?.reason;
+      tr.appendChild(el("td", undefined, `${g.glyph} ${g.label}${reason ? ` — ${plainReason(reason)}` : ""}`));
+      if (!this.viewer) tr.appendChild(el("td", "mc-mono", reason ?? "—"));
       tr.appendChild(el("td", "mc-mono", ep.activity ? formatAgeMs(serverNowMs - ep.activity.changed_at * 1000) : "—"));
-      tr.appendChild(el("td", "mc-mono", ep.activity ? formatAgeMs(serverNowMs - ep.activity.fresh_at * 1000) : "—"));
+      if (!this.viewer) tr.appendChild(el("td", "mc-mono", ep.activity ? formatAgeMs(serverNowMs - ep.activity.fresh_at * 1000) : "—"));
       tbody.appendChild(tr);
     }
     table.appendChild(tbody);

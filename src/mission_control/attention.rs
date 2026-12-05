@@ -105,13 +105,18 @@ pub(super) fn derive(node: &Node, condition: &ObservedCondition) -> Vec<Attentio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mission_control::protocol::Delivery;
+    use crate::activity::hook::normalize_hook_payload;
+    use crate::activity::{
+        ActivityEngine, ActivityFrame, ActivityHarness, BindingOutcome, OwnerProof, OwnerResolver,
+        ProofFlags,
+    };
+    use crate::mission_control::protocol::{Delivery, Endpoint};
+    use crate::observe_export::{EndpointDescriptor, EndpointKind, Harness, RegistrationState};
 
-    #[test]
-    fn unreachable_takes_precedence_and_ids_survive_new_clock_observations() {
-        let node = Node {
+    fn fixture_node(status: Status) -> Node {
+        Node {
             node: "laptop".into(),
-            status: Status::Stale,
+            status,
             delivery: Delivery::Delayed,
             last_success_at: None,
             last_source_at: None,
@@ -123,7 +128,12 @@ mod tests {
             endpoints_truncated: false,
             exchanges: vec![],
             source_gaps: vec![],
-        };
+        }
+    }
+
+    #[test]
+    fn unreachable_takes_precedence_and_ids_survive_new_clock_observations() {
+        let node = fixture_node(Status::Stale);
         let mut condition = ObservedCondition {
             status_since: 10,
             coverage_since: 10,
@@ -145,5 +155,142 @@ mod tests {
             ),
             []
         );
+    }
+
+    #[test]
+    fn vr6_requests_include_only_current_human_blocks() {
+        struct VerifiedClaude;
+        const OWNER: OwnerProof = OwnerProof {
+            pid: 123,
+            started_at: 456,
+        };
+        impl OwnerResolver for VerifiedClaude {
+            fn resolve(&self, frame: &ActivityFrame) -> BindingOutcome {
+                assert_eq!(frame.session, "claude");
+                BindingOutcome::Verified {
+                    address: "claude".into(),
+                    incarnation: 1,
+                    owner: OWNER,
+                    has_pending_wake: false,
+                }
+            }
+
+            fn is_owner_live(&self, owner: OwnerProof) -> bool {
+                owner == OWNER
+            }
+        }
+
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::storage::init_db(&db).unwrap();
+        let clock = tokio::time::Instant::now();
+        let (mut reducer, _, _) = ActivityEngine::load_or_init(
+            &mut db,
+            true,
+            ProofFlags::default(),
+            &VerifiedClaude,
+            100,
+            clock,
+        )
+        .unwrap();
+
+        let mut node = fixture_node(Status::Healthy);
+        let condition = ObservedCondition {
+            status_since: 100_000,
+            coverage_since: 100_000,
+            unreachable: false,
+        };
+        node.endpoints.push(Endpoint {
+            descriptor: EndpointDescriptor {
+                id: "claude@laptop".into(),
+                node: "laptop".into(),
+                kind: EndpointKind::Instance,
+                harness: Harness::Claude,
+                state: RegistrationState::Registered,
+                source_at: None,
+                label: None,
+                context: None,
+                activity: None,
+            },
+            activity: None,
+            activity_stale: Some(false),
+        });
+
+        let mut ingest = |payload: &[u8], seconds| {
+            let frame =
+                normalize_hook_payload(ActivityHarness::Claude, payload, false, Some(OWNER));
+            frame.and_then(|frame| {
+                reducer
+                    .ingest(&mut db, &frame, &VerifiedClaude, seconds, clock)
+                    .unwrap()
+                    .map(|transition| transition.descriptor)
+            })
+        };
+        let background = ingest(
+            br#"{"hook_event_name":"Stop","session_id":"claude","background_tasks":[{"status":"running"}],"session_crons":[{"id":"later"}]}"#,
+            101,
+        )
+        .expect("background/wake hook must reach the reducer");
+        assert!(matches!(
+            background.state,
+            ActivityState::Working | ActivityState::Idle
+        ));
+        node.endpoints[0].activity = Some(background);
+        assert!(
+            derive(&node, &condition).is_empty(),
+            "background work created a request"
+        );
+
+        assert!(
+            ingest(
+                br#"{"hook_event_name":"Notification","session_id":"claude","notification_type":"idle_prompt"}"#,
+                102,
+            )
+            .is_none(),
+            "idle notification reached the activity projection"
+        );
+        assert!(derive(&node, &condition).is_empty());
+
+        node.endpoints[0].activity = Some(
+            ingest(
+                br#"{"hook_event_name":"PermissionRequest","session_id":"claude","tool_name":"Bash","tool_use_id":"shell-1"}"#,
+                103,
+            )
+            .unwrap(),
+        );
+        let permission = derive(&node, &condition);
+        assert_eq!(permission.len(), 1);
+        assert_eq!(permission[0].kind, AttentionKind::BlockedPermission);
+
+        let mut input = node.endpoints[0].clone();
+        input.descriptor.id = "input@laptop".into();
+        input.activity = Some(
+            ingest(
+                br#"{"hook_event_name":"PermissionRequest","session_id":"claude","tool_name":"AskUserQuestion","tool_use_id":"ask-1"}"#,
+                104,
+            )
+            .unwrap(),
+        );
+        let mut stale = node.endpoints[0].clone();
+        stale.descriptor.id = "stale@laptop".into();
+        stale.activity_stale = Some(true);
+        node.endpoints.extend([input, stale]);
+
+        let requests = derive(&node, &condition);
+        assert_eq!(
+            requests.iter().map(|item| item.kind).collect::<Vec<_>>(),
+            [
+                AttentionKind::BlockedPermission,
+                AttentionKind::BlockedInput
+            ]
+        );
+
+        node.history_hidden = true;
+        let unreachable = ObservedCondition {
+            unreachable: true,
+            ..condition
+        };
+        let coverage = derive(&node, &unreachable);
+        assert_eq!(coverage.len(), 1);
+        assert_eq!(coverage[0].kind, AttentionKind::NodeUnreachable);
     }
 }

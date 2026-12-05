@@ -35,6 +35,71 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+#[tokio::test]
+async fn viewer_cookie_cannot_command_or_read_receipts() {
+    let oidc = Oidc::new_at(now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (issuer, cookie) = super::tests::viewer_fixture(&oidc, &directory).await;
+    assert!(issuer.commands.available());
+    let collector = Fixture::command_fixture(issuer.clone()).await;
+    let http = Client::builder().timeout(RESPONSE_TIMEOUT).build().unwrap();
+    for (method, path) in [
+        (
+            reqwest::Method::POST,
+            "/v1/mission-control/commands/prepare",
+        ),
+        (reqwest::Method::POST, "/v1/mission-control/commands/commit"),
+        (
+            reqwest::Method::GET,
+            "/v1/receipts/6f1e2d3c4b5a69788796a5b4c3d2e1f0",
+        ),
+        (reqwest::Method::GET, "/v1/mission-control/snapshot/fleet"),
+    ] {
+        let response = http
+            .request(method, format!("{}{path}", collector.url))
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, "https://collector.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.json::<Value>().await.unwrap()["code"], "forbidden");
+    }
+
+    let mut url = reqwest::Url::parse(&collector.url).unwrap();
+    url.set_scheme("ws").unwrap();
+    url.set_path("/v1/mission-control/session");
+    let mut request = url.as_str().into_client_request().unwrap();
+    request.headers_mut().insert(
+        header::SEC_WEBSOCKET_PROTOCOL,
+        HeaderValue::from_static(WS_PROTOCOL),
+    );
+    request
+        .headers_mut()
+        .insert(header::COOKIE, HeaderValue::from_str(&cookie).unwrap());
+    request.headers_mut().insert(
+        header::ORIGIN,
+        HeaderValue::from_static("https://collector.example"),
+    );
+    let (mut socket, _) = timeout(RESPONSE_TIMEOUT, connect_async(request))
+        .await
+        .unwrap()
+        .unwrap();
+    let hello = ws_exchange(
+        &mut socket,
+        1,
+        json!({"v":1,"type":"hello","protocol":1,"capabilities":["observe","activity","commands","executor"]}),
+    )
+    .await;
+    assert_eq!(hello["type"], "hello");
+    assert_eq!(hello["capabilities"], json!(["observe", "activity"]));
+    for (id, kind) in [(2, "prepare"), (3, "commit"), (4, "lookup"), (5, "history")] {
+        let refused = ws_exchange(&mut socket, id, json!({"v":1,"type":kind})).await;
+        assert_eq!(refused["code"], "forbidden");
+    }
+    assert_eq!(command_rows_for_test(&issuer), (0, 0));
+}
+
 struct Carrier {
     collector: Fixture,
     http: Client,

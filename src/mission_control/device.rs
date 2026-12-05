@@ -9,6 +9,21 @@ pub(super) struct Devices {
     state: Mutex<State>,
 }
 
+#[cfg(test)]
+impl Devices {
+    pub(super) fn review_counts(&self) -> (usize, usize) {
+        let state = self.state.lock().unwrap();
+        (
+            state.attempts.values().map(VecDeque::len).sum(),
+            state
+                .entries
+                .values()
+                .filter(|entry| entry.checked.is_some())
+                .count(),
+        )
+    }
+}
+
 #[derive(Default)]
 struct State {
     entries: HashMap<[u8; 32], Entry>,
@@ -254,8 +269,10 @@ impl Issuer {
     }
 
     pub(super) async fn device_page(&self, headers: &header::HeaderMap) -> WebResponse {
-        let Some((handle, _)) = self.browser(headers).await else {
-            return redirect("/login");
+        let handle = match self.browser(headers).await {
+            Ok((handle, _)) => handle,
+            Err(StatusCode::FORBIDDEN) => return forbidden(),
+            Err(_) => return redirect("/login"),
         };
         response(StatusCode::OK, "text/html; charset=utf-8", format!(
             "<!doctype html><title>Connect a device</title><h1>Connect a device</h1>\
@@ -269,8 +286,10 @@ impl Issuer {
         if !self.exact_origin(request.headers()) {
             return forbidden();
         }
-        let Some((handle, record)) = self.browser(request.headers()).await else {
-            return denied();
+        let (handle, record) = match self.browser(request.headers()).await {
+            Ok(session) => session,
+            Err(StatusCode::FORBIDDEN) => return forbidden(),
+            Err(_) => return denied(),
         };
         let Some(payload): Option<Approval> = form(request).await else {
             return forbidden();

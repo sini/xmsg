@@ -43,11 +43,16 @@ pub(super) fn grants(record: &Record) -> &[Scope] {
 
 pub(super) fn partition(scope: &Scope, record: &Record) -> Result<Partition, Refusal> {
     let bytes = serde_json::to_vec(scope).map_err(|_| Refusal::UNAVAILABLE)?;
-    Ok(Partition::new(
+    let partition = Partition::new(
         &bytes,
         record.record_id.as_bytes(),
         record.policy_generation,
-    ))
+    );
+    Ok(if record.class == super::authority::Class::Viewer {
+        partition.for_viewer()
+    } else {
+        partition
+    })
 }
 
 pub(crate) fn is_snapshot(path: &str) -> bool {
@@ -96,6 +101,7 @@ async fn snapshot_response(
     }
     let masked = issuer.authority.masked_nodes()?;
     let projection = Projection {
+        viewer: record.class == super::authority::Class::Viewer,
         scope: &scope,
         grants,
         masked: &|node| masked.contains(node),
