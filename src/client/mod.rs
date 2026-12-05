@@ -7,8 +7,8 @@ pub(crate) mod wire;
 
 pub use origin::Origin;
 pub use wire::{AttachRequest, AttachmentRef};
-pub use wire::{ListResult, NodeStatus, Recipient, Registration, ReplyRecord, SendResult};
 pub use wire::{ListCoverage, TagResult};
+pub use wire::{ListResult, NodeStatus, Recipient, Registration, ReplyRecord, SendResult};
 
 use health::RegistrationHealth;
 use std::os::fd::AsRawFd;

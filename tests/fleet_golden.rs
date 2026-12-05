@@ -18,7 +18,10 @@ fn load_golden(raw: &str, self_name: &str, ca_path: &str) -> Result<PeersMap, St
     assert_eq!(before_map.len(), after_map.len());
     for (peer_name, bv) in before_map {
         let mut bo = bv.as_object().expect("peer object").clone();
-        let mut ao = after_map[peer_name].as_object().expect("peer object").clone();
+        let mut ao = after_map[peer_name]
+            .as_object()
+            .expect("peer object")
+            .clone();
         bo.remove("ca");
         ao.remove("ca");
         assert_eq!(bo, ao, "CA rewrite touched non-ca key on {peer_name}");
@@ -26,7 +29,14 @@ fn load_golden(raw: &str, self_name: &str, ca_path: &str) -> Result<PeersMap, St
     PeersMap::load_from_json_for(&patched, Some(&own(self_name)))
 }
 
-fn assert_golden_invariants(label: &str, raw: &str, map: &PeersMap, expect_leaf: Option<&str>, expect_forward: Option<&str>, expect_relayed: Option<&str>) {
+fn assert_golden_invariants(
+    label: &str,
+    raw: &str,
+    map: &PeersMap,
+    expect_leaf: Option<&str>,
+    expect_forward: Option<&str>,
+    expect_relayed: Option<&str>,
+) {
     let parsed: serde_json::Value = serde_json::from_str(raw).unwrap();
     for peer_name in parsed.as_object().unwrap().keys() {
         let entry = map.get(peer_name).expect("peer present in loaded map");
@@ -64,7 +74,14 @@ fn fleet_goldens_load_through_production_peer_map_loader() {
 
     let hub_raw = include_str!("vectors/fleet/alice.hub.json");
     let hub = load_golden(hub_raw, "alice.hub", ca).expect("alice.hub.json must load");
-    assert_golden_invariants("alice.hub", hub_raw, &hub, Some("gateway.mcp"), Some("gateway.mcp"), None);
+    assert_golden_invariants(
+        "alice.hub",
+        hub_raw,
+        &hub,
+        Some("gateway.mcp"),
+        Some("gateway.mcp"),
+        None,
+    );
     assert_eq!(hub.default_route_peer(), None);
     let gw = hub.get("gateway.mcp").expect("gateway.mcp entry");
     assert!(gw.leaf);
@@ -81,7 +98,14 @@ fn fleet_goldens_load_through_production_peer_map_loader() {
 
     let laptop_raw = include_str!("vectors/fleet/alice.laptop.json");
     let laptop = load_golden(laptop_raw, "alice.laptop", ca).expect("alice.laptop.json must load");
-    assert_golden_invariants("alice.laptop", laptop_raw, &laptop, None, None, Some("alice.hub"));
+    assert_golden_invariants(
+        "alice.laptop",
+        laptop_raw,
+        &laptop,
+        None,
+        None,
+        Some("alice.hub"),
+    );
     assert_eq!(
         laptop.get("alice.hub").expect("alice.hub").allow,
         vec!["send", "reply", "list", "relayed"]
@@ -105,7 +129,8 @@ fn fleet_goldens_load_through_production_peer_map_loader() {
     );
 
     let nothing_raw = include_str!("vectors/fleet/nothing-granted.json");
-    let nothing = load_golden(nothing_raw, "alice.hub", ca).expect("nothing-granted.json must load");
+    let nothing =
+        load_golden(nothing_raw, "alice.hub", ca).expect("nothing-granted.json must load");
     assert_golden_invariants("nothing-granted", nothing_raw, &nothing, None, None, None);
     let carol = nothing.get("carol.x").expect("carol.x");
     assert!(carol.allow.is_empty());

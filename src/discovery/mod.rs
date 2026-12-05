@@ -756,7 +756,9 @@ pub fn trigger_announce(fed: &crate::fed::FedState) -> bool {
 pub fn close_announce(fed: &crate::fed::FedState) -> bool {
     #[cfg(feature = "mdns")]
     {
-        fed.discovery.mdns_close_trigger.store(true, Ordering::SeqCst);
+        fed.discovery
+            .mdns_close_trigger
+            .store(true, Ordering::SeqCst);
         true
     }
     #[cfg(not(feature = "mdns"))]

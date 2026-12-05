@@ -1199,9 +1199,8 @@ pub fn cancel_open_intents_for_peer(
     peer: &DeviceId,
 ) -> Result<Vec<[u8; 16]>, StoreError> {
     let tx = immediate(conn)?;
-    let mut stmt = tx.prepare(
-        "SELECT intent_id FROM pairing_intents WHERE peer_id = ?1 AND state = 'open'",
-    )?;
+    let mut stmt =
+        tx.prepare("SELECT intent_id FROM pairing_intents WHERE peer_id = ?1 AND state = 'open'")?;
     let ids: Vec<[u8; 16]> = stmt
         .query_map([&peer[..]], |r| {
             let v: Vec<u8> = r.get(0)?;

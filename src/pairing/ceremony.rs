@@ -36,7 +36,8 @@ pub fn spki_der_from_cert(cert_der: &[u8]) -> Result<Vec<u8>, CodecError> {
 
 /// Extract canonical Ed25519 `SpkiDeviceId` from an X.509 certificate.
 pub fn ed25519_device_id_from_cert(cert_der: &[u8]) -> Result<SpkiDeviceId, PairingError> {
-    let spki = spki_der_from_cert(cert_der).map_err(|e| PairingError::KeyAlgorithm(e.to_string()))?;
+    let spki =
+        spki_der_from_cert(cert_der).map_err(|e| PairingError::KeyAlgorithm(e.to_string()))?;
     SpkiDeviceId::from_spki_der(&spki).map_err(|e| PairingError::KeyAlgorithm(e.to_string()))
 }
 
@@ -49,13 +50,16 @@ pub fn ed25519_keypair_from_der(
     if let Ok(kp) = Ed25519KeyPair::from_pkcs8_maybe_unchecked(key_der) {
         return Ok(kp);
     }
-    let spki = spki_der_from_cert(cert_der)
-        .map_err(|e| PairingError::KeyAlgorithm(e.to_string()))?;
-    let pubkey = extract_ed25519_pubkey(&spki)
-        .map_err(|e| PairingError::KeyAlgorithm(e.to_string()))?;
+    let spki =
+        spki_der_from_cert(cert_der).map_err(|e| PairingError::KeyAlgorithm(e.to_string()))?;
+    let pubkey =
+        extract_ed25519_pubkey(&spki).map_err(|e| PairingError::KeyAlgorithm(e.to_string()))?;
     // RFC 8410 Ed25519 OID 1.3.101.112 (06 03 2b 65 70) followed by OCTET STRING (04 22 04 20 <seed>).
     let oid_and_hdr = [0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
-    if let Some(pos) = key_der.windows(oid_and_hdr.len()).position(|w| w == oid_and_hdr) {
+    if let Some(pos) = key_der
+        .windows(oid_and_hdr.len())
+        .position(|w| w == oid_and_hdr)
+    {
         let seed_start = pos + oid_and_hdr.len();
         if let Some(seed) = key_der.get(seed_start..seed_start + 32) {
             return Ed25519KeyPair::from_seed_and_public_key(seed, &pubkey)
@@ -244,15 +248,14 @@ pub fn build_pairing_client_config(
         deny_peers,
         key_alg_mismatch: key_alg_mismatch.clone(),
     });
-    let mut cfg = ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .map_err(|e| PairingError::Internal(e.to_string()))?
-    .dangerous()
-    .with_custom_certificate_verifier(verifier)
-    .with_client_auth_cert(cert_chain, key_der)
-    .map_err(|e| PairingError::Internal(e.to_string()))?;
+    let mut cfg =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| PairingError::Internal(e.to_string()))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_auth_cert(cert_chain, key_der)
+            .map_err(|e| PairingError::Internal(e.to_string()))?;
     cfg.alpn_protocols = vec![PAIRING_ALPN.to_vec()];
     cfg.enable_sni = false;
     Ok((Arc::new(cfg), key_alg_mismatch))
@@ -271,14 +274,13 @@ pub fn build_pairing_server_config(
         deny_peers,
         key_alg_mismatch: key_alg_mismatch.clone(),
     });
-    let mut cfg = ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .map_err(|e| PairingError::Internal(e.to_string()))?
-    .with_client_cert_verifier(verifier)
-    .with_single_cert(cert_chain, key_der)
-    .map_err(|e| PairingError::Internal(e.to_string()))?;
+    let mut cfg =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| PairingError::Internal(e.to_string()))?
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(cert_chain, key_der)
+            .map_err(|e| PairingError::Internal(e.to_string()))?;
     cfg.alpn_protocols = vec![PAIRING_ALPN.to_vec()];
     Ok((Arc::new(cfg), key_alg_mismatch))
 }
@@ -432,7 +434,9 @@ pub struct CeremonyArtifacts {
 fn remaining_before(deadline: tokio::time::Instant) -> Result<Duration, PairingError> {
     let d = deadline.saturating_duration_since(tokio::time::Instant::now());
     if d.is_zero() {
-        Err(PairingError::Expired("ceremony monotonic deadline reached".into()))
+        Err(PairingError::Expired(
+            "ceremony monotonic deadline reached".into(),
+        ))
     } else {
         Ok(d)
     }
@@ -471,12 +475,16 @@ fn verify_receipt_pair(
     let parsed_i = parse_and_verify_receipt(receipt_i, &ctx)
         .map_err(|e| PairingError::PeerRefused(format!("invalid ReceiptI: {e}")))?;
     if parsed_i.signer_role != SignerRole::Initiator {
-        return Err(PairingError::PeerRefused("ReceiptI has wrong signer role".into()));
+        return Err(PairingError::PeerRefused(
+            "ReceiptI has wrong signer role".into(),
+        ));
     }
     let parsed_r = parse_and_verify_receipt(receipt_r, &ctx)
         .map_err(|e| PairingError::PeerRefused(format!("invalid ReceiptR: {e}")))?;
     if parsed_r.signer_role != SignerRole::Responder {
-        return Err(PairingError::PeerRefused("ReceiptR has wrong signer role".into()));
+        return Err(PairingError::PeerRefused(
+            "ReceiptR has wrong signer role".into(),
+        ));
     }
     Ok(())
 }
@@ -545,9 +553,14 @@ where
         ));
     }
     let mono_now = inputs.start_mono_secs.saturating_add(
-        MAX_CEREMONY_WINDOW_SECS as u64 - remaining_before(inputs.deadline)?.as_secs().min(MAX_CEREMONY_WINDOW_SECS as u64),
+        MAX_CEREMONY_WINDOW_SECS as u64
+            - remaining_before(inputs.deadline)?
+                .as_secs()
+                .min(MAX_CEREMONY_WINDOW_SECS as u64),
     );
-    let intent_deadline_mono = inputs.start_mono_secs.saturating_add(MAX_CEREMONY_WINDOW_SECS as u64);
+    let intent_deadline_mono = inputs
+        .start_mono_secs
+        .saturating_add(MAX_CEREMONY_WINDOW_SECS as u64);
     validate_ceremony_times(
         created_utc,
         ceremony_expires_utc,
@@ -638,9 +651,13 @@ where
         .map_err(|e| PairingError::PeerRefused(format!("invalid HelloI: {e}")))?;
 
     if hello.id_i != inputs.peer_id || hello.id_r != inputs.own_id {
-        return Err(PairingError::PeerRefused("HelloI device IDs mismatch".into()));
+        return Err(PairingError::PeerRefused(
+            "HelloI device IDs mismatch".into(),
+        ));
     }
-    let intent_deadline_mono = inputs.start_mono_secs.saturating_add(MAX_CEREMONY_WINDOW_SECS as u64);
+    let intent_deadline_mono = inputs
+        .start_mono_secs
+        .saturating_add(MAX_CEREMONY_WINDOW_SECS as u64);
     validate_ceremony_times(
         hello.created_utc,
         hello.ceremony_expires_utc,
@@ -710,7 +727,9 @@ where
     let parsed_i = parse_and_verify_receipt(&receipt_i, &ctx)
         .map_err(|e| PairingError::PeerRefused(format!("invalid ReceiptI: {e}")))?;
     if parsed_i.signer_role != SignerRole::Initiator {
-        return Err(PairingError::PeerRefused("ReceiptI has wrong signer role".into()));
+        return Err(PairingError::PeerRefused(
+            "ReceiptI has wrong signer role".into(),
+        ));
     }
 
     // §5.3: reserve_capacity runs after T/ReceiptI validate and BEFORE signing ReceiptR.
@@ -792,13 +811,9 @@ mod tests {
         let (cert_r, key_r, ring_r, id_r, spki_r) = gen_ed25519_cert();
 
         let (client_cfg, _) = build_pairing_client_config(cert_i, key_i, id_r, None).unwrap();
-        let (server_cfg, _) = build_pairing_server_config(
-            cert_r,
-            key_r,
-            Arc::new(move |id| *id == id_i),
-            None,
-        )
-        .unwrap();
+        let (server_cfg, _) =
+            build_pairing_server_config(cert_r, key_r, Arc::new(move |id| *id == id_i), None)
+                .unwrap();
 
         let (client_io, server_io) = tokio::io::duplex(32768);
         let connector = TlsConnector::from(client_cfg);
@@ -894,13 +909,9 @@ mod tests {
         let (cert_r, key_r, ring_r, id_r, spki_r) = gen_ed25519_cert();
 
         let (client_cfg, _) = build_pairing_client_config(cert_i, key_i, id_r, None).unwrap();
-        let (server_cfg, _) = build_pairing_server_config(
-            cert_r,
-            key_r,
-            Arc::new(move |id| *id == id_i),
-            None,
-        )
-        .unwrap();
+        let (server_cfg, _) =
+            build_pairing_server_config(cert_r, key_r, Arc::new(move |id| *id == id_i), None)
+                .unwrap();
 
         let (client_io, server_io) = tokio::io::duplex(32768);
         let connector = TlsConnector::from(client_cfg);
@@ -972,8 +983,14 @@ mod tests {
         };
 
         let (_, (cli_res, reserved_called)) = tokio::join!(srv_fut, cli_fut);
-        assert!(cli_res.is_err(), "initiator must refuse mismatched exporter in T");
-        assert!(!reserved_called, "initiator must refuse before reserve_capacity on T exporter mismatch");
+        assert!(
+            cli_res.is_err(),
+            "initiator must refuse mismatched exporter in T"
+        );
+        assert!(
+            !reserved_called,
+            "initiator must refuse before reserve_capacity on T exporter mismatch"
+        );
     }
 
     #[tokio::test]
@@ -988,17 +1005,16 @@ mod tests {
         let (client_cfg, key_alg_flag) =
             build_pairing_client_config(cert_i, key_i, p256_hash, None).unwrap();
 
-        let mut server_cfg = ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert_p256.der().clone()],
-            PrivateKeyDer::try_from(kp_p256.serialize_der()).unwrap(),
-        )
-        .unwrap();
+        let mut server_cfg =
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert_p256.der().clone()],
+                    PrivateKeyDer::try_from(kp_p256.serialize_der()).unwrap(),
+                )
+                .unwrap();
         server_cfg.alpn_protocols = vec![PAIRING_ALPN.to_vec()];
 
         let (client_io, server_io) = tokio::io::duplex(16384);

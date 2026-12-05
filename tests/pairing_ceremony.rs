@@ -127,7 +127,9 @@ async fn q2_3b_and_q2_5a_5b_intent_role_reconfirm_conflict_and_32_cap() {
     let allowed_fn: xmsg::pairing::ceremony::AllowedPeerCheck =
         Arc::new(move |id| rt_chk.service.has_live_responder_intent_for(id));
     let (srv_cfg, _) = xmsg::pairing::ceremony::build_pairing_server_config(
-        vec![rustls::pki_types::CertificateDer::from(fed.cert_der.clone())],
+        vec![rustls::pki_types::CertificateDer::from(
+            fed.cert_der.clone(),
+        )],
         rustls::pki_types::PrivateKeyDer::try_from(fed.key_der.clone()).unwrap(),
         allowed_fn,
         Some(fed.current_peers()),
@@ -233,7 +235,11 @@ async fn q2_11_tcp_router_returns_404_and_unix_router_mounts_pairing() {
     let tcp_router = build_router(state.clone());
     let unix_router = build_unix_router_with_enrollment(state, Default::default());
 
-    for path in ["/v1/pairing/id", "/v1/pairing/list", "/v1/diagnostics/pairing"] {
+    for path in [
+        "/v1/pairing/id",
+        "/v1/pairing/list",
+        "/v1/diagnostics/pairing",
+    ] {
         let resp = tcp_router
             .clone()
             .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
@@ -266,7 +272,9 @@ async fn q2_11_tcp_router_returns_404_and_unix_router_mounts_pairing() {
         .method("POST")
         .uri("/v1/pairing/cancel")
         .header("content-type", "application/json")
-        .body(Body::from(r#"{"target":"00000000000000000000000000000000"}"#))
+        .body(Body::from(
+            r#"{"target":"00000000000000000000000000000000"}"#,
+        ))
         .unwrap();
     req.extensions_mut().insert(indeterminate_peer);
     let cancel_resp = unix_router.clone().oneshot(req).await.unwrap();
@@ -467,16 +475,29 @@ async fn q2_15c2_startup_cancel_failure_blocks_ceremonies_allows_revocation_and_
     rt.service.block_device(&fed, &peer_c).await.unwrap();
     let (_, _, peer_d) = gen_ed25519_identity();
     let peer_d_id = SpkiDeviceId::parse_device_id_string(&peer_d).unwrap().0;
-    let g_d = seed_manual_grant(&fed, peer_d_id, PairingProfile::Contact, vec!["svc-a".into()], None);
-    rt.service.remove_grant(&fed, &hex::encode(g_d)).await.unwrap();
+    let g_d = seed_manual_grant(
+        &fed,
+        peer_d_id,
+        PairingProfile::Contact,
+        vec!["svc-a".into()],
+        None,
+    );
+    rt.service
+        .remove_grant(&fed, &hex::encode(g_d))
+        .await
+        .unwrap();
     // Doctor diagnostics warn pairing.startup_cancel_failed.
     let diag = rt.service.diagnostics(&fed, true).await.unwrap();
-    assert_eq!(diag["pairing.startup"]["code"], "pairing.startup_cancel_failed");
+    assert_eq!(
+        diag["pairing.startup"]["code"],
+        "pairing.startup_cancel_failed"
+    );
 
     // Clear the fault and recover via watcher tick (`retry_startup_cancel_if_needed`), NOT create_intent.
     {
         let db = fed.db.lock().unwrap();
-        db.execute_batch("DROP TRIGGER fail_startup_cancel;").unwrap();
+        db.execute_batch("DROP TRIGGER fail_startup_cancel;")
+            .unwrap();
     }
     rt.service.attempt_startup_cancel(&fed).unwrap();
     assert!(rt.service.is_startup_cancel_done());
@@ -531,8 +552,10 @@ fn seed_manual_grant(
         expires_at: xmsg::storage::now_epoch_secs() + 120,
         replaces: None,
     };
-    let intent = xmsg::pairing::store::reserve_intent(&db, &req, xmsg::storage::now_epoch_secs()).unwrap();
-    xmsg::pairing::store::reserve_capacity(&db, &intent.intent_id, xmsg::storage::now_epoch_secs()).unwrap();
+    let intent =
+        xmsg::pairing::store::reserve_intent(&db, &req, xmsg::storage::now_epoch_secs()).unwrap();
+    xmsg::pairing::store::reserve_capacity(&db, &intent.intent_id, xmsg::storage::now_epoch_secs())
+        .unwrap();
     let grant_id = intent.grant_id;
     let receipt_local = [0xA5u8; 16];
     let receipt_remote = [0x5Au8; 16];
@@ -571,7 +594,11 @@ fn seed_manual_grant(
     grant_id
 }
 
-fn manual_auth_peer(cert_der: &[u8], peer_id: [u8; 32], id_str: &str) -> xmsg::fed::AuthenticatedPeer {
+fn manual_auth_peer(
+    cert_der: &[u8],
+    peer_id: [u8; 32],
+    id_str: &str,
+) -> xmsg::fed::AuthenticatedPeer {
     xmsg::fed::AuthenticatedPeer {
         leaf_authority: xmsg::fed::LeafAuthority::from_certificate(
             &rustls::pki_types::CertificateDer::from(cert_der.to_vec()),
@@ -596,8 +623,20 @@ fn safety_1_and_q2_9_authorize_peer_op_is_single_decision_point_default_deny() {
     let (cert_c, _, peer_c) = gen_ed25519_identity();
     let peer_c_id = SpkiDeviceId::parse_device_id_string(&peer_c).unwrap().0;
 
-    let _gb = seed_manual_grant(&fed, peer_b_id, PairingProfile::Contact, vec!["svc-a".into()], None);
-    let _gc = seed_manual_grant(&fed, peer_c_id, PairingProfile::OwnerDevice, vec!["*".into()], None);
+    let _gb = seed_manual_grant(
+        &fed,
+        peer_b_id,
+        PairingProfile::Contact,
+        vec!["svc-a".into()],
+        None,
+    );
+    let _gc = seed_manual_grant(
+        &fed,
+        peer_c_id,
+        PairingProfile::OwnerDevice,
+        vec!["*".into()],
+        None,
+    );
     let mut merged = (*fed.current_peers()).clone();
     {
         let db = fed.db.lock().unwrap();
@@ -627,10 +666,20 @@ fn safety_1_and_q2_9_authorize_peer_op_is_single_decision_point_default_deny() {
 
     // Contact allows Send to svc-a, denies Send to other, denies SessionList/Observe/Handoff/Forward/Relayed.
     assert!(fed
-        .authorize_peer_op(&merged, &auth_b, xmsg::pairing::auth::Operation::Send, &send_svc_a)
+        .authorize_peer_op(
+            &merged,
+            &auth_b,
+            xmsg::pairing::auth::Operation::Send,
+            &send_svc_a
+        )
         .is_ok());
     assert!(fed
-        .authorize_peer_op(&merged, &auth_b, xmsg::pairing::auth::Operation::Send, &send_other)
+        .authorize_peer_op(
+            &merged,
+            &auth_b,
+            xmsg::pairing::auth::Operation::Send,
+            &send_other
+        )
         .is_err());
     for denied_op in [
         xmsg::pairing::auth::Operation::SessionList,
@@ -687,7 +736,13 @@ fn safety_2_manual_admission_is_exact_and_refuses_collisions() {
     let peer_b_id = SpkiDeviceId::parse_device_id_string(&peer_b).unwrap().0;
     let (cert_other, _, _) = gen_ed25519_identity();
 
-    let _gb = seed_manual_grant(&fed, peer_b_id, PairingProfile::Contact, vec!["svc-a".into()], None);
+    let _gb = seed_manual_grant(
+        &fed,
+        peer_b_id,
+        PairingProfile::Contact,
+        vec!["svc-a".into()],
+        None,
+    );
     let mut merged = (*fed.current_peers()).clone();
     {
         let db = fed.db.lock().unwrap();
@@ -711,7 +766,9 @@ fn safety_2_manual_admission_is_exact_and_refuses_collisions() {
     // Grant issued for another issuer is not honoured.
     let mut wrong_issuer = merged.clone();
     wrong_issuer.own_device_id = Some([0x99u8; 32]);
-    assert!(wrong_issuer.resolve_incoming_peer(&cert_b_der, &[]).is_err());
+    assert!(wrong_issuer
+        .resolve_incoming_peer(&cert_b_der, &[])
+        .is_err());
 
     // Name collision with peers_by_name is refused (fail-closed).
     let mut colliding = merged.clone();
@@ -741,12 +798,20 @@ fn safety_3_and_4_peers_file_unaffected_and_dial_entries_disappear_on_revoke() {
     let fed = test_fed_state(&dir);
     let (_, _, peer_b) = gen_ed25519_identity();
     let peer_b_id = SpkiDeviceId::parse_device_id_string(&peer_b).unwrap().0;
-    let grant_b = seed_manual_grant(&fed, peer_b_id, PairingProfile::Contact, vec!["svc-a".into()], None);
+    let grant_b = seed_manual_grant(
+        &fed,
+        peer_b_id,
+        PairingProfile::Contact,
+        vec!["svc-a".into()],
+        None,
+    );
 
     let (cert_alice, _, alice_id) = gen_ed25519_identity();
     let alice_pin = hex::encode(SpkiDeviceId::parse_device_id_string(&alice_id).unwrap().0);
     let mut merged = PeersMap::load_from_json_for(
-        &format!(r#"{{"alice":{{"address":"127.0.0.1:7777","pin":"{alice_pin}","allow":["send"]}}}}"#),
+        &format!(
+            r#"{{"alice":{{"address":"127.0.0.1:7777","pin":"{alice_pin}","allow":["send"]}}}}"#
+        ),
         None,
     )
     .unwrap();
@@ -918,7 +983,9 @@ fn safety_5_permit_fence_refuses_mark_and_expiry_planted_after_admission() {
 
     // 3. R4 branch B (block): ambiguous COMMIT whose read-back fails keeps the mark fail-closed (fresh device).
     let (_, _, peer_r4_blk_str) = gen_ed25519_identity();
-    let peer_r4_blk = SpkiDeviceId::parse_device_id_string(&peer_r4_blk_str).unwrap().0;
+    let peer_r4_blk = SpkiDeviceId::parse_device_id_string(&peer_r4_blk_str)
+        .unwrap()
+        .0;
     assert!(!reg.has_blocking_mark(&peer_r4_blk, None, rev_before_blk));
     reg.inject_precommit_abort
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -942,7 +1009,9 @@ fn safety_5_permit_fence_refuses_mark_and_expiry_planted_after_admission() {
     // G2: Isolate remove_with_marks cases on fresh devices with no prior block mark.
     // G2-1 (N19-remove): remove_with_marks inserts mark BEFORE COMMIT.
     let (_, _, peer_n19_rm_str) = gen_ed25519_identity();
-    let peer_n19_rm = SpkiDeviceId::parse_device_id_string(&peer_n19_rm_str).unwrap().0;
+    let peer_n19_rm = SpkiDeviceId::parse_device_id_string(&peer_n19_rm_str)
+        .unwrap()
+        .0;
     let g_n19_rm = seed_manual_grant(
         &fed,
         peer_n19_rm,
@@ -983,7 +1052,9 @@ fn safety_5_permit_fence_refuses_mark_and_expiry_planted_after_admission() {
 
     // G2-2 (R4-remove): ambiguous COMMIT with failed read-back keeps mark on remove (fresh device).
     let (_, _, peer_r4_rm_str) = gen_ed25519_identity();
-    let peer_r4_rm = SpkiDeviceId::parse_device_id_string(&peer_r4_rm_str).unwrap().0;
+    let peer_r4_rm = SpkiDeviceId::parse_device_id_string(&peer_r4_rm_str)
+        .unwrap()
+        .0;
     let g_r4_rm = seed_manual_grant(
         &fed,
         peer_r4_rm,
@@ -1013,7 +1084,9 @@ fn safety_5_permit_fence_refuses_mark_and_expiry_planted_after_admission() {
 
     // G2-3 (N20-remove & Q2-7g-remove): ambiguous I/O error at COMMIT after durable write on remove returns Ok(rev) and keeps mark (fresh device).
     let (_, _, peer_q27g_rm_str) = gen_ed25519_identity();
-    let peer_q27g_rm = SpkiDeviceId::parse_device_id_string(&peer_q27g_rm_str).unwrap().0;
+    let peer_q27g_rm = SpkiDeviceId::parse_device_id_string(&peer_q27g_rm_str)
+        .unwrap()
+        .0;
     let g_q27g_rm = seed_manual_grant(
         &fed,
         peer_q27g_rm,
@@ -1041,7 +1114,9 @@ fn safety_5_permit_fence_refuses_mark_and_expiry_planted_after_admission() {
 
     // G3 (Q2-7g-block): ambiguous I/O error at COMMIT after durable write on block keeps mark and returns Ok(rev) (fresh device).
     let (_, _, peer_q27g_blk_str) = gen_ed25519_identity();
-    let peer_q27g_blk = SpkiDeviceId::parse_device_id_string(&peer_q27g_blk_str).unwrap().0;
+    let peer_q27g_blk = SpkiDeviceId::parse_device_id_string(&peer_q27g_blk_str)
+        .unwrap()
+        .0;
     assert!(!reg.has_blocking_mark(&peer_q27g_blk, None, rev_before_blk));
     reg.inject_commit_io_error
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1074,7 +1149,9 @@ async fn q2_3a_and_q2_4b_no_intent_eof_and_unsupported_alpn_refused() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let acceptor = xmsg::fed::make_tls_acceptor(
-        &[rustls::pki_types::CertificateDer::from(fed.cert_der.clone())],
+        &[rustls::pki_types::CertificateDer::from(
+            fed.cert_der.clone(),
+        )],
         &fed.key_der,
         fed.current_peers(),
     )
@@ -1094,7 +1171,10 @@ async fn q2_3a_and_q2_4b_no_intent_eof_and_unsupported_alpn_refused() {
     .unwrap();
     let tcp_cli = tokio::net::TcpStream::connect(addr).await.unwrap();
     let dns = rustls::pki_types::ServerName::try_from("xmsg-pair.local").unwrap();
-    assert!(tokio_rustls::TlsConnector::from(cli_cfg).connect(dns, tcp_cli).await.is_err());
+    assert!(tokio_rustls::TlsConnector::from(cli_cfg)
+        .connect(dns, tcp_cli)
+        .await
+        .is_err());
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
         rt.service.budgets.refusal_snapshot().get("pairing.no_intent").copied(),
@@ -1155,7 +1235,9 @@ async fn q2_3a_and_q2_4b_no_intent_eof_and_unsupported_alpn_refused() {
     let mut deny_peers = PeersMap::default();
     deny_peers.deny.spkis.push(deny_pin);
     let (srv_cfg, _) = xmsg::pairing::ceremony::build_pairing_server_config(
-        vec![rustls::pki_types::CertificateDer::from(fed.cert_der.clone())],
+        vec![rustls::pki_types::CertificateDer::from(
+            fed.cert_der.clone(),
+        )],
         rustls::pki_types::PrivateKeyDer::try_from(fed.key_der.clone()).unwrap(),
         Arc::new(|_| true),
         Some(Arc::new(deny_peers)),
@@ -1179,7 +1261,10 @@ async fn q2_3a_and_q2_4b_no_intent_eof_and_unsupported_alpn_refused() {
     let tcp_cli2 = tokio::net::TcpStream::connect(addr2).await.unwrap();
     let dns2 = rustls::pki_types::ServerName::try_from("xmsg-pair.local").unwrap();
     assert!(
-        tokio_rustls::TlsConnector::from(cli_cfg2).connect(dns2, tcp_cli2).await.is_err()
+        tokio_rustls::TlsConnector::from(cli_cfg2)
+            .connect(dns2, tcp_cli2)
+            .await
+            .is_err()
             || srv2.await.unwrap().is_err(),
         "M22: deny.spkis must refuse pairing TLS"
     );
@@ -1210,7 +1295,9 @@ async fn q2_5e_and_q2_13_ceremony_busy_and_doctor_diagnostics() {
         .unwrap();
     let rt_chk = rt.clone();
     let (srv_cfg, _) = xmsg::pairing::ceremony::build_pairing_server_config(
-        vec![rustls::pki_types::CertificateDer::from(fed.cert_der.clone())],
+        vec![rustls::pki_types::CertificateDer::from(
+            fed.cert_der.clone(),
+        )],
         rustls::pki_types::PrivateKeyDer::try_from(fed.key_der.clone()).unwrap(),
         Arc::new(move |id| rt_chk.service.has_live_responder_intent_for(id)),
         None,
@@ -1263,13 +1350,20 @@ async fn q2_5e_and_q2_13_ceremony_busy_and_doctor_diagnostics() {
     let (_c2_tls, s2_tls) = tokio::join!(c2_fut, s2_fut);
     rt.service.handle_inbound_pairing_stream(&fed, s2_tls).await;
     assert_eq!(
-        rt.service.budgets.refusal_snapshot().get("pairing.ceremony_busy").copied(),
+        rt.service
+            .budgets
+            .refusal_snapshot()
+            .get("pairing.ceremony_busy")
+            .copied(),
         Some(1),
         "Q2-5e: second authenticated ceremony for same intent must record pairing.ceremony_busy"
     );
     drop(c1_tls);
     h1.abort();
-    let _ = rt.service.cancel_intent(&fed, &hex::encode(intent.intent_id)).await;
+    let _ = rt
+        .service
+        .cancel_intent(&fed, &hex::encode(intent.intent_id))
+        .await;
 
     // Q2-13c & Q2-13f: expired manual grant holding a slot is named in pairing.grants.expired_grants,
     // and initiator-only (!has_fed_listen) warns pairing.receive_path.
@@ -1298,21 +1392,26 @@ async fn q2_5e_and_q2_13_ceremony_busy_and_doctor_diagnostics() {
         .unwrap();
         // Q2-13d & Q2-15b: block peer_b_id -> authority_revision advances ahead of installed_rev,
         // and the blocked grant still occupies its slot (count_slots_used == 1).
-        xmsg::pairing::store::block_device(&db, &peer_b_id, xmsg::storage::now_epoch_secs()).unwrap();
+        xmsg::pairing::store::block_device(&db, &peer_b_id, xmsg::storage::now_epoch_secs())
+            .unwrap();
         assert_eq!(xmsg::pairing::store::count_slots_used(&db).unwrap(), 1);
     }
     let diag = rt.service.diagnostics(&fed, false).await.unwrap();
     assert_eq!(diag["pairing.receive_path"]["code"], "pairing.receive_path");
     assert_eq!(diag["pairing.authority"]["code"], "pairing.reload_failed");
     assert_eq!(diag["pairing.legacy"]["status"], "warn");
-    assert!(!diag["pairing.legacy"]["coexistence_peers"].as_array().unwrap().is_empty());
+    assert!(!diag["pairing.legacy"]["coexistence_peers"]
+        .as_array()
+        .unwrap()
+        .is_empty());
     assert_eq!(diag["pairing.grants"]["expired_grants_holding_slots"], 1);
     let expired_arr = diag["pairing.grants"]["expired_grants"].as_array().unwrap();
     assert_eq!(expired_arr[0]["grant_id"], hex::encode(exp_grant));
 
     // Q2-16 step 2 (M20): unblock_device refuses when an expired manual grant is unremoved.
     let db = fed.db.lock().unwrap();
-    let unblock_err = xmsg::pairing::store::unblock_device(&db, &peer_b_id, &PeersMap::default()).unwrap_err();
+    let unblock_err =
+        xmsg::pairing::store::unblock_device(&db, &peer_b_id, &PeersMap::default()).unwrap_err();
     assert!(unblock_err.to_string().contains("unblock would restore"));
 }
 
@@ -1427,8 +1526,11 @@ async fn m10_block_device_publishes_update_and_refuses_at_admission_and_permit_f
     );
     {
         let db = fed.db.lock().unwrap();
-        db.execute("UPDATE pairing_meta SET authority_revision = 1 WHERE singleton = 1", [])
-            .unwrap();
+        db.execute(
+            "UPDATE pairing_meta SET authority_revision = 1 WHERE singleton = 1",
+            [],
+        )
+        .unwrap();
     }
     fed.publish_pairing_update(1).await.unwrap();
 
@@ -1444,8 +1546,13 @@ async fn m10_block_device_publishes_update_and_refuses_at_admission_and_permit_f
         body_bytes: 10,
         attachment_bytes: 0,
     };
-    fed.authorize_peer_op(&before_peers, &auth_b, xmsg::pairing::auth::Operation::Send, &res)
-        .expect("pre-block send must be permitted");
+    fed.authorize_peer_op(
+        &before_peers,
+        &auth_b,
+        xmsg::pairing::auth::Operation::Send,
+        &res,
+    )
+    .expect("pre-block send must be permitted");
 
     // Production `install()` registered `before_peers.generation_token`; holding `before_peers`
     // must keep the block mark alive across `block_device`'s install() + gc() (R1 / N24).
@@ -1467,13 +1574,23 @@ async fn m10_block_device_publishes_update_and_refuses_at_admission_and_permit_f
         "blocked SPKI must be refused at TLS admission"
     );
     assert!(
-        fed.authorize_peer_op(&before_peers, &auth_b, xmsg::pairing::auth::Operation::Send, &res)
-            .is_err(),
+        fed.authorize_peer_op(
+            &before_peers,
+            &auth_b,
+            xmsg::pairing::auth::Operation::Send,
+            &res
+        )
+        .is_err(),
         "blocked device must be refused at the permit fence even against pre-block snapshot"
     );
     assert!(
-        fed.authorize_peer_op(&after_peers, &auth_b, xmsg::pairing::auth::Operation::Send, &res)
-            .is_err(),
+        fed.authorize_peer_op(
+            &after_peers,
+            &auth_b,
+            xmsg::pairing::auth::Operation::Send,
+            &res
+        )
+        .is_err(),
         "blocked device must be refused at the permit fence on published snapshot"
     );
     drop(before_peers);
@@ -1589,14 +1706,18 @@ async fn r2_foreign_issuer_grant_refused_after_file_and_policy_only_rebuild() {
     reloader.publish_store().unwrap();
     let after_policy = fed.current_peers();
     assert_eq!(after_policy.own_device_id, Some(own_id));
-    assert!(after_policy.resolve_incoming_peer(&cert_b_der, &[]).is_err());
+    assert!(after_policy
+        .resolve_incoming_peer(&cert_b_der, &[])
+        .is_err());
 }
 
 #[tokio::test]
 async fn r5_legacy_reply_attachment_with_non_empty_principals_allowed() {
     let dir = TempDir::new().unwrap();
     let (_, _, peer_id_str) = gen_ed25519_identity();
-    let peer_id = SpkiDeviceId::parse_device_id_string(&peer_id_str).unwrap().0;
+    let peer_id = SpkiDeviceId::parse_device_id_string(&peer_id_str)
+        .unwrap()
+        .0;
     let pin_hex = hex::encode(peer_id);
     let peers = PeersMap::load_from_json(&format!(
         r#"{{"legacy-a": {{"address": "127.0.0.1:9999", "pin": "{pin_hex}", "allow": ["send"], "principals": ["specific"]}}}}"#
@@ -1777,8 +1898,13 @@ async fn n30_and_n11_pending_block_mark_denies_legacy_peer_send_and_observe() {
     // N30: Send must be refused on the legacy peer due to the pending block mark.
     let send_res = xmsg::pairing::auth::Resource::default();
     assert!(
-        fed.authorize_peer_op(&peers_arc, &auth_leg, xmsg::pairing::auth::Operation::Send, &send_res)
-            .is_err(),
+        fed.authorize_peer_op(
+            &peers_arc,
+            &auth_leg,
+            xmsg::pairing::auth::Operation::Send,
+            &send_res
+        )
+        .is_err(),
         "N30: pending block mark must deny legacy peer Send at permit"
     );
 
@@ -1896,8 +2022,11 @@ async fn n12_handoff_refuses_observe_only_and_manual_contact_via_shared_decision
     );
     {
         let db = fed3.db.lock().unwrap();
-        db.execute("UPDATE pairing_meta SET authority_revision = 1 WHERE singleton = 1", [])
-            .unwrap();
+        db.execute(
+            "UPDATE pairing_meta SET authority_revision = 1 WHERE singleton = 1",
+            [],
+        )
+        .unwrap();
     }
     let rel3 = Arc::new(
         xmsg::fed::CredentialReloader::new_full(
@@ -1992,15 +2121,21 @@ async fn b6_doctor_authority_names_last_publish_error() {
     // Commit a higher revision (5) than installed (0) without publishing it, then fail publish_pairing_update(99).
     {
         let db = fed.db.lock().unwrap();
-        db.execute("UPDATE pairing_meta SET authority_revision = 5 WHERE singleton = 1", [])
-            .unwrap();
+        db.execute(
+            "UPDATE pairing_meta SET authority_revision = 5 WHERE singleton = 1",
+            [],
+        )
+        .unwrap();
     }
     let err = fed.publish_pairing_update(99).await.unwrap_err();
     assert_eq!(err.code(), "pairing.reload_failed");
     {
         let db = fed.db.lock().unwrap();
-        db.execute("UPDATE pairing_meta SET authority_revision = 6 WHERE singleton = 1", [])
-            .unwrap();
+        db.execute(
+            "UPDATE pairing_meta SET authority_revision = 6 WHERE singleton = 1",
+            [],
+        )
+        .unwrap();
     }
 
     let diag = rt.service.diagnostics(&fed, true).await.unwrap();

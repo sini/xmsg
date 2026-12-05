@@ -10,16 +10,16 @@ mod attention;
 pub mod authority;
 mod budgets;
 pub(crate) mod command;
-pub(crate) mod command_http;
-mod command_store;
-#[cfg(test)]
-mod command_transport_tests;
 #[cfg(test)]
 mod command_crash_tests;
+pub(crate) mod command_http;
 #[cfg(test)]
 mod command_limits_tests;
 #[cfg(test)]
 mod command_priority_tests;
+mod command_store;
+#[cfg(test)]
+mod command_transport_tests;
 mod command_wire;
 #[allow(
     dead_code,
@@ -894,7 +894,8 @@ impl Issuer {
         match (method, route) {
             (Method::GET, "/login") => self.begin().unwrap_or_else(|_| unavailable()),
             (Method::GET, "/login/callback") => {
-                self.callback(request.uri().query(), request.headers()).await
+                self.callback(request.uri().query(), request.headers())
+                    .await
             }
             (Method::POST, "/logout") => self.logout(request).await,
             (Method::GET, "/") => match self.browser(request.headers()).await {

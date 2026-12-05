@@ -260,11 +260,16 @@ fn require_local_positive_non_plugin_owner(
 
 fn pairing_fed_and_runtime(
     state: &AppState,
-) -> Result<(Arc<crate::fed::FedState>, Arc<crate::pairing::service::PairingRuntime>), AppError> {
-    let fed = state
-        .fed_state
-        .clone()
-        .ok_or_else(|| AppError::ServiceUnavailable("federation is not enabled on this daemon".into()))?;
+) -> Result<
+    (
+        Arc<crate::fed::FedState>,
+        Arc<crate::pairing::service::PairingRuntime>,
+    ),
+    AppError,
+> {
+    let fed = state.fed_state.clone().ok_or_else(|| {
+        AppError::ServiceUnavailable("federation is not enabled on this daemon".into())
+    })?;
     let rt = crate::pairing::service::pairing_runtime(&fed);
     Ok((fed, rt))
 }

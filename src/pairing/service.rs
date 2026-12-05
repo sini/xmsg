@@ -76,16 +76,17 @@ impl Default for PairingRuntime {
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
-pub fn set_before_permit_hook(
-    fs: &FedState,
-    hook: Option<Arc<dyn Fn() + Send + Sync>>,
-) {
+pub fn set_before_permit_hook(fs: &FedState, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
     *pairing_runtime(fs).before_permit_hook.lock().unwrap() = hook;
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub(crate) fn run_before_permit_hook(fs: &FedState) {
-    let hook = pairing_runtime(fs).before_permit_hook.lock().unwrap().clone();
+    let hook = pairing_runtime(fs)
+        .before_permit_hook
+        .lock()
+        .unwrap()
+        .clone();
     if let Some(h) = hook {
         h();
     }
@@ -106,7 +107,10 @@ pub fn pairing_runtime(fs: &FedState) -> Arc<PairingRuntime> {
     static RUNTIMES: OnceLock<Mutex<Registry>> = OnceLock::new();
     let mut reg = RUNTIMES.get_or_init(Mutex::default).lock().unwrap();
     reg.retain(|(db, _)| db.strong_count() > 0);
-    if let Some((_, rt)) = reg.iter().find(|(db, _)| db.ptr_eq(&Arc::downgrade(&fs.db))) {
+    if let Some((_, rt)) = reg
+        .iter()
+        .find(|(db, _)| db.ptr_eq(&Arc::downgrade(&fs.db)))
+    {
         return rt.clone();
     }
     let rt = Arc::new(PairingRuntime::default());
@@ -503,8 +507,8 @@ impl PairingService {
         .map_err(|e| PairingError::Internal(e.to_string()))?
         .map_err(Self::map_store_error)?;
 
-        let deadline = tokio::time::Instant::now()
-            + Duration::from_secs(u64::from(MAX_CEREMONY_WINDOW_SECS));
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(u64::from(MAX_CEREMONY_WINDOW_SECS));
         let intent = LiveIntent {
             intent_id: reserved.intent_id,
             grant_id: reserved.grant_id,
@@ -669,8 +673,8 @@ impl PairingService {
             .own_key_der()
             .ok_or_else(|| PairingError::KeyAlgorithm("no private key".into()))?;
         let own_id = ed25519_device_id_from_cert(&cert_der)?.0;
-        let own_spki = spki_der_from_cert(&cert_der)
-            .map_err(|e| PairingError::KeyAlgorithm(e.to_string()))?;
+        let own_spki =
+            spki_der_from_cert(&cert_der).map_err(|e| PairingError::KeyAlgorithm(e.to_string()))?;
         let signing_key = ed25519_keypair_from_der(key_der.secret_der(), &cert_der)?;
 
         let deny_peers = Some(fed.current_peers());
@@ -703,31 +707,30 @@ impl PairingService {
             };
             let dns = ServerName::try_from("xmsg-pair.local")
                 .map_err(|e| PairingError::Internal(e.to_string()))?;
-            let mut tls = match tokio::time::timeout(
-                OUTBOUND_PROBE_TIMEOUT,
-                connector.connect(dns, tcp),
-            )
-            .await
-            {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => {
-                    if key_alg_flag.load(Ordering::SeqCst) {
-                        self.budgets.record_refusal("pairing.key_algorithm");
-                        let _ = self
-                            .cancel_intent(fed, &hex::encode(intent.intent_id))
-                            .await;
-                        return Err(PairingError::KeyAlgorithm(
-                            "remote pinned SPKI is not Ed25519".into(),
-                        ));
+            let mut tls =
+                match tokio::time::timeout(OUTBOUND_PROBE_TIMEOUT, connector.connect(dns, tcp))
+                    .await
+                {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
+                        if key_alg_flag.load(Ordering::SeqCst) {
+                            self.budgets.record_refusal("pairing.key_algorithm");
+                            let _ = self
+                                .cancel_intent(fed, &hex::encode(intent.intent_id))
+                                .await;
+                            return Err(PairingError::KeyAlgorithm(
+                                "remote pinned SPKI is not Ed25519".into(),
+                            ));
+                        }
+                        last_err = PairingError::PeerRefused(format!("TLS handshake failed: {e}"));
+                        continue;
                     }
-                    last_err = PairingError::PeerRefused(format!("TLS handshake failed: {e}"));
-                    continue;
-                }
-                Err(_) => {
-                    last_err = PairingError::Unreachable(format!("{addr}: TLS probe timed out"));
-                    continue;
-                }
-            };
+                    Err(_) => {
+                        last_err =
+                            PairingError::Unreachable(format!("{addr}: TLS probe timed out"));
+                        continue;
+                    }
+                };
 
             // Q2-4b: require negotiated xmsg-pair/1 ALPN before HelloI.
             if tls.get_ref().1.alpn_protocol() != Some(PAIRING_ALPN) {
@@ -807,12 +810,9 @@ impl PairingService {
                         revoked: false,
                         bilateral: true,
                     };
-                    let verified = VerifiedReceipts::verify(
-                        &artifacts.receipt_i,
-                        &artifacts.receipt_r,
-                        &ctx,
-                    )
-                    .map_err(Self::map_store_error)?;
+                    let verified =
+                        VerifiedReceipts::verify(&artifacts.receipt_i, &artifacts.receipt_r, &ctx)
+                            .map_err(Self::map_store_error)?;
                     let fed_act = fed.clone();
                     let intent_id = intent.intent_id;
                     let now_i64 = i64::from(now_utc);
@@ -972,12 +972,9 @@ impl PairingService {
                     revoked: false,
                     bilateral: true,
                 };
-                let verified = VerifiedReceipts::verify(
-                    &artifacts.receipt_r,
-                    &artifacts.receipt_i,
-                    &ctx,
-                )
-                .map_err(Self::map_store_error)?;
+                let verified =
+                    VerifiedReceipts::verify(&artifacts.receipt_r, &artifacts.receipt_i, &ctx)
+                        .map_err(Self::map_store_error)?;
                 let db = fed_act.db.lock().unwrap_or_else(|e| e.into_inner());
                 let (_, rev) = store::activate(
                     &db,
@@ -1373,8 +1370,7 @@ impl PairingService {
         let expired_grants: Vec<serde_json::Value> = grants
             .iter()
             .filter(|g| {
-                g.provenance == "manual_authenticated_oob"
-                    && g.not_after.is_some_and(|e| e <= now)
+                g.provenance == "manual_authenticated_oob" && g.not_after.is_some_and(|e| e <= now)
             })
             .map(|g| {
                 serde_json::json!({

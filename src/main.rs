@@ -2803,7 +2803,8 @@ enum PairCommand {
 fn parse_duration_secs(spec: &str) -> Result<i64, String> {
     let trimmed = spec.trim();
     if let Some(s) = trimmed.strip_suffix('s') {
-        s.parse::<i64>().map_err(|e| format!("invalid duration '{spec}': {e}"))
+        s.parse::<i64>()
+            .map_err(|e| format!("invalid duration '{spec}': {e}"))
     } else if let Some(m) = trimmed.strip_suffix('m') {
         m.parse::<i64>()
             .map(|v| v * 60)
@@ -2840,10 +2841,17 @@ async fn run_pair_command(args: PairArgs) -> Result<(), Box<dyn std::error::Erro
         .as_secs() as i64;
 
     let (resp, json_out) = match args.command {
-        PairCommand::Id { json } => (client.get("http://localhost/v1/pairing/id").send().await?, json),
-        PairCommand::List { json } => {
-            (client.get("http://localhost/v1/pairing/list").send().await?, json)
-        }
+        PairCommand::Id { json } => (
+            client.get("http://localhost/v1/pairing/id").send().await?,
+            json,
+        ),
+        PairCommand::List { json } => (
+            client
+                .get("http://localhost/v1/pairing/list")
+                .send()
+                .await?,
+            json,
+        ),
         PairCommand::Accept {
             peer_id,
             profile,

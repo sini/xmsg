@@ -73,7 +73,10 @@ fn main() {
     let store = Store::open(
         Path::new(&args[2]),
         if matches!(mode, "refresh_write" | "refresh_old" | "refresh_read") {
-            vec![policy(DIRECT, false, true), policy(DIRECT_VALID, false, true)]
+            vec![
+                policy(DIRECT, false, true),
+                policy(DIRECT_VALID, false, true),
+            ]
         } else {
             vec![policy(DIRECT, false, true), policy(LEAF, relay, supported)]
         },
@@ -198,11 +201,35 @@ fn main() {
             }
             let views = store.view(None, 200).unwrap();
             assert_eq!(
-                views.iter().find(|v| v.node == DIRECT).unwrap().latest_snapshot.as_ref().unwrap().snapshot.endpoints[0].activity.as_ref().unwrap().state,
+                views
+                    .iter()
+                    .find(|v| v.node == DIRECT)
+                    .unwrap()
+                    .latest_snapshot
+                    .as_ref()
+                    .unwrap()
+                    .snapshot
+                    .endpoints[0]
+                    .activity
+                    .as_ref()
+                    .unwrap()
+                    .state,
                 xmsg::activity::ActivityState::Working
             );
             assert_eq!(
-                views.iter().find(|v| v.node == DIRECT_VALID).unwrap().latest_snapshot.as_ref().unwrap().snapshot.endpoints[0].activity.as_ref().unwrap().state,
+                views
+                    .iter()
+                    .find(|v| v.node == DIRECT_VALID)
+                    .unwrap()
+                    .latest_snapshot
+                    .as_ref()
+                    .unwrap()
+                    .snapshot
+                    .endpoints[0]
+                    .activity
+                    .as_ref()
+                    .unwrap()
+                    .state,
                 xmsg::activity::ActivityState::Blocked
             );
             println!("REFRESH WRITE: new collector persisted and read two active snapshots");
@@ -290,7 +317,9 @@ fn main() {
                 valid_html.contains("activity: blocked/permission"),
                 "valid same-capture activity missing from rendered HTML"
             );
-            println!("REFRESH READ SAFE: stale sidecar suppressed; valid same-capture activity survived");
+            println!(
+                "REFRESH READ SAFE: stale sidecar suppressed; valid same-capture activity survived"
+            );
         }
         _ => panic!("unknown mode"),
     }

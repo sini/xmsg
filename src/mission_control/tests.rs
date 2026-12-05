@@ -870,9 +870,10 @@ async fn send_to_issuer(
             .serve_connection(io, service)
             .await;
     });
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(client_io))
-        .await
-        .unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(client_io))
+            .await
+            .unwrap();
     tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -908,14 +909,18 @@ async fn callback_bridge_and_root_fetch_metadata_shells() {
     assert_eq!(cb.headers()["x-content-type-options"], "nosniff");
     assert_eq!(cb.headers()["referrer-policy"], "no-referrer");
     let csp = cb.headers()["content-security-policy"].to_str().unwrap();
-    assert!(!csp.contains("unsafe-inline"), "CSP must not allow unsafe-inline: {csp}");
+    assert!(
+        !csp.contains("unsafe-inline"),
+        "CSP must not allow unsafe-inline: {csp}"
+    );
     assert_eq!(
         csp,
         "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; require-trusted-types-for 'script'"
     );
     let session_cookie = set_cookie_header(&cb, SESSION_COOKIE);
     assert!(session_cookie.contains("SameSite=Strict"));
-    let cb_body = String::from_utf8_lossy(&cb.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    let cb_body =
+        String::from_utf8_lossy(&cb.into_body().collect().await.unwrap().to_bytes()).into_owned();
     assert!(cb_body.contains("<meta http-equiv=\"refresh\" content=\"0;url=/\">"));
     assert!(cb_body.contains("<a href=\"/\">Continue</a>"));
     assert!(!cb_body.contains("alice@example.org"));
@@ -923,7 +928,8 @@ async fn callback_bridge_and_root_fetch_metadata_shells() {
     // 2. GET / with no cookie NEVER 303s to /login regardless of Sec-Fetch-Site, and omits logout form/bundle
     for sfs in [None, Some("same-origin"), Some("none"), Some("cross-site")] {
         let hdrs = sfs.map(|v| vec![("sec-fetch-site", v)]).unwrap_or_default();
-        let (status, _, body) = send_to_issuer(&issuer, Some(&hub), Method::GET, "/", hdrs, b"").await;
+        let (status, _, body) =
+            send_to_issuer(&issuer, Some(&hub), Method::GET, "/", hdrs, b"").await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("<a class=\"mc-btn\" href=\"/login\">Sign in</a>"));
         assert!(!body.contains("action=\"/logout\""));
@@ -937,7 +943,8 @@ async fn callback_bridge_and_root_fetch_metadata_shells() {
         vec![("cookie", cookie_val), ("sec-fetch-site", "same-site")],
         vec![("cookie", cookie_val)],
     ] {
-        let (status, _, body) = send_to_issuer(&issuer, Some(&hub), Method::GET, "/", hdrs, b"").await;
+        let (status, _, body) =
+            send_to_issuer(&issuer, Some(&hub), Method::GET, "/", hdrs, b"").await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("<a class=\"mc-btn\" href=\"/\">Open Mission Control</a>"));
         assert!(!body.contains("action=\"/logout\""));
@@ -962,7 +969,13 @@ async fn callback_bridge_and_root_fetch_metadata_shells() {
     assert!(body.contains(assets::JS_PATH));
 
     // 5. POST /logout returns 303 Location: /, Max-Age=0, and revokes the record
-    let csrf_val = body.split("name=\"csrf\" value=\"").nth(1).unwrap().split('"').next().unwrap();
+    let csrf_val = body
+        .split("name=\"csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
     let form_body = format!("csrf={csrf_val}");
     let (out_status, out_hdrs, _) = send_to_issuer(
         &issuer,
@@ -979,9 +992,23 @@ async fn callback_bridge_and_root_fetch_metadata_shells() {
     .await;
     assert_eq!(out_status, StatusCode::SEE_OTHER);
     assert_eq!(out_hdrs[header::LOCATION], "/");
-    let cleared = out_hdrs.get_all(header::SET_COOKIE).iter().map(|v| v.to_str().unwrap()).collect::<Vec<_>>().join(";");
+    let cleared = out_hdrs
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect::<Vec<_>>()
+        .join(";");
     assert!(cleared.contains("Max-Age=0"));
-    assert_eq!(issuer.authority.list().unwrap().iter().filter(|r| r.revoked).count(), 1);
+    assert_eq!(
+        issuer
+            .authority
+            .list()
+            .unwrap()
+            .iter()
+            .filter(|r| r.revoked)
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -990,7 +1017,10 @@ async fn populated_ssr_escaping_assets_and_fetch_metadata_edges() {
     let oidc = Fixture::new_at(now_epoch_secs()).await;
     let directory = tempfile::tempdir().unwrap();
     let issuer = issuer(&oidc, &directory, false).await;
-    issuer.authority.set_node_masked("fixture.node", true).unwrap();
+    issuer
+        .authority
+        .set_node_masked("fixture.node", true)
+        .unwrap();
 
     let hub = upstream::ReadHub::new(&issuer.config().session_limits).unwrap();
     hub.seed_nodes_for_test(vec![

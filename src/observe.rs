@@ -1944,7 +1944,9 @@ mod tests {
         });
 
         observer.publish(vec![value(301)]);
-        writer_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        writer_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
 
         let (waiter_entered_tx, waiter_entered_rx) = std::sync::mpsc::sync_channel(0);
         let (waiter_resume_tx, waiter_resume_rx) = std::sync::mpsc::sync_channel(0);
@@ -1957,7 +1959,9 @@ mod tests {
             )
         });
 
-        waiter_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        waiter_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
         writer_resume_tx.send(()).unwrap();
         assert!(wait_for(|| {
             observer.shared.persisted_ticket.load(Ordering::Acquire) >= target

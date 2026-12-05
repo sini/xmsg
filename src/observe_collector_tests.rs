@@ -2827,7 +2827,6 @@ async fn mission_control_upgrade_validates_carriers_and_version() {
         );
     }
 
-
     crate::mission_control::tests::synthetic_transport_record(&issuer, &delegated.handle);
     for (credential, from_cookie, class) in [
         (&browser, true, "browser"),

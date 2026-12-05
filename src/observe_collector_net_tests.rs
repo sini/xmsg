@@ -424,7 +424,11 @@ async fn wire_schema_and_fixed_paths_preserve_explicit_backfill() {
     assert!(!touches_bus_state(
         "GET /fed/v2/observe/snapshot HTTP/1.1\r\nhost: qhackzv2ab7mlnte\r\n\r\n"
     ));
-    for target in ["/fed/v2/inbox?wait=0", "/fed/v2/inbox/m1/ack", "/fed/v2/messages"] {
+    for target in [
+        "/fed/v2/inbox?wait=0",
+        "/fed/v2/inbox/m1/ack",
+        "/fed/v2/messages",
+    ] {
         assert!(touches_bus_state(&format!("GET {target} HTTP/1.1\r\n\r\n")));
     }
 }

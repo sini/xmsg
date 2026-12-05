@@ -1189,12 +1189,7 @@ impl PeersMap {
             return false;
         }
         let hex_pin = hex::encode(device_id);
-        if self
-            .deny
-            .spkis
-            .iter()
-            .any(|p| normalize_pin(p) == hex_pin)
-        {
+        if self.deny.spkis.iter().any(|p| normalize_pin(p) == hex_pin) {
             return false;
         }
         self.manual_grants.iter().any(|g| {
@@ -2125,8 +2120,7 @@ impl PeersMap {
                     .is_ok();
                 let now = crate::storage::now_epoch_secs();
                 if spki_ok && self.has_active_manual_grant(&dev_id, now) {
-                    let id_str =
-                        crate::pairing::codec::SpkiDeviceId(dev_id).to_device_id_string();
+                    let id_str = crate::pairing::codec::SpkiDeviceId(dev_id).to_device_id_string();
                     if self.peers_by_name.contains_key(&id_str) {
                         return Err(AppError::PeerRejected(format!(
                             "manual device ID '{id_str}' collides with peers-file entry"
@@ -2285,8 +2279,7 @@ pub fn attach_pairing_reloader(fs: &FedState, reloader: &Arc<CredentialReloader>
         .is_none()
     {
         let initial = fs.current_peers();
-        crate::pairing::store::revocations_for_db(&fs.db)
-            .register_token(&initial.generation_token);
+        crate::pairing::store::revocations_for_db(&fs.db).register_token(&initial.generation_token);
     }
     crate::pairing::service::attach_reloader(fs, reloader);
 }
@@ -8532,8 +8525,7 @@ pub async fn run_fed_listener_with_acceptor(
                 .await;
             let accept_at = tokio::time::Instant::now();
             let fed_deadline = accept_at + Duration::from_secs(3);
-            let pair_deadline =
-                accept_at + crate::pairing::budgets::INBOUND_HANDSHAKE_TIMEOUT;
+            let pair_deadline = accept_at + crate::pairing::budgets::INBOUND_HANDSHAKE_TIMEOUT;
             let start_handshake = match tokio::time::timeout_at(
                 fed_deadline,
                 tokio_rustls::LazyConfigAcceptor::new(
@@ -8608,13 +8600,17 @@ pub async fn run_fed_listener_with_acceptor(
                         if key_alg_flag.load(std::sync::atomic::Ordering::SeqCst) {
                             rt.service.budgets.record_refusal("pairing.key_algorithm");
                         } else {
-                            rt.service.budgets.record_refusal("pairing.handshake_failed");
+                            rt.service
+                                .budgets
+                                .record_refusal("pairing.handshake_failed");
                         }
                         debug!("Pairing TLS handshake failed from {remote_addr}: {e}");
                         return;
                     }
                     Err(_) => {
-                        rt.service.budgets.record_refusal("pairing.handshake_timeout");
+                        rt.service
+                            .budgets
+                            .record_refusal("pairing.handshake_timeout");
                         return;
                     }
                 };
@@ -9280,9 +9276,10 @@ impl CredentialReloader {
             return Ok(None);
         };
         let mut merged = inputs.peers.clone();
-        merged.own_device_id = crate::pairing::ceremony::ed25519_device_id_from_cert(&inputs.certs[0])
-            .ok()
-            .map(|d| d.0);
+        merged.own_device_id =
+            crate::pairing::ceremony::ed25519_device_id_from_cert(&inputs.certs[0])
+                .ok()
+                .map(|d| d.0);
         merged.admitted_clients = self.peers.lock().unwrap().admitted_clients.clone();
         {
             let conn = fs.db.lock().unwrap_or_else(|e| e.into_inner());

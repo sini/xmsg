@@ -90,7 +90,9 @@ pub(super) fn authenticated_shell(csrf_token: &str, snapshot: Option<&Snapshot>)
                             .descriptor
                             .label
                             .as_deref()
-                            .map(|l| format!("{} ({})", escape_html(l), escape_html(&ep.descriptor.id)))
+                            .map(|l| {
+                                format!("{} ({})", escape_html(l), escape_html(&ep.descriptor.id))
+                            })
                             .unwrap_or_else(|| escape_html(&ep.descriptor.id));
                         let harness_json = serde_json::to_string(&ep.descriptor.harness)
                             .unwrap_or_else(|_| "\"unknown\"".to_owned());
