@@ -38,13 +38,29 @@ pub(super) struct SnapshotMessage<'a> {
 pub(super) fn grants(record: &Record) -> &[Scope] {
     match &record.grants {
         Grants::Owner => &[Scope::Fleet],
-        Grants::Machine { scope, .. } => scope,
+        Grants::Machine {
+            scope, permissions, ..
+        } => {
+            if permissions.is_empty()
+                || permissions.contains(&super::authority::Permission::Observe)
+                || permissions.contains(&super::authority::Permission::ObserveFull)
+            {
+                scope
+            } else {
+                &[]
+            }
+        }
         Grants::Delegated { grant } => grant.read_scope.as_deref().unwrap_or_default(),
-        Grants::Granted {
-            preset: super::authority::GrantPreset::Operator,
-            scope,
-            ..
-        } => scope,
+        Grants::Granted { scope, .. }
+            if record
+                .grants
+                .has_permission(super::authority::Permission::Observe)
+                || record
+                    .grants
+                    .has_permission(super::authority::Permission::ObserveFull) =>
+        {
+            scope
+        }
         Grants::Granted { .. } => &[],
     }
 }
@@ -56,7 +72,7 @@ pub(super) fn partition(scope: &Scope, record: &Record) -> Result<Partition, Ref
         record.record_id.as_bytes(),
         record.policy_generation,
     );
-    Ok(if record.class == super::authority::Class::Viewer {
+    Ok(if record.grants.is_coarse_projection(record.class) {
         partition.for_viewer()
     } else {
         partition
@@ -109,7 +125,7 @@ async fn snapshot_response(
     }
     let masked = issuer.authority.masked_nodes()?;
     let projection = Projection {
-        viewer: record.class == super::authority::Class::Viewer,
+        viewer: record.grants.is_coarse_projection(record.class),
         scope: &scope,
         grants,
         masked: &|node| masked.contains(node),

@@ -407,7 +407,10 @@ pub(super) struct Transition""",
             edit(
                 COMMAND,
                 """                grant.expires_at > crate::storage::now_epoch_secs()
-                    && grant.verbs.iter().any(|verb| verb == "send")""",
+                    && grant
+                        .verbs
+                        .iter()
+                        .any(|verb| verb == "send" || (wildcards && verb == "*"))""",
                 """                let live_owner: bool = state.conn.query_row(
                     "SELECT EXISTS (SELECT 1 FROM records
                      WHERE json_extract(record, '$.principal') = ?
@@ -417,14 +420,19 @@ pub(super) struct Transition""",
                     |row| row.get(0),
                 ).unwrap_or(false);
                 live_owner && grant.expires_at > crate::storage::now_epoch_secs()
-                    && grant.verbs.iter().any(|verb| verb == "send")""",
+                    && grant
+                        .verbs
+                        .iter()
+                        .any(|verb| verb == "send" || (wildcards && verb == "*"))""",
             ),
         ),
     ),
     "m-sc11-delegated-target-matches-node-alone": (
         DELEGATED_BOUNDS,
         "right: 404",
-        (edit(COMMAND, "                        allowed.node == target.node && allowed.endpoint == target.endpoint", "                        allowed.node == target.node"),),
+        (edit(COMMAND, """                        (allowed.node == target.node || (wildcards && allowed.node == "*"))
+                            && (allowed.endpoint == target.endpoint
+                                || (wildcards && allowed.endpoint == "*"))""", "                        (allowed.node == target.node || (wildcards && allowed.node == \"*\"))"),),
     ),
     "m-sc11b-remove-production-delegated-admission-guard": (
         DELEGATED_BOUNDS,
@@ -743,7 +751,7 @@ CASES.update({
     "m-gr4-mint-accepts-6": (
         f'{TRANSPORT_TEST}grant_rate_cell1_mint_bound_enforces_one_to_five',
         'mint_delegated must refuse rate=6',
-        (edit(AUTHORITY, '            || !(1..=5).contains(&grant.rate)', '            || !(1..=6).contains(&grant.rate)'),),
+        (edit(AUTHORITY, '            || !(1..=rate_ceiling).contains(&grant.rate)', '            || !(1..=rate_ceiling.saturating_add(1)).contains(&grant.rate)'),),
     ),
     "m-gr5-window-le": (
         f'{TRANSPORT_TEST}grant_rate_cell4_boundaries_one_five_and_exact_half_open_window',
@@ -766,8 +774,11 @@ CASES.update({
         TRANSPORT_TEST + "executor_command_hello_requires_owner_on_the_configured_path",
         "received the wrong executor command capability",
         (edit(COMMAND,
-              """        matches!(record.grants, Grants::Owner)
-            && matches!(record.class, Class::Browser | Class::Native)
+              """        record.class != Class::Viewer
+            && record
+                .grants
+                .has_permission(super::authority::Permission::Operate)
+            && record.grants.allows_executor_node(node)
             && self.executor.as_ref().is_some_and(|config| {""",
               """        let _ = record;
         self.executor.as_ref().is_some_and(|config| {"""),),

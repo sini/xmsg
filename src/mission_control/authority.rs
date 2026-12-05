@@ -20,7 +20,7 @@ use tokio::sync::watch;
 mod general;
 mod grant_policy;
 mod viewer;
-pub(crate) use grant_policy::{GrantConfigEntry, GrantPolicy, GrantPreset};
+pub(crate) use grant_policy::{GrantConfigEntry, GrantPolicy, GrantPreset, Permission};
 pub(crate) use viewer::{AllowlistEntry, GroupEntry, ViewerPolicy};
 
 #[derive(Debug, thiserror::Error)]
@@ -65,6 +65,8 @@ pub(crate) struct AuthorityConfig {
     pub machine_token_default_secs: u64,
     pub machine_token_max_secs: u64,
     pub delegated_grant_max_secs: u64,
+    pub delegated_rate_ceiling: u32,
+    pub delegated_wildcards: bool,
     pub revocation_slo_ms: u64,
     pub authority_watchdog_ms: u64,
 }
@@ -83,6 +85,8 @@ impl Default for AuthorityConfig {
             machine_token_default_secs: 7_776_000,
             machine_token_max_secs: 31_536_000,
             delegated_grant_max_secs: 7_776_000,
+            delegated_rate_ceiling: 5,
+            delegated_wildcards: false,
             revocation_slo_ms: 1_000,
             authority_watchdog_ms: 250,
         }
@@ -98,6 +102,7 @@ impl AuthorityConfig {
             || self.machine_token_default_secs == 0
             || self.machine_token_max_secs < self.machine_token_default_secs
             || self.delegated_grant_max_secs == 0
+            || self.delegated_rate_ceiling == 0
             || self.authority_watchdog_ms == 0
             || self.authority_watchdog_ms.saturating_mul(2) >= self.revocation_slo_ms
             || self.revocation_slo_ms > 86_400_000
@@ -193,7 +198,10 @@ pub(crate) struct DelegatedGrant {
 pub(crate) enum Grants {
     Owner,
     Granted {
-        preset: GrantPreset,
+        #[serde(default)]
+        preset: Option<GrantPreset>,
+        #[serde(default)]
+        permissions: Vec<Permission>,
         scope: Vec<Scope>,
         grant_name: String,
     },
@@ -201,6 +209,8 @@ pub(crate) enum Grants {
         name: String,
         scope: Vec<Scope>,
         rate: u32,
+        #[serde(default)]
+        permissions: Vec<Permission>,
     },
     Delegated {
         grant: DelegatedGrant,
@@ -208,15 +218,89 @@ pub(crate) enum Grants {
 }
 
 impl Grants {
-    pub(super) fn allows_device(&self) -> bool {
-        matches!(
-            self,
-            Self::Owner
-                | Self::Granted {
-                    preset: GrantPreset::Operator,
-                    ..
+    pub(super) fn has_permission(&self, permission: Permission) -> bool {
+        match self {
+            Self::Owner => true,
+            Self::Granted {
+                preset,
+                permissions,
+                ..
+            } => {
+                if permissions.is_empty() {
+                    preset.is_some_and(|p| p.permissions().contains(&permission))
+                } else {
+                    permissions.contains(&permission)
                 }
-        )
+            }
+            Self::Machine { permissions, .. } => permissions.contains(&permission),
+            Self::Delegated { .. } => false,
+        }
+    }
+
+    pub(super) fn is_coarse_projection(&self, class: Class) -> bool {
+        if class == Class::Viewer {
+            return true;
+        }
+        match self {
+            Self::Owner | Self::Delegated { .. } => false,
+            Self::Granted { .. } => !self.has_permission(Permission::ObserveFull),
+            Self::Machine { permissions, .. } => {
+                !permissions.is_empty() && !permissions.contains(&Permission::ObserveFull)
+            }
+        }
+    }
+
+    pub(super) fn allows_device(&self) -> bool {
+        self.has_permission(Permission::Device)
+    }
+
+    pub(super) fn allows_executor_node(&self, node: &str) -> bool {
+        let in_scope = |scope: &[Scope]| {
+            scope.iter().any(|allowed| match allowed {
+                Scope::Fleet => true,
+                Scope::Node { node: allowed_node } | Scope::Executor { node: allowed_node } => {
+                    allowed_node == node
+                }
+                Scope::Session { .. } | Scope::Attention | Scope::LiveView { .. } => false,
+            })
+        };
+        match self {
+            Self::Owner => true,
+            Self::Granted { scope, .. } | Self::Machine { scope, .. } => in_scope(scope),
+            Self::Delegated { .. } => false,
+        }
+    }
+}
+
+pub(super) fn scope_contained(requested: &Scope, allowed: &[Scope]) -> bool {
+    if allowed.iter().any(|entry| matches!(entry, Scope::Fleet)) {
+        return true;
+    }
+    match requested {
+        Scope::Fleet => false,
+        Scope::Node { node } => allowed.iter().any(
+            |entry| matches!(entry, Scope::Node { node: allowed_node } if allowed_node == node),
+        ),
+        Scope::Session { node, endpoint } => allowed.iter().any(|entry| match entry {
+            Scope::Node { node: allowed_node } => allowed_node == node,
+            Scope::Session {
+                node: allowed_node,
+                endpoint: allowed_endpoint,
+            } => allowed_node == node && allowed_endpoint == endpoint,
+            _ => false,
+        }),
+        Scope::Executor { node } => allowed.iter().any(|entry| {
+            matches!(
+                entry,
+                Scope::Node { node: allowed_node } | Scope::Executor { node: allowed_node }
+                    if allowed_node == node
+            )
+        }),
+        Scope::Attention => allowed
+            .iter()
+            .any(|entry| matches!(entry, Scope::Attention)),
+        // A live view is never a grant, so no mint can carry it.
+        Scope::LiveView { .. } => false,
     }
 }
 
@@ -1004,6 +1088,7 @@ impl Authority {
         Ok(state.install(issued))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn mint_machine(
         &self,
         owner: &str,
@@ -1012,9 +1097,32 @@ impl Authority {
         expires_at: Option<i64>,
         rate: u32,
     ) -> Result<Issued> {
+        self.mint_machine_with_permissions(owner, name, scope, expires_at, rate, None)
+    }
+
+    pub(crate) fn mint_machine_with_permissions(
+        &self,
+        owner: &str,
+        name: &str,
+        scope: Vec<Scope>,
+        expires_at: Option<i64>,
+        rate: u32,
+        permissions: Option<Vec<Permission>>,
+    ) -> Result<Issued> {
         let at = now();
         let expires_at = expires_at
             .unwrap_or_else(|| at.saturating_add(self.config.machine_token_default_secs as i64));
+        let requested_permissions = match permissions {
+            Some(mut perms) => {
+                if perms.is_empty() {
+                    return Err(AuthorityError::Invalid);
+                }
+                perms.sort_unstable();
+                perms.dedup();
+                Some(perms)
+            }
+            None => None,
+        };
         if !bounded(name, 128)
             || rate == 0
             || !self.valid_scope(&scope)
@@ -1024,6 +1132,33 @@ impl Authority {
             return Err(AuthorityError::Invalid);
         }
         let mut state = self.locked()?;
+        let Some(minter) = state.minter_grant(owner, at)? else {
+            return Err(AuthorityError::Denied);
+        };
+        if !scope
+            .iter()
+            .all(|requested| scope_contained(requested, &minter.scope))
+        {
+            return Err(AuthorityError::Denied);
+        }
+        let minter_perms = minter.effective_permissions();
+        let permissions = match requested_permissions {
+            Some(perms) => {
+                if perms.iter().any(|perm| !minter_perms.contains(perm)) {
+                    return Err(AuthorityError::Denied);
+                }
+                perms
+            }
+            None => {
+                if minter_perms.contains(&Permission::ObserveFull) {
+                    Vec::new()
+                } else if minter_perms.contains(&Permission::Observe) {
+                    vec![Permission::Observe]
+                } else {
+                    return Err(AuthorityError::Denied);
+                }
+            }
+        };
         self.issue_for_owner(
             &mut state,
             owner,
@@ -1035,6 +1170,7 @@ impl Authority {
                     name: name.into(),
                     scope,
                     rate,
+                    permissions,
                 },
                 idle: expires_at,
                 absolute: expires_at,
@@ -1044,24 +1180,36 @@ impl Authority {
 
     pub(crate) fn mint_delegated(&self, owner: &str, grant: DelegatedGrant) -> Result<Issued> {
         let at = now();
+        let wildcards = self.config.delegated_wildcards;
+        let rate_ceiling = self.config.delegated_rate_ceiling.max(1);
         if !bounded(&grant.holder, 128)
             || grant.targets.is_empty()
             || grant.targets.len() > 256
             || grant.targets.iter().any(|target| {
-                !self.config.nodes.contains(&target.node)
-                    || !valid_endpoint(&target.node, &target.endpoint)
+                if target.node == "*" {
+                    !wildcards || target.endpoint != "*"
+                } else if wildcards && target.endpoint == "*" {
+                    !self.config.nodes.contains(&target.node)
+                } else {
+                    !self.config.nodes.contains(&target.node)
+                        || !valid_endpoint(&target.node, &target.endpoint)
+                }
             })
             || grant.verbs.is_empty()
             || grant.verbs.len() > 32
             || grant.verbs.iter().any(|verb| {
-                !bounded(verb, 64)
-                    || !verb
-                        .bytes()
-                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+                if wildcards && verb == "*" {
+                    false
+                } else {
+                    !bounded(verb, 64)
+                        || !verb
+                            .bytes()
+                            .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+                }
             })
             || !grant.confirm_verbs.is_empty()
             || grant.presenter.is_some()
-            || !(1..=5).contains(&grant.rate)
+            || !(1..=rate_ceiling).contains(&grant.rate)
             || grant
                 .read_scope
                 .as_ref()
@@ -1113,6 +1261,10 @@ impl Authority {
 
     fn valid_scope(&self, scopes: &[Scope]) -> bool {
         valid_scopes(&self.config.nodes, scopes)
+    }
+
+    pub(super) fn delegated_wildcards(&self) -> bool {
+        self.config.delegated_wildcards
     }
 
     pub(crate) fn admit(&self, handle: &str, carrier: Carrier) -> Result<Record> {

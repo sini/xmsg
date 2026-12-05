@@ -197,7 +197,7 @@ async fn session(
         let _ = close(&mut socket, 4409, "version_mismatch").await;
         return;
     }
-    let viewer = record.class == super::authority::Class::Viewer;
+    let viewer = record.grants.is_coarse_projection(record.class);
     let commands = issuer.commands.advertises_to(&record);
     let observe_executor = !viewer
         && issuer
@@ -554,7 +554,12 @@ fn display(record: &Record) -> &str {
         super::authority::Grants::Owner => "owner",
         super::authority::Grants::Machine { name, .. } => name,
         super::authority::Grants::Delegated { grant } => &grant.holder,
-        super::authority::Grants::Granted { .. } => "operator",
+        super::authority::Grants::Granted {
+            preset, grant_name, ..
+        } => match preset {
+            Some(preset) => preset.name(),
+            None => grant_name.as_str(),
+        },
     }
 }
 
@@ -785,7 +790,7 @@ async fn begin_subscription(
     }
     let mask = issuer.authority.masked_nodes().map_err(|_| ())?;
     let projection = Projection {
-        viewer: record.class == super::authority::Class::Viewer,
+        viewer: record.grants.is_coarse_projection(record.class),
         scope: &scope,
         grants: grants(record),
         masked: &|node| mask.contains(node),
@@ -841,7 +846,7 @@ async fn begin_subscription(
         masked: mask.clone(),
     };
     let projection = Projection {
-        viewer: record.class == super::authority::Class::Viewer,
+        viewer: record.grants.is_coarse_projection(record.class),
         scope: &subscription.scope,
         grants: grants(record),
         masked: &|node| mask.contains(node),
@@ -930,7 +935,7 @@ async fn drain(
     'batch: loop {
         let mask = issuer.authority.masked_nodes().map_err(|_| ())?;
         let projection = Projection {
-            viewer: record.class == super::authority::Class::Viewer,
+            viewer: record.grants.is_coarse_projection(record.class),
             scope: &state.scope,
             grants: grants(record),
             masked: &|node| mask.contains(node),

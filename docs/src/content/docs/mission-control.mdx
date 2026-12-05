@@ -104,6 +104,18 @@ the configured scope. A viewer has scoped, coarse observation.
 A verified email grant takes precedence over group grants. For example, an
 email grant that gives a reviewer access to one node narrows the fleet operator
 access that reviewer would otherwise receive through an administrator group.
+A `subject` (`{ "iss": "...", "sub": "..." }`) selector takes tier-1 precedence
+over both `email` and `group` selectors, matching both `iss` and `sub` claims
+exactly. Entries can specify an explicit `permissions` list in place of a
+`preset`. Enforced permissions are `observe` (read scope), `observe_full`
+(unredacted detail), `send` (bus messaging within scope), `operate` (executor
+lifecycle commands within node/executor/fleet scope), `device` (native device
+approval), and `admin` (token minting bounded by the minter's own `scope` and
+`permissions`, including `--permission` on `mint machine`). Remaining grant
+vocabulary entries (`history`, `executor_observe`, `live_view`, `transcript`,
+`terminal_view`, `terminal_input`, `dispatch`, `steer`, `interrupt`, `resume`,
+`stop`, `decide`) are parsed and reserved for planned surfaces. A scoped `owner`
+preset resolves as a scoped grant rather than fleet-wide `Owner`.
 Identical winning grants use the earliest expiry. Conflicting winning grants
 refuse login. The audit log shows which grants matched.
 
