@@ -76,6 +76,7 @@
   "caller_policy::tests::zero_caller_record_revision_cannot_qualify",
   "check_config_requires_a_configured_systemd_run_to_be_present",
   "check_config_requires_the_pinned_multiplexer_and_names_unimplemented_adapters",
+  "check_config_selects_two_codex_modes_under_one_pin",
   "content::tests::admitted_inflight_call_may_complete_but_next_call_is_rechecked",
   "content::tests::bus_configuration_is_explicit_and_auto_input_defaults_off",
   "content::tests::each_validated_call_admits_exact_binding_operation_and_bounded_key",
