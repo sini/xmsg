@@ -141,6 +141,10 @@
       {
         "tests": 1,
         "desc": "remote strict leaf rejection notice test"
+      },
+      {
+        "tests": 1,
+        "desc": "owner notifier open_thread deadline test"
       }
     ]
   },
