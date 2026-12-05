@@ -9,7 +9,9 @@ use crate::{
     protocol::{MultiplexerKind, TerminalAttach},
     runtime_config::{MultiplexerConfig, PinnedExecutable, ProgramConfig, RuntimeConfig},
     runtime_process::{retry_metadata, unix_now},
-    supervisor::{ChildManifest, SupervisorError, SupervisorHello, SupervisorRequest},
+    supervisor::{
+        ChildManifest, SupervisorError, SupervisorHello, SupervisorRequest, SystemdScopeFailure,
+    },
 };
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
@@ -53,6 +55,7 @@ struct TerminalExec {
 
 /// One multiplexer's operations on the sessions this executor launches.
 pub(crate) trait MultiplexerAdapter {
+    fn prepare_server(&self, directory: &Path, deadline: Instant) -> Result<(), SupervisorError>;
     /// The command that creates session `name` running `program` in `workspace`, detached, and
     /// prints the new pane's id and process id.
     fn launch_command(&self, name: &str, workspace: &Path, program: &[OsString]) -> Command;
@@ -75,6 +78,7 @@ pub(crate) fn adapter(
         MultiplexerKind::Tmux => Ok(Box::new(Tmux {
             executable: config.executable.clone(),
             socket: config.socket.clone(),
+            systemd_run: config.systemd_run.clone(),
         })),
         MultiplexerKind::Zellij | MultiplexerKind::Herdr => Err(ErrorCode::NotSupported),
     }
@@ -97,6 +101,7 @@ pub(crate) fn session_name(
 struct Tmux {
     executable: PinnedExecutable,
     socket: Option<PathBuf>,
+    systemd_run: Option<PinnedExecutable>,
 }
 
 impl Tmux {
@@ -105,6 +110,9 @@ impl Tmux {
         // A server this command starts keeps the environment it was started with, and every
         // window the owner opens there inherits it; the pane gets its own from `terminal-exec`.
         command.env_clear().arg("-u");
+        if self.systemd_run.is_some() {
+            command.arg("-N");
+        }
         if let Some(socket) = &self.socket {
             command.arg("-S").arg(socket);
         }
@@ -116,10 +124,14 @@ impl Tmux {
     }
 
     fn run(&self, args: &[&str]) -> Result<String, SupervisorError> {
+        self.run_before(args, Instant::now() + COMMAND_BOUND)
+    }
+
+    fn run_before(&self, args: &[&str], deadline: Instant) -> Result<String, SupervisorError> {
         let mut command = self.command();
         command.args(args);
         let child = xmsg::client::caller_attribution::with_fd_inheritance_gate(|| command.spawn())?;
-        let (success, output) = finish(child, Instant::now() + COMMAND_BOUND)?;
+        let (success, output) = finish(child, deadline)?;
         if !success {
             return Err(SupervisorError::BackendUnavailable);
         }
@@ -128,6 +140,75 @@ impl Tmux {
 }
 
 impl MultiplexerAdapter for Tmux {
+    fn prepare_server(&self, directory: &Path, deadline: Instant) -> Result<(), SupervisorError> {
+        use sha2::{Digest, Sha256};
+        let Some(systemd) = &self.systemd_run else {
+            return Ok(());
+        };
+        systemd.verify()?;
+        let deadline = deadline.min(Instant::now() + COMMAND_BOUND);
+        let default_socket =
+            PathBuf::from(format!("/tmp/tmux-{}/default", xmsg::client::current_uid()));
+        let socket = self.socket.as_deref().unwrap_or(&default_socket);
+        let unit = format!(
+            "xmsg-tmux-{}.scope",
+            hex::encode(&Sha256::digest(socket.as_os_str().as_encoded_bytes())[..6])
+        );
+        let expected = format!("/{unit}");
+        let server_in_scope = || -> Result<bool, SupervisorError> {
+            let Ok(pid) = self.run_before(&["display-message", "-p", "#{pid}"], deadline) else {
+                return Ok(false);
+            };
+            let pid: u32 = pid.trim().parse().map_err(|_| SupervisorError::Protocol)?;
+            if std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                .is_ok_and(|cgroup| cgroup.lines().any(|line| line.ends_with(&expected)))
+            {
+                Ok(true)
+            } else {
+                Err(SystemdScopeFailure::ServerOutsideScope.into())
+            }
+        };
+        if server_in_scope()? {
+            return Ok(());
+        }
+
+        let mut command = Command::new(&systemd.path);
+        command
+            .env_clear()
+            .env("LC_ALL", "C")
+            .env("XDG_RUNTIME_DIR", crate::supervisor::systemd_runtime_dir())
+            .args(["--user", "--scope", "--quiet", "--collect", "--unit"])
+            .arg(&unit)
+            .arg("--")
+            .arg(&self.executable.path)
+            .arg("-u");
+        if let Some(socket) = &self.socket {
+            command.arg("-S").arg(socket);
+        }
+        command
+            .args(["start-server", ";", "set-option", "-s", "exit-empty", "off"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(crate::supervisor::open_stderr_log(directory)?));
+        let child = xmsg::client::caller_attribution::with_fd_inheritance_gate(|| command.spawn())?;
+        let (success, _) = finish(child, deadline)?;
+        let refusal = if success {
+            SystemdScopeFailure::Refused
+        } else {
+            SystemdScopeFailure::from_log(directory).unwrap_or(SystemdScopeFailure::Refused)
+        };
+        // The unit name also arbitrates simultaneous launches against the same socket.
+        if success || matches!(refusal, SystemdScopeFailure::UnitExists) {
+            while Instant::now() < deadline {
+                if server_in_scope()? {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        Err(refusal.into())
+    }
+
     fn launch_command(&self, name: &str, workspace: &Path, program: &[OsString]) -> Command {
         let mut command = self.command();
         command
@@ -364,6 +445,11 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         },
     )?;
     let launched = (|| {
+        journal.validate_bootstrap(admission, identity, &manifest.workspace, unix_now()?)?;
+        if Instant::now() >= ready_by {
+            return Err(ErrorCode::DeadlineExpired.into());
+        }
+        adapter.prepare_server(directory, ready_by)?;
         let executable = std::env::current_exe()?;
         let mut command = adapter.launch_command(
             &name,
@@ -403,7 +489,9 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         }
     };
     let supervised = (|| {
-        journal.record_terminal(identity, &attach)?;
+        retry_metadata(&mut journal, ready_by, |j| {
+            j.record_terminal(identity, &attach)
+        })?;
         let listener = crate::unix::bind_private_socket(&manifest.socket)?;
         listener.set_nonblocking(true)?;
         let hello_deadline = ready_by.min(Instant::now() + Duration::from_secs(2));
@@ -471,10 +559,12 @@ fn supervise(
         .db
         .busy_timeout(JOURNAL_ATTEMPT)
         .map_err(|_| ErrorCode::Storage)?;
+    let mut busy = BusyJournal::default();
     let mut close: Option<Close> = None;
     // The pane's exit status, once its process is gone and until the journal records it.
     let mut exited: Option<Option<i32>> = None;
     loop {
+        busy.next_round();
         if Instant::now() >= expires {
             return Ok(Ended::Abandoned);
         }
@@ -484,15 +574,16 @@ fn supervise(
         }
         if let Some(status) = exited {
             let round = expires.min(Instant::now() + JOURNAL_ROUND);
-            if busy_later(settle(
-                journal,
-                identity,
-                status,
-                close.as_ref(),
-                ready_by,
-                round,
-            ))?
-            .is_some()
+            if busy
+                .later(settle(
+                    journal,
+                    identity,
+                    status,
+                    close.as_ref(),
+                    ready_by,
+                    round,
+                ))?
+                .is_some()
             {
                 return Ok(Ended::Settled);
             }
@@ -501,28 +592,31 @@ fn supervise(
         // A journal busy past this round's bound is read again next round: ending the runtime
         // over it would take the owner's TUI with it.
         if exited.is_none()
-            && busy_later(retry_metadata(journal, deadline, |j| {
-                j.administrative_stop_needed(identity)
-            }))?
-            .unwrap_or(false)
+            && busy
+                .later(retry_metadata(journal, deadline, |j| {
+                    j.administrative_stop_needed(identity)
+                }))?
+                .unwrap_or(false)
         {
             return Ok(Ended::Abandoned);
         }
         match &mut close {
             _ if exited.is_some() => {}
             None => {
-                close = busy_later(begin_close(
-                    journal, identity, adapter, attach, quit_keys, expires,
-                ))?
-                .flatten()
+                close = busy
+                    .later(begin_close(
+                        journal, identity, adapter, attach, quit_keys, expires,
+                    ))?
+                    .flatten()
             }
             Some(c) if !c.fallback && Instant::now() >= c.deadline => {
                 // The TUI did not quit in time: serve's stop takes over through this socket.
                 let admission = c.admission;
-                if busy_later(retry_metadata(journal, deadline, |j| {
-                    j.close_fallback(admission, identity)
-                }))?
-                .is_some()
+                if busy
+                    .later(retry_metadata(journal, deadline, |j| {
+                        j.close_fallback(admission, identity)
+                    }))?
+                    .is_some()
                 {
                     c.fallback = true;
                 }
@@ -551,12 +645,39 @@ fn supervise(
     }
 }
 
-/// `None` for a journal that stayed busy past its bound; the caller tries again later.
-fn busy_later<T>(result: Result<T, SupervisorError>) -> Result<Option<T>, SupervisorError> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(SupervisorError::Journal(ErrorCode::JournalBusy)) => Ok(None),
-        Err(error) => Err(error),
+#[derive(Default)]
+struct BusyJournal {
+    report_after: Option<Instant>,
+    busy_this_round: bool,
+}
+
+impl BusyJournal {
+    fn next_round(&mut self) {
+        if !std::mem::take(&mut self.busy_this_round) {
+            self.report_after = None;
+        }
+    }
+
+    fn later<T>(
+        &mut self,
+        result: Result<T, SupervisorError>,
+    ) -> Result<Option<T>, SupervisorError> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(SupervisorError::Journal(ErrorCode::JournalBusy)) => {
+                self.busy_this_round = true;
+                let now = Instant::now();
+                let report_after = self
+                    .report_after
+                    .get_or_insert(now + Duration::from_secs(5));
+                if now >= *report_after {
+                    eprintln!("executor: tmux supervision is waiting for a busy execution journal");
+                    *report_after = now + Duration::from_secs(30);
+                }
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -829,6 +950,7 @@ mod tests {
                 sha256: "a".repeat(64),
             },
             socket: socket.map(PathBuf::from),
+            systemd_run: None,
         }
     }
 
@@ -883,6 +1005,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn persist_does_not_retry_storage_errors() {
+        let mut journal = Journal {
+            db: rusqlite::Connection::open_in_memory().unwrap(),
+            runtime_policy: None,
+        };
+        let mut attempts = 0;
+        let result: Result<(), _> = persist(
+            &mut journal,
+            Instant::now() + Duration::from_millis(250),
+            |_| {
+                attempts += 1;
+                Err(ErrorCode::Storage)
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(SupervisorError::Journal(ErrorCode::Storage))
+        ));
+        assert_eq!(attempts, 1, "a non-busy storage error was retried");
+    }
+
     /// A real tmux on a private socket, or `None` to skip where tmux is absent (the nix check
     /// sets `XMSG_EXECUTOR_REQUIRE_TMUX`, which makes absence a failure).
     fn live_tmux() -> Option<(tempfile::TempDir, Tmux, PathBuf)> {
@@ -913,6 +1057,7 @@ mod tests {
                 sha256: "a".repeat(64),
             },
             socket: Some(socket),
+            systemd_run: None,
         };
         Some((dir, tmux, sleep))
     }
