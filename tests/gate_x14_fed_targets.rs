@@ -359,6 +359,7 @@ async fn test_oracle_1_peer_with_targets_delivers_to_allowed_target() {
         "host-a",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "host-b".to_string(),
             address: b_addr.to_string(),
             pin: Some(creds_b.2.clone()),
@@ -382,6 +383,7 @@ async fn test_oracle_1_peer_with_targets_delivers_to_allowed_target() {
         "host-b",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "host-a".to_string(),
             address: node_a.fed_addr.to_string(),
             pin: Some(creds_a.2.clone()),
@@ -482,6 +484,7 @@ async fn test_oracle_2_peer_with_targets_refused_for_other_svc_and_claude_sessio
         "host-a",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "host-b".to_string(),
             address: b_addr.to_string(),
             pin: Some(creds_b.2.clone()),
@@ -505,6 +508,7 @@ async fn test_oracle_2_peer_with_targets_refused_for_other_svc_and_claude_sessio
         "host-b",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "host-a".to_string(),
             address: node_a.fed_addr.to_string(),
             pin: Some(creds_a.2.clone()),
@@ -634,6 +638,7 @@ async fn test_oracle_3_peer_without_targets_reaches_session_and_svc() {
         "host-a",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "host-b".to_string(),
             address: b_addr.to_string(),
             pin: Some(creds_b.2.clone()),
@@ -658,6 +663,7 @@ async fn test_oracle_3_peer_without_targets_reaches_session_and_svc() {
         "host-b",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "host-a".to_string(),
             address: node_a.fed_addr.to_string(),
             pin: Some(creds_a.2.clone()),
@@ -788,6 +794,7 @@ async fn test_oracle_4_refused_target_does_not_consume_rate_limit_or_create_stor
         "host-a",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "host-b".to_string(),
             address: b_addr.to_string(),
             pin: Some(creds_b.2.clone()),
@@ -814,6 +821,7 @@ async fn test_oracle_4_refused_target_does_not_consume_rate_limit_or_create_stor
         "host-b",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "host-a".to_string(),
             address: node_a.fed_addr.to_string(),
             pin: Some(creds_a.2.clone()),

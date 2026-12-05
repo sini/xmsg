@@ -212,13 +212,25 @@ async fn session(
         .live_view
         .clone()
         .filter(|_| super::live_view::entitled(&record));
-    let capabilities: Vec<_> = ["observe", "activity", "executor", "commands", "live_view"]
-        .into_iter()
-        .filter(|name| *name != "executor" || observe_executor)
-        .filter(|name| *name != "commands" || commands)
-        .filter(|name| *name != "live_view" || live_view.is_some())
-        .filter(|name| offered.iter().any(|item| item == name))
-        .collect();
+    let transcript = record.class != super::authority::Class::Viewer
+        && record
+            .grants
+            .has_permission(super::authority::Permission::Transcript);
+    let capabilities: Vec<_> = [
+        "observe",
+        "activity",
+        "executor",
+        "commands",
+        "live_view",
+        "transcript",
+    ]
+    .into_iter()
+    .filter(|name| *name != "executor" || observe_executor)
+    .filter(|name| *name != "commands" || commands)
+    .filter(|name| *name != "live_view" || live_view.is_some())
+    .filter(|name| *name != "transcript" || transcript)
+    .filter(|name| offered.iter().any(|item| item == name))
+    .collect();
     if !required
         .iter()
         .all(|item| capabilities.contains(&item.as_str()))
@@ -355,6 +367,100 @@ async fn session(
                                         }
                                     }
                                     Err(code) => {
+                                        if send_error(&mut socket, Some(id), code, false).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(ClientMessage::Transcript { id, node, message_id, .. }) => {
+                                if record.class == super::authority::Class::Viewer
+                                    || !record.grants.allows_transcript_node(&node)
+                                {
+                                    let _ = issuer.authority.audit_transcript_fetch(
+                                        &record,
+                                        &node,
+                                        &message_id,
+                                        "forbidden",
+                                    );
+                                    if send_error(&mut socket, Some(id), Code::Forbidden, false).await.is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if hub
+                                    .budgets
+                                    .take(&record, super::budgets::Mode::Transcript, &limits)
+                                    .is_err()
+                                {
+                                    let _ = issuer.authority.audit_transcript_fetch(
+                                        &record,
+                                        &node,
+                                        &message_id,
+                                        "rate_limited",
+                                    );
+                                    if send_error(&mut socket, Some(id), Code::RateLimited, false).await.is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                let masked = |n: &str| {
+                                    issuer
+                                        .authority
+                                        .masked_nodes()
+                                        .is_ok_and(|mask| mask.contains(n))
+                                };
+                                if masked(&node) {
+                                    let _ = issuer.authority.audit_transcript_fetch(
+                                        &record,
+                                        &node,
+                                        &message_id,
+                                        "not_found_or_denied",
+                                    );
+                                    if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                match hub.fetch_transcript(grants(&record), &node, &message_id, &masked).await {
+                                    Ok(resp) => {
+                                        let _ = issuer.authority.audit_transcript_fetch(
+                                            &record,
+                                            &node,
+                                            &message_id,
+                                            "ok",
+                                        );
+                                        if send_value(
+                                            &mut socket,
+                                            &writer,
+                                            json!({
+                                                "v": 1,
+                                                "type": "transcript",
+                                                "re": id,
+                                                "node": resp.node,
+                                                "message_id": resp.message_id,
+                                                "replies": resp.replies,
+                                                "has_more": resp.has_more,
+                                            }),
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Err(code) => {
+                                        let outcome = if code == Code::NotFoundOrDenied {
+                                            "not_found_or_denied"
+                                        } else {
+                                            "unavailable"
+                                        };
+                                        let _ = issuer.authority.audit_transcript_fetch(
+                                            &record,
+                                            &node,
+                                            &message_id,
+                                            outcome,
+                                        );
                                         if send_error(&mut socket, Some(id), code, false).await.is_err() {
                                             break;
                                         }

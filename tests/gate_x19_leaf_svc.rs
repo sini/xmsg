@@ -518,6 +518,7 @@ async fn exercise_end_to_end_leaf_svc(unavailable: bool) {
         "hub",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "leaf".to_string(),
             address: "127.0.0.1:54321".to_string(), // Leaf doesn't listen on TCP
             pin: Some(creds_leaf.2.clone()),
@@ -538,6 +539,7 @@ async fn exercise_end_to_end_leaf_svc(unavailable: bool) {
         "leaf",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "hub".to_string(),
             address: hub.fed_addr.to_string(),
             pin: Some(creds_hub.2.clone()),
@@ -696,6 +698,7 @@ async fn test_oracle_2_redelivery_unacked_message() {
         "hub",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "leaf".to_string(),
             address: "127.0.0.1:54322".to_string(),
             pin: Some(creds_leaf.2.clone()),
@@ -716,6 +719,7 @@ async fn test_oracle_2_redelivery_unacked_message() {
         "leaf",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "hub".to_string(),
             address: hub.fed_addr.to_string(),
             pin: Some(creds_hub.2.clone()),
@@ -927,6 +931,7 @@ async fn test_oracle_4_peer_mailbox_isolation_and_non_leaf_denied() {
         vec![
             PeerConfig {
                 observe_labels: false,
+                observe_transcript: false,
                 name: "leaf1".to_string(),
                 address: "127.0.0.1:54323".to_string(),
                 pin: Some(creds_leaf1.2.clone()),
@@ -941,6 +946,7 @@ async fn test_oracle_4_peer_mailbox_isolation_and_non_leaf_denied() {
             },
             PeerConfig {
                 observe_labels: false,
+                observe_transcript: false,
                 name: "leaf2".to_string(),
                 address: "127.0.0.1:54324".to_string(),
                 pin: Some(creds_leaf2.2.clone()),
@@ -955,6 +961,7 @@ async fn test_oracle_4_peer_mailbox_isolation_and_non_leaf_denied() {
             },
             PeerConfig {
                 observe_labels: false,
+                observe_transcript: false,
                 name: "nonleaf".to_string(),
                 address: "127.0.0.1:54325".to_string(),
                 pin: Some(creds_nonleaf.2.clone()),
@@ -1030,6 +1037,7 @@ async fn test_oracle_4_peer_mailbox_isolation_and_non_leaf_denied() {
     leaf1_peers
         .insert(PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "hub".to_string(),
             address: hub.fed_addr.to_string(),
             pin: Some(creds_hub.2.clone()),
@@ -1112,6 +1120,7 @@ async fn test_oracle_4_peer_mailbox_isolation_and_non_leaf_denied() {
     nonleaf_peers
         .insert(PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "hub".to_string(),
             address: hub.fed_addr.to_string(),
             pin: Some(creds_hub.2.clone()),
@@ -1177,6 +1186,7 @@ async fn test_oracle_5_targets_filter_on_queue_path() {
         "hub",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "leaf".to_string(),
             address: "127.0.0.1:54326".to_string(),
             pin: Some(creds_leaf.2.clone()),
@@ -1281,6 +1291,7 @@ async fn test_oracle_6_delivered_frame_carries_principal_badge() {
         "hub",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "leaf".to_string(),
             address: "127.0.0.1:54327".to_string(),
             pin: Some(creds_leaf.2.clone()),
@@ -1301,6 +1312,7 @@ async fn test_oracle_6_delivered_frame_carries_principal_badge() {
         "leaf",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "hub".to_string(),
             address: hub.fed_addr.to_string(),
             pin: Some(creds_hub.2.clone()),
@@ -1433,6 +1445,7 @@ async fn test_oracle_8_misaddressed_message_does_not_stall_inbox() {
         "hub",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "leaf".to_string(),
             address: "127.0.0.1:54328".to_string(),
             pin: Some(creds_leaf.2.clone()),
@@ -1453,6 +1466,7 @@ async fn test_oracle_8_misaddressed_message_does_not_stall_inbox() {
         "leaf",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "hub".to_string(),
             address: hub.fed_addr.to_string(),
             pin: Some(creds_hub.2.clone()),
@@ -1550,6 +1564,7 @@ async fn test_oracle_9_storage_error_does_not_ack_and_recovers() {
         "hub",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "leaf".to_string(),
             address: "127.0.0.1:54329".to_string(),
             pin: Some(creds_leaf.2.clone()),
@@ -1570,6 +1585,7 @@ async fn test_oracle_9_storage_error_does_not_ack_and_recovers() {
         "leaf",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "hub".to_string(),
             address: hub.fed_addr.to_string(),
             pin: Some(creds_hub.2.clone()),
@@ -1749,6 +1765,7 @@ async fn test_oracle_11_leaf_svc_send_and_reply() {
         "hub",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "leaf".to_string(),
             address: "127.0.0.1:54321".to_string(),
             pin: Some(creds_leaf.2.clone()),
@@ -1769,6 +1786,7 @@ async fn test_oracle_11_leaf_svc_send_and_reply() {
         "leaf",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "hub".to_string(),
             address: hub.fed_addr.to_string(),
             pin: Some(creds_hub.2.clone()),
@@ -1970,6 +1988,7 @@ async fn test_oracle_12_leaf_agent_sock_refuses_mismatched_uid() {
         "hub",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "leaf".to_string(),
             address: "127.0.0.1:54321".to_string(),
             pin: Some(creds_leaf.2.clone()),
@@ -1990,6 +2009,7 @@ async fn test_oracle_12_leaf_agent_sock_refuses_mismatched_uid() {
         "leaf",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "hub".to_string(),
             address: hub.fed_addr.to_string(),
             pin: Some(creds_hub.2.clone()),
@@ -2237,6 +2257,7 @@ async fn test_leaf_reply_oracle_1_hub_agent_replies_to_leaf_svc() {
         "hub",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "leaf".to_string(),
             address: "127.0.0.1:54321".to_string(),
             pin: Some(creds_leaf.2.clone()),
@@ -2257,6 +2278,7 @@ async fn test_leaf_reply_oracle_1_hub_agent_replies_to_leaf_svc() {
         "leaf",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "hub".to_string(),
             address: hub.fed_addr.to_string(),
             pin: Some(creds_hub.2.clone()),
@@ -2418,6 +2440,7 @@ async fn test_leaf_reply_oracle_2_idempotent_redelivered_or_retried_reply() {
         "hub",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "leaf".to_string(),
             address: "127.0.0.1:54321".to_string(),
             pin: Some(creds_leaf.2.clone()),
@@ -2438,6 +2461,7 @@ async fn test_leaf_reply_oracle_2_idempotent_redelivered_or_retried_reply() {
         "leaf",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "hub".to_string(),
             address: hub.fed_addr.to_string(),
             pin: Some(creds_hub.2.clone()),
@@ -2574,6 +2598,7 @@ async fn test_leaf_reply_oracle_3_non_leaf_origin_uses_push_path() {
         "hub",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "peer-b".to_string(),
             address: peer_b_addr.to_string(),
             pin: Some(creds_peer.2.clone()),
@@ -2594,6 +2619,7 @@ async fn test_leaf_reply_oracle_3_non_leaf_origin_uses_push_path() {
         "peer-b",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "hub".to_string(),
             address: hub.fed_addr.to_string(),
             pin: Some(creds_hub.2.clone()),
@@ -2715,6 +2741,7 @@ async fn test_leaf_reply_oracle_4_targets_ceiling_applies_to_queued_replies() {
         "hub",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "leaf".to_string(),
             address: "127.0.0.1:54321".to_string(),
             pin: Some(creds_leaf.2.clone()),
@@ -2821,6 +2848,7 @@ async fn test_leaf_reply_oracle_5_service_reply_preserves_service_origin_either_
             "hub",
             vec![PeerConfig {
                 observe_labels: false,
+                observe_transcript: false,
                 name: "leaf".to_string(),
                 address: "127.0.0.1:54321".to_string(),
                 pin: Some(creds_leaf.2.clone()),
@@ -2841,6 +2869,7 @@ async fn test_leaf_reply_oracle_5_service_reply_preserves_service_origin_either_
             "leaf",
             vec![PeerConfig {
                 observe_labels: false,
+                observe_transcript: false,
                 name: "hub".to_string(),
                 address: hub.fed_addr.to_string(),
                 pin: Some(creds_hub.2.clone()),
@@ -2919,6 +2948,7 @@ async fn test_leaf_reply_oracle_5_service_reply_preserves_service_origin_either_
             "hub",
             vec![PeerConfig {
                 observe_labels: false,
+                observe_transcript: false,
                 name: "leaf".to_string(),
                 address: "127.0.0.1:54321".to_string(),
                 pin: Some(creds_leaf.2.clone()),
@@ -2941,6 +2971,7 @@ async fn test_leaf_reply_oracle_5_service_reply_preserves_service_origin_either_
             "leaf",
             vec![PeerConfig {
                 observe_labels: false,
+                observe_transcript: false,
                 name: "hub".to_string(),
                 address: hub.fed_addr.to_string(),
                 pin: Some(creds_hub.2.clone()),
@@ -3035,6 +3066,7 @@ async fn test_leaf_reply_oracle_6_both_paths_deliver_once_with_attested_service_
         "hub",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "leaf".to_string(),
             address: "127.0.0.1:54321".to_string(),
             pin: Some(creds_leaf.2.clone()),
@@ -3057,6 +3089,7 @@ async fn test_leaf_reply_oracle_6_both_paths_deliver_once_with_attested_service_
         "leaf",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "hub".to_string(),
             address: hub.fed_addr.to_string(),
             pin: Some(creds_hub.2.clone()),
@@ -3209,6 +3242,7 @@ async fn leaf_replay_acks_pruned_delivery_and_waits_for_unacked_service_message(
     let leaf_creds = generate_self_signed_ed25519("leaf").unwrap();
     let peer = |name: &str, address: String, pin: String, leaf| PeerConfig {
         observe_labels: false,
+        observe_transcript: false,
         name: name.into(),
         address,
         pin: Some(pin),

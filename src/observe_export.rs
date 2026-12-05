@@ -131,6 +131,96 @@ impl ExportQuery {
             .is_some_and(|value| value != scope.fingerprint())
     }
 }
+
+pub const MAX_REPLY_TEXT_BYTES: usize = 16 * 1024;
+pub const MAX_REPLIES_PER_RESPONSE: usize = 64;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplyQuery {
+    #[serde(default = "version")]
+    pub v: u8,
+    pub message_id: String,
+}
+
+impl ReplyQuery {
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.v != 2
+            || self.message_id.is_empty()
+            || self.message_id.len() > 256
+            || !self.message_id.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(Error::BadQuery);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExportReplyItem {
+    pub seq: i64,
+    pub message_id: String,
+    pub created_at: i64,
+    pub replier_session_id: String,
+    pub text: String,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExportRepliesResponse {
+    pub v: u8,
+    pub node: String,
+    pub message_id: String,
+    pub replies: Vec<ExportReplyItem>,
+    pub has_more: bool,
+}
+
+fn truncate_reply_text(text: &str) -> (String, bool) {
+    if text.len() <= MAX_REPLY_TEXT_BYTES {
+        return (text.to_owned(), false);
+    }
+    let mut end = MAX_REPLY_TEXT_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_owned(), true)
+}
+
+pub fn project_replies(
+    scope: &Scope,
+    message_id: &str,
+    records: Vec<crate::storage::ReplyRecord>,
+) -> ExportRepliesResponse {
+    let mut replies = Vec::new();
+    let mut has_more = false;
+    for rec in records {
+        if !scope.allows(&rec.replier_session_id) {
+            continue;
+        }
+        if replies.len() >= MAX_REPLIES_PER_RESPONSE {
+            has_more = true;
+            break;
+        }
+        let (text, truncated) = truncate_reply_text(&rec.text);
+        replies.push(ExportReplyItem {
+            seq: rec.seq,
+            message_id: rec.message_id,
+            created_at: rec.created_at,
+            replier_session_id: rec.replier_session_id,
+            text,
+            truncated,
+        });
+    }
+    ExportRepliesResponse {
+        v: 2,
+        node: scope.node().to_owned(),
+        message_id: message_id.to_owned(),
+        replies,
+        has_more,
+    }
+}
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotQuery {

@@ -9,6 +9,7 @@ import {
   plainReason,
   RosterStore,
   sortEndpoints,
+  transcriptKey,
 } from "./projection.ts";
 import { buildTree } from "./tree.ts";
 import { executorSelection, sessionPanel } from "./session-panel.ts";
@@ -57,6 +58,7 @@ export interface RenderCallbacks {
     approvalRef: string,
   ) => void;
   onLoadHistory?: () => void;
+  onLoadTranscript?: (node: string, messageId: string) => void;
 }
 
 export class RosterRenderer {
@@ -435,6 +437,54 @@ export class RosterRenderer {
     }
     const bodyText = row.available === "retained" ? "body: retained at node" : `body: ${row.available}`;
     li.appendChild(el("span", "mc-muted", bodyText));
+    const replyStage = row.stages.find((s) => s.kind === "reply" || s.kind === "reply_recorded");
+    const targetNode = replyStage?.node ?? row.stages[0]?.node;
+    if (
+      !this.viewer &&
+      store.capabilities.includes("transcript") &&
+      cb.onLoadTranscript &&
+      row.message_id &&
+      targetNode &&
+      (replyStage !== undefined || row.reply_id !== undefined)
+    ) {
+      const tState = store.transcripts.get(transcriptKey(targetNode, row.message_id));
+      if (!tState || tState.error) {
+        const btn = el("button", "mc-btn mc-btn-small", "Show reply");
+        btn.type = "button";
+        btn.setAttribute("data-transcript-load", "true");
+        btn.setAttribute("data-transcript-node", targetNode);
+        btn.setAttribute("data-transcript-message", row.message_id);
+        btn.addEventListener("click", () => cb.onLoadTranscript?.(targetNode, row.message_id!));
+        li.appendChild(btn);
+        if (tState?.error) {
+          li.appendChild(el("span", "mc-muted", `(${tState.error})`));
+        }
+      } else if (tState.loading) {
+        const btn = el("button", "mc-btn mc-btn-small", "Loading reply...");
+        btn.type = "button";
+        btn.disabled = true;
+        li.appendChild(btn);
+      } else if (tState.replies !== undefined) {
+        if (tState.replies.length === 0) {
+          const empty = el("div", "mc-muted", "reply text purged or unavailable");
+          empty.setAttribute("data-transcript-empty", "true");
+          li.appendChild(empty);
+        } else {
+          const box = el("div", "mc-transcript-box");
+          box.setAttribute("data-transcript-body", "true");
+          for (const rep of tState.replies) {
+            const line = el("div", "mc-transcript-line");
+            line.appendChild(el("span", "mc-muted", `${rep.replier_session_id}: `));
+            line.appendChild(el("span", "", rep.text));
+            if (rep.truncated) {
+              line.appendChild(el("span", "mc-muted", " (truncated)"));
+            }
+            box.appendChild(line);
+          }
+          li.appendChild(box);
+        }
+      }
+    }
     return li;
   }
 

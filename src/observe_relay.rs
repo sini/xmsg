@@ -91,12 +91,14 @@ const BUDGET: Duration = Duration::from_secs(5);
 pub enum Kind {
     Events,
     Snapshot,
+    Reply,
 }
 impl Kind {
     fn parse(value: &str) -> Result<Self, Failure> {
         match value {
             "events" => Ok(Self::Events),
             "snapshot" => Ok(Self::Snapshot),
+            "reply" => Ok(Self::Reply),
             _ => Err(Failure::Invalid),
         }
     }
@@ -104,7 +106,11 @@ impl Kind {
         match self {
             Self::Events => "events",
             Self::Snapshot => "snapshot",
+            Self::Reply => "reply",
         }
+    }
+    fn requires_transcript(self) -> bool {
+        matches!(self, Self::Reply)
     }
     fn labels(self, query: &str) -> Result<bool, Failure> {
         if query.len() > MAX_QUERY {
@@ -127,6 +133,13 @@ impl Kind {
                         .map_err(|_| Failure::Invalid)?;
                 q.validate().map_err(|_| Failure::Invalid)?;
                 Ok(q.labels)
+            }
+            Self::Reply => {
+                let axum::extract::Query(q) =
+                    axum::extract::Query::<crate::observe_export::ReplyQuery>::try_from_uri(&uri)
+                        .map_err(|_| Failure::Invalid)?;
+                q.validate().map_err(|_| Failure::Invalid)?;
+                Ok(false)
             }
         }
     }
@@ -273,8 +286,11 @@ fn config_for_identity(peers: &PeersMap, identity: &str) -> Option<PeerConfig> {
     let config = peers.get_peer_config(&node)?;
     config_identity(&config, identity).then_some(config)
 }
-fn grant(config: &PeerConfig, labels: bool) -> Result<(), Failure> {
-    if !config.allow.iter().any(|v| v == "observe") || (labels && !config.observe_labels) {
+fn grant(config: &PeerConfig, labels: bool, transcript: bool) -> Result<(), Failure> {
+    if !config.allow.iter().any(|v| v == "observe")
+        || (labels && !config.observe_labels)
+        || (transcript && !config.observe_transcript)
+    {
         Err(Failure::Denied)
     } else {
         Ok(())
@@ -382,7 +398,11 @@ impl RelayState {
         if !config_identity(&config, &c.collector) {
             return Err(Failure::Denied);
         }
-        grant(&config, c.read.labels(&c.query)?)?;
+        grant(
+            &config,
+            c.read.labels(&c.query)?,
+            c.read.requires_transcript(),
+        )?;
         crate::fed::check_peer_source(&config, &waiter.collector.remote_ip)
             .map_err(|_| Failure::Denied)?;
         let leaf = config_for_identity(&peers, &c.leaf).ok_or(Failure::Denied)?;
@@ -879,6 +899,23 @@ fn validate_dto(body: &[u8], control: &Control, config: &PeerConfig) -> Result<(
                 return Err(Failure::Denied);
             }
         }
+        Kind::Reply => {
+            if !config.observe_transcript {
+                return Err(Failure::Denied);
+            }
+            let resp: crate::observe_export::ExportRepliesResponse =
+                serde_json::from_slice(body).map_err(|_| Failure::Invalid)?;
+            if resp.node != node
+                || resp.v != 2
+                || resp.replies.len() > crate::observe_export::MAX_REPLIES_PER_RESPONSE
+                || resp.replies.iter().any(|r| {
+                    r.text.len() > crate::observe_export::MAX_REPLY_TEXT_BYTES
+                        || !scope.allows(&r.replier_session_id)
+                })
+            {
+                return Err(Failure::Invalid);
+            }
+        }
     }
     Ok(())
 }
@@ -1171,7 +1208,7 @@ fn leaf_admit(
         },
     )?;
     let config = config_for_identity(&peers, &control.collector).ok_or(Failure::Denied)?;
-    grant(&config, false)?;
+    grant(&config, false, control.read.requires_transcript())?;
     if config.from.is_some() {
         return Err(Failure::Denied);
     }
@@ -1214,7 +1251,7 @@ fn leaf_current(
     crate::fed::check_peer_source(&transport, &admission.witness.ip)
         .map_err(|_| Failure::Denied)?;
     let config = config_for_identity(&peers, &control.collector).ok_or(Failure::Denied)?;
-    grant(&config, false)?;
+    grant(&config, false, control.read.requires_transcript())?;
     if config.from.is_some() {
         return Err(Failure::Denied);
     }
@@ -1317,6 +1354,7 @@ async fn leaf_read(
     leaf_current(&fs, &admission, control)?;
     let read = control.read;
     let source = fs.clone();
+    let leaf_admission = admission.clone();
     #[cfg(any(test, feature = "test-hooks"))]
     let io_controls = controls.clone();
     let body = tokio::task::spawn_blocking(move || {
@@ -1359,6 +1397,36 @@ async fn leaf_read(
                     .map_err(|_| Failure::Unreachable)?,
                 )
                 .map_err(|_| Failure::Invalid)
+            }
+            Kind::Reply => {
+                if !leaf_admission.config.observe_transcript {
+                    return Err(Failure::Denied);
+                }
+                let axum::extract::Query(query) =
+                    axum::extract::Query::<crate::observe_export::ReplyQuery>::try_from_uri(&uri)
+                        .map_err(|_| Failure::Invalid)?;
+                query.validate().map_err(|_| Failure::Invalid)?;
+                let db = source.db.lock().map_err(|_| Failure::Unreachable)?;
+                let mut records = crate::storage::get_all_replies(&db, &query.message_id)
+                    .map_err(|_| Failure::Unreachable)?;
+                if records.is_empty() {
+                    if let Some(pushed) =
+                        crate::storage::get_reply_by_pushed_id(&db, &query.message_id)
+                            .map_err(|_| Failure::Unreachable)?
+                    {
+                        records.push(pushed);
+                    }
+                }
+                let payload =
+                    crate::observe_export::project_replies(&scope, &query.message_id, records);
+                tracing::info!(
+                    peer = %leaf_admission.config.name,
+                    message_id = %query.message_id,
+                    count = payload.replies.len(),
+                    has_more = payload.has_more,
+                    "observe transcript reply read via relay"
+                );
+                serde_json::to_vec(&payload).map_err(|_| Failure::Invalid)
             }
         }
     })

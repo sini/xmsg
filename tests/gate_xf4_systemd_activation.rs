@@ -334,6 +334,7 @@ async fn build_sender_fed_state(
         peer_name.to_string(),
         PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: peer_name.to_string(),
             address: peer_addr.to_string(),
             pin: None,

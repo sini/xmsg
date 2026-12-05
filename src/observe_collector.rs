@@ -1228,6 +1228,7 @@ pub async fn run(args: Args) -> Result<(), Error> {
         let hub = crate::mission_control::upstream::ReadHub::new(&issuer.config().session_limits)
             .map_err(|_| Error::Storage)?;
         hub.set_history_store(store.clone());
+        hub.set_transcript_fetcher(client.clone());
         for view in store.view(None, 200)? {
             hub.accept_poll(view, None, true, store.epoch_now())
                 .map_err(|_| Error::Storage)?;
@@ -1277,6 +1278,26 @@ pub async fn run(args: Args) -> Result<(), Error> {
             exit.and_then(Result::ok).unwrap_or(Err(Error::Listener))
         },
         _ = tokio::signal::ctrl_c() => Ok(()),
+    }
+}
+
+impl crate::mission_control::upstream::TranscriptFetcher for Client {
+    fn fetch_replies<'a>(
+        &'a self,
+        node: &'a str,
+        message_id: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        crate::observe_export::ExportRepliesResponse,
+                        crate::observe_collector_net::Error,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(self.reply_text(node, message_id))
     }
 }
 

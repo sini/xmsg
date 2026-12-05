@@ -60,6 +60,12 @@ pub(super) enum Request {
         before: Option<String>,
         limit: Option<u32>,
     },
+    Transcript {
+        v: u8,
+        id: u32,
+        node: String,
+        message_id: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,13 +112,13 @@ pub(super) fn decode_for_role(
         .and_then(Value::as_str)
         .ok_or_else(|| bad(reply))?
     {
-        "prepare" | "commit" | "lookup" | "history" if viewer => {
+        "prepare" | "commit" | "lookup" | "history" | "transcript" if viewer => {
             return Err(RequestError {
                 code: Code::Forbidden,
                 reply,
             })
         }
-        "hello" | "subscribe" | "unsubscribe" | "history" => {}
+        "hello" | "subscribe" | "unsubscribe" | "history" | "transcript" => {}
         "prepare" | "commit" | "lookup" => {
             return Err(RequestError {
                 code: Code::Unsupported,
@@ -174,6 +180,15 @@ pub(super) fn decode_for_role(
                 .as_ref()
                 .is_some_and(|b| b.is_empty() || b.len() > 512 || !b.is_ascii())
             || limit.is_some_and(|l| l == 0 || l > 500) =>
+        {
+            return Err(bad(reply));
+        }
+        Request::Transcript {
+            node, message_id, ..
+        } if !super::authority::valid_node(node)
+            || message_id.is_empty()
+            || message_id.len() > 256
+            || !message_id.bytes().all(|b| b.is_ascii_graphic()) =>
         {
             return Err(bad(reply));
         }

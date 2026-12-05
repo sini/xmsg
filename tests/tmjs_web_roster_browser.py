@@ -322,7 +322,8 @@ def make_handler(state: FixtureState):
                                     "capabilities": ["observe", "activity"]
                                     + (["executor"] if state.grant_executor else [])
                                     + (["commands"] if state.grant_commands else [])
-                                    + (["live_view"] if (state.grant_live_view and "live_view" in msg["capabilities"]) else []),
+                                    + (["live_view"] if (state.grant_live_view and "live_view" in msg["capabilities"]) else [])
+                                    + (["transcript"] if "transcript" in msg["capabilities"] else []),
                                     "connection": f"c_{state.ws_attempts}",
                                     "actor": {"principal": "p_1", "display": "owner", "class": "browser"},
                                     "lease_expires_at": 1795000010000,
@@ -434,8 +435,8 @@ def make_handler(state: FixtureState):
                                                 "sequence": 1, "source_at": 1794996400, "observed_at": 1794996400,
                                                 "persisted_at": 1794996400, "kind": "message_recorded",
                                                 "from": "a@laptop-a", "to": "c@desktop-b",
-                                                "message_id": "msg-hist-1", "thread_id": "t-hist",
-                                                "outcome": "delivered", "available": "not_recorded",
+                                                "message_id": "msg-hist-1", "reply_id": 1, "thread_id": "t-hist",
+                                                "outcome": "delivered", "available": "retained_at_capture",
                                             },
                                         },
                                     ],
@@ -457,6 +458,18 @@ def make_handler(state: FixtureState):
                                         },
                                     ],
                                 }))
+                        elif msg.get("type") == "transcript":
+                            ws_send_text(conn, json.dumps({
+                                "v": 1, "type": "transcript", "re": msg["id"],
+                                "node": msg["node"], "message_id": msg["message_id"],
+                                "replies": [{
+                                    "seq": 1, "message_id": msg["message_id"],
+                                    "created_at": 1794996401, "replier_session_id": "c",
+                                    "text": "reply-ok <script>window.__pwn=1</script>",
+                                    "truncated": False,
+                                }],
+                                "has_more": False,
+                            }))
                         elif msg.get("type") == "subscribe" and msg["scope"]["kind"] == "live_view":
                             ws_send_text(conn, json.dumps({"v": 1, "type": "subscribed", "re": msg["id"], "sub": msg["sub"], "mode": "snapshot", "stream_epoch": "live"}))
                             ws_send_text(conn, json.dumps({"v": 1, "type": "live_rows", "sub": msg["sub"], "generation": msg["scope"]["generation"],
@@ -815,7 +828,7 @@ def main():
                             for u in ws_urls:
                                 assert u in ws_allowlist, f"off-allowlist ws: {u}"
                             hello = state.client_hellos[-1]
-                            assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "live_view"]
+                            assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "transcript", "live_view"]
                             assert hello["require"] == ["observe"]
                             rows = page.locator("[data-node='laptop-a'] tbody tr")
                             assert rows.nth(0).get_attribute("data-endpoint") == "b-input@laptop-a"
@@ -866,11 +879,11 @@ def main():
                         page.goto(f"{origin}/", wait_until="domcontentloaded")
                         if scen == "empty":
                             page.wait_for_selector(".mc-empty", state="attached", timeout=5000)
-                            assert page.locator(f"[data-connection-badge='{expected_badge}']").count() == 1
+                            expect(page.locator(f"[data-connection-badge='{expected_badge}']")).to_have_count(1, timeout=5000)
                         else:
                             page.wait_for_selector("[data-node='load-1']", timeout=5000)
-                            assert page.locator(f"[data-connection-badge='{expected_badge}']").count() == 1
-                            assert "coverage: empty" in (page.locator(".mc-banner").text_content() or "")
+                            expect(page.locator(f"[data-connection-badge='{expected_badge}']")).to_have_count(1, timeout=5000)
+                            expect(page.locator(".mc-banner")).to_contain_text("coverage: empty", timeout=5000)
                         ctx.close()
 
                     # WR-5(b),(c),(d),(e),(g): fake clock, 1006 resume+stale, 4401, 4403, 4409, and 302/401/403/503 probes
@@ -1527,7 +1540,7 @@ def main():
                     live_rows = page.locator("[data-live-session='session-7'] .mc-live-row")
                     expect(live_rows).to_have_count(len(state.live_rows), timeout=5000)
                     hello = state.client_hellos[-1]
-                    assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "live_view"], hello
+                    assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "transcript", "live_view"], hello
                     cursors = [int(live_rows.nth(i).get_attribute("data-cursor")) for i in range(live_rows.count())]
                     assert cursors == sorted(cursors) == list(range(1, len(state.live_rows) + 1)), cursors
                     panel = page.locator("[data-live-session='session-7']")
@@ -1759,6 +1772,9 @@ def main():
                     page.locator("button[data-mc-view='channel']").click()
                     page.wait_for_selector("[data-mc-channel='true']", timeout=5000)
                     expect(page.locator("[data-channel-message='msg-hist-1']")).to_have_count(1, timeout=5000)
+                    page.locator("[data-transcript-load='true']").click()
+                    expect(page.locator("[data-transcript-body='true']")).to_contain_text("reply-ok <script>window.__pwn=1</script>", timeout=5000)
+                    assert page.evaluate("() => window.__pwn === undefined")
                     page.locator("[data-history-load='true']").click()
                     expect(page.locator("[data-channel-message='msg-hist-0']")).to_have_count(1, timeout=5000)
                     expect(page.locator("[data-history-retained='true']")).to_contain_text("is not retained", timeout=5000)

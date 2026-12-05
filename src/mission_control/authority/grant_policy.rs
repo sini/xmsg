@@ -99,7 +99,12 @@ impl GrantPreset {
             Self::Operator => Permission::OWNER_PERMISSIONS
                 .iter()
                 .copied()
-                .filter(|p| !matches!(p, Permission::Admin | Permission::Approve))
+                .filter(|p| {
+                    !matches!(
+                        p,
+                        Permission::Admin | Permission::Approve | Permission::Transcript
+                    )
+                })
                 .collect(),
             Self::Viewer => vec![Permission::Observe],
             Self::Approver => vec![

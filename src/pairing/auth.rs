@@ -52,6 +52,8 @@ pub struct LegacyPredicates {
     pub from: Option<Vec<String>>,
     pub leaf: bool,
     pub observe_labels: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observe_transcript: bool,
 }
 
 impl LegacyPredicates {
@@ -64,6 +66,7 @@ impl LegacyPredicates {
             from: peer.from.clone(),
             leaf: peer.leaf,
             observe_labels: peer.observe_labels,
+            observe_transcript: peer.observe_transcript,
         }
     }
 

@@ -452,6 +452,7 @@ async fn test_oracle_1_full_node_svc_federated_reply() {
         "sess-a",
         vec![PeerConfig {
             observe_labels: false,
+            observe_transcript: false,
             name: "node_b".to_string(),
             address: format!("127.0.0.1:{port_b}"),
             pin: Some(pin_b),
@@ -718,6 +719,7 @@ async fn service_only_local_refuses_label_fallback_and_delivers_to_service() {
 fn service_test_peer(name: &str, address: std::net::SocketAddr, pin: String) -> PeerConfig {
     PeerConfig {
         observe_labels: false,
+        observe_transcript: false,
         name: name.to_owned(),
         address: address.to_string(),
         pin: Some(pin),

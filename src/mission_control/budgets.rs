@@ -20,6 +20,7 @@ struct Counts {
     connections: usize,
     principals: HashMap<String, Bucket>,
     records: HashMap<String, Bucket>,
+    transcript_records: HashMap<String, Bucket>,
 }
 
 pub(super) struct Slot {
@@ -33,6 +34,7 @@ pub(super) enum Mode {
     Upgrade,
     Stream,
     Snapshot,
+    Transcript,
 }
 
 const WINDOW: Duration = Duration::from_secs(60);
@@ -58,6 +60,7 @@ impl Budgets {
         };
         counts.principals.retain(|_, value| relevant(value));
         counts.records.retain(|_, value| relevant(value));
+        counts.transcript_records.retain(|_, value| relevant(value));
         if matches!(mode, Mode::Upgrade) && counts.connections >= limits.connections_global {
             return Err(Refusal::RATE_LIMIT);
         }
@@ -66,10 +69,10 @@ impl Budgets {
         } else {
             &record.record_id
         };
-        let bucket = if matches!(mode, Mode::Upgrade) {
-            counts.principals.entry(key.clone()).or_default()
-        } else {
-            counts.records.entry(key.clone()).or_default()
+        let bucket = match mode {
+            Mode::Upgrade => counts.principals.entry(key.clone()).or_default(),
+            Mode::Transcript => counts.transcript_records.entry(key.clone()).or_default(),
+            Mode::Stream | Mode::Snapshot => counts.records.entry(key.clone()).or_default(),
         };
         match mode {
             Mode::Upgrade
@@ -87,9 +90,15 @@ impl Budgets {
             {
                 return Err(Refusal::RATE_LIMIT);
             }
+            Mode::Transcript
+                if bucket.attempts.len()
+                    >= http_rate(record, limits.transcript_requests_per_token_per_min) =>
+            {
+                return Err(Refusal::RATE_LIMIT);
+            }
             _ => {}
         }
-        if !matches!(mode, Mode::Snapshot) {
+        if !matches!(mode, Mode::Snapshot | Mode::Transcript) {
             bucket.live += 1;
         }
         bucket.attempts.push_back(now);
@@ -122,7 +131,7 @@ impl Drop for Slot {
                 counts.principals.get_mut(&self.key)
             }
             Mode::Stream => counts.records.get_mut(&self.key),
-            Mode::Snapshot => None,
+            Mode::Snapshot | Mode::Transcript => None,
         };
         if let Some(bucket) = bucket {
             bucket.live = bucket.live.saturating_sub(1);
