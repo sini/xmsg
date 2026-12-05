@@ -313,9 +313,9 @@ Absent, it is the default:
 ### Who decided
 
 Each recorded decision stores its `decider`:
-`{"kind":"human","door":"human"}` for the human door. An agent decision will
-record `{"kind":"agent","door":"lifecycle","principal":…,"attestor_epoch":…}`
-(planned). One is never written as the other. Decisions recorded before the
+`{"kind":"human","door":"human"}` for the human door. A future agent decision
+would record `{"kind":"agent","door":"lifecycle","principal":…,"attestor_epoch":…}`.
+Each kind has its own record shape. Decisions recorded before the
 field existed read as human, since the human door was the only one. Status
 shows the newest as [`last_decision`](#status-attention).
 
