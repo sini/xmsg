@@ -202,7 +202,19 @@ async fn snapshot(State(state): State<Arc<ExportState>>, request: Request) -> Re
 }
 
 async fn reply(State(state): State<Arc<ExportState>>, request: Request) -> Response {
-    match tokio::time::timeout(REQUEST_BUDGET, reply_inner(state, request)).await {
+    let mut log_peer: Option<String> = None;
+    let mut log_message_id: Option<String> = request.uri().query().and_then(|q| {
+        q.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k == "message_id" && !v.is_empty()).then(|| v.to_owned())
+        })
+    });
+    match tokio::time::timeout(
+        REQUEST_BUDGET,
+        reply_inner(state, request, &mut log_peer, &mut log_message_id),
+    )
+    .await
+    {
         Ok(Ok(resp)) => resp,
         Ok(Err(err)) => {
             let outcome = match &err {
@@ -210,11 +222,18 @@ async fn reply(State(state): State<Arc<ExportState>>, request: Request) -> Respo
                 AppError::RateLimited(_) => "limited",
                 _ => "unavailable",
             };
-            tracing::info!(outcome, "observe transcript reply failed");
+            tracing::info!(
+                peer = %log_peer.as_deref().unwrap_or("-"),
+                message_id = %log_message_id.as_deref().unwrap_or("-"),
+                outcome,
+                "observe transcript reply failed"
+            );
             err.into_response()
         }
         Err(_) => {
             tracing::info!(
+                peer = %log_peer.as_deref().unwrap_or("-"),
+                message_id = %log_message_id.as_deref().unwrap_or("-"),
                 outcome = "unavailable",
                 "observe transcript reply timed out"
             );
@@ -223,8 +242,14 @@ async fn reply(State(state): State<Arc<ExportState>>, request: Request) -> Respo
     }
 }
 
-async fn reply_inner(state: Arc<ExportState>, request: Request) -> Result<Response, AppError> {
+async fn reply_inner(
+    state: Arc<ExportState>,
+    request: Request,
+    log_peer: &mut Option<String>,
+    log_message_id: &mut Option<String>,
+) -> Result<Response, AppError> {
     let admission = admit(&state, &request)?;
+    *log_peer = Some(admission.peer.clone());
     if !admission.config.observe_transcript {
         return Err(AppError::Denied(
             "transcript export is not enabled for this peer".into(),
@@ -233,6 +258,7 @@ async fn reply_inner(state: Arc<ExportState>, request: Request) -> Result<Respon
     query_shape(&request)?;
     let Query(query) = Query::<ReplyQuery>::try_from_uri(request.uri()).map_err(|_| bad_query())?;
     query.validate().map_err(|_| bad_query())?;
+    *log_message_id = Some(query.message_id.clone());
     let scope = Scope::new(
         &state.fed.node_name,
         &admission.peer,

@@ -419,6 +419,7 @@ impl Client {
         &self,
         node: &str,
         message_id: &str,
+        after: Option<i64>,
     ) -> Result<crate::observe_export::ExportRepliesResponse, Error> {
         let index = self
             .sources
@@ -427,9 +428,15 @@ impl Client {
             .ok_or(Error::Configuration)?;
         let mut url = reqwest::Url::parse("https://collector.invalid/fed/v2/observe/reply")
             .map_err(|_| Error::Configuration)?;
-        url.query_pairs_mut()
-            .append_pair("v", "2")
-            .append_pair("message_id", message_id);
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs
+                .append_pair("v", "2")
+                .append_pair("message_id", message_id);
+            if let Some(after) = after {
+                pairs.append_pair("after", &after.to_string());
+            }
+        }
         let path = format!("{}?{}", url.path(), url.query().unwrap_or_default());
         let bytes = self.get_with_gate(index, path, false).await?;
         serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)

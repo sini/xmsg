@@ -58,7 +58,7 @@ export interface RenderCallbacks {
     approvalRef: string,
   ) => void;
   onLoadHistory?: () => void;
-  onLoadTranscript?: (node: string, messageId: string) => void;
+  onLoadTranscript?: (node: string, messageId: string, after?: number) => void;
 }
 
 export class RosterRenderer {
@@ -480,6 +480,16 @@ export class RosterRenderer {
               line.appendChild(el("span", "mc-muted", " (truncated)"));
             }
             box.appendChild(line);
+          }
+          if (tState.hasMore && tState.replies.length > 0) {
+            const lastSeq = tState.replies[tState.replies.length - 1].seq;
+            const moreBtn = el("button", "mc-btn mc-btn-small", "Load more replies");
+            moreBtn.type = "button";
+            moreBtn.setAttribute("data-transcript-more", "true");
+            moreBtn.addEventListener("click", () =>
+              cb.onLoadTranscript?.(targetNode, row.message_id!, lastSeq),
+            );
+            box.appendChild(moreBtn);
           }
           li.appendChild(box);
         }

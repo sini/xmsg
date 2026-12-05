@@ -2227,6 +2227,7 @@ fn gate431_ws_transcript_end_to_end_and_canary_scan() {
             &'a self,
             node: &'a str,
             message_id: &'a str,
+            after: Option<i64>,
         ) -> std::pin::Pin<
             Box<
                 dyn std::future::Future<
@@ -2241,6 +2242,7 @@ fn gate431_ws_transcript_end_to_end_and_canary_scan() {
             let node = node.to_string();
             let message_id = message_id.to_string();
             let canary = self.canary.clone();
+            let _ = after;
             Box::pin(async move {
                 Ok(crate::observe_export::ExportRepliesResponse {
                     v: 2,
