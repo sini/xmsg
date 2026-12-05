@@ -1,15 +1,14 @@
 name: Docs
 
-# The docs site is node, not nix — it is the one thing in this repository that
-# does not go through the flake. Scoped to docs/** so a change to the daemon or
-# client does not rebuild and redeploy the site.
+# The docs site uses Node and the packageManager pin from docs/package.json.
+# Changes to the daemon or client do not rebuild and redeploy the site.
 on:
   push:
     branches: [main]
-    paths: ["docs/**", ".github/workflows/docs-pages.yml"]
+    paths: ["docs/**", ".github/workflows/docs-pages.yml", ".github/actions/linux-nix/**"]
   pull_request:
     branches: [main]
-    paths: ["docs/**", ".github/workflows/docs-pages.yml"]
+    paths: ["docs/**", ".github/workflows/docs-pages.yml", ".github/actions/linux-nix/**"]
   workflow_dispatch:
     inputs:
       fleet_pin_rev:
@@ -27,8 +26,8 @@ concurrency:
 
 jobs:
   build:
-    if: ${{ github.event_name != 'pull_request' || vars.PR_CI == 'on' }}
-    runs-on: ubuntu-latest
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
     defaults:
       run:
         working-directory: docs
@@ -36,21 +35,17 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      # Version comes from `packageManager` in docs/package.json, so CI runs the
-      # same pnpm that produced the lockfile rather than a range that can drift.
-      - uses: pnpm/action-setup@v6
-        with:
-          package_json_file: docs/package.json
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: docs/pnpm-lock.yaml
-      # --frozen-lockfile so a lockfile that disagrees with package.json fails
-      # here rather than silently resolving to something no one has built.
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm run status:test
-      - run: pnpm run build
+          persist-credentials: false
+      - uses: ./.github/actions/linux-nix
+      - name: Build with the pinned Node and project pnpm
+        run: |
+          export COREPACK_HOME="$RUNNER_TEMP/docs-corepack"
+          nix shell --inputs-from .. nixpkgs#nodejs_22 nixpkgs#corepack -c bash -euo pipefail <<'BASH'
+          corepack_js=$(command -v corepack)
+          node "$corepack_js" pnpm install --frozen-lockfile
+          node "$corepack_js" pnpm run status:test
+          node "$corepack_js" pnpm run build
+          BASH
         env:
           DOCS_STATUS_STRICT: "${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}"
           FLEET_PIN_REV: "${{ inputs.fleet_pin_rev || '' }}"

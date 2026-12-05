@@ -1,0 +1,42 @@
+name: Linux Nix setup
+description: Use the existing runner Nix or install it on GitHub-hosted fallback jobs.
+inputs:
+  package-cache:
+    description: Configure the package substituters on the GitHub-hosted fallback.
+    default: "false"
+  attic-public-key:
+    description: Public key for the optional Attic substituter.
+    default: ""
+runs:
+  using: composite
+  steps:
+    - if: runner.environment == 'github-hosted'
+      uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+      with:
+        github_access_token: ${{ github.token }}
+        extra_nix_config: |
+          ${{ inputs.package-cache == 'true' && format('extra-substituters = https://cache.numtide.com{0}', inputs.attic-public-key != '' && ' https://attic.json64.dev/ci' || '') || '' }}
+          ${{ inputs.package-cache == 'true' && format('extra-trusted-public-keys = niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g={0}', inputs.attic-public-key != '' && format(' {0}', inputs.attic-public-key) || '') || '' }}
+          ${{ inputs.package-cache == 'true' && 'fallback = true' || '' }}
+    - name: Enable flake commands for this job
+      shell: bash
+      run: |
+        {
+          echo 'NIX_CONFIG<<XMSG_NIX_CONFIG'
+          printf '%s\n' "${NIX_CONFIG:-}"
+          echo 'extra-experimental-features = nix-command flakes'
+          echo 'XMSG_NIX_CONFIG'
+        } >> "$GITHUB_ENV"
+    - name: Supply pinned CI utilities
+      shell: bash
+      run: |
+        nix shell --inputs-from . nixpkgs#python3 nixpkgs#jq nixpkgs#coreutils nixpkgs#diffutils nixpkgs#gnutar \
+          -c bash -euo pipefail >> "$GITHUB_PATH" <<'BASH'
+        for tool in python3 jq tee diff tar; do
+          dirname "$(command -v "$tool")"
+        done
+        BASH
+    - name: Initialize the job-local cache manifest
+      if: inputs.package-cache == 'true'
+      shell: bash
+      run: ': > "$RUNNER_TEMP/xmsg-attic-paths"'

@@ -162,13 +162,15 @@ jobs:
           if-no-files-found: error
   runtime-source-completion:
     needs: runtime-source-faults
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always()) }}
-    runs-on: ubuntu-latest
+    if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/linux-nix
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: executor-runtime-shard-*

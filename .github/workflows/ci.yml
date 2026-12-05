@@ -109,12 +109,15 @@ jobs:
           if-no-files-found: error
 
   pairing-mutants-completion:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always() && !inputs.client_build_probe && github.event_name != 'schedule') }}
+    if: ${{ always() && !inputs.client_build_probe && github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     needs: [pairing-mutants]
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux-nix
       - name: Require successful pairing mutant shards
         env:
           SHARDS_RESULT: ${{ needs.pairing-mutants.result }}
@@ -198,12 +201,15 @@ jobs:
           overwrite: true
 
   tailnet-discovery-mutants-completion:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always() && !inputs.client_build_probe && github.event_name != 'schedule') }}
+    if: ${{ always() && !inputs.client_build_probe && github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     needs: [tailnet-discovery-mutants]
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux-nix
       - name: Require successful tailnet mutant shards
         env:
           SHARDS_RESULT: ${{ needs.tailnet-discovery-mutants.result }}
@@ -218,46 +224,40 @@ jobs:
             tailnet-mutants-results/tailnet-mutants-*/tailnet-mutants-completion.json
 
   msrv:
-    if: ${{ github.event_name != 'pull_request' || vars.PR_CI == 'on' }}
-    runs-on: ubuntu-latest
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
     timeout-minutes: 15
     env:
       CARGO_BUILD_JOBS: 4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux-nix
       - name: Guard Mission Control command fixtures and private native review
         run: python3 scripts/mission-control-command-guard.py
       - name: Build the locked default features on the declared minimum Rust
         run: |
           msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')
-          rustup toolchain install "$msrv" --profile minimal
-          cargo +"$msrv" build --locked
-          cargo +"$msrv" check --locked --features test-hooks --bin xmsg
+          nix-shell ci/msrv-shell.nix --argstr rustVersion "$msrv" --run '
+            cargo build --locked &&
+            cargo check --locked --features test-hooks --bin xmsg
+          '
 
   deps:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
-    runs-on: ubuntu-latest
+    if: ${{ !inputs.client_build_probe && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
         with:
-          github_access_token: ${{ github.token }}
-      - name: Configure Attic and llm-agents substituters
-        env:
-          ATTIC_PUBLIC_KEY: ${{ vars.ATTIC_PUBLIC_KEY }}
-        run: |
-          sudo mkdir -p /etc/nix
-          {
-            echo "extra-substituters = https://cache.numtide.com${ATTIC_PUBLIC_KEY:+ https://attic.json64.dev/ci}"
-            echo "extra-trusted-public-keys = niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=${ATTIC_PUBLIC_KEY:+ ${ATTIC_PUBLIC_KEY}}"
-            echo "fallback = true"
-          } | sudo tee -a /etc/nix/nix.conf >/dev/null
-          if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nix-daemon 2>/dev/null; then
-            sudo systemctl restart nix-daemon
-          fi
+          persist-credentials: false
+      - uses: ./.github/actions/linux-nix
+        with:
+          package-cache: "true"
+          attic-public-key: ${{ vars.ATTIC_PUBLIC_KEY }}
       - name: Compatibility completion controls
         run: python3 scripts/client-compat-completion-tests.py
       - name: Assert CI check coverage
@@ -286,7 +286,7 @@ jobs:
           for c in "${fast[@]}"; do
             refs+=("./ci#checks.x86_64-linux.$c")
           done
-          nix build -L --keep-going --no-link --print-out-paths "${refs[@]}" | tee -a /tmp/attic-paths
+          nix build -L --keep-going --no-link --print-out-paths "${refs[@]}" | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
       - name: Source revision provenance and warm-store red drive
         run: python3 scripts/client-pin.py
       - name: Warm release and dev dependency seeds
@@ -294,7 +294,7 @@ jobs:
           nix build -L --no-link --print-out-paths \
             .#packages.x86_64-linux.cargoArtifacts \
             ./ci#checks.x86_64-linux.tests.cargoArtifacts \
-            ./ci#checks.x86_64-linux.shared-client.cargoArtifacts | tee -a /tmp/attic-paths
+            ./ci#checks.x86_64-linux.shared-client.cargoArtifacts | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
       - name: Cargo deny (advisories, bans, licenses, sources)
         run: nix shell --inputs-from . nixpkgs#cargo-deny -c cargo deny check advisories bans licenses sources
       - name: Push to Attic cache
@@ -310,52 +310,45 @@ jobs:
             echo "ATTIC_TOKEN is not set; skipping Attic cache push"
             exit 0
           fi
-          if [ ! -s /tmp/attic-paths ]; then
+          if [ ! -s "$RUNNER_TEMP/xmsg-attic-paths" ]; then
             echo "No paths to push; skipping Attic cache push"
             exit 0
           fi
+          export XDG_CONFIG_HOME
+          XDG_CONFIG_HOME=$(mktemp -d "$RUNNER_TEMP/xmsg-attic.XXXXXX")
+          trap 'rm -rf -- "$XDG_CONFIG_HOME"' EXIT
           nix shell --inputs-from . nixpkgs#attic-client -c attic login ci https://attic.json64.dev "$ATTIC_TOKEN"
-          for i in 1 2 3; do echo "attempts=$i" >> "$GITHUB_OUTPUT"; nix shell --inputs-from . nixpkgs#attic-client -c xargs -r -a /tmp/attic-paths attic push ci && exit 0; echo "attic push ci failed (attempt $i)" >&2; sleep $((i * 10)); done; exit 1
+          for i in 1 2 3; do echo "attempts=$i" >> "$GITHUB_OUTPUT"; nix shell --inputs-from . nixpkgs#attic-client -c xargs -r -a "$RUNNER_TEMP/xmsg-attic-paths" attic push ci && exit 0; echo "attic push ci failed (attempt $i)" >&2; sleep $((i * 10)); done; exit 1
       - name: Warn on Attic cache publication failure
         if: ${{ always() && steps.attic_publish.outcome == 'failure' }}
         run: |
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   package:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
+    if: ${{ !inputs.client_build_probe && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     needs: [deps]
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
     timeout-minutes: 180
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
         with:
-          github_access_token: ${{ github.token }}
-      - name: Configure Attic and llm-agents substituters
-        env:
-          ATTIC_PUBLIC_KEY: ${{ vars.ATTIC_PUBLIC_KEY }}
-        run: |
-          sudo mkdir -p /etc/nix
-          {
-            echo "extra-substituters = https://cache.numtide.com${ATTIC_PUBLIC_KEY:+ https://attic.json64.dev/ci}"
-            echo "extra-trusted-public-keys = niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=${ATTIC_PUBLIC_KEY:+ ${ATTIC_PUBLIC_KEY}}"
-            echo "fallback = true"
-          } | sudo tee -a /etc/nix/nix.conf >/dev/null
-          if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nix-daemon 2>/dev/null; then
-            sudo systemctl restart nix-daemon
-          fi
+          persist-credentials: false
+      - uses: ./.github/actions/linux-nix
+        with:
+          package-cache: "true"
+          attic-public-key: ${{ vars.ATTIC_PUBLIC_KEY }}
       - name: Package and harness checks
         run: |
-          nix build -L --no-link --print-out-paths .#packages.x86_64-linux.cargoArtifacts | tee -a /tmp/attic-paths
+          nix build -L --no-link --print-out-paths .#packages.x86_64-linux.cargoArtifacts | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
           read -r -a pkg <<< "$PACKAGE_CHECKS"
           refs=()
           for c in "${pkg[@]}"; do
             refs+=("./ci#checks.x86_64-linux.$c")
           done
-          nix build -L --keep-going --no-link --print-out-paths "${refs[@]}" | tee -a /tmp/attic-paths
+          nix build -L --keep-going --no-link --print-out-paths "${refs[@]}" | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
       - name: Push to Attic cache
         id: attic_publish
         timeout-minutes: 10
@@ -369,45 +362,38 @@ jobs:
             echo "ATTIC_TOKEN is not set; skipping Attic cache push"
             exit 0
           fi
-          if [ ! -s /tmp/attic-paths ]; then
+          if [ ! -s "$RUNNER_TEMP/xmsg-attic-paths" ]; then
             echo "No paths to push; skipping Attic cache push"
             exit 0
           fi
+          export XDG_CONFIG_HOME
+          XDG_CONFIG_HOME=$(mktemp -d "$RUNNER_TEMP/xmsg-attic.XXXXXX")
+          trap 'rm -rf -- "$XDG_CONFIG_HOME"' EXIT
           nix shell --inputs-from . nixpkgs#attic-client -c attic login ci https://attic.json64.dev "$ATTIC_TOKEN"
-          for i in 1 2 3; do echo "attempts=$i" >> "$GITHUB_OUTPUT"; nix shell --inputs-from . nixpkgs#attic-client -c xargs -r -a /tmp/attic-paths attic push ci && exit 0; echo "attic push ci failed (attempt $i)" >&2; sleep $((i * 10)); done; exit 1
+          for i in 1 2 3; do echo "attempts=$i" >> "$GITHUB_OUTPUT"; nix shell --inputs-from . nixpkgs#attic-client -c xargs -r -a "$RUNNER_TEMP/xmsg-attic-paths" attic push ci && exit 0; echo "attic push ci failed (attempt $i)" >&2; sleep $((i * 10)); done; exit 1
       - name: Warn on Attic cache publication failure
         if: ${{ always() && steps.attic_publish.outcome == 'failure' }}
         run: |
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   shared-client:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
+    if: ${{ !inputs.client_build_probe && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     needs: [deps]
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
     timeout-minutes: 180
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
         with:
-          github_access_token: ${{ github.token }}
-      - name: Configure Attic and llm-agents substituters
-        env:
-          ATTIC_PUBLIC_KEY: ${{ vars.ATTIC_PUBLIC_KEY }}
-        run: |
-          sudo mkdir -p /etc/nix
-          {
-            echo "extra-substituters = https://cache.numtide.com${ATTIC_PUBLIC_KEY:+ https://attic.json64.dev/ci}"
-            echo "extra-trusted-public-keys = niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=${ATTIC_PUBLIC_KEY:+ ${ATTIC_PUBLIC_KEY}}"
-            echo "fallback = true"
-          } | sudo tee -a /etc/nix/nix.conf >/dev/null
-          if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nix-daemon 2>/dev/null; then
-            sudo systemctl restart nix-daemon
-          fi
+          persist-credentials: false
+      - uses: ./.github/actions/linux-nix
+        with:
+          package-cache: "true"
+          attic-public-key: ${{ vars.ATTIC_PUBLIC_KEY }}
       - name: Warm shared-client dev dependency seed
-        run: nix build -L --no-link --print-out-paths ./ci#checks.x86_64-linux.shared-client.cargoArtifacts | tee -a /tmp/attic-paths
+        run: nix build -L --no-link --print-out-paths ./ci#checks.x86_64-linux.shared-client.cargoArtifacts | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
       - name: Shared-client baseline and mutants
         run: |
           read -r -a shared_client <<< "$SHARED_CLIENT_CHECKS"
@@ -415,7 +401,7 @@ jobs:
           for c in "${shared_client[@]}"; do
             refs+=("./ci#checks.x86_64-linux.$c")
           done
-          nix build -L --keep-going --no-link --print-out-paths "${refs[@]}" | tee -a /tmp/attic-paths
+          nix build -L --keep-going --no-link --print-out-paths "${refs[@]}" | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
       - name: Push to Attic cache
         id: attic_publish
         timeout-minutes: 10
@@ -429,53 +415,46 @@ jobs:
             echo "ATTIC_TOKEN is not set; skipping Attic cache push"
             exit 0
           fi
-          if [ ! -s /tmp/attic-paths ]; then
+          if [ ! -s "$RUNNER_TEMP/xmsg-attic-paths" ]; then
             echo "No paths to push; skipping Attic cache push"
             exit 0
           fi
+          export XDG_CONFIG_HOME
+          XDG_CONFIG_HOME=$(mktemp -d "$RUNNER_TEMP/xmsg-attic.XXXXXX")
+          trap 'rm -rf -- "$XDG_CONFIG_HOME"' EXIT
           nix shell --inputs-from . nixpkgs#attic-client -c attic login ci https://attic.json64.dev "$ATTIC_TOKEN"
-          for i in 1 2 3; do echo "attempts=$i" >> "$GITHUB_OUTPUT"; nix shell --inputs-from . nixpkgs#attic-client -c xargs -r -a /tmp/attic-paths attic push ci && exit 0; echo "attic push ci failed (attempt $i)" >&2; sleep $((i * 10)); done; exit 1
+          for i in 1 2 3; do echo "attempts=$i" >> "$GITHUB_OUTPUT"; nix shell --inputs-from . nixpkgs#attic-client -c xargs -r -a "$RUNNER_TEMP/xmsg-attic-paths" attic push ci && exit 0; echo "attic push ci failed (attempt $i)" >&2; sleep $((i * 10)); done; exit 1
       - name: Warn on Attic cache publication failure
         if: ${{ always() && steps.attic_publish.outcome == 'failure' }}
         run: |
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   tests:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
+    if: ${{ !inputs.client_build_probe && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     needs: [deps]
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
     timeout-minutes: 90
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
         with:
-          github_access_token: ${{ github.token }}
-      - name: Configure Attic and llm-agents substituters
-        env:
-          ATTIC_PUBLIC_KEY: ${{ vars.ATTIC_PUBLIC_KEY }}
-        run: |
-          sudo mkdir -p /etc/nix
-          {
-            echo "extra-substituters = https://cache.numtide.com${ATTIC_PUBLIC_KEY:+ https://attic.json64.dev/ci}"
-            echo "extra-trusted-public-keys = niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=${ATTIC_PUBLIC_KEY:+ ${ATTIC_PUBLIC_KEY}}"
-            echo "fallback = true"
-          } | sudo tee -a /etc/nix/nix.conf >/dev/null
-          if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nix-daemon 2>/dev/null; then
-            sudo systemctl restart nix-daemon
-          fi
+          persist-credentials: false
+      - uses: ./.github/actions/linux-nix
+        with:
+          package-cache: "true"
+          attic-public-key: ${{ vars.ATTIC_PUBLIC_KEY }}
       - name: Warm dev-profile test artifacts
-        run: nix build -L --no-link --print-out-paths ./ci#checks.x86_64-linux.tests.cargoArtifacts | tee -a /tmp/attic-paths
+        run: nix build -L --no-link --print-out-paths ./ci#checks.x86_64-linux.tests.cargoArtifacts | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
       - name: Ordinary tests and exact completion counts
-        run: nix build -L --no-link --print-out-paths ./ci#checks.x86_64-linux.tests | tee -a /tmp/attic-paths
+        run: nix build -L --no-link --print-out-paths ./ci#checks.x86_64-linux.tests | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
       - name: Native CA health source faults
-        run: nix build -L --no-link --print-out-paths ./ci#checks.x86_64-linux.ca-health | tee -a /tmp/attic-paths
+        run: nix build -L --no-link --print-out-paths ./ci#checks.x86_64-linux.ca-health | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
       - name: Collector DOM and resource-request gate
-        run: nix build -L --no-link --print-out-paths ./ci#checks.x86_64-linux.collector-browser | tee -a /tmp/attic-paths
+        run: nix build -L --no-link --print-out-paths ./ci#checks.x86_64-linux.collector-browser | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
       - name: Mission Control web roster browser gate and bundle freshness
-        run: nix build -L --no-link --print-out-paths ./ci#checks.x86_64-linux.mission-control-browser | tee -a /tmp/attic-paths
+        run: nix build -L --no-link --print-out-paths ./ci#checks.x86_64-linux.mission-control-browser | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
       - name: Push to Attic cache
         id: attic_publish
         timeout-minutes: 10
@@ -489,21 +468,24 @@ jobs:
             echo "ATTIC_TOKEN is not set; skipping Attic cache push"
             exit 0
           fi
-          if [ ! -s /tmp/attic-paths ]; then
+          if [ ! -s "$RUNNER_TEMP/xmsg-attic-paths" ]; then
             echo "No paths to push; skipping Attic cache push"
             exit 0
           fi
+          export XDG_CONFIG_HOME
+          XDG_CONFIG_HOME=$(mktemp -d "$RUNNER_TEMP/xmsg-attic.XXXXXX")
+          trap 'rm -rf -- "$XDG_CONFIG_HOME"' EXIT
           nix shell --inputs-from . nixpkgs#attic-client -c attic login ci https://attic.json64.dev "$ATTIC_TOKEN"
-          for i in 1 2 3; do echo "attempts=$i" >> "$GITHUB_OUTPUT"; nix shell --inputs-from . nixpkgs#attic-client -c xargs -r -a /tmp/attic-paths attic push ci && exit 0; echo "attic push ci failed (attempt $i)" >&2; sleep $((i * 10)); done; exit 1
+          for i in 1 2 3; do echo "attempts=$i" >> "$GITHUB_OUTPUT"; nix shell --inputs-from . nixpkgs#attic-client -c xargs -r -a "$RUNNER_TEMP/xmsg-attic-paths" attic push ci && exit 0; echo "attic push ci failed (attempt $i)" >&2; sleep $((i * 10)); done; exit 1
       - name: Warn on Attic cache publication failure
         if: ${{ always() && steps.attic_publish.outcome == 'failure' }}
         run: |
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   shared-client-compat:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
+    if: ${{ !inputs.client_build_probe && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     needs: [deps]
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
     timeout-minutes: 180
     strategy:
       fail-fast: false
@@ -514,26 +496,16 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
         with:
-          github_access_token: ${{ github.token }}
-      - name: Configure Attic and llm-agents substituters
-        env:
-          ATTIC_PUBLIC_KEY: ${{ vars.ATTIC_PUBLIC_KEY }}
-        run: |
-          sudo mkdir -p /etc/nix
-          {
-            echo "extra-substituters = https://cache.numtide.com${ATTIC_PUBLIC_KEY:+ https://attic.json64.dev/ci}"
-            echo "extra-trusted-public-keys = niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=${ATTIC_PUBLIC_KEY:+ ${ATTIC_PUBLIC_KEY}}"
-            echo "fallback = true"
-          } | sudo tee -a /etc/nix/nix.conf >/dev/null
-          if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nix-daemon 2>/dev/null; then
-            sudo systemctl restart nix-daemon
-          fi
+          persist-credentials: false
+      - uses: ./.github/actions/linux-nix
+        with:
+          package-cache: "true"
+          attic-public-key: ${{ vars.ATTIC_PUBLIC_KEY }}
       - name: Compatibility shard baseline and mutants
         run: |
           output=$(nix build -L --no-link --print-out-paths "./ci#checks.x86_64-linux.shared-client-compat-${{ matrix.shard }}")
-          printf '%s\n' "$output" > /tmp/attic-paths
+          printf '%s\n' "$output" > "$RUNNER_TEMP/xmsg-attic-paths"
           cp "$output/completion.json" completion.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -554,23 +526,29 @@ jobs:
             echo "ATTIC_TOKEN is not set; skipping Attic cache push"
             exit 0
           fi
-          if [ ! -s /tmp/attic-paths ]; then
+          if [ ! -s "$RUNNER_TEMP/xmsg-attic-paths" ]; then
             echo "No paths to push; skipping Attic cache push"
             exit 0
           fi
+          export XDG_CONFIG_HOME
+          XDG_CONFIG_HOME=$(mktemp -d "$RUNNER_TEMP/xmsg-attic.XXXXXX")
+          trap 'rm -rf -- "$XDG_CONFIG_HOME"' EXIT
           nix shell --inputs-from . nixpkgs#attic-client -c attic login ci https://attic.json64.dev "$ATTIC_TOKEN"
-          for i in 1 2 3; do echo "attempts=$i" >> "$GITHUB_OUTPUT"; nix shell --inputs-from . nixpkgs#attic-client -c xargs -r -a /tmp/attic-paths attic push ci && exit 0; echo "attic push ci failed (attempt $i)" >&2; sleep $((i * 10)); done; exit 1
+          for i in 1 2 3; do echo "attempts=$i" >> "$GITHUB_OUTPUT"; nix shell --inputs-from . nixpkgs#attic-client -c xargs -r -a "$RUNNER_TEMP/xmsg-attic-paths" attic push ci && exit 0; echo "attic push ci failed (attempt $i)" >&2; sleep $((i * 10)); done; exit 1
       - name: Warn on Attic cache publication failure
         if: ${{ always() && steps.attic_publish.outcome == 'failure' }}
         run: |
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   shared-client-compat-completion:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always() && !inputs.client_build_probe) }}
+    if: ${{ always() && !inputs.client_build_probe && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     needs: [shared-client-compat]
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux-nix
       - name: Require successful shard jobs
         env:
           SHARDS_RESULT: ${{ needs.shared-client-compat.result }}
@@ -586,13 +564,13 @@ jobs:
             compat-results/shared-client-compat-1/completion.json
 
   fmt:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
-    runs-on: ubuntu-latest
+    if: ${{ !inputs.client_build_probe && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ${{ fromJSON(vars.LINUX_RUNNER == 'ubuntu-latest' && '["ubuntu-latest"]' || '["self-hosted","Linux","X64","nix"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
         with:
-          github_access_token: ${{ github.token }}
+          persist-credentials: false
+      - uses: ./.github/actions/linux-nix
       - run: nix fmt -- --ci
         working-directory: ci
 
@@ -643,7 +621,11 @@ jobs:
           PY
 
   e2e-mutants:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
+    if: >-
+      ${{ !cancelled() && !inputs.client_build_probe && github.event_name != 'schedule' &&
+          (needs.deps.result == 'success' ||
+           (needs.deps.result == 'skipped' && github.event_name == 'pull_request' &&
+            github.event.pull_request.head.repo.full_name != github.repository)) }}
     needs: [deps]
     runs-on: ubuntu-latest
     timeout-minutes: 30
