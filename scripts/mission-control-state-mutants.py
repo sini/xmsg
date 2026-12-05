@@ -26,55 +26,50 @@ PRIORITY_TEST = "mission_control::command_priority_tests::"
 CLIENT_TEST = "mission_control_client::command_review::tests::"
 
 FRESH_AUTH = """        let checked = self
-            .command_entitled(&state, &record.record_id, &request)
+            .command_entitled_stored(&state, &record.record_id, &request)
             .map_err(|_| "denied")
-            .and_then(|_| self.commands.bind(&request));"""
-EXISTS = """                if let Some(row) =
-                    store::reservation(&state.conn, &record.principal, &request.request_id)"""
-FRESH_BINDING = """                let presentation = if request.executor.is_some() {
-                    self.commands.bind_executor(&mut request)
-                } else {
-                    self.commands.binding(&request.target).map(|()| {
-                        let target = &request.target;
-                        json!({
-                            "verb":"send","node":target.node,"endpoint":target.endpoint,
-                            "incarnation":target.incarnation,"state_epoch":target.state_epoch,
-                            "selector":target.selector,"params":[{"name":"text","value":request.params.text}]
-                        })
-                    })
-                };
-                let presentation = match presentation {
-                    Ok(presentation) => presentation,
-                    Err(code @ ("target_changed" | "unattested")) => {
+            .and_then(|_| match &request {
+                StoredCommandRequest::Decide(_) => Ok(()),
+                _ => self.commands.bind(&request),
+            });"""
+EXISTS = """                if let Some(row) = store::reservation(&state.conn, &record.principal, &request_id)
+                    .map_err(store_error)?"""
+FRESH_BINDING = """                if let PreparedRequest::Send(mut send_probe) = request.clone() {
+                    let probe = if send_probe.executor.is_some() {
+                        self.commands.bind_executor(&mut send_probe, "send")
+                    } else {
+                        self.commands.binding(&send_probe.target).map(|()| json!({}))
+                    };
+                    if let Err(code @ ("target_changed" | "unattested")) = probe {
                         return refused(
                             &self.commands,
                             id,
-                            &request.request_id,
+                            &request_id,
                             code,
                             at,
-                            Some(request.clone()),
+                            Some(StoredCommandRequest::Send(send_probe)),
                         );
                     }
-                    Err("executor_unreachable" | "executor_refused") => {
-                        return Err(Refusal::UNAVAILABLE)
-                    }
-                    Err(_) => return Err(Refusal::NOT_FOUND),
-                };
+                }
 """
-AGE_CHECK = """                let requested = request.requested_at as i64;
-                if requested < at.saturating_sub(self.config.request_max_age_secs as i64 * 1000)
+AGE_CHECK = """                if requested < at.saturating_sub(self.config.request_max_age_secs as i64 * 1000)
                     || requested > at.saturating_add(self.config.clock_skew_secs as i64 * 1000)
                 {
+                    let stored_for_audit = match request {
+                        PreparedRequest::Send(s) => Some(StoredCommandRequest::Send(s)),
+                        PreparedRequest::Dispatch(s) => Some(StoredCommandRequest::Dispatch(s)),
+                        PreparedRequest::Stop(s) => Some(StoredCommandRequest::Stop(s)),
+                        PreparedRequest::Decide(_) => None,
+                    };
                     return refused(
                         &self.commands,
                         id,
-                        &request.request_id,
+                        &request_id,
                         "expired_request",
                         at,
-                        Some(request.clone()),
+                        stored_for_audit,
                     );
-                }
-"""
+                }"""
 CAS_TEST = "sc2_sc4_one_submit_owner_for_same_and_independent_intents"
 CLOCK_TEST = "sc15_unchanged_retry_uses_reservation_before_age_and_expires_after_compaction"
 COMPACT_TEST = "compaction_keeps_live_rows_and_respects_both_final_timestamps"
@@ -84,7 +79,14 @@ DELEGATED_BOUNDS = TRANSPORT_TEST + "sc11_delegated_command_bounds_refuse_withou
 HOLDER_RECOVERY = TRANSPORT_TEST + "sc10_sc16_command_only_holder_recovers_without_an_owner_session"
 NARROWED_INCUMBENT = TRANSPORT_TEST + "sc16_narrowed_incumbent_denies_prepare_and_commit_without_consuming"
 CRASH_SETTLEMENT = """            let result = store::transition(
-                &state.conn,"""
+                &state.conn,
+                &row.principal,
+                &row.request_id,
+                store::Transition {
+                    from: Phase::Submitting,
+                    to,
+                    code,
+                    now: issuer.commands.now(),"""
 LOOKUP_ROW = """            CommandRequest::Lookup { id, request_id } => {
                 state.command_record(&record.record_id)?;
                 let row = store::reservation(&state.conn, &record.principal, &request_id)"""
@@ -110,7 +112,7 @@ CASES = {
     "m-sc1-skip-fresh-authorization": (
         STATE_TEST + "sc1_revocation_is_ordered_by_the_submit_cas",
         'right: "denied"',
-        (edit(COMMAND, FRESH_AUTH, "        let checked = self.commands.binding(&request.target);"),),
+        (edit(COMMAND, FRESH_AUTH, "        let checked = self.commands.bind(&request);"),),
     ),
     "m-sc1b-revoke-after-cas-rewrites-settlement": (
         STATE_TEST + "sc1_revocation_is_ordered_by_the_submit_cas",
@@ -160,13 +162,11 @@ CASES = {
             ),
             edit(
                 COMMAND,
-                """            let result = store::transition(
-                &state.conn,""",
+                CRASH_SETTLEMENT,
                 """            if let Some(hash) = deferred_hash {
                 let _ = store::consume_intent(&state.conn, &hash);
             }
-            let result = store::transition(
-                &state.conn,""",
+""" + CRASH_SETTLEMENT,
             ),
         ),
     ),
@@ -177,10 +177,10 @@ CASES = {
             edit(
                 COMMAND,
                 """            let frozen = decode(&row.request_json)?;
-            self.command_entitled(&state, &record.record_id, &frozen)?;
+            self.command_entitled_stored(&state, &record.record_id, &frozen)?;
             if !binding.consumed""",
                 """            let frozen = decode(&row.request_json)?;
-            self.command_entitled(&state, &record.record_id, &frozen)?;
+            self.command_entitled_stored(&state, &record.record_id, &frozen)?;
             if binding.consumed && matches!(row.state, Phase::Reserved | Phase::Submitting) {
                 return refused(&self.commands, id, request_id, "intent_invalid", at, None);
             }
@@ -209,7 +209,7 @@ CASES = {
     "m-sc4b-repeated-prepare-returns-different-digest": (
         STATE_TEST + "sc4_changed_prepare_conflicts_with_an_existing_reservation",
         "changed prepare disclosed the incumbent receipt",
-        (edit(COMMAND, "                    if incumbent.client_digest() == client_digest {", "                    if true {"),),
+        (edit(COMMAND, "                        _ => incumbent.client_digest() == client_digest,", "                        _ => true,"),),
     ),
     "m-sc4c-include-digest-in-reservation-identity": (
         STATE_TEST + CAS_TEST,
@@ -250,11 +250,11 @@ pub(super) struct Transition""",
                 """        let row = store::reservation(&state.conn, &record.principal, request_id)
             .map_err(store_error)?
             .ok_or(Refusal::UNAVAILABLE)?;
-        if to == Phase::Submitting && request.executor.is_some() {""",
+        if to == Phase::Submitting && is_executor {""",
                 """        let row = store::reservation_with_digest(&state.conn, &record.principal, request_id, &row.digest)
             .map_err(store_error)?
             .ok_or(Refusal::UNAVAILABLE)?;
-        if to == Phase::Submitting && request.executor.is_some() {""",
+        if to == Phase::Submitting && is_executor {""",
             ),
             edit(
                 COMMAND,
@@ -406,18 +406,18 @@ pub(super) struct Transition""",
         (
             edit(
                 COMMAND,
-                """                grant.expires_at > crate::storage::now_epoch_secs()
-                    && grant.verbs.iter().any(|verb| verb == "send")""",
-                """                let live_owner: bool = state.conn.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM records
-                     WHERE json_extract(record, '$.principal') = ?
-                       AND json_extract(record, '$.class') IN ('browser', 'native')
-                       AND NOT json_extract(record, '$.revoked'))",
-                    [record.on_behalf_of.as_deref()],
-                    |row| row.get(0),
-                ).unwrap_or(false);
-                live_owner && grant.expires_at > crate::storage::now_epoch_secs()
-                    && grant.verbs.iter().any(|verb| verb == "send")""",
+                """                        grant.expires_at > crate::storage::now_epoch_secs()
+                            && grant.verbs.iter().any(|verb| verb == "send")""",
+                """                        let live_owner: bool = state.conn.query_row(
+                            "SELECT EXISTS (SELECT 1 FROM records
+                             WHERE json_extract(record, '$.principal') = ?
+                               AND json_extract(record, '$.class') IN ('browser', 'native')
+                               AND NOT json_extract(record, '$.revoked'))",
+                            [record.on_behalf_of.as_deref()],
+                            |row| row.get(0),
+                        ).unwrap_or(false);
+                        live_owner && grant.expires_at > crate::storage::now_epoch_secs()
+                            && grant.verbs.iter().any(|verb| verb == "send")""",
             ),
         ),
     ),
@@ -587,19 +587,18 @@ pub(super) struct Transition""",
         HOLDER_RECOVERY,
         '"target_changed"',
         (
-            edit(COMMAND, FRESH_BINDING, ""),
             edit(COMMAND, EXISTS, FRESH_BINDING + EXISTS),
         ),
     ),
     "m-sc16f-skip-prepare-incumbent-entitlement": (
         NARROWED_INCUMBENT,
         'right: Some("denied")',
-        (edit(COMMAND, "                    self.command_entitled(&state, &record.record_id, &incumbent)?;\n", ""),),
+        (edit(COMMAND, "                    self.command_entitled_stored(&state, &record.record_id, &incumbent)?;\n", ""),),
     ),
     "m-sc16g-skip-commit-incumbent-entitlement": (
         NARROWED_INCUMBENT,
         "right: (3, 1, 1)",
-        (edit(COMMAND, "            self.command_entitled(&state, &record.record_id, &frozen)?;\n", ""),),
+        (edit(COMMAND, "            self.command_entitled_stored(&state, &record.record_id, &frozen)?;\n", ""),),
     ),
     "oq13-match-binding-by-node-alone": (
         TRANSPORT_TEST + SAME_NODE_TEST,
@@ -638,10 +637,10 @@ pub(super) struct Transition""",
         (
             edit(
                 COMMAND,
-                """                self.command_entitled(&state, &record.record_id, &request)?;
+                """                self.command_entitled_stored(&state, &record.record_id, &request)?;
                 Ok(stored(id, &row, true, request))""",
-                """                self.command_entitled(&state, &record.record_id, &request)?;
-                if self.commands.binding(&request.target).is_err() {
+                """                self.command_entitled_stored(&state, &record.record_id, &request)?;
+                if self.commands.bind(&request).is_err() {
                     return Err(Refusal::NOT_FOUND);
                 }
                 Ok(stored(id, &row, true, request))""",
@@ -664,11 +663,11 @@ CASES.update({
         "reserved prepare replay charged the exhausted budget",
         (edit(
             COMMAND,
-            """                    self.command_entitled(&state, &record.record_id, &incumbent)?;
-                    if incumbent.client_digest() == client_digest {""",
-            """                    self.command_entitled(&state, &record.record_id, &incumbent)?;
+            """                    self.command_entitled_stored(&state, &record.record_id, &incumbent)?;
+                    let same_request = match (&incumbent, &request) {""",
+            """                    self.command_entitled_stored(&state, &record.record_id, &incumbent)?;
                     self.commands.charge_action(&record, at, Charge::Prepare)?;
-                    if incumbent.client_digest() == client_digest {""",
+                    let same_request = match (&incumbent, &request) {""",
         ),),
     ),
 })
@@ -718,12 +717,12 @@ CASES.update({
     "m41-replay-budget": (
         'mission_control::command::tests::matching_delegated_commit_replay_does_not_charge_command_budget',
         'matching replay charged the exhausted commit budget',
-        (edit(COMMAND, '            let frozen = decode(&row.request_json)?;\n            self.command_entitled(&state, &record.record_id, &frozen)?;\n            if !binding.consumed', '            let frozen = decode(&row.request_json)?;\n            self.command_entitled(&state, &record.record_id, &frozen)?;\n            self.commands.charge(&current, at)?;\n            if !binding.consumed'),),
+        (edit(COMMAND, '            let frozen = decode(&row.request_json)?;\n            self.command_entitled_stored(&state, &record.record_id, &frozen)?;\n            if !binding.consumed', '            let frozen = decode(&row.request_json)?;\n            self.command_entitled_stored(&state, &record.record_id, &frozen)?;\n            self.commands.charge(&current, at)?;\n            if !binding.consumed'),),
     ),
     "m42-replay-slot": (
         'mission_control::command_limits_tests::sc14_work_cap_refuses_fresh_commit_but_not_matching_replay',
         'matching consumed replay must remain available at work saturation',
-        (edit(COMMAND, '            let frozen = decode(&row.request_json)?;\n            self.command_entitled(&state, &record.record_id, &frozen)?;\n            if !binding.consumed', '            let frozen = decode(&row.request_json)?;\n            self.command_entitled(&state, &record.record_id, &frozen)?;\n            let _replay_slot = self.commands.work_slot(&record.record_id, &self.config)?;\n            if !binding.consumed'),),
+        (edit(COMMAND, '            let frozen = decode(&row.request_json)?;\n            self.command_entitled_stored(&state, &record.record_id, &frozen)?;\n            if !binding.consumed', '            let frozen = decode(&row.request_json)?;\n            self.command_entitled_stored(&state, &record.record_id, &frozen)?;\n            let _replay_slot = self.commands.work_slot(&record.record_id, &self.config)?;\n            if !binding.consumed'),),
     ),
     "m-gr1-prepare-ignores-grant": (
         f'{TRANSPORT_TEST}grant_rate_cell2_and_cell3_separate_prepare_and_commit_ceilings',
