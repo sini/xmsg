@@ -428,9 +428,13 @@ daemon before reporting ready again. A supervisor that is running before its
 first turn reports state `working`.
 
 The daemon admits the registration only from an executable it trusts for the
-name, for example with a prefix entry `--svc-exe 'team_*=<path of xmsg-executor>'`
-(the runtime process, which is the `xmsg-executor` binary, registers). While the
-last attempt failed, a running teammate's status carries `registration`:
+name, for example with the teammate entry `--svc-exe 'team_*=<path of xmsg-executor>'`
+(the runtime process, which is the `xmsg-executor` binary, registers). That entry
+binds the name to an executable, not to a generation: a caller that hands work to
+a teammate's address must confirm through Status that the session's current
+generation is the one it expects, and reject a stale or revoked generation even
+while its runtime is still connected. While the last registration attempt failed,
+a running teammate's status carries `registration`:
 
 | Field | Meaning |
 |---|---|
