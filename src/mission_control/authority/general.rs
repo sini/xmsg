@@ -612,43 +612,19 @@ impl State {
     }
 }
 
-pub(super) fn legacy_admin(conn: &Connection, principal: &str) -> Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM owners o JOIN metadata m ON m.id=1
-            JOIN json_each(m.allowlist) a ON a.value=o.email
-            WHERE o.principal=?1 AND o.entitled=1
-              AND NOT EXISTS(
-                  SELECT 1 FROM general_policy p, json_each(p.policy, '$.entries') entry
-                  WHERE json_extract(entry.value, '$.selector.email') = o.email
-              )
-        )",
-        [principal],
-        |row| row.get(0),
-    )
-    .map_err(Into::into)
-}
-
 impl State {
     pub(super) fn machine_admin_expiry(&self, record: &Record, at: i64) -> Result<Option<i64>> {
         let principal = owner_for(record);
-        if record.parent_record.is_some() {
-            return Ok(self
-                .admin_record(principal, at)?
-                .map(|admin| admin.absolute_expires_at));
+        let expiry = self.email_owner_expiry(principal, at)?;
+        if expiry.is_some() || record.parent_record.is_none() {
+            return Ok(expiry);
         }
-        self.email_owner_expiry(principal, at)
+        Ok(self
+            .admin_record(principal, at)?
+            .map(|admin| admin.absolute_expires_at))
     }
 
     pub(super) fn email_owner_expiry(&self, principal: &str, at: i64) -> Result<Option<i64>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT email FROM owners WHERE principal=?1 AND entitled=1
-             UNION SELECT a.email FROM owner_email_aliases a JOIN owners o USING(principal)
-             WHERE o.principal=?1 AND o.entitled=1",
-        )?;
-        let emails: HashSet<String> = stmt
-            .query_map([principal], |row| row.get(0))?
-            .collect::<std::result::Result<_, _>>()?;
         let allowlist: String =
             self.conn
                 .query_row("SELECT allowlist FROM metadata WHERE id=1", [], |row| {
@@ -658,17 +634,14 @@ impl State {
             allowlist: decode(&allowlist)?,
             ..AuthorityConfig::default()
         };
-        let legacy = legacy_entries(&config, &self.viewer_policy);
-        let matched = self.grant_policy.entries.iter().chain(&legacy)
-            .filter(|entry| entry.is_active(at)
-                && matches!(&entry.selector, GrantSelector::Email(value) if emails.contains(value)))
-            .collect::<Vec<_>>();
-        Ok(match GrantPolicy::resolve(&matched) {
-            Ok(Some(decision)) if decision.chosen.preset == GrantPreset::Owner => {
-                Some(decision.chosen.expiry_limit())
-            }
-            _ => None,
-        })
+        email_owner_expiry(
+            &self.conn,
+            &config,
+            &self.viewer_policy,
+            &self.grant_policy,
+            principal,
+            at,
+        )
     }
 
     pub(super) fn admin_record(&self, principal: &str, at: i64) -> Result<Option<Record>> {
@@ -710,6 +683,40 @@ impl State {
         }
         Ok(None)
     }
+}
+
+fn email_owner_expiry(
+    conn: &Connection,
+    config: &AuthorityConfig,
+    viewer: &ViewerPolicy,
+    policy: &GrantPolicy,
+    principal: &str,
+    at: i64,
+) -> Result<Option<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT email FROM owners WHERE principal=?1 AND entitled=1
+             UNION SELECT a.email FROM owner_email_aliases a JOIN owners o USING(principal)
+             WHERE o.principal=?1 AND o.entitled=1",
+    )?;
+    let emails: HashSet<String> = stmt
+        .query_map([principal], |row| row.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    let legacy = legacy_entries(config, viewer);
+    let matched = policy
+        .entries
+        .iter()
+        .chain(&legacy)
+        .filter(|entry| {
+            entry.is_active(at)
+                && matches!(&entry.selector, GrantSelector::Email(value) if emails.contains(value))
+        })
+        .collect::<Vec<_>>();
+    Ok(match GrantPolicy::resolve(&matched) {
+        Ok(Some(decision)) if decision.chosen.preset == GrantPreset::Owner => {
+            Some(decision.chosen.expiry_limit())
+        }
+        _ => None,
+    })
 }
 
 pub(super) fn persist_general_policy(
@@ -793,7 +800,9 @@ pub(super) fn persist_general_policy(
                 && matches!(entry.record.class, Class::Machine | Class::Delegated)
                 && entry.record.parent_record.is_none()
         }) {
-            if !legacy_admin(tx, owner_for(&entry.record))? {
+            if email_owner_expiry(tx, config, viewer, policy, owner_for(&entry.record), at)?
+                .is_none_or(|deadline| deadline < entry.record.absolute_expires_at)
+            {
                 revoke.push(entry);
             }
         }
@@ -1387,3 +1396,55 @@ mod lifetime_gate_probes {
 
 #[cfg(test)]
 mod native_tests;
+
+#[cfg(test)]
+mod email_owner_machine_tests {
+    use super::tests::{fixture, login, policy};
+    use super::*;
+    use serde_json::json;
+
+    fn check_email_owner_machine(check: impl Fn(&Authority, &Issued, &Issued, i64)) {
+        let mixed = policy(json!([{
+            "name": "operators", "match": {"group": "ops"}, "preset": "operator",
+            "scope": [{"kind": "fleet"}], "expires_at": "never"
+        }]));
+        for grants in [GrantPolicy::default(), mixed] {
+            let (directory, config) = fixture(grants);
+            let authority = Authority::open(directory.path(), config).unwrap();
+            let owner = login(&authority, Some("owner@example.test"), "owner", &[]).unwrap();
+            let requested_expiry = owner.record.absolute_expires_at + 86_400;
+            let machine = authority
+                .mint_machine(
+                    &owner.record.principal,
+                    "machine",
+                    vec![Scope::Fleet],
+                    Some(requested_expiry),
+                    10,
+                )
+                .unwrap();
+            check(&authority, &owner, &machine, requested_expiry);
+        }
+    }
+
+    #[test]
+    fn gp6_email_owner_machine_keeps_its_requested_expiry_in_mixed_policy() {
+        check_email_owner_machine(|_, _, machine, requested_expiry| {
+            assert_eq!(
+                machine.record.absolute_expires_at, requested_expiry,
+                "email owner machine expiry must follow its grant"
+            );
+        });
+    }
+
+    #[test]
+    fn gp7_email_owner_machine_survives_revocation_of_browser_session() {
+        check_email_owner_machine(|authority, owner, machine, _| {
+            assert!(authority.admit(&machine.handle, Carrier::Bearer).is_ok());
+            authority.revoke(&owner.record.record_id).unwrap();
+            assert!(
+                authority.admit(&machine.handle, Carrier::Bearer).is_ok(),
+                "email owner machine must survive browser revocation"
+            );
+        });
+    }
+}

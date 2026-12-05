@@ -577,8 +577,11 @@ existing browser session can last up to `session_absolute_secs` (30 days by
 default), and a native session ends by the parent's absolute deadline. Configure the
 session lifetime to suit how quickly group removal needs to take effect.
 Machine credentials minted under a general owner grant keep the requested
-read scope. Their expiry is bounded by the minting grant. Admission checks
-that the minting principal still has owner authority.
+read scope. An email-selected owner's machine expiry follows the grant's
+deadline and the requested credential lifetime. A group-selected owner's
+machine credential also ends by the minting session's absolute deadline,
+which bounds the age of the verified membership. Admission checks that
+the minting principal still has owner authority.
 
 #### Collector downgrade
 
