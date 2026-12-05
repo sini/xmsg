@@ -106,7 +106,7 @@
   {
     "id": "pending-operation-digest",
     "file": "extensions/executor/src/journal.rs",
-    "needle": "            || p.3 != args.operation_digest\n",
+    "needle": "        || p.3 != args.operation_digest\n",
     "replacement": "",
     "test": "human_pending_digest_is_bound_to_exact_operation",
     "assertion": "wrong operation consumed pending action"
@@ -114,7 +114,7 @@
   {
     "id": "pending-policy-revision",
     "file": "extensions/executor/src/journal.rs",
-    "needle": "            || p.4 != configuration.revision.to_string()\n",
+    "needle": "        || p.4 != configuration.revision.to_string()\n",
     "replacement": "",
     "test": "human_pending_policy_revision_is_current",
     "assertion": "stale policy consumed pending action"

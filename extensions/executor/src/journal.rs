@@ -164,6 +164,7 @@ impl Journal {
             runtime_policy: None,
         })
     }
+    #[cfg(test)]
     pub(crate) fn admit(
         &mut self,
         principal: &str,
@@ -171,28 +172,7 @@ impl Journal {
         request: &ControlRequest,
         now: i64,
     ) -> Result<ControlReply, ErrorCode> {
-        self.admit_clock(principal, input, request, &|| Ok(now), None)
-    }
-    pub(crate) fn admit_bound(
-        &mut self,
-        principal: &str,
-        input: &str,
-        request: &ControlRequest,
-        clock: &dyn Fn() -> i64,
-        deadline: std::time::Instant,
-    ) -> Result<ControlReply, ErrorCode> {
-        self.admit_clock(
-            principal,
-            input,
-            request,
-            &|| {
-                if std::time::Instant::now() >= deadline {
-                    return Err(ErrorCode::DeadlineExpired);
-                }
-                Ok(clock())
-            },
-            None,
-        )
+        self.admit_clock(principal, input, request, &|| Ok(now), None, None)
     }
     pub(crate) fn admit_attested(
         &mut self,
@@ -201,15 +181,17 @@ impl Journal {
         request: &ControlRequest,
         now: i64,
     ) -> Result<ControlReply, ErrorCode> {
-        if self.runtime_policy.is_none() {
-            return self.admit(principal.id(), input, request, now);
-        }
+        let caller = self
+            .runtime_policy
+            .is_some()
+            .then(|| self.caller_context(principal));
         self.admit_clock(
             principal.id(),
             input,
             request,
             &|| Ok(now),
-            Some(self.caller_context(principal)),
+            caller,
+            Some(principal),
         )
     }
     pub(crate) fn admit_attested_bound(
@@ -220,9 +202,10 @@ impl Journal {
         clock: &dyn Fn() -> i64,
         deadline: std::time::Instant,
     ) -> Result<ControlReply, ErrorCode> {
-        if self.runtime_policy.is_none() {
-            return self.admit_bound(principal.id(), input, request, clock, deadline);
-        }
+        let caller = self
+            .runtime_policy
+            .is_some()
+            .then(|| self.caller_context(principal));
         self.admit_clock(
             principal.id(),
             input,
@@ -234,7 +217,8 @@ impl Journal {
                     Ok(clock())
                 }
             },
-            Some(self.caller_context(principal)),
+            caller,
+            Some(principal),
         )
     }
     fn caller_context(
@@ -260,6 +244,7 @@ impl Journal {
         request: &ControlRequest,
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
         caller: Option<Result<crate::caller_policy::TrustedCallerContext, ErrorCode>>,
+        attested_principal: Option<&crate::auth::TrustedPrincipal>,
     ) -> Result<ControlReply, ErrorCode> {
         let runtime_policy = self.runtime_policy.clone();
         let tx = self
@@ -278,8 +263,20 @@ impl Journal {
             tx.commit().map_err(storage)?;
             return Ok(reply);
         }
+        if let Some(tp) = attested_principal {
+            if let (Some(stamp), Some(epoch)) = (tp.authority_stamp(), tp.attestor_epoch()) {
+                tx.execute(
+                    "INSERT INTO verified_callers(principal,attestor_epoch,registration_digest,updated_at) VALUES(?1,?2,?3,?4) ON CONFLICT(principal) DO UPDATE SET attestor_epoch=excluded.attestor_epoch,registration_digest=excluded.registration_digest,updated_at=excluded.updated_at",
+                    params![tp.id(), epoch, stamp.registration_digest, now],
+                )
+                .map_err(storage)?;
+            }
+        }
         let configuration = config(&tx)?;
         let mut caller_admission = None;
+        let mut recorded_decision = None;
+        let has_verified_attribution = attested_principal
+            .is_some_and(|tp| tp.authority_stamp().is_some() && tp.attestor_epoch().is_some());
         let outcome = admit_new(
             &tx,
             &configuration,
@@ -287,6 +284,7 @@ impl Journal {
             request,
             now,
             runtime_policy.is_some(),
+            has_verified_attribution,
         )
         .and_then(|(target, resolved)| {
             if let Some(policy) = &runtime_policy {
@@ -331,6 +329,63 @@ impl Journal {
                         return Err(ErrorCode::DeadlineExpired);
                     }
                 }
+            }
+            if let Action::Approve(args) = &request.action {
+                let tp = attested_principal.ok_or(ErrorCode::AttestationUnavailable)?;
+                let (Some(stamp), Some(epoch)) = (tp.authority_stamp(), tp.attestor_epoch()) else {
+                    return Err(ErrorCode::AttestationUnavailable);
+                };
+                let Target::Turn {
+                    session_id,
+                    generation,
+                    turn_id,
+                } = &target
+                else {
+                    return Err(ErrorCode::PendingMismatch);
+                };
+                if same_lineage(&tx, session_id, tp.id(), tp.binding().peer.pid)? {
+                    audit(&tx, tp.id(), &request.request_id, "same_lineage", now)?;
+                    return Err(ErrorCode::GrantDenied);
+                }
+                let at = clock()?;
+                let (caller_record_id, caller_record_revision) = match &caller_admission {
+                    Some(c) => (Some(c.record_id().to_owned()), Some(c.record_revision())),
+                    None => (None, None),
+                };
+                let auth = crate::approval::AgentAuthorization {
+                    approval_id: args.approval_id.clone(),
+                    operation_digest: args.operation_digest.clone(),
+                    principal: tp.id().to_owned(),
+                    attestor_epoch: epoch.to_owned(),
+                    registration_digest: stamp.registration_digest.clone(),
+                    authorized_at: at,
+                    caller_record_id,
+                    caller_record_revision,
+                };
+                let decider = crate::approval::DecisionAuthority::Agent {
+                    door: crate::approval::DecisionDoor::Lifecycle,
+                    principal: tp.id().to_owned(),
+                    attestor_epoch: epoch.to_owned(),
+                };
+                let (decision, _, _) = record_approval_decision(
+                    &tx,
+                    &configuration,
+                    request,
+                    args,
+                    ApprovalDecisionContext {
+                        session_id,
+                        generation: *generation,
+                        turn_id,
+                        decider,
+                        authority: crate::approval::DecisionCallAuthority::Agent(&auth),
+                        actor: tp.id(),
+                        carrier: None,
+                        asserted_actor: None,
+                    },
+                    clock,
+                    runtime_policy.as_deref(),
+                )?;
+                recorded_decision = Some(decision);
             }
             Ok((target, resolved))
         });
@@ -520,7 +575,7 @@ impl Journal {
             turn_budget_refusal,
             receipt,
             dispatch,
-            decision: None,
+            decision: recorded_decision,
             pre_launch_failure,
             status,
             result,
@@ -749,6 +804,15 @@ impl Journal {
         let Action::Approve(args) = &request.action else {
             return Err(ErrorCode::HumanRequired);
         };
+        let configuration = config(&tx)?;
+        let human_allowed = configuration.approval.as_ref().is_none_or(|p| {
+            p.approvers
+                .iter()
+                .any(|s| matches!(s, crate::approval::ApproverSelector::Human {}))
+        });
+        if !human_allowed {
+            return Err(ErrorCode::HumanRequired);
+        }
         if runtime_disabled(&tx)? {
             return Err(ErrorCode::ProfileDenied);
         }
@@ -760,9 +824,6 @@ impl Journal {
         else {
             return Err(ErrorCode::PendingMismatch);
         };
-        if request.deadline.is_some_and(|d| d <= now) || args.expires_at <= now {
-            return Err(ErrorCode::DeadlineExpired);
-        }
         let configuration = config(&tx)?;
         let current = session(&tx, session_id)?;
         if current.0 != *generation {
@@ -772,95 +833,33 @@ impl Journal {
             return Err(ErrorCode::StaleTurn);
         }
         profile(&configuration, &current.2)?;
-        let native = crate::approval::prepare_confirmation(
+        let (decision, native, at) = record_approval_decision(
             &tx,
+            &configuration,
             &request,
-            confirmation.as_ref(),
-            clock,
-            runtime_policy.as_deref(),
-            crate::approval::DecisionPhase::Human,
-        )?;
-        let pending:Option<PendingRecord>=tx.query_row("SELECT session_id,generation,turn_id,operation_digest,policy_revision,expires_at,option_id,consumed FROM approvals WHERE id=?1",[&args.approval_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?))).optional().map_err(storage)?;
-        let p = pending.ok_or(ErrorCode::PendingMismatch)?;
-        if p.7 {
-            return Err(ErrorCode::AlreadyConsumed);
-        }
-        if p.0 != *session_id
-            || p.1 != sql_u64(*generation)?
-            || p.2 != *turn_id
-            || p.3 != args.operation_digest
-            || p.4 != args.policy_revision
-            || p.4 != configuration.revision.to_string()
-            || p.5 != args.expires_at
-            || p.6 != args.option_id
-        {
-            return Err(ErrorCode::PendingMismatch);
-        }
-        let at = clock()?;
-        if request.deadline.is_some_and(|deadline| deadline <= at) || args.expires_at <= at {
-            return Err(ErrorCode::DeadlineExpired);
-        }
-        if native {
-            crate::approval::prepare_confirmation(
-                &tx,
-                &request,
-                confirmation.as_ref(),
-                clock,
-                runtime_policy.as_deref(),
-                crate::approval::DecisionPhase::Human,
-            )?;
-        }
-        tx.execute(
-            "UPDATE approvals SET consumed=1 WHERE id=?1",
-            [&args.approval_id],
-        )
-        .map_err(storage)?;
-        if native {
-            let changed=tx.execute("UPDATE native_pending SET state='decision_recorded' WHERE approval_id=?1 AND state='pending'",[&args.approval_id]).map_err(storage)?;
-            if changed != 1 {
-                return Err(ErrorCode::AlreadyConsumed);
-            }
-        }
-        tx.execute(
-            "INSERT INTO decisions VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![
-                args.approval_id,
-                request.request_id,
+            args,
+            ApprovalDecisionContext {
                 session_id,
-                sql_u64(*generation)?,
+                generation: *generation,
                 turn_id,
-                serde_json::to_string(&args.decision).map_err(storage)?,
-                if native {
-                    serde_json::to_string(&crate::approval::HumanDecisionCall {
-                        request: request.clone(),
-                        confirmation: confirmation.clone().ok_or(ErrorCode::HumanRequired)?,
-                        carrier: carrier.clone(),
-                    })
-                    .map_err(storage)?
-                } else {
-                    serde_json::to_string(&request).map_err(storage)?
-                },
-                serde_json::to_string(&crate::approval::DecisionAuthority::Human {
+                decider: crate::approval::DecisionAuthority::Human {
                     door: crate::approval::DecisionDoor::Human,
                     carrier: carrier.clone(),
-                })
-                .map_err(storage)?
-            ],
-        )
-        .map_err(storage)?;
-        human_audit(
-            &tx,
-            asserted_actor,
-            &args.approval_id,
-            "native_decision_recorded",
-            at,
+                },
+                authority: crate::approval::DecisionCallAuthority::Human(confirmation.as_ref()),
+                actor: "human-channel",
+                carrier: carrier.as_ref(),
+                asserted_actor,
+            },
+            clock,
+            runtime_policy.as_deref(),
         )?;
         let reply = ControlReply {
             request_id: request.request_id.clone(),
             replayed: false,
             historical: false,
             dispatch: None,
-            decision: Some(args.clone()),
+            decision: Some(decision),
             pre_launch_failure: None,
             status: None,
             result: None,
@@ -1035,6 +1034,286 @@ impl Journal {
         })
     }
 }
+
+struct ApprovalDecisionContext<'a> {
+    session_id: &'a str,
+    generation: u64,
+    turn_id: &'a str,
+    decider: crate::approval::DecisionAuthority,
+    authority: crate::approval::DecisionCallAuthority<'a>,
+    actor: &'a str,
+    /// The Mission Control carrier that delivered a human decision, kept on the decision record.
+    carrier: Option<&'a crate::approval::HumanCarrier>,
+    /// The carrier's asserted actor, audited beside the human channel principal.
+    asserted_actor: Option<&'a str>,
+}
+
+fn record_approval_decision(
+    tx: &Transaction<'_>,
+    configuration: &OwnerConfig,
+    request: &ControlRequest,
+    args: &crate::protocol::ApproveArgs,
+    ctx: ApprovalDecisionContext<'_>,
+    clock: &dyn Fn() -> Result<i64, ErrorCode>,
+    runtime_policy: Option<&crate::runtime_policy::RuntimePolicy>,
+) -> Result<(crate::protocol::ApproveArgs, bool, i64), ErrorCode> {
+    let ApprovalDecisionContext {
+        session_id,
+        generation,
+        turn_id,
+        decider,
+        authority,
+        actor,
+        carrier,
+        asserted_actor,
+    } = ctx;
+    let now = clock()?;
+    if request.deadline.is_some_and(|d| d <= now) || args.expires_at <= now {
+        return Err(ErrorCode::DeadlineExpired);
+    }
+    let native = crate::approval::prepare_decision(
+        tx,
+        request,
+        authority,
+        clock,
+        runtime_policy,
+        crate::approval::DecisionPhase::Human,
+    )?;
+    let pending: Option<PendingRecord> = tx
+        .query_row(
+            "SELECT session_id,generation,turn_id,operation_digest,policy_revision,expires_at,option_id,consumed FROM approvals WHERE id=?1",
+            [&args.approval_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(storage)?;
+    let p = pending.ok_or(ErrorCode::PendingMismatch)?;
+    if p.7 {
+        return Err(ErrorCode::AlreadyConsumed);
+    }
+    if p.0 != *session_id
+        || p.1 != sql_u64(generation)?
+        || p.2 != *turn_id
+        || p.3 != args.operation_digest
+        || p.4 != args.policy_revision
+        || p.4 != configuration.revision.to_string()
+        || p.5 != args.expires_at
+        || p.6 != args.option_id
+    {
+        return Err(ErrorCode::PendingMismatch);
+    }
+    let at = clock()?;
+    if request.deadline.is_some_and(|deadline| deadline <= at) || args.expires_at <= at {
+        return Err(ErrorCode::DeadlineExpired);
+    }
+    if native {
+        crate::approval::prepare_decision(
+            tx,
+            request,
+            authority,
+            clock,
+            runtime_policy,
+            crate::approval::DecisionPhase::Human,
+        )?;
+    }
+    tx.execute(
+        "UPDATE approvals SET consumed=1 WHERE id=?1",
+        [&args.approval_id],
+    )
+    .map_err(storage)?;
+    if native {
+        let changed = tx
+            .execute(
+                "UPDATE native_pending SET state='decision_recorded' WHERE approval_id=?1 AND state='pending'",
+                [&args.approval_id],
+            )
+            .map_err(storage)?;
+        if changed != 1 {
+            return Err(ErrorCode::AlreadyConsumed);
+        }
+    }
+    let payload = if native {
+        match authority {
+            crate::approval::DecisionCallAuthority::Human(confirmation) => {
+                serde_json::to_string(&crate::approval::HumanDecisionCall {
+                    request: request.clone(),
+                    confirmation: confirmation.cloned().ok_or(ErrorCode::HumanRequired)?,
+                    carrier: carrier.cloned(),
+                })
+                .map_err(storage)?
+            }
+            crate::approval::DecisionCallAuthority::Agent(auth) => {
+                serde_json::to_string(&crate::approval::AgentDecisionCall {
+                    request: request.clone(),
+                    authorization: auth.clone(),
+                })
+                .map_err(storage)?
+            }
+        }
+    } else {
+        serde_json::to_string(request).map_err(storage)?
+    };
+    tx.execute(
+        "INSERT OR REPLACE INTO decisions VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![
+            args.approval_id,
+            request.request_id,
+            session_id,
+            sql_u64(generation)?,
+            turn_id,
+            serde_json::to_string(&args.decision).map_err(storage)?,
+            payload,
+            serde_json::to_string(&decider).map_err(storage)?
+        ],
+    )
+    .map_err(storage)?;
+    match authority {
+        crate::approval::DecisionCallAuthority::Human(_) => human_audit(
+            tx,
+            asserted_actor,
+            &args.approval_id,
+            "native_decision_recorded",
+            at,
+        )?,
+        crate::approval::DecisionCallAuthority::Agent(_) => {
+            audit(tx, actor, &args.approval_id, "native_decision_recorded", at)?
+        }
+    }
+    Ok((args.clone(), native, at))
+}
+
+struct ProcStat {
+    ppid: u32,
+    pgrp: i64,
+    session: i64,
+    starttime: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_stat(pid: u32) -> Result<ProcStat, ErrorCode> {
+    if pid == 0 {
+        return Err(ErrorCode::AttestationUnavailable);
+    }
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map_err(|_| ErrorCode::AttestationUnavailable)?;
+    let (_, rest) = raw
+        .rsplit_once(") ")
+        .ok_or(ErrorCode::AttestationUnavailable)?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    if fields.len() <= 19 {
+        return Err(ErrorCode::AttestationUnavailable);
+    }
+    Ok(ProcStat {
+        ppid: fields[1]
+            .parse()
+            .map_err(|_| ErrorCode::AttestationUnavailable)?,
+        pgrp: fields[2]
+            .parse()
+            .map_err(|_| ErrorCode::AttestationUnavailable)?,
+        session: fields[3]
+            .parse()
+            .map_err(|_| ErrorCode::AttestationUnavailable)?,
+        starttime: fields[19]
+            .parse()
+            .map_err(|_| ErrorCode::AttestationUnavailable)?,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_proc_stat(_pid: u32) -> Result<ProcStat, ErrorCode> {
+    Err(ErrorCode::AttestationUnavailable)
+}
+
+fn pid_in_execution_lineage(caller_pid: u32, exec_pid: u32) -> Result<bool, ErrorCode> {
+    let exec_stat = read_proc_stat(exec_pid)?;
+    let caller_stat = read_proc_stat(caller_pid)?;
+    if caller_pid == exec_pid
+        || (exec_stat.pgrp > 0 && caller_stat.pgrp == exec_stat.pgrp)
+        || (exec_stat.session > 0 && caller_stat.session == exec_stat.session)
+    {
+        return Ok(true);
+    }
+    let mut cur = caller_stat.ppid;
+    for _ in 0..256 {
+        if cur <= 1 {
+            break;
+        }
+        if cur == exec_pid {
+            let cur_stat = read_proc_stat(cur)?;
+            if cur_stat.starttime == exec_stat.starttime {
+                return Ok(true);
+            }
+            break;
+        }
+        let Ok(cur_stat) = read_proc_stat(cur) else {
+            break;
+        };
+        if cur_stat.ppid == cur {
+            break;
+        }
+        cur = cur_stat.ppid;
+    }
+    Ok(false)
+}
+
+fn same_lineage(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    principal: &str,
+    caller_pid: Option<u32>,
+) -> Result<bool, ErrorCode> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (tx, session_id, principal, caller_pid);
+        return Err(ErrorCode::AttestationUnavailable);
+    }
+    let mut stmt = tx
+        .prepare("SELECT address FROM bus_addresses WHERE session_id=?1")
+        .map_err(storage)?;
+    let addresses: Vec<String> = stmt
+        .query_map([session_id], |r| r.get(0))
+        .map_err(storage)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(storage)?;
+    if addresses.is_empty() {
+        return Err(ErrorCode::AttestationUnavailable);
+    }
+    if addresses
+        .iter()
+        .any(|addr| principal == addr || principal.starts_with(&format!("{addr}/")))
+    {
+        return Ok(true);
+    }
+    let mut exec_stmt = tx
+        .prepare("SELECT diagnostic_pid FROM executions WHERE session_id=?1 AND diagnostic_pid IS NOT NULL")
+        .map_err(storage)?;
+    let exec_pids: Vec<i64> = exec_stmt
+        .query_map([session_id], |r| r.get(0))
+        .map_err(storage)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(storage)?;
+    if !exec_pids.is_empty() {
+        let pid = caller_pid.ok_or(ErrorCode::AttestationUnavailable)?;
+        for raw_pid in exec_pids {
+            let exec_pid = u32::try_from(raw_pid).map_err(|_| ErrorCode::AttestationUnavailable)?;
+            if pid_in_execution_lineage(pid, exec_pid)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
 pub(crate) fn runtime_disabled(db: &Connection) -> Result<bool, ErrorCode> {
     db.query_row(
         "SELECT disabled FROM runtime_control WHERE singleton=1",
@@ -1066,6 +1345,16 @@ pub(crate) fn has_current_grant(
     verb: crate::protocol::Verb,
     target: &Target,
 ) -> Result<bool, ErrorCode> {
+    if verb == crate::protocol::Verb::Approve {
+        return Ok(configuration.approval.as_ref().is_some_and(|p| {
+            p.approvers.iter().any(|s| {
+                matches!(
+                    s,
+                    crate::approval::ApproverSelector::Agent { principal: ap } if ap == principal
+                )
+            })
+        }));
+    }
     if configuration
         .grants
         .iter()
@@ -1343,6 +1632,7 @@ pub(crate) fn admit_new(
     request: &ControlRequest,
     now: i64,
     runtime_capabilities: bool,
+    has_verified_attribution: bool,
 ) -> Result<(Target, String), ErrorCode> {
     if request.deadline.is_some_and(|d| d <= now) {
         return Err(ErrorCode::DeadlineExpired);
@@ -1477,7 +1767,20 @@ pub(crate) fn admit_new(
             }
         }
         if matches!(request.action, Action::Approve(_)) {
-            return Err(ErrorCode::HumanRequired);
+            let agent_door_open = config.approval.as_ref().is_some_and(|p| {
+                p.approvers
+                    .iter()
+                    .any(|s| matches!(s, crate::approval::ApproverSelector::Agent { .. }))
+            });
+            if !agent_door_open {
+                return Err(ErrorCode::HumanRequired);
+            }
+            if !has_verified_attribution {
+                return Err(ErrorCode::AttestationUnavailable);
+            }
+            if !matches!(target, Target::Turn { .. }) {
+                return Err(ErrorCode::PendingMismatch);
+            }
         }
         (
             crate::control::resolved_target(target, current.0),

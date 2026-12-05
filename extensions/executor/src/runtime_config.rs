@@ -238,7 +238,7 @@ impl RuntimeConfig {
         if let Some(bus) = &self.bus {
             bus.validate().map_err(invalid)?;
         }
-        self.control.validate()?;
+        self.control.validate_with_bridge(!self.owner_trust)?;
         if self.version != 1 {
             return Err(ErrorCode::InvalidConfiguration);
         }
@@ -571,6 +571,36 @@ mod tests {
             check(&json!({"approvers":[{"kind":"human"}],"notify":["orchestrator@node"]})),
             Ok(())
         );
+        assert_eq!(
+            check(
+                &json!({"approvers":[{"kind":"human"},{"kind":"agent","principal":"team_a@node"}]})
+            ),
+            Ok(())
+        );
+        let mut owner_trust_cfg = serde_json::to_value(minimal(root.path())).unwrap();
+        owner_trust_cfg["owner_trust"] = json!(true);
+        owner_trust_cfg["control"]["approval"] =
+            json!({"approvers":[{"kind":"human"},{"kind":"agent","principal":"team_a@node"}]});
+        std::fs::write(&file, serde_json::to_vec(&owner_trust_cfg).unwrap()).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            RuntimeConfig::read(&file).map(drop),
+            Err(ErrorCode::InvalidConfiguration)
+        );
+        assert_eq!(
+            ApprovalPolicy {
+                approvers: vec![
+                    crate::approval::ApproverSelector::Human {},
+                    crate::approval::ApproverSelector::Agent {
+                        principal: "team_a@node".into()
+                    }
+                ],
+                notify: vec![],
+            }
+            .refusal_with_bridge(false),
+            Some("agent_approver_unavailable")
+        );
+
         let refused = [
             (json!({"approvers":[]}), Some("empty_approvers")),
             (
@@ -584,10 +614,6 @@ mod tests {
             (
                 json!({"approvers":[{"kind":"human"},{"kind":"agent","principal":"owner"}]}),
                 Some("owner_is_never_an_agent_approver"),
-            ),
-            (
-                json!({"approvers":[{"kind":"human"},{"kind":"agent","principal":"team_a@node"}]}),
-                Some("agent_approver_unavailable"),
             ),
             (
                 json!({"approvers":[{"kind":"user","user":"vic","node":"cortex"}]}),
@@ -610,7 +636,11 @@ mod tests {
                 "{approval}"
             );
             let parsed = serde_json::from_value::<ApprovalPolicy>(approval.clone()).ok();
-            assert_eq!(parsed.and_then(|p| p.refusal()), reason, "{approval}");
+            assert_eq!(
+                parsed.and_then(|p| p.refusal_with_bridge(false)),
+                reason,
+                "{approval}"
+            );
         }
     }
 }
