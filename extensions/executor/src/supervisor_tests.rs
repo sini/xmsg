@@ -1810,6 +1810,31 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
                 )
                 .unwrap();
             assert_eq!(inventories, 1, "identical command inventories were stored");
+            drop(journal);
+            // The cause is durable: a fresh open of the journal file, as a restarted serve would
+            // read it, still has the audit row and the Status cause.
+            let fresh =
+                crate::journal::Journal::open_existing(&configuration.paths.journal).unwrap();
+            let reread: i64 = fresh
+                .db
+                .query_row("SELECT COUNT(*) FROM audit WHERE event=?1", [reason], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let restatus = crate::execution::journal_reports(
+                &fresh.db,
+                &Target::Session {
+                    session_id: started.identity.session_id.clone(),
+                },
+                now,
+            )
+            .unwrap()
+            .0;
+            assert_eq!(
+                (reread, restatus.exit_cause),
+                (1, Some(crate::protocol::RuntimeExitCause::ResourceLimit)),
+                "the resource_limit cause did not survive a fresh journal open"
+            );
         }
         return;
     }
