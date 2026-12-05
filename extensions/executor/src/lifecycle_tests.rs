@@ -4894,6 +4894,7 @@ fn lc2_list_filters_by_status_and_dispatch_grants_and_uid() {
 #[test]
 fn lc10_list_reply_matches_vector_and_rejects_extra_field() {
     let f = fixture_with_turn_budget_in(false, i64::MAX, Some(4), None);
+    stabilize_wire_template(&f);
     let reply = f
         .service
         .lifecycle(
@@ -4915,4 +4916,242 @@ fn lc10_list_reply_matches_vector_and_rejects_extra_field() {
     let extra =
         include_str!("../../../tests/vectors/executor-lifecycle/v1/list_reply_extra_field.json");
     assert!(serde_json::from_str::<crate::control::ControlReply>(extra).is_err());
+}
+
+fn stabilize_wire_template(f: &Fixture) {
+    let mut configuration = f.configuration.control.clone();
+    configuration.defaults[0]
+        .resolved
+        .qualification
+        .effective_config_digest = "a".repeat(64);
+    configuration.grants.push(Grant {
+        principal: "worker".into(),
+        verb: Verb::Stop,
+        target: GrantTarget::Session {
+            session_id: "session-1".into(),
+            generation: 1,
+        },
+    });
+    let mut journal = f.service.journal.lock().unwrap();
+    journal.runtime_policy = None;
+    journal
+        .db
+        .execute(
+            "UPDATE configuration SET body=?1",
+            [serde_json::to_string(&configuration).unwrap()],
+        )
+        .unwrap();
+}
+
+#[test]
+fn lc5_template_identity_fences_admission_and_launch() {
+    let f = fixture();
+    let original = &f.configuration.control;
+    let reply = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: crate::protocol::CONTROL_VERSION,
+                request_id: "identity-list".into(),
+                target: None,
+                action: Action::List(crate::protocol::ListArgs { max_sessions: 64 }),
+                deadline: None,
+            },
+            105,
+        )
+        .unwrap();
+    let summary = reply.list.unwrap().templates.remove(0);
+    assert_eq!(summary.profile_id, "safe");
+    assert_eq!(summary.policy_revision, "1");
+    let request = |id: &str| {
+        let mut req = ControlRequest::dispatch(id.into(), "frozen dispatch".into());
+        req.target = Some(Target::Team {
+            team_id: "team".into(),
+        });
+        let Action::Dispatch(args) = &mut req.action else {
+            unreachable!()
+        };
+        args.requested.template_identity = Some(summary.template_identity.clone());
+        req
+    };
+    let install = |cfg: &OwnerConfig| {
+        let j = f.service.journal.lock().unwrap();
+        j.db.execute(
+            "UPDATE configuration SET body=?1",
+            [serde_json::to_string(cfg).unwrap()],
+        )
+        .unwrap();
+    };
+    let mutations: [(&str, fn(&mut OwnerConfig)); 6] = [
+        ("revision", |cfg| cfg.revision += 1),
+        ("repo", |cfg| {
+            cfg.defaults[0].resolved.workspace.repo_identity = "other".into()
+        }),
+        ("base", |cfg| {
+            cfg.defaults[0].resolved.workspace.base_revision = "c".repeat(40)
+        }),
+        ("harness", |cfg| {
+            cfg.profiles[0].harness = Harness::Codex;
+            cfg.defaults[0].resolved.harness = Harness::Codex;
+        }),
+        ("model", |cfg| {
+            cfg.defaults[0].resolved.model.name = "other".into()
+        }),
+        ("profile", |cfg| cfg.profiles[0].revision = "2".into()),
+    ];
+    for (field, mutate) in mutations {
+        let mut changed = original.clone();
+        mutate(&mut changed);
+        install(&changed);
+        let reply = f.service.lifecycle(peer(), request(field), 105).unwrap();
+        assert!(
+            matches!(
+                reply.receipt.authorization,
+                crate::protocol::Authorization::Denied { ref code } if code == "stale_generation"
+            ),
+            "{field}: {:?}",
+            reply.receipt
+        );
+        assert_eq!(
+            reply.receipt.admission,
+            crate::protocol::Admission::NotAdmitted
+        );
+    }
+    install(original);
+    let eligible = request("identity-matches");
+    let reply = f.service.lifecycle(peer(), eligible.clone(), 105).unwrap();
+    let dispatch = reply.dispatch.unwrap();
+    let admission_id: i64 = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT id FROM admissions WHERE session_id=?1",
+            [dispatch.session_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut changed = original.clone();
+    changed.defaults[0].resolved.workspace.base_revision = "d".repeat(40);
+    install(&changed);
+    let replay = f.service.lifecycle(peer(), eligible, 106).unwrap();
+    assert!(replay.replayed);
+    let mut journal = f.service.journal.lock().unwrap();
+    assert!(matches!(
+        journal.reserve_launch(admission_id, 106),
+        Err(ErrorCode::StaleGeneration)
+    ));
+    let rows: i64 = journal
+        .db
+        .query_row("SELECT count(*) FROM admissions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        rows, 2,
+        "only the initial launch and one matching dispatch were admitted"
+    );
+}
+
+#[test]
+fn lc10_command_replies_match_real_wire_vectors() {
+    let f = fixture();
+    stabilize_wire_template(&f);
+    let stale = ControlRequest {
+        version: crate::protocol::CONTROL_VERSION,
+        request_id: "vec-stale-stop".into(),
+        target: Some(Target::Execution {
+            session_id: "session-1".into(),
+            generation: 2,
+        }),
+        action: Action::Stop(Default::default()),
+        deadline: None,
+    };
+    let dispatch = |id: &str| {
+        let mut request = ControlRequest::dispatch(id.into(), "frozen brief".into());
+        request.target = Some(Target::Team {
+            team_id: "team".into(),
+        });
+        request
+    };
+    let admitted = f
+        .service
+        .lifecycle(peer(), dispatch("vec-dispatch-ok"), 105)
+        .unwrap();
+    assert!(matches!(
+        admitted.receipt.admission,
+        crate::protocol::Admission::Durable { .. }
+    ));
+    let actual =
+        serde_json::to_string(&crate::unix::WireReply::Ok { result: admitted }).unwrap() + "\n";
+    assert_eq!(
+        actual,
+        include_str!("../../../tests/vectors/executor-lifecycle/v1/dispatch_admitted_reply.json")
+    );
+    let stop = ControlRequest {
+        request_id: "vec-stop-ok".into(),
+        target: Some(Target::Execution {
+            session_id: "session-1".into(),
+            generation: 1,
+        }),
+        ..stale.clone()
+    };
+    let admitted = f.service.lifecycle(peer(), stop, 105).unwrap();
+    assert!(matches!(
+        admitted.receipt.admission,
+        crate::protocol::Admission::Durable { .. }
+    ));
+    let actual =
+        serde_json::to_string(&crate::unix::WireReply::Ok { result: admitted }).unwrap() + "\n";
+    assert_eq!(
+        actual,
+        include_str!("../../../tests/vectors/executor-lifecycle/v1/stop_admitted_reply.json")
+    );
+    let mut mismatch = dispatch("vec-harness-mismatch");
+    let Action::Dispatch(args) = &mut mismatch.action else {
+        unreachable!()
+    };
+    args.requested.harness = Some(Harness::Codex);
+    let cases = [
+        (stale, "stale_generation", include_str!("../../../tests/vectors/executor-lifecycle/v1/stop_stale_generation_reply.json")),
+        (mismatch, "invalid_configuration", include_str!("../../../tests/vectors/executor-lifecycle/v1/dispatch_invalid_configuration_reply.json")),
+        (dispatch("vec-grant-denied"), "grant_denied", include_str!("../../../tests/vectors/executor-lifecycle/v1/dispatch_grant_denied_reply.json")),
+    ];
+    for (request, code, expected) in cases {
+        if code == "grant_denied" {
+            let mut configuration = f.configuration.control.clone();
+            configuration.grants.clear();
+            let journal = f.service.journal.lock().unwrap();
+            journal
+                .db
+                .execute("UPDATE sessions SET state='ended'", [])
+                .unwrap();
+            journal
+                .db
+                .execute(
+                    "UPDATE configuration SET body=?1",
+                    [serde_json::to_string(&configuration).unwrap()],
+                )
+                .unwrap();
+        }
+        let result = f.service.lifecycle(peer(), request, 105).unwrap();
+        assert!(matches!(result.receipt.authorization,
+            crate::protocol::Authorization::Denied { code: ref actual } if actual == code
+        ));
+        assert_eq!(
+            result.receipt.admission,
+            crate::protocol::Admission::NotAdmitted
+        );
+        let actual = serde_json::to_string(&crate::unix::WireReply::Ok { result }).unwrap() + "\n";
+        assert_eq!(actual, expected, "{code}");
+    }
+    let extra = String::from(include_str!(
+        "../../../tests/vectors/executor-lifecycle/v1/dispatch_grant_denied_reply.json"
+    ))
+    .replacen('{', "{\"extra\":true,", 1);
+    assert!(
+        serde_json::from_str::<crate::unix::WireReply<crate::control::ControlReply>>(&extra)
+            .is_err()
+    );
 }

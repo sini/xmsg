@@ -185,8 +185,8 @@ session cookie.
 
 <Status id="mission-control.web" />
 
-The Mission Control web view is an inspect-only client of `xmsg.mission-control.v1`
-(`capabilities: ["observe", "activity"]`). It renders a node-grouped roster and
+The Mission Control web view uses `xmsg.mission-control.v1` and negotiates
+observation, activity and any configured executor capabilities. It renders a node-grouped roster and
 node-detail panel over the WebSocket `fleet`, `attention`, and `node` scopes,
 keeps `Live`/`Delayed`/`Reconnecting`/`Stale`/`Unknown` connection states separate
 from per-node freshness, and deletes masked or removed rows immediately rather
@@ -252,3 +252,10 @@ local executor's read-only `list` verb and publishes an `executor` scope
 (`delivery: delayed`). Stale last-good rows stay visible only while the
 executor socket is `unreachable` and read authority remains valid; explicit
 refusals (`refused`) or policy/scope shrinks clear cached rows.
+
+<Status id="mission-control.executor-commands" />
+
+Owners can also opt in to local executor commands. The launch form shows
+the approved team template, base and full brief before confirmation. Stop
+targets a specific execution generation, including a session whose current
+state is unknown. A pre-launch failure has no Stop action.

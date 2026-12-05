@@ -1045,6 +1045,7 @@ fn background_tasks(client: Arc<Client>, state: Arc<State>) -> tokio::task::Join
     if let (Some(issuer), Some(hub)) = (&state.issuer, &state.read_hub) {
         if let Some(exec) = issuer.config().executor.as_ref().filter(|e| e.observe) {
             let hub = hub.clone();
+            let issuer = issuer.clone();
             let node = exec.node.clone();
             let socket = exec.lifecycle_socket.clone();
             let poll_ms = exec.poll_ms;
@@ -1055,13 +1056,14 @@ fn background_tasks(client: Arc<Client>, state: Arc<State>) -> tokio::task::Join
                 loop {
                     let now_secs = store.epoch_now();
                     let now_ms = now_secs.saturating_mul(1000);
-                    let (next_poller, view) = tokio::task::spawn_blocking(move || {
+                    let (next_poller, mut view) = tokio::task::spawn_blocking(move || {
                         let view = poller.poll_once(now_ms);
                         (poller, view)
                     })
                     .await
                     .expect("executor poller task");
                     poller = next_poller;
+                    issuer.observe_executor(&mut view);
                     let _ = hub.accept_executor(view, now_secs);
                     tokio::time::sleep(Duration::from_millis(poll_ms)).await;
                 }

@@ -19,7 +19,7 @@ use std::{
 };
 
 #[derive(Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum WireReply<T> {
     Ok { result: T },
     Error { code: ErrorCode },

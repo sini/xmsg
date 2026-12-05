@@ -600,28 +600,26 @@ slots, making attribution unavailable; ordinary messaging remains independent.
 Expiry is checked again after the executor acquires its admission lock and at
 the effect boundary.
 
-## Planned Mission Control boundary
+## Mission Control boundary
 
-The collector withholds production command capability until it has a
-trusted source of command authority. Same-host Mission Control
-observation <Status id="mission-control.executor-observe" /> uses the read-only `list` lifecycle verb (`target: null`,
-`max_sessions` in `1..=256`), which writes no `requests`, `admissions`, or
-`audit` rows and omits briefs and resume data. `list` filters sessions using
-the same per-session predicate as `status` (enabled profile plus a current
-session grant or template delegation; a team `status` grant alone does not list
-a session) and filters templates by `dispatch` grant. Under `owner_trust`,
-a same-UID collector is attested as `owner`; under a caller bridge, the bridge
-attests the caller; with neither `owner_trust` nor a bridge, the lifecycle
-socket answers `malformed_frame`. Attribution prefixes such as `mc-` are
-record-keeping only and never grant authority. A test-only authority fixture runs
-the real local refusal decision on an otherwise entitled request. Commit
-settles as `refused{unattested}` before submission, with zero executor I/O.
-A separate test-only executor double covers admission, typed pre-admission
-refusals, and ambiguous delivery. Those fixtures confer no executor
-authority.
+<Status id="mission-control.executor-commands" />
 
-Any future remote routing requires explicit peer control authority and an
-exact grant for the verified actor and pinned target. The executor retains
-its independent effect-time authorization check. The
-[planned command reference](/reference/http-and-sockets/#planned-mission-control-command-protocol)
-describes receipt recovery and saturation.
+Same-host Mission Control observation uses the read-only `list` lifecycle verb
+(`target: null`, `max_sessions` in `1..=256`). It writes no request, admission,
+or audit rows and omits briefs and resume data. Session visibility follows
+the per-session `status` predicate, and templates are filtered by the
+`dispatch` grant.
+
+An owner can configure the collector to submit typed `dispatch` and `stop`
+requests through the local lifecycle socket. Under `owner_trust` the executor
+attests the same-UID collector as `owner`; a caller bridge can attest it under
+the corresponding policy. The collector withholds the command capability
+until it verifies an allowed observation. The executor independently checks
+each request and rechecks effect-time authority.
+
+When Mission Control dispatches, its requested `template_identity` pins the
+displayed template, selected owner profile and policy revision. It covers the
+repository, harness, model and configured base. A mismatch is refused before
+admission. An explicitly chosen base is also part of the frozen request.
+The deterministic `mc-` request ID supports attribution and replay recovery.
+See [Mission Control command receipts](/reference/http-and-sockets/#planned-mission-control-command-protocol).

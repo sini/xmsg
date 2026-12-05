@@ -61,7 +61,10 @@
         },
         "repo_identity": "repo",
         "base_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        "profile_mode": "safe"
+        "profile_mode": "safe",
+        "profile_id": "safe",
+        "policy_revision": "1",
+        "template_identity": "532e56c1ef1b0a27bc01bc0a0858618eca27ba51bb79756a0ad8b4a0cfafc0a5"
       }
     ]
   }

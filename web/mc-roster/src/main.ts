@@ -1,5 +1,8 @@
+import { executorCommandEnabled, reviewMatches } from "./commands.ts";
+import type { CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import { CLIENT_DEFAULTS, RosterStore } from "./projection.ts";
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "./protocol.ts";
+import type { ServerMessage } from "./protocol.ts";
 import { RosterRenderer } from "./render.ts";
 
 const RECONNECT_BASE_MS = CLIENT_DEFAULTS.reconnect_base_ms;
@@ -9,8 +12,10 @@ const RECONNECT_MAX_ATTEMPTS = CLIENT_DEFAULTS.reconnect_max_attempts;
 class MissionControlClient {
   private readonly store = new RosterStore();
   private readonly renderer: RosterRenderer;
+  private readonly viewer: boolean;
   private ws: WebSocket | null = null;
   private nextId = 1;
+  private maxClientMessageBytes = 16_384;
   private backoffAttempt = 0;
   private reconnectTimer: number | null = null;
   private syncResetTimer: number | null = null;
@@ -18,8 +23,11 @@ class MissionControlClient {
   private openedThisAttempt = false;
   private readmit4401Active = false;
   private readmit4403Active = false;
+  private command: CommandState | null = null;
+  private launchDraft: LaunchDraft = { team: "", base: "", brief: "" };
 
   constructor(liveRoot: HTMLElement, ssrRoot: HTMLElement | null) {
+    this.viewer = liveRoot.dataset.viewer === "true";
     this.renderer = new RosterRenderer(liveRoot, ssrRoot);
   }
 
@@ -35,6 +43,15 @@ class MissionControlClient {
     this.renderer.render(this.store, Date.now(), {
       onSelectNode: (nodeName) => this.selectNode(nodeName),
       onReconnect: () => this.manualReconnect(),
+      command: this.command,
+      launchDraft: this.launchDraft,
+      onDraft: (draft) => { this.launchDraft = draft; },
+      onPrepare: (request) => this.prepareCommand(request),
+      onCommit: () => this.commitCommand(),
+      onDismissCommand: () => {
+        this.command = null;
+        this.renderNow();
+      },
     });
   }
 
@@ -50,6 +67,12 @@ class MissionControlClient {
   }
 
   private selectNode(nodeName: string | null): void {
+    if (nodeName !== this.store.selectedNode) {
+      this.launchDraft = { team: "", base: "", brief: "" };
+      if (this.command?.stage === "review" || this.command?.stage === "preparing") {
+        this.command = null;
+      }
+    }
     if (this.store.selectedDetailSub) {
       const oldSub = this.store.selectedDetailSub;
       this.store.retireSub(oldSub);
@@ -93,6 +116,63 @@ class MissionControlClient {
     }
   }
 
+  private prepareCommand(request: ExecutorCommand): void {
+    if (this.viewer || this.command || !executorCommandEnabled(this.store, request.target.node, request.verb)) return;
+    const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
+      n.toString(16).padStart(2, "0"),
+    ).join("");
+    const correlation = this.nextId++;
+    const frame = {
+      v: 1, type: "prepare", id: correlation, request_id: requestId,
+      requested_at: Math.floor(this.store.nowServerMs(Date.now())), ...request,
+    };
+    if (utf8ByteLength(JSON.stringify(frame)) > this.maxClientMessageBytes) {
+      this.command = { stage: "status", request, requestId, message: "The command exceeds the server's message limit." };
+    } else {
+      this.command = { stage: "preparing", request, requestId, correlation };
+      this.sendJson(frame);
+    }
+    this.renderNow();
+  }
+
+  private commitCommand(): void {
+    const pending = this.command;
+    if (this.viewer || !pending || pending.stage !== "review") return;
+    if (!executorCommandEnabled(this.store, pending.request.target.node, pending.request.verb)) return;
+    if (this.store.nowServerMs(Date.now()) >= pending.prepared.expires_at) return;
+    const correlation = this.nextId++;
+    this.command = { stage: "committing", correlation, request: pending.request, requestId: pending.requestId };
+    this.sendJson({
+      v: 1, type: "commit", id: correlation, request_id: pending.requestId,
+      intent: pending.prepared.intent, digest: pending.prepared.digest,
+    });
+    this.renderNow();
+  }
+
+  private receiveCommand(msg: ServerMessage): boolean {
+    const pending = this.command;
+    if (!pending || !this.store.capabilities.includes("commands")) return false;
+    if (msg.type === "prepared" && pending.stage === "preparing" &&
+        msg.re === pending.correlation && msg.request_id === pending.requestId) {
+      this.command = reviewMatches(pending.request, msg)
+        ? { ...pending, stage: "review", prepared: msg }
+        : { ...pending, stage: "status", message: "The prepared command did not match your request." };
+      return true;
+    }
+    if (msg.type === "receipt" && msg.request_id === pending.requestId &&
+        ((pending.stage === "committing" && msg.re === pending.correlation) ||
+         (pending.stage === "receipt" && msg.re === undefined && msg.receipt_id === pending.receipt.receipt_id))) {
+      this.command = { request: pending.request, requestId: pending.requestId, stage: "receipt", receipt: msg };
+      return true;
+    }
+    if (msg.type === "error" && (pending.stage === "preparing" || pending.stage === "committing") &&
+        msg.re === pending.correlation) {
+      this.command = { ...pending, stage: "status", message: `Command request error: ${msg.code}` };
+      return true;
+    }
+    return false;
+  }
+
   private connect(): void {
     if (this.store.stoppedAuth || this.store.stoppedIncompatible) return;
     if (this.reconnectTimer !== null) {
@@ -110,6 +190,7 @@ class MissionControlClient {
     ws.addEventListener("open", () => {
       if (this.ws !== ws) return;
       this.openedThisAttempt = true;
+      this.store.capabilities = [];
       this.store.wsOpen = true;
       this.store.reconnecting = false;
       this.store.reconnectExhausted = false;
@@ -120,7 +201,7 @@ class MissionControlClient {
         type: "hello",
         id: this.nextId++,
         protocol: 1,
-        capabilities: ["observe", "activity", "executor"],
+        capabilities: this.viewer ? ["observe", "activity"] : ["observe", "activity", "executor", "commands"],
         require: ["observe"],
         client: { name: "mc-web", version: "0.1.0" },
       });
@@ -162,7 +243,11 @@ class MissionControlClient {
       }
       try {
         const rawBytes = utf8ByteLength(ev.data);
-        const msg = decodeServerMessage(ev.data, this.store.maxServerMessageBytes);
+        const msg = decodeServerMessage(
+          ev.data, this.store.maxServerMessageBytes, this.store.capabilities.includes("commands"),
+        );
+        if (msg.type === "hello") this.maxClientMessageBytes = msg.limits.max_client_message_bytes;
+        const commandChanged = this.receiveCommand(msg);
         const changed = this.store.applyMessage(msg, rawBytes, Date.now());
         if (msg.type === "snapshot" && msg.final && msg.sub === "fleet") {
           this.readmit4401Active = false;
@@ -173,7 +258,7 @@ class MissionControlClient {
           this.store.selectedExecutorSub = exRec.sub;
           this.sendSubscribe(exRec.sub, { kind: "executor", node: this.store.selectedNode }, exRec.cursor);
         }
-        if (changed || msg.type === "hello") {
+        if (changed || commandChanged || msg.type === "hello") {
           this.renderNow();
         }
       } catch (err) {
@@ -187,6 +272,18 @@ class MissionControlClient {
       if (this.ws !== ws) return;
       this.ws = null;
       this.store.wsOpen = false;
+      if (this.store.selectedExecutorSub) {
+        this.store.retireSub(this.store.selectedExecutorSub);
+        this.store.selectedExecutorSub = null;
+      }
+      if (this.command?.stage === "committing") {
+        this.command = {
+          ...this.command, stage: "status",
+          message: "Connection lost before a receipt arrived. Effect unknown. Check executor status before acting again.",
+        };
+      } else if (this.command?.stage === "preparing" || this.command?.stage === "review") {
+        this.command = null;
+      }
       if (this.syncResetTimer !== null) {
         clearTimeout(this.syncResetTimer);
         this.syncResetTimer = null;
@@ -244,6 +341,8 @@ class MissionControlClient {
       return;
     }
     if (code === 4403) {
+      this.command = null;
+      this.launchDraft = { team: "", base: "", brief: "" };
       this.store.invalidateOnPolicyOrScope();
       if (this.readmit4403Active) {
         this.stopForReauth();
@@ -267,6 +366,8 @@ class MissionControlClient {
   private stopForReauth(): void {
     this.store.stoppedAuth = true;
     this.store.reconnecting = false;
+    this.command = null;
+    this.launchDraft = { team: "", base: "", brief: "" };
     this.store.clearAllForReauth();
     this.renderNow();
   }

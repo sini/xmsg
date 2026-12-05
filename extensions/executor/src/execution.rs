@@ -527,12 +527,11 @@ fn authorize(tx: &Transaction<'_>, record: &DispatchRecord, now: i64) -> Result<
     if record.request.deadline.is_some_and(|d| d <= now) {
         return Err(ErrorCode::DeadlineExpired);
     }
-    if !matches!(
-        record.request.action,
-        Action::Dispatch(_) | Action::Replace(_)
-    ) {
-        return Err(ErrorCode::GrantDenied);
-    }
+    let template_identity = match &record.request.action {
+        Action::Dispatch(args) => args.requested.template_identity.as_deref(),
+        Action::Replace(_) => None,
+        _ => return Err(ErrorCode::GrantDenied),
+    };
     let cfg = journal::config(tx)?;
     let (team, profile_id): (String, String) = tx
         .query_row(
@@ -543,6 +542,12 @@ fn authorize(tx: &Transaction<'_>, record: &DispatchRecord, now: i64) -> Result<
         .optional()
         .map_err(storage)?
         .ok_or(ErrorCode::StaleGeneration)?;
+    let current = cfg
+        .defaults
+        .iter()
+        .find(|d| d.team_id == team && d.profile_id == profile_id)
+        .ok_or(ErrorCode::ProfileDenied)?;
+    journal::require_template_identity(&cfg, current, template_identity)?;
     let profile = journal::profile(&cfg, &profile_id)?;
     if profile.project != record.resolved.environment.project
         || profile.harness != record.resolved.harness
@@ -551,11 +556,6 @@ fn authorize(tx: &Transaction<'_>, record: &DispatchRecord, now: i64) -> Result<
     {
         return Err(ErrorCode::ProfileDenied);
     }
-    let current = cfg
-        .defaults
-        .iter()
-        .find(|d| d.team_id == team && d.profile_id == profile_id)
-        .ok_or(ErrorCode::ProfileDenied)?;
     let mut permitted = current.resolved.clone();
     permitted.budget = record.resolved.budget.clone();
     permitted.required_capabilities = record.resolved.required_capabilities.clone();

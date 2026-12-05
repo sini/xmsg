@@ -5,9 +5,15 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::admission::Refusal;
-use super::authority::{Grants, Record, State};
+use super::authority::{Class, Grants, Record, State};
 use super::command_store::{self as store, Intent, Reservation, State as Phase};
-use super::command_wire::{CommandRequest, PreparedRequest, Target};
+use super::command_wire::{
+    CommandRequest, ExecutorParams, ExecutorSelector, PreparedRequest, Target,
+};
+use super::executor_wire::{
+    ExecutorAction, ExecutorAvailability, ExecutorConfig, ExecutorOutcome, ExecutorView,
+    LocalExecutorSubmitter,
+};
 use super::Issuer;
 
 pub(super) struct UnattestedSubmitter;
@@ -15,6 +21,8 @@ const _: () = assert!(std::mem::size_of::<UnattestedSubmitter>() == 0);
 
 pub(super) struct Commands {
     local: UnattestedSubmitter,
+    executor: Option<ExecutorConfig>,
+    executor_view: Mutex<Option<ExecutorView>>,
     work: Arc<Mutex<HashMap<String, usize>>>,
     rate: Mutex<HashMap<String, CommandRate>>,
     #[cfg(test)]
@@ -166,6 +174,8 @@ impl Commands {
     pub(super) fn withheld() -> Self {
         Self {
             local: UnattestedSubmitter,
+            executor: None,
+            executor_view: Mutex::default(),
             work: Arc::default(),
             rate: Mutex::default(),
             #[cfg(test)]
@@ -291,14 +301,138 @@ impl Commands {
         })
     }
 
-    pub(super) fn available(&self) -> bool {
-        #[cfg(test)]
-        {
-            self.fixture.is_some()
+    pub(super) fn configured(executor: Option<ExecutorConfig>) -> Self {
+        Self {
+            executor: executor.filter(|config| config.observe && !config.commands.is_empty()),
+            ..Self::withheld()
         }
-        #[cfg(not(test))]
+    }
+
+    pub(crate) fn observe_executor(&self, view: &mut ExecutorView) {
+        if let Some(config) = self
+            .executor
+            .as_ref()
+            .filter(|config| config.node == view.node)
         {
-            false
+            view.commands = if view.available == ExecutorAvailability::Ok {
+                config
+                    .commands
+                    .iter()
+                    .filter(|verb| {
+                        *verb != "dispatch"
+                            || view
+                                .templates
+                                .iter()
+                                .any(|template| template.command_identity_present())
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if let Ok(mut current) = self.executor_view.lock() {
+                *current = Some(view.clone());
+            }
+        }
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        #[cfg(test)]
+        if self.fixture.is_some() {
+            return true;
+        }
+        self.executor.is_some()
+    }
+
+    pub(super) fn available_to(&self, record: &Record) -> bool {
+        #[cfg(test)]
+        if self.fixture.is_some() {
+            return !matches!(record.class, Class::Machine | Class::Viewer);
+        }
+        matches!(record.grants, Grants::Owner)
+            && matches!(record.class, Class::Browser | Class::Native)
+            && self.executor_view.lock().is_ok_and(|view| {
+                view.as_ref()
+                    .is_some_and(|view| self.view_is_live(view) && !view.commands.is_empty())
+            })
+    }
+
+    fn view_is_live(&self, view: &ExecutorView) -> bool {
+        view.available == ExecutorAvailability::Ok
+            && self.executor.as_ref().is_some_and(|config| {
+                self.now().saturating_sub(view.observed_at)
+                    <= config.poll_ms.saturating_mul(2).min(i64::MAX as u64) as i64
+            })
+    }
+
+    fn bind_executor(&self, request: &mut PreparedRequest) -> Result<Value, &'static str> {
+        let executor = request.executor.as_mut().ok_or("denied")?;
+        let current = self.executor_view.lock().map_err(|_| "unattested")?;
+        let view = current
+            .as_ref()
+            .filter(|view| self.view_is_live(view))
+            .ok_or("unattested")?;
+        if view.node != executor.target.node
+            || !view.commands.iter().any(|verb| verb == request.verb.name())
+        {
+            return Err("denied");
+        }
+        let mut presentation = json!({
+            "verb":request.verb, "node":view.node, "selector":executor.target.selector, "params":[]
+        });
+        match (&executor.target.selector, &executor.params) {
+            (ExecutorSelector::Team { team_id }, ExecutorParams::Dispatch(params)) => {
+                let template = view
+                    .templates
+                    .iter()
+                    .find(|template| template.team_id == *team_id)
+                    .filter(|template| template.command_identity_present())
+                    .ok_or("denied")?;
+                if params.harness != template.harness
+                    || executor
+                        .template
+                        .as_ref()
+                        .is_some_and(|frozen| frozen != template)
+                {
+                    return Err("target_changed");
+                }
+                presentation["params"] = json!([
+                    {"name":"brief","value":params.brief},
+                    {"name":"base","value":params.base_revision.as_deref().unwrap_or(&template.base_revision)}
+                ]);
+                presentation["template"] = json!(template);
+                executor.template = Some(template.clone());
+            }
+            (
+                ExecutorSelector::Execution {
+                    session_id,
+                    generation,
+                },
+                ExecutorParams::Stop(_),
+            ) => {
+                let row = view
+                    .sessions
+                    .iter()
+                    .find(|row| row.session_id == *session_id)
+                    .ok_or("denied")?;
+                if row.generation != *generation {
+                    return Err("target_changed");
+                }
+                if row.pre_launch_failure.is_some() {
+                    return Err("denied");
+                }
+                presentation["attention"] = json!(row.attention);
+            }
+            _ => return Err("denied"),
+        }
+        Ok(presentation)
+    }
+
+    fn bind(&self, request: &PreparedRequest) -> Result<(), &'static str> {
+        if request.executor.is_some() {
+            self.bind_executor(&mut request.clone()).map(drop)
+        } else {
+            self.binding(&request.target)
         }
     }
 
@@ -385,7 +519,6 @@ impl CommandLane {
         Self { sender, overloaded }
     }
 
-    #[cfg(test)]
     pub(super) fn deliver(&self, reply: Reply) {
         if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = self.sender.try_send(reply) {
             self.overloaded.notify_one();
@@ -413,6 +546,14 @@ pub(super) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |now| now.as_millis().min(i64::MAX as u128) as i64)
+}
+
+fn executor_request_id(principal: &str, request_id: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(principal.as_bytes());
+    digest.update(b":");
+    digest.update(request_id.as_bytes());
+    format!("mc-{}", hex::encode(&digest.finalize()[..16]))
 }
 
 fn store_error(_: rusqlite::Error) -> Refusal {
@@ -459,6 +600,11 @@ fn stored(id: Option<u32>, item: &Reservation, lookup: bool, request: PreparedRe
     if let Some(code) = &item.code {
         body["code"] = json!(code);
     }
+    if let Some(executor) = &item.executor_json {
+        if let Ok(value) = serde_json::from_str::<Value>(executor) {
+            body["executor"] = value;
+        }
+    }
     if lookup {
         body["lookup"] = json!(true);
     }
@@ -481,6 +627,21 @@ impl Issuer {
     ) -> Result<Record, Refusal> {
         let record = state.command_record(record_id)?;
         let target = &request.target;
+        if request.executor.is_some() {
+            return if matches!(record.grants, Grants::Owner)
+                && matches!(record.class, Class::Browser | Class::Native)
+                && self.commands.executor.as_ref().is_some_and(|config| {
+                    target.node == config.node
+                        && config
+                            .commands
+                            .iter()
+                            .any(|verb| verb == request.verb.name())
+                }) {
+                Ok(record)
+            } else {
+                Err(Refusal::NOT_FOUND)
+            };
+        }
         let in_grant = match &record.grants {
             Grants::Owner => true,
             Grants::Delegated { grant } => {
@@ -539,7 +700,7 @@ impl Issuer {
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             rusqlite::params![self.commands.now() / 1_000, action, record.principal, record.record_id,
                 actor, owner, target.map(|r| r.target.node.as_str()), target.map(|r| r.target.endpoint.as_str()),
-                target.map(|_| "send"), id, outcome],
+                target.map(|r| r.verb.name()), id, outcome],
         ).map_err(store_error)?;
         result
     }
@@ -550,23 +711,23 @@ impl Issuer {
         carrier: &str,
         message: CommandRequest,
     ) -> Result<Reply, Refusal> {
-        if !self.commands.available() {
+        if !self.commands.enabled() {
             return Err(Refusal::UNAVAILABLE);
         }
 
         let state = self.authority.locked()?;
         let at = self.commands.now();
         match message {
-            CommandRequest::Prepare { id, request } => {
+            CommandRequest::Prepare { id, mut request } => {
                 let record = self.command_entitled(&state, &record.record_id, &request)?;
-                let digest = request.digest();
+                let client_digest = request.client_digest();
                 if let Some(row) =
                     store::reservation(&state.conn, &record.principal, &request.request_id)
                         .map_err(store_error)?
                 {
                     let incumbent = decode(&row.request_json)?;
                     self.command_entitled(&state, &record.record_id, &incumbent)?;
-                    if row.digest == digest {
+                    if incumbent.client_digest() == client_digest {
                         return Ok(stored(id, &row, true, incumbent));
                     }
                     return refused(
@@ -591,20 +752,33 @@ impl Issuer {
                         Some(request.clone()),
                     );
                 }
-                if let Err(code) = self.commands.binding(&request.target) {
-                    return if code == "target_changed" {
-                        refused(
+                let presentation = if request.executor.is_some() {
+                    self.commands.bind_executor(&mut request)
+                } else {
+                    self.commands.binding(&request.target).map(|()| {
+                        let target = &request.target;
+                        json!({
+                            "verb":"send","node":target.node,"endpoint":target.endpoint,
+                            "incarnation":target.incarnation,"state_epoch":target.state_epoch,
+                            "selector":target.selector,"params":[{"name":"text","value":request.params.text}]
+                        })
+                    })
+                };
+                let presentation = match presentation {
+                    Ok(presentation) => presentation,
+                    Err(code @ ("target_changed" | "unattested")) => {
+                        return refused(
                             &self.commands,
                             id,
                             &request.request_id,
                             code,
                             at,
                             Some(request.clone()),
-                        )
-                    } else {
-                        Err(Refusal::NOT_FOUND)
-                    };
-                }
+                        );
+                    }
+                    Err(_) => return Err(Refusal::NOT_FOUND),
+                };
+                let digest = request.digest();
                 if store::count_unused_intents(&state.conn, None).map_err(store_error)?
                     >= self.config.command_intents_max_global
                     || store::count_unused_intents(&state.conn, Some(&record.record_id))
@@ -639,16 +813,11 @@ impl Issuer {
                     },
                 )
                 .map_err(store_error)?;
-                let target = &request.target;
                 Ok(Reply::new(
                     json!({
                         "type":"prepared", "request_id":request.request_id,
                         "intent":intent,"expires_at":expires_at,"digest":digest,
-                        "presentation":{
-                            "verb":"send","node":target.node,"endpoint":target.endpoint,
-                            "incarnation":target.incarnation,"state_epoch":target.state_epoch,
-                            "selector":target.selector,"params":[{"name":"text","value":request.params.text}]
-                        }
+                        "presentation":presentation
                     }),
                     id,
                     Some(request),
@@ -773,6 +942,7 @@ impl Issuer {
             at,
             held_at: None,
             pending_hold,
+            executor_json: None,
         };
         {
             let tx = state.conn.transaction().map_err(store_error)?;
@@ -810,10 +980,11 @@ impl Issuer {
         let checked = self
             .command_entitled(&state, &record.record_id, &request)
             .map_err(|_| "denied")
-            .and_then(|_| self.commands.binding(&request.target));
+            .and_then(|_| self.commands.bind(&request));
         let (to, code) = match checked {
             Err(code) => (Phase::Refused, Some(code)),
             Ok(()) if pending_hold => (Phase::Held, None),
+            Ok(()) if request.executor.is_some() => (Phase::Submitting, None),
             #[cfg(test)]
             Ok(()) if self.commands.double.is_some() => (Phase::Submitting, None),
             Ok(()) => (Phase::Refused, Some(self.commands.local.refusal())),
@@ -824,6 +995,11 @@ impl Issuer {
         let row = store::reservation(&state.conn, &record.principal, request_id)
             .map_err(store_error)?
             .ok_or(Refusal::UNAVAILABLE)?;
+        if to == Phase::Submitting && request.executor.is_some() {
+            drop(state);
+            self.spawn_executor_submission(row.clone(), request.clone(), slot);
+            return Ok(stored(id, &row, false, request));
+        }
         #[cfg(test)]
         if to == Phase::Submitting {
             self.spawn_command_double(row.clone(), request.clone(), slot);
@@ -831,6 +1007,189 @@ impl Issuer {
         }
         drop(slot);
         Ok(stored(id, &row, false, request))
+    }
+
+    fn spawn_executor_submission(
+        self: &Arc<Self>,
+        row: Reservation,
+        request: PreparedRequest,
+        slot: WorkSlot,
+    ) {
+        let issuer = self.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            let request_id = executor_request_id(&row.principal, &row.request_id);
+            let eligible = {
+                let Ok(state) = issuer.authority.locked() else {
+                    return;
+                };
+                issuer
+                    .command_entitled(&state, &row.record_id, &request)
+                    .map_err(|_| "denied")
+                    .and_then(|_| issuer.commands.bind(&request))
+            };
+            let outcome = match eligible {
+                Err(code) => ExecutorOutcome::Refused {
+                    code,
+                    executor_code: None,
+                },
+                Ok(()) => issuer.submit_executor(&request_id, &request).await,
+            };
+            issuer.settle_executor(row, request, request_id, outcome);
+        });
+    }
+
+    async fn submit_executor(
+        &self,
+        request_id: &str,
+        request: &PreparedRequest,
+    ) -> ExecutorOutcome {
+        let denied = ExecutorOutcome::Refused {
+            code: "unattested",
+            executor_code: None,
+        };
+        let Some(config) = &self.commands.executor else {
+            return denied;
+        };
+        let Some(executor) = &request.executor else {
+            return denied;
+        };
+        let action = match (
+            &executor.target.selector,
+            &executor.params,
+            &executor.template,
+        ) {
+            (ExecutorSelector::Team { .. }, ExecutorParams::Dispatch(params), Some(template)) => {
+                ExecutorAction::Dispatch {
+                    template,
+                    brief: &params.brief,
+                    base_revision: params.base_revision.as_deref(),
+                }
+            }
+            (
+                ExecutorSelector::Execution {
+                    session_id,
+                    generation,
+                },
+                ExecutorParams::Stop(_),
+                None,
+            ) => ExecutorAction::Stop {
+                session_id,
+                generation: *generation,
+            },
+            _ => return denied,
+        };
+        LocalExecutorSubmitter::new(config.lifecycle_socket.clone())
+            .submit(request_id, action)
+            .await
+    }
+
+    fn settle_executor(
+        &self,
+        row: Reservation,
+        request: PreparedRequest,
+        request_id: String,
+        outcome: ExecutorOutcome,
+    ) {
+        let Ok(mut state) = self.authority.locked() else {
+            return;
+        };
+        let (phase, code, executor) = match outcome {
+            ExecutorOutcome::Admitted {
+                receipt,
+                session_id,
+            } => {
+                let mut body = json!({"request_id": request_id, "receipt": receipt});
+                if let Some(session_id) = session_id {
+                    body["session_id"] = json!(session_id);
+                }
+                (Phase::Admitted, None, body)
+            }
+            ExecutorOutcome::Refused {
+                code,
+                executor_code,
+            } => {
+                let mut body = json!({"request_id": request_id});
+                if let Some(executor_code) = executor_code {
+                    body["code"] = json!(executor_code);
+                }
+                (Phase::Refused, Some(code), body)
+            }
+            ExecutorOutcome::EffectUnknown => (
+                Phase::EffectUnknown,
+                None,
+                json!({"request_id": request_id}),
+            ),
+        };
+        let Ok(tx) = state.conn.transaction() else {
+            return;
+        };
+        let transitioned = store::transition(
+            &tx,
+            &row.principal,
+            &row.request_id,
+            store::Transition {
+                from: Phase::Submitting,
+                to: phase,
+                code,
+                now: self.commands.now(),
+                held_at: None,
+            },
+        );
+        if !matches!(transitioned, Ok(true))
+            || tx
+                .execute(
+                    "INSERT INTO command_executor_receipts (receipt_id, body) VALUES (?1, ?2)",
+                    rusqlite::params![row.receipt_id, executor.to_string()],
+                )
+                .is_err()
+            || tx.commit().is_err()
+        {
+            return;
+        }
+        if let Ok(Some(settled)) = store::reservation(&state.conn, &row.principal, &row.request_id)
+        {
+            state.publish_command(&row.record_id, stored(None, &settled, false, request));
+        }
+    }
+
+    pub(super) async fn await_executor_receipt(
+        &self,
+        record: &Record,
+        reply: Reply,
+    ) -> Result<Reply, Refusal> {
+        let Some(request) = reply
+            .request
+            .as_ref()
+            .filter(|request| request.executor.is_some())
+        else {
+            return Ok(reply);
+        };
+        if reply.body["outcome"] != "effect_unknown" {
+            return Ok(reply);
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            {
+                let state = self.authority.locked()?;
+                self.command_entitled(&state, &record.record_id, request)?;
+                let row = store::reservation(&state.conn, &record.principal, &request.request_id)
+                    .map_err(store_error)?
+                    .ok_or(Refusal::NOT_FOUND)?;
+                if row.state != Phase::Submitting {
+                    return Ok(stored(
+                        None,
+                        &row,
+                        reply.body["lookup"] == true,
+                        request.clone(),
+                    ));
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(reply);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     fn move_reserved(
@@ -962,7 +1321,7 @@ impl Issuer {
             let checked = self
                 .command_entitled(&state, &row.record_id, &request)
                 .map_err(|_| "denied")
-                .and_then(|_| self.commands.binding(&request.target));
+                .and_then(|_| self.commands.bind(&request));
             match checked {
                 Err(code) => (Phase::Refused, Some(code)),
                 Ok(()) if decision == HeldDecision::Decline => (Phase::Refused, Some("declined")),
@@ -1148,6 +1507,246 @@ mod tests {
                 request_id: id.into(),
             },
         )
+    }
+
+    fn executor_dispatch(id: u128, at: i64) -> PreparedRequest {
+        let wire = json!({
+            "v":1, "type":"prepare", "verb":"dispatch",
+            "request_id":format!("{id:032x}"),"requested_at":at,
+            "target":{"node":"fixture.node","selector":{"kind":"team","team_id":"team-a"}},
+            "params":{"harness":"codex","brief":"Review <b>this</b>\u{202e}"}
+        });
+        let CommandRequest::Prepare { request, .. } = super::super::command_wire::decode(
+            &serde_json::to_vec(&wire).unwrap(),
+            16,
+            4096,
+            super::super::command_wire::Carrier::Http,
+        )
+        .unwrap() else {
+            panic!("expected prepare")
+        };
+        request
+    }
+
+    fn attested_view() -> ExecutorView {
+        serde_json::from_value(json!({
+            "node":"fixture.node","delivery":"delayed","observed_at":now_ms(),
+            "available":{"state":"ok"},"truncated":false,"sessions":[],
+            "templates":[{
+                "team_id":"team-a","harness":"codex","model":{"provider":"fixture","name":"fixture"},
+                "repo_identity":"approved-repo","base_revision":"a".repeat(40),"profile_mode":"safe",
+                "template_identity":"b".repeat(64),"policy_revision":"1","profile_id":"safe"
+            }]
+        })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn lifecycle_prepare_binds_complete_template_and_refuses_drift_before_io() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut issuer, _) = super::super::tests::transport_fixture(&oidc, &dir).await;
+        let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        Arc::get_mut(&mut issuer).unwrap().commands = Commands::configured(Some(ExecutorConfig {
+            lifecycle_socket: dir.path().join("missing.sock"),
+            node: "fixture.node".into(),
+            observe: true,
+            commands: vec!["dispatch".into()],
+            poll_ms: 5000,
+        }));
+        assert!(!issuer.commands.available_to(&native.record));
+        issuer.observe_executor(&mut attested_view());
+        assert!(issuer.commands.available_to(&native.record));
+        let approved = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_dispatch(1, now_ms()),
+        )
+        .unwrap();
+        assert_eq!(
+            approved.body["presentation"]["template"]["repo_identity"],
+            "approved-repo"
+        );
+        assert_eq!(
+            approved.body["presentation"]["params"][0]["value"],
+            "Review <b>this</b>\u{202e}"
+        );
+        let mut changed = attested_view();
+        changed.templates[0].repo_identity = "changed-repo".into();
+        issuer.observe_executor(&mut changed);
+        let denied = commit(&issuer, &native.record, "http", &approved).unwrap();
+        assert_eq!(denied.body["outcome"], "refused");
+        assert_eq!(denied.body["code"], "target_changed");
+        assert!(denied.body.get("executor").is_none());
+    }
+
+    #[tokio::test]
+    async fn lifecycle_submission_keeps_one_socket_call_across_recovery_and_replay() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut issuer, _) = super::super::tests::transport_fixture(&oidc, &dir).await;
+        let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let socket = dir.path().join("executor.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        Arc::get_mut(&mut issuer).unwrap().commands = Commands::configured(Some(ExecutorConfig {
+            lifecycle_socket: socket,
+            node: "fixture.node".into(),
+            observe: true,
+            commands: vec!["dispatch".into()],
+            poll_ms: 5000,
+        }));
+        issuer.observe_executor(&mut attested_view());
+        let approved = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_dispatch(1, now_ms()),
+        )
+        .unwrap();
+        let submitted = commit(&issuer, &native.record, "http", &approved).unwrap();
+        let (stream, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            stream.read_line(&mut line),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let call: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(call["request"]["verb"], "dispatch");
+        assert_eq!(
+            call["request"]["request_id"],
+            executor_request_id(&native.record.principal, &format!("{:032x}", 1))
+        );
+        assert_eq!(
+            call["request"]["args"]["requested"]["template_identity"],
+            "b".repeat(64)
+        );
+        issuer.recover_commands().unwrap();
+        drop(stream);
+        let replay = commit(&issuer, &native.record, "http", &approved).unwrap();
+        assert_eq!(replay.body["receipt_id"], submitted.body["receipt_id"]);
+        assert_eq!(replay.body["outcome"], "effect_unknown");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn lifecycle_real_reply_shapes_settle_and_persist_dispatch_and_stop_receipts() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut issuer, _) = super::super::tests::transport_fixture(&oidc, &dir).await;
+        let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let socket = dir.path().join("executor.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        Arc::get_mut(&mut issuer).unwrap().commands = Commands::configured(Some(ExecutorConfig {
+            lifecycle_socket: socket,
+            node: "fixture.node".into(),
+            observe: true,
+            commands: vec!["dispatch".into(), "stop".into()],
+            poll_ms: 5000,
+        }));
+        let mut view = attested_view();
+        view.sessions.push(serde_json::from_value(json!({
+            "session_id":"session-1","generation":2,"team_id":"team-a",
+            "harness":"codex","repo_identity":"approved-repo","base_revision":"a".repeat(40),
+            "state":"unknown","attention":{"state":"unknown","stop_reason":null,"not_supported":[],"refused_permissions":0},
+            "ready":false,"address":null,"observed_at":now_ms()
+        })).unwrap());
+        issuer.observe_executor(&mut view);
+        let stop_id = format!("{:032x}", 2);
+        let stop = json!({
+            "v":1,"type":"prepare","verb":"stop","request_id":stop_id,"requested_at":now_ms(),
+            "target":{"node":"fixture.node","selector":{"kind":"execution","session_id":"session-1","generation":2}},
+            "params":{}
+        });
+        let CommandRequest::Prepare { request: stop, .. } = super::super::command_wire::decode(
+            &serde_json::to_vec(&stop).unwrap(),
+            16,
+            4096,
+            super::super::command_wire::Carrier::Http,
+        )
+        .unwrap() else {
+            panic!("expected stop")
+        };
+        for (request, vector, outcome) in [
+            (
+                executor_dispatch(1, now_ms()),
+                include_bytes!(
+                    "../../tests/vectors/executor-lifecycle/v1/dispatch_admitted_reply.json"
+                )
+                .as_slice(),
+                "admitted",
+            ),
+            (
+                stop,
+                include_bytes!(
+                    "../../tests/vectors/executor-lifecycle/v1/stop_stale_generation_reply.json"
+                )
+                .as_slice(),
+                "refused",
+            ),
+        ] {
+            let expected_verb = request.verb.name();
+            let approved = prepare(&issuer, &native.record, "http", request).unwrap();
+            let pending = commit(&issuer, &native.record, "http", &approved).unwrap();
+            let (stream, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let call: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(call["request"]["verb"], expected_verb);
+            let id = &call["request"]["request_id"];
+            let mut response: Value = serde_json::from_slice(vector).unwrap();
+            response["result"]["request_id"] = id.clone();
+            response["result"]["receipt"]["request_id"] = id.clone();
+            response["result"]["receipt"]["target"] = call["request"]["target"].clone();
+            let mut bytes = serde_json::to_vec(&response).unwrap();
+            bytes.push(b'\n');
+            stream.get_mut().write_all(&bytes).await.unwrap();
+            let receipt = issuer
+                .await_executor_receipt(&native.record, pending)
+                .await
+                .unwrap();
+            assert_eq!(receipt.body["outcome"], outcome);
+            assert_eq!(receipt.body["executor"]["request_id"], *id);
+            if expected_verb == "stop" {
+                assert_eq!(receipt.body["code"], "target_changed");
+            } else {
+                assert!(
+                    receipt.body["executor"]["session_id"].is_string(),
+                    "{:?}",
+                    receipt.body
+                );
+                assert_eq!(
+                    receipt.body["executor"]["receipt"]["admission"]["state"],
+                    "durable"
+                );
+            }
+            let replay = commit(&issuer, &native.record, "http", &approved).unwrap();
+            assert_eq!(receipt.body["executor"], replay.body["executor"]);
+        }
     }
 
     #[tokio::test]

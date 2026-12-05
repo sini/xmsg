@@ -397,6 +397,33 @@ authorization code through the collector, which verifies the signed ID token
 and issues its own browser credential. The collector discards the upstream
 access and ID tokens.
 
+### Local executor commands
+
+<Status id="mission-control.executor-commands" />
+
+To let Mission Control owners launch and stop teammates on the collector's
+host, add this object under `mission_control`:
+
+```json
+{
+  "executor": {
+    "lifecycle_socket": "/run/user/1000/xmsg-executor/lifecycle.sock",
+    "node": "collector.example.org",
+    "observe": true,
+    "commands": ["dispatch", "stop"],
+    "poll_ms": 5000
+  }
+}
+```
+
+Use the collector's own node name and an absolute private lifecycle socket
+path. The command list defaults to empty. Each enabled verb lets every
+entitled Mission Control owner exercise the host user's corresponding
+executor grants. Run the collector under the executor's owner UID, enable
+executor owner trust or configure a trusted caller bridge, and grant the
+corresponding `status`, `dispatch`, and `stop` access. The collector withholds
+commands until it verifies an allowed executor observation.
+
 ### Upstream re-validation
 
 An unset `upstream_token_key_file` disables offline access and upstream

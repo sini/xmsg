@@ -544,7 +544,7 @@ export const FEATURES: Record<string, FeatureEntry> = {
 	},
 	'mission-control.executor-observe': {
 		id: 'mission-control.executor-observe',
-		title: 'Mission Control executor session observation',
+		title: 'Mission Control executor observation',
 		owner: 'sini',
 		evidence: [
 			{ path: 'extensions/executor/src/journal.rs', anchor: 'pub(crate) fn list_attested' },
@@ -552,6 +552,16 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		],
 		plannedSince: '2026-12-05',
 		note: 'Read-only executor session observation via executor list verb and Mission Control executor scope.',
+	},
+	'mission-control.executor-commands': {
+		id: 'mission-control.executor-commands',
+		title: 'Mission Control dispatch and stop on the local executor',
+		owner: 'sini',
+		plannedSince: '2026-12-05',
+		evidence: [
+			{ path: 'src/mission_control/command.rs', anchor: 'fn spawn_executor_submission(' },
+			{ path: 'src/mission_control/executor_wire.rs', anchor: 'struct LocalExecutorSubmitter' },
+		],
 	},
 };
 

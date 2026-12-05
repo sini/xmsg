@@ -15,6 +15,10 @@
           rel == "Cargo.toml"
           || rel == "src"
           || lib.hasPrefix "src/" rel
+          || rel == "tests"
+          || rel == "tests/vectors"
+          || rel == "tests/vectors/executor-lifecycle"
+          || lib.hasPrefix "tests/vectors/executor-lifecycle/" rel
           || rel == "extensions"
           || rel == "extensions/executor"
           # The lifecycle tests read the shared wire vectors with include_str!.

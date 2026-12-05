@@ -807,12 +807,14 @@ vectors are in `tests/vectors/mission-control/v1/` in the source tree.
 
 ### Planned Mission Control command protocol
 
-The production collector withholds the `commands` capability. A WebSocket
-client that requires it gets `capability_unavailable` and close 4409.
-Command messages without negotiation get `unsupported`. After normal HTTP
-admission, the command and receipt routes answer 503 `unavailable` while
-command authority is absent. Credential admission failures retain their
-existing responses.
+<Status id="mission-control.executor-commands" />
+
+The collector advertises `commands` to browser or native owners only when
+a local executor verb is configured and observation verifies attestation.
+Without the capability, a WebSocket client that requires it gets
+`capability_unavailable` and close 4409. Commands without negotiation get
+`unsupported`. Native HTTP routes return `unavailable` when the command
+configuration is absent.
 
 | Planned method and path | Message |
 | --- | --- |
@@ -826,27 +828,35 @@ either carrier when authorized. HTTP rejects browser cookies on these
 routes, and machine credentials have no command permission. Delegated
 production admission remains disabled.
 
-The command vocabulary contains only `send` with plain text. The request
-pins the node, endpoint, state epoch, incarnation, executor session ID,
-and positive executor generation. Prepare freezes the request and
-returns a short-lived intent bound to the credential record and, on
-WebSocket, the original connection. The client reviews the exact
-destination and full frozen text before commit.
+The production executor verbs are `dispatch` and `stop`; each is enabled
+independently under `mission_control.executor.commands`. Dispatch takes a
+team selector plus `brief`, `harness` and optional `base_revision`. Stop takes
+an execution selector with its exact `session_id` and positive `generation`,
+and empty parameters. The `node` must be local to the collector. Prepare
+returns a short-lived intent bound to the credential record and carrier, with
+the complete reviewed template and brief for dispatch. The executor request
+ID is `mc-` plus a deterministic prefix of a hash of the owner and request ID.
+
+A correlated executor `ok` reply with `allowed` and `durable` means
+`admitted`, with the executor receipt and any dispatch session ID. A durable
+denial with `not_admitted` becomes `refused`, including `target_changed`
+for a stale generation or changed template. A refused connection before
+writing becomes `executor_unreachable`. A broken reply after a possible
+write or an unclassified server error stays `effect_unknown`.
 
 Commit replies at durable handoff on either carrier. When an executor
 outcome is still pending, the current receipt is `effect_unknown`.
 WebSocket can deliver a later final receipt, and lookup returns the current
 stored outcome. Receipt recovery requires current entitlement to the
-stored request and works across a target rebind. The receipt contains no
-target or command text. After a lost reply, use lookup with the original
+stored request and works across a target rebind. The receipt excludes command
+text. An executor admission includes the executor’s receipt for its target. After a lost reply, use lookup with the original
 request ID. Command clients send no commit on reconnect.
 
 At startup, abandoned reservations settle as `refused{interrupted}`,
 and a previously submitting reservation settles as `effect_unknown`.
 Startup releases the abandoned capacity charges and never resubmits a
-request. Held requests stay eligible for their normal settlement. A silent
-executor connection stays pending until actual connection loss or startup
-recovery. Final receipts and consumed intent bindings remain recoverable
+request. Held requests stay eligible for their normal settlement. A silent executor connection reaches the submission timeout and
+settles as `effect_unknown`. Final receipts and consumed intent bindings remain recoverable
 through the configured retention window (30 days by default). Retention
 must exceed the maximum age for a new request (one day by default).
 

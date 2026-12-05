@@ -164,6 +164,8 @@ pub struct DispatchOptions {
     pub budget: Option<ResourceBudget>,
     /// A full commit in the configured repository; overrides the configured base for this dispatch.
     pub base_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_identity: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -385,6 +387,18 @@ impl ControlRequest {
                             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
                 }) {
                     return Err(ContractError::Invalid("base_revision"));
+                }
+                if a.requested
+                    .template_identity
+                    .as_ref()
+                    .is_some_and(|identity| {
+                        identity.len() != 64
+                            || !identity
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    })
+                {
+                    return Err(ContractError::Invalid("template_identity"));
                 }
                 if let Some(b) = &a.requested.budget {
                     if b.worker_slots == 0
@@ -876,4 +890,7 @@ pub struct TemplateSummary {
     pub repo_identity: String,
     pub base_revision: String,
     pub profile_mode: crate::capability::TrustProfile,
+    pub profile_id: String,
+    pub policy_revision: String,
+    pub template_identity: String,
 }

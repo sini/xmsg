@@ -302,6 +302,9 @@ export class RosterStore {
         this.capabilities = msg.capabilities;
         return false;
       }
+      case "prepared":
+      case "receipt":
+        return false;
       case "tick": {
         // tick proves transport only; never updates lastRealEventAtMs or node source ages.
         this.serverAtMs = msg.server_at;

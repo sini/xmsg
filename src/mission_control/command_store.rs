@@ -41,6 +41,15 @@ CREATE TABLE IF NOT EXISTS command_reservations (
     CHECK((state = 'refused') = (code IS NOT NULL)),
     CHECK((state = 'held') = (held_at IS NOT NULL))
 );
+CREATE TABLE IF NOT EXISTS command_executor_receipts (
+    receipt_id TEXT PRIMARY KEY NOT NULL,
+    body TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS command_executor_receipts_purge
+AFTER DELETE ON command_reservations
+BEGIN
+    DELETE FROM command_executor_receipts WHERE receipt_id = OLD.receipt_id;
+END;
 CREATE INDEX IF NOT EXISTS command_reservations_state_record
     ON command_reservations(state, record_id);
 CREATE INDEX IF NOT EXISTS command_reservations_final_retention
@@ -173,6 +182,7 @@ pub(super) struct Reservation {
     pub at: i64,
     pub held_at: Option<i64>,
     pub pending_hold: bool,
+    pub executor_json: Option<String>,
 }
 
 pub(super) fn insert_reservation(conn: &Connection, row: &Reservation) -> Result<bool> {
@@ -213,6 +223,7 @@ fn reservation_row(row: &Row<'_>) -> Result<Reservation> {
         at: row.get(9)?,
         held_at: row.get(10)?,
         pending_hold: row.get(11)?,
+        executor_json: row.get(12)?,
     })
 }
 
@@ -223,7 +234,8 @@ pub(super) fn reservation(
 ) -> Result<Option<Reservation>> {
     conn.query_row(
         "SELECT principal, record_id, request_id, request_json, digest, receipt_id, requested_at,
-                state, code, at, held_at, pending_hold
+                state, code, at, held_at, pending_hold,
+                (SELECT body FROM command_executor_receipts e WHERE e.receipt_id = command_reservations.receipt_id)
          FROM command_reservations WHERE principal = ? AND request_id = ?",
         params![principal, request_id],
         reservation_row,
@@ -364,6 +376,7 @@ pub(super) fn held_candidates(conn: &Connection, after: i64) -> Result<Vec<(i64,
                 at: row.get(10)?,
                 held_at: row.get(11)?,
                 pending_hold: row.get(12)?,
+                executor_json: None,
             },
         ));
     }
@@ -413,6 +426,7 @@ mod tests {
             at: 110,
             held_at: (state == State::Held).then_some(110),
             pending_hold: false,
+            executor_json: None,
         }
     }
 
