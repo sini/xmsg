@@ -328,7 +328,9 @@ deadline, `startup_timeout_ms` (30 seconds by default) counted from the spawn; n
 step gets a budget of its own. A warm Codex start measured about 1.5 to 2 seconds
 in a release build, and a debug build spends several seconds on the hash alone.
 The runtime reports ready as soon as it is, so a longer wait only delays noticing
-an adapter that hangs.
+an adapter that hangs. `serve` launches one execution at a time, so a hung launch
+can also delay other sessions' stop and resume by up to `startup_timeout_ms`
+(plus up to 3 seconds while a failed runtime finishes writing its log).
 
 If the runtime never reports ready, the execution is `unknown` and its status
 carries `startup_failure`:

@@ -628,6 +628,9 @@ pub(crate) fn open_stderr_log(directory: &Path) -> std::io::Result<File> {
 }
 
 /// Names why a launch got no ready report, from what `serve` saw and the runtime's own marker.
+/// How long, in 10 ms polls, a failed launch waits for its runtime to exit before the abort.
+const RUNTIME_EXIT_POLLS: u32 = 300;
+
 fn startup_failure(
     startup: &Result<SupervisorHello, SupervisorError>,
     runtime: &mut Child,
@@ -636,6 +639,17 @@ fn startup_failure(
     elapsed: Duration,
 ) -> crate::protocol::StartupFailure {
     use crate::protocol::StartupFailureCode as Code;
+    // Let a failing runtime finish first: its marker and its last log line are written on the
+    // way out, and the group abort that follows would cut them short. Bounded, since a runtime
+    // still starting at the deadline need not exit.
+    let mut exited = None;
+    for _ in 0..RUNTIME_EXIT_POLLS {
+        if let Ok(Some(status)) = runtime.try_wait() {
+            exited = Some(status.code());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let marker = crate::runtime_process::StartupMarker::read(directory);
     let timed_out = matches!(startup, Err(SupervisorError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut)
         || marker.is_some_and(|m| m.timed_out);
@@ -646,15 +660,6 @@ fn startup_failure(
     } else if startup.is_ok() {
         (Code::BootstrapProtocolError, None)
     } else {
-        // A closed startup channel means the runtime is exiting; give it a moment to be reaped.
-        let mut exited = None;
-        for _ in 0..50 {
-            if let Ok(Some(status)) = runtime.try_wait() {
-                exited = Some(status.code());
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
         match exited {
             Some(status) => (Code::RuntimeExited, status),
             None => (Code::BootstrapProtocolError, None),
