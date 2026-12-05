@@ -504,6 +504,22 @@ pub(crate) fn replace_once(
             )
             .optional()
             .map_err(|_| ErrorCode::Storage)?;
+        let ws_fallback: Option<String> = if ws_raw.as_ref().and_then(|w| w.as_ref()).is_none()
+            && from_gen > 1
+        {
+            journal
+                .db
+                .query_row(
+                    "SELECT next_workspace FROM replacements WHERE session_id=?1 AND from_generation=?2 AND state='recorded' ORDER BY admission_id DESC LIMIT 1",
+                    rusqlite::params![session_id, i64::try_from(from_gen - 1).map_err(|_| ErrorCode::Storage)?],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|_| ErrorCode::Storage)?
+                .flatten()
+        } else {
+            None
+        };
         let (payload, resolved): (String, String) = journal
             .db
             .query_row(
@@ -512,7 +528,7 @@ pub(crate) fn replace_once(
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(|_| ErrorCode::Storage)?;
-        (ws_raw.flatten(), payload, resolved)
+        (ws_raw.flatten().or(ws_fallback), payload, resolved)
     };
 
     let facts = (|| -> Result<crate::workspace::ReplacementWorkspaceFacts, ErrorCode> {

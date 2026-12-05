@@ -1184,7 +1184,7 @@ pub(crate) fn admit_new(
     {
         let launched: bool = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND state NOT IN('reserved'))",
+                "SELECT EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND state NOT IN('reserved')) OR EXISTS(SELECT 1 FROM pre_launch_failures f JOIN replacements r ON r.admission_id=f.admission_id WHERE r.session_id=?1 AND r.from_generation+1=?2 AND r.state='recorded')",
                 params![session_id, sql_u64(*generation)?],
                 |r| r.get(0),
             )

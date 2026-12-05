@@ -5484,3 +5484,282 @@ fn artemis_delegations_filtered_by_current_policy_on_replace() {
     );
     cleanup_launched(&mut h);
 }
+
+#[test]
+fn amendment_10_retry_after_record_failed_and_launch_failed() {
+    // Part A: record_failed on gen 1 is retryable against gen 1 after restoring ownership; terminal row preserved.
+    let mut h = replace_harness(false);
+    let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
+    let wt =
+        h._f.dir
+            .path()
+            .join("worktrees")
+            .join(component("session-1", 1));
+    let wt_bak = h._f.dir.path().join("wt-bak");
+    h.service
+        .lifecycle(peer(), replace_req("rep-10a-fail", 1, None), h.now)
+        .unwrap();
+    fs::rename(&wt, &wt_bak).unwrap();
+    crate::operator::replace_once(&h.service, &h.configuration).unwrap();
+    let status_rf = read_status(
+        &h,
+        Target::Session {
+            session_id: "session-1".into(),
+        },
+        "st-10a-rf",
+    );
+    assert_eq!(
+        status_rf.replacement.unwrap().state,
+        crate::protocol::ReplacementState::RecordFailed
+    );
+    fs::rename(&wt_bak, &wt).unwrap();
+    let retry_1 = h
+        .service
+        .lifecycle(peer(), replace_req("rep-10a-retry", 1, None), h.now)
+        .unwrap();
+    assert!(matches!(
+        retry_1.receipt.authorization,
+        crate::protocol::Authorization::Allowed { .. }
+    ));
+    crate::operator::replace_once(&h.service, &h.configuration).unwrap();
+    let (gen_a, rows_a): (i64, i64) = {
+        let j = h.service.journal.lock().unwrap();
+        (
+            j.db.query_row(
+                "SELECT generation FROM sessions WHERE id='session-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+            j.db.query_row(
+                "SELECT COUNT(*) FROM replacements WHERE session_id='session-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+        )
+    };
+    assert_eq!((gen_a, rows_a), (2, 2));
+    cleanup_launched(&mut h);
+
+    // Part B: launch_failed on bumped gen 2 -> retry targets gen 2 (never gen 1), bumps to gen 3.
+    let mut h2 = replace_harness(false);
+    let (_pid2, _prompt2) = dispatch_and_wait_gen1(&mut h2);
+    h2.service
+        .lifecycle(peer(), replace_req("rep-10b-1", 1, None), h2.now)
+        .unwrap();
+    crate::operator::replace_once(&h2.service, &h2.configuration).unwrap();
+    let orig_repo = h2.configuration.workspaces[0].repository.clone();
+    h2.configuration.workspaces[0].repository = h2._f.dir.path().join("absent-repo");
+    crate::operator::serve_pass_with_fixture(
+        &h2.service,
+        &h2.configuration,
+        &mut h2.launched,
+        Some(h2.fixture.clone()),
+    );
+    assert_eq!(
+        read_status(
+            &h2,
+            Target::Session {
+                session_id: "session-1".into()
+            },
+            "st-10b-lf"
+        )
+        .replacement
+        .unwrap()
+        .state,
+        crate::protocol::ReplacementState::LaunchFailed
+    );
+    let stale_retry = h2
+        .service
+        .lifecycle(peer(), replace_req("rep-10b-stale", 1, None), h2.now)
+        .unwrap();
+    assert_eq!(
+        stale_retry.receipt.authorization,
+        crate::protocol::Authorization::Denied {
+            code: "stale_generation".into()
+        }
+    );
+    h2.configuration.workspaces[0].repository = orig_repo;
+    let retry_2 = h2
+        .service
+        .lifecycle(peer(), replace_req("rep-10b-2", 2, None), h2.now)
+        .unwrap();
+    assert!(matches!(
+        retry_2.receipt.authorization,
+        crate::protocol::Authorization::Allowed { .. }
+    ));
+    crate::operator::replace_once(&h2.service, &h2.configuration).unwrap();
+    let (gen_b, rows_b): (i64, i64) = {
+        let j = h2.service.journal.lock().unwrap();
+        (
+            j.db.query_row(
+                "SELECT generation FROM sessions WHERE id='session-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+            j.db.query_row(
+                "SELECT COUNT(*) FROM replacements WHERE session_id='session-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+        )
+    };
+    assert_eq!((gen_b, rows_b), (3, 2));
+    cleanup_launched(&mut h2);
+}
+
+#[test]
+fn amendment_12_replace_stop_effect_row_and_redo_on_restart() {
+    let mut h = replace_harness(false);
+    let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
+    h.service
+        .lifecycle(peer(), replace_req("rep-12", 1, None), h.now)
+        .unwrap();
+    let obs = crate::supervisor::stop_for_replace(
+        &h.configuration.paths.runtime_root,
+        &h.service,
+        2,
+        h.now,
+    )
+    .unwrap();
+    assert_eq!(obs.state, ExecutionState::Stopped);
+    {
+        let j = h.service.journal.lock().unwrap();
+        let eff: String =
+            j.db.query_row(
+                "SELECT operation FROM execution_effects WHERE admission_id=2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(eff, "replace_stop");
+        j.db.execute(
+            "UPDATE replacements SET state='stopped' WHERE admission_id=2",
+            [],
+        )
+        .unwrap();
+    }
+    crate::operator::replace_once(&h.service, &h.configuration).unwrap();
+    crate::operator::dispatch_once_inner(
+        &h.service,
+        &h.configuration,
+        &mut h.launched,
+        Some(h.fixture.clone()),
+    )
+    .unwrap();
+    let gen_now: i64 = h
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT generation FROM sessions WHERE id='session-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(gen_now, 2);
+    cleanup_launched(&mut h);
+}
+
+#[test]
+fn amendment_16_refuse_replace_of_never_launched_generation() {
+    let h = replace_harness(false);
+    h.service
+        .lifecycle(
+            peer(),
+            ControlRequest::dispatch("dispatch-unlaunched".into(), "brief".into()),
+            h.now,
+        )
+        .unwrap();
+    let rep = h
+        .service
+        .lifecycle(peer(), replace_req("rep-unlaunched", 1, None), h.now)
+        .unwrap();
+    assert_eq!(
+        rep.receipt.authorization,
+        crate::protocol::Authorization::Denied {
+            code: "unknown_target".into()
+        }
+    );
+}
+
+#[test]
+fn amendment_19_cleanup_stopped_never_reclaims_inherited_worktree() {
+    let mut h = replace_harness(false);
+    let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
+    h.service
+        .lifecycle(peer(), replace_req("rep-19", 1, None), h.now)
+        .unwrap();
+    crate::operator::serve_pass_with_fixture(
+        &h.service,
+        &h.configuration,
+        &mut h.launched,
+        Some(h.fixture.clone()),
+    );
+    crate::operator::serve_pass_with_fixture(
+        &h.service,
+        &h.configuration,
+        &mut h.launched,
+        Some(h.fixture.clone()),
+    );
+    let wt =
+        h._f.dir
+            .path()
+            .join("worktrees")
+            .join(component("session-1", 1));
+    let base = git(&h._f.dir.path().join("repo"), &["rev-parse", "HEAD"]);
+    let owner = OwnerWorkspaceBinding::new(
+        "fixture-repo",
+        h._f.dir.path().join("repo"),
+        h._f.dir.path().join("worktrees"),
+        &base,
+        "owned",
+    )
+    .unwrap();
+    let controller = SupervisorController::new(
+        OwnerRuntimeConfig::new(h.configuration.paths.runtime_root.clone(), Arc::new(owner))
+            .unwrap(),
+    );
+    assert!(matches!(
+        controller.cleanup_stopped(&h.service, "session-1", 1),
+        Err(SupervisorError::Unknown)
+    ));
+    assert!(
+        wt.exists(),
+        "inherited worktree was reclaimed by gen 1 cleanup"
+    );
+    cleanup_launched(&mut h);
+}
+
+#[test]
+fn l1_replacement_inherits_turn_cap_and_content_budget() {
+    let mut h = replace_harness(false);
+    let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
+    h.service
+        .lifecycle(peer(), replace_req("rep-l1", 1, None), h.now)
+        .unwrap();
+    crate::operator::replace_once(&h.service, &h.configuration).unwrap();
+    let (orig_resolved, rep_resolved): (String, String) = {
+        let j = h.service.journal.lock().unwrap();
+        (
+            j.db.query_row("SELECT resolved FROM admissions WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap(),
+            j.db.query_row("SELECT resolved FROM admissions WHERE id=2", [], |r| {
+                r.get(0)
+            })
+            .unwrap(),
+        )
+    };
+    let orig: ResolvedDispatch = serde_json::from_str(&orig_resolved).unwrap();
+    let rep: ResolvedDispatch = serde_json::from_str(&rep_resolved).unwrap();
+    assert_eq!(rep.budget.max_prompt_turns, orig.budget.max_prompt_turns);
+    assert_eq!(rep.budget.max_content_bytes, orig.budget.max_content_bytes);
+    cleanup_launched(&mut h);
+}
