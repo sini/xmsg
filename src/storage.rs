@@ -1720,6 +1720,20 @@ pub fn get_reply_by_seq(conn: &Connection, seq: i64) -> Result<Option<ReplyRecor
     }
 }
 
+pub fn get_message_endpoints(
+    conn: &Connection,
+    message_id: &str,
+) -> Result<Option<(String, String)>> {
+    let mut stmt =
+        conn.prepare("SELECT from_name, session_id FROM messages WHERE id = ?1 LIMIT 1")?;
+    let mut rows = stmt.query(params![message_id])?;
+    if let Some(row) = rows.next()? {
+        Ok(Some((row.get(0)?, row.get(1)?)))
+    } else {
+        Ok(None)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerMailboxMessage {

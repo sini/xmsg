@@ -272,7 +272,9 @@ impl Grants {
     }
 
     pub(super) fn allows_transcript_node(&self, node: &str) -> bool {
-        if !self.has_permission(Permission::Transcript) {
+        if !self.has_permission(Permission::ObserveFull)
+            || !self.has_permission(Permission::Transcript)
+        {
             return false;
         }
         let in_scope = |scope: &[Scope]| {

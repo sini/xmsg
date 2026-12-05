@@ -71,6 +71,9 @@ impl Scope {
                 .is_none_or(|targets| targets.contains(&id))
         })
     }
+    pub fn has_targets(&self) -> bool {
+        self.targets.is_some()
+    }
 }
 fn version() -> u8 {
     0
@@ -134,6 +137,7 @@ impl ExportQuery {
 
 pub const MAX_REPLY_TEXT_BYTES: usize = 16 * 1024;
 pub const MAX_REPLIES_PER_RESPONSE: usize = 64;
+pub const MAX_REPLY_RESPONSE_BYTES: usize = 192 * 1024;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -191,10 +195,26 @@ fn truncate_reply_text(text: &str) -> (String, bool) {
 pub fn project_replies(
     scope: &Scope,
     message_id: &str,
+    endpoints: Option<&(String, String)>,
     records: Vec<crate::storage::ReplyRecord>,
 ) -> ExportRepliesResponse {
+    let endpoints_ok = if scope.has_targets() {
+        endpoints.is_some_and(|(from, to)| scope.allows(from) && scope.allows(to))
+    } else {
+        true
+    };
     let mut replies = Vec::new();
     let mut has_more = false;
+    if !endpoints_ok {
+        return ExportRepliesResponse {
+            v: 2,
+            node: scope.node().to_owned(),
+            message_id: message_id.to_owned(),
+            replies,
+            has_more,
+        };
+    }
+    let mut total_bytes = 256usize;
     for rec in records {
         if !scope.allows(&rec.replier_session_id) {
             continue;
@@ -204,14 +224,24 @@ pub fn project_replies(
             break;
         }
         let (text, truncated) = truncate_reply_text(&rec.text);
-        replies.push(ExportReplyItem {
+        let item = ExportReplyItem {
             seq: rec.seq,
             message_id: rec.message_id,
             created_at: rec.created_at,
             replier_session_id: rec.replier_session_id,
             text,
             truncated,
-        });
+        };
+        let item_bytes = serde_json::to_vec(&item)
+            .map(|b| b.len())
+            .unwrap_or(MAX_REPLY_TEXT_BYTES + 256)
+            + 1;
+        if total_bytes + item_bytes > MAX_REPLY_RESPONSE_BYTES {
+            has_more = true;
+            break;
+        }
+        total_bytes += item_bytes;
+        replies.push(item);
     }
     ExportRepliesResponse {
         v: 2,

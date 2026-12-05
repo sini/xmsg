@@ -112,15 +112,18 @@ floor is reached. Viewers do not receive history backfill.
 ### On-demand reply text
 
 Reply exchanges in **Channel** offer an on-demand **Show reply** action when
-both consents are present: the session carries the `transcript` grant permission
-(included in the `owner` preset, absent from `operator`, `approver`, and
-`viewer`, and never granted to viewers) and the reporting node enables
-`observe_transcript: true` on its collector peer/rule (off by default). When
-requested (`transcript`), Mission Control fetches bounded `replies.text` on
-demand from the reporting node via `/fed/v2/observe/reply` (or through a
-relayed leaf's existing `observe` hub path), truncating responses over 16 KiB,
-auditing every request on both ends without logging text, and never storing
-reply text in the collector database.
+both consents are present: the session carries both the `observe_full` and
+`transcript` grant permissions (included in the `owner` preset, absent from
+`operator`, `approver`, and `viewer`, and never granted to viewers) and the
+holding node enables `observe_transcript: true` on its collector peer/rule (off
+by default, requiring `observe`). For a relayed leaf, `observe_transcript: true`
+is required on **both** the leaf's collector rule and the hub's collector rule
+(in addition to `observe` on the hub path). When requested (`transcript`),
+Mission Control fetches bounded `replies.text` on demand from the holding node
+via `/fed/v2/observe/reply` (or through a relayed leaf's hub path), truncating
+individual replies over 16 KiB and capping responses at 192 KiB, auditing every
+request on both ends without logging text, and never storing reply text in the
+collector database.
 
 ## Planned Mission Control command protocol
 
