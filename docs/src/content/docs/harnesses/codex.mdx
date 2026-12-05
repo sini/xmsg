@@ -199,3 +199,18 @@ background-task gaps remain unclassified (`unknown(unreported)`).
 <Status id="xmsg.session-tags" />
 
 Codex session tags are keyed by `codex:<generation>`. Startup recovery after a daemon restart takes a new generation, so **all Codex tags are dropped on daemon restart**; a Codex orchestrator must re-add its tags after every daemon restart. Parking, closing, or resuming also starts a new generation.
+
+
+## Transcript drilldown
+
+<Status id="harness.codex-transcript-reader" />
+
+The node-local reader is a step toward owner transcript drilldown. It checks
+that a registered Codex root still owns the recorded rollout before reading a
+bounded page. Pages project turn boundaries, user and assistant messages, tool
+names, arguments and results, and timestamps. Unknown records and other fields
+are omitted. Long text fields are marked truncated. Secrets inside visible
+message and tool text remain visible to an authorized owner.
+
+Mission Control access and the federated route are planned. Their authorization,
+node opt-in and audit checks are separate from the local reader.

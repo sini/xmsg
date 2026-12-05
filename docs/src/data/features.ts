@@ -23,6 +23,13 @@ export interface SiblingAllowlistEntry {
 }
 
 export const FEATURES: Record<string, FeatureEntry> = {
+	'harness.codex-transcript-reader': {
+		id: 'harness.codex-transcript-reader',
+		title: 'Codex transcript drilldown',
+		owner: 'sini',
+		evidence: [{ path: 'src/codex_transcript.rs', anchor: 'pub struct Reader' }],
+		plannedSince: '2026-12-05',
+	},
 	'service.hello-capabilities': {
 		id: 'service.hello-capabilities',
 		title: 'Registered service capability advertisement',
