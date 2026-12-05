@@ -67,6 +67,11 @@ pub struct MultiplexerConfig {
     /// The first part of every session name, `<prefix>-<team>-<session>-g<generation>`.
     #[serde(default = "default_session_prefix")]
     pub session_prefix: String,
+    /// `systemd-run`, pinned. When set, each teammate's runtime starts in its own transient
+    /// user scope, outside the executor service's cgroup, so restarting the service ends
+    /// neither the runtime nor a tmux server it starts; the restarted `serve` re-adopts it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub systemd_run: Option<PinnedExecutable>,
 }
 
 fn default_session_prefix() -> String {
@@ -252,6 +257,14 @@ impl RuntimeConfig {
                     "multiplexer {name} needs an absolute executable path and its sha256"
                 ));
             }
+            if m.systemd_run
+                .as_ref()
+                .is_some_and(|p| !p.path.is_absolute() || !valid_sha256(&p.sha256))
+            {
+                return Some(format!(
+                    "multiplexer {name} systemd_run needs an absolute path and its sha256"
+                ));
+            }
             if m.socket.as_deref().is_some_and(|s| !plain_socket_path(s)) {
                 return Some(format!(
                     "multiplexer {name} socket must be an absolute path under 100 bytes of letters, digits and /._-"
@@ -330,6 +343,15 @@ impl RuntimeConfig {
                     m.executable.path.display()
                 )
             })?;
+            if let Some(scope) = &m.systemd_run {
+                scope.verify().map_err(|_| {
+                    format!(
+                        "multiplexer {} systemd_run is unavailable: {} is missing, not executable or not the pinned sha256",
+                        m.adapter.name(),
+                        scope.path.display()
+                    )
+                })?;
+            }
         }
         Ok(())
     }

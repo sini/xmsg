@@ -963,6 +963,7 @@ mod tests {
             },
             socket: None,
             session_prefix: "xmsg".into(),
+            systemd_run: None,
         };
         assert!(adapter(&config(MultiplexerKind::Tmux)).is_ok());
         for kind in [MultiplexerKind::Zellij, MultiplexerKind::Herdr] {

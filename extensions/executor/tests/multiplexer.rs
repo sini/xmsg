@@ -299,6 +299,7 @@ fn configuration(root: &Path, tmux: PinnedExecutable, quit_keys: Vec<String>) ->
             executable: tmux,
             socket: Some(root.join("tmux.sock")),
             session_prefix: "xmsg".into(),
+            systemd_run: None,
         }],
     }
 }
@@ -316,14 +317,14 @@ fn write_config(dir: &Path, configuration: &RuntimeConfig) -> PathBuf {
 
 /// Starts `serve` on a fresh configuration and waits until its lifecycle socket answers.
 fn start(quit_keys: &[&str]) -> Option<Fixture> {
-    start_with(quit_keys, |_, _| None)
+    start_with(quit_keys, |_, _, _| {})
 }
 
-/// [`start`], where `prepare` runs with the real tmux and the configured socket before `serve`
-/// starts and may return a different program to pin as tmux.
+/// [`start`], where `prepare` runs with the real tmux, the configured socket and the
+/// configuration before `serve` starts, and may change the configuration.
 fn start_with(
     quit_keys: &[&str],
-    prepare: impl FnOnce(&Path, &Path) -> Option<PathBuf>,
+    prepare: impl FnOnce(&Path, &Path, &mut RuntimeConfig),
 ) -> Option<Fixture> {
     let tmux = tmux()?;
     // /tmp keeps every socket path inside sun_path.
@@ -339,22 +340,13 @@ fn start_with(
         quit_keys.iter().map(|k| (*k).into()).collect(),
     );
     let socket = configuration.multiplexers[0].socket.clone().unwrap();
-    if let Some(program) = prepare(&tmux, &socket) {
-        configuration.multiplexers[0].executable = pinned(program);
-    }
+    prepare(&tmux, &socket, &mut configuration);
     write_private(&configuration.paths.owner_credential_file, &[b'o'; 40]);
     write_private(&configuration.paths.human_credential_file, &[b'h'; 40]);
     let config = write_config(&root, &configuration);
     let mut nonce = [0u8; 8];
     getrandom::fill(&mut nonce).unwrap();
     let token = format!("tok{}", &hex(&nonce)[..16]);
-    let serve = Command::new(EXECUTOR)
-        .args(["serve", "--config"])
-        .arg(&config)
-        .env("FAKE_TUI_TOKEN", &token)
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap();
     let mut fixture = Fixture {
         socket,
         _dir: dir,
@@ -362,26 +354,43 @@ fn start_with(
         configuration,
         tmux,
         token,
-        serve: Some(serve),
+        serve: None,
     };
-    let until = Instant::now() + Duration::from_secs(20);
-    while std::os::unix::net::UnixStream::connect(&fixture.configuration.paths.lifecycle_socket)
-        .is_err()
-    {
-        assert!(Instant::now() < until, "serve did not start");
-        assert!(
-            fixture
-                .serve
-                .as_mut()
-                .unwrap()
-                .try_wait()
-                .unwrap()
-                .is_none(),
-            "serve exited"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    fixture.serve();
     Some(fixture)
+}
+
+impl Fixture {
+    /// Starts `serve` and waits until its lifecycle socket answers.
+    fn serve(&mut self) {
+        let serve = Command::new(EXECUTOR)
+            .args(["serve", "--config"])
+            .arg(&self.config)
+            .env("FAKE_TUI_TOKEN", &self.token)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.serve = Some(serve);
+        let until = Instant::now() + Duration::from_secs(20);
+        while std::os::unix::net::UnixStream::connect(&self.configuration.paths.lifecycle_socket)
+            .is_err()
+        {
+            assert!(Instant::now() < until, "serve did not start");
+            assert!(
+                self.serve.as_mut().unwrap().try_wait().unwrap().is_none(),
+                "serve exited"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Kills `serve` the way a service restart ends its main process, then starts it again.
+    fn restart_serve(&mut self) {
+        let mut serve = self.serve.take().unwrap();
+        serve.kill().unwrap();
+        serve.wait().unwrap();
+        self.serve();
+    }
 }
 
 impl Fixture {
@@ -728,7 +737,7 @@ fn multiplexer_prompt_verbs_are_refused_not_supported() {
 fn multiplexer_pane_does_not_inherit_the_tmux_server_environment() {
     let session = "xmsg-team-session-1-g1";
     // The owner's server is already running, with a variable of its own.
-    let Some(f) = start_with(&[], |tmux, socket| {
+    let Some(f) = start_with(&[], |tmux, socket, _| {
         let status = Command::new(tmux)
             .arg("-S")
             .arg(socket)
@@ -737,7 +746,6 @@ fn multiplexer_pane_does_not_inherit_the_tmux_server_environment() {
             .status()
             .unwrap();
         assert!(status.success());
-        None
     }) else {
         return;
     };
@@ -772,7 +780,7 @@ fn startup_failure(f: &Fixture) -> Value {
 #[test]
 fn multiplexer_late_launch_removes_the_session_it_could_not_supervise() {
     let session = "xmsg-team-session-1-g1";
-    let Some(f) = start_with(&[], |tmux, socket| {
+    let Some(f) = start_with(&[], |tmux, socket, configuration| {
         // tmux that creates the session, then answers after the launch bound.
         let wrapper = socket.with_file_name("slow-tmux");
         std::fs::write(
@@ -786,7 +794,7 @@ fn multiplexer_late_launch_removes_the_session_it_could_not_supervise() {
         )
         .unwrap();
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
-        Some(wrapper)
+        configuration.multiplexers[0].executable = pinned(wrapper);
     }) else {
         return;
     };
@@ -817,7 +825,7 @@ fn multiplexer_late_launch_removes_the_session_it_could_not_supervise() {
 #[test]
 fn multiplexer_launch_onto_a_taken_name_fails_and_leaves_that_session() {
     let session = "xmsg-team-session-1-g1";
-    let Some(f) = start_with(&[], |tmux, socket| {
+    let Some(f) = start_with(&[], |tmux, socket, _| {
         let status = Command::new(tmux)
             .arg("-S")
             .arg(socket)
@@ -825,7 +833,6 @@ fn multiplexer_launch_onto_a_taken_name_fails_and_leaves_that_session() {
             .status()
             .unwrap();
         assert!(status.success());
-        None
     }) else {
         return;
     };
@@ -894,4 +901,90 @@ fn multiplexer_exit_is_recorded_through_a_busy_journal() {
     drop(held);
     let settled = f.status_until("settled", |s| s["state"] == "stopped");
     assert!(settled.get("attach").is_none(), "{settled}");
+}
+
+#[test]
+fn multiplexer_teammate_is_readopted_by_a_restarted_serve() {
+    let Some(mut f) = start(&[]) else { return };
+    let before = f.dispatch();
+    let session = "xmsg-team-session-1-g1";
+    f.restart_serve();
+    let after = f.status_until("readopted", |s| s["attach"].is_object());
+    assert_eq!(after["state"], "working", "{after}");
+    assert_eq!(after["attach"], before["attach"], "{after}");
+    assert!(f.tmux(&["has-session", "-t", &format!("={session}")]).0);
+    let pid = after["attach"]["pid"].as_u64().unwrap();
+    assert!(alive(pid));
+    f.stop(json!({}));
+    let stopped = f.status_until("stopped", |s| s["state"] == "stopped");
+    assert!(stopped.get("attach").is_none(), "{stopped}");
+    assert!(!f.tmux(&["has-session", "-t", &format!("={session}")]).0);
+    assert!(wait_gone(pid));
+}
+
+#[test]
+fn multiplexer_runtime_starts_in_the_configured_systemd_scope() {
+    let Some(f) = start_with(&[], |_, socket, configuration| {
+        // A systemd-run stand-in: it records its arguments, then runs the command after `--`
+        // in place, as `systemd-run --scope` does.
+        let log = socket.with_file_name("systemd-run.log");
+        let fake = socket.with_file_name("systemd-run");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{log}'\nprintf 'xdg=%s\\n' \"${{XDG_RUNTIME_DIR:-unset}}\" >> '{log}'\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        configuration.multiplexers[0].systemd_run = Some(pinned(fake));
+    }) else {
+        return;
+    };
+    let status = f.dispatch();
+    let pid = status["attach"]["pid"].as_u64().unwrap();
+    let log = std::fs::read_to_string(f.socket.with_file_name("systemd-run.log")).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    for expected in ["--user", "--scope", "--quiet", "--collect", "--", "runtime"] {
+        assert!(lines.contains(&expected), "{expected} missing: {log}");
+    }
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("--unit=xmsg-teammate-") && l.ends_with("-a1")),
+        "{log}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| *l == EXECUTOR || l.ends_with("/xmsg-executor")),
+        "{log}"
+    );
+    assert!(!lines.contains(&"xdg=unset"), "{log}");
+    f.stop(json!({}));
+    f.status_until("stopped", |s| s["state"] == "stopped");
+    assert!(wait_gone(pid));
+}
+
+#[test]
+fn check_config_requires_a_configured_systemd_run_to_be_present() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let stand_in = root.join("stand-in");
+    std::fs::write(&stand_in, b"stand-in").unwrap();
+    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut configuration = configuration(&root, pinned(stand_in.clone()), vec![]);
+    configuration.multiplexers[0].systemd_run = Some(pinned(stand_in));
+    let (ok, stderr) = check(&write_config(&root, &configuration));
+    assert!(ok, "{stderr}");
+    configuration.multiplexers[0]
+        .systemd_run
+        .as_mut()
+        .unwrap()
+        .path = root.join("absent");
+    let (ok, stderr) = check(&write_config(&root, &configuration));
+    assert!(!ok);
+    assert!(stderr.contains("systemd_run is unavailable"), "{stderr}");
 }
