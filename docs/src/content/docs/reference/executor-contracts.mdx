@@ -128,8 +128,8 @@ separate opt-in layer.
 
 <Status id="teams.control-journal" />
 
-The verbs are `dispatch`, `send`, `steer`, `interrupt`, `resume`, `stop`, `status`,
-`result` and policy-gated `approve`. Lifecycle calls need peer UID, per-call
+The verbs are `dispatch`, `send`, `steer`, `interrupt`, `resume`, `stop`, `replace`,
+`status`, `result` and policy-gated `approve` (`replace` is planned). Lifecycle calls need peer UID, per-call
 attribution and current owner verb/target grants. Owner/human credentials do not
 substitute for that attribution; no per-agent control credential is minted.
 
@@ -395,6 +395,41 @@ first turn reports state `working`.
 | Running while the bus reconnects | `working` (or the turn's state) | `false` | `null` |
 | Running without a configured bus | `working` (or the turn's state) | `false` | `null` |
 | Stopped | `stopped` | `false` | the recorded address |
+
+### Lane replacement
+
+Lane replacement is planned and not yet released.
+
+When an execution's context is spent (`context_exhausted`) or an operator requests
+a fresh generation, `replace` targets `Target::Execution { session_id, generation: N }`
+with `reason` (`context_exhausted` or `operator`) and an optional `note`
+(`<= MAX_TEXT_BYTES`). `replace` is never automatic; a caller issues it explicitly.
+Only one active replacement is allowed per session at a time, and an explicitly
+admitted `stop` on the same generation cancels a pending replacement.
+
+`serve` executes each admitted `replace` in three steps:
+
+1. **Fence:** stop generation `N` and prove its owned process group is gone, then
+   cancel any parked approvals for `(session_id, N)`. If the stop is `unknown`,
+   the replacement enters terminal `stop_unknown` and generation `N + 1` never launches.
+2. **Record:** re-verify worktree ownership without requiring `HEAD` to equal the
+   original base, capture `result_revision` (`HEAD`) and `dirty`, and in one
+   transaction bump `sessions.generation` to `N + 1`, copy still-valid
+   delegations, persist the replacement record, and mark the replacement `recorded`.
+   If ownership fails, it enters terminal `record_failed` without bumping.
+3. **Launch:** `dispatch` selection launches generation `N + 1` once, reusing
+   `N`'s worktree with `base_revision` set to `result_revision` and rendering the
+   replacement record as the first prompt. Pre-launch failures derive
+   `launch_failed` and interrupted launches derive `launch_unknown` without
+   automatic retry; a deliberate retry targets the current generation.
+
+`StatusReport` includes `replacement: { from_generation, to_generation, state, reason } | null`
+(the newest replacement for the session), where `state` is `admitted`, `stopped`,
+`stop_unknown`, `record_failed`, `recorded`, `launched`, `launch_failed`,
+`launch_unknown`, or `cancelled`. `NormalizedResult` for generation `N + 1`
+carries the `replacement` record (`repo_identity`, `worktree`, `base_revision`,
+`result_revision`, `dirty`, `task`, `last_result`, `last_stop_reason`, `reason`,
+`note`, `from_generation`, `to_generation`, `recorded_at`).
 
 ## Managed content tools
 

@@ -231,6 +231,21 @@ pub struct ApproveArgs {
     pub decision: Decision,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplaceReason {
+    ContextExhausted,
+    Operator,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReplaceArgs {
+    pub reason: ReplaceReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Verb {
@@ -240,6 +255,7 @@ pub enum Verb {
     Interrupt,
     Resume,
     Stop,
+    Replace,
     Status,
     Result,
     Approve,
@@ -253,6 +269,7 @@ pub enum Action {
     Interrupt(EmptyArgs),
     Resume(ResumeArgs),
     Stop(EmptyArgs),
+    Replace(ReplaceArgs),
     Status(ReadArgs),
     Result(ReadArgs),
     Approve(ApproveArgs),
@@ -267,6 +284,7 @@ impl Action {
             Self::Interrupt(_) => Verb::Interrupt,
             Self::Resume(_) => Verb::Resume,
             Self::Stop(_) => Verb::Stop,
+            Self::Replace(_) => Verb::Replace,
             Self::Status(_) => Verb::Status,
             Self::Result(_) => Verb::Result,
             Self::Approve(_) => Verb::Approve,
@@ -279,6 +297,7 @@ impl Action {
             Self::Steer(a) => serde_json::value::to_raw_value(a),
             Self::Interrupt(a) | Self::Stop(a) => serde_json::value::to_raw_value(a),
             Self::Resume(a) => serde_json::value::to_raw_value(a),
+            Self::Replace(a) => serde_json::value::to_raw_value(a),
             Self::Status(a) | Self::Result(a) => serde_json::value::to_raw_value(a),
             Self::Approve(a) => serde_json::value::to_raw_value(a),
         }
@@ -423,6 +442,14 @@ impl ControlRequest {
                     return Err(ContractError::Target);
                 }
             }
+            Action::Replace(a) => {
+                if !matches!(self.target, Some(Target::Execution { .. })) {
+                    return Err(ContractError::Target);
+                }
+                if let Some(note) = &a.note {
+                    text(note)?;
+                }
+            }
             Action::Status(a) | Action::Result(a) => {
                 if self.target.is_none() {
                     return Err(ContractError::Target);
@@ -484,6 +511,9 @@ impl<'de> Deserialize<'de> for ControlRequest {
             }
             Verb::Stop => {
                 Action::Stop(serde_json::from_str(r.args.get()).map_err(D::Error::custom)?)
+            }
+            Verb::Replace => {
+                Action::Replace(serde_json::from_str(r.args.get()).map_err(D::Error::custom)?)
             }
             Verb::Status => {
                 Action::Status(serde_json::from_str(r.args.get()).map_err(D::Error::custom)?)
@@ -635,6 +665,54 @@ pub enum Outcome {
     NeedsHuman,
     Unknown,
 }
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplacementState {
+    Admitted,
+    Stopped,
+    StopUnknown,
+    RecordFailed,
+    Recorded,
+    Launched,
+    LaunchFailed,
+    LaunchUnknown,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StatusReplacement {
+    pub from_generation: u64,
+    pub to_generation: u64,
+    pub state: ReplacementState,
+    pub reason: ReplaceReason,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReplacementTask {
+    pub brief: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReplacementRecord {
+    pub repo_identity: String,
+    pub worktree: String,
+    pub base_revision: String,
+    pub result_revision: String,
+    pub dirty: bool,
+    pub task: ReplacementTask,
+    pub last_result: Box<NormalizedResult>,
+    pub last_stop_reason: Option<String>,
+    pub reason: ReplaceReason,
+    pub note: Option<String>,
+    pub from_generation: u64,
+    pub to_generation: u64,
+    pub recorded_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct NormalizedResult {
@@ -649,6 +727,8 @@ pub struct NormalizedResult {
     pub result_revision: Option<String>,
     pub remaining_work: Vec<String>,
     pub provenance: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<ReplacementRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -682,6 +762,8 @@ pub struct StatusReport {
     /// True only while the supervisor runs and the teammate is registered on the bus at `address`.
     pub ready: bool,
     pub address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<StatusReplacement>,
 }
 
 /// Why a teammate is or is not waiting, derived from the journal only.

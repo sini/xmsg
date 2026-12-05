@@ -449,6 +449,16 @@ impl OwnedWorkspaceIdentity {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ReplacementWorkspaceFacts {
+    pub(crate) repo_identity: String,
+    pub(crate) worktree: String,
+    pub(crate) base_revision: String,
+    pub(crate) result_revision: String,
+    pub(crate) dirty: bool,
+    pub(crate) next_identity: OwnedWorkspaceIdentity,
+}
+
 pub(crate) struct PreparedWorkspace {
     binding: OwnerWorkspaceBinding,
     identity: OwnedWorkspaceIdentity,
@@ -467,6 +477,42 @@ impl PreparedWorkspace {
         prepared.verify_owned()?;
         Ok(prepared)
     }
+    pub(crate) fn inspect_for_replacement(
+        binding: &OwnerWorkspaceBinding,
+        identity: OwnedWorkspaceIdentity,
+    ) -> Result<ReplacementWorkspaceFacts, WorkspaceError> {
+        let prepared = Self {
+            binding: binding.clone(),
+            identity,
+            contexts: Vec::new(),
+        };
+        prepared.verify_owned_without_head()?;
+        let result_revision = prepared
+            .binding
+            .text(
+                &prepared.identity.destination,
+                &["rev-parse", "--verify", "HEAD"],
+            )?
+            .trim_end()
+            .to_owned();
+        let dirty = !prepared
+            .binding
+            .text(
+                &prepared.identity.destination,
+                &["status", "--porcelain=v1", "--untracked-files=all"],
+            )?
+            .is_empty();
+        let mut next_identity = prepared.identity.clone();
+        next_identity.base_revision = result_revision.clone();
+        Ok(ReplacementWorkspaceFacts {
+            repo_identity: prepared.identity.repo_id,
+            worktree: prepared.identity.destination.display().to_string(),
+            base_revision: prepared.identity.base_revision,
+            result_revision,
+            dirty,
+            next_identity,
+        })
+    }
     pub(crate) fn path(&self) -> &Path {
         self.identity.path()
     }
@@ -476,7 +522,7 @@ impl PreparedWorkspace {
     pub(crate) fn contexts(&self) -> &[VerifiedContext] {
         &self.contexts
     }
-    fn verify_owned(&self) -> Result<(), WorkspaceError> {
+    fn verify_owned_without_head(&self) -> Result<(), WorkspaceError> {
         let parent = self
             .identity
             .destination
@@ -521,6 +567,10 @@ impl PreparedWorkspace {
         {
             return Err(WorkspaceError::Ownership);
         }
+        Ok(())
+    }
+    fn verify_owned(&self) -> Result<(), WorkspaceError> {
+        self.verify_owned_without_head()?;
         if self
             .binding
             .text(

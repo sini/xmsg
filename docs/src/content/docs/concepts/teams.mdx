@@ -158,7 +158,8 @@ waiting, from the journal alone:
   `end_turn`). This is not a verified finished task, and it is not a question:
   ACP has no structured question frame.
 - `context_exhausted`: the turn ended with `max_tokens`, so the context is
-  spent and the lane needs a deliberate replacement.
+  spent and the lane needs a deliberate replacement
+  ([lane replacement](/reference/executor-contracts/#lane-replacement)).
 - `working`, `ended` and `unknown`: a turn is running, the execution is over,
   or there is no evidence either way (a cancelled turn, for example).
 

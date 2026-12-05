@@ -966,7 +966,7 @@ impl Session {
             let _ = self.decide(&id);
         }
         let next: Option<i64> = retry_metadata(&mut self.journal, deadline, |journal| {
-            journal.db.query_row("SELECT a.id FROM admissions a LEFT JOIN native_operations n ON n.admission_id=a.id WHERE n.admission_id IS NULL AND (a.session_id=?1 OR json_extract(a.target,'$.session_id')=?1) AND a.verb IN('\"dispatch\"','\"send\"','\"steer\"','\"interrupt\"') ORDER BY CASE a.verb WHEN '\"interrupt\"' THEN 0 WHEN '\"steer\"' THEN 1 ELSE 2 END,a.id LIMIT 1",[&identity.session_id],|r|r.get(0)).optional().map_err(crate::journal::metadata_error)
+            journal.db.query_row("SELECT a.id FROM admissions a LEFT JOIN native_operations n ON n.admission_id=a.id WHERE n.admission_id IS NULL AND (a.session_id=?1 OR json_extract(a.target,'$.session_id')=?1) AND ((a.verb IN('\"dispatch\"','\"replace\"') AND EXISTS(SELECT 1 FROM executions e WHERE e.admission_id=a.id AND e.session_id=?1 AND e.generation=?2)) OR a.verb IN('\"send\"','\"steer\"','\"interrupt\"')) ORDER BY CASE a.verb WHEN '\"interrupt\"' THEN 0 WHEN '\"steer\"' THEN 1 ELSE 2 END,a.id LIMIT 1",rusqlite::params![&identity.session_id,i64::try_from(identity.generation).map_err(|_|ErrorCode::Storage)?],|r|r.get(0)).optional().map_err(crate::journal::metadata_error)
         })?;
         if let Some(id) = next {
             let _ = self.journal.queue_native(id, &unix_now);

@@ -102,7 +102,7 @@ pub(crate) fn effect_request(
         .map_err(storage)?;
     let (principal, request, target, session) = row.ok_or(ErrorCode::UnknownTarget)?;
     let request: ControlRequest = serde_json::from_str(&request).map_err(storage)?;
-    let target = if matches!(request.action, Action::Dispatch(_)) {
+    let target = if matches!(request.action, Action::Dispatch(_) | Action::Replace(_)) {
         let session_id = session.ok_or(ErrorCode::UnknownTarget)?;
         let generation: i64 = db
             .query_row(
@@ -121,6 +121,24 @@ pub(crate) fn effect_request(
         serde_json::from_str(&target).map_err(storage)?
     };
     Ok((principal, request, target))
+}
+
+fn render_replacement_prompt(record: &crate::protocol::ReplacementRecord) -> String {
+    let reason = match record.reason {
+        crate::protocol::ReplaceReason::ContextExhausted => "context_exhausted",
+        crate::protocol::ReplaceReason::Operator => "operator",
+    };
+    let note = record.note.as_deref().unwrap_or("none");
+    format!(
+        "Lane replacement ({reason}, generation {} -> {}).\nOriginal brief: {}\nLast result summary: {}\nNote: {note}\nYour worktree is {} at {}, dirty={}.",
+        record.from_generation,
+        record.to_generation,
+        record.task.brief,
+        record.last_result.summary,
+        record.worktree,
+        record.result_revision,
+        record.dirty,
+    )
 }
 
 fn addressed(target: &Target) -> Result<(&str, u64), ErrorCode> {
@@ -433,7 +451,7 @@ impl Journal {
     ) -> Result<ResolvedDispatch, ErrorCode> {
         let now = clock()?;
         let configuration = journal::config(db)?;
-        let mut selected = if matches!(request.action, Action::Dispatch(_)) {
+        let mut selected = if matches!(request.action, Action::Dispatch(_) | Action::Replace(_)) {
             let (session, generation) = addressed(target)?;
             let current: bool = db
                 .query_row(
@@ -577,7 +595,11 @@ impl Journal {
         let (principal, request, target) = effect_request(&tx, id)?;
         if !matches!(
             request.action,
-            Action::Dispatch(_) | Action::Send(_) | Action::Steer(_) | Action::Interrupt(_)
+            Action::Dispatch(_)
+                | Action::Replace(_)
+                | Action::Send(_)
+                | Action::Steer(_)
+                | Action::Interrupt(_)
         ) {
             return Err(ErrorCode::NotSupported);
         }
@@ -734,6 +756,25 @@ impl Journal {
                     native_session_id: native.native_session_id.clone(),
                     turn_id: format!("turn-{id}"),
                     text: args.brief.clone(),
+                }
+            }
+            Action::Replace(_) => {
+                if active.is_some() {
+                    return Ok(None);
+                }
+                let raw: String = tx
+                    .query_row(
+                        "SELECT record FROM replacements WHERE admission_id=?1 AND record IS NOT NULL",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .map_err(storage)?;
+                let record: crate::protocol::ReplacementRecord =
+                    serde_json::from_str(&raw).map_err(storage)?;
+                Command::Prompt {
+                    native_session_id: native.native_session_id.clone(),
+                    turn_id: format!("turn-{id}"),
+                    text: render_replacement_prompt(&record),
                 }
             }
             Action::Send(args) => {

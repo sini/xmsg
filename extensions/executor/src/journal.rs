@@ -340,6 +340,46 @@ impl Journal {
                     delegated_verbs: template.lifecycle_verbs.clone(),
                 });
             }
+            if let (
+                Action::Stop(_),
+                Target::Execution {
+                    session_id,
+                    generation: stop_gen,
+                },
+            ) = (&request.action, target)
+            {
+                tx.execute(
+                    "UPDATE replacements SET state='cancelled' WHERE session_id=?1 AND from_generation=?2 AND state IN('admitted','stopped')",
+                    params![session_id, sql_u64(*stop_gen)?],
+                )
+                .map_err(storage)?;
+            }
+            if let (
+                Action::Replace(args),
+                Target::Execution {
+                    session_id,
+                    generation: from_gen,
+                },
+            ) = (&request.action, target)
+            {
+                tx.execute(
+                    "UPDATE admissions SET session_id=?1 WHERE id=?2",
+                    params![session_id, id],
+                )
+                .map_err(storage)?;
+                tx.execute(
+                    "INSERT INTO replacements(admission_id,session_id,from_generation,reason,note,state,record,next_workspace,created_at) VALUES(?1,?2,?3,?4,?5,'admitted',NULL,NULL,?6)",
+                    params![
+                        id,
+                        session_id,
+                        sql_u64(*from_gen)?,
+                        serde_json::to_string(&args.reason).map_err(storage)?,
+                        args.note,
+                        now,
+                    ],
+                )
+                .map_err(storage)?;
+            }
             Admission::Durable {
                 admission_id: format!("admission-{id}"),
                 generation,
@@ -1133,6 +1173,35 @@ pub(crate) fn admit_new(
     ) && runtime_disabled(tx)?
     {
         return Err(ErrorCode::ProfileDenied);
+    }
+    if let (
+        Action::Replace(_),
+        Target::Execution {
+            session_id,
+            generation,
+        },
+    ) = (&request.action, &target)
+    {
+        let launched: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND state NOT IN('reserved'))",
+                params![session_id, sql_u64(*generation)?],
+                |r| r.get(0),
+            )
+            .map_err(storage)?;
+        if !launched {
+            return Err(ErrorCode::UnknownTarget);
+        }
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM replacements WHERE session_id=?1 AND state IN('admitted','stopped'))",
+                [session_id],
+                |r| r.get(0),
+            )
+            .map_err(storage)?;
+        if exists {
+            return Err(ErrorCode::RequestConflict);
+        }
     }
     Ok((target, resolved))
 }
