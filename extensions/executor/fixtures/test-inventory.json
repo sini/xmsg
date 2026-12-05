@@ -378,6 +378,7 @@
   "supervisor::tests::a_stop_admitted_after_the_runtime_died_settles_stopped",
   "supervisor::tests::a_supervisor_socket_from_the_old_layout_is_still_found",
   "supervisor::tests::a_teammate_trusted_by_a_daemon_prefix_entry_becomes_ready",
+  "supervisor::tests::a_workspace_refused_after_its_reservation_reads_failed_in_status",
   "supervisor::tests::admitted_stop_is_executed_by_the_serve_pass_and_reports_stopped",
   "supervisor::tests::amendment_10_retry_after_record_failed_and_launch_failed",
   "supervisor::tests::amendment_12_replace_stop_effect_row_and_redo_on_restart",

@@ -1282,7 +1282,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             assert_eq!(reply.pre_launch_failure, replay.pre_launch_failure);
             if let Some(status) = reply.status {
                 assert_eq!(status.source, crate::protocol::ObservationSource::Journal);
-                assert_eq!(status.state, crate::protocol::SessionState::Unknown);
+                assert_eq!(status.state, crate::protocol::SessionState::Failed);
             }
             if let Some(result) = reply.result {
                 assert_eq!(result.outcome, crate::protocol::Outcome::Failed);
@@ -7162,6 +7162,86 @@ fn a_launch_failing_after_its_reservation_is_recorded_and_shown_in_session_statu
         reply.status.unwrap().state,
         crate::protocol::SessionState::Starting
     );
+}
+/// A workspace that cannot be prepared after the reservation (an unwritable approved root) is a
+/// configuration refusal, and Status reads `failed` with the failure for both target forms.
+#[test]
+fn a_workspace_refused_after_its_reservation_reads_failed_in_status() {
+    let mut h = replace_harness(false);
+    let roots = h._f.dir.path().join("worktrees");
+    fs::set_permissions(&roots, fs::Permissions::from_mode(0o500)).unwrap();
+    h.service
+        .lifecycle(
+            peer(),
+            ControlRequest::dispatch("dispatch-1".into(), "initial brief".into()),
+            h.now,
+        )
+        .unwrap();
+    let launched = crate::operator::dispatch_once_inner(
+        &h.service,
+        &h.configuration,
+        &mut h.launched,
+        Some(h.fixture.clone()),
+    );
+    fs::set_permissions(&roots, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(launched.unwrap_err(), ErrorCode::InvalidConfiguration);
+    assert!(
+        h.service
+            .journal
+            .lock()
+            .unwrap()
+            .execution("session-1", 1)
+            .unwrap()
+            .is_some(),
+        "the launch did not fail after its reservation"
+    );
+    for (id, target) in [
+        (
+            "status-session",
+            Target::Session {
+                session_id: "session-1".into(),
+            },
+        ),
+        (
+            "status-execution",
+            Target::Execution {
+                session_id: "session-1".into(),
+                generation: 1,
+            },
+        ),
+    ] {
+        let reply = h
+            .service
+            .lifecycle(
+                peer(),
+                ControlRequest {
+                    version: 1,
+                    request_id: id.into(),
+                    target: Some(target),
+                    action: Action::Status(crate::protocol::ReadArgs {
+                        max_events: 10,
+                        max_text_bytes: 4096,
+                    }),
+                    deadline: None,
+                },
+                h.now,
+            )
+            .unwrap();
+        let status = reply.status.unwrap();
+        assert_eq!(status.state, crate::protocol::SessionState::Failed, "{id}");
+        assert!(!status.ready, "{id}");
+        let Some(crate::control::PreLaunchFailure::Failed { code, detail, .. }) =
+            reply.pre_launch_failure
+        else {
+            panic!("{id}: no pre_launch_failure in status");
+        };
+        assert_eq!(code, ErrorCode::InvalidConfiguration, "{id}");
+        assert!(
+            detail.is_some_and(|d| d.starts_with("workspace refused execution")),
+            "{id}"
+        );
+    }
+    cleanup_launched(&mut h);
 }
 /// The runtime layout fits ordinary roots; a root it cannot fit is refused up front, naming
 /// the limit and the computed length.

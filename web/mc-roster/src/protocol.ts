@@ -456,7 +456,7 @@ export interface ExecutorSessionRow {
   harness: string;
   repo_identity: string;
   base_revision: string;
-  state: "starting" | "working" | "needs_human" | "background" | "unknown" | "stopped" | "closed";
+  state: "starting" | "working" | "needs_human" | "background" | "unknown" | "stopped" | "closed" | "failed";
   attention: ExecutorAttention;
   ready: boolean;
   address: string | null;
@@ -842,6 +842,7 @@ const EXECUTOR_SESSION_STATES = new Set([
   "unknown",
   "stopped",
   "closed",
+  "failed",
 ]);
 const EXECUTOR_CLOSE_FALLBACKS = new Set(["stop"]);
 

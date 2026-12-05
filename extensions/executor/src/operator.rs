@@ -898,7 +898,16 @@ pub(crate) fn dispatch_once_inner(
         };
         crate::supervisor::SupervisorController::new(runtime)
             .start_admitted_tracked(service, id, &crate::runtime_process::unix_now, launched)
-            .map_err(|error| (ErrorCode::AttestationUnavailable, error.to_string()))
+            .map_err(|error| {
+                let code = match error {
+                    // The owner's workspace could not be prepared: a configuration refusal.
+                    crate::supervisor::SupervisorError::Workspace(_) => {
+                        ErrorCode::InvalidConfiguration
+                    }
+                    _ => ErrorCode::AttestationUnavailable,
+                };
+                (code, error.to_string())
+            })
     })();
     if let Err((code, detail)) = &result {
         service
