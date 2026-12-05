@@ -183,6 +183,92 @@ async fn a_prefix_claims_no_name_outside_its_teammate_ids() {
 }
 
 #[tokio::test]
+async fn no_prefix_but_team_is_ever_consulted() {
+    let state = state();
+    let (frames, task, _connection) = register(
+        state.clone(),
+        trust(&[("w_*", this_exe())]),
+        me(),
+        &format!("w_{ID}"),
+    )
+    .await;
+    assert!(
+        frames.contains("no trusted executable configured"),
+        "a prefix other than team_* admitted a registration: {frames}"
+    );
+    assert!(!task.await.unwrap());
+    assert!(state.svc_store.read().unwrap().is_empty());
+}
+
+/// `xmsg serve` with these `--svc-exe` keys: `None` once it is serving, else its exit code.
+fn serve_with(key: &str) -> Option<i32> {
+    let home = tempfile::tempdir().unwrap();
+    let run = home.path().join("run");
+    std::fs::create_dir(&run).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let register = run.join("register.sock");
+    let mut child = spawn::command(env!("CARGO_BIN_EXE_xmsg"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("XDG_RUNTIME_DIR", &run)
+        .args(["serve", "--db-path"])
+        .arg(home.path().join("bus.db"))
+        .arg("--sessions-dir")
+        .arg(home.path().join("sessions"))
+        .arg("--http-sock")
+        .arg(run.join("http.sock"))
+        .arg("--register-sock")
+        .arg(&register)
+        .arg("--agent-sock")
+        .arg(run.join("agent.sock"))
+        .arg("--svc-exe")
+        .arg(format!("{key}={}", this_exe().display()))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(home.path().join("stderr")).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            eprintln!(
+                "serve with {key} exited: {}",
+                std::fs::read_to_string(home.path().join("stderr")).unwrap_or_default()
+            );
+            return Some(status.code().unwrap_or(-1));
+        }
+        if std::os::unix::net::UnixStream::connect(&register).is_ok() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "serve neither started nor exited"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn serve_refuses_any_prefix_but_team() {
+    assert_eq!(
+        serve_with("team_*"),
+        None,
+        "serve refused team_* (positive control)"
+    );
+    assert_eq!(
+        serve_with("worker_*"),
+        Some(2),
+        "serve started with worker_*"
+    );
+}
+
+#[tokio::test]
 async fn an_exact_entry_is_never_widened_to_the_prefix() {
     let state = state();
     let name = format!("team_{ID}");
@@ -290,7 +376,9 @@ async fn a_teammate_registration_ends_with_its_connection() {
 fn prefix_entries_are_validated() {
     assert_eq!(svc::validate_svc_exe_key("team_*"), Ok(()));
     assert_eq!(svc::validate_svc_exe_key("agent-quota"), Ok(()));
-    for bad in ["*", "team*", "te*am_*", "team_*_*", "xmsg_*", "_*"] {
+    for bad in [
+        "*", "team*", "te*am_*", "team_*_*", "xmsg_*", "_*", "worker_*", "teams_*", "Team_*",
+    ] {
         assert!(svc::validate_svc_exe_key(bad).is_err(), "{bad} accepted");
     }
     assert!(svc::is_teammate_id(ID));
