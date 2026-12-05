@@ -129,13 +129,31 @@ impl Journal {
           CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,team_id TEXT NOT NULL,generation INTEGER NOT NULL,active_turn TEXT,state TEXT NOT NULL,profile_id TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS admissions(id INTEGER PRIMARY KEY AUTOINCREMENT,principal TEXT NOT NULL,request_id TEXT NOT NULL,verb TEXT NOT NULL,target TEXT NOT NULL,policy_revision INTEGER NOT NULL,payload TEXT NOT NULL,resolved TEXT NOT NULL,session_id TEXT,UNIQUE(principal,request_id));
           CREATE TABLE IF NOT EXISTS decisions(approval_id TEXT PRIMARY KEY,request_id TEXT NOT NULL,session_id TEXT NOT NULL,generation INTEGER NOT NULL,turn_id TEXT NOT NULL,decision TEXT NOT NULL,payload TEXT NOT NULL);
-          CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,principal TEXT,request_id TEXT NOT NULL,event TEXT NOT NULL,at INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,principal TEXT,request_id TEXT NOT NULL,event TEXT NOT NULL,at INTEGER NOT NULL,carrier_asserted_actor TEXT);
           CREATE TABLE IF NOT EXISTS approvals(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,generation INTEGER NOT NULL,turn_id TEXT NOT NULL,operation_digest TEXT NOT NULL,policy_revision TEXT NOT NULL,expires_at INTEGER NOT NULL,option_id TEXT NOT NULL,consumed INTEGER NOT NULL DEFAULT 0);").map_err(storage)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS runtime_control(singleton INTEGER PRIMARY KEY CHECK(singleton=1),disabled INTEGER NOT NULL CHECK(disabled IN(0,1))); INSERT OR IGNORE INTO runtime_control VALUES(1,0);").map_err(storage)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS caller_receipts(admission_id INTEGER PRIMARY KEY,receipt TEXT NOT NULL); CREATE TABLE IF NOT EXISTS caller_revocations(record_id TEXT NOT NULL,record_revision INTEGER NOT NULL,revoked_at INTEGER NOT NULL,PRIMARY KEY(record_id,record_revision));").map_err(storage)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS owner_record_requests(request_id TEXT PRIMARY KEY,input_digest TEXT NOT NULL,response_revision INTEGER NOT NULL);").map_err(storage)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS session_delegations(principal TEXT NOT NULL,session_id TEXT NOT NULL,generation INTEGER NOT NULL,verb TEXT NOT NULL,team_id TEXT NOT NULL,profile_id TEXT NOT NULL,policy_revision INTEGER NOT NULL,dispatch_admission INTEGER NOT NULL,PRIMARY KEY(principal,session_id,generation,verb));").map_err(storage)?;
         let mut db = db;
+        {
+            let migration = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage)?;
+            let present: bool = migration.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('audit') WHERE name='carrier_asserted_actor')",
+                [], |row| row.get(0),
+            ).map_err(storage)?;
+            if !present {
+                migration
+                    .execute(
+                        "ALTER TABLE audit ADD COLUMN carrier_asserted_actor TEXT",
+                        [],
+                    )
+                    .map_err(storage)?;
+            }
+            migration.commit().map_err(storage)?;
+        }
         reconcile_control(&mut db, configuration)?;
         crate::execution::initialize(&db)?;
         crate::lifecycle::initialize(&db)?;
@@ -703,12 +721,12 @@ impl Journal {
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
     ) -> Result<ControlReply, ErrorCode> {
         request.validate().map_err(|_| ErrorCode::MalformedFrame)?;
-        let (input, audit_actor) = match &carrier {
-            None => (input_digest(&request)?, "human-channel"),
+        let (input, asserted_actor) = match &carrier {
+            None => (input_digest(&request)?, None),
             Some(carrier) => {
                 let actor = carrier.validate()?;
                 let bytes = serde_json::to_vec(&(&request, carrier)).map_err(storage)?;
-                (hex::encode(Sha256::digest(bytes)), actor)
+                (hex::encode(Sha256::digest(bytes)), Some(actor))
             }
         };
         let runtime_policy = self.runtime_policy.clone();
@@ -718,9 +736,9 @@ impl Journal {
             .map_err(storage)?;
         let now = clock()?;
         if let Some(reply) = replay(&tx, "human-channel", &request.request_id, &input)? {
-            audit(
+            human_audit(
                 &tx,
-                audit_actor,
+                asserted_actor,
                 &request.request_id,
                 "historical_replay",
                 now,
@@ -830,9 +848,9 @@ impl Journal {
             ],
         )
         .map_err(storage)?;
-        audit(
+        human_audit(
             &tx,
-            audit_actor,
+            asserted_actor,
             &args.approval_id,
             "native_decision_recorded",
             at,
@@ -873,9 +891,9 @@ impl Journal {
             ],
         )
         .map_err(storage)?;
-        audit(
+        human_audit(
             &tx,
-            audit_actor,
+            asserted_actor,
             &request.request_id,
             if native {
                 "native_pending_decision_consumed"
@@ -1270,6 +1288,22 @@ pub(crate) fn audit(
     .map_err(storage)?;
     Ok(())
 }
+fn human_audit(
+    tx: &Transaction<'_>,
+    carrier_asserted_actor: Option<&str>,
+    id: &str,
+    event: &str,
+    now: i64,
+) -> Result<(), ErrorCode> {
+    tx.execute(
+        "INSERT INTO audit(principal,request_id,event,at,carrier_asserted_actor)
+         VALUES('human-channel',?1,?2,?3,?4)",
+        params![id, event, now, carrier_asserted_actor],
+    )
+    .map_err(storage)?;
+    Ok(())
+}
+
 fn session(tx: &Transaction<'_>, id: &str) -> Result<(u64, Option<String>, String), ErrorCode> {
     tx.query_row(
         "SELECT generation,active_turn,profile_id FROM sessions WHERE id=?1",

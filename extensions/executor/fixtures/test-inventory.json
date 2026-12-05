@@ -229,6 +229,7 @@
   "lifecycle::tests::lost_transport_retains_bus_content_without_rebinding_or_relaunch",
   "lifecycle::tests::mandatory_provenance_or_confirmed_interrupt_cannot_be_advertised_into_support",
   "lifecycle::tests::mission_control_human_decision_keeps_carrier_in_journal_and_status",
+  "lifecycle::tests::mission_control_human_door_refuses_oversize_control_and_format_fields",
   "lifecycle::tests::mixed_v1_turn_budget_decoders",
   "lifecycle::tests::native_approval_requires_current_explicit_confirmation_and_one_use_option",
   "lifecycle::tests::native_child_observations_never_create_prompts_dispatches_or_grants",

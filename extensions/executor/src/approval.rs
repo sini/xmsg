@@ -193,7 +193,14 @@ impl HumanCarrier {
             actor,
         } = self;
         for (value, max) in [(issuer, 2048), (subject, 512), (actor, 512)] {
-            if value.trim().is_empty() || value.len() > max || value.chars().any(char::is_control) {
+            if value.trim().is_empty()
+                || value.len() > max
+                || value.chars().any(|ch| {
+                    ch.is_control()
+                        || unicode_general_category::get_general_category(ch)
+                            == unicode_general_category::GeneralCategory::Format
+                })
+            {
                 return Err(ErrorCode::MalformedFrame);
             }
         }
