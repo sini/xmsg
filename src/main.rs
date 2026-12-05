@@ -127,6 +127,9 @@ enum Commands {
 
     /// Manage declared plugin harness descriptors on the local daemon
     Harness(operator::HarnessArgs),
+
+    /// Capture or verify an online state-only SQLite backup
+    Backup(xmsg::backup::BackupArgs),
 }
 
 #[derive(Parser, Debug)]
@@ -640,6 +643,33 @@ fn main_from_args(
         Commands::Tag(args) => operator::tag(args)?,
         Commands::Locate(args) => operator::locate(args)?,
         Commands::Harness(args) => operator::harness(args)?,
+        Commands::Backup(args) => {
+            if args.verify {
+                let manifest = xmsg::backup::verify_backup_dir(&args.dir)?;
+                println!(
+                    "backup verified: {} store(s) ({})",
+                    manifest.stores.len(),
+                    args.dir.display()
+                );
+            } else {
+                let db_path = resolve_db_path_checked(args.db_path)?;
+                let collector_dir = args
+                    .collector_dir
+                    .map(|p| {
+                        let lookup = xmsg::install_paths::SystemHomeLookup;
+                        let env = xmsg::install_paths::ResolveEnv::from_process(&lookup);
+                        xmsg::install_paths::expand_explicit_path(&p, &env)
+                    })
+                    .transpose()?;
+                let manifest =
+                    xmsg::backup::backup_to_dir(&db_path, collector_dir.as_deref(), &args.dir)?;
+                println!(
+                    "backup complete: {} store(s) -> {}",
+                    manifest.stores.len(),
+                    args.dir.display()
+                );
+            }
+        }
         Commands::Watch(args) => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()

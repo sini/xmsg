@@ -9,6 +9,8 @@ pub mod agy;
 #[cfg(feature = "daemon")]
 pub mod attachments;
 #[cfg(feature = "daemon")]
+pub mod backup;
+#[cfg(feature = "daemon")]
 pub mod build_meta;
 #[cfg(feature = "daemon")]
 pub mod caller_attribution;

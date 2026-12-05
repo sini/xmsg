@@ -1,0 +1,259 @@
+use rusqlite::{Connection, OpenFlags};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use xmsg::backup::{
+    backup_to_dir, verify_backup_dir, COMPLETED_FILENAME, EXCLUDED_ENTRIES, MANIFEST_FILENAME,
+};
+
+fn count_canary_in_tree(root: &Path, canary: &[u8]) -> usize {
+    let mut hits = 0;
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            hits += count_canary_in_tree(&path, canary);
+        } else if path.is_file() {
+            let bytes = fs::read(&path).unwrap();
+            if bytes.windows(canary.len()).any(|w| w == canary) {
+                hits += 1;
+            }
+        }
+    }
+    hits
+}
+
+#[test]
+fn dcnm_online_backup_is_consistent_while_daemon_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_root = dir.path().join("state");
+    fs::create_dir_all(&state_root).unwrap();
+    let db_path = state_root.join("xmsg.db");
+    let observe_path = state_root.join("xmsg.db.observe.sqlite");
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        xmsg::storage::init_db(&conn).unwrap();
+        for i in 0..10 {
+            conn.execute(
+                "INSERT INTO messages(id, created_at, session_id, from_name, bytes, outcome) VALUES(?1, ?2, 's1', 'a', 10, 'queued')",
+                rusqlite::params![format!("init-{i}"), 1700000000 + i],
+            )
+            .unwrap();
+        }
+    }
+    {
+        let obs = Connection::open(&observe_path).unwrap();
+        obs.execute_batch(
+            "PRAGMA journal_mode = DELETE;
+             CREATE TABLE events(seq INTEGER PRIMARY KEY, body TEXT NOT NULL);",
+        )
+        .unwrap();
+        obs.execute("INSERT INTO events(seq, body) VALUES(1, 'ok')", [])
+            .unwrap();
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer_stop = stop.clone();
+    let writer_db = db_path.clone();
+    let writer = std::thread::spawn(move || {
+        let conn = Connection::open(&writer_db).unwrap();
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let mut seq = 0i64;
+        while !writer_stop.load(Ordering::Relaxed) {
+            conn.execute(
+                "INSERT INTO messages(id, created_at, session_id, from_name, bytes, outcome) VALUES(?1, ?2, 's1', 'a', 10, 'queued')",
+                rusqlite::params![format!("live-{seq}"), 1700001000 + seq],
+            )
+            .unwrap();
+            seq += 1;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        seq
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let backup_dir = dir.path().join("backup-online");
+    let manifest = backup_to_dir(&db_path, None, &backup_dir).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    let written = writer.join().unwrap();
+
+    assert_eq!(manifest.stores.len(), 2);
+    let verified = verify_backup_dir(&backup_dir).unwrap();
+    assert_eq!(verified, manifest);
+
+    // Standalone open without -wal/-shm sidecars.
+    assert!(!backup_dir.join("primary.sqlite-wal").exists());
+    assert!(!backup_dir.join("primary.sqlite-shm").exists());
+    let ro = Connection::open_with_flags(
+        backup_dir.join("primary.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let integrity: String = ro
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+    let count: i64 = ro
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert!(count >= 10 && count <= 10 + written);
+}
+
+#[test]
+fn dcnm_torn_set_and_tampered_hash_fail_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("xmsg.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        xmsg::storage::init_db(&conn).unwrap();
+    }
+    let backup_dir = dir.path().join("backup-set");
+    backup_to_dir(&db_path, None, &backup_dir).unwrap();
+    assert!(verify_backup_dir(&backup_dir).is_ok());
+
+    // 1. Torn set: remove COMPLETED marker -> verify must fail.
+    let marker = backup_dir.join(COMPLETED_FILENAME);
+    let saved_marker = fs::read(&marker).unwrap();
+    fs::remove_file(&marker).unwrap();
+    let err = verify_backup_dir(&backup_dir).unwrap_err().to_string();
+    assert!(err.contains("COMPLETED"), "{err}");
+    fs::write(&marker, saved_marker).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert!(verify_backup_dir(&backup_dir).is_ok());
+
+    // 2. Unexpected file in backup dir -> verify must fail.
+    let stray = backup_dir.join("stray.txt");
+    fs::write(&stray, b"stray").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&stray, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let err = verify_backup_dir(&backup_dir).unwrap_err().to_string();
+    assert!(err.contains("unexpected file"), "{err}");
+    fs::remove_file(&stray).unwrap();
+
+    // 3. Tampered store file -> verify must fail on sha256 mismatch.
+    let primary_copy = backup_dir.join("primary.sqlite");
+    let mut bytes = fs::read(&primary_copy).unwrap();
+    bytes[0] ^= 0xff;
+    fs::write(&primary_copy, bytes).unwrap();
+    let err = verify_backup_dir(&backup_dir).unwrap_err().to_string();
+    assert!(err.contains("sha256 mismatch"), "{err}");
+}
+
+#[test]
+fn dcnm_excluded_entries_and_keys_are_absent_with_planted_control() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_root = dir.path().join("state");
+    fs::create_dir_all(state_root.join("install")).unwrap();
+    fs::create_dir_all(state_root.join("logs")).unwrap();
+    fs::create_dir_all(state_root.join("enroll")).unwrap();
+    let db_path = state_root.join("xmsg.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        xmsg::storage::init_db(&conn).unwrap();
+    }
+
+    let canary = b"DCNM_EXCLUDED_SECRET_CANARY_KEY_9911";
+    for rel in [
+        "serve.lock",
+        "owner.json",
+        "install/claude",
+        "staging-cache",
+        "logs/xmsg.log",
+        "enroll/leaf.key",
+        "peers.json",
+        "authority.sqlite",
+    ] {
+        fs::write(state_root.join(rel), canary).unwrap();
+    }
+    // Positive control: canary is present in the source state root.
+    assert_eq!(count_canary_in_tree(&state_root, canary), 8);
+
+    let backup_dir = dir.path().join("backup-out");
+    let bin = env!("CARGO_BIN_EXE_xmsg");
+    let out = Command::new(bin)
+        .args(["backup", "--db-path"])
+        .arg(&db_path)
+        .arg(&backup_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "backup failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let verify_out = Command::new(bin)
+        .args(["backup", "--verify"])
+        .arg(&backup_dir)
+        .output()
+        .unwrap();
+    assert!(
+        verify_out.status.success(),
+        "verify failed: {}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+
+    // Excluded files and canary must be completely absent from backup_dir.
+    assert_eq!(count_canary_in_tree(&backup_dir, canary), 0);
+    let manifest_raw = fs::read_to_string(backup_dir.join(MANIFEST_FILENAME)).unwrap();
+    for entry in EXCLUDED_ENTRIES {
+        assert!(manifest_raw.contains(entry), "missing exclusion {entry}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn dcnm_backup_enforces_private_modes_and_refuses_group_world_readable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("xmsg.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        xmsg::storage::init_db(&conn).unwrap();
+    }
+
+    let backup_dir = dir.path().join("backup-private");
+    backup_to_dir(&db_path, None, &backup_dir).unwrap();
+
+    let dir_mode = fs::metadata(&backup_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700, "backup dir must be 0700");
+
+    for entry in fs::read_dir(&backup_dir).unwrap() {
+        let entry = entry.unwrap();
+        let mode = fs::metadata(entry.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "backup file {:?} must be 0600", entry.path());
+    }
+
+    // Existing world/group-readable target is refused by backup_to_dir and verify_backup_dir.
+    let existing_open = dir.path().join("existing-open");
+    fs::create_dir(&existing_open).unwrap();
+    fs::set_permissions(&existing_open, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(backup_to_dir(&db_path, None, &existing_open).is_err());
+
+    fs::set_permissions(
+        backup_dir.join("primary.sqlite"),
+        fs::Permissions::from_mode(0o640),
+    )
+    .unwrap();
+    assert!(verify_backup_dir(&backup_dir).is_err());
+
+    fs::set_permissions(
+        backup_dir.join("primary.sqlite"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    fs::set_permissions(&backup_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(verify_backup_dir(&backup_dir).is_err());
+}

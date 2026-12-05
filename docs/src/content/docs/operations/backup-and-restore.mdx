@@ -1,0 +1,52 @@
+---
+title: Backup and restore
+description: Capture and verify an online state-only SQLite snapshot of an xmsg node.
+---
+
+Status: backup available; restore planned.
+
+`xmsg backup` captures an online, consistent snapshot of a node's state-only
+SQLite stores without stopping delivery. It uses the SQLite Online Backup API
+on a dedicated read-only connection and never copies a live database file or its
+WAL/SHM sidecars directly.
+
+## Capture a backup
+
+```sh
+xmsg backup /path/to/backup-set
+```
+
+By default, `xmsg backup` resolves the primary database at
+`<state_root>/xmsg.db` (override with `--db-path` or `XMSG_DB_PATH`). It
+includes:
+
+- `primary.sqlite` (`xmsg.db`: messages, attachments, pairing, activity, and CA metadata rows)
+- `observe.sqlite` (`xmsg.db.observe.sqlite`, when present)
+- `collector.sqlite` (when `--collector-dir <dir>` is supplied and `collector.sqlite` is present)
+
+The backup is staged in an owner-private (`0700`) directory on the destination
+filesystem, verified with `PRAGMA integrity_check`, recorded in `manifest.json`
+(with per-store schema fingerprints, sizes, SHA-256 digests, and exclusions),
+and sealed last with a `COMPLETED` marker before atomic rename.
+
+## Verify a backup
+
+```sh
+xmsg backup --verify /path/to/backup-set
+```
+
+Verification checks the `COMPLETED` marker against `manifest.json`, rejects
+torn sets, symlinks, or unexpected files, checks every store's size and SHA-256
+digest, and opens each image read-only to verify `PRAGMA integrity_check` and
+its schema fingerprint.
+
+## Exclusions
+
+State-only backups exclude non-SQLite state-root entries (`serve.lock`,
+`owner.json`, `install/claude`, `staging-cache`, `logs`, `enroll/`,
+`peers.json`), `authority.sqlite`, executor companion state, and leaf keys or
+credentials.
+
+## Restore
+
+Restore (`xmsg restore`) is planned and not yet implemented.

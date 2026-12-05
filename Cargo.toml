@@ -33,7 +33,7 @@ thiserror = "2.0"
 gethostname = { version = "1.1", optional = true }
 unicode-general-category = { version = "1.1", optional = true }
 regex = { version = "1.11", optional = true }
-rusqlite = { optional = true, version = "0.40", features = ["bundled"] }
+rusqlite = { optional = true, version = "0.40", features = ["bundled", "backup"] }
 ulid = { version = "1.2", optional = true }
 reqwest = { optional = true, version = "0.12", default-features = false, features = ["json", "blocking", "rustls-tls-native-roots"] }
 rustls = { optional = true, version = "0.23.45", default-features = false, features = ["ring", "std", "tls12", "logging"] }
@@ -572,6 +572,10 @@ required-features = ["daemon"]
 [[test]]
 name = "gate_dtxj_export"
 path = "tests/gate_dtxj_export.rs"
+required-features = ["daemon"]
+[[test]]
+name = "gate_dcnm_backup"
+path = "tests/gate_dcnm_backup.rs"
 required-features = ["daemon"]
 [[test]]
 name = "doctor"
