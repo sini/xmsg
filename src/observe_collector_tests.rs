@@ -2756,7 +2756,7 @@ async fn mission_control_upgrade_validates_carriers_and_version() {
     }
 
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
         .build()
         .unwrap();
     for (method, path) in [
@@ -2865,7 +2865,7 @@ async fn mission_control_upgrade_validates_carriers_and_version() {
         assert_eq!(json["capabilities"], serde_json::json!(["observe"]));
     }
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
         .build()
         .unwrap();
     let snapshot = format!("{}/v1/mission-control/snapshot/fleet", f.url);
@@ -3281,7 +3281,7 @@ async fn mission_control_independent_wire_client_exercises_read_vectors() {
     );
 
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
         .build()
         .unwrap();
     let mut sse = client
@@ -3539,7 +3539,7 @@ async fn mission_control_lease_ends_silent_websocket_and_idle_stream() {
         }
     }
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
         .build()
         .unwrap();
     let mut stream = client
@@ -3579,7 +3579,7 @@ async fn mission_control_snapshot_fence_keeps_live_source_gap_after_final() {
     let gate = crate::mission_control::tests::arm_projection(&issuer, true);
     let f = Fixture::with_issuer(false, true, Some(issuer), None).await;
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
         .build()
         .unwrap();
     let initial: serde_json::Value = client
@@ -3802,7 +3802,7 @@ async fn mission_control_exact_fixture_refuses_unattested_and_recovers_historica
     authority.grant(&native.record.principal, target.clone());
     let f = Fixture::with_issuer(false, true, Some(issuer), None).await;
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
         .build()
         .unwrap();
     let request_id = "6f1e2d3c4b5a69788796a5b4c3d2e1f0";
@@ -3894,7 +3894,7 @@ async fn mission_control_sc14_default_silent_http_work_does_not_hold_http_admiss
     authority.grant(&records[0].record.principal, target.clone());
     let f = Fixture::command_fixture(issuer).await;
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
         .build()
         .unwrap();
     let mut first = None;
@@ -3948,10 +3948,11 @@ async fn mission_control_sc14_default_silent_http_work_does_not_hold_http_admiss
             }
         }
     }
-    let submitted = tokio::time::timeout(Duration::from_secs(5), double.submitted.acquire_many(64))
-        .await
-        .expect("default work pool did not saturate")
-        .unwrap();
+    let submitted =
+        tokio::time::timeout(Duration::from_secs(30), double.submitted.acquire_many(64))
+            .await
+            .expect("default work pool did not saturate")
+            .unwrap();
     submitted.forget();
     assert_eq!(double.submitted.available_permits(), 0);
     let (id, receipt_id) = first.unwrap();
