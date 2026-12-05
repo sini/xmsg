@@ -450,6 +450,8 @@ export interface ExecutorAttention {
   pending_approval?: ExecutorPendingApproval;
 }
 
+export type ExecutorBackend = "headless" | "tmux";
+
 export interface ExecutorSessionRow {
   session_id: string;
   generation: number;
@@ -462,6 +464,8 @@ export interface ExecutorSessionRow {
   ready: boolean;
   address: string | null;
   observed_at: number;
+  backend?: ExecutorBackend;
+  attach_command?: string;
   exit_code?: number;
   close_fallback?: "stop";
   pre_launch_failure?: string;
@@ -475,6 +479,7 @@ export interface ExecutorTemplateRow {
   repo_identity: string;
   base_revision: string;
   profile_mode: string;
+  backend?: ExecutorBackend;
   template_identity?: string;
   policy_revision?: string;
   profile_id?: string;
@@ -854,12 +859,13 @@ const EXECUTOR_SESSION_STATES = new Set([
   "closed",
   "failed",
 ]);
+const EXECUTOR_BACKENDS = new Set(["headless", "tmux"]);
 const EXECUTOR_CLOSE_FALLBACKS = new Set(["stop"]);
 
 function decodeExecutorTemplate(item: unknown): ExecutorTemplateRow {
   const t = asObject(item, "executor.template", new Set([
     "team_id", "harness", "model", "repo_identity", "base_revision", "profile_mode",
-    "template_identity", "policy_revision", "profile_id",
+    "template_identity", "policy_revision", "profile_id", "backend",
   ]));
   const m = asObject(t.model, "executor.template.model", new Set(["provider", "name"]));
   return {
@@ -872,6 +878,7 @@ function decodeExecutorTemplate(item: unknown): ExecutorTemplateRow {
     repo_identity: asString(t.repo_identity, "executor.template.repo_identity"),
     base_revision: asString(t.base_revision, "executor.template.base_revision"),
     profile_mode: asString(t.profile_mode, "executor.template.profile_mode"),
+    ...(t.backend === undefined ? {} : { backend: asEnum<ExecutorBackend>(t.backend, EXECUTOR_BACKENDS, "executor.template.backend") }),
     ...(t.template_identity === undefined ? {} : { template_identity: asString(t.template_identity, "executor.template.template_identity") }),
     ...(t.policy_revision === undefined ? {} : { policy_revision: asString(t.policy_revision, "executor.template.policy_revision") }),
     ...(t.profile_id === undefined ? {} : { profile_id: asString(t.profile_id, "executor.template.profile_id") }),
@@ -913,6 +920,8 @@ function decodeExecutorView(raw: unknown): ExecutorView {
         "address",
         "observed_at",
         "exit_code",
+        "backend",
+        "attach_command",
         "close_fallback",
         "pre_launch_failure",
         "replacement",
@@ -958,6 +967,12 @@ function decodeExecutorView(raw: unknown): ExecutorView {
       address: s.address === null ? null : asString(s.address, "executor.session.address"),
       observed_at: asInt(s.observed_at, "executor.session.observed_at", 0),
     };
+    if (s.backend !== undefined) {
+      row.backend = asEnum(s.backend, EXECUTOR_BACKENDS, "executor.session.backend");
+    }
+    if (s.attach_command !== undefined) {
+      row.attach_command = asString(s.attach_command, "executor.session.attach_command");
+    }
     if (s.pre_launch_failure !== undefined) {
       row.pre_launch_failure = asString(s.pre_launch_failure, "executor.session.pre_launch_failure");
     }

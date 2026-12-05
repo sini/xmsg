@@ -54,6 +54,15 @@ pub enum EnvironmentBackend {
     },
 }
 
+impl EnvironmentBackend {
+    pub(crate) fn multiplexer_kind(&self) -> Option<MultiplexerKind> {
+        match self {
+            Self::Headless => None,
+            Self::Multiplexer { adapter } => Some(*adapter),
+        }
+    }
+}
+
 /// The terminal multiplexers an environment can name. Only tmux has an adapter; the others are
 /// refused by `check-config` until theirs exists.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -1095,6 +1104,8 @@ pub struct ListReport {
 #[serde(deny_unknown_fields)]
 pub struct SessionSummary {
     pub team_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<MultiplexerKind>,
     pub harness: Harness,
     pub repo_identity: String,
     pub base_revision: String,
@@ -1107,6 +1118,8 @@ pub struct SessionSummary {
 #[serde(deny_unknown_fields)]
 pub struct TemplateSummary {
     pub team_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<MultiplexerKind>,
     pub harness: Harness,
     pub model: Model,
     pub repo_identity: String,

@@ -203,10 +203,10 @@ impl Delta {
     }
 
     pub(super) fn contains_history(&self) -> bool {
-        !matches!(
-            self,
-            Self::NodeStatus(_) | Self::AttentionCleared { .. } | Self::ExecutorChanged { .. }
-        )
+        if let Self::ExecutorChanged { view } = self {
+            return view.attach_node().is_some();
+        }
+        !matches!(self, Self::NodeStatus(_) | Self::AttentionCleared { .. })
     }
 }
 

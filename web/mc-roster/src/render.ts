@@ -1026,6 +1026,9 @@ export class RosterRenderer {
       panel.appendChild(el("p", "mc-mono", `${executor.session_id}#${executor.generation} · ${executor.harness} · ${executor.team_id}`));
       if (data.address && !descriptor) panel.appendChild(el("p", "mc-mono", data.address));
       panel.appendChild(el("p", "mc-muted", `${executor.repo_identity} · base ${executor.base_revision}`));
+      if (!this.viewer && data.executorLive && executor.backend === "tmux" && executor.attach_command) {
+        panel.appendChild(this.renderAttachCommand(executor.attach_command));
+      }
     }
     const context = !this.viewer && descriptor?.context;
     if (context) {
@@ -1101,6 +1104,27 @@ export class RosterRenderer {
       }
     }
     return panel;
+  }
+
+  private renderAttachCommand(command: string): HTMLElement {
+    const section = el("section");
+    section.appendChild(el("h3", undefined, "Attach to tmux"));
+    section.appendChild(el("pre", "mc-command-review", command));
+    section.appendChild(el("p", "mc-muted", "Run this command in a shell as the executor's user on this host."));
+    const copy = el("button", "mc-btn mc-btn-small", "Copy attach command");
+    copy.type = "button";
+    const status = el("span");
+    status.setAttribute("role", "status");
+    copy.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(command);
+        status.textContent = "Copied";
+      } catch {
+        status.textContent = "Could not copy. Select the command to copy it.";
+      }
+    });
+    section.append(copy, status);
+    return section;
   }
 
   private renderDetail(
@@ -1306,9 +1330,10 @@ export class RosterRenderer {
       tr.appendChild(el("td", "mc-mono", formatAgeMs(serverNowMs - row.observed_at)));
       if (canStop) {
         const actions = el("td");
-        if (row.state !== "stopped" && row.pre_launch_failure === undefined) {
+        if (!["stopped", "closed", "failed"].includes(row.state) && row.pre_launch_failure === undefined) {
           const stop = el("button", "mc-btn", "Stop");
           stop.type = "button";
+          if (row.backend === "tmux") stop.title = "Ask the TUI to quit, then stop it if it does not exit.";
           stop.disabled = cb.command !== null;
           stop.setAttribute("aria-label", `Stop ${row.session_id} generation ${row.generation}`);
           stop.addEventListener("click", () => cb.onPrepare({
@@ -1349,11 +1374,16 @@ export class RosterRenderer {
     const placeholder = el("option", undefined, "Select a template");
     placeholder.value = "";
     template.appendChild(placeholder);
-    for (const item of view.templates) {
-      const option = el("option", undefined,
-        `${item.team_id} · ${item.harness} · ${item.model.provider}/${item.model.name} · ${item.repo_identity}`);
-      option.value = item.team_id;
-      template.appendChild(option);
+    for (const [backend, label] of [["headless", "Headless"], ["tmux", "tmux"]] as const) {
+      const group = el("optgroup");
+      group.label = label;
+      for (const item of view.templates.filter((item) => (item.backend ?? "headless") === backend)) {
+        const option = el("option", undefined,
+          `${item.team_id} · ${item.harness} · ${item.model.provider}/${item.model.name} · ${item.repo_identity}`);
+        option.value = item.team_id;
+        group.appendChild(option);
+      }
+      if (group.childElementCount > 0) template.appendChild(group);
     }
     template.value = cb.launchDraft.team;
 

@@ -363,8 +363,13 @@ def make_handler(state: FixtureState):
                                     ] if launch else [],
                                 }
                                 if launch:
-                                    review["template"] = state.executor_view["templates"][0]
+                                    team_id = msg["target"]["selector"]["team_id"]
+                                    review["template"] = next(t for t in state.executor_view["templates"] if t["team_id"] == team_id)
                                 else:
+                                    session_id = msg["target"]["selector"]["session_id"]
+                                    if any(row["session_id"] == session_id and row.get("backend") == "tmux"
+                                           for row in state.executor_view["sessions"]):
+                                        review["params"] = [{"name": "mode", "value": "graceful"}]
                                     review["attention"] = {"state": "unknown"}
                             ws_send_text(conn, json.dumps({
                                 "v": 1, "type": "prepared", "re": msg["id"], "request_id": request_id,
@@ -1050,6 +1055,8 @@ def main():
                             "ready": False, "address": None, "observed_at": 1795000000000,
                         },
                     ]
+                    attach_command = "tmux -S '/run/user/1000/<img src=x onerror=alert(1)>' attach -t test-session"
+                    base_sessions[5] = {**base_sessions[5], "state": "working", "backend": "tmux", "attach_command": attach_command}
                     state.executor_view = {
                         "node": "laptop-a", "delivery": "delayed", "observed_at": 1795000000000,
                         "available": {"state": "ok"}, "truncated": False, "sessions": base_sessions, "templates": [],
@@ -1076,6 +1083,16 @@ def main():
                     page.keyboard.press("Enter")
                     selection = page.locator("[data-session-panel='executor']")
                     expect(selection.get_by_role("heading", name="s-6", exact=True)).to_be_visible()
+                    expect(selection.get_by_role("heading", name="Attach to tmux")).to_be_visible()
+                    expect(selection.locator("pre")).to_have_text(attach_command)
+                    expect(selection.locator("img")).to_have_count(0)
+                    page.evaluate("""() => {
+                        navigator.clipboard.writeText = (text) => { window.__copiedAttach = text; return Promise.resolve(); };
+                    }""")
+                    selection.get_by_role("button", name="Copy attach command").click()
+                    expect(selection.get_by_role("status")).to_have_text("Copied")
+                    assert page.evaluate("() => window.__copiedAttach") == attach_command
+                    print("tmux detail copies the exact owner command as inert text PASS")
                     expect(selection.get_by_role("button", name="Watch live")).to_have_count(0)
                     expect(selection.get_by_role("button", name="Approve")).to_have_count(0)
                     sub = next(frame["sub"] for frame in state.client_frames[frame_start:]
@@ -1209,6 +1226,8 @@ def main():
                     page.locator("[data-node='laptop-a'] button:has-text('Detail')").click()
                     page.wait_for_selector(".mc-executor-section", timeout=5000)
                     assert page.locator("[data-executor-sessions='laptop-a'] [data-watch-live]").count() == 0
+                    assert page.get_by_role("button", name="Copy attach command").count() == 0
+                    assert attach_command not in page.locator("body").text_content()
                     ctx.close()
                     # Restore the owner scenario the command gesture below starts from.
                     state.scenario = "normal"
@@ -1229,6 +1248,13 @@ def main():
                             "repo_identity": "<script>template</script>", "base_revision": "a" * 40,
                             "profile_mode": "manual", "profile_id": "approval-profile",
                             "policy_revision": "7", "template_identity": "f" * 64,
+                            "backend": "tmux",
+                        }, {
+                            "team_id": "headless-team", "harness": "codex",
+                            "model": {"provider": "fixture", "name": "review-model"},
+                            "repo_identity": "repo", "base_revision": "a" * 40,
+                            "profile_mode": "manual", "profile_id": "approval-profile",
+                            "policy_revision": "7", "template_identity": "e" * 64,
                         }],
                     }
                     ctx = browser.new_context()
@@ -1242,6 +1268,8 @@ def main():
                     assert page.get_by_role("button", name="Stop never-launched generation 1").count() == 0
                     assert page.get_by_role("button", name="Stop s-4 generation 1").count() == 0
                     expect(page.get_by_role("button", name="Stop s-6 generation 1")).to_be_visible()
+                    expect(form.locator("optgroup[label='tmux'] option")).to_have_attribute("value", "<b>team</b>")
+                    expect(form.locator("optgroup[label='Headless'] option")).to_have_attribute("value", "headless-team")
                     form.get_by_label("Template").select_option("<b>team</b>")
                     form.get_by_label("Base revision (optional)").fill("d" * 40)
                     form.get_by_label("Brief").fill("<script>hostile brief</script>\u202e full\nnext line")
@@ -1254,6 +1282,7 @@ def main():
                     assert r"\u{202e}" in review_text and "\u202e" not in review_text
                     assert "<script>template</script>" in review_text and "review-model" in review_text
                     assert "approval-profile" in review_text and '"policy_revision": "7"' in review_text
+                    assert '"backend": "tmux"' in review_text
                     assert review.locator("script").count() == 0
                     assert not any(f["type"] == "commit" for f in state.client_frames[frame_start:])
                     review.get_by_role("button", name="Cancel review").click()
@@ -1273,10 +1302,13 @@ def main():
                     review.get_by_role("button", name="Dismiss command").click()
 
                     stop_start = len(state.client_frames)
-                    page.get_by_role("button", name="Stop s-6 generation 1").click()
+                    tmux_stop = page.get_by_role("button", name="Stop s-6 generation 1")
+                    expect(tmux_stop).to_have_attribute("title", "Ask the TUI to quit, then stop it if it does not exit.")
+                    tmux_stop.click()
                     stop_review = page.get_by_role("region", name="Stop command")
                     expect(stop_review).to_contain_text("s-6")
                     expect(stop_review).to_contain_text("unknown")
+                    expect(stop_review).to_contain_text("graceful")
                     assert not any(f["type"] == "commit" for f in state.client_frames[stop_start:])
                     stop_review.get_by_role("button", name="Confirm stop").click()
                     expect(stop_review).to_contain_text("admitted")

@@ -1079,3 +1079,36 @@ test("X6: history_page backfills channelRows chronologically, deduplicates live 
   assert.equal(store.channelRows[1].message_id, "m-live");
   assert.equal(store.channelRows[1].stages.length, 1);
 });
+
+test("tmux metadata is decoded for executor snapshots and rejects invalid wire values", () => {
+  const command = "tmux -S '/run/user/1000/xmsg-tmux' attach -t xmsg-test";
+  const session = {
+    session_id: "session-1", generation: 1, team_id: "test", harness: "codex",
+    repo_identity: "repo", base_revision: "a".repeat(40), state: "working",
+    attention: { state: "working", stop_reason: null, not_supported: [], refused_permissions: 0 },
+    ready: true, address: null, observed_at: 1,
+  };
+  const template = {
+    team_id: "test", harness: "codex", model: { provider: "local", name: "model" },
+    repo_identity: "repo", base_revision: "a".repeat(40), profile_mode: "safe",
+  };
+  const decode = (sessionFields, templateFields) => decodeServerMessage(JSON.stringify({
+    v: 1, type: "snapshot", sub: "exec", part: 0, final: true, stream_epoch: "test",
+    cursor: "cursor", server_at: 1, truncated: false, nodes: [],
+    executor: {
+      node: "local", delivery: "live", observed_at: 1, available: { state: "ok" },
+      truncated: false, sessions: [{ ...session, ...sessionFields }], templates: [{ ...template, ...templateFields }],
+    },
+  })).executor;
+
+  const latest = decode({ backend: "tmux", attach_command: command }, { backend: "tmux" });
+  assert.equal(latest.sessions[0].attach_command, command);
+  assert.equal(latest.sessions[0].backend, "tmux");
+  assert.equal(latest.templates[0].backend, "tmux");
+
+  const legacy = decode({}, {});
+  assert.equal(legacy.sessions[0].attach_command, undefined);
+  assert.equal(legacy.templates[0].backend, undefined);
+  assert.throws(() => decode({ attach_command: ["tmux"] }, {}), DecodeError);
+  assert.throws(() => decode({}, { backend: "unknown" }), DecodeError);
+});

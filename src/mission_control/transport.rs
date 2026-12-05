@@ -68,13 +68,19 @@ pub(super) fn grants(record: &Record) -> &[Scope] {
     }
 }
 
-pub(super) fn project_executor_decisions(
-    issuer: &Issuer,
-    record: &Record,
-    view: &mut ExecutorView,
-) {
+pub(super) fn project_executor_view(issuer: &Issuer, record: &Record, view: &mut ExecutorView) {
+    let show_attach = record.class == super::authority::Class::Browser
+        && matches!(record.grants, Grants::Owner)
+        && matches!(
+            view.available,
+            super::executor_wire::ExecutorAvailability::Ok
+        );
     let mut allowed_row = false;
     for session in &mut view.sessions {
+        if !show_attach {
+            session.attach_command = None;
+        }
+
         let Some(approval) = session
             .attention
             .pending_approval
@@ -98,7 +104,7 @@ pub(super) fn project_executor_decisions(
     });
 }
 
-pub(super) fn project_executor_decision_delta<'a>(
+pub(super) fn project_executor_delta<'a>(
     issuer: &Issuer,
     record: &Record,
     delta: &'a Delta,
@@ -107,7 +113,7 @@ pub(super) fn project_executor_decision_delta<'a>(
         return Cow::Borrowed(delta);
     };
     let mut view = view.clone();
-    project_executor_decisions(issuer, record, &mut view);
+    project_executor_view(issuer, record, &mut view);
     Cow::Owned(Delta::ExecutorChanged { view })
 }
 
@@ -182,7 +188,7 @@ async fn snapshot_response(
         .map_err(|_| Refusal::UNAVAILABLE)?
         .ok_or(Refusal::NOT_FOUND)?;
     if let Some(view) = &mut snapshot.executor {
-        project_executor_decisions(issuer, &record, view);
+        project_executor_view(issuer, &record, view);
     }
     issuer
         .authority
@@ -373,11 +379,13 @@ mod decision_tests {
             human_credential_file: Some(directory.path().join("human.credential")),
         });
         let issuer = issuer_with_config(&oidc, &directory, false, settings).await;
-        let (owner, _, delegated) = transport_owner_records(&issuer, &oidc.issuer());
+        let (owner, native_owner, delegated) = transport_owner_records(&issuer, &oidc.issuer());
         let (record, delegated) = (owner.record, delegated.record);
         let now = crate::storage::now_epoch_secs();
+        let command = "tmux -S /private-owner-socket attach -t fixture";
         let session = |id: &str| {
             json!({
+                "backend":"tmux","attach_command":command,
                 "session_id":id,"generation":2,"team_id":"fixture-team",
                 "harness":"claude","repo_identity":"fixture-repo","base_revision":"a".repeat(40),
                 "state":"needs_human","ready":true,"address":format!("{id}@fixture.node"), "observed_at":now*1000,
@@ -419,12 +427,15 @@ mod decision_tests {
             grant_name: "approve-one".into(),
         };
         let original = Delta::ExecutorChanged { view: view.clone() };
-        let projected = project_executor_decision_delta(&issuer, &approver, &original);
+        let projected = project_executor_delta(&issuer, &approver, &original);
         let Delta::ExecutorChanged { view: scoped } = projected.as_ref() else {
             unreachable!()
         };
         assert_eq!(approval_refs(scoped), [Some("in-scope".into()), None]);
         assert!(scoped.commands.iter().any(|verb| verb == "decide"));
+        assert!(!serde_json::to_string(scoped)
+            .unwrap()
+            .contains("private-owner-socket"));
 
         let mut operator = record.clone();
         operator.grants = Grants::Granted {
@@ -437,15 +448,55 @@ mod decision_tests {
         native.class = Class::Native;
         let mut machine = approver.clone();
         machine.class = Class::Machine;
-        for unauthorized in [&operator, &native, &delegated, &machine] {
+        let mut viewer = record.clone();
+        viewer.class = Class::Viewer;
+        let mut machine_owner = record.clone();
+        machine_owner.class = Class::Machine;
+        for unauthorized in [
+            &operator,
+            &native,
+            &delegated,
+            &machine,
+            &viewer,
+            &native_owner.record,
+            &machine_owner,
+        ] {
             let mut projected = view.clone();
-            project_executor_decisions(&issuer, unauthorized, &mut projected);
+            project_executor_view(&issuer, unauthorized, &mut projected);
             assert_eq!(approval_refs(&projected), [None, None]);
             assert!(!projected.commands.iter().any(|verb| verb == "decide"));
+            assert!(
+                projected
+                    .sessions
+                    .iter()
+                    .all(|row| row.attach_command.is_none()),
+                "{:?} received an attach command",
+                unauthorized.class
+            );
+            assert!(!serde_json::to_string(&project_executor_delta(
+                &issuer,
+                unauthorized,
+                &original
+            ))
+            .unwrap()
+            .contains("private-owner-socket"));
         }
 
         let mut owner_view = view.clone();
-        project_executor_decisions(&issuer, &record, &mut owner_view);
+        project_executor_view(&issuer, &record, &mut owner_view);
         assert_eq!(approval_refs(&owner_view), approval_refs(&view));
+        assert_eq!(
+            owner_view.sessions[0].attach_command.as_deref(),
+            Some(command)
+        );
+        assert!(project_executor_delta(&issuer, &record, &original)
+            .history_nodes()
+            .any(|node| node == "fixture.node"));
+        owner_view.available = super::super::executor_wire::ExecutorAvailability::Unreachable;
+        project_executor_view(&issuer, &record, &mut owner_view);
+        assert!(owner_view
+            .sessions
+            .iter()
+            .all(|row| row.attach_command.is_none()));
     }
 }

@@ -118,6 +118,8 @@ pub(super) struct ExecutorRequest {
     pub params: ExecutorParams,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<super::executor_wire::TemplateSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_backend: Option<super::executor_wire::ExecutorBackend>,
 }
 
 #[derive(Deserialize)]
@@ -188,6 +190,7 @@ impl ExecutorPrepare {
                 target: self.target,
                 params: self.params,
                 template: None,
+                stop_backend: None,
             })),
         };
         Some(match self.verb {

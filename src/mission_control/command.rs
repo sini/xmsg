@@ -515,6 +515,18 @@ impl Commands {
                 if row.pre_launch_failure.is_some() {
                     return Err("denied");
                 }
+                use super::executor_wire::ExecutorBackend;
+                let backend = row.backend.unwrap_or(ExecutorBackend::Headless);
+                if executor
+                    .stop_backend
+                    .is_some_and(|frozen| frozen != backend)
+                {
+                    return Err("target_changed");
+                }
+                executor.stop_backend = Some(backend);
+                if backend == ExecutorBackend::Tmux {
+                    presentation["params"] = json!([{"name":"mode","value":"graceful"}]);
+                }
                 presentation["attention"] = json!(row.attention);
             }
             _ => return Err("denied"),
@@ -1477,6 +1489,8 @@ impl Issuer {
             ) => ExecutorAction::Stop {
                 session_id,
                 generation: *generation,
+                graceful: executor.stop_backend
+                    == Some(super::executor_wire::ExecutorBackend::Tmux),
             },
             _ => return denied,
         };
@@ -2141,6 +2155,20 @@ pub(super) mod tests {
         assert_eq!(denied.body["outcome"], "refused");
         assert_eq!(denied.body["code"], "target_changed");
         assert!(denied.body.get("executor").is_none());
+        issuer.observe_executor(&mut attested_view());
+        let approved = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_dispatch(2, now_ms()),
+        )
+        .unwrap();
+        let mut changed = attested_view();
+        changed.templates[0].backend = Some(super::super::executor_wire::ExecutorBackend::Tmux);
+        issuer.observe_executor(&mut changed);
+        let denied = commit(&issuer, &native.record, "http", &approved).unwrap();
+        assert_eq!(denied.body["code"], "target_changed");
+        assert!(denied.body.get("executor").is_none());
     }
 
     #[tokio::test]
@@ -2297,8 +2325,9 @@ pub(super) mod tests {
             human_credential_file: None,
         }));
         let mut view = attested_view();
+        view.templates[0].backend = Some(super::super::executor_wire::ExecutorBackend::Tmux);
         view.sessions.push(serde_json::from_value(json!({
-            "session_id":"session-1","generation":2,"team_id":"team-a",
+            "backend":"tmux","session_id":"session-1","generation":2,"team_id":"team-a",
             "harness":"codex","repo_identity":"approved-repo","base_revision":"a".repeat(40),
             "state":"unknown","attention":{"state":"unknown","stop_reason":null,"not_supported":[],"refused_permissions":0},
             "ready":false,"address":null,"observed_at":now_ms()
@@ -2339,6 +2368,14 @@ pub(super) mod tests {
         ] {
             let expected_verb = request.verb_str();
             let approved = prepare(&issuer, &native.record, "http", request).unwrap();
+            if expected_verb == "stop" {
+                assert_eq!(
+                    approved.body["presentation"]["params"][0]["value"],
+                    "graceful"
+                );
+            } else {
+                assert_eq!(approved.body["presentation"]["template"]["backend"], "tmux");
+            }
             let pending = commit(&issuer, &native.record, "http", &approved).unwrap();
             let (stream, _) =
                 tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept())
@@ -2350,6 +2387,14 @@ pub(super) mod tests {
             stream.read_line(&mut line).await.unwrap();
             let call: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(call["request"]["verb"], expected_verb);
+            if expected_verb == "stop" {
+                assert_eq!(call["request"]["args"], json!({"mode":"graceful"}));
+            } else {
+                assert_eq!(
+                    call["request"]["args"]["requested"]["template_identity"],
+                    "b".repeat(64)
+                );
+            }
             let id = &call["request"]["request_id"];
             let mut response: Value = serde_json::from_slice(vector).unwrap();
             response["result"]["request_id"] = id.clone();

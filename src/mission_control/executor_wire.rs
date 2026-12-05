@@ -183,6 +183,13 @@ pub(crate) struct ExecutorAttention {
     pub pending_approval: Option<PendingApprovalSummary>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExecutorBackend {
+    Headless,
+    Tmux,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExecutorSessionRow {
@@ -197,6 +204,10 @@ pub(crate) struct ExecutorSessionRow {
     pub ready: bool,
     pub address: Option<String>,
     pub observed_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<ExecutorBackend>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attach_command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,6 +233,13 @@ pub(crate) struct ExecutorView {
 }
 
 impl ExecutorView {
+    pub(super) fn attach_node(&self) -> Option<&str> {
+        self.sessions
+            .iter()
+            .any(|row| row.attach_command.is_some())
+            .then_some(self.node.as_str())
+    }
+
     pub(crate) fn initial(node: String, observed_at: i64) -> Self {
         Self {
             node,
@@ -414,6 +432,8 @@ pub(crate) struct SessionSummary {
     pub harness: String,
     pub repo_identity: String,
     pub base_revision: String,
+    #[serde(default)]
+    pub backend: Option<ExecutorBackend>,
     pub status: StatusReport,
     #[serde(default)]
     pub pre_launch_failure: Option<PreLaunchFailure>,
@@ -427,6 +447,8 @@ pub(crate) struct TemplateSummary {
     pub model: Model,
     pub repo_identity: String,
     pub base_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<ExecutorBackend>,
     pub profile_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template_identity: Option<String>,
@@ -503,6 +525,24 @@ pub(crate) struct StatusReport {
     /// Informational events the runtime dropped under journal contention; not shown in the row.
     #[serde(default)]
     pub observe_drops: Option<u64>,
+    #[serde(default)]
+    pub attach: Option<TerminalAttach>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct TerminalAttach {
+    kind: ExecutorBackend,
+    command: String,
+}
+
+impl TerminalAttach {
+    fn tmux_command(self) -> Option<String> {
+        (self.kind == ExecutorBackend::Tmux
+            && self.command.starts_with("tmux -S ")
+            && self.command.len() <= MAX_STRING_BYTES
+            && !self.command.chars().any(char::is_control))
+        .then_some(self.command)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -643,6 +683,11 @@ impl ExecutorPoller {
                             ready: item.status.ready,
                             address: item.status.address.map(|s| bound_str(&s)),
                             observed_at: item.status.observed_at.saturating_mul(1000),
+                            backend: item.backend,
+                            attach_command: item
+                                .status
+                                .attach
+                                .and_then(TerminalAttach::tmux_command),
                             exit_code: item.status.exit_code,
                             close_fallback: item.status.close_fallback,
                             pre_launch_failure,
@@ -983,6 +1028,7 @@ pub(super) enum ExecutorAction<'a> {
     Stop {
         session_id: &'a str,
         generation: u64,
+        graceful: bool,
     },
 }
 
@@ -1029,7 +1075,10 @@ enum LifecycleVerb<'a> {
         brief: &'a str,
         requested: RequestedDispatch<'a>,
     },
-    Stop {},
+    Stop {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mode: Option<&'static str>,
+    },
 }
 
 #[derive(Serialize)]
@@ -1081,12 +1130,15 @@ impl LocalExecutorSubmitter {
             ExecutorAction::Stop {
                 session_id,
                 generation,
+                graceful,
             } => (
                 LifecycleTarget::Execution {
                     session_id: session_id.into(),
                     generation,
                 },
-                LifecycleVerb::Stop {},
+                LifecycleVerb::Stop {
+                    mode: graceful.then_some("graceful"),
+                },
             ),
         };
         let dispatch = matches!(action, LifecycleVerb::Dispatch { .. });
@@ -1488,12 +1540,19 @@ mod tests {
         }
         crate::client::caller_attribution::private_socket(&sock_path, crate::agent::current_uid())
             .unwrap();
-        let reply: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let mut reply: serde_json::Value = serde_json::from_str(raw).unwrap();
+        reply["list"]["templates"][0]["backend"] = serde_json::json!("tmux");
+        reply["list"]["sessions"][0]["backend"] = serde_json::json!("tmux");
+        reply["list"]["sessions"][0]["status"]["attach"] = serde_json::json!({
+            "kind":"tmux","pane":"%1","pid":42,"socket":"/tmp/test-socket","session":"fixture",
+            "command":"tmux -S /tmp/test-socket attach -t fixture",
+        });
         let mut closed = reply.clone();
         let status = &mut closed["list"]["sessions"][0]["status"];
         status["state"] = serde_json::json!("closed");
         status["ready"] = serde_json::json!(false);
         status["exit_code"] = serde_json::json!(0);
+        status.as_object_mut().unwrap().remove("attach");
         let server = std::thread::spawn(move || {
             // 1. Valid Ok reply
             let (mut s1, _) = listener.accept().unwrap();
@@ -1530,6 +1589,12 @@ mod tests {
         assert_eq!(v1.available, ExecutorAvailability::Ok);
         assert_eq!(v1.sessions.len(), 1);
         assert_eq!(v1.sessions[0].session_id, "session-1");
+        assert_eq!(v1.templates[0].backend, Some(ExecutorBackend::Tmux));
+        assert_eq!(v1.sessions[0].backend, Some(ExecutorBackend::Tmux));
+        assert_eq!(
+            v1.sessions[0].attach_command.as_deref(),
+            Some("tmux -S /tmp/test-socket attach -t fixture")
+        );
 
         let v2 = poller.poll_once(1500);
         assert_eq!(v2.available, ExecutorAvailability::Ok);
@@ -1537,6 +1602,8 @@ mod tests {
         assert_eq!(v2.sessions[0].state, SessionState::Closed);
         assert_eq!(v2.sessions[0].exit_code, Some(0));
         assert!(!v2.sessions[0].ready);
+        assert_eq!(v2.sessions[0].backend, Some(ExecutorBackend::Tmux));
+        assert!(v2.sessions[0].attach_command.is_none());
 
         // Refused clears cached sessions and templates.
         let denied = poller.poll_once(1750);
@@ -1578,6 +1645,7 @@ mod tests {
             },
             repo_identity: "repo".into(),
             base_revision: "b".repeat(40),
+            backend: None,
             profile_mode: "safe".into(),
             template_identity: Some("a".repeat(64)),
             policy_revision: Some("1".into()),
@@ -1696,6 +1764,7 @@ mod tests {
                 } => ExecutorAction::Stop {
                     session_id,
                     generation: *generation,
+                    graceful: false,
                 },
                 LifecycleTarget::Team { team_id } => {
                     assert_eq!(team_id, &template.team_id);
@@ -1737,6 +1806,7 @@ mod tests {
         let stop = || ExecutorAction::Stop {
             session_id: "session-1",
             generation: 2,
+            graceful: false,
         };
         assert_eq!(
             submitter.submit("mc-1", stop()).await,

@@ -494,6 +494,19 @@ itself: only the owner's template selects one.
 }
 ```
 
+The lifecycle List reply marks tmux templates and session rows with
+`"backend": "tmux"`. Older and headless rows can omit the field. Mission
+Control launches through the selected template, whose identity binds the
+backend. For a tmux row, Mission Control authorizes one graceful stop for
+the selected generation. The runtime sends the configured quit keys and
+performs the deadline fallback itself.
+
+The owner’s Mission Control browser may display the exact command from the
+running pane’s Status. The command discloses the socket path to the owner.
+Attaching requires a shell on that host as the executor user, with access
+to the private socket directory. Other Mission Control principals receive
+no attach command.
+
 The `programs` entry is abbreviated: it keeps its usual fields, and `terminal`
 adds the TUI's arguments and the keys a graceful stop sends. The template's
 `resolved.environment.backend` names the adapter.

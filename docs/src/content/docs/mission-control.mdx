@@ -51,7 +51,11 @@ Viewers see the fleet and endpoint tree within their existing scope.
 
 Open **Node detail** for the node that runs the executor. If your connection
 has command access and the executor offers a launch template, use **Launch
-a teammate** there. Stop applies to eligible executor sessions. Bus endpoints
+a teammate** there. Choose an approved template marked **tmux** to launch an
+attachable TUI, or choose a headless template to launch through ACP. The
+template determines which backend runs. **Stop** on a tmux session sends the
+configured quit keys first. If the pane does not exit within the executor's
+close timeout, the executor stops it and reports the fallback. Bus endpoints
 listed only in the roster are observe-only. Node detail explains when the
 executor is absent, still loading, unreachable, or refusing access.
 
@@ -64,6 +68,13 @@ Select an endpoint or executor session in the fleet tree to inspect it in
 the side pane. The panel shows the selected identity, available activity
 and its age, and open requests for that identity. Executor selections are
 scoped to the session generation.
+
+For a running tmux session, the owner’s browser can copy the exact attach
+command, such as `tmux -S /path/to/socket attach -t session-name`. This
+discloses the executor’s socket path to the owner. Run the command from a
+shell as the executor user on the host that runs the session. Access to the
+private socket directory controls who can attach. Granted, delegated,
+machine, native and Viewer sessions receive no attach command.
 
 Owners can see reported context and recent exchange metadata for the
 selected address when it appears as the sender or recipient. An empty

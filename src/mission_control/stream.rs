@@ -20,8 +20,8 @@ use super::cursor::Partition;
 use super::hub::Reset;
 use super::protocol::Projection;
 use super::transport::{
-    encode_snapshot, error, grants, parse_scope, partition, project_executor_decision_delta,
-    project_executor_decisions,
+    encode_snapshot, error, grants, parse_scope, partition, project_executor_delta,
+    project_executor_view,
 };
 use super::upstream::ReadHub;
 use super::writer::SessionWriter;
@@ -485,7 +485,7 @@ impl Reader {
             if self.needs_snapshot {
                 let (mut snapshot, epoch) = self.hub.subscribed_snapshot(&projection).ok()?;
                 if let Some(view) = &mut snapshot.executor {
-                    project_executor_decisions(&self.issuer, &self.record, view);
+                    project_executor_view(&self.issuer, &self.record, view);
                 }
                 let cursor = self.hub.cursor(snapshot.watermark, &self.partition).ok()?;
                 let body = encode_snapshot(
@@ -505,11 +505,16 @@ impl Reader {
                     .flatten()
                     .filter(|item| item.endpoint.is_some())
                     .map(|item| item.node.as_str());
+                let attach_node = snapshot
+                    .executor
+                    .as_ref()
+                    .and_then(super::executor_wire::ExecutorView::attach_node);
                 let body = std::str::from_utf8(&body).ok()?;
                 let handoff = || {
-                    self.writer.handoff(nodes.chain(attention), None, || {
-                        frame("snapshot", Some(&cursor), body)
-                    })
+                    self.writer
+                        .handoff(nodes.chain(attention).chain(attach_node), None, || {
+                            frame("snapshot", Some(&cursor), body)
+                        })
                 };
                 #[cfg(not(test))]
                 let result = handoff();
@@ -569,20 +574,17 @@ impl Reader {
                     }
                     if let Some(event) = event.as_ref() {
                         let cursor = self.hub.cursor(event.seq, &self.partition).ok()?;
-                        let delta = project_executor_decision_delta(
-                            &self.issuer,
-                            &self.record,
-                            &event.delta,
-                        );
+                        let delta =
+                            project_executor_delta(&self.issuer, &self.record, &event.delta);
                         let mut body = json!({"v":1,"type":"event","seq":event.seq,"cursor":cursor,"at":event.at,"delta":delta});
                         if self.replay_through.is_some_and(|max| event.seq <= max) {
                             body["replayed"] = json!(true);
                         }
                         #[cfg(test)]
                         self.writer
-                            .queued_projection_gate(event.delta.contains_history(), false)
+                            .queued_projection_gate(delta.contains_history(), false)
                             .await;
-                        let nodes = event.delta.history_nodes();
+                        let nodes = delta.history_nodes();
                         match self.writer.handoff(nodes, Some((&self.hub, event)), || {
                             frame("event", Some(&cursor), &body.to_string())
                         }) {

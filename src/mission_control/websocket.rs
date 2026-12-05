@@ -33,7 +33,7 @@ use super::hub::{Frozen, Reset, Sequenced};
 use super::protocol::Projection;
 use super::request::{self, Code, Request as ClientMessage};
 use super::transport::{
-    grants, partition, project_executor_decision_delta, project_executor_decisions, SnapshotMessage,
+    grants, partition, project_executor_delta, project_executor_view, SnapshotMessage,
 };
 use super::upstream::ReadHub;
 use super::writer::SessionWriter;
@@ -1045,12 +1045,12 @@ async fn drain(
             } else {
                 event.seq
             };
-            let delta = project_executor_decision_delta(issuer, record, &event.delta);
+            let delta = project_executor_delta(issuer, record, &event.delta);
             let mut message = json!({"v":1,"type":"event","sub":sub,"seq":seq,"cursor":cursor,"at":event.at,"delta":delta});
             if state.replay_through.is_some_and(|max| event.seq <= max) {
                 message["replayed"] = json!(true);
             }
-            let nodes: Vec<_> = event.delta.history_nodes().collect();
+            let nodes: Vec<_> = delta.history_nodes().collect();
             match send(
                 socket,
                 writer,
@@ -1093,7 +1093,7 @@ async fn parts(
     projection: &Projection<'_>,
 ) -> Result<(), ()> {
     if let Some(view) = &mut snapshot.executor {
-        project_executor_decisions(issuer, record, view);
+        project_executor_view(issuer, record, view);
     }
     let cursor = hub.cursor(snapshot.watermark, partition)?;
     let server_at = stamp();
@@ -1156,6 +1156,12 @@ async fn parts(
                 .flat_map(|items| items.iter())
                 .filter(|item| item.endpoint.is_some())
                 .map(|item| item.node.as_str())
+                .chain(
+                    snapshot
+                        .executor
+                        .as_ref()
+                        .and_then(super::executor_wire::ExecutorView::attach_node),
+                )
                 .collect();
             return send(socket, writer, &guarded, None, frame)
                 .await

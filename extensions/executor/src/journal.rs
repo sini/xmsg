@@ -993,6 +993,7 @@ impl Journal {
                 serde_json::from_str(&resolved_raw).map_err(storage)?;
             sessions.push(crate::protocol::SessionSummary {
                 team_id,
+                backend: resolved.environment.backend.multiplexer_kind(),
                 harness: resolved.harness,
                 repo_identity: resolved.workspace.repo_identity,
                 base_revision: resolved.workspace.base_revision,
@@ -1008,6 +1009,7 @@ impl Journal {
             .map(|(d, p)| {
                 Ok(crate::protocol::TemplateSummary {
                     team_id: d.team_id.clone(),
+                    backend: d.resolved.environment.backend.multiplexer_kind(),
                     harness: d.resolved.harness.clone(),
                     model: d.resolved.model.clone(),
                     repo_identity: d.resolved.workspace.repo_identity.clone(),

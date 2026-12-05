@@ -624,12 +624,65 @@ fn multiplexer_graceful_stop_sends_the_quit_keys_and_records_the_exit() {
     let Some(f) = start(&["/exit", "Enter"]) else {
         return;
     };
-    let status = f.dispatch();
+    let list = f.call(
+        "list-ready",
+        "list",
+        Value::Null,
+        json!({"max_sessions":64}),
+    );
+    let template = &list["list"]["templates"][0];
+    assert_eq!(template["backend"], "tmux", "{list}");
+    let launch = f.call(
+        "launch-listed-template",
+        "dispatch",
+        json!({"kind":"team","team_id":template["team_id"]}),
+        json!({
+            "brief":"attachable teammate",
+            "requested":{"template_identity":template["template_identity"]}
+        }),
+    );
+    assert_eq!(
+        launch["receipt"]["authorization"]["state"], "allowed",
+        "{launch}"
+    );
+    let status = f.status_until("running with an attach point", |s| s["attach"].is_object());
     let pid = status["attach"]["pid"].as_u64().unwrap();
-    f.stop(json!({"mode":"graceful","timeout_ms":5000}));
+    let list = f.call(
+        "list-running",
+        "list",
+        Value::Null,
+        json!({"max_sessions":64}),
+    );
+    let row = &list["list"]["sessions"][0];
+    assert_eq!(row["backend"], "tmux", "{list}");
+    assert_eq!(row["status"]["attach"], status["attach"], "{list}");
+    f.stop(json!({"mode":"graceful"}));
     let closed = f.status_until("closed", |s| s["state"] == "closed");
     assert_eq!(closed["exit_code"], 0, "{closed}");
     assert!(closed.get("close_fallback").is_none(), "{closed}");
+    assert!(!f.tmux(&["has-session", "-t", "=xmsg-team-session-1-g1"]).0);
+    assert!(wait_gone(pid));
+    let list = f.call(
+        "list-closed",
+        "list",
+        Value::Null,
+        json!({"max_sessions":64}),
+    );
+    let row = &list["list"]["sessions"][0];
+    assert_eq!(row["backend"], "tmux", "{list}");
+    assert!(row["status"].get("attach").is_none(), "{list}");
+}
+
+#[test]
+fn multiplexer_graceful_stop_falls_back_when_the_tui_stays_open() {
+    let Some(f) = start(&["stay-open", "Enter"]) else {
+        return;
+    };
+    let status = f.dispatch();
+    let pid = status["attach"]["pid"].as_u64().unwrap();
+    f.stop(json!({"mode":"graceful","timeout_ms":200}));
+    let stopped = f.status_until("graceful stop fallback", |s| s["state"] == "stopped");
+    assert_eq!(stopped["close_fallback"], "stop", "{stopped}");
     assert!(!f.tmux(&["has-session", "-t", "=xmsg-team-session-1-g1"]).0);
     assert!(wait_gone(pid));
 }
