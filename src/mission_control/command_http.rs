@@ -59,7 +59,7 @@ async fn inner(
     fence: Arc<Fence>,
 ) -> Result<WebResponse, Refusal> {
     let record = admission::authenticate(issuer, Route::Command, request.headers()).await?;
-    if record.class == Class::Viewer
+    if matches!(record.class, Class::Viewer | Class::Community)
         || (record.class == Class::Machine
             && !record
                 .grants

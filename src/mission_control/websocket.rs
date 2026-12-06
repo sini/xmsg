@@ -884,6 +884,7 @@ fn display(record: &Record) -> &str {
         super::authority::Grants::Owner => "owner",
         super::authority::Grants::Machine { name, .. } => name,
         super::authority::Grants::Delegated { grant } => &grant.holder,
+        super::authority::Grants::Community => "community",
         super::authority::Grants::Granted {
             preset, grant_name, ..
         } => match preset {
@@ -1548,5 +1549,7 @@ fn stamp() -> i64 {
     crate::storage::now_epoch_secs().saturating_mul(1000)
 }
 
+#[cfg(test)]
+mod community_tests;
 #[cfg(test)]
 mod viewer_tests;

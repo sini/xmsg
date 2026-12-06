@@ -729,6 +729,14 @@ use. Revoke using the record ID. To change an owner's issuer and subject, use
 `rebind --owner OWNER_PRINCIPAL --issuer ISSUER --subject SUBJECT`.
 Rebinding revokes the old subject's credentials and the grants it minted.
 
+<Status id="mission-control.community" />
+
+`community revoke PROVIDER ISSUER SUBJECT` tombstones one exact community
+identity and ends its sessions; `community restore PROVIDER ISSUER SUBJECT`
+removes that tombstone. Both take the full key, so an issuer replaced under the
+same provider id is a different identity. See
+[community observers](/mission-control/#planned-community-observers).
+
 When the collector is serving, the CLI uses its owner-only `admin.sock` and
 waits for the authority writer to update the live table. For an offline action,
 also pass `--config collector.json` after `admin`. The CLI takes the exclusive

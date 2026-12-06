@@ -64,7 +64,8 @@ pub(super) fn grants(record: &Record) -> &[Scope] {
         {
             scope
         }
-        Grants::Granted { .. } => &[],
+        // Public roster scope arrives with the public projection; until then nothing.
+        Grants::Granted { .. } | Grants::Community => &[],
     }
 }
 

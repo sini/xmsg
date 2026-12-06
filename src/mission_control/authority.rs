@@ -17,9 +17,11 @@ use std::{
 };
 use tokio::sync::watch;
 
+mod community;
 mod general;
 mod grant_policy;
 mod viewer;
+pub(crate) use community::CommunityConfig;
 pub(crate) use grant_policy::{GrantConfigEntry, GrantPolicy, GrantPreset, Permission};
 pub(crate) use viewer::{AllowlistEntry, GroupEntry, ViewerPolicy};
 
@@ -69,6 +71,7 @@ pub(crate) struct AuthorityConfig {
     pub delegated_wildcards: bool,
     pub revocation_slo_ms: u64,
     pub authority_watchdog_ms: u64,
+    pub community: CommunityConfig,
 }
 
 impl Default for AuthorityConfig {
@@ -89,6 +92,7 @@ impl Default for AuthorityConfig {
             delegated_wildcards: false,
             revocation_slo_ms: 1_000,
             authority_watchdog_ms: 250,
+            community: CommunityConfig::default(),
         }
     }
 }
@@ -108,6 +112,7 @@ impl AuthorityConfig {
             || self.revocation_slo_ms > 86_400_000
             || self.allowlist.iter().any(|email| !bounded(email, 320))
             || self.nodes.iter().any(|node| !valid_node(node))
+            || !self.community.valid()
         {
             return Err(AuthorityError::Invalid);
         }
@@ -133,6 +138,8 @@ pub(crate) enum Class {
     Native,
     Machine,
     Delegated,
+    /// A community-provider login: the fixed read-only community capabilities, never a grant.
+    Community,
 }
 
 /// The one authority decision for reading a captured message body: today the X7 transcript
@@ -155,7 +162,8 @@ pub(crate) enum Carrier {
 
 impl Class {
     pub(super) fn matches_carrier(self, carrier: Carrier) -> bool {
-        matches!(self, Self::Browser | Self::Viewer) == (carrier == Carrier::Cookie)
+        matches!(self, Self::Browser | Self::Viewer | Self::Community)
+            == (carrier == Carrier::Cookie)
     }
 }
 
@@ -226,6 +234,8 @@ pub(crate) enum Grants {
     Delegated {
         grant: DelegatedGrant,
     },
+    /// Carries no permission list; the capabilities are the closed community set.
+    Community,
 }
 
 impl Grants {
@@ -244,7 +254,7 @@ impl Grants {
                 }
             }
             Self::Machine { permissions, .. } => permissions.contains(&permission),
-            Self::Delegated { .. } => false,
+            Self::Delegated { .. } | Self::Community => false,
         }
     }
 
@@ -254,6 +264,7 @@ impl Grants {
         }
         match self {
             Self::Owner | Self::Delegated { .. } => false,
+            Self::Community => true,
             Self::Granted { .. } => !self.has_permission(Permission::ObserveFull),
             Self::Machine { permissions, .. } => {
                 !permissions.is_empty() && !permissions.contains(&Permission::ObserveFull)
@@ -278,7 +289,7 @@ impl Grants {
         match self {
             Self::Owner => true,
             Self::Granted { scope, .. } | Self::Machine { scope, .. } => in_scope(scope),
-            Self::Delegated { .. } => false,
+            Self::Delegated { .. } | Self::Community => false,
         }
     }
 
@@ -301,7 +312,7 @@ impl Grants {
         match self {
             Self::Owner => true,
             Self::Granted { scope, .. } | Self::Machine { scope, .. } => in_scope(scope),
-            Self::Delegated { .. } => false,
+            Self::Delegated { .. } | Self::Community => false,
         }
     }
 }
@@ -616,6 +627,9 @@ pub(super) struct State {
     abort_delay: Option<Duration>,
 
     masked_nodes: HashSet<String>,
+    community_enabled: bool,
+    /// Community provider id to its current configuration digest.
+    community_providers: HashMap<String, String>,
     live: HashMap<u64, Registration>,
     #[allow(dead_code, reason = "Mission Control transport registry")]
     next_live_id: u64,
@@ -699,7 +713,7 @@ impl State {
 
     pub(super) fn command_record(&self, id: &str) -> Result<Record> {
         let record = &self.records.get(id).ok_or(AuthorityError::Denied)?.record;
-        if record.class == Class::Viewer
+        if matches!(record.class, Class::Viewer | Class::Community)
             || !fresh(record, now())
             || !self.record_entitled(record, now())?
         {
@@ -774,6 +788,8 @@ impl Authority {
         let lock = authority_lock(state_dir)?;
         let mut config = config()?;
         config.validate()?;
+        config.community.capabilities.sort_unstable();
+        config.community.capabilities.dedup();
         let at = now();
         let viewer_policy = std::mem::take(&mut config.viewer_policy).normalized(&config, at)?;
         general::validate_policy(&config, &viewer_policy, &config.grant_policy)?;
@@ -801,6 +817,7 @@ impl Authority {
              PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;",
         )?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(community::SCHEMA)?;
         super::command_store::migrate(&mut conn)?;
         {
             let tx = conn.transaction()?;
@@ -912,11 +929,13 @@ impl Authority {
                 .ok_or(AuthorityError::Storage)?;
             persist_record(&tx, &entry.digest, record)?;
         }
+        let revoked_community = community::disabled_records(&tx, &records, &config.community, at)?;
         tx.commit()?;
         for record in revoked_viewers
             .into_iter()
             .chain(revoked_grants)
             .chain(revoked_owners)
+            .chain(revoked_community)
         {
             let entry = records
                 .get_mut(&record.record_id)
@@ -950,6 +969,8 @@ impl Authority {
                 abort_delay: None,
 
                 masked_nodes: HashSet::new(),
+                community_enabled: config.community.enable,
+                community_providers: HashMap::new(),
                 live: HashMap::new(),
                 next_live_id: 0,
             }),
@@ -1370,12 +1391,14 @@ impl Authority {
         }
         if !state.record_entitled(&record, at)? {
             return Err(match record.class {
-                Class::Browser | Class::Native => AuthorityError::Forbidden,
+                Class::Browser | Class::Native | Class::Community => AuthorityError::Forbidden,
                 Class::Viewer | Class::Machine | Class::Delegated => AuthorityError::Denied,
             });
         }
         let idle = match record.class {
-            Class::Browser | Class::Viewer => self.config.session_idle_secs as i64,
+            Class::Browser | Class::Viewer | Class::Community => {
+                self.config.session_idle_secs as i64
+            }
             Class::Native => self.config.native_idle_secs as i64,
             Class::Machine | Class::Delegated => record.absolute_expires_at.saturating_sub(at),
         };
@@ -1384,6 +1407,9 @@ impl Authority {
         record.policy_generation = state.record_generation(&record);
         let tx = state.conn.transaction()?;
         persist_record(&tx, &digest, &record)?;
+        if record.class == Class::Community {
+            community::touch(&tx, &record.record_id, at)?;
+        }
         tx.commit()?;
         state
             .records
@@ -2230,8 +2256,10 @@ impl Live {
         let mut state = state;
         let reg = state.live.get(&self.id).ok_or(AuthorityError::Denied)?;
         if let Some(entry) = state.records.get(&reg.record_id) {
-            if matches!(entry.record.class, Class::Machine | Class::Delegated)
-                && !state.record_entitled(&entry.record, now())?
+            if matches!(
+                entry.record.class,
+                Class::Machine | Class::Delegated | Class::Community
+            ) && !state.record_entitled(&entry.record, now())?
             {
                 return Err(AuthorityError::Denied);
             }

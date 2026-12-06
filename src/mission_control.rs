@@ -21,6 +21,9 @@ mod command_store;
 #[cfg(test)]
 mod command_transport_tests;
 mod command_wire;
+mod community_login;
+#[cfg(test)]
+mod community_tests;
 #[allow(
     dead_code,
     reason = "Mission Control read-only hub staged before transport integration"
@@ -200,6 +203,9 @@ pub struct Config {
     pub remote_executors: Vec<executor_wire::RemoteExecutorConfig>,
     #[serde(default)]
     pub(crate) live_view: Option<live_view::LiveViewConfig>,
+    /// Community sign-in; off unless `enable` is set.
+    #[serde(default)]
+    pub(crate) community: authority::CommunityConfig,
 }
 
 fn default_viewer_groups_claim() -> String {
@@ -382,6 +388,7 @@ impl Config {
             delegated_wildcards: self.delegated_wildcards,
             revocation_slo_ms: self.revocation_slo_ms,
             authority_watchdog_ms: self.authority_watchdog_ms,
+            community: self.community.clone(),
         })
     }
 
@@ -1202,7 +1209,7 @@ impl Issuer {
         }
         if matches!(route, "/oauth/device_authorization" | "/oauth/token")
             && cookie(request.headers(), SESSION_COOKIE)
-                .is_some_and(|handle| self.authority.viewer_cookie(handle))
+                .is_some_and(|handle| self.authority.read_only_cookie(handle))
         {
             return forbidden();
         }

@@ -238,6 +238,16 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		evidence: [{ path: 'src/mission_control.rs', anchor: 'fn browser_reader(' }],
 		plannedSince: '2026-12-04',
 	},
+	'mission-control.community': {
+		id: 'mission-control.community',
+		title: 'Mission Control community observers',
+		owner: 'sini',
+		note: 'Off by default; no community sign-in provider exists yet.',
+		evidence: [
+			{ path: 'src/mission_control/authority/community.rs', anchor: 'pub(crate) enum CommunityCapability' },
+		],
+		plannedSince: '2026-12-06',
+	},
 	'mission-control.grants': {
 		id: 'mission-control.grants',
 		title: 'Mission Control owner, operator, and viewer grants',
