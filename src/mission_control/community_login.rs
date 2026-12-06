@@ -70,14 +70,14 @@ pub(crate) struct HandshakePermit {
 
 impl LoginBudget {
     /// `global_handshakes` is the collector's `pending_handshakes_global` pool; community
-    /// handshakes hold at most a quarter of `global_size` of it.
+    /// handshakes hold at most a quarter of `global_size` of it, so none below four.
     pub(crate) fn new(
         config: CommunityConfig,
         global_handshakes: Arc<Semaphore>,
         global_size: usize,
     ) -> Self {
         Self {
-            handshakes: Arc::new(Semaphore::new((global_size / 4).max(1))),
+            handshakes: Arc::new(Semaphore::new(global_size / 4)),
             exchanges: Arc::new(Semaphore::new(config.token_exchanges)),
             config,
             flows: Arc::default(),
@@ -91,7 +91,8 @@ impl LoginBudget {
         self.config
             .trusted_proxy_header
             .as_deref()
-            .and_then(|name| headers.get(name))
+            // The trusted proxy appends its line last; earlier lines are client-supplied.
+            .and_then(|name| headers.get_all(name).iter().next_back())
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.rsplit(',').next())
             .and_then(|last| last.trim().parse().ok())
@@ -157,6 +158,42 @@ mod tests {
 
     fn ip(last: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(192, 0, 2, last))
+    }
+
+    /// L-1 at every pool size: the community holds at most a quarter (none below four), so the
+    /// owner always keeps a handshake.
+    #[test]
+    fn l1_owner_keeps_a_handshake_at_every_pool_size() {
+        for (global, community) in [(1, 0), (2, 0), (3, 0), (4, 1), (64, 16)] {
+            let (budget, pool) = budget(CommunityConfig::default(), global);
+            let held: Vec<_> = std::iter::from_fn(|| budget.handshake().ok()).collect();
+            assert_eq!(held.len(), community, "global {global}");
+            assert_eq!(
+                pool.available_permits(),
+                global - community,
+                "global {global}"
+            );
+        }
+    }
+
+    /// L-3 with a trusted header sent as two lines: the proxy's appended line decides, not a
+    /// line the client supplied first.
+    #[test]
+    fn l3_trusted_header_takes_the_last_line() {
+        let (budget, _) = budget(
+            CommunityConfig {
+                trusted_proxy_header: Some("x-forwarded-for".into()),
+                ..CommunityConfig::default()
+            },
+            64,
+        );
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", "198.51.100.66".parse().unwrap());
+        headers.append("x-forwarded-for", "203.0.113.9".parse().unwrap());
+        assert_eq!(
+            budget.source(ip(1), &headers),
+            "203.0.113.9".parse::<IpAddr>().unwrap()
+        );
     }
 
     /// L-1 (login half): a saturated community load leaves the owner's share of the global
