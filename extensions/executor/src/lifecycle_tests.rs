@@ -5697,6 +5697,8 @@ fn audit_events(f: &Fixture) -> Vec<String> {
         .unwrap()
 }
 
+// Linux-only: agent approval self-lineage check reads /proc and fails closed on non-Linux.
+#[cfg(target_os = "linux")]
 #[test]
 fn c1_named_dispatcher_approves_teammate_request_and_records_agent_decider() {
     let mut f = fixture();
@@ -5830,6 +5832,8 @@ fn c5_unlisted_verified_agent_is_denied_without_changing_parked_ask() {
     assert_eq!(decision_count(&f), 0);
 }
 
+// Linux-only: agent approval self-lineage check reads /proc and fails closed on non-Linux.
+#[cfg(target_os = "linux")]
 #[test]
 fn c8_same_execution_sub_address_and_setsid_descendant_denied_while_dispatcher_succeeds() {
     let mut f = fixture();
@@ -6155,6 +6159,8 @@ fn c11_missing_or_mismatched_attribution_refused_and_owner_trust_bridge_rules() 
     );
 }
 
+// Linux-only: agent approval self-lineage check reads /proc and fails closed on non-Linux.
+#[cfg(target_os = "linux")]
 #[test]
 fn c12_point_of_effect_recheck_refuses_revoked_reregistered_or_stale_agent_decision() {
     // Subcase A: re-registered caller (registration_digest changed) invalidates queued decision.
@@ -6365,6 +6371,8 @@ fn c12_point_of_effect_recheck_refuses_revoked_reregistered_or_stale_agent_decis
     let _ = (runtime_child.kill(), runtime_child.wait());
 }
 
+// Linux-only: agent approval self-lineage check reads /proc and fails closed on non-Linux.
+#[cfg(target_os = "linux")]
 #[test]
 fn n1_dead_prior_generation_pid_does_not_block_target_generation_approval() {
     let mut f = fixture();
@@ -6481,6 +6489,8 @@ fn ruling_c_unreadable_proc_mid_ancestry_walk_returns_attestation_unavailable() 
     assert!(!not_in_lineage);
 }
 
+// Linux-only: reads live process start time and pgrp from /proc/<pid>/stat.
+#[cfg(target_os = "linux")]
 #[test]
 fn kill_a_orphaned_setsid_descendant_refused_via_matched_pid() {
     let mut f = fixture();

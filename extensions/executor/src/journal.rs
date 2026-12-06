@@ -1236,13 +1236,16 @@ fn record_approval_decision(
     Ok((args.clone(), native, at))
 }
 
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone)]
 pub(crate) struct ProcStat {
     pub(crate) ppid: u32,
     pub(crate) pgrp: i64,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) starttime: Option<String>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ProcStatError {
     NotFound,
@@ -1273,11 +1276,7 @@ pub(crate) fn read_proc_stat(pid: u32) -> Result<ProcStat, ProcStatError> {
     })
 }
 
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn read_proc_stat(_pid: u32) -> Result<ProcStat, ProcStatError> {
-    Err(ProcStatError::Unreadable)
-}
-
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn pid_in_execution_lineage_with(
     caller_pid: u32,
     exec_pid: u32,
@@ -1309,6 +1308,7 @@ pub(crate) fn pid_in_execution_lineage_with(
     Ok(false)
 }
 
+#[cfg(target_os = "linux")]
 fn pid_in_execution_lineage(caller_pid: u32, exec_pid: u32) -> Result<bool, ErrorCode> {
     pid_in_execution_lineage_with(caller_pid, exec_pid, read_proc_stat)
 }
@@ -1324,64 +1324,67 @@ fn same_lineage(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (tx, session_id, generation, principal, caller_pid, matched);
-        return Err(ErrorCode::AttestationUnavailable);
+        Err(ErrorCode::AttestationUnavailable)
     }
-    let mut stmt = tx
-        .prepare("SELECT address FROM bus_addresses WHERE session_id=?1")
-        .map_err(storage)?;
-    let addresses: Vec<String> = stmt
-        .query_map([session_id], |r| r.get(0))
-        .map_err(storage)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(storage)?;
-    if addresses.is_empty() {
-        return Err(ErrorCode::AttestationUnavailable);
-    }
-    if addresses
-        .iter()
-        .any(|addr| principal == addr || principal.starts_with(&format!("{addr}/")))
+    #[cfg(target_os = "linux")]
     {
-        return Ok(true);
-    }
-    let gen_i64 = sql_u64(generation)?;
-    let mut exec_stmt = tx
-        .prepare("SELECT diagnostic_pid FROM executions WHERE session_id=?1 AND generation=?2 AND diagnostic_pid IS NOT NULL")
-        .map_err(storage)?;
-    let exec_pids: Vec<i64> = exec_stmt
-        .query_map(params![session_id, gen_i64], |r| r.get(0))
-        .map_err(storage)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(storage)?;
-    if !exec_pids.is_empty() {
-        let pid = caller_pid.ok_or(ErrorCode::AttestationUnavailable)?;
-        for raw_pid in &exec_pids {
-            let exec_pid =
-                u32::try_from(*raw_pid).map_err(|_| ErrorCode::AttestationUnavailable)?;
-            if pid_in_execution_lineage(pid, exec_pid)? {
-                return Ok(true);
-            }
+        let mut stmt = tx
+            .prepare("SELECT address FROM bus_addresses WHERE session_id=?1")
+            .map_err(storage)?;
+        let addresses: Vec<String> = stmt
+            .query_map([session_id], |r| r.get(0))
+            .map_err(storage)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        if addresses.is_empty() {
+            return Err(ErrorCode::AttestationUnavailable);
         }
-        if let Some((matched_pid, matched_start)) = matched {
-            if matched_pid > 0 && !matched_start.is_empty() {
-                match read_proc_stat(matched_pid) {
-                    Ok(stat) if stat.starttime.as_deref() == Some(matched_start) => {
-                        for raw_pid in &exec_pids {
-                            let exec_pid = u32::try_from(*raw_pid)
-                                .map_err(|_| ErrorCode::AttestationUnavailable)?;
-                            if pid_in_execution_lineage(matched_pid, exec_pid)? {
-                                return Ok(true);
+        if addresses
+            .iter()
+            .any(|addr| principal == addr || principal.starts_with(&format!("{addr}/")))
+        {
+            return Ok(true);
+        }
+        let gen_i64 = sql_u64(generation)?;
+        let mut exec_stmt = tx
+            .prepare("SELECT diagnostic_pid FROM executions WHERE session_id=?1 AND generation=?2 AND diagnostic_pid IS NOT NULL")
+            .map_err(storage)?;
+        let exec_pids: Vec<i64> = exec_stmt
+            .query_map(params![session_id, gen_i64], |r| r.get(0))
+            .map_err(storage)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        if !exec_pids.is_empty() {
+            let pid = caller_pid.ok_or(ErrorCode::AttestationUnavailable)?;
+            for raw_pid in &exec_pids {
+                let exec_pid =
+                    u32::try_from(*raw_pid).map_err(|_| ErrorCode::AttestationUnavailable)?;
+                if pid_in_execution_lineage(pid, exec_pid)? {
+                    return Ok(true);
+                }
+            }
+            if let Some((matched_pid, matched_start)) = matched {
+                if matched_pid > 0 && !matched_start.is_empty() {
+                    match read_proc_stat(matched_pid) {
+                        Ok(stat) if stat.starttime.as_deref() == Some(matched_start) => {
+                            for raw_pid in &exec_pids {
+                                let exec_pid = u32::try_from(*raw_pid)
+                                    .map_err(|_| ErrorCode::AttestationUnavailable)?;
+                                if pid_in_execution_lineage(matched_pid, exec_pid)? {
+                                    return Ok(true);
+                                }
                             }
                         }
-                    }
-                    Ok(_) | Err(ProcStatError::NotFound) => {}
-                    Err(ProcStatError::Unreadable) => {
-                        return Err(ErrorCode::AttestationUnavailable);
+                        Ok(_) | Err(ProcStatError::NotFound) => {}
+                        Err(ProcStatError::Unreadable) => {
+                            return Err(ErrorCode::AttestationUnavailable);
+                        }
                     }
                 }
             }
         }
+        Ok(false)
     }
-    Ok(false)
 }
 pub(crate) fn runtime_disabled(db: &Connection) -> Result<bool, ErrorCode> {
     db.query_row(

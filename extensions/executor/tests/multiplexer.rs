@@ -708,7 +708,7 @@ fn check(config: &Path) -> (bool, String) {
 #[test]
 fn check_config_selects_two_codex_modes_under_one_pin() {
     use xmsg_executor::runtime_config::ProgramMode;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     private_dir(dir.path());
     let root = dir.path().canonicalize().unwrap();
     let stand_in = root.join("tmux-stand-in");
@@ -801,7 +801,7 @@ fn check_config_selects_two_codex_modes_under_one_pin() {
 
 #[test]
 fn check_config_requires_the_pinned_multiplexer_and_names_unimplemented_adapters() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let root = dir.path().canonicalize().unwrap();
     // Any pinned file stands in for tmux: check-config checks presence and bytes, never runs it.
@@ -1241,7 +1241,7 @@ fn multiplexer_scope_refusals_have_specific_prelaunch_reasons() {
 
 #[test]
 fn check_config_requires_a_configured_systemd_run_to_be_present() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let root = dir.path().canonicalize().unwrap();
     let stand_in = root.join("stand-in");

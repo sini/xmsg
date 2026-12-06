@@ -1076,7 +1076,7 @@ mod tests {
 
     #[test]
     fn a_runtime_root_too_long_for_its_sockets_is_refused_at_read() {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in("/tmp").unwrap();
         let file = root.path().join("config.json");
         let read = |runtime_root: PathBuf| {
             let mut config = minimal(root.path());
@@ -1096,7 +1096,7 @@ mod tests {
     fn check_admits_only_the_approval_approver_and_names_each_refusal() {
         use crate::approval::ApprovalPolicy;
         use serde_json::{json, Value};
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in("/tmp").unwrap();
         let file = root.path().join("config.json");
         let check = |approval: &Value| {
             let mut config = serde_json::to_value(minimal(root.path())).unwrap();

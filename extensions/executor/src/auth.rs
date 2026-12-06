@@ -177,7 +177,7 @@ impl TrustedPrincipal {
             context_digest: Some("b".repeat(64)),
         }
     }
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn with_matched_scope(mut self, pid: u32, start: &str) -> Self {
         if let Some(stamp) = self.authority_stamp.as_deref_mut() {
             stamp.matched_pid = pid;

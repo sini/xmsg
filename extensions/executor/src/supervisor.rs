@@ -2216,8 +2216,6 @@ fn run_fixture_supervisor_until(
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
             Err(e) => return Err(e.into()),
         };
-        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
         if crate::unix::peer(&stream)?.uid != xmsg::client::current_uid() {
             continue;
         }

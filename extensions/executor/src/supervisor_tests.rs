@@ -7328,6 +7328,8 @@ fn a_graceful_close_pending_when_its_runtime_dies_settles_as_its_stop_fallback()
 }
 /// A supervisor still running after serve restarted but not answering its socket is fenced:
 /// its recorded process group is stopped and the execution recorded `stopped` with the reason.
+// Linux-only: fencing verifies recorded process start time and boot_id via /proc.
+#[cfg(target_os = "linux")]
 #[test]
 fn serve_restart_fences_a_live_supervisor_that_does_not_answer() {
     let f = fixture();
