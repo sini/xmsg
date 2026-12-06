@@ -4274,3 +4274,49 @@ async fn gate431_hub_relay_targets_checks_both_original_message_endpoints() {
     );
     assert!(String::from_utf8_lossy(&body).contains("RELAY_TARGETS_SECRET"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gate431_hub_relay_honours_after_cursor() {
+    let f = RelayFixture::new().await;
+    {
+        let db = f.leaf_state.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO messages(id,created_at,session_id,from_name,bytes,outcome) VALUES('probe-after-msg',?1,'receiver','sender',1,'queued')",
+            rusqlite::params![xmsg::storage::now_epoch_secs()],
+        )
+        .unwrap();
+        xmsg::storage::insert_reply(
+            &db,
+            "probe-after-msg",
+            "sender",
+            "PROBE_AFTER_SECRET",
+            Some("stored"),
+            None,
+        )
+        .unwrap();
+    }
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]["observe_transcript"] = json!(true);
+    });
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]["observe_transcript"] = json!(true);
+    });
+    let _worker =
+        xmsg::observe_relay::test_hooks::start_worker(f.leaf_state.clone(), f.hub.node.clone());
+    // positive control: no cursor returns the reply
+    let uri0 = format!("{}?v=2&message_id=probe-after-msg", f.uri("reply"));
+    let (s0, b0) = f.request(&f.collector, "GET", &uri0, vec![], &[]).await;
+    assert_eq!(s0, 200);
+    assert!(String::from_utf8_lossy(&b0).contains("PROBE_AFTER_SECRET"));
+    // arm under test: a cursor past every seq must return no replies
+    let uri1 = format!(
+        "{}?v=2&message_id=probe-after-msg&after=999999",
+        f.uri("reply")
+    );
+    let (s1, b1) = f.request(&f.collector, "GET", &uri1, vec![], &[]).await;
+    assert_eq!(s1, 200);
+    assert!(
+        !String::from_utf8_lossy(&b1).contains("PROBE_AFTER_SECRET"),
+        "relay ignored the after cursor"
+    );
+}

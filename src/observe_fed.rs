@@ -203,12 +203,7 @@ async fn snapshot(State(state): State<Arc<ExportState>>, request: Request) -> Re
 
 async fn reply(State(state): State<Arc<ExportState>>, request: Request) -> Response {
     let mut log_peer: Option<String> = None;
-    let mut log_message_id: Option<String> = request.uri().query().and_then(|q| {
-        q.split('&').find_map(|pair| {
-            let (k, v) = pair.split_once('=')?;
-            (k == "message_id" && !v.is_empty()).then(|| v.to_owned())
-        })
-    });
+    let mut log_message_id = None;
     match tokio::time::timeout(
         REQUEST_BUDGET,
         reply_inner(state, request, &mut log_peer, &mut log_message_id),

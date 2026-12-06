@@ -1422,9 +1422,13 @@ async fn leaf_read(
                         .map_err(|_| Failure::Invalid)?;
                 query.validate().map_err(|_| Failure::Invalid)?;
                 let db = source.db.lock().map_err(|_| Failure::Unreachable)?;
-                let mut records = crate::storage::get_all_replies(&db, &query.message_id)
-                    .map_err(|_| Failure::Unreachable)?;
-                if records.is_empty() {
+                let mut records = crate::storage::get_replies_after(
+                    &db,
+                    &query.message_id,
+                    query.after.unwrap_or(0),
+                )
+                .map_err(|_| Failure::Unreachable)?;
+                if records.is_empty() && query.after.is_none() {
                     if let Some(pushed) =
                         crate::storage::get_reply_by_pushed_id(&db, &query.message_id)
                             .map_err(|_| Failure::Unreachable)?

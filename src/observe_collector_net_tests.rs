@@ -461,7 +461,12 @@ async fn wire_schema_and_fixed_paths_preserve_explicit_backfill() {
     reset_spacing(&client);
     fixture.set_response("200 OK", "", br#"{}"#);
     let _ = client.events(0, None, None, 0).await;
+    fixture.set_response("200 OK", "", br#"{}"#);
+    let _ = client
+        .reply_text(&client.sources[0].node, "m-1", Some(5))
+        .await;
     let ledger = fixture.ledger.lock().unwrap();
+    assert!(ledger[2].starts_with("GET /fed/v2/observe/reply?v=2&message_id=m-1&after=5 "));
     assert!(ledger[0].starts_with("GET /fed/v2/observe/snapshot?v=2&labels=false "));
     assert!(
         ledger[1].starts_with("GET /fed/v2/observe/events?v=2&after=0&limit=200&labels=false "),

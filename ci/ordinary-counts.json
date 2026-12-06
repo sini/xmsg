@@ -167,7 +167,7 @@
         "desc": "Mission Control pane view authority, audit, budget and log tests"
       },
       {
-        "tests": 10,
+        "tests": 12,
         "desc": "Mission Control message transcript authority, transport, and paging tests"
       }
     ]

@@ -2220,6 +2220,7 @@ fn gate431_ws_transcript_end_to_end_and_canary_scan() {
 
     struct StubTranscriptFetcher {
         canary: String,
+        cursors: Arc<std::sync::Mutex<Vec<Option<i64>>>>,
     }
 
     impl super::upstream::TranscriptFetcher for StubTranscriptFetcher {
@@ -2242,14 +2243,14 @@ fn gate431_ws_transcript_end_to_end_and_canary_scan() {
             let node = node.to_string();
             let message_id = message_id.to_string();
             let canary = self.canary.clone();
-            let _ = after;
+            self.cursors.lock().unwrap().push(after);
             Box::pin(async move {
                 Ok(crate::observe_export::ExportRepliesResponse {
                     v: 2,
                     node,
                     message_id: message_id.clone(),
                     replies: vec![crate::observe_export::ExportReplyItem {
-                        seq: 1,
+                        seq: after.unwrap_or(0) + 1,
                         message_id,
                         created_at: 1000,
                         replier_session_id: "a".into(),
@@ -2300,10 +2301,12 @@ fn gate431_ws_transcript_end_to_end_and_canary_scan() {
             let (issuer, _owner) = transport_fixture(&oidc, &directory).await;
             let collector =
                 crate::observe_collector::tests::Fixture::command_fixture(issuer.clone()).await;
+            let cursors = Arc::new(std::sync::Mutex::new(Vec::new()));
             collector
                 .command_read_hub()
                 .set_transcript_fetcher(Arc::new(StubTranscriptFetcher {
                     canary: canary.into(),
+                    cursors: cursors.clone(),
                 }));
             let (browser, native, _) = transport_owner_records(&issuer, &oidc.issuer());
 
@@ -2422,7 +2425,7 @@ fn gate431_ws_transcript_end_to_end_and_canary_scan() {
                 m_ws.send(Message::Text(
                     serde_json::json!({
                         "v": 1, "type": "transcript", "id": 2,
-                        "node": req_node, "message_id": "m-canary"
+                        "node": req_node, "message_id": "m-canary", "after": 0
                     })
                     .to_string()
                     .into(),
@@ -2445,7 +2448,7 @@ fn gate431_ws_transcript_end_to_end_and_canary_scan() {
             ws.send(Message::Text(
                 serde_json::json!({
                     "v": 1, "type": "transcript", "id": 2,
-                    "node": "fixture.node", "message_id": "m-canary"
+                    "node": "fixture.node", "message_id": "m-canary", "after": 5
                 })
                 .to_string()
                 .into(),
@@ -2462,6 +2465,8 @@ fn gate431_ws_transcript_end_to_end_and_canary_scan() {
             };
             assert_eq!(resp["type"], "transcript");
             assert_eq!(resp["replies"][0]["text"], canary);
+            assert_eq!(resp["replies"][0]["seq"], 6);
+            assert_eq!(*cursors.lock().unwrap(), vec![Some(5)]);
 
             // Audit row written with outcome "ok".
             let audits = issuer.authority.audit_records().unwrap();

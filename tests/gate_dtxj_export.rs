@@ -1211,3 +1211,95 @@ async fn gate431_labeled_from_name_is_allowed_by_targets() {
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0]["text"], "labeled-reply-ok");
 }
+
+#[tokio::test]
+async fn gate431_cursor_is_scoped_to_message() {
+    use std::io::{self, Write};
+
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let logs = Logs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer({
+            let logs = logs.clone();
+            move || logs.clone()
+        })
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+    assert_cursor_and_log_requests().await;
+
+    let logs = logs.0.lock().unwrap();
+    let captured = String::from_utf8_lossy(&logs);
+    assert!(
+        captured.contains("observe transcript reply read"),
+        "node log was not captured"
+    );
+    assert!(
+        captured.contains("message-other"),
+        "successful read missing from the log"
+    );
+    assert!(
+        !captured.contains("PROBE_OTHER_MESSAGE_TEXT"),
+        "node logged the reply text"
+    );
+    assert!(
+        !captured.contains("invalid-log-id"),
+        "node logged an unvalidated id"
+    );
+}
+
+async fn assert_cursor_and_log_requests() {
+    let fixture = Fixture::new(&["observe"]).await;
+    fixture.configure(|c| {
+        c["observe_transcript"] = json!(true);
+    });
+    {
+        let connection = fixture.state.db.lock().unwrap();
+        connection.execute(
+            "INSERT INTO messages(id,created_at,session_id,from_name,bytes,outcome) VALUES('message-other',?1,'receiver','sender',1,'queued')",
+            [xmsg::storage::now_epoch_secs()],
+        ).unwrap();
+        xmsg::storage::insert_reply(
+            &connection,
+            "message-other",
+            "sender",
+            "PROBE_OTHER_MESSAGE_TEXT",
+            Some("stored"),
+            None,
+        )
+        .unwrap();
+    }
+    let (s0, b0) = fixture
+        .request("/fed/v2/observe/reply?v=2&message_id=message-other")
+        .await;
+    assert_eq!(s0, 200);
+    assert!(
+        b0.to_string().contains("PROBE_OTHER_MESSAGE_TEXT"),
+        "positive control"
+    );
+    let (s1, b1) = fixture
+        .request("/fed/v2/observe/reply?v=2&message_id=message-canary&after=0")
+        .await;
+    assert_eq!(s1, 200);
+    assert!(
+        !b1.to_string().contains("PROBE_OTHER_MESSAGE_TEXT"),
+        "cursor crossed into another message"
+    );
+    let (status, _) = fixture
+        .request("/fed/v2/observe/reply?v=2&message_id=invalid-log-id%20")
+        .await;
+    assert_eq!(status, 400);
+}
