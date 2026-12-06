@@ -19,6 +19,10 @@ pub struct Config {
     pub codex: bool,
     #[serde(default)]
     pub claude_projects: BTreeMap<PathBuf, PathBuf>,
+    /// Working-directory root to Claude projects directory: a live process whose attested
+    /// cwd is the root or below it reads `<projects>/<encoded cwd>`.
+    #[serde(default)]
+    pub claude_project_roots: BTreeMap<PathBuf, PathBuf>,
     pub agy_conversations: Option<PathBuf>,
 }
 
@@ -34,10 +38,11 @@ impl Config {
             return Err("harness transcript configuration is too large".into());
         }
         let config: Self = serde_json::from_slice(&input).map_err(|e| e.to_string())?;
-        if config.claude_projects.len() > 128
+        if config.claude_projects.len() + config.claude_project_roots.len() > 128
             || config
                 .claude_projects
                 .iter()
+                .chain(&config.claude_project_roots)
                 .any(|(cwd, project)| !cwd.is_absolute() || !project.is_absolute())
             || config
                 .agy_conversations
@@ -50,6 +55,38 @@ impl Config {
             );
         }
         Ok(config)
+    }
+
+    /// The project directory for an attested canonical cwd: its exact entry, else the
+    /// Claude-named directory under the one projects directory whose root contains it.
+    fn claude_project(&self, cwd: &Path) -> Option<PathBuf> {
+        if let Some(project) = self.claude_projects.get(cwd) {
+            return Some(project.clone());
+        }
+        // A lexical path through a symlink is not the attested cwd; compare real paths only.
+        if std::fs::canonicalize(cwd).ok()? != cwd {
+            return None;
+        }
+        let mut matches = self
+            .claude_project_roots
+            .iter()
+            .filter(|(root, _)| std::fs::canonicalize(root).is_ok_and(|root| cwd.starts_with(root)))
+            .map(|(_, projects)| projects);
+        let projects = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        // Claude Code names a project by its cwd with every non-alphanumeric UTF-16 unit as '-'.
+        // shortcut: names over 200 bytes get a hash suffix upstream and are refused here; add it if one is needed.
+        let name: String = cwd
+            .to_str()?
+            .encode_utf16()
+            .map(|unit| match char::from_u32(unit.into()) {
+                Some(c) if c.is_ascii_alphanumeric() => c,
+                _ => '-',
+            })
+            .collect();
+        (name.len() <= 200).then(|| projects.join(name))
     }
 }
 
@@ -161,7 +198,9 @@ impl Node {
                 Ok(Binding::Agy(reg))
             }
             (None, [claim], None)
-                if claim.suffix == 1 && !self.config.claude_projects.is_empty() =>
+                if claim.suffix == 1
+                    && !(self.config.claude_projects.is_empty()
+                        && self.config.claude_project_roots.is_empty()) =>
             {
                 let proc_root = &fs.agy_config.proc_root;
                 if !crate::registry::is_pid_live_in(proc_root, claim.pid, &claim.proc_start) {
@@ -185,10 +224,9 @@ impl Node {
                 }
                 let project = self
                     .config
-                    .claude_projects
-                    .get(&cwd)
+                    .claude_project(&cwd)
                     .ok_or(ReadError::Unavailable)?;
-                Ok(Binding::Claude(claim.clone(), project.clone()))
+                Ok(Binding::Claude(claim.clone(), project))
             }
             _ => Err(ReadError::Unavailable),
         }
@@ -322,5 +360,64 @@ pub(crate) fn read_page(
             audit(fs, peer, query, "refused", 0)?;
             Err(error)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(json: serde_json::Value) -> Config {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn claude_project_root_admits_descendants_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let root = base.join("teams");
+        let inside = root.join("t1/work_tree.x");
+        let outside = base.join("other/t1");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(base.join("teams-sibling")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+        let exact = base.join("exact");
+        let config = config(serde_json::json!({
+            "claude_projects": { exact.to_str().unwrap(): "/p/exact" },
+            "claude_project_roots": { root.to_str().unwrap(): "/p" },
+        }));
+        let encoded: String = inside
+            .to_str()
+            .unwrap()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        assert_eq!(
+            config.claude_project(&inside),
+            Some(Path::new("/p").join(encoded))
+        );
+        assert!(config.claude_project(&root).is_some());
+        assert_eq!(config.claude_project(&outside), None);
+        assert_eq!(config.claude_project(&base.join("teams-sibling")), None);
+        assert_eq!(config.claude_project(&root.join("escape")), None);
+        assert_eq!(config.claude_project(&root.join("escape/t1")), None);
+        assert_eq!(config.claude_project(&root.join("t1/../../other")), None);
+        assert_eq!(config.claude_project(&exact), Some("/p/exact".into()));
+    }
+
+    #[test]
+    fn overlapping_claude_project_roots_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let cwd = root.join("a/b");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let config = config(serde_json::json!({
+            "claude_project_roots": {
+                root.to_str().unwrap(): "/p1",
+                root.join("a").to_str().unwrap(): "/p2",
+            },
+        }));
+        assert_eq!(config.claude_project(&cwd), None);
     }
 }

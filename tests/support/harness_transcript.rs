@@ -41,6 +41,7 @@ pub fn install(state: &FedState, directory: &Path) {
         xmsg::harness_transcript::Config {
             codex: false,
             claude_projects: [(cwd, project)].into(),
+            claude_project_roots: Default::default(),
             agy_conversations: None,
         },
     );

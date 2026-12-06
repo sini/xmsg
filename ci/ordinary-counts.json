@@ -173,6 +173,10 @@
       {
         "tests": 13,
         "desc": "Mission Control harness transcript authorization, projection, and transport tests"
+      },
+      {
+        "tests": 2,
+        "desc": "harness transcript Claude project root tests"
       }
     ]
   },

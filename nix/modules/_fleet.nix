@@ -113,7 +113,7 @@ let
     allow = orderAllow p.allow;
     targets = if p.targets == null then null else lib.sort builtins.lessThan (lib.unique p.targets);
     principals = lib.sort builtins.lessThan (lib.unique p.principals);
-    inherit (p) observeLabels;
+    inherit (p) observeLabels observeTranscript;
     mailbox = p.mailbox or false;
   };
 
@@ -192,6 +192,10 @@ let
         type = types.bool;
         default = false;
       };
+      observeTranscript = mkOption {
+        type = types.bool;
+        default = false;
+      };
     };
   };
 
@@ -210,6 +214,10 @@ let
         default = [ ];
       };
       observeLabels = mkOption {
+        type = types.bool;
+        default = false;
+      };
+      observeTranscript = mkOption {
         type = types.bool;
         default = false;
       };
@@ -330,6 +338,7 @@ let
               targets
               principals
               observeLabels
+              observeTranscript
               mailbox
               ;
           }
@@ -343,6 +352,7 @@ let
               targets
               principals
               observeLabels
+              observeTranscript
               ;
             mailbox = false;
           }
@@ -706,6 +716,9 @@ let
           p.observeLabels && !(builtins.elem "observe" p.allow)
         ) "F8: ${label} observeLabels requires observe in allow"
         ++ lib.optional (
+          p.observeTranscript && !(builtins.elem "observe" p.allow)
+        ) "F8: ${label} observeTranscript requires observe in allow"
+        ++ lib.optional (
           badStrings != [ ]
         ) "F8: ${label} targets/principals contains empty or retired string";
 
@@ -833,6 +846,7 @@ let
               // {
                 allow = [ ];
                 observeLabels = false;
+                observeTranscript = false;
               }
             )
           ) fleet.routes
@@ -954,6 +968,9 @@ let
             observeLabels =
               (if gIn != null then gIn.observeLabels else false)
               || lib.any (g: g.observeLabels) relayedLeafGrants;
+            observeTranscript =
+              (if gIn != null then gIn.observeTranscript else false)
+              || lib.any (g: g.observeTranscript) relayedLeafGrants;
           in
           {
             address = addressFor viewer nName n;
@@ -964,6 +981,7 @@ let
               targets
               principals
               observeLabels
+              observeTranscript
               ;
             from = n.from;
             leaf = n.kind == "leaf";
@@ -1206,12 +1224,14 @@ let
         "dial"
         "default_route"
         "observe_labels"
+        "observe_transcript"
         "route"
         "routed"
       ];
       boolKeys = [
         "leaf"
         "observe_labels"
+        "observe_transcript"
         "default_route"
         "routed"
       ];
@@ -1275,6 +1295,7 @@ let
         identities = stripped.identities or null;
         from = stripped.from or null;
         observeLabels = builtins.hasAttr "observe_labels" stripped;
+        observeTranscript = builtins.hasAttr "observe_transcript" stripped;
         allow = stripped.allow or [ ];
         leaf = stripped.leaf or false;
         dial = stripped.dial or null;

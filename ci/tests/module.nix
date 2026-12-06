@@ -1267,6 +1267,106 @@ in
           hasPeersFile = true;
         };
       };
+    test-peer-observe-transcript-needs-observe = {
+      expr = badPeer {
+        address = "bad.example.org:7790";
+        pin = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        allow = [ "list" ];
+        observeTranscript = true;
+      };
+      expected = badMsg "observeTranscript requires \"observe\" in allow.";
+    };
+    test-peer-observe-transcript =
+      let
+        c = hmEval "x86_64-linux" {
+          programs.xmsg.server.federation.peers.collector = {
+            address = "collector.example.org:7788";
+            pin = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+            allow = [ "observe" ];
+            observeTranscript = true;
+          };
+        };
+        expectedPeers = nixpkgs.legacyPackages.x86_64-linux.writeText "xmsg-peers.json" (
+          builtins.toJSON {
+            collector = {
+              address = "collector.example.org:7788";
+              allow = [ "observe" ];
+              observe_transcript = true;
+              pin = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+            };
+            cortex = {
+              address = "cortex.example.org:7790";
+              allow = [ "send" ];
+              pin = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+            };
+          }
+        );
+      in
+      {
+        expr = {
+          failed = failedAssertions c;
+          hasPeersFile = lib.hasInfix "--peers-file ${builtins.unsafeDiscardStringContext expectedPeers}" (
+            builtins.unsafeDiscardStringContext (lib.head c.systemd.user.services.xmsg.Service.ExecStart)
+          );
+        };
+        expected = {
+          failed = [ ];
+          hasPeersFile = true;
+        };
+      };
+    # harnessTranscripts writes the daemon's JSON (src/harness_transcript.rs Config) and passes it.
+    test-harness-transcripts =
+      let
+        serveLine =
+          extra:
+          builtins.unsafeDiscardStringContext (
+            lib.head (hmEval "x86_64-linux" extra).systemd.user.services.xmsg.Service.ExecStart
+          );
+        expectedConfig = nixpkgs.legacyPackages.x86_64-linux.writeText "xmsg-harness-transcripts.json" (
+          builtins.toJSON {
+            codex = true;
+            claude_projects."/home/alice/work" = "/home/alice/.claude/projects/-home-alice-work";
+            claude_project_roots."/home/alice/teams" = "/home/alice/.claude/projects";
+            agy_conversations = "/home/alice/.gemini/antigravity-cli/conversations";
+          }
+        );
+        claudeOnly = nixpkgs.legacyPackages.x86_64-linux.writeText "xmsg-harness-transcripts.json" (
+          builtins.toJSON { claude_project_roots."/home/alice/teams" = "/home/alice/.claude/projects"; }
+        );
+      in
+      {
+        expr = {
+          all =
+            lib.hasInfix "--harness-transcript-config ${builtins.unsafeDiscardStringContext expectedConfig}"
+              (serveLine {
+                programs.xmsg.harnessTranscripts = {
+                  codex = true;
+                  claudeProjects."/home/alice/work" = "/home/alice/.claude/projects/-home-alice-work";
+                  claudeProjectRoots."/home/alice/teams" = "/home/alice/.claude/projects";
+                  agyConversations = "/home/alice/.gemini/antigravity-cli/conversations";
+                };
+              });
+          claudeOnly =
+            lib.hasInfix "--harness-transcript-config ${builtins.unsafeDiscardStringContext claudeOnly}"
+              (serveLine {
+                programs.xmsg.harnessTranscripts.claudeProjectRoots."/home/alice/teams" =
+                  "/home/alice/.claude/projects";
+              });
+          absent = lib.hasInfix "--harness-transcript-config" (serveLine { });
+          relative =
+            (builtins.tryEval (
+              builtins.deepSeq (serveLine {
+                programs.xmsg.harnessTranscripts.agyConversations = "conversations";
+              }) true
+            )).success;
+        };
+        expected = {
+          all = true;
+          claudeOnly = true;
+          absent = false;
+          relative = false;
+        };
+      };
     # An omitted address renders no `address` key; the loader decides whether omission is valid.
     test-peer-address-optional =
       let

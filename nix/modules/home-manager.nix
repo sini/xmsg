@@ -472,6 +472,14 @@ let
     ]
     ++ oc.extraArgs;
 
+  ht = cfg.harnessTranscripts;
+  harnessTranscriptConfig = lib.filterAttrs (_: v: v != null && v != { } && v != false) {
+    inherit (ht) codex;
+    claude_projects = ht.claudeProjects;
+    claude_project_roots = ht.claudeProjectRoots;
+    agy_conversations = ht.agyConversations;
+  };
+
   serveArgs =
     lib.optionals (srv.httpSocket != null) [
       "--http-sock"
@@ -487,6 +495,10 @@ let
     ]
     ++ lib.optionals cfg.activity.enable [ "--activity" ]
     ++ lib.optionals (cfg.activity.enable && cfg.activity.correlated) [ "--activity-correlated" ]
+    ++ lib.optionals (harnessTranscriptConfig != { }) [
+      "--harness-transcript-config"
+      "${pkgs.writeText "xmsg-harness-transcripts.json" (builtins.toJSON harnessTranscriptConfig)}"
+    ]
     ++ lib.concatMap (p: [
       "--agy-exe"
       p
@@ -576,6 +588,40 @@ in
         description = "Use correlated PostToolUse prompt resolution for Claude when native IDs are proven.";
       };
     };
+
+    harnessTranscripts =
+      let
+        absolute = types.strMatching "/.*";
+      in
+      {
+        codex = mkOption {
+          type = types.bool;
+          default = false;
+          description = "Serve Codex transcripts from their verified registration and rollout binding.";
+        };
+        claudeProjects = mkOption {
+          type = types.attrsOf absolute;
+          default = { };
+          example = {
+            "/home/alice/work/project" = "/home/alice/.claude/projects/-home-alice-work-project";
+          };
+          description = "Exact working directory of a live registered Claude process to its transcript project directory. Both absolute.";
+        };
+        claudeProjectRoots = mkOption {
+          type = types.attrsOf absolute;
+          default = { };
+          example = {
+            "/home/alice/teams" = "/home/alice/.claude/projects";
+          };
+          description = "Working-directory root to the Claude projects directory: a live registered Claude process whose real cwd is the root or below it reads the project Claude Code names after that cwd. For worktrees whose cwd changes per launch. Exact `claudeProjects` entries win; a cwd under two roots is refused.";
+        };
+        agyConversations = mkOption {
+          type = types.nullOr absolute;
+          default = null;
+          example = "/home/alice/.gemini/antigravity-cli/conversations";
+          description = "Antigravity conversations directory; live registrations inside it are served.";
+        };
+      };
 
     server = {
       enable = mkOption {

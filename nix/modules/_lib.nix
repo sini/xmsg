@@ -50,6 +50,11 @@ let
         default = false;
         description = "Include observed session labels in `observe` responses; requires `\"observe\"` in `allow` (src/fed.rs).";
       };
+      observeTranscript = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Allow harness transcript reads (Mission Control reply text); requires `\"observe\"` in `allow` (src/fed.rs).";
+      };
       from = mkOption {
         type = types.nullOr (types.listOf types.str);
         default = null;
@@ -139,6 +144,7 @@ let
     }
     // lib.optionalAttrs p.leaf { leaf = true; }
     // lib.optionalAttrs p.observeLabels { observe_labels = true; }
+    // lib.optionalAttrs (p.observeTranscript or false) { observe_transcript = true; }
     // lib.optionalAttrs p.defaultRoute { default_route = true; }
     // lib.optionalAttrs (p.route or null != null) {
       route = {
@@ -224,6 +230,10 @@ let
         {
           ok = !p.observeLabels || builtins.elem "observe" p.allow;
           msg = "observeLabels requires \"observe\" in allow.";
+        }
+        {
+          ok = !(p.observeTranscript or false) || builtins.elem "observe" p.allow;
+          msg = "observeTranscript requires \"observe\" in allow.";
         }
         {
           ok = !(p.leaf && p.dial != null);

@@ -500,6 +500,19 @@ let
         } == [ ];
     }
     {
+      name = "u2 green: checkFinal observe_transcript with observe passes CS3 C6";
+      ok =
+        cf {
+          file = aliceLaptopGold // {
+            "ext.host" = extHost // {
+              allow = [ "observe" ];
+              observe_transcript = true;
+            };
+          };
+          hostOwned = [ "ext.host" ];
+        } == [ ];
+    }
+    {
       name = "u2 green: checkFinal hostOwned dial=outbound without leaf passes CS3 C7";
       ok =
         cf {
@@ -763,6 +776,17 @@ let
         file = aliceLaptopGold // {
           "ext.host" = extHost // {
             observe_labels = true;
+          };
+        };
+        hostOwned = [ "ext.host" ];
+      });
+    }
+    {
+      name = "u2 fault CS3 C6: observe_transcript without observe";
+      ok = hasInfixAny "observeTranscript requires \"observe\" in allow." (cfMsgs {
+        file = aliceLaptopGold // {
+          "ext.host" = extHost // {
+            observe_transcript = true;
           };
         };
         hostOwned = [ "ext.host" ];
@@ -1193,6 +1217,18 @@ let
             address = "p.example.org:7788";
             pin = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
             observeLabels = true;
+          };
+        })
+      );
+    }
+    {
+      name = "u2 fault CS1 C6: non-fleet HM observeTranscript without observe";
+      ok = hasInfixAny "observeTranscript requires \"observe\" in allow." (
+        failedMsgs (hmStandalone {
+          peer1 = {
+            address = "p.example.org:7788";
+            pin = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+            observeTranscript = true;
           };
         })
       );

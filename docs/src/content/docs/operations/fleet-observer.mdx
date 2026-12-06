@@ -93,18 +93,61 @@ source daemon with a JSON file for the stores this node may read.
   "claude_projects": {
     "/home/alex/work/project": "/home/alex/.claude/projects/-home-alex-work-project"
   },
+  "claude_project_roots": {
+    "/home/alex/teams": "/home/alex/.claude/projects"
+  },
   "agy_conversations": "/home/alex/.gemini/antigravity-cli/conversations"
 }
 ```
 
 Each Claude key is the exact working directory of a live registered process.
-The value is its existing transcript project directory. Both paths must be
-absolute. Codex uses its existing verified registration and rollout binding.
+The value is its existing transcript project directory. For worktrees whose
+working directory changes per launch, a `claude_project_roots` key is a
+directory root and its value the Claude projects directory: a live registered
+process whose real working directory is the root or below it reads the project
+Claude Code names after that directory (every character other than an ASCII
+letter or digit becomes `-`). A working directory reached through a symlink
+that leaves the root, or one under two roots, is refused, and an exact
+`claude_projects` entry wins. The registered session UUID must still match the
+transcript file. All paths must be absolute. Codex uses its existing verified registration and rollout binding.
 Antigravity resolves a live registration inside the configured conversations
 directory. Omit any source you do not use. The daemon refuses ambiguous or
 unverified sessions. Only explicitly authorized collector peers with
 `observe_transcript: true` can fetch, including through an opted-in hub.
 The source records request and completion metadata in its state database.
+
+With the Home Manager module, `programs.xmsg.harnessTranscripts` writes this
+file and passes the flag; the collector peer takes `observeTranscript`, which
+needs `"observe"` in `allow`. Nothing is passed while every source is unset.
+
+```nix
+programs.xmsg = {
+  harnessTranscripts = {
+    codex = true;
+    claudeProjectRoots."/home/alex/teams" = "/home/alex/.claude/projects";
+    agyConversations = "/home/alex/.gemini/antigravity-cli/conversations";
+  };
+  server.federation.peers."owner.collector" = {
+    address = "collector.example.org:7788";
+    ca = /etc/xmsg/collector-ca.pem;
+    identities = [ "spiffe://xmsg/host/collector/user/owner" ];
+    allow = [ "observe" ];
+    observeTranscript = true;
+  };
+};
+```
+
+In a fleet topology (`lib.fleet`), set `observeTranscript = true` on the
+collector grant or mesh beside `observeLabels`; `peersFor` then renders
+`observe_transcript: true` on the source's collector entry and, for a relayed
+leaf, on its hub's entry too:
+
+```nix
+grants."owner.node"."owner.collector" = {
+  allow = [ "observe" ];
+  observeTranscript = true;
+};
+```
 
 ## Read retained metadata
 

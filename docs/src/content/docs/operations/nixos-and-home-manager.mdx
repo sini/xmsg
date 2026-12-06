@@ -46,6 +46,7 @@ It installs the `xmsg-executor` binary and starts nothing.
 | `programs.xmsg.server.execServices` | `--svc-exe NAME=<xmsg>` plus one `xmsg service exec` user service each | `{ }` |
 | `programs.xmsg.server.sessionsDirs` | `XMSG_SESSIONS_DIR` (colon-joined) | `[ "${config.home.homeDirectory}/.claude/sessions" ]` |
 | `programs.xmsg.server.extraSessionsDirs` | appended to `sessionsDirs` | `[ ]` |
+| `programs.xmsg.harnessTranscripts` | `--harness-transcript-config` (a rendered JSON file; see [harness transcript sources](/operations/fleet-observer/#planned-harness-transcript-sources)) | every source off: no flag |
 | `programs.xmsg.server.stableExecutable` | — (macOS only) | `"${config.xdg.dataHome}/xmsg/serve/xmsg"` |
 
 ## A stable socket directory
@@ -211,7 +212,8 @@ programs.xmsg.server.federation = {
 Each `peers` entry takes the same field names as an entry in the
 [peers file](/concepts/federation/#entry-fields). `pinFromCert` is extra: it computes `pin` at
 build time, `observeLabels` (boolean, default `false`) emits `observe_labels = true` only
-when enabled and requires `"observe"` in `allow`, and `defaultRoute` (boolean, default `false`)
+when enabled and requires `"observe"` in `allow`, `observeTranscript` (boolean, default
+`false`) does the same for `observe_transcript = true`, and `defaultRoute` (boolean, default `false`)
 emits `default_route = true` only when true. These limits apply:
 
 - **`address` is optional.** Leave it unset on a `leaf = true` entry, which the hub never dials;

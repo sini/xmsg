@@ -1539,6 +1539,7 @@ async fn u6_node_exports_a_registered_codex_rollout_over_tls() {
         xmsg::harness_transcript::Config {
             codex: true,
             claude_projects: Default::default(),
+            claude_project_roots: Default::default(),
             agy_conversations: None,
         },
     );
@@ -1625,6 +1626,7 @@ async fn u6_node_exports_a_registered_agy_sqlite_conversation_over_tls() {
         xmsg::harness_transcript::Config {
             codex: false,
             claude_projects: Default::default(),
+            claude_project_roots: Default::default(),
             agy_conversations: Some(root),
         },
     );

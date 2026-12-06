@@ -1222,6 +1222,23 @@ let
         };
       }
     ))
+    (expectFault "F8 observeTranscript without observe"
+      "F8: grant 'alice.hub' -> 'bob.desk' observeTranscript requires observe in allow"
+      (
+        baseFleet
+        // {
+          grants = baseFleet.grants // {
+            "alice.hub" = baseFleet.grants."alice.hub" // {
+              "bob.desk" = {
+                replace = true;
+                allow = [ "send" ];
+                observeTranscript = true;
+              };
+            };
+          };
+        }
+      )
+    )
     (expectFault "F8 empty target string" "F8:" (
       baseFleet
       // {
@@ -1870,6 +1887,72 @@ let
     }
   ];
 
+  # A transcript grant renders `observe_transcript` on the leaf's and on its hub's collector entry.
+  transcriptFleet = serviceAndLeafObserveFleet // {
+    grants = serviceAndLeafObserveFleet.grants // {
+      "genie-guard.leaves" = serviceAndLeafObserveFleet.grants."genie-guard.leaves" // {
+        "sini.collector" = {
+          allow = [ "observe" ];
+          observeTranscript = true;
+        };
+      };
+      "matrix-xmsg.bitstream"."sini.collector" = {
+        allow = [ "observe" ];
+        observeTranscript = true;
+      };
+    };
+  };
+  collectorEntry =
+    value: self:
+    (fleet.peersRenderedFor {
+      fleet = value;
+      inherit self;
+    })."sini.collector";
+  transcriptChecks = [
+    {
+      name = "observeTranscript grant passes fleet.check";
+      ok = fleet.check transcriptFleet == [ ];
+    }
+    {
+      name = "observeTranscript renders observe_transcript on direct, leaf and hub entries";
+      ok =
+        map (self: (collectorEntry transcriptFleet self).observe_transcript or null) [
+          "matrix-xmsg.bitstream"
+          "genie-guard.leaves"
+          "sini.cortex"
+        ] == [
+          true
+          true
+          true
+        ];
+    }
+    {
+      name = "observe_transcript is absent without observeTranscript";
+      ok =
+        map (self: (collectorEntry serviceAndLeafObserveFleet self) ? observe_transcript) [
+          "matrix-xmsg.bitstream"
+          "genie-guard.leaves"
+          "sini.cortex"
+        ] == [
+          false
+          false
+          false
+        ];
+    }
+    {
+      name = "checkFinal accepts the derived observe_transcript rendering";
+      ok =
+        fleet.checkFinal {
+          value = transcriptFleet;
+          self = "matrix-xmsg.bitstream";
+          file = fleet.peersRenderedFor {
+            fleet = transcriptFleet;
+            self = "matrix-xmsg.bitstream";
+          };
+        } == [ ];
+    }
+  ];
+
   allChecks =
     libChecks
     ++ goldenChecks
@@ -1877,7 +1960,8 @@ let
     ++ routeChecks
     ++ noBypassChecks
     ++ u2Checks
-    ++ serviceAndLeafObserveChecks;
+    ++ serviceAndLeafObserveChecks
+    ++ transcriptChecks;
   failures = lib.filter (c: !c.ok) allChecks;
 in
 if failures == [ ] then
