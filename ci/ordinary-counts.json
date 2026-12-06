@@ -198,7 +198,8 @@
         "desc": "Mission Control stale-session logout test"
       },
       {"tests": 19, "desc": "public observer node selection and override CLI tests"},
-      {"tests": 1, "platforms": ["linux"], "desc": "public observer live ancestry test"}
+      {"tests": 1, "platforms": ["linux"], "desc": "public observer live ancestry test"},
+      {"tests": 14, "desc": "public observer gate probes, observe() fixture, interval-close and serve tests"}
     ]
   },
   "integration_targets": [
