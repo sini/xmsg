@@ -133,6 +133,7 @@ for raw in sys.stdin:
                     sys.exit(2)
         if close_self:
             with socket.socket(socket.AF_UNIX) as lifecycle:
+                lifecycle.settimeout(5)
                 lifecycle.connect(sys.argv[4])
                 lifecycle.sendall((json.dumps({
                     "version": 1, "request_id": "self-close",
@@ -140,6 +141,10 @@ for raw in sys.stdin:
                     "verb": "stop", "args": {"mode": "graceful", "timeout_ms": 5000},
                     "deadline": None,
                 }) + "\n").encode())
+                while True:
+                    chunk = lifecycle.recv(4096)
+                    if not chunk or b"\n" in chunk:
+                        break
         if unsupported:
             print(json.dumps({"jsonrpc": "2.0", "id": 900, "method": "_session/tool_error", "params": {
                 "sessionId": session, "toolCall": {"toolCallId": "failed-tool", "status": "failed", "title": "denied"},

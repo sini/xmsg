@@ -2016,8 +2016,8 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
                     supervisor_pid,
                     "the close caller was outside the owned process group"
                 );
-                // The adapter closes its socket without reading the reply.
-                let _ = service.handle_lifecycle_connection(stream);
+                // Handle the request and reply; the fake adapter waits for the reply like a real caller.
+                service.handle_lifecycle_connection(stream).unwrap();
             } else {
                 while session_report(&service).0.turn_id.is_some() {
                     assert!(std::time::Instant::now() < bound, "prompt did not finish");
@@ -2587,7 +2587,17 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
         writer.busy_timeout(Duration::from_secs(10)).unwrap();
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
         idle.write_all(b"G").unwrap();
-        std::thread::sleep(Duration::from_secs(3));
+        // Hold the write lock until the runtime actually drops the idle observation (bounded),
+        // rather than sleeping a fixed duration that races OBSERVE_BUSY_WINDOW under load.
+        let mut dropped_signal = accept_fixture_within(
+            &buffer_barrier,
+            "idle drop observed",
+            Duration::from_secs(15),
+        )
+        .unwrap();
+        let mut drop_marker = [0];
+        dropped_signal.read_exact(&mut drop_marker).unwrap();
+        assert_eq!(drop_marker, [b'O']);
         writer.execute_batch("ROLLBACK").unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let dropped = loop {

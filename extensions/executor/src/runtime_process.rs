@@ -497,7 +497,13 @@ fn run_session(
             let is_end = fixture_batch_end(&frame);
             #[cfg(test)]
             let is_injected = fixture_steer_observed(&frame);
+            #[cfg(test)]
+            let dropped_before = session.observe_dropped;
             session.observe(frame)?;
+            #[cfg(test)]
+            if session.observe_dropped > dropped_before {
+                fixture_idle_drop_notice(&manifest, expires)?;
+            }
             #[cfg(test)]
             if is_end {
                 fixture_notice(&manifest, b'E', false, expires)?;
@@ -558,7 +564,13 @@ fn run_session(
             let is_end = fixture_batch_end(&frame);
             #[cfg(test)]
             let is_injected = fixture_steer_observed(&frame);
+            #[cfg(test)]
+            let dropped_before = session.observe_dropped;
             session.observe(frame)?;
+            #[cfg(test)]
+            if session.observe_dropped > dropped_before {
+                fixture_idle_drop_notice(&manifest, expires)?;
+            }
             #[cfg(test)]
             if is_end {
                 fixture_notice(&manifest, b'E', false, expires)?;
@@ -654,6 +666,31 @@ fn fixture_notice(
             return Err(SupervisorError::Protocol);
         }
     }
+    Ok(())
+}
+
+#[cfg(test)]
+fn fixture_idle_drop_notice(
+    manifest: &ChildManifest,
+    expires: Instant,
+) -> Result<(), SupervisorError> {
+    use std::io::Write;
+    let Backend::Acp { configuration, .. } = &manifest.backend else {
+        return Ok(());
+    };
+    let Some(program) = configuration.programs.first() else {
+        return Ok(());
+    };
+    if program.arguments.get(3).map(String::as_str) != Some("idlenotify") {
+        return Ok(());
+    }
+    let destination = program.arguments.get(4).ok_or(SupervisorError::Protocol)?;
+    let mut stream = UnixStream::connect(destination)?;
+    let mut bounded = DeadlineIo::new(
+        &mut stream,
+        expires.min(Instant::now() + Duration::from_secs(2)),
+    )?;
+    bounded.write_all(b"O")?;
     Ok(())
 }
 
