@@ -38,6 +38,11 @@ def rule(case, text):
     return (STARTUP, f"{case}: ", (drop(PROVIDER, text),))
 
 
+def disable(case, condition):
+    """As `rule`, for an arm whose condition also records state: it still runs, never refuses."""
+    return (STARTUP, f"{case}: ", ((PROVIDER, f"if {condition} {{", f"if {condition} && false {{"),))
+
+
 def check(condition, message):
     return f"""        if {condition} {{
             return fail("{message}");
@@ -95,15 +100,12 @@ CASES = {
         ".filter(|email| claims.email_verified && !email.is_empty());",
         ".filter(|email| !email.is_empty());"),)),
     "o5-ignore-claim": (O5, "o5-claim", ((PROVIDER, "    domain && claim\n", "    domain && (claim || true)\n"),)),
-    "o6-drop-duplicate-id": rule("o6-duplicate-id", check("!ids.insert(id)", "duplicate id")),
+    "o6-drop-duplicate-id": disable("o6-duplicate-id", "!ids.insert(id)"),
     "o6-drop-owner-issuer": rule("o6-owner-issuer", """            if owner.contains(&name) {
                 return fail("issuer equals the owner issuer or one of its accepted_iss");
             }
 """),
-    "o6-drop-issuer-duplicate": rule("o6-issuer-duplicate", """            if !issuers.insert(name) {
-                return fail("issuer duplicates another entry's issuer");
-            }
-"""),
+    "o6-drop-issuer-duplicate": disable("o6-issuer-duplicate", "!issuers.insert(name)"),
     "o6-drop-unknown-kind": rule("o6-unknown-kind", check('!matches!(entry.kind.as_str(), "oidc" | "oauth2")', "unknown kind")),
     "o6-drop-unknown-preset": rule("o6-unknown-preset", """        if entry
             .preset
@@ -117,7 +119,7 @@ CASES = {
     "o10-drop-query": rule("o10-query", check("uri.contains(['?', '#'])", "redirect_uri carries a query or fragment")),
     "o10-drop-origin": rule("o10-origin", check("parsed.origin().ascii_serialization() != config.public_origin", "redirect_uri origin is not public_origin")),
     "o10-drop-owner-callback": rule("o10-owner-callback", check("uri == config.redirect_uri", "redirect_uri equals the owner callback")),
-    "o10-drop-duplicate": rule("o10-duplicate", check("!redirects.insert(uri)", "redirect_uri duplicates another entry's")),
+    "o10-drop-duplicate": disable("o10-duplicate", "!redirects.insert(uri)"),
     "o10-drop-path": rule("o10-path", check('parsed.path() != format!("/community/{id}/callback")', "redirect_uri path is not /community/<id>/callback")),
     "o10-uri-from-host": (O10, "o10-host", ((PROVIDER,
         "        let mut response = redirect(&pending.authorization_url);\n        flows.insert(",
