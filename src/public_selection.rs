@@ -88,8 +88,6 @@ impl Config {
 
     pub fn validate(&self) -> Result<(), String> {
         let boundaries = std::iter::once(&self.label_boundary).chain(&self.cli_override_boundary);
-        let mut roots = self.public_roots.iter().chain(&self.private_roots);
-        let mut boundary_roots = boundaries.clone().flat_map(|b| &b.roots);
         if self.public_roots.len() + self.private_roots.len() > MAX_ENTRIES
             || boundaries
                 .clone()
@@ -100,9 +98,11 @@ impl Config {
                 "public selection: at most {MAX_ENTRIES} entries per list"
             ));
         }
-        if let Some(root) = roots
-            .by_ref()
-            .chain(boundary_roots.by_ref())
+        if let Some(root) = self
+            .public_roots
+            .iter()
+            .chain(&self.private_roots)
+            .chain(boundaries.clone().flat_map(|b| &b.roots))
             .chain(&self.launch_journal)
             .find(|root| !root.is_absolute())
         {
@@ -217,6 +217,8 @@ pub struct Observation {
     pub position: Option<u64>,
 }
 
+// shortcut: generations, overrides, intervals and stamps are kept for the node's lifetime (backfill of
+// an ended generation needs them); add retention with the public read budgets.
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS public_generations (
     session_id TEXT NOT NULL, generation TEXT NOT NULL, harness TEXT NOT NULL,
