@@ -69,6 +69,9 @@
       {"tests": 4, "desc": "Codex root restart continuity gate probes (queue drain, pid reuse, failed key, multi-root)"},
       {"tests": 2, "desc": "Codex root MCP reconnect drain-only and unattested no-drain tests"},
       {"tests": 4, "platforms": ["linux"], "desc": "agy lock attestation fdinfo tests"},
+      {"tests": 19, "desc": "public observer node selection and override CLI tests"},
+      {"tests": 1, "platforms": ["linux"], "desc": "public observer live ancestry test"},
+      {"tests": 14, "desc": "public observer gate probes, observe() fixture, interval-close and serve tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
@@ -191,6 +194,7 @@
     "tests/peer_executor_rights.rs",
     "tests/pi_proc.rs",
     "tests/pi_queue.rs",
+    "tests/public_selection_cli.rs",
     "tests/recipient_snapshot.rs",
     "tests/registry_fixtures.rs",
     "tests/service_exec.rs",
@@ -205,12 +209,12 @@
     "linux": {
       "failed": 0,
       "ignored": 14,
-      "summaries": 130
+      "summaries": 131
     },
     "darwin": {
       "failed": 0,
       "ignored": 14,
-      "summaries": 130
+      "summaries": 131
     }
   }
 }

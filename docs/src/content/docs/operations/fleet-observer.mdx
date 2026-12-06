@@ -1204,3 +1204,128 @@ Control uses the private approval channel and forwards only the opaque reference
 coarse label, and expiry to the browser. The collector
 must run under the same UID as the executor with `owner_trust: true` (or a
 configured caller bridge) and `status` grants on the sessions to observe.
+
+## Public session selection
+
+<Status id="public-observer.selection" />
+
+A node can mark some of its sessions as public, for a community audience that sees the status
+and transcripts of selected work. The node that hosts a session decides, because only it can
+attest the session's process. This section covers that selection. Community sign-in and the
+public reads that consume it are separate, later units: today the selection is recorded and
+exposed to the CLI, and nothing is served publicly.
+
+Selection is off by default. With no selection config every session is private, and owner and
+granted paths are unchanged.
+
+### Selection config
+
+`xmsg serve --public-selection-config PATH` (or `XMSG_PUBLIC_SELECTION_CONFIG`) loads a bounded
+JSON file (at most 64 KiB, unknown fields refused, every path absolute). It needs `--peers-file`.
+From Home Manager, set `programs.xmsg.observePublic` to the same object.
+
+```json
+{
+  "rules": ["repo"],
+  "public_roots": ["/home/alice/src/den"],
+  "private_roots": ["/home/alice/src/nix-config"],
+  "label_boundary": {
+    "roots": ["/home/alice/den-worktrees"],
+    "launch_profiles": [{ "id": "den-public", "revision": "7" }]
+  },
+  "name_patterns": ["den-*", "genie-support"],
+  "cli_override_boundary": null,
+  "launch_journal": "/home/alice/.local/state/xmsg-executor/journal.sqlite"
+}
+```
+
+- `rules` is a subset of `repo` and `label`; the default is `["repo"]`. Per-generation overrides
+  work in every mode, so `"rules": []` means explicit selection only.
+- `repo`: the session's attested working directory is at or below a `public_roots` entry.
+- `label`: the session's local name matches a `name_patterns` glob (`*` only), **and** the session
+  is inside `label_boundary`: its working directory is under `label_boundary.roots`, or the
+  executor launched it under a listed profile `(id, revision)`.
+- `launch_journal` is the executor journal the node reads launch records from, in a
+  `public_launch_records(profile_id, profile_revision, pid, proc_start)` table. A launch matches
+  when its `(pid, proc_start)` is the session's harness process or any ancestor recorded at first
+  attestation, so a Claude process started through tmux and `systemd-run` still joins. This is
+  same-UID attribution, not proof. A journal the node cannot read is recorded as `unavailable`,
+  never as "no launch", and the join is retried at the next attestation.
+
+Working directories are compared as canonical real paths. A symlinked path never matches.
+
+### Generations and the verdict
+
+The node records each session **generation** at its first attestation: the identity tuple and the
+first working directory. The `GENERATION` an override names is the tuple's generation component:
+
+| Harness | Session ID | Generation |
+| --- | --- | --- |
+| Claude Code | native session UUID | `claude:<pid>:<proc_start>:<created_at>` |
+| Codex | root ID | the transcript generation |
+| Antigravity | conversation ID | the registration |
+| Service | session ID | `<pid>:<starttime>:<registered_at>` |
+
+A restarted session, or a reused process ID with a new start time, is a new generation and
+inherits nothing. If a live generation's working directory later differs from the pinned one,
+the **cwd latch** trips and the rules no longer apply to it. An ended generation keeps the
+verdict of its recorded tuple and pinned directory.
+
+The verdict, first match wins:
+
+1. A force-private override: private.
+2. A force-public override on a recorded generation: public, even under a private root or with a
+   tripped latch.
+3. A working directory under `private_roots`: private.
+4. An unrecorded generation, or a tripped latch: private.
+5. `repo` matches: public.
+6. `label` matches inside the boundary: public.
+7. Otherwise private.
+
+### Activation
+
+Each public period of a generation is an **activation interval**. It opens when the verdict
+becomes public and closes when it stops being public; a config edit that leaves the verdict public
+keeps it open. Once public reads land, a message, receipt or reply is stamped at capture with the open interval of its own
+sender or addressee. A public reader may receive a record only while its stamped interval is still
+open (**forward**, the default), or when a backfill override names that generation
+(**backfill**). Going private and public again does not resurrect the earlier interval or reveal
+what happened in between, and a page fetched before a close is not released after it.
+
+### Overrides
+
+```bash
+xmsg observe public list [--config PATH]
+xmsg observe public set-public SESSION_ID GENERATION [--activation forward|backfill]
+xmsg observe public set-private SESSION_ID GENERATION
+xmsg observe public clear SESSION_ID GENERATION
+```
+
+Each override names one exact recorded generation; there is no node-wide or session-wide form,
+and a generation the node has not recorded is refused. Overrides are ordered, audited records with
+their source (`cli` here, `mc` for the planned Mission Control actions) and the caller's
+`(uid, pid, exe)`. Each source's latest record is its override, and `clear` removes only that
+source's own. A force-private from either source wins over a force-public from the other. The
+activation is backfill when any current force-public says so.
+
+`cli_override_boundary` (off by default, same shape as `label_boundary`) limits CLI-source
+force-public and backfill records to generations under its roots or launched under its profiles.
+It is checked when the verdict is computed, so a `cli` row written straight into the database is
+held to it too, and a refused CLI backfill never widens another source's forward share. CLI
+force-private is always honoured.
+
+The boundary is a **guardrail, not a security boundary**. Any process running as the node's UID
+can act as the owner here: it can publish any generation, including one under a private root,
+choose backfill, and write override rows with any claimed source straight into the node database.
+This is accepted by design (the hard boundaries are separate UIDs, mTLS and per-peer policy); an
+agent asked to "share" a session is making a valid owner request.
+
+### Guidance for maintainers
+
+- Start agents that may be public in a dedicated public context (a public repository checkout or
+  an executor profile set aside for it).
+- Only the `repo` rule is attested. Session names are chosen by the session.
+- A working directory is evidence about a process, not proof of what its transcript contains.
+- Publication cannot be undone for anyone who already saved what was shown.
+- Secrets are kept out of agent context at the source. If one reaches a transcript, treat it as an
+  incident: escalate and rotate it. There is no scanner.

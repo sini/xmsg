@@ -274,5 +274,22 @@
       }
     ],
     "expected_literal": "S-8 ended generation lost its interval"
+  },
+  {
+    "label": "cli-unrecorded-generation-accepted",
+    "target": "public_selection_cli",
+    "binaries": [
+      "xmsg"
+    ],
+    "test": "cli_overrides_name_an_exact_recorded_generation",
+    "test_file": "tests/public_selection_cli.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "    if load_generation(&tx, key)?.is_none() {",
+        "replacement": "    if false && load_generation(&tx, key)?.is_none() {"
+      }
+    ],
+    "expected_literal": "CLI must refuse an unrecorded generation"
   }
 ]

@@ -705,6 +705,16 @@ export const FEATURES: Record<string, FeatureEntry> = {
 			{ path: 'src/mission_control/command.rs', anchor: 'launch_unsafe_required' },
 		],
 	},
+	'public-observer.selection': {
+		id: 'public-observer.selection',
+		title: 'Public observer: node-side session selection',
+		owner: 'sini',
+		evidence: [
+			{ path: 'src/public_selection.rs', anchor: 'pub fn verdict' },
+			{ path: 'src/main.rs', anchor: 'fn observe_public' },
+		],
+		note: 'Selection, overrides and activation intervals only. No public read or community sign-in uses them yet.',
+	},
 };
 
 export const SIBLING_ALLOWLIST: SiblingAllowlistEntry[] = [
