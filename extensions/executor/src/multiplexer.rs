@@ -17,7 +17,7 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
-    fs::{File, OpenOptions},
+    fs::OpenOptions,
     io::{Read, Seek, Write},
     os::{
         fd::AsRawFd,
@@ -581,7 +581,6 @@ pub(crate) struct Launch<'a> {
     pub(crate) profile: crate::capability::TrustProfile,
     pub(crate) admission: i64,
     pub(crate) startup: UnixStream,
-    pub(crate) lock: File,
     pub(crate) expires: Instant,
     pub(crate) ready_by: Instant,
     pub(crate) startup_marker: &'a mut crate::runtime_process::StartupMarker,
@@ -599,7 +598,6 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         profile,
         admission,
         mut startup,
-        lock: _lock,
         expires,
         ready_by,
         startup_marker,

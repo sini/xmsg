@@ -104,6 +104,7 @@ pub(crate) fn run_until(
     manifest: ChildManifest,
     expires: Instant,
     started: Instant,
+    lease: &mut Option<File>,
 ) -> Result<(), SupervisorError> {
     let journal = match &manifest.backend {
         Backend::Acp { configuration, .. } => configuration.paths.journal.clone(),
@@ -111,7 +112,7 @@ pub(crate) fn run_until(
         _ => return Err(SupervisorError::Protocol),
     };
     let identity = manifest.identity.clone();
-    let result = run_session(manifest, expires, started);
+    let result = run_session(manifest, expires, started, lease);
     if let Err(SupervisorError::Journal(ErrorCode::ResourceLimit)) = &result {
         // Serve sees only the signal this runtime is about to kill itself with; name the limit.
         let recorded = Journal::open_existing(&journal)
@@ -139,6 +140,7 @@ fn run_session(
     manifest: ChildManifest,
     expires: Instant,
     started: Instant,
+    lease: &mut Option<File>,
 ) -> Result<(), SupervisorError> {
     let (configuration, admission, load_native) = match &manifest.backend {
         Backend::Acp {
@@ -209,7 +211,7 @@ fn run_session(
     {
         return Err(ErrorCode::ResourceLimit.into());
     }
-    let _lock = inherited_lock(&manifest)?;
+    *lease = Some(inherited_lock(&manifest)?);
     let mut startup = unsafe { UnixStream::from_raw_fd(manifest.startup_fd) };
     let workspace = configuration
         .workspaces
@@ -257,7 +259,6 @@ fn run_session(
             profile: selected.profile.mode,
             admission,
             startup,
-            lock: _lock,
             expires,
             ready_by,
             startup_marker: &mut marker,

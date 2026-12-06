@@ -1980,7 +1980,8 @@ fn run_supervisor_process_at(
         _ => None,
     };
     let log_directory = manifest.socket.parent().map(Path::to_path_buf);
-    let result = run_supervisor_until(manifest, expires, started);
+    let mut lease: Option<File> = None;
+    let result = run_supervisor_until(manifest, expires, started, &mut lease);
     if let (Err(error), Some(directory)) = (&result, log_directory) {
         // The runtime's own last word, one bounded line, beside its adapter's output.
         let mut line = format!("xmsg-executor runtime: {error}");
@@ -1997,8 +1998,14 @@ fn run_supervisor_process_at(
     #[cfg(test)]
     if let Some(destination) = diagnostic_path {
         let receipt = serde_json::json!({"error":result.as_ref().err().map(|e|format!("{e:?}")),"elapsed_ms":started.elapsed().as_millis(),"pid":std::process::id()});
-        let _ = fs::write(destination, serde_json::to_vec(&receipt).unwrap());
+        let temp = destination.with_extension(format!("runtime-result.{}.tmp", std::process::id()));
+        if fs::write(&temp, serde_json::to_vec(&receipt).unwrap()).is_ok() {
+            let _ = fs::rename(&temp, &destination);
+        }
     }
+    // Release the execution lease only after the exit cause, stderr line, and test result file
+    // are on disk so any waiter polling the lease observes them already committed.
+    drop(lease);
     let group = unsafe { libc::getpgrp() };
     if group == i32::try_from(std::process::id()).unwrap_or(-1) {
         if let Ok(target) = negative_owned_group(group) {
@@ -2078,6 +2085,7 @@ fn run_supervisor_until(
     manifest: ChildManifest,
     expires: std::time::Instant,
     started: std::time::Instant,
+    lease: &mut Option<File>,
 ) -> Result<(), SupervisorError> {
     #[cfg(test)]
     if matches!(
@@ -2086,7 +2094,7 @@ fn run_supervisor_until(
     ) {
         return run_fixture_supervisor_until(manifest, expires);
     }
-    crate::runtime_process::run_until(manifest, expires, started)
+    crate::runtime_process::run_until(manifest, expires, started, lease)
 }
 
 #[cfg(test)]
