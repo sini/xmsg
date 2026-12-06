@@ -7075,7 +7075,10 @@ fn kill_group_and_wait(pid: u32) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while std::time::Instant::now() < deadline {
         unsafe { libc::waitpid(leader, std::ptr::null_mut(), libc::WNOHANG) };
-        if unsafe { libc::kill(-leader, 0) } != 0 {
+        // Require ESRCH: Darwin returns EPERM while launchd is still reaping a killed group.
+        if unsafe { libc::kill(-leader, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
             return;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -7130,6 +7133,11 @@ fn a_readopted_runtime_that_dies_is_settled_stopped_and_not_ready() {
             break;
         }
     }
+    assert_ne!(
+        execution_state(&service).state,
+        ExecutionState::Running,
+        "settle_adopted_exits did not settle the dead runtime"
+    );
     let status = crate::execution::journal_reports(
         &service.journal.lock().unwrap().db,
         &Target::Session {
@@ -7276,6 +7284,7 @@ fn a_graceful_close_pending_when_its_runtime_dies_settles_as_its_stop_fallback()
         let pid = launched_then_serve_exited(&f);
         let service = restarted_serve(&f);
         crate::supervisor::reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
+        assert_eq!(execution_state(&service).state, ExecutionState::Running);
         service
             .lifecycle(
                 peer(),
@@ -7307,6 +7316,11 @@ fn a_graceful_close_pending_when_its_runtime_dies_settles_as_its_stop_fallback()
                 break;
             }
         }
+        assert_ne!(
+            execution_state(&service).state,
+            ExecutionState::Running,
+            "settle_adopted_exits did not settle the dead runtime (claimed: {claimed})"
+        );
         let status = session_status(&service, now + 10);
         let effect: String = service
             .journal
