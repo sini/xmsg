@@ -1313,29 +1313,11 @@ async fn u6_node_authenticates_binds_pages_and_requires_durable_audit() {
     let fixture = Fixture::new(&["observe"]).await;
     harness_transcript_fixture::install(&fixture.state, fixture.directory.path());
 
-    async fn fetch(fixture: &Fixture, query: Value) -> (u16, Value) {
-        let (mut sender, task) = fixture.connect().await;
-        let response = sender
-            .send_request(
-                hyper::Request::post("/fed/v2/observe/harness-transcript")
-                    .header("host", "localhost")
-                    .header("content-type", "application/json")
-                    .body(Full::new(Bytes::from(query.to_string())))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status().as_u16();
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        task.abort();
-        (status, serde_json::from_slice(&body).unwrap())
-    }
-
     let scope = "0".repeat(32);
     let first = json!({"session":SESSION, "scope":scope, "page":1});
-    assert_eq!(fetch(&fixture, first.clone()).await.0, 403);
+    assert_eq!(fetch_harness_page(&fixture, first.clone()).await.0, 403);
     fixture.configure(|peer| peer["observe_transcript"] = json!(true));
-    let (status, page) = fetch(&fixture, first.clone()).await;
+    let (status, page) = fetch_harness_page(&fixture, first.clone()).await;
     assert_eq!(status, 200, "{page}");
     assert_eq!(page["events"].as_array().unwrap().len(), 64);
     assert_eq!(page["events"][0]["content"]["text"], TEXT);
@@ -1344,11 +1326,11 @@ async fn u6_node_authenticates_binds_pages_and_requires_durable_audit() {
     let next = json!({"session":SESSION, "scope":scope, "page":2, "cursor":cursor});
     let mut wrong = next.clone();
     wrong["scope"] = json!("1".repeat(32));
-    assert_eq!(fetch(&fixture, wrong).await.0, 409);
-    let (status, page) = fetch(&fixture, next.clone()).await;
+    assert_eq!(fetch_harness_page(&fixture, wrong).await.0, 409);
+    let (status, page) = fetch_harness_page(&fixture, next.clone()).await;
     assert_eq!(status, 200, "{page}");
     assert_eq!(page["events"].as_array().unwrap().len(), 6);
-    assert_eq!(fetch(&fixture, next).await.0, 409);
+    assert_eq!(fetch_harness_page(&fixture, next).await.0, 409);
 
     let count: i64 = fixture.state.db.lock().unwrap().query_row(
         "SELECT count(*) FROM harness_transcript_audit WHERE disposition='released' AND response_bytes > 0",
@@ -1365,7 +1347,207 @@ async fn u6_node_authenticates_binds_pages_and_requires_durable_audit() {
          WHEN NEW.disposition='released' BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
         )
         .unwrap();
-    let (status, body) = fetch(&fixture, first).await;
+    let (status, body) = fetch_harness_page(&fixture, first).await;
     assert_eq!(status, 503);
     assert!(!body.to_string().contains(TEXT));
+}
+
+async fn fetch_harness_page(fixture: &Fixture, query: Value) -> (u16, Value) {
+    let (mut sender, task) = fixture.connect().await;
+    let response = sender
+        .send_request(
+            hyper::Request::post("/fed/v2/observe/harness-transcript")
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(query.to_string())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    task.abort();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+#[tokio::test]
+async fn u6_node_exports_a_registered_codex_rollout_over_tls() {
+    use harness_transcript_fixture::{SESSION, TEXT};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt};
+    use xmsg::codex::{CodexConfig, FreshRootRegistration};
+
+    let fixture = Fixture::new(&["observe"]).await;
+    let root = fixture.directory.path().canonicalize().unwrap();
+    let home = root.join("codex");
+    let sessions = home.join("sessions");
+    let locks = home.join("thread-writer-locks");
+    let proc_root = root.join("codex-proc");
+    let process = proc_root.join("42");
+    for directory in [
+        &sessions,
+        &locks,
+        &process.join("fd"),
+        &process.join("fdinfo"),
+    ] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    std::fs::write(
+        process.join("stat"),
+        format!("42 (fixture) S {} 123", ["0"; 18].join(" ")),
+    )
+    .unwrap();
+    let lock_path = locks.join(format!("{SESSION}.lock"));
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .read(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let meta = lock.metadata().unwrap();
+    symlink(&lock_path, process.join("fd/4")).unwrap();
+    std::fs::write(
+        process.join("fdinfo/4"),
+        format!(
+            "lock: 1: FLOCK ADVISORY WRITE 42 {:02x}:{:02x}:{} 0 EOF\n",
+            xmsg::agy::dev_major(meta.dev()),
+            xmsg::agy::dev_minor(meta.dev()),
+            meta.ino(),
+        ),
+    )
+    .unwrap();
+    let path = sessions.join(format!("rollout-{SESSION}.jsonl"));
+    let header = json!({"type": "session_meta", "payload": {"id": SESSION, "session_id": SESSION}});
+    let event = json!({"type": "response_item", "payload": {
+        "type": "message", "role": "user", "env": "u6-codex-excluded",
+        "content": [{"type": "input_text", "text": TEXT}]
+    }});
+    std::fs::write(&path, format!("{header}\n{event}\n")).unwrap();
+    let runtime = xmsg::codex::init_for_db(
+        &fixture.state.db,
+        CodexConfig {
+            proc_root,
+            codex_homes: vec![home],
+            ..Default::default()
+        },
+    );
+    {
+        let mut runtime = runtime.lock().unwrap();
+        let config = runtime.config.clone();
+        assert!(runtime
+            .store
+            .register_fresh_root(
+                &config,
+                FreshRootRegistration {
+                    owner_pid: 42,
+                    owner_starttime: "123",
+                    root_id: SESSION,
+                    cwd_hint: None,
+                    label_override: None,
+                    allow_candidate: false,
+                }
+            )
+            .unwrap()
+            .is_some());
+    }
+    xmsg::harness_transcript::install(
+        &fixture.state.db,
+        xmsg::harness_transcript::Config {
+            codex: true,
+            claude_projects: Default::default(),
+            agy_conversations: None,
+        },
+    );
+    fixture.configure(|peer| peer["observe_transcript"] = json!(true));
+    let query = json!({"session":SESSION, "scope":"0".repeat(32), "page":1});
+    let (status, page) = fetch_harness_page(&fixture, query.clone()).await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["events"][0]["content"]["text"], TEXT);
+    assert!(!page.to_string().contains("u6-codex-excluded"));
+
+    std::fs::rename(&path, sessions.join("detached")).unwrap();
+    std::fs::write(path, format!("{header}\n{event}\n")).unwrap();
+    let (status, refused) = fetch_harness_page(&fixture, query).await;
+    assert_ne!(status, 200);
+    assert!(!refused.to_string().contains(TEXT));
+}
+
+#[tokio::test]
+async fn u6_node_exports_a_registered_agy_sqlite_conversation_over_tls() {
+    use harness_transcript_fixture::{SESSION, TEXT};
+    use xmsg::agy::{AgyCredentials, AgySessionInfo};
+
+    const TRAJECTORY: &str = "44444444-4444-4444-8444-444444444444";
+    let fixture = Fixture::new(&["observe"]).await;
+    let root = fixture
+        .directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("conversations");
+    let process = fixture.state.agy_config.proc_root.join("42");
+    for directory in [&root, &process] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    std::fs::write(
+        process.join("stat"),
+        format!("42 (fixture) S {} 123", ["0"; 18].join(" ")),
+    )
+    .unwrap();
+    fixture.state.agy_store.write().unwrap().insert(
+        SESSION.into(),
+        AgySessionInfo::new_with_credentials(
+            SESSION.into(),
+            42,
+            "123".into(),
+            AgyCredentials {
+                ls_address: String::new(),
+                csrf_token: String::new(),
+                is_stale: false,
+            },
+        ),
+    );
+    let db = rusqlite::Connection::open(root.join(format!("{SESSION}.db"))).unwrap();
+    db.execute_batch(
+        "CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT);
+         CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER, step_payload BLOB);",
+    ).unwrap();
+    db.execute(
+        "INSERT INTO trajectory_meta VALUES (?1, ?2)",
+        [TRAJECTORY, SESSION],
+    )
+    .unwrap();
+    // Format-0 step 14 with field 19 carrying user_response (field 2).
+    let mut fields = vec![0x12, TEXT.len() as u8];
+    fields.extend_from_slice(TEXT.as_bytes());
+    fields.extend_from_slice(b"\x0a\x0fu6-agy-excluded");
+    let mut payload = vec![0x08, 14, 0x9a, 0x01, fields.len() as u8];
+    payload.extend(fields);
+    db.execute("INSERT INTO steps VALUES (1, 14, 0, ?1)", [payload])
+        .unwrap();
+    xmsg::harness_transcript::install(
+        &fixture.state.db,
+        xmsg::harness_transcript::Config {
+            codex: false,
+            claude_projects: Default::default(),
+            agy_conversations: Some(root),
+        },
+    );
+    fixture.configure(|peer| peer["observe_transcript"] = json!(true));
+    let query = json!({"session":SESSION, "scope":"0".repeat(32), "page":1});
+    let (status, page) = fetch_harness_page(&fixture, query.clone()).await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["events"][0]["content"]["text"], TEXT);
+    assert!(!page.to_string().contains("u6-agy-excluded"));
+
+    db.execute("UPDATE trajectory_meta SET cascade_id = ?1", [TRAJECTORY])
+        .unwrap();
+    let (status, refused) = fetch_harness_page(&fixture, query).await;
+    assert_ne!(status, 200);
+    assert!(!refused.to_string().contains(TEXT));
 }
