@@ -10,6 +10,15 @@ Terminal mission-control tools and `xmsg` solve adjacent problems. Tools like **
 worktrees for an operator (locally or over SSH). `xmsg` is a federated, identity-addressed
 message bus with durable custody across hosts and pods.
 
+## What's new in Mission Control
+
+- **Launch from tmux templates.** The example configuration provides six attachable templates, with prompting and full-access options for Codex, Claude, and Antigravity. The picker groups them by harness, defaults to prompting when available, and warns when a template runs without approval prompts. [Set up the templates](/operations/owner-tmux-teammates/).
+- **Follow a launch.** Mission Control opens the new session as soon as it appears, shows when it is ready, and gives the owner a copyable tmux attach command. If startup fails, the detail shows the recorded reason. [Launch and attach](/operations/owner-tmux-teammates/#launch-attach-and-stop).
+- **Control who can launch with full access.** Full-access templates require `launch_unsafe` alongside `operate` and access to the executor node. After upgrading, owners using the owner preset must sign in again and re-mint machine tokens issued under that preset. [Grant permissions](#mission-control-grants).
+- **Load earlier activity.** Channel and Graph fill in retained activity when an owner opens them. **Load older** pages back to the collector's retention limit. [History backfill](#history-backfill).
+- **Update approval-channel settings.** Use `approval_socket` and `approval_credential_file` in place of the former `human_*` settings, and use `xmsg-executor approval`. [Renamed settings](/reference/executor-contracts/#renamed-configuration).
+- **Planned pane view.** Owners will be able to watch an opted-in local tmux pane as read-only text in Mission Control. Anything visible in that pane, including secrets, may appear in the browser.
+
 ## The honest boundary
 
 All four tools below perform **remote terminal and session control over the user's own SSH
@@ -286,7 +295,7 @@ read and the view are tested against fixtures shaped like `claude-agent-acp`,
 - **Roster**: live node reachability, endpoint descriptors, coarse activity, and per-node detail.
 - **Channel** (owner-only): chronological IRC-style stream over the live fleet `exchange` and `source_gap` feed, merging both ends of a message by `message_id` into one row with stages, grouping threads by `thread_id`, filtering by agent, node, or thread, and displaying explicit `source_gap` rows. Message bodies are never shown (`body: not_recorded` or `retained at node`). Cross-node participants are shown when your grant covers their node; otherwise they appear as 'other node'. Viewers do not see the Channel tab.
 - **Requests**: sessions currently waiting for input or permission (and executor-parked approvals for owners).
-- **Traffic graph and history backfill**: endpoint traffic graph and collector history paging are planned separately.
+- **Traffic graph**: owners can explore endpoint traffic and load earlier retained activity. See [History backfill](#history-backfill).
 
 ## Tool-by-tool comparison
 
