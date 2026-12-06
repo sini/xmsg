@@ -289,8 +289,10 @@ mod tests {
             return;
         }
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("pane.sock");
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = root.join("pane.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -471,6 +473,7 @@ mod tests {
                         Err(error) => panic!("test capture was not attempted: {error}"),
                     }
                 };
+                peer.set_nonblocking(false).unwrap();
                 peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                 let mut input = String::new();
                 BufReader::new(&peer).read_line(&mut input).unwrap();
