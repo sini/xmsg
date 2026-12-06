@@ -467,7 +467,7 @@ pub(crate) struct TemplateSummary {
 
 impl TemplateSummary {
     pub(super) fn is_unsafe(&self) -> bool {
-        self.profile_mode == "unsafe"
+        self.profile_mode != "safe"
     }
 
     pub(super) fn command_identity_present(&self) -> bool {

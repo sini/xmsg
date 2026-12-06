@@ -202,6 +202,10 @@ vocabulary entries (`history`, `executor_observe`, `live_view`, `transcript`,
 `terminal_view`, `terminal_input`, `dispatch`, `steer`, `interrupt`, `resume`,
 `stop`) are parsed and reserved for planned surfaces. A scoped `owner`
 preset resolves as a scoped grant rather than fleet-wide `Owner`.
+Templates whose approval mode is unknown also require `launch_unsafe`.
+After upgrading to this permission, owners using the owner preset must sign
+in again and re-mint machine tokens issued under that preset.
+
 The `owner` preset includes `launch_unsafe`. The `operator`, `approver`, and
 `viewer` presets omit it. To grant full-access Launch on one node, use explicit
 `operate` and `launch_unsafe` permissions alongside the desired observation

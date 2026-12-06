@@ -920,11 +920,15 @@ impl Issuer {
             .as_ref()
             .ok()
             .and_then(|reply| reply.body["receipt_id"].as_str());
+        let code = result
+            .as_ref()
+            .ok()
+            .and_then(|reply| reply.body["code"].as_str());
         state.conn.execute(
-            "INSERT INTO audit(at, action, principal, record_id, actor, on_behalf_of, node, endpoint, verb, request_id, outcome, executor_request_id, grant_name, receipt_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO audit(at, action, principal, record_id, actor, on_behalf_of, node, endpoint, verb, request_id, outcome, executor_request_id, grant_name, receipt_id, code)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             rusqlite::params![self.commands.now() / 1_000, action, record.principal, record.record_id,
-                actor, owner, node, endpoint, verb, id, outcome, executor_id, grant_name, receipt_id],
+                actor, owner, node, endpoint, verb, id, outcome, executor_id, grant_name, receipt_id, code],
         ).map_err(store_error)?;
         result
     }
@@ -2251,11 +2255,17 @@ pub(super) mod tests {
                 preset == GrantPreset::Owner
             );
         }
+        let mut unknown = view.clone();
+        unknown.templates[0].profile_mode = "full_access".into();
+        issuer.observe_executor(&mut unknown);
         let operator = set_grant(
             Some(GrantPreset::Operator),
             GrantPreset::Operator.permissions(),
             node_scope.clone(),
         );
+        let denied = prepare(&issuer, &operator, "ws", executor_dispatch(102, now_ms())).unwrap();
+        assert_eq!(denied.body["code"], "launch_unsafe_required");
+        issuer.observe_executor(&mut view);
         let mut projected = view.clone();
         super::super::transport::project_executor_view(&issuer, &operator, &mut projected);
         assert!(!projected.allow_unsafe_launch);
@@ -2263,9 +2273,9 @@ pub(super) mod tests {
         assert_eq!(denied.body["code"], "launch_unsafe_required");
         let state = issuer.authority.locked().unwrap();
         assert_eq!(state.conn.query_row(
-            "SELECT outcome FROM audit WHERE action='command_prepare' AND request_id=?1 AND verb='dispatch'",
-            [format!("{:032x}", 95)], |row| row.get::<_, String>(0),
-        ).unwrap(), "refused");
+            "SELECT outcome, code FROM audit WHERE action='command_prepare' AND request_id=?1 AND verb='dispatch'",
+            [format!("{:032x}", 95)], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        ).unwrap(), ("refused".into(), "launch_unsafe_required".into()));
         drop(state);
 
         let explicit = vec![Permission::Operate, Permission::LaunchUnsafe];
@@ -2383,6 +2393,31 @@ pub(super) mod tests {
         let denied = commit(&issuer, &native.record, "http", &approved).unwrap();
         assert_eq!(denied.body["code"], "target_changed");
         assert!(denied.body.get("executor").is_none());
+        issuer.observe_executor(&mut attested_view());
+        let approved = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_dispatch(3, now_ms()),
+        )
+        .unwrap();
+        let mut changed = attested_view();
+        changed.templates[0].profile_mode = "unsafe".into();
+        issuer.observe_executor(&mut changed);
+        let denied = commit(&issuer, &native.record, "http", &approved).unwrap();
+        assert_eq!(denied.body["code"], "target_changed");
+        assert!(denied.body.get("executor").is_none());
+        let mut unknown = attested_view();
+        unknown.templates[0].profile_mode = "full_access".into();
+        issuer.observe_executor(&mut unknown);
+        let prepared = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_dispatch(4, now_ms()),
+        )
+        .unwrap();
+        assert_eq!(prepared.body["type"], "prepared");
     }
 
     #[tokio::test]

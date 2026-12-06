@@ -1400,7 +1400,7 @@ export class RosterRenderer {
       ["codex", "Codex"], ["claude", "Claude"], ["agy", "Antigravity"],
     ]);
     const blocked = (item: ExecutorView["templates"][number]) =>
-      item.profile_mode === "unsafe" && view.allow_unsafe_launch !== true;
+      item.profile_mode !== "safe" && view.allow_unsafe_launch !== true;
     const groups = new Map<string, HTMLOptGroupElement>();
     const mode = (profile: string) => {
       if (profile === "unsafe") return "Full access";
@@ -1432,9 +1432,12 @@ export class RosterRenderer {
     warning.setAttribute("aria-live", "polite");
     template.setAttribute("aria-describedby", warning.id);
     const updateWarning = () => {
-      warning.textContent = selectedTemplate()?.profile_mode === "unsafe"
+      const profile = selectedTemplate()?.profile_mode;
+      warning.textContent = profile === "unsafe"
         ? "Full access runs without approval prompts."
-        : view.templates.some(blocked) ? "Full-access templates require the launch_unsafe permission." : "";
+        : profile !== undefined && profile !== "safe"
+          ? "Approval mode is unknown. This template may run without approval prompts."
+          : view.templates.some(blocked) ? "Full-access templates require the launch_unsafe permission." : "";
     };
     updateWarning();
     template.addEventListener("input", updateWarning);

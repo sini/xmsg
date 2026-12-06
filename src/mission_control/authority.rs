@@ -352,6 +352,8 @@ pub(crate) struct Audit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub read_scope: Option<Vec<Scope>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grant_name: Option<String>,
@@ -774,6 +776,7 @@ impl Authority {
                 "request_id",
                 "executor_request_id",
                 "outcome",
+                "code",
                 "read_scope",
                 "grant_name",
                 "receipt_id",
@@ -1376,7 +1379,7 @@ impl Authority {
                         a.via, a.node, a.endpoint, a.verb, a.request_id, a.outcome, a.read_scope,
                         a.grant_name, a.receipt_id, COALESCE(g.issuer, o.issuer, v.issuer),
                         COALESCE(g.subject, o.subject, v.subject), COALESCE(g.email, o.email),
-                        a.executor_request_id
+                        a.executor_request_id, a.code
                  FROM audit a
                  LEFT JOIN general_principals g ON g.principal = COALESCE(a.on_behalf_of, a.principal)
                  LEFT JOIN owners o ON o.principal = COALESCE(a.on_behalf_of, a.principal)
@@ -1398,6 +1401,7 @@ impl Authority {
                     request_id: row.get(10)?,
                     executor_request_id: row.get(18)?,
                     outcome: row.get(11)?,
+                    code: row.get(19)?,
                     grant_name: row.get(13)?,
                     receipt_id: row.get(14)?,
                     identity: match (row.get(15)?, row.get(16)?) {

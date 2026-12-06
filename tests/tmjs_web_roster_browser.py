@@ -1280,6 +1280,9 @@ def main():
                         {**tmux, "team_id": f"{harness}-tmux", "harness": harness}
                         for harness in ("claude", "agy")
                     ]
+                    state.executor_view["templates"].append({
+                        **tmux, "team_id": "unknown-mode", "profile_mode": "full_access",
+                    })
                     ctx = browser.new_context()
                     page = ctx.new_page()
                     page.goto(f"{origin}/", wait_until="domcontentloaded")
@@ -1302,6 +1305,7 @@ def main():
                     expect(picker.locator("option[value='headless-team']")).to_contain_text("Codex · Prompting · headless")
                     full_option = picker.locator("option[value='agy-tmux-full']")
                     expect(full_option).to_have_js_property("disabled", True)
+                    expect(picker.locator("option[value='unknown-mode']")).to_have_js_property("disabled", True)
                     expect(form.get_by_text("Full-access templates require the launch_unsafe permission.")).to_be_visible()
                     expect(picker.locator("option[value='<b>team</b>']")).to_have_js_property("disabled", False)
                     ws_send_text(
