@@ -159,6 +159,8 @@ pub mod harness_transcript;
 #[cfg(feature = "daemon")]
 pub mod message_body;
 #[cfg(feature = "daemon")]
+pub mod public_selection;
+#[cfg(feature = "daemon")]
 mod transcript;
 #[cfg(feature = "daemon")]
 mod transcript_fs;
