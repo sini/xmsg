@@ -368,7 +368,7 @@ for the Matrix destination, defaults, retention, and receipt behavior.
 
 Starts the local IPC and optional mTLS federation daemon:
 
-```rust file=<rootDir>/src/main.rs#L349-L533
+```rust file=<rootDir>/src/main.rs#L349-L541
 ```
 
 Planned (<Status id="xmsg.install-contract" />): in `--leaf` mode, `--leaf-register-sock`
@@ -441,7 +441,7 @@ Starts the stdio Model Context Protocol (MCP) server for agent harnesses:
 An explicit CLI database pin wins over the environment. Explicit socket options
 retain precedence over derived endpoints.
 
-```rust file=<rootDir>/src/main.rs#L535-L563
+```rust file=<rootDir>/src/main.rs#L543-L571
 ```
 
 - **`xmsg tag add|remove <NAME>` (<Status id="xmsg.session-tags" />):** Connects over `agent.sock` (not `http.sock`), so it only succeeds when run from inside an attested session; outside a session it exits non-zero with `denied`.
