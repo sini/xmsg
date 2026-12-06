@@ -2271,12 +2271,13 @@ pub(super) mod tests {
         assert!(!projected.allow_unsafe_launch);
         let denied = prepare(&issuer, &operator, "ws", executor_dispatch(95, now_ms())).unwrap();
         assert_eq!(denied.body["code"], "launch_unsafe_required");
-        let state = issuer.authority.locked().unwrap();
-        assert_eq!(state.conn.query_row(
-            "SELECT outcome, code FROM audit WHERE action='command_prepare' AND request_id=?1 AND verb='dispatch'",
-            [format!("{:032x}", 95)], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        ).unwrap(), ("refused".into(), "launch_unsafe_required".into()));
-        drop(state);
+        {
+            let state = issuer.authority.locked().unwrap();
+            assert_eq!(state.conn.query_row(
+                "SELECT outcome, code FROM audit WHERE action='command_prepare' AND request_id=?1 AND verb='dispatch'",
+                [format!("{:032x}", 95)], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            ).unwrap(), ("refused".into(), "launch_unsafe_required".into()));
+        }
 
         let explicit = vec![Permission::Operate, Permission::LaunchUnsafe];
         let outside = set_grant(
