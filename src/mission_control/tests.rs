@@ -2660,8 +2660,39 @@ fn u6_transcript_requires_exact_browser_owner() {
     ));
 }
 
-#[tokio::test]
-async fn u6_collector_audits_each_page_and_refuses_when_authority_changes() {
+#[test]
+fn u6_collector_audits_each_page_and_refuses_when_authority_changes() {
+    const CHILD: &str = "XMSG_U6_COLLECTOR_LOG_TEST_CHILD";
+    const CANARY: &str = "u6-collector-transient-projection";
+    const CONTROL: &str = "u6 collector log scanner control";
+    if std::env::var_os(CHILD).is_some() {
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .init();
+        tracing::info!(CONTROL);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(exercise_u6_collector(CANARY));
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "mission_control::tests::u6_collector_audits_each_page_and_refuses_when_authority_changes", "--nocapture"])
+        .env(CHILD, "1")
+        .output().unwrap();
+    let logs = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "collector subprocess failed: {logs}"
+    );
+    assert!(logs.contains(CONTROL), "collector log control did not fire");
+    assert!(!logs.contains(CANARY), "collector logged projected text");
+}
+
+async fn exercise_u6_collector(canary: &str) {
     use super::harness_transcript::capture;
     use crate::observe_collector_store::{CachedSnapshot, NodeStatus, NodeView};
     use crate::observe_export::{
@@ -2671,32 +2702,7 @@ async fn u6_collector_audits_each_page_and_refuses_when_authority_changes() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
-    use std::io::Write;
-    use tracing::instrument::WithSubscriber;
-
-    #[derive(Clone, Default)]
-    struct Logs(Arc<Mutex<Vec<u8>>>);
-    impl Write for Logs {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let logs = Logs::default();
-    let writer = logs.clone();
-    let subscriber = tracing::Dispatch::new(
-        tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .finish(),
-    );
-
     const SESSION: &str = "33333333-3333-4333-8333-333333333333";
-    const CANARY: &str = "u6-collector-transient-projection";
     let source = crate::observe_collector_net::tests::Fixture::new().await;
     let client =
         Arc::new(crate::observe_collector_net::Client::new(&source.load().unwrap()).unwrap());
@@ -2766,7 +2772,7 @@ async fn u6_collector_audits_each_page_and_refuses_when_authority_changes() {
     )
     .unwrap();
     let body = serde_json::json!({
-        "events": [{"kind":"message","role":"user","content":{"text":CANARY,"truncated":false}}],
+        "events": [{"kind":"message","role":"user","content":{"text":canary,"truncated":false}}],
         "ignored_records": 0, "oversized_records": 0, "malformed_records": 0,
         "earlier_window_omitted": false, "incomplete_tail": false, "next_cursor": "b".repeat(32)
     })
@@ -2909,7 +2915,7 @@ async fn u6_collector_audits_each_page_and_refuses_when_authority_changes() {
     .await
     .unwrap();
     assert_eq!(first["type"], "harness_transcript", "{first}");
-    assert_eq!(first["page"]["events"][0]["content"]["text"], CANARY);
+    assert_eq!(first["page"]["events"][0]["content"]["text"], canary);
     assert!(!source.ledger.lock().unwrap()[0].contains("cursor="));
     assert!(
         source.ledger.lock().unwrap()[0].starts_with("POST /fed/v2/observe/harness-transcript ")
@@ -2927,7 +2933,6 @@ async fn u6_collector_audits_each_page_and_refuses_when_authority_changes() {
         SESSION.into(),
         Some(cursor),
     )
-    .with_subscriber(subscriber.clone())
     .await
     .unwrap();
     issuer.authority.locked().unwrap().conn.execute_batch(
@@ -2956,16 +2961,6 @@ async fn u6_collector_audits_each_page_and_refuses_when_authority_changes() {
         &owner.record,
         body.len()
     ));
-    tracing::dispatcher::with_default(&subscriber, || {
-        tracing::info!("u6 collector log scanner control")
-    });
-    let captured = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
-    assert!(captured.contains("u6 collector log scanner control"));
-    assert!(
-        !captured.contains(CANARY),
-        "collector logged projected text"
-    );
-
     drop(second);
     issuer.authority.set_node_masked(&node, false).unwrap();
     let limit = issuer
@@ -3012,7 +3007,7 @@ async fn u6_collector_audits_each_page_and_refuses_when_authority_changes() {
             .count(),
         1
     );
-    assert!(!serde_json::to_string(&audits).unwrap().contains(CANARY));
+    assert!(!serde_json::to_string(&audits).unwrap().contains(canary));
     let has_canary = |root: &std::path::Path| {
         let mut directories = vec![root.to_owned()];
         while let Some(directory) = directories.pop() {
@@ -3024,8 +3019,8 @@ async fn u6_collector_audits_each_page_and_refuses_when_authority_changes() {
                 } else if kind.is_file()
                     && std::fs::read(entry.path())
                         .unwrap()
-                        .windows(CANARY.len())
-                        .any(|bytes| bytes == CANARY.as_bytes())
+                        .windows(canary.len())
+                        .any(|bytes| bytes == canary.as_bytes())
                 {
                     return true;
                 }
@@ -3036,7 +3031,7 @@ async fn u6_collector_audits_each_page_and_refuses_when_authority_changes() {
     assert!(!has_canary(directory.path()));
     assert!(!has_canary(collector.files_path()));
     let control = collector.files_path().join("u6-scan-control");
-    std::fs::write(&control, CANARY).unwrap();
+    std::fs::write(&control, canary).unwrap();
     assert!(has_canary(collector.files_path()));
     std::fs::remove_file(control).unwrap();
 }
