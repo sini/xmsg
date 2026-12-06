@@ -1,5 +1,5 @@
 use std::io::{self, Read, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -1335,6 +1335,16 @@ fn exchange_with_limit<T: serde::de::DeserializeOwned>(
     payload: &[u8],
     max_reply: usize,
 ) -> Result<WireReply<T>, ExchangeError> {
+    exchange_with_limit_hook(socket, payload, max_reply, EXCHANGE_TIMEOUT, || {})
+}
+
+fn exchange_with_limit_hook<T: serde::de::DeserializeOwned>(
+    socket: &Path,
+    payload: &[u8],
+    max_reply: usize,
+    timeout: Duration,
+    before_read: impl FnOnce(),
+) -> Result<WireReply<T>, ExchangeError> {
     use crate::client::caller_attribution as wire;
     let uid = crate::agent::current_uid();
     let endpoint = match wire::private_socket(socket, uid) {
@@ -1342,14 +1352,16 @@ fn exchange_with_limit<T: serde::de::DeserializeOwned>(
         Err(_) if !socket.exists() => return Err(ExchangeError::Unreachable),
         Err(_) => return Err(ExchangeError::Unattested),
     };
-    let deadline = Instant::now() + EXCHANGE_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let mut stream = wire::connect(socket, deadline).map_err(|_| ExchangeError::Unreachable)?;
     let (peer_uid, _) = wire::socket_peer(stream.as_fd()).map_err(|_| ExchangeError::Unattested)?;
     if peer_uid != uid || wire::private_socket(socket, uid).ok() != Some(endpoint) {
         return Err(ExchangeError::Unattested);
     }
+    // Keep nonblocking and enforce the total deadline with poll(2): Darwin returns EINVAL from
+    // setsockopt(SO_RCVTIMEO) once the peer has closed, even with a full reply still buffered.
     stream
-        .set_nonblocking(false)
+        .set_nonblocking(true)
         .map_err(|_| ExchangeError::Unreachable)?;
 
     let mut written = 0;
@@ -1359,28 +1371,39 @@ fn exchange_with_limit<T: serde::de::DeserializeOwned>(
         } else {
             ExchangeError::Ambiguous
         };
-        stream
-            .set_write_timeout(Some(remaining(deadline).ok_or(error)?))
-            .map_err(|_| error)?;
+        poll_ready(stream.as_fd(), libc::POLLOUT, deadline).map_err(|_| error)?;
         match stream.write(&payload[written..]) {
             Ok(0) => return Err(error),
             Ok(count) => written += count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
             Err(_) => return Err(error),
         }
     }
 
+    before_read();
+
     let mut line = Vec::new();
     let mut bytes = [0; 4096];
     loop {
-        let time_left = remaining(deadline).ok_or(ExchangeError::Ambiguous)?;
-        stream
-            .set_read_timeout(Some(time_left))
-            .map_err(|_| ExchangeError::Ambiguous)?;
+        poll_ready(stream.as_fd(), libc::POLLIN, deadline).map_err(|_| ExchangeError::Ambiguous)?;
         let count = match stream.read(&mut bytes) {
             Ok(0) => return Err(ExchangeError::Ambiguous),
             Ok(count) => count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
             Err(_) => return Err(ExchangeError::Ambiguous),
         };
         if let Some(end) = bytes[..count].iter().position(|byte| *byte == b'\n') {
@@ -1394,6 +1417,31 @@ fn exchange_with_limit<T: serde::de::DeserializeOwned>(
             return Err(ExchangeError::Ambiguous);
         }
         line.extend_from_slice(&bytes[..count]);
+    }
+}
+
+fn poll_ready(fd: BorrowedFd<'_>, event: i16, deadline: Instant) -> io::Result<()> {
+    loop {
+        let Some(left) = remaining(deadline) else {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "exchange deadline"));
+        };
+        let wait = i32::try_from(left.as_millis().saturating_add(1).min(i32::MAX as u128))
+            .unwrap_or(i32::MAX);
+        let mut pfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: event,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, wait) };
+        if ready > 0 {
+            return Ok(());
+        }
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
     }
 }
 
@@ -1994,5 +2042,75 @@ mod tests {
         let v3 = poller.poll_once(2000);
         assert_eq!(v3.sessions[0].attention.pending_approval, None);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn exchange_with_limit_reads_reply_after_peer_closes_before_read_loop() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = root.join("lifecycle.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let mut input = String::new();
+            BufReader::new(&peer).read_line(&mut input).unwrap();
+            assert_eq!(input, "{\"ping\":true}\n");
+            peer.write_all(b"{\"status\":\"ok\",\"result\":{\"value\":42}}\n")
+                .unwrap();
+            drop(peer);
+            closed_tx.send(()).unwrap();
+        });
+        let reply: WireReply<serde_json::Value> = exchange_with_limit_hook(
+            &socket,
+            b"{\"ping\":true}\n",
+            MAX_REPLY_BYTES,
+            EXCHANGE_TIMEOUT,
+            || {
+                closed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            },
+        )
+        .expect("complete reply written before peer close must be readable");
+        server.join().unwrap();
+        match reply {
+            WireReply::Ok { result } => assert_eq!(result, serde_json::json!({"value": 42})),
+            WireReply::Error { code } => panic!("unexpected error reply: {code}"),
+        }
+    }
+
+    #[test]
+    fn exchange_with_limit_enforces_total_read_deadline_on_silent_peer() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = root.join("silent.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (_peer, _) = listener.accept().unwrap();
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+        });
+        let started = Instant::now();
+        let result: Result<WireReply<serde_json::Value>, ExchangeError> = exchange_with_limit_hook(
+            &socket,
+            b"{\"ping\":true}\n",
+            MAX_REPLY_BYTES,
+            Duration::from_millis(120),
+            || {},
+        );
+        let elapsed = started.elapsed();
+        let _ = done_tx.send(());
+        server.join().unwrap();
+        assert!(matches!(result, Err(ExchangeError::Ambiguous)));
+        assert!(
+            elapsed >= Duration::from_millis(100) && elapsed < Duration::from_secs(1),
+            "unexpected deadline wait: {elapsed:?}"
+        );
     }
 }
