@@ -986,7 +986,7 @@ impl Issuer {
                     {
                         scope_allows(scope)
                     }
-                    Grants::Machine { .. } | Grants::Granted { .. } => false,
+                    Grants::Machine { .. } | Grants::Granted { .. } | Grants::Community => false,
                 };
                 if !in_grant || !self.commands.allows(&record, target) {
                     return Err(Refusal::NOT_FOUND);

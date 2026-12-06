@@ -378,6 +378,57 @@ Mission Control actor and the selected grant for that effect.
 
 See [grant configuration](/operations/fleet-observer/#mission-control-grants).
 
+### Planned community observers
+
+<Status id="mission-control.community" />
+
+A community observer is anyone signed in through a community-only identity
+provider, such as a public code host. It is a separate principal class, not a
+grant: it never matches the `grants` list, the allowlist, or any email binding,
+and a Kanidm login that matches nothing is still refused. Each community
+identity is the exact provider, issuer, and subject, never linked across
+providers.
+
+Community observation is off by default. Turn it on in the collector's
+`mission_control` block (with Home Manager,
+`programs.xmsg.observeCollector.config.mission_control.community`):
+
+```json
+"community": {
+  "enable": true,
+  "capabilities": ["public_roster", "public_messages", "public_transcripts"],
+  "idle_purge_days": 30,
+  "records_per_principal": 4
+}
+```
+
+The capabilities are a closed, read-only set; the owner can remove any of them
+but cannot add to them. A community session carries no permission, so it cannot
+send, command, approve, launch, pair a device, open a terminal or live view, or
+administer. It signs in with the session cookie only. Each person holds at most
+four live sessions; a fifth sign-in ends the oldest. Sign-in has its own flow
+limits, separate from the owner's: a quarter of `pending_handshakes_global`,
+a per-source cap keyed on the TCP peer address unless `trusted_proxy_header`
+names a header your proxy sets, a global sign-in rate, and a token-exchange
+limit. Setting `enable` back to `false` revokes every community session at the
+next start.
+
+To ban one identity, revoke it by its exact key; its sessions end with close
+code 4403 and it cannot sign in again until restored:
+
+```sh
+xmsg observe-collector admin --state-dir <dir> community revoke <provider> <issuer> <subject>
+xmsg observe-collector admin --state-dir <dir> community restore <provider> <issuer> <subject>
+```
+
+A revocation outlives the 30-day purge of idle community identities. Restoring
+lets the identity sign in again; it does not revive the sessions it ended.
+
+The community sign-in providers, the public selection of sessions, and the
+public projection itself are separate, later units. Until they ship, no
+community provider exists, so nobody can sign in this way, and a community
+session would see no fleet data.
+
 ### Future grant capabilities
 
 | Capability | Status |

@@ -52,13 +52,13 @@ pub(super) async fn authenticate(
     if route == Route::Command
         && !headers.contains_key(header::AUTHORIZATION)
         && cookie(headers, SESSION_COOKIE)
-            .is_some_and(|handle| issuer.authority.viewer_cookie(handle))
+            .is_some_and(|handle| issuer.authority.read_only_cookie(handle))
     {
         return Err(Refusal::FORBIDDEN);
     }
     let (carrier, handle) = credential(route, headers, &issuer.config.public_origin)?;
     let record = issuer.authority.admit(handle, carrier)?;
-    if record.class == Class::Viewer && route != Route::Upgrade {
+    if matches!(record.class, Class::Viewer | Class::Community) && route != Route::Upgrade {
         return Err(Refusal::FORBIDDEN);
     }
     if matches!(
