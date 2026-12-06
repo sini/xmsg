@@ -1286,7 +1286,7 @@ fn state_files(directory: &TempDir) -> Vec<Vec<u8>> {
         .collect()
 }
 
-async fn send_to_issuer(
+pub(super) async fn send_to_issuer(
     issuer: &Arc<Issuer>,
     hub: Option<&upstream::ReadHub>,
     method: Method,

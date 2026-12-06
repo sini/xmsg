@@ -245,6 +245,18 @@ the last applied observation are shown separately from connection state.
 See [issuer setup](/operations/fleet-observer/#mission-control-issuer) and
 the [wire reference](/reference/http-and-sockets/#mission-control-issuer-routes).
 
+### Planned community observers
+
+<Status id="mission-control.community" />
+
+A community observer is a third principal class beside owners and grantees,
+for giving a public audience read-only insight into chosen work. It signs in
+through a community-only identity provider, never the owner's issuer, and holds
+a fixed read-only capability set rather than a grant. It is off by default.
+Which sessions it may see is decided at the source node, not by the collector;
+that selection and the public projection are planned separately. See
+[community observers](/mission-control/#planned-community-observers).
+
 ### Attention and delivery
 
 The initial read-only session uses the collector's polled upstream.

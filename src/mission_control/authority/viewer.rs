@@ -341,7 +341,8 @@ fn viewer_principal(
 }
 
 impl Authority {
-    pub(in crate::mission_control) fn viewer_cookie(&self, handle: &str) -> bool {
+    /// A live viewer or community cookie: neither may pair a device or command.
+    pub(in crate::mission_control) fn read_only_cookie(&self, handle: &str) -> bool {
         let (Ok(digest), Ok(state)) = (handle_digest(handle), self.locked()) else {
             return false;
         };
@@ -349,7 +350,10 @@ impl Authority {
             .by_digest
             .get(&digest)
             .and_then(|id| state.records.get(id))
-            .is_some_and(|entry| entry.record.class == Class::Viewer && fresh(&entry.record, now()))
+            .is_some_and(|entry| {
+                matches!(entry.record.class, Class::Viewer | Class::Community)
+                    && fresh(&entry.record, now())
+            })
     }
 
     pub(crate) fn login_verified(

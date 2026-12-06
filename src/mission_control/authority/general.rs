@@ -633,7 +633,10 @@ impl State {
             Class::Machine | Class::Delegated => {
                 Ok(self.machine_admin_expiry(record, at)?.is_some())
             }
-            _ => Ok(self.email_owner_expiry(owner_for(record), at)?.is_some()),
+            Class::Community => self.community_entitled(record),
+            Class::Browser | Class::Native => {
+                Ok(self.email_owner_expiry(owner_for(record), at)?.is_some())
+            }
         }
     }
 }

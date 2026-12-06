@@ -1,0 +1,524 @@
+//! The community principal: a login from a community-only identity provider. It carries the
+//! fixed read-only community capabilities, never a grant, and is keyed by the exact
+//! `(provider, iss, sub)`. Off unless `community.enable` is set.
+
+use super::*;
+use crate::enroll_ca::VerifiedClaims;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(
+    clippy::enum_variant_names,
+    reason = "the spec's names: public_roster and siblings"
+)]
+pub(crate) enum CommunityCapability {
+    PublicRoster,
+    PublicMessages,
+    PublicTranscripts,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct CommunityConfig {
+    pub enable: bool,
+    /// The owner may remove any of the closed set; nothing can be added to it.
+    pub capabilities: Vec<CommunityCapability>,
+    pub idle_purge_days: u64,
+    pub records_per_principal: usize,
+    pub pending_flows: usize,
+    pub logins_per_minute: usize,
+    pub flows_per_ip: usize,
+    pub token_exchanges: usize,
+    /// A header carrying the client address, set by a trusted proxy. Unset: the TCP peer.
+    pub trusted_proxy_header: Option<String>,
+}
+
+impl Default for CommunityConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            capabilities: vec![
+                CommunityCapability::PublicRoster,
+                CommunityCapability::PublicMessages,
+                CommunityCapability::PublicTranscripts,
+            ],
+            idle_purge_days: 30,
+            records_per_principal: 4,
+            pending_flows: 256,
+            logins_per_minute: 30,
+            flows_per_ip: 8,
+            token_exchanges: 4,
+            trusted_proxy_header: None,
+        }
+    }
+}
+
+impl CommunityConfig {
+    pub(super) fn valid(&self) -> bool {
+        (1..=3_650).contains(&self.idle_purge_days)
+            && (1..=64).contains(&self.records_per_principal)
+            && (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.pending_flows)
+            && (1..=self.pending_flows).contains(&self.flows_per_ip)
+            && self.logins_per_minute > 0
+            && (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.token_exchanges)
+            && self
+                .trusted_proxy_header
+                .as_deref()
+                .is_none_or(|name| hyper::header::HeaderName::from_bytes(name.as_bytes()).is_ok())
+    }
+}
+
+pub(super) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS community_principals (
+    provider TEXT NOT NULL, issuer TEXT NOT NULL, subject TEXT NOT NULL,
+    principal TEXT UNIQUE NOT NULL, config_digest TEXT NOT NULL,
+    created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL,
+    PRIMARY KEY(provider, issuer, subject)
+);
+CREATE TABLE IF NOT EXISTS community_revoked (
+    provider TEXT NOT NULL, issuer TEXT NOT NULL, subject TEXT NOT NULL,
+    revoked_at INTEGER NOT NULL, PRIMARY KEY(provider, issuer, subject)
+);
+CREATE TABLE IF NOT EXISTS community_records (
+    record_id TEXT PRIMARY KEY REFERENCES records(id), provider TEXT NOT NULL,
+    issuer TEXT NOT NULL, subject TEXT NOT NULL, config_digest TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS community_records_identity
+    ON community_records(provider, issuer, subject);
+";
+
+pub(super) fn valid_provider_id(id: &str) -> bool {
+    (1..=32).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+fn valid_identity(provider: &str, issuer: &str, subject: &str) -> bool {
+    valid_provider_id(provider) && bounded(issuer, 2_048) && bounded(subject, 512)
+}
+
+fn tombstoned(conn: &Connection, provider: &str, issuer: &str, subject: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM community_revoked
+                       WHERE provider=?1 AND issuer=?2 AND subject=?3)",
+        params![provider, issuer, subject],
+        |row| row.get(0),
+    )?)
+}
+
+/// Deletes principal rows idle past the purge horizon. Tombstones are never purged.
+pub(super) fn purge(tx: &Transaction<'_>, config: &CommunityConfig, at: i64) -> Result<()> {
+    let horizon = at.saturating_sub(config.idle_purge_days.saturating_mul(86_400) as i64);
+    let purged = tx.execute(
+        "DELETE FROM community_principals WHERE last_seen_at < ?1",
+        [horizon],
+    )?;
+    if purged > 0 {
+        tx.execute(
+            "INSERT INTO audit(at, action, outcome) VALUES (?1, 'community_purged', ?2)",
+            params![at, purged.to_string()],
+        )?;
+    }
+    Ok(())
+}
+
+/// `community.enable = false` revokes every community record at apply.
+pub(super) fn disabled_records(
+    tx: &Transaction<'_>,
+    records: &HashMap<String, Stored>,
+    config: &CommunityConfig,
+    at: i64,
+) -> Result<Vec<Record>> {
+    if config.enable {
+        return Ok(Vec::new());
+    }
+    let mut revoked = Vec::new();
+    for entry in records
+        .values()
+        .filter(|entry| entry.record.class == Class::Community && !entry.record.revoked)
+    {
+        let mut record = entry.record.clone();
+        record.revoked = true;
+        persist_record(tx, &entry.digest, &record)?;
+        revoked.push(record);
+    }
+    if !revoked.is_empty() {
+        audit(tx, at, "community_disabled", None, None)?;
+    }
+    Ok(revoked)
+}
+
+pub(super) fn touch(tx: &Transaction<'_>, record_id: &str, at: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE community_principals SET last_seen_at = MAX(last_seen_at, ?2)
+         WHERE EXISTS (SELECT 1 FROM community_records c WHERE c.record_id = ?1
+             AND c.provider = community_principals.provider
+             AND c.issuer = community_principals.issuer
+             AND c.subject = community_principals.subject)",
+        params![record_id, at],
+    )?;
+    Ok(())
+}
+
+impl State {
+    /// The community arm of `record_entitled`: a live principal row, no exact tombstone, and the
+    /// record's provider configuration digest still current.
+    pub(super) fn community_entitled(&self, record: &Record) -> Result<bool> {
+        if !self.community_enabled || record.grants != Grants::Community {
+            return Ok(false);
+        }
+        let Some((provider, issuer, subject, digest)) = self
+            .conn
+            .query_row(
+                "SELECT provider, issuer, subject, config_digest FROM community_records
+                 WHERE record_id = ?1",
+                [&record.record_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        if self.community_providers.get(&provider) != Some(&digest) {
+            return Ok(false);
+        }
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM community_principals
+                           WHERE provider=?1 AND issuer=?2 AND subject=?3 AND principal=?4)",
+            params![provider, issuer, subject, record.principal],
+            |row| row.get::<_, bool>(0),
+        )? && !tombstoned(&self.conn, &provider, &issuer, &subject)?)
+    }
+}
+
+impl Authority {
+    /// Admits a verified community-provider identity as `(Community, Community)`. It never
+    /// consults the grants, owners, viewers or any email binding.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the community provider routes call this")
+    )]
+    pub(crate) fn login_community(
+        &self,
+        provider: &str,
+        config_digest: &str,
+        claims: &VerifiedClaims,
+    ) -> Result<Issued> {
+        self.login_community_at(provider, config_digest, claims, now())
+    }
+
+    pub(super) fn login_community_at(
+        &self,
+        provider: &str,
+        config_digest: &str,
+        claims: &VerifiedClaims,
+        at: i64,
+    ) -> Result<Issued> {
+        let (issuer, subject) = (claims.iss.as_str(), claims.sub.as_str());
+        if !valid_identity(provider, issuer, subject) || !bounded(config_digest, 128) {
+            return Err(AuthorityError::Denied);
+        }
+        let community = &self.config.community;
+        let mut guard = self.locked()?;
+        let state = &mut *guard;
+        let current = state.community_providers.get(provider).map(String::as_str);
+        let tx = state.conn.transaction()?;
+        purge(&tx, community, at)?;
+        if !community.enable
+            || current != Some(config_digest)
+            || tombstoned(&tx, provider, issuer, subject)?
+        {
+            audit(&tx, at, "community_login_refused", None, None)?;
+            tx.commit()?;
+            return Err(AuthorityError::Denied);
+        }
+        let bound: Option<String> = tx
+            .query_row(
+                "SELECT principal FROM community_principals
+                 WHERE provider=?1 AND issuer=?2 AND subject=?3",
+                params![provider, issuer, subject],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let principal = match bound {
+            Some(principal) => {
+                tx.execute(
+                    "UPDATE community_principals SET last_seen_at=?2, config_digest=?3
+                     WHERE principal=?1",
+                    params![principal, at, config_digest],
+                )?;
+                principal
+            }
+            None => {
+                let principal = opaque()?;
+                tx.execute(
+                    "INSERT INTO community_principals(provider, issuer, subject, principal,
+                         config_digest, created_at, last_seen_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                    params![provider, issuer, subject, principal, config_digest, at],
+                )?;
+                principal
+            }
+        };
+        // Per person, not per record: the oldest live records give way to the new one.
+        let mut live: Vec<_> = state
+            .records
+            .values()
+            .filter(|entry| {
+                entry.record.class == Class::Community
+                    && entry.record.principal == principal
+                    && fresh(&entry.record, at)
+            })
+            .collect();
+        live.sort_unstable_by_key(|entry| {
+            (entry.record.created_at, entry.record.record_id.clone())
+        });
+        let excess = (live.len() + 1).saturating_sub(community.records_per_principal);
+        let mut evicted = Vec::new();
+        for entry in live.into_iter().take(excess) {
+            let mut record = entry.record.clone();
+            record.revoked = true;
+            persist_record(&tx, &entry.digest, &record)?;
+            audit(
+                &tx,
+                at,
+                "community_record_evicted",
+                Some(&principal),
+                Some(&record.record_id),
+            )?;
+            evicted.push(record);
+        }
+        let absolute = at.saturating_add(self.config.session_absolute_secs as i64);
+        let issued = issue(
+            &tx,
+            &principal,
+            state.generation,
+            at,
+            NewRecord {
+                class: Class::Community,
+                parent_record: None,
+                grants: Grants::Community,
+                idle: at
+                    .saturating_add(self.config.session_idle_secs as i64)
+                    .min(absolute),
+                absolute,
+            },
+        )?;
+        tx.execute(
+            "INSERT INTO community_records(record_id, provider, issuer, subject, config_digest)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                issued.0.record.record_id,
+                provider,
+                issuer,
+                subject,
+                config_digest
+            ],
+        )?;
+        audit(
+            &tx,
+            at,
+            "community_login",
+            Some(&principal),
+            Some(&issued.0.record.record_id),
+        )?;
+        tx.commit()?;
+        let change = Instant::now();
+        let mut withdrawn = HashSet::new();
+        for record in evicted {
+            let id = record.record_id.clone();
+            withdrawn.insert(id.clone());
+            state
+                .records
+                .get_mut(&id)
+                .ok_or(AuthorityError::Storage)?
+                .record = record;
+        }
+        state.invalidate(
+            |registration| {
+                withdrawn
+                    .contains(&registration.record_id)
+                    .then_some(InvalidationReason::Revoked)
+            },
+            change,
+            self.cutoff(),
+        );
+        Ok(state.install(issued))
+    }
+
+    /// The capabilities a community record carries; empty for every other record.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the community provider routes call this")
+    )]
+    pub(crate) fn community_capabilities(&self, record: &Record) -> Vec<CommunityCapability> {
+        if record.class == Class::Community && record.grants == Grants::Community {
+            self.config.community.capabilities.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Sets each community provider's current configuration digest. A record minted under a
+    /// digest no longer current, or under a removed provider, ends with 4403.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the community provider routes call this")
+    )]
+    pub(crate) fn apply_community_providers(
+        &self,
+        providers: HashMap<String, String>,
+    ) -> Result<()> {
+        if providers
+            .iter()
+            .any(|(id, digest)| !valid_provider_id(id) || !bounded(digest, 128))
+        {
+            return Err(AuthorityError::Invalid);
+        }
+        let mut guard = self.locked()?;
+        let state = &mut *guard;
+        let at = now();
+        let changed: Vec<String> = state
+            .community_providers
+            .iter()
+            .filter(|(id, digest)| providers.get(*id) != Some(*digest))
+            .map(|(id, _)| id.clone())
+            .collect();
+        state.community_providers = providers;
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let tx = state.conn.transaction()?;
+        for id in &changed {
+            tx.execute(
+                "INSERT INTO audit(at, action, via) VALUES (?1, 'community_provider_changed', ?2)",
+                params![at, id],
+            )?;
+        }
+        tx.commit()?;
+        let mut withdrawn = HashSet::new();
+        for registration in state.live.values() {
+            let Some(entry) = state.records.get(&registration.record_id) else {
+                continue;
+            };
+            if entry.record.class == Class::Community && !state.community_entitled(&entry.record)? {
+                withdrawn.insert(registration.record_id.clone());
+            }
+        }
+        state.invalidate(
+            |registration| {
+                withdrawn
+                    .contains(&registration.record_id)
+                    .then_some(InvalidationReason::PolicyChanged)
+            },
+            Instant::now(),
+            self.cutoff(),
+        );
+        Ok(())
+    }
+
+    /// Tombstones the exact identity and revokes every record it holds. A tombstone outlives
+    /// the idle purge and matches no other issuer or provider.
+    pub(crate) fn community_revoke(
+        &self,
+        provider: &str,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<()> {
+        if !valid_identity(provider, issuer, subject) {
+            return Err(AuthorityError::Invalid);
+        }
+        let mut guard = self.locked()?;
+        let state = &mut *guard;
+        let at = now();
+        let tx = state.conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO community_revoked(provider, issuer, subject, revoked_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![provider, issuer, subject, at],
+        )?;
+        let ids: Vec<String> = {
+            let mut query = tx.prepare(
+                "SELECT record_id FROM community_records
+                 WHERE provider=?1 AND issuer=?2 AND subject=?3",
+            )?;
+            let rows = query.query_map(params![provider, issuer, subject], |row| row.get(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let mut changed = Vec::new();
+        for id in &ids {
+            if let Some(entry) = state.records.get(id).filter(|entry| !entry.record.revoked) {
+                let mut record = entry.record.clone();
+                record.revoked = true;
+                persist_record(&tx, &entry.digest, &record)?;
+                changed.push(record);
+            }
+        }
+        let principal: Option<String> = tx
+            .query_row(
+                "SELECT principal FROM community_principals
+                 WHERE provider=?1 AND issuer=?2 AND subject=?3",
+                params![provider, issuer, subject],
+                |row| row.get(0),
+            )
+            .optional()?;
+        audit(&tx, at, "community_revoked", principal.as_deref(), None)?;
+        tx.commit()?;
+        let change = Instant::now();
+        let mut revoked = HashSet::new();
+        for record in changed {
+            let id = record.record_id.clone();
+            revoked.insert(id.clone());
+            state
+                .records
+                .get_mut(&id)
+                .ok_or(AuthorityError::Storage)?
+                .record = record;
+        }
+        state.invalidate(
+            |registration| {
+                revoked
+                    .contains(&registration.record_id)
+                    .then_some(InvalidationReason::Revoked)
+            },
+            change,
+            self.cutoff(),
+        );
+        Ok(())
+    }
+
+    /// Removes the exact tombstone. Revoked records stay revoked; the next login admits.
+    pub(crate) fn community_restore(
+        &self,
+        provider: &str,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<()> {
+        if !valid_identity(provider, issuer, subject) {
+            return Err(AuthorityError::Invalid);
+        }
+        let mut state = self.locked()?;
+        let tx = state.conn.transaction()?;
+        let removed = tx.execute(
+            "DELETE FROM community_revoked WHERE provider=?1 AND issuer=?2 AND subject=?3",
+            params![provider, issuer, subject],
+        )?;
+        if removed == 0 {
+            return Err(AuthorityError::Denied);
+        }
+        audit(&tx, now(), "community_restored", None, None)?;
+        tx.commit()?;
+        Ok(())
+    }
+}

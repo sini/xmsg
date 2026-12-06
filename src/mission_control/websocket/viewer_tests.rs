@@ -5,9 +5,9 @@ use crate::mission_control::{authority, tests, SESSION_COOKIE};
 use crate::observe_collector::tests::Fixture;
 use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest, MaybeTlsStream};
 
-type ClientSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+pub(super) type ClientSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
-async fn connect(fixture: &Fixture, cookie: &str) -> Result<ClientSocket, Error> {
+pub(super) async fn connect(fixture: &Fixture, cookie: &str) -> Result<ClientSocket, Error> {
     connect_with_credential(fixture, header::COOKIE, cookie).await
 }
 
@@ -37,7 +37,7 @@ async fn connect_with_credential(
         .map(|(socket, _)| socket)
 }
 
-async fn receive_text(socket: &mut ClientSocket) -> String {
+pub(super) async fn receive_text(socket: &mut ClientSocket) -> String {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match socket.next().await.unwrap().unwrap() {
@@ -56,18 +56,18 @@ async fn receive_text(socket: &mut ClientSocket) -> String {
     .unwrap()
 }
 
-async fn receive(socket: &mut ClientSocket) -> Value {
+pub(super) async fn receive(socket: &mut ClientSocket) -> Value {
     serde_json::from_str(&receive_text(socket).await).unwrap()
 }
 
-async fn send_json(socket: &mut ClientSocket, value: Value) {
+pub(super) async fn send_json(socket: &mut ClientSocket, value: Value) {
     socket
         .send(Message::Text(value.to_string().into()))
         .await
         .unwrap();
 }
 
-async fn hello(socket: &mut ClientSocket) {
+pub(super) async fn hello(socket: &mut ClientSocket) {
     send_json(
         socket,
         json!({"v":1,"id":1,"type":"hello","protocol":1,"capabilities":["observe","activity"]}),

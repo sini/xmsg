@@ -196,6 +196,10 @@
       {
         "tests": 1,
         "desc": "Mission Control stale-session logout test"
+      },
+      {
+        "tests": 18,
+        "desc": "Mission Control community principal, sign-in budget, and revocation tests"
       }
     ]
   },

@@ -49,6 +49,27 @@ enum Action {
     Audit,
     #[command(alias = "apply-grant-policy")]
     ApplyViewerPolicy,
+    /// Revoke or restore one exact community identity.
+    Community {
+        #[command(subcommand)]
+        action: CommunityAction,
+    },
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum CommunityAction {
+    /// Tombstone the exact `(provider, iss, sub)` and end its records with 4403.
+    Revoke {
+        provider: String,
+        issuer: String,
+        subject: String,
+    },
+    /// Remove the exact tombstone; the identity may sign in again.
+    Restore {
+        provider: String,
+        issuer: String,
+        subject: String,
+    },
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -102,6 +123,16 @@ enum Operation {
     },
     Audit {},
     ApplyViewerPolicy {},
+    CommunityRevoke {
+        provider: String,
+        issuer: String,
+        subject: String,
+    },
+    CommunityRestore {
+        provider: String,
+        issuer: String,
+        subject: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -224,6 +255,30 @@ impl TryFrom<Action> for Operation {
             },
             Action::Audit => Self::Audit {},
             Action::ApplyViewerPolicy => Self::ApplyViewerPolicy {},
+            Action::Community {
+                action:
+                    CommunityAction::Revoke {
+                        provider,
+                        issuer,
+                        subject,
+                    },
+            } => Self::CommunityRevoke {
+                provider,
+                issuer,
+                subject,
+            },
+            Action::Community {
+                action:
+                    CommunityAction::Restore {
+                        provider,
+                        issuer,
+                        subject,
+                    },
+            } => Self::CommunityRestore {
+                provider,
+                issuer,
+                subject,
+            },
         })
     }
 }
@@ -247,6 +302,8 @@ fn apply_with_viewer_policy(
         Operation::Rebind { .. } => "rebind",
         Operation::Audit {} => "audit",
         Operation::ApplyViewerPolicy {} => "apply_viewer_policy",
+        Operation::CommunityRevoke { .. } => "community_revoke",
+        Operation::CommunityRestore { .. } => "community_restore",
     };
     let result =
         match operation {
@@ -281,6 +338,20 @@ fn apply_with_viewer_policy(
             Operation::Audit {} => authority
                 .audit_records()
                 .map(|records| Reply::Audited { records }),
+            Operation::CommunityRevoke {
+                provider,
+                issuer,
+                subject,
+            } => authority
+                .community_revoke(&provider, &issuer, &subject)
+                .map(|_| Reply::Done {}),
+            Operation::CommunityRestore {
+                provider,
+                issuer,
+                subject,
+            } => authority
+                .community_restore(&provider, &issuer, &subject)
+                .map(|_| Reply::Done {}),
             Operation::ApplyViewerPolicy {} => {
                 let result = load_viewer_policy
                     .ok_or_else(|| "start the collector with a configuration file".to_owned())
@@ -588,6 +659,60 @@ mod tests {
             serde_json::from_value::<Reply>(json!({"status": "done", "handle": "unexpected"}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn community_revoke_and_restore_take_the_exact_identity() {
+        let Cli { args } = Cli::try_parse_from([
+            "admin",
+            "--state-dir",
+            ".",
+            "community",
+            "revoke",
+            "fixture",
+            "https://community.fixture.test",
+            "member",
+        ])
+        .unwrap();
+        let operation = Operation::try_from(args.action).unwrap();
+        assert_eq!(
+            serde_json::to_value(&operation).unwrap(),
+            json!({"action":"community_revoke","provider":"fixture",
+                   "issuer":"https://community.fixture.test","subject":"member"})
+        );
+        assert!(Cli::try_parse_from([
+            "admin",
+            "--state-dir",
+            ".",
+            "community",
+            "revoke",
+            "fixture",
+            "member"
+        ])
+        .is_err());
+        let directory = state_dir();
+        let authority = Authority::open(directory.path(), AuthorityConfig::default()).unwrap();
+        let restore = || Operation::CommunityRestore {
+            provider: "fixture".into(),
+            issuer: "https://community.fixture.test".into(),
+            subject: "member".into(),
+        };
+        assert!(matches!(apply(&authority, restore()), Reply::Refused {}));
+        assert!(matches!(apply(&authority, operation), Reply::Done {}));
+        assert!(matches!(apply(&authority, restore()), Reply::Done {}));
+        let actions: Vec<_> = authority
+            .audit_records()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.action)
+            .collect();
+        for action in [
+            "community_revoked",
+            "community_restored",
+            "community_restore",
+        ] {
+            assert!(actions.iter().any(|seen| seen == action), "{action}");
+        }
     }
 
     #[tokio::test]
