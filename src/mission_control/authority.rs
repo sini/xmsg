@@ -1477,6 +1477,30 @@ impl Authority {
         Ok(())
     }
 
+    /// A refused sign-out: `code` is the reason, `outcome` the request's Origin class.
+    pub(crate) fn audit_logout_refusal(
+        &self,
+        record: Option<&Record>,
+        code: &str,
+        origin: &str,
+    ) -> Result<()> {
+        let mut state = self.locked()?;
+        let tx = state.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO audit(at, action, principal, record_id, outcome, code)
+             VALUES (?1, 'logout_refused', ?2, ?3, ?4, ?5)",
+            params![
+                now(),
+                record.map(|r| r.principal.as_str()),
+                record.map(|r| r.record_id.as_str()),
+                origin,
+                code
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn audit_transcript_fetch(
         &self,
         record: &Record,

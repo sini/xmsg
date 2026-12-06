@@ -562,11 +562,22 @@ to `/`. A missing or dead handoff only clears the handoff cookie. The handoff
 cookie carries the session handle itself: its 60 seconds is the browser's
 `Max-Age`, not a server-side limit, so the handle stays valid for the session's
 lifetime.
+Mission Control responses carry `Referrer-Policy: same-origin`. A stricter
+`no-referrer` would make browsers send `Origin: null` on the shell's own form
+posts. The login callback alone keeps `no-referrer`, so its authorization code
+stays out of the `Referer` header of `/login/finish`.
 `POST /logout` with the exact Origin revokes a live session (its synchronizer
 token is required, and the revocation is audited), clears the cookie and
 redirects to `/`. A missing, unknown, revoked or expired session gets the same
-cookie clear and redirect. A request without the exact Origin is refused with
-`403`.
+cookie clear and redirect. `Origin: null` is accepted only with
+`Sec-Fetch-Site: same-origin` and a synchronizer token that matches a live
+session. Without a live session, a request with `Origin: null` is refused and the
+cookie is not cleared. `POST /device` applies the same Origin rule. A missing or
+foreign Origin is always refused with `403`. Each refused sign-out writes a
+`logout_refused` audit row, with the reason in `code` (`origin_mismatch`,
+`no_session`, `bad_form` or `csrf_mismatch`) and the Origin class in `outcome`
+(`absent`, `null`, `foreign` or `exact`), and logs a warning with the same
+values.
 The automated `mission-control-browser` check now exercises this live path
 through a loopback HTTPS reverse proxy, a cross-site HTTPS OIDC IdP, and a real
 `xmsg observe-collector` polling a mTLS source node; `mission-control.web`

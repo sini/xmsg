@@ -291,7 +291,8 @@ impl Issuer {
     }
 
     pub(super) async fn device_approval(&self, request: Request<Incoming>) -> WebResponse {
-        if !self.exact_origin(request.headers()) {
+        // A `null` origin passes only with the session and synchronizer token checked below.
+        if self.owner_origin(request.headers()).is_err() {
             return forbidden();
         }
         let (handle, record) = match self.browser(request.headers()).await {

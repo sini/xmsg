@@ -668,7 +668,9 @@ fn response(status: StatusCode, content_type: &'static str, body: impl Into<Byte
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::CONTENT_TYPE, content_type)
         .header("x-content-type-options", "nosniff")
-        .header("referrer-policy", "no-referrer")
+        // `same-origin`, not `no-referrer`: under `no-referrer` browsers send `Origin: null` on the
+        // shell's own form POSTs, which the Origin gate refuses. Cross-site requests still get no referrer.
+        .header("referrer-policy", "same-origin")
         .header("content-security-policy", web_shell::CANONICAL_CSP)
         .body(Full::new(body.into()))
         .unwrap()
@@ -966,6 +968,11 @@ impl Issuer {
             "text/html; charset=utf-8",
             web_shell::callback_bridge(),
         );
+        // The bridge's URL carries the authorization code: keep it out of the /login/finish Referer.
+        response.headers_mut().insert(
+            "referrer-policy",
+            header::HeaderValue::from_static("no-referrer"),
+        );
         set_cookie(
             &mut response,
             HANDOFF_COOKIE,
@@ -1082,11 +1089,32 @@ impl Issuer {
         bool::from(expected.as_bytes().ct_eq(supplied.as_bytes()))
     }
 
-    fn exact_origin(&self, headers: &header::HeaderMap) -> bool {
+    fn origin_class(&self, headers: &header::HeaderMap) -> OriginClass {
         let mut origins = headers.get_all(header::ORIGIN).iter();
-        origins.next().and_then(|value| value.to_str().ok())
-            == Some(self.config.public_origin.as_str())
-            && origins.next().is_none()
+        let Some(origin) = origins.next() else {
+            return OriginClass::Absent;
+        };
+        match origin.to_str() {
+            _ if origins.next().is_some() => OriginClass::Foreign,
+            Ok(origin) if origin == self.config.public_origin => OriginClass::Exact,
+            Ok("null") => OriginClass::Null,
+            _ => OriginClass::Foreign,
+        }
+    }
+
+    /// The Origin gate for owner form POSTs. Browsers send `Origin: null` on a form POST from a
+    /// page under a `no-referrer` policy (a page cached from before the policy changed, or an
+    /// intermediary that rewrites the header), so `null` passes when the browser also vouches
+    /// `Sec-Fetch-Site: same-origin`; the caller must then still match the synchronizer token
+    /// against a live session. Absent and foreign origins never pass.
+    fn owner_origin(&self, headers: &header::HeaderMap) -> Result<OriginClass, OriginClass> {
+        match self.origin_class(headers) {
+            OriginClass::Exact => Ok(OriginClass::Exact),
+            OriginClass::Null if web_shell::sec_fetch_site(headers) == Some("same-origin") => {
+                Ok(OriginClass::Null)
+            }
+            class => Err(class),
+        }
     }
 
     #[cfg(test)]
@@ -1222,26 +1250,72 @@ impl Issuer {
         struct Logout {
             csrf: String,
         }
-        if !self.exact_origin(request.headers()) {
-            return forbidden();
-        }
+        let origin = match self.owner_origin(request.headers()) {
+            Ok(origin) => origin,
+            Err(origin) => return self.logout_refused(None, "origin_mismatch", origin),
+        };
         let mut signed_out = redirect("/");
         set_cookie(&mut signed_out, SESSION_COOKIE, "", "Strict", 0);
         // An unknown, revoked or expired session has nothing to revoke: clear the cookie so a
-        // stale page can still sign out and land on the sign-in shell.
+        // stale page can still sign out and land on the sign-in shell. `Origin: null` is only
+        // trusted alongside a live session's token, so it gets no such cleanup.
         let Some((handle, record)) = self.browser_reader(request.headers()).await else {
-            return signed_out;
+            let refused = self.logout_refused(None, "no_session", origin);
+            return if origin == OriginClass::Exact {
+                signed_out
+            } else {
+                refused
+            };
         };
         let Some(payload): Option<Logout> = form(request).await else {
-            return forbidden();
+            return self.logout_refused(Some(&record), "bad_form", origin);
         };
         if !self.synchronizer(&handle, &payload.csrf) {
-            return forbidden();
+            return self.logout_refused(Some(&record), "csrf_mismatch", origin);
         }
         if self.authority.revoke(&record.record_id).is_err() {
             return unavailable();
         }
         signed_out
+    }
+
+    /// Audits and logs a refused sign-out by reason and Origin class; never the token or handle.
+    fn logout_refused(
+        &self,
+        record: Option<&Record>,
+        reason: &'static str,
+        origin: OriginClass,
+    ) -> WebResponse {
+        let origin = origin.as_str();
+        tracing::warn!(reason, origin, "Mission Control sign-out refused");
+        if self
+            .authority
+            .audit_logout_refusal(record, reason, origin)
+            .is_err()
+        {
+            return unavailable();
+        }
+        forbidden()
+    }
+}
+
+/// How a request's Origin header relates to the public origin. Several Origin headers are foreign.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OriginClass {
+    Exact,
+    Null,
+    Absent,
+    Foreign,
+}
+
+impl OriginClass {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Null => "null",
+            Self::Absent => "absent",
+            Self::Foreign => "foreign",
+        }
     }
 }
 

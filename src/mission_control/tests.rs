@@ -1032,7 +1032,23 @@ async fn device_origin_csrf_rate_and_single_issue() {
             .status(),
         403
     );
-    let review = approval("review", "https://collector.example", user, &csrf)
+    // `Origin: null` (a no-referrer page's own form POST) passes only as a same-origin fetch with
+    // a valid synchronizer token.
+    for (fetch_site, supplied) in [
+        (None, csrf.as_str()),
+        (Some("cross-site"), csrf.as_str()),
+        (Some("same-site"), csrf.as_str()),
+        (Some("same-origin"), "wrong"),
+    ] {
+        let mut request = approval("review", "null", user, supplied);
+        if let Some(site) = fetch_site {
+            request = request.header("sec-fetch-site", site);
+        }
+        let status = request.send().await.unwrap().status();
+        assert_eq!(status, 403, "{fetch_site:?} {supplied}");
+    }
+    let review = approval("review", "null", user, &csrf)
+        .header("sec-fetch-site", "same-origin")
         .send()
         .await
         .unwrap();
@@ -1393,7 +1409,7 @@ async fn callback_bridge_and_root_fetch_metadata_shells() {
     }
 
     // 4. GET / with valid cookie + Sec-Fetch-Site: same-origin renders authenticated shell + SSR + bundle
-    let (status, _, body) = send_to_issuer(
+    let (status, shell_headers, body) = send_to_issuer(
         &issuer,
         Some(&hub),
         Method::GET,
@@ -1404,6 +1420,8 @@ async fn callback_bridge_and_root_fetch_metadata_shells() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("action=\"/logout\""));
+    // `no-referrer` would make browsers send `Origin: null` on the Sign out form.
+    assert_eq!(shell_headers["referrer-policy"], "same-origin");
     assert!(body.contains("href=\"/device\""));
     assert!(body.contains("id=\"mc-ssr\""));
     assert!(body.contains(assets::JS_PATH));
@@ -1543,6 +1561,197 @@ async fn logout_clears_stale_sessions_behind_the_origin_check() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(hdrs.get(header::SET_COOKIE).is_none());
+}
+
+#[tokio::test]
+async fn logout_refusals_are_audited_and_null_origin_needs_same_origin_and_token() {
+    let oidc = Fixture::new_at(now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let issuer = issuer(&oidc, &directory, false).await;
+    let refusals = |issuer: &Issuer| {
+        issuer
+            .authority
+            .audit_records()
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.action == "logout_refused")
+            .collect::<Vec<_>>()
+    };
+    let live = |issuer: &Issuer, record: &str| {
+        !issuer
+            .authority
+            .list()
+            .unwrap()
+            .iter()
+            .any(|r| r.record_id == record && r.revoked)
+    };
+    // (origin, sec-fetch-site, session, body, status, refusal code); "TOKEN" is the session's csrf.
+    let cases: &[(
+        Option<&str>,
+        Option<&str>,
+        bool,
+        &str,
+        StatusCode,
+        Option<&str>,
+    )] = &[
+        (
+            Some("https://other.example"),
+            Some("same-origin"),
+            true,
+            "csrf=TOKEN",
+            StatusCode::FORBIDDEN,
+            Some("origin_mismatch"),
+        ),
+        (
+            None,
+            Some("same-origin"),
+            true,
+            "csrf=TOKEN",
+            StatusCode::FORBIDDEN,
+            Some("origin_mismatch"),
+        ),
+        (
+            Some("null"),
+            None,
+            true,
+            "csrf=TOKEN",
+            StatusCode::FORBIDDEN,
+            Some("origin_mismatch"),
+        ),
+        (
+            Some("null"),
+            Some("cross-site"),
+            true,
+            "csrf=TOKEN",
+            StatusCode::FORBIDDEN,
+            Some("origin_mismatch"),
+        ),
+        (
+            Some("null"),
+            Some("same-site"),
+            true,
+            "csrf=TOKEN",
+            StatusCode::FORBIDDEN,
+            Some("origin_mismatch"),
+        ),
+        (
+            Some("null"),
+            Some("same-origin"),
+            false,
+            "csrf=TOKEN",
+            StatusCode::FORBIDDEN,
+            Some("no_session"),
+        ),
+        (
+            Some("https://collector.example"),
+            None,
+            false,
+            "csrf=TOKEN",
+            StatusCode::SEE_OTHER,
+            Some("no_session"),
+        ),
+        (
+            Some("https://collector.example"),
+            None,
+            true,
+            "csrf=TOKEN&extra=1",
+            StatusCode::FORBIDDEN,
+            Some("bad_form"),
+        ),
+        (
+            Some("null"),
+            Some("same-origin"),
+            true,
+            "",
+            StatusCode::FORBIDDEN,
+            Some("bad_form"),
+        ),
+        (
+            Some("https://collector.example"),
+            None,
+            true,
+            "csrf=wrong",
+            StatusCode::FORBIDDEN,
+            Some("csrf_mismatch"),
+        ),
+        (
+            Some("null"),
+            Some("same-origin"),
+            true,
+            "csrf=wrong",
+            StatusCode::FORBIDDEN,
+            Some("csrf_mismatch"),
+        ),
+        (
+            Some("null"),
+            Some("same-origin"),
+            true,
+            "csrf=TOKEN",
+            StatusCode::SEE_OTHER,
+            None,
+        ),
+        (
+            Some("https://collector.example"),
+            Some("same-origin"),
+            true,
+            "csrf=TOKEN",
+            StatusCode::SEE_OTHER,
+            None,
+        ),
+    ];
+    for &(origin, fetch_site, session, body, expected, code) in cases {
+        let case = format!("{origin:?} {fetch_site:?} session={session} {body:?}");
+        let cb = login(&issuer, &oidc).await;
+        let cookie = set_cookie_header(&cb, SESSION_COOKIE);
+        let cookie = cookie.split(';').next().unwrap().to_owned();
+        let handle = cookie[SESSION_COOKIE.len() + 1..].to_owned();
+        let record = issuer.admit(&handle, Carrier::Cookie).await.unwrap();
+        let token = csrf(&handle);
+        let body = body.replace("TOKEN", &token);
+        let mut headers = vec![("content-type", "application/x-www-form-urlencoded")];
+        if session {
+            headers.push(("cookie", &cookie));
+        }
+        if let Some(origin) = origin {
+            headers.push(("origin", origin));
+        }
+        if let Some(site) = fetch_site {
+            headers.push(("sec-fetch-site", site));
+        }
+        let before = refusals(&issuer).len();
+        let (status, _, _) = send_to_issuer(
+            &issuer,
+            None,
+            Method::POST,
+            "/logout",
+            headers,
+            body.as_bytes(),
+        )
+        .await;
+        assert_eq!(status, expected, "{case}");
+        let rows = refusals(&issuer);
+        assert_eq!(rows.len(), before + usize::from(code.is_some()), "{case}");
+        // A refusal never revokes; an accepted sign-out does.
+        assert_eq!(live(&issuer, &record.record_id), code.is_some(), "{case}");
+        let Some(code) = code else { continue };
+        let row = &rows[0];
+        assert_eq!(row.code.as_deref(), Some(code), "{case}");
+        let class = match origin {
+            None => "absent",
+            Some("null") => "null",
+            Some("https://collector.example") => "exact",
+            Some(_) => "foreign",
+        };
+        assert_eq!(row.outcome.as_deref(), Some(class), "{case}");
+        // The session is named only once it is known; the handle and token are never recorded.
+        let named = matches!(code, "bad_form" | "csrf_mismatch");
+        assert_eq!(row.record_id.is_some(), named, "{case}");
+        let text = serde_json::to_string(row).unwrap();
+        assert!(
+            !text.contains(&handle) && !text.contains(&token),
+            "{case}: {text}"
+        );
+    }
 }
 
 #[tokio::test]

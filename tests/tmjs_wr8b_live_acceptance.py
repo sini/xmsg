@@ -510,6 +510,24 @@ def session_handoff(browser, proxy_origin: str, collector_log: Path) -> None:
     fresh.goto(f"{proxy_origin}/", wait_until="domcontentloaded")
     fresh.wait_for_selector("[data-connection-badge='Delayed']", timeout=15000)
     assert fresh.locator("form[action='/logout']").count() == 1
+    # Sign out from the page the sign-in landed on, as a user does right after signing in.
+    posted = []
+    page.on("request", lambda r: posted.append(r) if r.method == "POST" and r.url.endswith("/logout") else None)
+    with page.expect_navigation(wait_until="domcontentloaded") as nav:
+        page.locator("form[action='/logout'] button").click()
+    req = posted[0]
+    hdrs = req.all_headers()
+    fields = sorted(urllib.parse.parse_qs(req.post_data or "").keys())
+    print(f"logout POST: origin={hdrs.get('origin')!r} sec-fetch-site={hdrs.get('sec-fetch-site')!r} fields={fields}")
+    assert fields == ["csrf"], fields
+    # The shell's referrer policy must let the browser send its real Origin, not `null`.
+    assert hdrs.get("origin") == proxy_origin, hdrs.get("origin")
+    resp = nav.value
+    assert resp is not None and resp.status == 200 and urllib.parse.urlparse(page.url).path == "/", (
+        f"sign-out failed: {resp and resp.status} {page.url}\nBODY:\n{page.inner_html('body')}"
+        f"\nCOLLECTOR_LOG:\n{collector_log.read_text()}")
+    assert page.locator("a[href='/login']").count() == 1, page.inner_html("body")
+    assert "__Host-mc_session" not in {c["name"] for c in ctx.cookies(proxy_origin)}
     ctx.close()
 
 
@@ -636,7 +654,7 @@ def main() -> int:
                     hdrs = {k.lower(): v for k, v in main_resp.all_headers().items()}
                     assert hdrs.get("cache-control") == "no-store", hdrs
                     assert hdrs.get("x-content-type-options") == "nosniff", hdrs
-                    assert hdrs.get("referrer-policy") == "no-referrer", hdrs
+                    assert hdrs.get("referrer-policy") == "same-origin", hdrs
                     assert hdrs.get("content-security-policy") == CANONICAL_CSP, hdrs.get("content-security-policy")
 
                     css_href = page.locator("link[rel='stylesheet']").get_attribute("href")

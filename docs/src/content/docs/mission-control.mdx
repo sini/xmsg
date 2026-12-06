@@ -17,6 +17,7 @@ message bus with durable custody across hosts and pods.
 - **Control who can launch with full access.** Full-access templates require `launch_unsafe` alongside `operate` and access to the executor node. After upgrading, owners using the owner preset must sign in again and re-mint machine tokens issued under that preset. [Grant permissions](#mission-control-grants).
 - **Load earlier activity.** Channel and Graph fill in retained activity when an owner opens them. **Load older** pages back to the collector's retention limit. [History backfill](#history-backfill).
 - **Update approval-channel settings.** Use `approval_socket` and `approval_credential_file` in place of the former `human_*` settings, and use `xmsg-executor approval`. [Renamed settings](/reference/executor-contracts/#renamed-configuration).
+- **Sign out right after signing in.** Sign out no longer fails with "request refused" in Safari, Chrome and other browsers. Each refused sign-out is now recorded in the audit log with its reason. [Sign in and sign out](#sign-in-and-sign-out).
 - **Sign out after a session ends.** Sign out works even when an upgrade, an administrator or expiry has already ended the session. A page that has lost its session offers Sign in, and a page restored from the browser's back-forward cache reloads. [Sign in and sign out](#sign-in-and-sign-out).
 - **Planned pane view.** Owners will be able to watch an opted-in local tmux pane as read-only text in Mission Control. Anything visible in that pane, including secrets, may appear in the browser.
 
@@ -51,6 +52,12 @@ that browser.
 session has already ended, for example because an upgrade or an administrator
 revoked it or because it expired, Sign out still clears the cookie and returns
 you to the Sign-in page.
+
+If Sign out shows "request refused", the audit log has a `logout_refused` entry.
+Its `code` field gives the reason: `origin_mismatch`, `no_session`, `bad_form` or
+`csrf_mismatch`. Its `outcome` field records the request's Origin as `absent`,
+`null`, `foreign` or `exact`. The collector also logs a warning with the same
+values. Neither one records the session handle or token.
 
 When an open page loses its session, it shows **Signed out** with a **Sign in**
 link in place of the roster, and it hides **Sign out**. A page that the browser
