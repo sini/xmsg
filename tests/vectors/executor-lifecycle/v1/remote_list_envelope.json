@@ -1,0 +1,15 @@
+{
+  "request": {
+    "version": 1,
+    "request_id": "mc-poll-1",
+    "target": null,
+    "verb": "list",
+    "args": { "max_sessions": 64 },
+    "deadline": null
+  },
+  "remote": {
+    "principal": "remote:collector/https://issuer.fixture#subject-1",
+    "peer": "collector",
+    "requested_at": 1733500000000
+  }
+}

@@ -88,6 +88,33 @@ fn parse_observe_flag(
     Ok(flag)
 }
 
+/// Peer rights that forward to this node's executor; each is off unless listed, and each
+/// requires `observe` in the same entry.
+pub const EXECUTOR_RIGHTS: [&str; 5] = [
+    "executor_observe",
+    "execute",
+    "approve",
+    "live_view",
+    "pane",
+];
+
+/// Every `allow` item this version acts on. The list stays open at load, so a skewed binary
+/// still starts; `check-peers` and `doctor` warn for any other item, which grants nothing.
+pub const KNOWN_ALLOW: [&str; 12] = [
+    "send",
+    "reply",
+    "list",
+    "forward",
+    "relayed",
+    "relay",
+    "observe",
+    "executor_observe",
+    "execute",
+    "approve",
+    "live_view",
+    "pane",
+];
+
 impl PeerConfig {
     pub fn is_outbound(&self) -> bool {
         self.dial.as_deref() == Some("outbound")
@@ -1299,6 +1326,23 @@ impl PeersMap {
         self.peers_by_name.iter()
     }
 
+    /// `(peer, item)` for every `allow` item outside `KNOWN_ALLOW`, sorted.
+    pub fn unknown_allow_items(&self) -> Vec<(String, String)> {
+        let mut items: Vec<_> = self
+            .peers_by_name
+            .values()
+            .flat_map(|peer| {
+                peer.allow
+                    .iter()
+                    .filter(|op| !KNOWN_ALLOW.contains(&op.as_str()))
+                    .map(|op| (peer.name.clone(), op.clone()))
+            })
+            .collect();
+        items.sort();
+        items.dedup();
+        items
+    }
+
     pub fn values(&self) -> impl Iterator<Item = &PeerConfig> {
         self.peers_by_name.values()
     }
@@ -1766,6 +1810,16 @@ impl PeersMap {
                 .map_err(|e| format!("peer '{name}': {e}"))?;
             let observe_transcript = parse_observe_flag(obj, &allow, "observe_transcript")
                 .map_err(|e| format!("peer '{name}': {e}"))?;
+            if !allow.iter().any(|op| op == "observe") {
+                if let Some(right) = allow
+                    .iter()
+                    .find(|op| EXECUTOR_RIGHTS.contains(&op.as_str()))
+                {
+                    return Err(format!(
+                        "peer '{name}': '{right}' requires observe in 'allow'"
+                    ));
+                }
+            }
 
             // Oracle 3: from: [] is a config ERROR at load (refuse to start), naming the peer
             let from: Option<Vec<String>> = if let Some(fr) = obj.get("from") {
@@ -3632,6 +3686,11 @@ mod initial_peers {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
                 .expect("startup peers available before dynamic TLS")
+        }
+
+        #[cfg(test)]
+        pub(crate) fn fixture_replace_initial_peers(&self, peers: Arc<PeersMap>) {
+            *self.peers.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(peers);
         }
 
         pub(super) fn clear_initial_peers(&self) {

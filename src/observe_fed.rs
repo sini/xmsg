@@ -142,7 +142,91 @@ pub fn router(fed: Arc<FedState>) -> Router {
             "/fed/v2/observe/harness-transcript",
             post(harness_transcript),
         )
+        .route("/fed/v2/executor/call", post(executor_call))
         .with_state(state)
+}
+
+/// Forwards a peer's lifecycle call to this node's executor (`executor_forward`). Every answer
+/// is a JSON body; refusals before the write are uniform, with the reason in the node audit.
+async fn executor_call(State(state): State<Arc<ExportState>>, request: Request) -> Response {
+    use crate::executor_forward::Outcome;
+    let deadline = std::time::Instant::now() + REQUEST_BUDGET;
+    // The budget bounds the steps before the forward; it never wraps the forward itself.
+    let prepared =
+        match tokio::time::timeout(REQUEST_BUDGET, executor_prepare(&state, request)).await {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(reason)) => {
+                tracing::info!(reason, "executor call refused before audit");
+                return Json(Outcome::Refused.body()).into_response();
+            }
+            Err(_) => return Json(Outcome::Refused.body()).into_response(),
+        };
+    let (admission, requester, call, permit) = prepared;
+    let worker = state.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let recheck_state = worker.clone();
+        crate::executor_forward::forward(
+            &worker.fed.db,
+            &admission.peer,
+            &admission.config,
+            &call,
+            deadline,
+            || {
+                #[cfg(any(test, feature = "test-hooks"))]
+                recheck_state.controls.before_forward.pause_blocking();
+                current(&recheck_state, &admission).is_ok()
+                    && recheck_state
+                        .fed
+                        .authorize_peer_op(
+                            &admission.peers,
+                            &requester,
+                            crate::pairing::auth::Operation::Observe,
+                            &crate::pairing::auth::Resource::default(),
+                        )
+                        .is_ok()
+                    && crate::executor_forward::permitted(&admission.config, &call).is_ok()
+            },
+        )
+    })
+    .await
+    .unwrap_or(Outcome::EffectUnknown);
+    Json(outcome.body()).into_response()
+}
+
+type Prepared = (
+    Admission,
+    Arc<AuthenticatedPeer>,
+    crate::executor_forward::Decoded,
+    tokio::sync::OwnedSemaphorePermit,
+);
+
+async fn executor_prepare(
+    state: &Arc<ExportState>,
+    request: Request,
+) -> Result<Prepared, &'static str> {
+    let requester = request
+        .extensions()
+        .get::<Arc<AuthenticatedPeer>>()
+        .cloned()
+        .ok_or("unauthenticated")?;
+    let admission = admit(state, &request).map_err(|_| "admission")?;
+    if request.uri().query().is_some() {
+        return Err("query");
+    }
+    let body = axum::body::to_bytes(
+        request.into_body(),
+        crate::executor_forward::MAX_REQUEST_BYTES,
+    )
+    .await
+    .map_err(|_| "body_size")?;
+    let call = crate::executor_forward::decode(&body)?;
+    let permit = state
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| "busy")?;
+    Ok((admission, requester, call, permit))
 }
 
 async fn harness_transcript(State(state): State<Arc<ExportState>>, request: Request) -> Response {
@@ -688,6 +772,7 @@ pub mod test_hooks {
         pub before_read: Gate,
         pub before_io: Gate,
         pub before_emit: Gate,
+        pub before_forward: Gate,
         pub listener_ready: Signal,
         pub tls_handshake_done: Signal,
         pub tls_handshake_refusals: Signal,

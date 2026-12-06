@@ -55,6 +55,7 @@
       {"tests": 1, "desc": "message body capture through a live local send", "platforms": ["linux"]},
       {"tests": 2, "desc": "message body daemon flag wiring and collector client log canary tests"},
       {"tests": 1, "desc": "Mission Control stale-session logout test"},
+      {"tests": 18, "desc": "remote executor forwarding route, collector remote executors, peer executor rights and doctor warning tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
@@ -174,6 +175,7 @@
     "tests/operator_cli.rs",
     "tests/pairing_ceremony.rs",
     "tests/pairing_vectors.rs",
+    "tests/peer_executor_rights.rs",
     "tests/pi_proc.rs",
     "tests/pi_queue.rs",
     "tests/recipient_snapshot.rs",
@@ -190,12 +192,12 @@
     "linux": {
       "failed": 0,
       "ignored": 14,
-      "summaries": 129
+      "summaries": 130
     },
     "darwin": {
       "failed": 0,
       "ignored": 14,
-      "summaries": 129
+      "summaries": 130
     }
   }
 }

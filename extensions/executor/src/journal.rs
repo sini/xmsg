@@ -253,7 +253,9 @@ impl Journal {
             .runtime_policy
             .as_deref()
             .is_some_and(|policy| policy.configuration.owner_trust);
-        if owner_trust {
+        if owner_trust && principal.remote_caller().is_some() {
+            TrustedCallerContext::remote(principal)
+        } else if owner_trust {
             TrustedCallerContext::owner(principal)
         } else {
             TrustedCallerContext::from_attestation(principal)

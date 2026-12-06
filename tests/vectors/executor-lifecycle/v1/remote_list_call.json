@@ -1,0 +1,18 @@
+{
+  "actor": {
+    "iss": "https://issuer.fixture",
+    "sub": "subject-1",
+    "class": "owner",
+    "grant": "fixture-grant"
+  },
+  "call": {
+    "request": {
+      "version": 1,
+      "request_id": "mc-poll-1",
+      "target": null,
+      "verb": "list",
+      "args": { "max_sessions": 64 },
+      "deadline": null
+    }
+  }
+}

@@ -1273,3 +1273,46 @@ fn tailnet_doctor_passes_when_starting_recently() {
         "recent tailnet startup did not pass"
     );
 }
+
+#[test]
+fn unknown_peer_allow_item_is_a_named_warning_not_a_failure() {
+    let fixture = Fixture::healthy();
+    let peers = fixture.root.path().join("peers.json");
+    let run = |allow: Value| {
+        fs::write(
+            &peers,
+            json!({"collector": {"address":"127.0.0.1:1","pin":format!("sha256:{}", "a".repeat(64)),"allow":allow}})
+                .to_string(),
+        )
+        .unwrap();
+        let output = fixture
+            .command()
+            .arg("--peers-file")
+            .arg(&peers)
+            .arg("--json")
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        status(&report, "peers.file", "pass");
+        report
+    };
+    let report = run(json!(["observe", "executor_observ"]));
+    status(&report, "peers.allow", "warn");
+    assert!(
+        check(&report, "peers.allow")["message"]
+            .as_str()
+            .unwrap()
+            .contains("collector: executor_observ"),
+        "{report}"
+    );
+    // Control: the known rights raise no such row.
+    let report = run(json!(["observe", "executor_observe", "pane"]));
+    assert!(
+        !report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["id"] == "peers.allow"),
+        "{report}"
+    );
+}

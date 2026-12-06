@@ -26,10 +26,13 @@ pub enum GrantTarget {
         generation: u64,
         turn_id: String,
     },
+    /// Every execution and turn on this executor, whoever dispatched it; opt-in, never `dispatch`.
+    NodeSessions {},
 }
 impl GrantTarget {
     pub(crate) fn matches(&self, target: &Target) -> bool {
         match (self, target) {
+            (Self::NodeSessions {}, Target::Execution { .. } | Target::Turn { .. }) => true,
             (Self::Team { team_id: a }, Target::Team { team_id: b }) => a == b,
             (
                 Self::Session {
@@ -87,6 +90,7 @@ pub(crate) struct TrustedPrincipal {
     authority_stamp: Option<Box<xmsg::client::caller_attribution::AuthorityStamp>>,
     attestor_epoch: Option<String>,
     context_digest: Option<String>,
+    remote: Option<crate::control::RemoteCaller>,
 }
 mod sealed {
     pub trait Sealed {}
@@ -118,6 +122,7 @@ impl HostAttestor for OwnerUid {
             authority_stamp: None,
             attestor_epoch: None,
             context_digest: None,
+            remote: None,
         })
     }
 }
@@ -175,6 +180,7 @@ impl TrustedPrincipal {
             })),
             attestor_epoch: Some(epoch.to_owned()),
             context_digest: Some("b".repeat(64)),
+            remote: None,
         }
     }
     #[cfg(all(test, target_os = "linux"))]
@@ -184,6 +190,33 @@ impl TrustedPrincipal {
             stamp.matched_start = start.to_owned();
         }
         self
+    }
+    /// Narrows an owner-qualified connection to the remote principal its daemon named. The
+    /// result is never `owner`: it finds only the grants written for that principal.
+    pub(crate) fn remote(
+        owner: Self,
+        remote: crate::control::RemoteCaller,
+    ) -> Result<Self, crate::control::ErrorCode> {
+        if owner.id != OWNER_PRINCIPAL
+            || owner.authority_stamp.is_some()
+            || owner.attestor_epoch.is_some()
+            || owner.context_digest.is_some()
+            || owner.remote.is_some()
+            || !remote.valid()
+        {
+            return Err(crate::control::ErrorCode::CallerScopeUnproven);
+        }
+        Ok(Self {
+            id: remote.principal.clone(),
+            binding: owner.binding,
+            authority_stamp: None,
+            attestor_epoch: None,
+            context_digest: None,
+            remote: Some(remote),
+        })
+    }
+    pub(crate) fn remote_caller(&self) -> Option<&crate::control::RemoteCaller> {
+        self.remote.as_ref()
     }
     pub(crate) fn id(&self) -> &str {
         &self.id
@@ -279,6 +312,7 @@ pub(crate) mod fake {
                 })),
                 attestor_epoch: Some("a".repeat(32)),
                 context_digest: Some("b".repeat(64)),
+                remote: None,
             })
         }
     }

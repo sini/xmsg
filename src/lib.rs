@@ -155,6 +155,8 @@ pub mod ca_health;
 pub(crate) mod usage;
 
 #[cfg(feature = "daemon")]
+pub mod executor_forward;
+#[cfg(feature = "daemon")]
 pub mod harness_transcript;
 #[cfg(feature = "daemon")]
 pub mod message_body;

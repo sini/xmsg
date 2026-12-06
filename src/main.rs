@@ -303,6 +303,19 @@ pub struct ServeArgs {
     /// Override the attribution query socket path (requires the lifecycle endpoint).
     #[arg(long, requires = "executor_lifecycle_socket")]
     pub executor_attribution_sock: Option<PathBuf>,
+
+    /// Forward federated executor calls (`POST /fed/v2/executor/call`) from peers granted an
+    /// executor right to this executor lifecycle socket; off when unset.
+    #[arg(long, env = "XMSG_EXECUTOR_FORWARD_SOCKET")]
+    pub executor_forward_socket: Option<PathBuf>,
+
+    /// Keep forwarded read rows in the node's executor forward audit this long (seconds).
+    #[arg(long, default_value_t = xmsg::executor_forward::DEFAULT_READ_RETENTION_SECS)]
+    pub executor_forward_read_retention_secs: u64,
+
+    /// Keep forwarded effect rows in the node's executor forward audit this long (seconds).
+    #[arg(long, default_value_t = xmsg::executor_forward::DEFAULT_EFFECT_RETENTION_SECS)]
+    pub executor_forward_effect_retention_secs: u64,
     /// Read session context tags and masking policy from a TOML file.
     #[arg(long, env = "XMSG_CONTEXT_TAGS_CONFIG")]
     pub context_tags_config: Option<PathBuf>,
@@ -889,6 +902,11 @@ fn main_from_args(
             };
             let peers = xmsg::fed::PeersMap::load_from_file_for(&args.peers_file, own.as_ref())
                 .map_err(|e| format!("peers file {}: {e}", args.peers_file.display()))?;
+            for (peer, item) in peers.unknown_allow_items() {
+                eprintln!(
+                    "warning: peer '{peer}': unknown 'allow' item '{item}' grants nothing in this version"
+                );
+            }
             for class in peers.ambiguous_alias_classes() {
                 eprintln!(
                     "warning: pattern admits ambiguous aliases; give pods concrete CA leaf entries; alias={:?} forms={:?} multiple_domains={}",
@@ -2148,6 +2166,22 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
             let config = xmsg::harness_transcript::Config::load(path)
                 .map_err(|error| format!("failed to load harness transcript config: {error}"))?;
             xmsg::harness_transcript::install(&db, config);
+        }
+        if let Some(socket) = &args.executor_forward_socket {
+            if !socket.is_absolute() {
+                return Err(format!(
+                    "--executor-forward-socket must be absolute: {}",
+                    socket.display()
+                )
+                .into());
+            }
+            let config = xmsg::executor_forward::Config {
+                socket: socket.clone(),
+                read_retention_secs: args.executor_forward_read_retention_secs,
+                effect_retention_secs: args.executor_forward_effect_retention_secs,
+            };
+            bg_tasks.push(xmsg::executor_forward::spawn_prune(db.clone(), &config));
+            xmsg::executor_forward::install(&db, config);
         }
 
         if let (Some(cert_path), Some(key_path)) = (&args.fed_cert, &args.fed_key) {

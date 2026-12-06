@@ -127,11 +127,11 @@ impl CallerAuthority {
         )?;
         if state.provider.is_owner_trust() {
             let (principal, receipt, digest) = admission_receipt(db, id)?;
-            state
+            let record = state
                 .provider
-                .owner_receipt(&receipt, &principal, &digest, &facts, revision)
+                .trusted_receipt(&receipt, &principal, &digest, &facts, revision)
                 .map_err(error)?;
-            return require_record_not_revoked(db, crate::caller_policy::OWNER_RECORD, 1);
+            return require_record_not_revoked(db, record, 1);
         }
         let reference = state
             .references

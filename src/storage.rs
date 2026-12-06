@@ -455,6 +455,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         conn.execute_batch(crate::session_context::SCHEMA)?;
         conn.execute_batch(crate::harness_transcript::AUDIT_SCHEMA)?;
         conn.execute_batch(crate::message_body::SCHEMA)?;
+        conn.execute_batch(crate::executor_forward::SCHEMA)?;
         conn.execute_batch(crate::activity::SCHEMA)?;
         conn.execute_batch(crate::pairing::store::SCHEMA)?;
         let svc_has_expiry: bool = conn.query_row(
@@ -597,6 +598,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     tx.execute_batch(crate::session_context::SCHEMA)?;
     tx.execute_batch(crate::harness_transcript::AUDIT_SCHEMA)?;
     tx.execute_batch(crate::message_body::SCHEMA)?;
+    tx.execute_batch(crate::executor_forward::SCHEMA)?;
     tx.execute_batch(crate::activity::SCHEMA)?;
     tx.execute_batch(crate::pairing::store::SCHEMA)?;
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;

@@ -243,9 +243,13 @@ impl ControlService {
         }
         let result = (|| {
             if self.bridge_configured() || self.owner_trust_enabled() {
-                let call: crate::control::LifecycleCall =
+                let frame: crate::control::LifecycleFrame =
                     serde_json::from_slice(&body).map_err(|_| ErrorCode::MalformedFrame)?;
-                return self.lifecycle_from_stream(&stream, call);
+                let call = crate::control::LifecycleCall {
+                    request: frame.request,
+                    caller_context: frame.caller_context,
+                };
+                return self.lifecycle_from_frame(&stream, call, frame.remote);
             }
             let request: ControlRequest =
                 serde_json::from_slice(&body).map_err(|_| ErrorCode::MalformedFrame)?;

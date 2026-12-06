@@ -1075,8 +1075,53 @@ fn background_tasks(client: Arc<Client>, state: Arc<State>) -> tokio::task::Join
             });
         }
     }
+    if let (Some(issuer), Some(hub)) = (&state.issuer, &state.read_hub) {
+        for remote in issuer
+            .config()
+            .remote_executors
+            .iter()
+            .filter(|r| r.observe)
+        {
+            tasks.spawn(poll_remote_executor(
+                client.clone(),
+                hub.clone(),
+                issuer.clone(),
+                state.store.clone(),
+                remote.clone(),
+            ));
+        }
+    }
     tasks.spawn(maintain(state));
     tasks
+}
+
+/// The same `list` poll as the local executor's, sent to the node's executor route.
+async fn poll_remote_executor(
+    client: Arc<Client>,
+    hub: Arc<crate::mission_control::upstream::ReadHub>,
+    issuer: Arc<crate::mission_control::Issuer>,
+    store: Arc<crate::observe_collector_store::Store>,
+    remote: crate::mission_control::executor_wire::RemoteExecutorConfig,
+) {
+    use crate::mission_control::executor_wire::{remote_reply, ExecutorPoller};
+    let mut poller = ExecutorPoller::new(remote.node.clone(), std::path::PathBuf::new());
+    loop {
+        let now_secs = store.epoch_now();
+        let request_id = poller.next_request_id();
+        let body = remote.call_body(ExecutorPoller::list_request(&request_id));
+        let answer = client
+            .executor_call(&remote.node, &body)
+            .await
+            .map_err(|_| ());
+        let mut view = poller.view(
+            &request_id,
+            remote_reply(answer),
+            now_secs.saturating_mul(1000),
+        );
+        issuer.observe_executor(&mut view);
+        let _ = hub.accept_executor(view, now_secs);
+        tokio::time::sleep(Duration::from_millis(remote.poll_ms)).await;
+    }
 }
 
 pub async fn run(args: Args) -> Result<(), Error> {

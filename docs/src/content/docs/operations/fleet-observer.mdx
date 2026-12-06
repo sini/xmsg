@@ -1082,6 +1082,56 @@ the proxy's documented idle bound. The issuer still applies the earlier
 of the record's idle and absolute expiration. The authority watchdog and
 revocation SLO remain peer fields under `mission_control`.
 
+### Observe remote executor sessions
+
+<Status id="mission-control.remote-executors" />
+
+A collector with no local executor socket can observe the executor on another
+node through that node's federation listener. Three things must all be in place;
+each is off by default.
+
+1. **The node's peer right.** In the node's peers file, the collector's entry
+   lists `executor_observe` beside `observe`. Each executor right
+   (`executor_observe`, `execute`, `approve`, `live_view`, `pane`) requires
+   `observe` in the same entry; a right without it is a load error. Only
+   `executor_observe` is forwarded so far (`list`, `status` and `result`). A
+   `targets` list limits it to the named session IDs and refuses `list`.
+   `xmsg check-peers` and `xmsg doctor` warn, by name, about any `allow` item
+   this version does not know; such an item grants nothing.
+2. **The node's forward socket.** Start the node with
+   `xmsg serve --executor-forward-socket <executor lifecycle socket>`. The
+   executor must run with `owner_trust: true`.
+3. **An executor grant for the remote principal.** The node presents each
+   forwarded call as `remote:<collector peer>/<iss>#<sub>`, never as `owner`. That
+   principal sees only the sessions it dispatched, unless the executor grants it
+   `status` on `{"kind": "node_sessions"}` (see
+   [Executor contracts](/reference/executor-contracts/#remote-principal)).
+
+Then list the node in the collector's `mission_control.remote_executors`:
+
+```json
+"remote_executors": [
+  {
+    "node": "cortex",
+    "observe": true,
+    "poll_ms": 5000,
+    "actor": { "iss": "https://id.example", "sub": "owner-subject" }
+  }
+]
+```
+
+`node` must name a direct `sources[]` entry; the call uses that source's address
+and the collector's `client_cert`/`client_key`. `actor` is the identity the node
+sees for this collector's polls. A node appears in `executor` or in
+`remote_executors`, never both. `commands`, `live_view` and `pane` are refused
+for now, and so are `approval_socket` and `approval_credential_file`: an approval
+credential never leaves its node.
+
+The node records every forwarded call in `executor_forward_audit` in its own
+database before it forwards anything, and prunes read rows after 7 days and
+effect rows after 365 (`--executor-forward-read-retention-secs`,
+`--executor-forward-effect-retention-secs`).
+
 ### Observe local executor sessions
 
 <Status id="mission-control.executor-observe" />

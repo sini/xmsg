@@ -40,10 +40,15 @@ let
             "relayed"
             "relay"
             "observe"
+            "executor_observe"
+            "execute"
+            "approve"
+            "live_view"
+            "pane"
           ]
         );
         default = [ ];
-        description = "Operations the peer may perform here, as the loader reads them (src/fed.rs): on a hub, `forward` relays the peer's sends; on a recipient, `relayed` (or `relay`) accepts what the peer relays (README 7.7); `observe` allows fleet observation reads.";
+        description = "Operations the peer may perform here, as the loader reads them (src/fed.rs): on a hub, `forward` relays the peer's sends; on a recipient, `relayed` (or `relay`) accepts what the peer relays (README 7.7); `observe` allows fleet observation reads. `executor_observe`, `execute`, `approve`, `live_view` and `pane` let a collector reach this node's executor (planned; only `executor_observe` is forwarded so far); each requires `observe`.";
       };
       observeLabels = mkOption {
         type = types.bool;

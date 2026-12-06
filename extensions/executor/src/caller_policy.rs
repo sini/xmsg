@@ -17,6 +17,10 @@ enum ScopeKind {
         child_generation: Option<u64>,
     },
     Owner,
+    /// A call a node daemon forwarded for an authenticated peer; never `owner`.
+    Remote {
+        peer: String,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CallerScope {
@@ -84,9 +88,50 @@ impl TrustedCallerContext {
             },
         })
     }
+    /// A forwarded caller: the owner-qualified connection narrowed to its remote principal.
+    pub(crate) fn remote(principal: &TrustedPrincipal) -> Result<Self, MissingTrustProperty> {
+        let binding = principal.binding();
+        let remote = principal
+            .remote_caller()
+            .ok_or(MissingTrustProperty::ScopedCallerEvidence)?;
+        if principal.id() == crate::auth::OWNER_PRINCIPAL
+            || principal.id() != remote.principal
+            || !remote.valid()
+            || principal.authority_stamp().is_some()
+            || principal.attestor_epoch().is_some()
+            || principal.context_digest().is_some()
+            || binding.peer.uid != xmsg::client::current_uid()
+        {
+            return Err(MissingTrustProperty::ScopedCallerEvidence);
+        }
+        checked_owner_binding(principal.id(), binding)?;
+        Ok(Self {
+            principal: principal.id().to_owned(),
+            peer_uid: binding.peer.uid,
+            binding: binding.clone(),
+            scope: CallerScope {
+                kind: ScopeKind::Remote {
+                    peer: remote.peer.clone(),
+                },
+                matched_pid: binding.peer.pid.unwrap_or(0),
+                matched_start: String::new(),
+                registration_digest: String::new(),
+                attestor_epoch: String::new(),
+                context_digest: String::new(),
+            },
+        })
+    }
     pub(crate) fn principal(&self) -> &str {
         &self.principal
     }
+}
+/// The peer a `remote:<peer>/<iss>#<sub>` principal names.
+fn remote_peer(principal: &str) -> Option<&str> {
+    principal
+        .strip_prefix(crate::control::REMOTE_PRINCIPAL_PREFIX)?
+        .split_once('/')
+        .map(|(peer, _)| peer)
+        .filter(|peer| !peer.is_empty())
 }
 
 fn checked_owner_binding(
@@ -242,6 +287,17 @@ impl CallerRecordReference {
                 child_generation,
             } => ("codex", Some(root_generation), child_generation),
             ScopeKind::Owner => ("owner", None, None),
+            ScopeKind::Remote { ref peer } => {
+                let binding = &self.context.binding;
+                return serde_json::json!({
+                    "record_id":self.record.id,"record_revision":self.record.revision,
+                    "policy_revision":self.record.policy_revision,"expires_at":self.record.expires_at,
+                    "runtime":self.record.runtime,
+                    "context":{"principal":self.context.principal,"peer_uid":self.context.peer_uid,
+                        "binding":{"peer_uid":binding.peer.uid,"peer_pid":binding.peer.pid,"call_nonce":binding.call_nonce,"input_digest":binding.input_digest},
+                        "scope":{"source":"remote","peer":peer}}
+                });
+            }
         };
         let scope = &self.context.scope;
         let binding = &self.context.binding;
@@ -331,9 +387,17 @@ impl CallerEligibility {
     ) -> Result<CallerRecordReference, MissingTrustProperty> {
         self.facts(context, runtime, policy_revision, now)?;
         if self.is_owner_trust() {
-            if context.scope.kind != ScopeKind::Owner
-                || context.peer_uid != xmsg::client::current_uid()
-            {
+            let id = match &context.scope.kind {
+                ScopeKind::Owner => OWNER_RECORD,
+                ScopeKind::Remote { peer }
+                    if context.principal != crate::auth::OWNER_PRINCIPAL
+                        && remote_peer(&context.principal) == Some(peer.as_str()) =>
+                {
+                    REMOTE_RECORD
+                }
+                _ => return Err(MissingTrustProperty::ScopedCallerEvidence),
+            };
+            if context.peer_uid != xmsg::client::current_uid() {
                 return Err(MissingTrustProperty::ScopedCallerEvidence);
             }
             return Ok(CallerRecordReference {
@@ -341,7 +405,7 @@ impl CallerEligibility {
                 context: context.clone(),
                 record: CallerQualification {
                     incarnation: Arc::new(()),
-                    id: OWNER_RECORD.into(),
+                    id: id.into(),
                     revision: 1,
                     principal: context.principal.clone(),
                     scope: context.scope.clone(),
@@ -377,14 +441,15 @@ impl CallerEligibility {
     }
     /// Re-derives an owner-trust admission from its journal receipt alone, so a separate
     /// runtime process reaches the same decision without the admitting process's memory.
-    pub(crate) fn owner_receipt(
+    /// Exactly two shapes pass, the owner's and a remote principal's; it returns the record ID.
+    pub(crate) fn trusted_receipt(
         &self,
         receipt: &serde_json::Value,
         principal: &str,
         input_digest: &str,
         runtime: &CallerRuntimeFacts,
         policy_revision: u64,
-    ) -> Result<(), MissingTrustProperty> {
+    ) -> Result<&'static str, MissingTrustProperty> {
         self.protected()?;
         let uid = xmsg::client::current_uid();
         let context = &receipt["context"];
@@ -393,20 +458,27 @@ impl CallerEligibility {
         if !self.is_owner_trust() {
             return Err(MissingTrustProperty::ProtectedPolicyStore);
         }
-        if principal != crate::auth::OWNER_PRINCIPAL
-            || context["principal"] != crate::auth::OWNER_PRINCIPAL
+        let owner = principal == crate::auth::OWNER_PRINCIPAL
+            && context["principal"] == crate::auth::OWNER_PRINCIPAL
+            && context["scope"]["source"] == "owner"
+            && receipt["record_id"] == OWNER_RECORD;
+        let remote = principal.starts_with(crate::control::REMOTE_PRINCIPAL_PREFIX)
+            && context["principal"] == principal
+            && context["scope"]["source"] == "remote"
+            && context["scope"]["peer"].as_str().is_some()
+            && context["scope"]["peer"].as_str() == remote_peer(principal)
+            && receipt["record_id"] == REMOTE_RECORD;
+        if !(owner || remote)
             || context["peer_uid"] != uid
             || context["binding"]["peer_uid"] != uid
             || context["binding"]["input_digest"] != input_digest
-            || context["scope"]["source"] != "owner"
-            || receipt["record_id"] != OWNER_RECORD
             || receipt["record_revision"] != 1
             || receipt["policy_revision"] != policy_revision
             || receipt["runtime"] != runtime
         {
             return Err(MissingTrustProperty::ExactCallerQualification);
         }
-        Ok(())
+        Ok(if owner { OWNER_RECORD } else { REMOTE_RECORD })
     }
     pub(crate) fn revalidate(
         &self,
@@ -690,6 +762,7 @@ impl CallerEligibility {
     }
 }
 pub(crate) const OWNER_RECORD: &str = "owner";
+pub(crate) const REMOTE_RECORD: &str = "remote";
 fn bounded_text(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
 }

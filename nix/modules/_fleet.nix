@@ -4,15 +4,17 @@ let
   inherit (lib) mkOption types;
   xmsgLib = import ./_lib.nix { inherit lib; };
 
-  allowEnumType = types.enum [
-    "send"
-    "reply"
-    "list"
-    "observe"
-    "forward"
-    "relayed"
-    "relay"
+  # Peer rights that forward to the node's executor; each requires observe (src/fed.rs).
+  executorRights = [
+    "executor_observe"
+    "execute"
+    "approve"
+    "live_view"
+    "pane"
   ];
+
+  # One list is both the option type and the render order, so no accepted op is dropped.
+  allowEnumType = types.enum allowOrder;
 
   allowOrder = [
     "send"
@@ -20,8 +22,10 @@ let
     "list"
     "forward"
     "relayed"
+    "relay"
     "observe"
-  ];
+  ]
+  ++ executorRights;
 
   retiredPrefixes = [
     "svc:"
@@ -561,7 +565,7 @@ let
                     else
                       userOf g;
                   collectorOwner = if eIsCollector then ownerOf fleet e else userOf e;
-                  extraOps = lib.filter (op: op != "observe") gr.allow;
+                  extraOps = lib.filter (op: op != "observe" && !(builtins.elem op executorRights)) gr.allow;
                   badRights =
                     if gr.allow == [ ] then
                       "none"
@@ -718,6 +722,9 @@ let
         ++ lib.optional (
           p.observeTranscript && !(builtins.elem "observe" p.allow)
         ) "F8: ${label} observeTranscript requires observe in allow"
+        ++ lib.optional (
+          lib.any (op: builtins.elem op executorRights) p.allow && !(builtins.elem "observe" p.allow)
+        ) "F8: ${label} executor rights require observe in allow"
         ++ lib.optional (
           badStrings != [ ]
         ) "F8: ${label} targets/principals contains empty or retired string";

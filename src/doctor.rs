@@ -712,6 +712,14 @@ fn peers(report: &mut Report, path: &Path, cert: Option<&Path>) -> Vec<String> {
         let bytes = bounded_file(path, false)?;
         let text = std::str::from_utf8(&bytes)?;
         let peers = xmsg::fed::PeersMap::load_from_json_for(text, own.as_ref())?;
+        let unknown = peers.unknown_allow_items();
+        if !unknown.is_empty() {
+            let items: Vec<_> = unknown
+                .iter()
+                .map(|(peer, item)| format!("{peer}: {item}"))
+                .collect();
+            report.add("peers.allow", Status::Warn, format!("Peers file names allow items this version does not know, which grant nothing: {}.", items.join(", ")), Some("Fix the spelling, or upgrade xmsg if the item is newer than this binary."));
+        }
         let mut names: Vec<_> = peers.iter().map(|(_, peer)| peer.name.clone()).collect();
         names.sort();
         names.dedup();

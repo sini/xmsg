@@ -23,6 +23,14 @@ export interface SiblingAllowlistEntry {
 }
 
 export const FEATURES: Record<string, FeatureEntry> = {
+	'mission-control.remote-executors': {
+		id: 'mission-control.remote-executors',
+		title: 'Remote executor observation over federation',
+		owner: 'sini',
+		evidence: [{ path: 'src/executor_forward.rs', anchor: 'pub fn install' }],
+		note: 'Off by default: needs a peer right, a node forward socket and an executor grant.',
+		plannedSince: '2026-12-06',
+	},
 	'harness.codex-transcript-reader': {
 		id: 'harness.codex-transcript-reader',
 		title: 'Codex transcript drilldown',

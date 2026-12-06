@@ -720,6 +720,30 @@ their WebSocket when the `message_body` capability is offered. The answer has
 type `message_body` and carries `body`, or an error with the code `forbidden`,
 `rate_limited`, `not_found_or_denied`, `unavailable` or `internal`.
 
+## Remote executor call
+
+<Status id="mission-control.remote-executors" />
+
+`POST /fed/v2/executor/call` on a node's federation listener forwards an
+authenticated collector's lifecycle call to that node's executor. It is off unless
+the node runs with `--executor-forward-socket`. The body (at most 1 MiB) is
+strict: `{"actor": {"iss", "sub", "class", "grant"}, "call": {"request": …}}`.
+A `caller_context`, `remote` or principal field anywhere in it is refused.
+
+The node admits the peer over mTLS, checks its `observe` and `executor_observe`
+rights and `targets`, writes an intent row to `executor_forward_audit`, rechecks
+the peers file immediately before the first byte, and forwards the request as
+`remote:<peer>/<iss>#<sub>`. Every answer is HTTP 200 with a JSON body:
+
+| Answer | Meaning |
+| --- | --- |
+| `{"forwarded": false, "code": "not_found_or_denied"}` | Refused before anything reached the executor; the reason is in the node audit only. |
+| `{"forwarded": false, "code": "executor_unreachable"}` | The node could not connect to its executor. |
+| `{"forwarded": true, "reply": …}` | The executor's reply line, unchanged (at most 256 KiB). |
+| `{"forwarded": true, "outcome": "effect_unknown"}` | The executor got the request but its reply was lost, broken or late. |
+
+Only `list`, `status` and `result` are forwarded for now.
+
 ## Planned harness transcript transport
 
 An authenticated collector can post a bounded JSON request to

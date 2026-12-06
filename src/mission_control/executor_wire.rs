@@ -35,6 +35,94 @@ pub struct ExecutorConfig {
     pub approval_credential_file: Option<PathBuf>,
 }
 
+/// An executor on another node, reached over the federation channel
+/// (`POST /fed/v2/executor/call` on that node). This version observes only.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteExecutorConfig {
+    pub node: String,
+    #[serde(default)]
+    pub observe: bool,
+    #[serde(default)]
+    pub commands: Vec<String>,
+    #[serde(default)]
+    pub live_view: bool,
+    #[serde(default)]
+    pub pane: bool,
+    #[serde(default = "default_executor_poll_ms")]
+    pub poll_ms: u64,
+    /// The Mission Control identity the node sees for this collector's polls: the node's
+    /// executor grants name `remote:<collector peer>/<iss>#<sub>`.
+    pub actor: RemoteActorConfig,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteActorConfig {
+    pub iss: String,
+    pub sub: String,
+}
+
+impl RemoteExecutorConfig {
+    pub fn validate(&self, direct_source: bool) -> Result<(), String> {
+        let node = &self.node;
+        if node.trim().is_empty() {
+            return Err("mission_control.remote_executors[].node must be non-empty".into());
+        }
+        if !direct_source {
+            return Err(format!(
+                "mission_control.remote_executors node '{node}' must name a direct source"
+            ));
+        }
+        if self.poll_ms == 0 {
+            return Err(format!(
+                "mission_control.remote_executors node '{node}': poll_ms must be > 0"
+            ));
+        }
+        if !self.commands.is_empty() || self.live_view || self.pane {
+            return Err(format!(
+                "mission_control.remote_executors node '{node}': commands, live_view and pane are not supported yet"
+            ));
+        }
+        let bounded = |v: &str| !v.is_empty() && v.len() <= 512 && !v.chars().any(char::is_control);
+        if !bounded(&self.actor.iss) || !bounded(&self.actor.sub) || self.actor.iss.contains('#') {
+            return Err(format!(
+                "mission_control.remote_executors node '{node}': actor.iss and actor.sub must be bounded text, iss without '#'"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The route body for one call, as this collector's configured actor.
+    pub(crate) fn call_body(&self, request: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "actor": {"iss": self.actor.iss, "sub": self.actor.sub,
+                "class": "collector", "grant": "executor_observe"},
+            "call": {"request": request},
+        })
+    }
+}
+
+/// Maps the node's route answer onto the local transport's outcomes, so one view logic serves
+/// both: `forwarded:false` before the write, the executor's reply or `effect_unknown` after it.
+pub(crate) fn remote_reply(
+    answer: Result<Vec<u8>, ()>,
+) -> Result<WireReply<ControlReply>, ExchangeError> {
+    let bytes = answer.map_err(|()| ExchangeError::Unreachable)?;
+    let answer: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| ExchangeError::Ambiguous)?;
+    match (answer["forwarded"].as_bool(), answer["code"].as_str()) {
+        (Some(false), Some("not_found_or_denied")) => Ok(WireReply::Error {
+            code: "not_found_or_denied".into(),
+        }),
+        (Some(false), Some("executor_unreachable")) => Err(ExchangeError::Unreachable),
+        (Some(true), None) if answer.get("reply").is_some() => {
+            serde_json::from_value(answer["reply"].clone()).map_err(|_| ExchangeError::Ambiguous)
+        }
+        _ => Err(ExchangeError::Ambiguous),
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ApprovalChannelConfig {
     pub node: String,
@@ -662,9 +750,28 @@ impl ExecutorPoller {
     }
 
     pub(crate) fn poll_once(&mut self, now_ms: i64) -> ExecutorView {
+        let req_id = self.next_request_id();
+        let reply = self.exchange_list(&req_id);
+        self.view(&req_id, reply, now_ms)
+    }
+
+    pub(crate) fn next_request_id(&mut self) -> String {
         self.seq = self.seq.saturating_add(1);
-        let req_id = format!("mc-poll-{}", self.seq);
-        match self.exchange_list(&req_id) {
+        format!("mc-poll-{}", self.seq)
+    }
+
+    /// The `list` request a poll sends, for a transport other than this poller's socket.
+    pub(crate) fn list_request(request_id: &str) -> serde_json::Value {
+        serde_json::to_value(list_call(request_id).request).unwrap_or_default()
+    }
+
+    pub(crate) fn view(
+        &mut self,
+        req_id: &str,
+        reply: Result<WireReply<ControlReply>, ExchangeError>,
+        now_ms: i64,
+    ) -> ExecutorView {
+        match reply {
             Ok(WireReply::Ok { result }) => {
                 if result.request_id != req_id
                     || result.receipt.request_id != req_id
@@ -803,19 +910,22 @@ impl ExecutorPoller {
     }
 
     fn exchange_list(&self, request_id: &str) -> Result<WireReply<ControlReply>, ExchangeError> {
-        let call = LifecycleListCall {
-            request: ListRequest {
-                version: 1,
-                request_id,
-                target: None,
-                verb: "list",
-                args: ListArgs {
-                    max_sessions: MAX_EXECUTOR_SESSIONS as u16,
-                },
-                deadline: None,
+        exchange(&self.socket, &encode(&list_call(request_id))?)
+    }
+}
+
+fn list_call(request_id: &str) -> LifecycleListCall<'_> {
+    LifecycleListCall {
+        request: ListRequest {
+            version: 1,
+            request_id,
+            target: None,
+            verb: "list",
+            args: ListArgs {
+                max_sessions: MAX_EXECUTOR_SESSIONS as u16,
             },
-        };
-        exchange(&self.socket, &encode(&call)?)
+            deadline: None,
+        },
     }
 }
 
@@ -1092,11 +1202,13 @@ pub(super) enum ExecutorOutcome {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) enum ExchangeError {
+pub(crate) enum ExchangeError {
     Unreachable,
     Unattested,
     MalformedRequest,
     Ambiguous,
+    /// The pre-write recheck refused: connected, but no byte was written.
+    Withdrawn,
 }
 
 #[derive(Serialize)]
@@ -1255,7 +1367,9 @@ fn classify(
     dispatch: bool,
 ) -> ExecutorOutcome {
     match reply {
-        Err(ExchangeError::Unreachable) => refused("executor_unreachable", None),
+        Err(ExchangeError::Unreachable | ExchangeError::Withdrawn) => {
+            refused("executor_unreachable", None)
+        }
         Err(ExchangeError::Unattested) => refused("unattested", None),
         Err(ExchangeError::MalformedRequest) => {
             refused("executor_refused", Some("malformed_frame".into()))
@@ -1345,6 +1459,21 @@ fn exchange_with_limit_hook<T: serde::de::DeserializeOwned>(
     timeout: Duration,
     before_read: impl FnOnce(),
 ) -> Result<WireReply<T>, ExchangeError> {
+    let line = exchange_line(socket, payload, max_reply, timeout, || true, before_read)?;
+    serde_json::from_slice(&line).map_err(|_| ExchangeError::Ambiguous)
+}
+
+/// One newline-framed exchange on a private same-UID socket, returning the reply line's bytes.
+/// `before_write` runs after connect and immediately before the first byte; `false` withdraws
+/// with nothing written. Every error after the first byte is `Ambiguous`.
+pub(crate) fn exchange_line(
+    socket: &Path,
+    payload: &[u8],
+    max_reply: usize,
+    timeout: Duration,
+    before_write: impl FnOnce() -> bool,
+    before_read: impl FnOnce(),
+) -> Result<Vec<u8>, ExchangeError> {
     use crate::client::caller_attribution as wire;
     let uid = crate::agent::current_uid();
     let endpoint = match wire::private_socket(socket, uid) {
@@ -1363,6 +1492,9 @@ fn exchange_with_limit_hook<T: serde::de::DeserializeOwned>(
     stream
         .set_nonblocking(true)
         .map_err(|_| ExchangeError::Unreachable)?;
+    if !before_write() {
+        return Err(ExchangeError::Withdrawn);
+    }
 
     let mut written = 0;
     while written < payload.len() {
@@ -1411,7 +1543,7 @@ fn exchange_with_limit_hook<T: serde::de::DeserializeOwned>(
                 return Err(ExchangeError::Ambiguous);
             }
             line.extend_from_slice(&bytes[..end]);
-            return serde_json::from_slice(&line).map_err(|_| ExchangeError::Ambiguous);
+            return Ok(line);
         }
         if line.len() + count > max_reply {
             return Err(ExchangeError::Ambiguous);

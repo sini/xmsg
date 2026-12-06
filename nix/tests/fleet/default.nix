@@ -354,6 +354,47 @@ let
         !(builtins.elem "alice.hub" r.direct);
     }
     {
+      name = "executor rights on a collector observe grant render, in enum order";
+      ok =
+        let
+          f = baseFleet // {
+            grants = baseFleet.grants // {
+              "alice.hub" = baseFleet.grants."alice.hub" // {
+                "alice.collector".allow = [
+                  "pane"
+                  "observe"
+                  "executor_observe"
+                  "live_view"
+                  "execute"
+                  "approve"
+                ];
+              };
+            };
+          };
+          p = fleet.peersRenderedFor {
+            fleet = f;
+            self = "alice.hub";
+          };
+          json = builtins.fromJSON (
+            fleet.peersJsonFor {
+              fleet = f;
+              self = "alice.hub";
+            }
+          );
+          expected = [
+            "observe"
+            "executor_observe"
+            "execute"
+            "approve"
+            "live_view"
+            "pane"
+          ];
+        in
+        fleet.check f == [ ]
+        && p."alice.collector".allow == expected
+        && json."alice.collector".allow == expected;
+    }
+    {
       name = "F5 positive control: observeLabels = true on collector observe grant passes";
       ok =
         fleet.check (
@@ -1234,6 +1275,19 @@ let
                 allow = [ "send" ];
                 observeTranscript = true;
               };
+            };
+          };
+        }
+      )
+    )
+    (expectFault "F8 executor right without observe"
+      "F8: grant 'alice.hub' -> 'alice.collector' executor rights require observe in allow"
+      (
+        baseFleet
+        // {
+          grants = baseFleet.grants // {
+            "alice.hub" = baseFleet.grants."alice.hub" // {
+              "alice.collector".allow = [ "executor_observe" ];
             };
           };
         }

@@ -219,6 +219,19 @@ impl Config {
                 }
             }
         }
+        if let Some(issuer) = &config.mission_control {
+            let sources = &config.sources;
+            issuer
+                .validate_remote_executors(|node| {
+                    sources
+                        .iter()
+                        .any(|s| s.node == node && s.relay.is_none() && !s.outbound_only)
+                })
+                .map_err(|message| {
+                    tracing::error!("{message}");
+                    Error::Configuration
+                })?;
+        }
         Ok(config)
     }
 }
@@ -488,6 +501,31 @@ impl Client {
         crate::transcript::decode_wire_page(&bytes).map_err(|_| Error::Malformed)
     }
 
+    /// One remote executor call, `POST /fed/v2/executor/call` on a direct source. The answer
+    /// body is returned whole; `Err` means no answer arrived.
+    pub(crate) async fn executor_call(
+        &self,
+        node: &str,
+        body: &serde_json::Value,
+    ) -> Result<Vec<u8>, Error> {
+        let index = self
+            .sources
+            .iter()
+            .position(|source| source.node == node && source.relay.is_none())
+            .ok_or(Error::Configuration)?;
+        let body = serde_json::to_vec(body).map_err(|_| Error::Configuration)?;
+        // The executor's reply bound plus the route's wrapper.
+        let limit = crate::executor_forward::MAX_REPLY_BYTES + 1024;
+        self.request_bounded(
+            index,
+            "/fed/v2/executor/call".into(),
+            false,
+            Some(body),
+            limit,
+        )
+        .await
+    }
+
     pub(crate) fn harness_route(&self, node: &str) -> Option<String> {
         let source = self
             .sources
@@ -510,6 +548,23 @@ impl Client {
         path: String,
         enforce_poll_gate: bool,
         body: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, Error> {
+        let limit = if body.is_some() {
+            crate::transcript::WIRE_PAGE_BYTES
+        } else {
+            256 * 1024
+        };
+        self.request_bounded(index, path, enforce_poll_gate, body, limit)
+            .await
+    }
+
+    async fn request_bounded(
+        &self,
+        index: usize,
+        path: String,
+        enforce_poll_gate: bool,
+        body: Option<Vec<u8>>,
+        response_limit: usize,
     ) -> Result<Vec<u8>, Error> {
         let source = self.sources.get(index).ok_or(Error::Configuration)?;
         if !source.supported {
@@ -580,11 +635,6 @@ impl Client {
             let _driver = Driver(tokio::spawn(async move {
                 let _ = connection.await;
             }));
-            let response_limit = if body.is_some() {
-                crate::transcript::WIRE_PAGE_BYTES
-            } else {
-                256 * 1024
-            };
             let request = if body.is_some() {
                 hyper::Request::post(path).header("content-type", "application/json")
             } else {

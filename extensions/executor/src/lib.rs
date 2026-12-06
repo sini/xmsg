@@ -23,6 +23,8 @@ mod owner_trust_tests;
 #[cfg(test)]
 mod proof_processes;
 pub mod protocol;
+#[cfg(test)]
+mod remote_principal_tests;
 #[allow(dead_code)]
 mod resume;
 pub mod runtime_config;

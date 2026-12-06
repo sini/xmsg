@@ -128,7 +128,11 @@ impl HostAttestor for ScopedDaemonAttestor {
         {
             return Err(ErrorCode::AttestationBinding);
         }
-        if principal.is_empty() || principal.len() > 1024 || principal.chars().any(char::is_control)
+        // `remote:` names only a forwarded call's principal; a local caller never takes one.
+        if principal.is_empty()
+            || principal.len() > 1024
+            || principal.chars().any(char::is_control)
+            || principal.starts_with(crate::control::REMOTE_PRINCIPAL_PREFIX)
         {
             return Err(ErrorCode::AttestationBinding);
         }
@@ -138,6 +142,7 @@ impl HostAttestor for ScopedDaemonAttestor {
             authority_stamp: Some(authority_stamp),
             attestor_epoch: Some(runtime_epoch),
             context_digest: Some(returned_context),
+            remote: None,
         })
     }
 }

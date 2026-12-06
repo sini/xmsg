@@ -1086,6 +1086,39 @@ slots, making attribution unavailable; ordinary messaging remains independent.
 Expiry is checked again after the executor acquires its admission lock and at
 the effect boundary.
 
+## Remote principal
+
+<Status id="mission-control.remote-executors" />
+
+A node daemon forwarding a collector's call adds a `remote` object to the
+lifecycle frame:
+
+```json
+{
+  "request": { "version": 1, "request_id": "mc-poll-1", "target": null, "verb": "list",
+               "args": { "max_sessions": 64 }, "deadline": null },
+  "remote": { "principal": "remote:collector/https://id.example#owner-subject",
+              "peer": "collector", "requested_at": 1733500000000 }
+}
+```
+
+The executor accepts `remote` only on a connection that qualifies as `owner`
+under `owner_trust`, and never together with `caller_context`. The call then
+runs as the remote principal: admissions, delegations, the journal and the
+caller receipt (`record_id: "remote"`, `scope: {"source": "remote", "peer"}`)
+name it, and the effect-time recheck accepts exactly the owner receipt or this
+remote shape. A receipt rewritten to `owner` fails both. Revoking the caller
+record `remote` ends every remote admission. `requested_at` is in Unix
+milliseconds; the freshness check on it is planned. Remote `approve` and
+`events` are refused (`not_supported`) for now.
+
+A remote principal finds only the grants written for it. Without one it sees
+only the sessions it dispatched. The opt-in grant target
+`{"kind": "node_sessions"}` matches every execution and turn on this executor,
+whoever dispatched it; for now it loads only with `status` or `result`, so a
+`node_sessions` grant with any other verb, `dispatch` included, is a
+configuration error. It never makes the caller `owner`.
+
 ## Mission Control boundary
 
 <Status id="mission-control.executor-commands" />

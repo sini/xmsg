@@ -137,6 +137,19 @@ impl OwnerConfig {
         {
             return Err(format!("control.approval: {reason}"));
         }
+        for (index, grant) in self.grants.iter().enumerate() {
+            if matches!(grant.target, crate::auth::GrantTarget::NodeSessions {})
+                && !matches!(
+                    grant.verb,
+                    crate::protocol::Verb::Status | crate::protocol::Verb::Result
+                )
+            {
+                let verb = serde_json::to_string(&grant.verb).unwrap_or_default();
+                return Err(format!(
+                    "control.grants[{index}].target: node_sessions does not take verb {verb}; it is valid only with status or result"
+                ));
+            }
+        }
         let mut ids = std::collections::HashSet::new();
         for (index, p) in self.profiles.iter().enumerate() {
             if p.id.is_empty() || !ids.insert(&p.id) {
@@ -315,6 +328,52 @@ pub struct LifecycleCall {
     #[serde(default)]
     pub caller_context: Option<xmsg::client::caller_attribution::CallerContext>,
 }
+/// The prefix of every principal a node daemon names for a forwarded call.
+pub const REMOTE_PRINCIPAL_PREFIX: &str = "remote:";
+/// The remote principal a node daemon presents for a call it forwards from an authenticated
+/// peer: `principal` is `remote:<peer>/<iss>#<sub>`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteCaller {
+    pub principal: String,
+    pub peer: String,
+    /// Unix milliseconds at the collector; the freshness check is not in this version.
+    pub requested_at: i64,
+}
+impl RemoteCaller {
+    pub(crate) fn valid(&self) -> bool {
+        let peer_ok = !self.peer.is_empty()
+            && self.peer.len() <= 253
+            && !self
+                .peer
+                .chars()
+                .any(|c| c == '/' || c == '#' || c.is_whitespace() || c.is_control());
+        let rest = self
+            .principal
+            .strip_prefix(REMOTE_PRINCIPAL_PREFIX)
+            .and_then(|rest| rest.split_once('/'));
+        peer_ok
+            && self.principal.len() <= 1024
+            && !self.principal.chars().any(char::is_control)
+            && self.requested_at > 0
+            && rest.is_some_and(|(peer, subject)| {
+                peer == self.peer
+                    && subject
+                        .split_once('#')
+                        .is_some_and(|(iss, sub)| !iss.is_empty() && !sub.is_empty())
+            })
+    }
+}
+/// The lifecycle socket's frame: a call plus, from a node daemon only, the remote principal.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LifecycleFrame {
+    pub(crate) request: ControlRequest,
+    #[serde(default)]
+    pub(crate) caller_context: Option<xmsg::client::caller_attribution::CallerContext>,
+    #[serde(default)]
+    pub(crate) remote: Option<RemoteCaller>,
+}
 pub(crate) trait WallClock: Send + Sync {
     fn now(&self) -> i64;
 }
@@ -478,14 +537,40 @@ impl ControlService {
             }
         }
     }
+    #[cfg(test)]
     pub(crate) fn lifecycle_from_stream(
         &self,
         stream: &std::os::unix::net::UnixStream,
         call: LifecycleCall,
     ) -> Result<ControlReply, ErrorCode> {
+        self.lifecycle_from_frame(stream, call, None)
+    }
+    /// A call with `remote` is accepted only on a connection that qualifies as `owner` under
+    /// owner trust, and then runs as the remote principal, never as `owner`.
+    pub(crate) fn lifecycle_from_frame(
+        &self,
+        stream: &std::os::unix::net::UnixStream,
+        call: LifecycleCall,
+        remote: Option<RemoteCaller>,
+    ) -> Result<ControlReply, ErrorCode> {
         call.request
             .validate()
             .map_err(|_| ErrorCode::MalformedFrame)?;
+        if let Some(remote) = &remote {
+            if call.caller_context.is_some() || !remote.valid() {
+                return Err(ErrorCode::MalformedFrame);
+            }
+            if !self.owner_trust {
+                return Err(ErrorCode::AttestationUnavailable);
+            }
+            // Remote decide and live view are later steps; each needs its own grant check first.
+            if matches!(
+                call.request.action,
+                crate::protocol::Action::Approve(_) | crate::protocol::Action::Events(_)
+            ) {
+                return Err(ErrorCode::NotSupported);
+            }
+        }
         let bridge = self.bridge.clone();
         if bridge.is_none() && !self.owner_trust {
             return Err(ErrorCode::AttestationUnavailable);
@@ -516,6 +601,10 @@ impl ControlService {
                 auth::principal(&attestor, &binding, self.uid)?
             }
             _ => auth::principal(self.attestor.as_ref(), &binding, self.uid)?,
+        };
+        let principal = match remote {
+            Some(remote) => auth::TrustedPrincipal::remote(principal, remote)?,
+            None => principal,
         };
         #[cfg(test)]
         if let Some(barrier) = self

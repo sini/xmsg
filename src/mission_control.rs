@@ -195,6 +195,9 @@ pub struct Config {
     pub(crate) confirm_ttl_secs: u64,
     #[serde(default)]
     pub executor: Option<executor_wire::ExecutorConfig>,
+    /// Executors on other nodes, reached through each node's federation listener.
+    #[serde(default)]
+    pub remote_executors: Vec<executor_wire::RemoteExecutorConfig>,
     #[serde(default)]
     pub(crate) live_view: Option<live_view::LiveViewConfig>,
 }
@@ -483,6 +486,26 @@ impl Config {
             if let Err(message) = executor.validate(None) {
                 tracing::error!("{message}");
                 return Err(Error::Configuration(message));
+            }
+        }
+        Ok(())
+    }
+
+    /// Each remote executor names a direct source, once, and never the local executor's node.
+    pub fn validate_remote_executors(&self, direct: impl Fn(&str) -> bool) -> Result<(), String> {
+        let mut seen = std::collections::BTreeSet::new();
+        for remote in &self.remote_executors {
+            remote.validate(direct(&remote.node))?;
+            if !seen.insert(remote.node.as_str())
+                || self
+                    .executor
+                    .as_ref()
+                    .is_some_and(|local| local.node == remote.node)
+            {
+                return Err(format!(
+                    "mission_control.remote_executors node '{}' is configured twice",
+                    remote.node
+                ));
             }
         }
         Ok(())

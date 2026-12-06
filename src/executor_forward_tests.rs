@@ -1,0 +1,668 @@
+//! `POST /fed/v2/executor/call` with synthetic peers and a fake executor socket: admission and
+//! the right before any byte, the recheck immediately before the write, the remote principal
+//! on the executor leg, and the node audit.
+use crate::fed::{AuthenticatedPeer, FedState, PeersMap, RateLimiter};
+use axum::body::{to_bytes, Body};
+use axum::http::Request;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tower::ServiceExt;
+
+const ROUTE_VECTOR: &str =
+    include_str!("../tests/vectors/executor-lifecycle/v1/remote_list_call.json");
+const ENVELOPE_VECTOR: &str =
+    include_str!("../tests/vectors/executor-lifecycle/v1/remote_list_envelope.json");
+const PRINCIPAL: &str = "remote:collector/https://issuer.fixture#subject-1";
+
+fn peers(entry: Value) -> Arc<PeersMap> {
+    let mut entry = entry;
+    entry["address"] = json!("127.0.0.1:1");
+    entry["pin"] = json!(format!("sha256:{}", "a".repeat(64)));
+    Arc::new(PeersMap::load_from_json(&json!({ "collector": entry }).to_string()).unwrap())
+}
+
+fn state(peers: Arc<PeersMap>) -> Arc<FedState> {
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    crate::storage::init_db(&connection).unwrap();
+    Arc::new(FedState {
+        discovery: Default::default(),
+        node_name: "forward.node".into(),
+        peers: peers.into(),
+        cert_der: Vec::new(),
+        cert_chain_der: Vec::new(),
+        key_der: Vec::new(),
+        rate_limiter: Arc::new(RateLimiter::new(600, 200)),
+        db: Arc::new(Mutex::new(connection)),
+        sessions_dirs: Vec::new(),
+        agy_config: crate::agy::AgyConfig {
+            presence_dir: "/synthetic-unused/presence".into(),
+            proc_locks_path: "/synthetic-unused/locks".into(),
+            proc_root: "/synthetic-unused/proc".into(),
+            agy_bin: "unused".into(),
+            trusted_agy_exes: Vec::new(),
+            brain_dir: "/synthetic-unused/brain".into(),
+            ..Default::default()
+        },
+        agy_store: crate::agy::new_agy_store(),
+        pi_store: crate::pi::new_pi_store(),
+        pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+        svc_store: crate::svc::new_svc_store(),
+        svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+        notify_tx: tokio::sync::broadcast::channel(16).0,
+        max_body: 65536,
+        max_attachment_bytes: 8 * 1024 * 1024,
+        is_leaf: false,
+        leaf_principal: None,
+        outbound_replies_pushed: Arc::new(AtomicU64::new(0)),
+        dynamic_tls: Default::default(),
+        reply_ttl: Duration::from_secs(7 * 86400),
+        list_queries: Default::default(),
+    })
+}
+
+/// A fake executor on a private socket: it counts connections, records each line, runs
+/// `on_line`, then answers with `reply`.
+struct FakeExecutor {
+    _dir: tempfile::TempDir,
+    socket: std::path::PathBuf,
+    connections: Arc<AtomicUsize>,
+    lines: Arc<Mutex<Vec<Value>>>,
+}
+
+impl FakeExecutor {
+    fn start(reply: Value, on_line: Box<dyn Fn() + Send>) -> Self {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = root.join("lifecycle.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let (count, seen) = (connections.clone(), lines.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut line = String::new();
+                if BufReader::new(&stream).read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                seen.lock()
+                    .unwrap()
+                    .push(serde_json::from_str(&line).unwrap_or(Value::Null));
+                on_line();
+                let mut body = serde_json::to_vec(&reply).unwrap();
+                body.push(b'\n');
+                let _ = stream.write_all(&body);
+            }
+        });
+        Self {
+            _dir: dir,
+            socket,
+            connections,
+            lines,
+        }
+    }
+}
+
+struct Node {
+    fed: Arc<FedState>,
+    router: axum::Router,
+    executor: FakeExecutor,
+}
+
+impl Node {
+    fn new(entry: Value) -> Self {
+        Self::with_executor(entry, |_| Box::new(|| {}))
+    }
+
+    fn with_executor(
+        entry: Value,
+        on_line: impl FnOnce(Arc<FedState>) -> Box<dyn Fn() + Send>,
+    ) -> Self {
+        let fed = state(peers(entry));
+        let executor = FakeExecutor::start(
+            json!({"status":"ok","result":{"fixture":"executor reply"}}),
+            on_line(fed.clone()),
+        );
+        crate::executor_forward::install(
+            &fed.db,
+            crate::executor_forward::Config {
+                socket: executor.socket.clone(),
+                read_retention_secs: crate::executor_forward::DEFAULT_READ_RETENTION_SECS,
+                effect_retention_secs: crate::executor_forward::DEFAULT_EFFECT_RETENTION_SECS,
+            },
+        );
+        Self {
+            router: crate::observe_fed::router(fed.clone()),
+            fed,
+            executor,
+        }
+    }
+
+    fn audit(&self) -> Vec<(String, Option<String>, Option<String>, String)> {
+        let db = self.fed.db.lock().unwrap();
+        let mut query = db
+            .prepare("SELECT phase,outcome,reason,actor FROM executor_forward_audit ORDER BY seq")
+            .unwrap();
+        query
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn connections(&self) -> usize {
+        self.executor.connections.load(Ordering::SeqCst)
+    }
+}
+
+/// One POST as the synthetic `collector` peer, admitted against the peers current now.
+async fn post(fed: &Arc<FedState>, router: &axum::Router, body: &Value) -> Value {
+    let peers = fed.current_peers();
+    let config = peers.get_peer_config("collector").unwrap();
+    let peer = Arc::new(AuthenticatedPeer {
+        leaf_authority: crate::fed::LeafAuthority {
+            pin: config.pin.clone().unwrap(),
+            uris: vec![],
+            not_after: i64::MAX,
+            mode: crate::fed::AdmissionMode::Pin,
+        },
+        name: config.name.clone(),
+        pin: config.pin.clone().unwrap(),
+        uri: None,
+        certificate_has_uri: false,
+        user: "fixture".into(),
+        remote_ip: "127.0.0.1".parse().unwrap(),
+    });
+    let request = Request::post("/fed/v2/executor/call")
+        .header("content-type", "application/json")
+        .extension(peer)
+        .extension(crate::observe_fed::TlsAdmission { peers, config })
+        .body(Body::from(serde_json::to_vec(body).unwrap()))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let bytes = to_bytes(response.into_body(), 512 * 1024).await.unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn observer() -> Value {
+    json!({"allow":["observe","executor_observe"]})
+}
+fn actor() -> Value {
+    json!({"iss":"https://issuer.fixture","sub":"subject-1","class":"owner","grant":"fixture-grant"})
+}
+fn call(request: Value) -> Value {
+    json!({"actor": actor(), "call": {"request": request}})
+}
+fn list() -> Value {
+    json!({"version":1,"request_id":"mc-poll-1","target":null,"verb":"list","args":{"max_sessions":64},"deadline":null})
+}
+fn status(session: &str) -> Value {
+    json!({"version":1,"request_id":"status-1","target":{"kind":"execution","session_id":session,"generation":1},
+        "verb":"status","args":{"max_events":8,"max_text_bytes":1024},"deadline":null})
+}
+fn refused() -> Value {
+    json!({"forwarded":false,"code":"not_found_or_denied"})
+}
+
+// The route body and the executor leg, pinned by shared vectors; the executor reads the same
+// envelope vector and runs it as the remote principal.
+#[tokio::test]
+async fn forwarded_list_reaches_the_executor_as_the_remote_principal() {
+    let node = Node::new(observer());
+    let body: Value = serde_json::from_str(ROUTE_VECTOR).unwrap();
+    let answer = post(&node.fed, &node.router, &body).await;
+    assert_eq!(
+        answer,
+        json!({"forwarded":true,"reply":{"status":"ok","result":{"fixture":"executor reply"}}})
+    );
+    let lines = node.executor.lines.lock().unwrap().clone();
+    assert_eq!(lines.len(), 1);
+    let mut leg = lines[0].clone();
+    assert!(leg["remote"]["requested_at"].as_i64().unwrap() > 1_600_000_000_000);
+    leg["remote"]["requested_at"] = json!(1);
+    let mut expected: Value = serde_json::from_str(ENVELOPE_VECTOR).unwrap();
+    expected["remote"]["requested_at"] = json!(1);
+    assert_eq!(leg, expected);
+    assert_eq!(leg["remote"]["principal"], PRINCIPAL);
+    assert_eq!(
+        node.audit(),
+        vec![
+            ("intent".into(), None, None, PRINCIPAL.into()),
+            (
+                "outcome".into(),
+                Some("forwarded".into()),
+                None,
+                PRINCIPAL.into()
+            ),
+        ]
+    );
+}
+
+// FS-2: no right, or a target outside `targets`, is refused before any byte; the executor
+// socket accepts no connection.
+#[tokio::test]
+async fn without_the_right_or_outside_targets_nothing_reaches_the_executor() {
+    for (entry, request, reason) in [
+        (json!({"allow":["observe"]}), list(), "no_right"),
+        (
+            json!({"allow":["executor_observe","observe"], "targets":["session-9"]}),
+            status("session-1"),
+            "outside_targets",
+        ),
+        (
+            json!({"allow":["executor_observe","observe"], "targets":["session-1"]}),
+            list(),
+            "outside_targets",
+        ),
+    ] {
+        let node = Node::new(entry.clone());
+        assert_eq!(
+            post(&node.fed, &node.router, &call(request)).await,
+            refused(),
+            "{entry}"
+        );
+        assert_eq!(node.connections(), 0, "{entry}");
+        let audit = node.audit();
+        assert_eq!(audit.len(), 2, "{entry}");
+        assert_eq!(audit[1].2.as_deref(), Some(reason), "{entry}");
+    }
+    // Control: in scope, the same status is forwarded.
+    let node = Node::new(json!({"allow":["executor_observe","observe"], "targets":["session-1"]}));
+    assert_eq!(
+        post(&node.fed, &node.router, &call(status("session-1"))).await["forwarded"],
+        true
+    );
+    assert_eq!(node.connections(), 1);
+}
+
+// Effect verbs are not forwarded in this version; the refusal is audited.
+#[tokio::test]
+async fn effect_verbs_are_refused_and_audited() {
+    let node = Node::new(json!({"allow":["observe","executor_observe","execute","approve"]}));
+    let dispatch = json!({"version":1,"request_id":"d-1","target":{"kind":"team","team_id":"team"},
+        "verb":"dispatch","args":{"brief":"b","requested":{}},"deadline":null});
+    assert_eq!(
+        post(&node.fed, &node.router, &call(dispatch)).await,
+        refused()
+    );
+    assert_eq!(node.connections(), 0);
+    assert_eq!(node.audit()[1].2.as_deref(), Some("verb_not_forwarded"));
+}
+
+// FS-2: a peers file swapped after admission and before the forward refuses, 0 bytes written.
+#[tokio::test]
+async fn peers_swapped_before_the_forward_refuse_with_no_byte_written() {
+    let node = Node::new(observer());
+    let controls = crate::observe_fed::test_hooks::controls(&node.fed);
+    controls.before_forward.arm(1);
+    let pending = {
+        let (fed, router) = (node.fed.clone(), node.router.clone());
+        tokio::spawn(async move { post(&fed, &router, &call(list())).await })
+    };
+    controls.before_forward.wait_for(1).await;
+    node.fed.fixture_replace_initial_peers(peers(observer()));
+    controls.before_forward.release();
+    assert_eq!(pending.await.unwrap(), refused());
+    assert!(node.executor.lines.lock().unwrap().is_empty());
+    assert_eq!(node.audit()[1].2.as_deref(), Some("peers_changed"));
+}
+
+// FS-2: a swap after the executor received the bytes never turns into a refusal.
+#[tokio::test]
+async fn peers_swapped_after_the_executor_received_bytes_still_answer_forwarded() {
+    let node = Node::with_executor(observer(), |fed| {
+        Box::new(move || fed.fixture_replace_initial_peers(peers(observer())))
+    });
+    let before = node.fed.current_peers();
+    let answer = post(&node.fed, &node.router, &call(list())).await;
+    assert_eq!(answer["forwarded"], true, "{answer}");
+    assert_eq!(answer["reply"]["status"], "ok", "{answer}");
+    assert!(!Arc::ptr_eq(&before, &node.fed.current_peers()));
+}
+
+// FS-5: the collector cannot name a principal or attribution on the call; nothing forwards.
+#[tokio::test]
+async fn attribution_fields_on_the_call_are_refused_with_no_forward() {
+    let node = Node::new(observer());
+    let context = json!({"kind":"codex","session_id":"s","thread_id":"t","turn_id":null});
+    let bodies = [
+        json!({"actor": actor(), "call": {"request": list(), "caller_context": context}}),
+        json!({"actor": actor(), "call": {"request": list(),
+            "remote": {"principal":"owner","peer":"collector","requested_at":1}}}),
+        json!({"actor": actor(), "call": {"request": list(), "principal": "owner"}}),
+        json!({"actor": {"iss":"i","sub":"s","class":"owner","grant":"g","principal":"owner"},
+            "call": {"request": list()}}),
+        json!({"actor": actor(), "call": {"request": {"principal":"owner","version":1,
+            "request_id":"x","target":null,"verb":"list","args":{"max_sessions":1},"deadline":null}}}),
+        json!({"actor": actor(), "principal": "owner", "call": {"request": list()}}),
+        json!({"actor": {"iss":"i#owner","sub":"s","class":"owner","grant":"g"},
+            "call": {"request": list()}}),
+    ];
+    for body in bodies {
+        assert_eq!(
+            post(&node.fed, &node.router, &body).await,
+            refused(),
+            "{body}"
+        );
+    }
+    assert_eq!(node.connections(), 0);
+    // Control: the same node forwards a clean call.
+    assert_eq!(
+        post(&node.fed, &node.router, &call(list())).await["forwarded"],
+        true
+    );
+}
+
+// FS-9: a faulted intent write forwards nothing.
+#[tokio::test]
+async fn a_failed_intent_row_forwards_nothing() {
+    let node = Node::new(observer());
+    node.fed
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TABLE executor_forward_audit")
+        .unwrap();
+    assert_eq!(
+        post(&node.fed, &node.router, &call(list())).await,
+        refused()
+    );
+    assert_eq!(node.connections(), 0);
+}
+
+// Off unless the daemon names an executor socket.
+#[tokio::test]
+async fn forwarding_is_off_without_an_executor_socket() {
+    let fed = state(peers(observer()));
+    let router = crate::observe_fed::router(fed.clone());
+    assert_eq!(post(&fed, &router, &call(list())).await, refused());
+    let reason: String = fed
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT reason FROM executor_forward_audit WHERE phase='outcome'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(reason, "forwarding_off");
+}
+
+// node→executor connect refused: `forwarded:false, executor_unreachable`, nothing written.
+#[tokio::test]
+async fn an_unreachable_executor_is_reported_before_any_byte() {
+    let node = Node::new(observer());
+    std::fs::remove_file(&node.executor.socket).unwrap();
+    assert_eq!(
+        post(&node.fed, &node.router, &call(list())).await,
+        json!({"forwarded":false,"code":"executor_unreachable"})
+    );
+}
+
+// FS-9: read rows are pruned after 7 days; effect rows are kept until 365.
+#[test]
+fn prune_drops_old_read_rows_and_keeps_effect_rows() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    crate::storage::init_db(&conn).unwrap();
+    let now = 1_000 * 86_400;
+    for (class, age_days) in [("read", 8), ("read", 6), ("effect", 8), ("effect", 366)] {
+        conn.execute(
+            "INSERT INTO executor_forward_audit(at,class,peer,actor,verb,target_digest,request_id,request_digest,phase)
+             VALUES(?1,?2,'p','a','v','t','r','d','intent')",
+            rusqlite::params![now - age_days * 86_400, class],
+        )
+        .unwrap();
+    }
+    let deleted = crate::executor_forward::prune(
+        &conn,
+        now,
+        crate::executor_forward::DEFAULT_READ_RETENTION_SECS,
+        crate::executor_forward::DEFAULT_EFFECT_RETENTION_SECS,
+    )
+    .unwrap();
+    assert_eq!(deleted, 2);
+    let mut left: Vec<(String, i64)> = conn
+        .prepare("SELECT class, (?1 - at) / 86400 FROM executor_forward_audit")
+        .unwrap()
+        .query_map([now], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    left.sort();
+    assert_eq!(left, vec![("effect".into(), 8), ("read".into(), 6)]);
+}
+
+// End to end over real mTLS: the collector's client and `list` poll, the node's federation
+// listener and route, and an executor answering the shared list vector. The view the collector
+// builds holds the node's session, as the remote principal saw it.
+#[tokio::test]
+async fn collector_sees_remote_sessions_over_mtls_through_the_route() {
+    use crate::mission_control::executor_wire::{
+        remote_reply, ExecutorAvailability, ExecutorPoller, RemoteActorConfig, RemoteExecutorConfig,
+    };
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let server = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let client = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let server_pin = crate::fed::spki_sha256_from_der(server.cert.der()).unwrap();
+    let client_pin = crate::fed::spki_sha256_from_der(client.cert.der()).unwrap();
+    let node = crate::node::node_name_from_pin(&server_pin).unwrap();
+    let collector = crate::node::node_name_from_pin(&client_pin).unwrap();
+
+    let mut reply: Value = serde_json::from_str(include_str!(
+        "../tests/vectors/executor-lifecycle/v1/list_reply.json"
+    ))
+    .unwrap();
+    reply["request_id"] = json!("mc-poll-1");
+    reply["receipt"]["request_id"] = json!("mc-poll-1");
+    let executor = FakeExecutor::start(json!({"status":"ok","result":reply}), Box::new(|| {}));
+
+    let run = |allow: Value| {
+        let peers = Arc::new(
+            PeersMap::load_from_json(
+                &json!({collector.clone(): {"address":"127.0.0.1:1","pin":client_pin,"allow":allow}})
+                    .to_string(),
+            )
+            .unwrap(),
+        );
+        let fed = state(peers);
+        let fed = Arc::new(FedState {
+            node_name: node.clone(),
+            cert_der: server.cert.der().to_vec(),
+            key_der: server.signing_key.serialize_der(),
+            ..Arc::try_unwrap(fed).ok().unwrap()
+        });
+        crate::executor_forward::install(
+            &fed.db,
+            crate::executor_forward::Config {
+                socket: executor.socket.clone(),
+                read_retention_secs: crate::executor_forward::DEFAULT_READ_RETENTION_SECS,
+                effect_retention_secs: crate::executor_forward::DEFAULT_EFFECT_RETENTION_SECS,
+            },
+        );
+        fed
+    };
+    let files = tempfile::tempdir().unwrap();
+    std::fs::write(files.path().join("client.pem"), client.cert.pem()).unwrap();
+    std::fs::write(
+        files.path().join("client.key"),
+        client.signing_key.serialize_pem(),
+    )
+    .unwrap();
+    let remote = RemoteExecutorConfig {
+        node: node.clone(),
+        observe: true,
+        commands: vec![],
+        live_view: false,
+        pane: false,
+        poll_ms: 5000,
+        actor: RemoteActorConfig {
+            iss: "https://issuer.fixture".into(),
+            sub: "subject-1".into(),
+        },
+    };
+    let mut views = Vec::new();
+    for allow in [json!(["observe", "executor_observe"]), json!(["observe"])] {
+        let fed = run(allow);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(crate::fed::run_fed_listener(listener, fed.clone()));
+        let config_file = files.path().join("config.json");
+        std::fs::write(
+            &config_file,
+            json!({"client_cert":"client.pem","client_key":"client.key","auth":{
+                "issuer":"https://idp.invalid/issuer","introspection_url":"https://idp.invalid/introspect",
+                "subjects":["owner"],"audience":"collector","hosted_client":"browser"},
+                "sources":[{"node":node,"address":address.to_string(),"pin":server_pin}]})
+            .to_string(),
+        )
+        .unwrap();
+        let client = crate::observe_collector_net::Client::new(
+            &crate::observe_collector_net::Config::load(&config_file).unwrap(),
+        )
+        .unwrap();
+        let mut poller = ExecutorPoller::new(node.clone(), std::path::PathBuf::new());
+        let request_id = poller.next_request_id();
+        let body = remote.call_body(ExecutorPoller::list_request(&request_id));
+        let answer = client.executor_call(&node, &body).await.map_err(|_| ());
+        views.push(poller.view(&request_id, remote_reply(answer), 1_000));
+        server_task.abort();
+    }
+    assert_eq!(
+        views[0].available,
+        ExecutorAvailability::Ok,
+        "{:?}",
+        views[0].available
+    );
+    assert_eq!(views[0].sessions.len(), 1);
+    assert_eq!(views[0].sessions[0].session_id, "session-1");
+    assert_eq!(views[0].node, node);
+    // Control: without the right the same poll is refused uniformly and shows nothing.
+    assert_eq!(
+        views[1].available,
+        ExecutorAvailability::Refused {
+            code: "not_found_or_denied".into()
+        }
+    );
+    assert!(views[1].sessions.is_empty());
+    let lines = executor.lines.lock().unwrap().clone();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(
+        lines[0]["remote"]["principal"],
+        format!("remote:{collector}/https://issuer.fixture#subject-1")
+    );
+}
+
+fn mission_control(remote: Value, executor: Option<Value>) -> crate::mission_control::Config {
+    let mut config = json!({
+        "public_origin":"https://collector.example","issuer":"https://issuer.fixture",
+        "client_id":"web-client","redirect_uri":"https://collector.example/login/callback",
+        "native_client_id":"tui-client","remote_executors": remote,
+    });
+    if let Some(executor) = executor {
+        config["executor"] = executor;
+    }
+    serde_json::from_value(config).unwrap()
+}
+fn remote_entry() -> Value {
+    json!({"node":"cortex.node","observe":true,"actor":{"iss":"https://issuer.fixture","sub":"s"}})
+}
+
+// The collector's `remote_executors`: strict, a direct source, once, observe only for now.
+#[test]
+fn remote_executor_configuration_is_strict_and_observe_only() {
+    let direct = |node: &str| node == "cortex.node";
+    assert_eq!(
+        mission_control(json!([remote_entry()]), None).validate_remote_executors(direct),
+        Ok(())
+    );
+    for (field, value) in [
+        ("approval_socket", json!("/run/a.sock")),
+        ("approval_credential_file", json!("/run/a-proof")),
+        ("lifecycle_socket", json!("/run/l.sock")),
+    ] {
+        let mut entry = remote_entry();
+        entry[field] = value;
+        let parsed: Result<crate::mission_control::Config, _> = serde_json::from_value(json!({
+            "public_origin":"https://collector.example","issuer":"https://issuer.fixture",
+            "client_id":"web-client","redirect_uri":"https://collector.example/login/callback",
+            "native_client_id":"tui-client","remote_executors":[entry],
+        }));
+        assert!(parsed.is_err(), "{field}");
+    }
+    let refused = |entries: Value, executor: Option<Value>| {
+        mission_control(entries, executor)
+            .validate_remote_executors(direct)
+            .unwrap_err()
+    };
+    let mut relayed = remote_entry();
+    relayed["node"] = json!("leaf.node");
+    assert!(refused(json!([relayed]), None).contains("direct source"));
+    for (field, value) in [
+        ("commands", json!(["dispatch"])),
+        ("live_view", json!(true)),
+        ("pane", json!(true)),
+        ("poll_ms", json!(0)),
+    ] {
+        let mut entry = remote_entry();
+        entry[field] = value;
+        refused(json!([entry]), None);
+    }
+    assert!(refused(json!([remote_entry(), remote_entry()]), None).contains("twice"));
+    let local = json!({"lifecycle_socket":"/run/l.sock","node":"cortex.node","observe":true});
+    assert!(refused(json!([remote_entry()]), Some(local)).contains("twice"));
+    let mut hashed = remote_entry();
+    hashed["actor"]["iss"] = json!("https://issuer#owner");
+    refused(json!([hashed]), None);
+}
+
+// The node's answers map onto the local transport's outcomes.
+#[test]
+fn route_answers_map_onto_the_local_outcomes() {
+    use crate::mission_control::executor_wire::{remote_reply, ExchangeError, WireReply};
+    let answer = |value: Value| remote_reply(Ok(serde_json::to_vec(&value).unwrap()));
+    assert!(matches!(
+        remote_reply(Err(())),
+        Err(ExchangeError::Unreachable)
+    ));
+    assert!(matches!(
+        answer(json!({"forwarded":false,"code":"executor_unreachable"})),
+        Err(ExchangeError::Unreachable)
+    ));
+    assert!(matches!(
+        answer(refused()),
+        Ok(WireReply::Error { code }) if code == "not_found_or_denied"
+    ));
+    assert!(matches!(
+        answer(json!({"forwarded":true,"outcome":"effect_unknown"})),
+        Err(ExchangeError::Ambiguous)
+    ));
+    assert!(matches!(
+        answer(json!({"forwarded":true,"reply":{"status":"error","code":"grant_denied"}})),
+        Ok(WireReply::Error { code }) if code == "grant_denied"
+    ));
+    for odd in [
+        json!({"forwarded":false,"code":"other"}),
+        json!({"forwarded":true}),
+        json!({"forwarded":"yes"}),
+        json!({"forwarded":true,"reply":{"status":"weird"}}),
+    ] {
+        assert!(
+            matches!(answer(odd.clone()), Err(ExchangeError::Ambiguous)),
+            "{odd}"
+        );
+    }
+    assert!(matches!(
+        remote_reply(Ok(b"not json".to_vec())),
+        Err(ExchangeError::Ambiguous)
+    ));
+}

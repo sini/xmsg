@@ -274,6 +274,16 @@ local executor's read-only `list` verb and publishes an `executor` scope
 executor socket is `unreachable` and read authority remains valid; explicit
 refusals (`refused`) or policy/scope shrinks clear cached rows.
 
+<Status id="mission-control.remote-executors" />
+
+A collector can also observe an executor on another node over federation. The
+node decides: its peer right for the collector, then the executor's grants for
+the remote principal `remote:<collector>/<iss>#<sub>`, which is never `owner`.
+Without a `node_sessions` grant that principal sees only the sessions it
+dispatched itself, so sessions started from the CLI or by agents stay hidden.
+With `status` on `node_sessions` it sees every session on that node. Relayed
+leaves are observed, never controlled, through a hub.
+
 <Status id="mission-control.executor-commands" />
 
 Owners can also opt in to local executor commands. The launch form shows
