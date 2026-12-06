@@ -15,5 +15,10 @@ printf 'fixture daemon revision=%s sha256=%s\n' "$revision" "$XMSG_EXECUTOR_FIXT
 "$XMSG_EXECUTOR_FIXTURE_PYTHON" --version
 python3 extensions/executor/scripts/control_faults.py --validate-manifests
 cargo test --manifest-path extensions/executor/Cargo.toml --locked -j4 -- --test-threads=1
-cargo clippy --manifest-path extensions/executor/Cargo.toml --all-targets --locked -j4 -- -D warnings
+if command -v rustup >/dev/null 2>&1; then
+    rustup run 1.88 cargo clippy --manifest-path extensions/executor/Cargo.toml --all-targets --locked -j4 -- -D warnings
+else
+    nix-shell ci/msrv-shell.nix --argstr rustVersion 1.88 --arg withClippy true --run \
+        'cargo clippy --manifest-path extensions/executor/Cargo.toml --all-targets --locked -j4 -- -D warnings'
+fi
 cargo fmt --manifest-path extensions/executor/Cargo.toml -- --check

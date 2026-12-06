@@ -1,4 +1,7 @@
-{ rustVersion }:
+{
+  rustVersion,
+  withClippy ? false,
+}:
 let
   repo = builtins.getFlake (toString ../.);
   rustOverlay = builtins.getFlake "github:oxalica/rust-overlay/592e5dedf04f0eaff1ed0f01ce5db7407d9fc7be";
@@ -11,7 +14,9 @@ let
 in
 pkgs.mkShell {
   packages = [
-    pkgs.rust-bin.stable.${version}.minimal
+    (pkgs.rust-bin.stable.${version}.minimal.override {
+      extensions = pkgs.lib.optional withClippy "clippy";
+    })
     pkgs.pkg-config
   ];
 }

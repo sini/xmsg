@@ -130,7 +130,7 @@ impl Source {
         });
         let outcome = match &result {
             Ok(body) => format!("pane_view_success:{}", body.len()),
-            Err(code) => format!("pane_view_{}:0", code),
+            Err(code) => format!("pane_view_{code}:0"),
         };
         crate::journal::audit(
             &tx,

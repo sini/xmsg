@@ -99,6 +99,10 @@ From the repository root:
 extensions/executor/scripts/check.sh
 ```
 
+The script uses Clippy 1.88 with CI’s lint flags. Install the Rust 1.88 Clippy
+component with rustup, or use the pinned Nix shell by running without rustup
+on PATH.
+
 The check script builds the candidate scratch daemon outside cargo-test and records its binary hash/version, then supplies it explicitly to the required real-bus fixture. It does not install a service or launch a real harness. Two ignored libtest helpers are subprocess entrypoints, not qualification cases: parent tests actually execute and reap them. The census distinguishes those exact helpers from functional tests and rejects other ignored tests.
 
 Pinned ACP schema basis: [RequestId and v1 schema](https://github.com/agentclientprotocol/agent-client-protocol/blob/fa50fde1ac75ccd22fafff69c3e0ec3562a4f30f/schema/v1/schema.json), [stdio transport](https://agentclientprotocol.com/protocol/v1/transports). This package makes no v2 or real-runtime support claim.

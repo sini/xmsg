@@ -1009,6 +1009,10 @@ From a source checkout, developer checks need no real adapter/account:
 extensions/executor/scripts/check.sh
 ```
 
+The script uses Clippy 1.88 with CI’s lint flags. Install the Rust 1.88 Clippy
+component with rustup, or use the pinned Nix shell by running without rustup
+on PATH.
+
 This builds an explicit scratch daemon and runs the package's own executed
 inventory/census, fake peers and OS subprocess controls. It is not a pilot or
 qualification. A real pilot additionally needs reviewed immutable artifacts and
