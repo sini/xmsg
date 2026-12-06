@@ -218,6 +218,42 @@ async fn n6_community_record_is_refused_on_every_owner_only_route() {
         .collect();
     assert_eq!(classes, [authority::Class::Community], "zero effects");
 
+    // `GET /` admits the cookie to the empty viewer shell (no scope, no snapshot). A change to
+    // what this shell carries must be deliberate, so the exact bytes are pinned here.
+    let (status, _, page) = send_to_issuer(
+        &issuer,
+        None,
+        Method::GET,
+        "/",
+        vec![("cookie", &cookie), ("sec-fetch-site", "same-origin")],
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        page,
+        web_shell::authenticated_shell_for_viewer(&csrf(&issued.handle), None)
+    );
+    // `POST /logout` admits the cookie only to end its own record.
+    let (status, _, _) = send_to_issuer(
+        &issuer,
+        None,
+        Method::POST,
+        "/logout",
+        vec![
+            ("cookie", &cookie),
+            ("origin", "https://collector.example"),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        format!("csrf={}", csrf(&issued.handle)).as_bytes(),
+    )
+    .await;
+    assert!(status.is_redirection(), "{status}");
+    assert!(issuer
+        .authority
+        .admit(&issued.handle, authority::Carrier::Cookie)
+        .is_err());
+
     // The owner path is unchanged beside it.
     assert_eq!(login(&issuer, &oidc).await.status(), StatusCode::OK);
 }
