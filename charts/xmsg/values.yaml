@@ -73,3 +73,23 @@ leaf:
   containers: []
   # Extra pod volumes your application containers mount.
   volumes: []
+
+# Used only when mode is collector: the Mission Control observe-collector, one replica in a
+# StatefulSet whose PVC (persistence) holds collector.sqlite and authority.sqlite and is kept
+# when the release is deleted. The pod mounts no service-account token.
+collector:
+  # Required: an existing Secret whose `collector.json` key is the collector configuration,
+  # copied to /etc/xmsg-collector/collector.json. tls.existingSecret is the federation client
+  # identity, copied to /etc/xmsg-collector/tls/ (client_cert, client_key, source CAs).
+  configSecret: ""
+  # More existing Secrets (web TLS, OIDC client secret, upstream-token key, allowlist), each
+  # copied to /etc/xmsg-collector/<name>/<key>. Every copied file is 0600, owned by runAsUser.
+  secrets: []
+  # Image for the prepare init container; it needs a POSIX shell, cp, chmod and mkdir.
+  prepareImage: busybox:1.37
+  # A rollout restart on this schedule rereads rotated certificates; keep it shorter than the
+  # certificate's renewal window. Only this CronJob's ServiceAccount holds a token, and its
+  # Role allows get and patch on this one StatefulSet.
+  restartSchedule: "17 4 * * 1"
+  # Pinned by digest (the schema requires one); it runs /bin/kubectl.
+  restartImage: registry.k8s.io/kubectl:v1.36.7@sha256:3f2cf571aa96e47b5df0c4770aef92322e9c6542ca8c3c412a5cb6c108a24ecc

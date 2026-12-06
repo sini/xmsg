@@ -156,6 +156,7 @@ export default defineConfig({
 						{ label: 'Owner-attachable tmux teammates', slug: 'operations/owner-tmux-teammates' },
 						{ label: 'OCI & Docker', slug: 'operations/docker' },
 						{ label: 'Kubernetes & Helm', slug: 'operations/helm-and-kubernetes' },
+						{ label: 'Mission Control in Kubernetes (planned)', slug: 'operations/mission-control-kubernetes' },
 						{ label: 'macOS', slug: 'getting-started/macos' },
 						{ label: 'macOS Staging', slug: 'getting-started/macos-staging' },
 						{ label: 'Arch Linux', slug: 'getting-started/arch' },

@@ -1,4 +1,4 @@
-{{- if and (eq .Values.mode "node") .Values.networkPolicy.enabled }}
+{{- if and (has .Values.mode (list "node" "collector")) .Values.networkPolicy.enabled }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -17,7 +17,7 @@ spec:
         {{- toYaml .Values.networkPolicy.allowedPeers | nindent 8 }}
       ports:
         - protocol: TCP
-          port: 7788
+          port: {{ ternary 9428 7788 (eq .Values.mode "collector") }}
   {{- else }}
   ingress: []
   {{- end }}

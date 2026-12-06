@@ -2,8 +2,11 @@
 
 This application chart runs one full node or federation hub, or, with `mode: leaf`, a
 leaf sidecar beside your application containers (see `examples/helm/leaf-values.yaml`
-and the [guide](https://xmsg.dev/operations/helm-and-kubernetes/#leaf-sidecar)). It
-does not package harnesses, a gateway or a certificate issuer. Install directly from
+and the [guide](https://xmsg.dev/operations/helm-and-kubernetes/#leaf-sidecar)), or,
+with `mode: collector`, the Mission Control collector as a one-replica StatefulSet with a
+weekly restart CronJob (planned; see the
+[guide](https://xmsg.dev/operations/mission-control-kubernetes/)). It does not package
+harnesses, a gateway or a certificate issuer. Install directly from
 this checkout with Helm 4.3.1.
 
 Provision an existing `kubernetes.io/tls` Secret containing `tls.crt` and `tls.key`.

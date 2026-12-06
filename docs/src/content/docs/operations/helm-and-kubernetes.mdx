@@ -8,7 +8,8 @@ import Status from '../../../components/Status.astro';
 
 The application chart in `charts/xmsg` runs one full [node](/glossary/#node) or
 federation [hub](/glossary/#hub) per release, or, with `mode: leaf`, a
-[leaf sidecar](#leaf-sidecar) beside your application. It does not bundle harnesses,
+[leaf sidecar](#leaf-sidecar) beside your application, or, with `mode: collector`, the
+Mission Control collector ([Mission Control in Kubernetes (planned)](/operations/mission-control-kubernetes/)). It does not bundle harnesses,
 a gateway or a certificate issuer. Install directly from a repository checkout.
 
 <Aside type="note" title="Checkout version">

@@ -1,0 +1,263 @@
+{{- if eq .Values.mode "collector" }}
+{{- $name := include "xmsg.fullname" . }}
+{{- $uid := .Values.securityContext.runAsUser }}
+{{- $gid := .Values.securityContext.runAsGroup }}
+{{- $hardened := dict "runAsUser" $uid "runAsGroup" $gid "runAsNonRoot" true "readOnlyRootFilesystem" true "allowPrivilegeEscalation" false "capabilities" (dict "drop" (list "ALL")) }}
+{{- $state := "/var/lib/xmsg/collector" }}
+{{- $keys := "/etc/xmsg-collector" }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "xmsg.labels" . | nindent 4 }}
+spec:
+  # One writer of collector.sqlite and authority.sqlite; deliberately not a value.
+  replicas: 1
+  serviceName: {{ $name }}
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  selector:
+    matchLabels:
+      {{- include "xmsg.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "xmsg.selectorLabels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ $uid }}
+        runAsGroup: {{ $gid }}
+        fsGroup: {{ .Values.securityContext.fsGroup }}
+        # Never re-chmod the state directory or the authority files on a later mount.
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # The collector refuses a secret it does not own, and its authority refuses a state
+        # directory other than exactly 0700 or a file other than exactly 0600. Secret files
+        # are root-owned and the fsGroup volume is setgid: the five-digit mode clears setgid.
+        - name: prepare
+          image: {{ .Values.collector.prepareImage | quote }}
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              umask 077
+              mkdir -p {{ $state }}
+              chmod 00700 {{ $state }}
+              for f in {{ $state }}/*; do
+                if [ -f "$f" ] && [ ! -L "$f" ]; then chmod 0600 "$f"; fi
+              done
+              put() {
+                rm -f "$2"
+                cp "$1" "$2"
+                chmod 0600 "$2"
+              }
+              copy() {
+                mkdir -p "$2"
+                chmod 00700 "$2"
+                for f in "$1"/*; do put "$f" "$2/${f##*/}"; done
+              }
+              put /secrets/config/collector.json {{ $keys }}/collector.json
+              copy /secrets/tls {{ $keys }}/tls
+              {{- range $i, $secret := .Values.collector.secrets }}
+              copy /secrets/extra-{{ $i }} {{ $keys }}/{{ $secret }}
+              {{- end }}
+          securityContext:
+            {{- toYaml $hardened | nindent 12 }}
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/xmsg
+            - name: keys
+              mountPath: {{ $keys }}
+            - name: config-secret
+              mountPath: /secrets/config
+              readOnly: true
+            - name: tls-secret
+              mountPath: /secrets/tls
+              readOnly: true
+            {{- range $i, $secret := .Values.collector.secrets }}
+            - name: extra-secret-{{ $i }}
+              mountPath: /secrets/extra-{{ $i }}
+              readOnly: true
+            {{- end }}
+      containers:
+        - name: collector
+          {{- if .Values.image.digest }}
+          image: {{ printf "%s@%s" .Values.image.repository .Values.image.digest | quote }}
+          {{- else }}
+          image: {{ printf "%s:%s" .Values.image.repository .Values.image.tag | quote }}
+          {{- end }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - observe-collector
+            - --config
+            - {{ $keys }}/collector.json
+            - --state-dir
+            - {{ $state }}
+            - --listen
+            - 0.0.0.0:9428
+          securityContext:
+            {{- toYaml $hardened | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          ports:
+            - name: https
+              containerPort: 9428
+              protocol: TCP
+          # The collector opens both stores before it binds; a cookie-less GET / reads no
+          # authority row.
+          readinessProbe:
+            httpGet:
+              path: /
+              port: https
+              scheme: HTTPS
+            timeoutSeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /
+              port: https
+              scheme: HTTPS
+            timeoutSeconds: 5
+            periodSeconds: 20
+            initialDelaySeconds: 30
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/xmsg
+            - name: keys
+              mountPath: {{ $keys }}
+              readOnly: true
+      volumes:
+        - name: keys
+          emptyDir:
+            medium: Memory
+        - name: config-secret
+          secret:
+            secretName: {{ required "collector.configSecret must name an existing Secret with a collector.json key" .Values.collector.configSecret | quote }}
+            items:
+              - key: collector.json
+                path: collector.json
+        - name: tls-secret
+          secret:
+            secretName: {{ required "tls.existingSecret must name the collector's federation client TLS Secret" .Values.tls.existingSecret | quote }}
+        {{- range $i, $secret := .Values.collector.secrets }}
+        - name: extra-secret-{{ $i }}
+          secret:
+            secretName: {{ $secret | quote }}
+        {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: state
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- if .Values.persistence.storageClassName }}
+        storageClassName: {{ .Values.persistence.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size | quote }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "xmsg.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "xmsg.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: https
+      port: 9428
+      targetPort: https
+      protocol: TCP
+---
+# The collector has no live certificate reload: a scheduled rollout restart rereads the
+# Secrets (cert-manager renews well inside a weekly schedule). Only this Job holds a token.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}-restart
+  labels:
+    {{- include "xmsg.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-restart
+  labels:
+    {{- include "xmsg.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [apps]
+    resources: [statefulsets]
+    resourceNames: [{{ $name | quote }}]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-restart
+  labels:
+    {{- include "xmsg.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-restart
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}-restart
+    namespace: {{ .Release.Namespace | quote }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $name }}-restart
+  labels:
+    {{- include "xmsg.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.collector.restartSchedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          serviceAccountName: {{ $name }}-restart
+          restartPolicy: Never
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: {{ $uid }}
+            runAsGroup: {{ $gid }}
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: restart
+              image: {{ .Values.collector.restartImage | quote }}
+              command:
+                - /bin/kubectl
+                - rollout
+                - restart
+                - {{ printf "statefulset/%s" $name | quote }}
+              env:
+                - name: HOME
+                  value: /tmp
+              securityContext:
+                {{- toYaml $hardened | nindent 16 }}
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir: {}
+{{- end }}

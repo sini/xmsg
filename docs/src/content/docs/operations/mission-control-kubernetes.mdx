@@ -1,0 +1,113 @@
+---
+title: Mission Control in Kubernetes (planned)
+description: Run the Mission Control collector as a one-replica StatefulSet with the xmsg Helm chart's collector mode.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import Status from '../../../components/Status.astro';
+
+<Status id="xmsg.chart-collector" />
+
+<Aside type="caution" title="Planned">
+Collector mode is in the chart, but no released image or deployment has been verified with
+it yet. In this release the pod observes only: executor controls (launch, stop, decide, live
+view, pane) need the collector to reach the executor's local sockets, so a collector in a pod
+has none until remote executor control over federation ships.
+</Aside>
+
+The [fleet observer](/operations/fleet-observer/) collector, which also serves
+[Mission Control](/mission-control/), can run in Kubernetes instead of as a user service on
+one workstation. With `mode: collector`, the chart in `charts/xmsg` renders:
+
+- a StatefulSet with exactly one replica. The replica count is fixed in the template, and the
+  values schema refuses a `replicas` value, because `collector.sqlite` and
+  `authority.sqlite` have one writer;
+- a PersistentVolumeClaim for those two stores. It is kept when the release is deleted or
+  scaled (`persistentVolumeClaimRetentionPolicy: Retain`);
+- a `prepare` init container that copies your Secrets in and fixes the state directory's
+  modes (below);
+- the collector container, `xmsg observe-collector --config /etc/xmsg-collector/collector.json
+  --state-dir /var/lib/xmsg/collector --listen 0.0.0.0:9428`, with readiness and liveness
+  probes on `GET /` over HTTPS;
+- a ClusterIP Service on port 9428;
+- a weekly restart CronJob (below).
+
+The collector pod mounts no service-account token, runs as a non-root user with a read-only
+root filesystem, drops every capability and uses the `RuntimeDefault` seccomp profile.
+
+## Secrets
+
+The chart never creates credentials. It copies existing Secrets into a memory `emptyDir` at
+`/etc/xmsg-collector`:
+
+| Value | Copied to |
+| --- | --- |
+| `collector.configSecret` (required): the `collector.json` key | `/etc/xmsg-collector/collector.json` |
+| `tls.existingSecret` (required): the collector's federation client identity | `/etc/xmsg-collector/tls/<key>` |
+| each name in `collector.secrets`: web TLS, OIDC client secret, upstream-token key, allowlist | `/etc/xmsg-collector/<name>/<key>` |
+
+Every copied file is mode `0600` and owned by `securityContext.runAsUser`. The collector
+refuses a secret file it does not own or that its group or others can read, and a Kubernetes
+Secret volume is root-owned, which is why the files are copied. Point `collector.json` at the
+copies, for example `"client_cert": "/etc/xmsg-collector/tls/tls.crt"` and
+`"web_tls": {"cert": "/etc/xmsg-collector/web-tls/tls.crt", "key":
+"/etc/xmsg-collector/web-tls/tls.key"}`. A listener on `0.0.0.0` requires `web_tls`.
+
+## State directory modes
+
+The Mission Control authority store accepts its directory only at exactly `0700` and each of
+its files only at exactly `0600`, owned by the collector's user. The volume is mounted with
+`fsGroup`, which makes new directories setgid, and `mkdir -m 0700` there yields `2700`. So
+`prepare` sets `/var/lib/xmsg/collector` with the five-digit mode `00700`, which clears the
+setgid bit, and resets every existing regular file in it to `0600`. The pod uses
+`fsGroupChangePolicy: OnRootMismatch`, so Kubernetes does not re-chmod the directory on a
+later mount.
+
+If you copy an existing state directory into the volume, stop every writer first, then make
+the files owned by `runAsUser` before the pod starts. `prepare` runs as that user, so it can
+fix modes but not ownership, and the pod fails to start on a file owned by anyone else.
+
+## Certificate rotation
+
+The collector reads its certificates only at start. The chart therefore renders a CronJob
+that runs `kubectl rollout restart` on the collector's StatefulSet on
+`collector.restartSchedule` (default: weekly, Monday 04:17). Keep the schedule shorter than
+your certificates' renewal window; cert-manager renews 30 days before expiry by default. A
+restart keeps browser sessions, because the authority is on the volume.
+
+The CronJob has its own ServiceAccount, the only one in the release that holds a token. Its
+Role allows `get` and `patch` on the collector's StatefulSet alone, by `resourceNames`. The
+image is `collector.restartImage`, pinned by digest (the schema requires one); the default is
+`registry.k8s.io/kubectl:v1.36.7` at its published digest.
+
+## Example values
+
+```yaml
+mode: collector
+tls:
+  existingSecret: mission-control-federation-client
+collector:
+  configSecret: mission-control-config
+  secrets:
+    - mission-control-web-tls
+    - mission-control-oidc
+persistence:
+  size: 2Gi
+networkPolicy:
+  enabled: true
+  allowedPeers:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: gateway
+```
+
+`networkPolicy` admits port 9428 from the listed peers only. Put your HTTP gateway in front
+of the Service; Mission Control keeps doing its own OIDC sign-in.
+
+## What is not covered yet
+
+- **Executor controls.** Planned: each node exposes its executor to the collector over the
+  federation channel, bounded by the node's peer rights and executor grants. Until then the
+  pod has no `executor` section, so Mission Control shows sessions but offers no commands.
+- **Backup.** The volume is the backup unit; snapshot it with your cluster's volume backup.
+  The `xmsg backup` profile excludes `authority.sqlite`.
