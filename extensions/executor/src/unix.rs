@@ -185,13 +185,16 @@ fn reply<T: Serialize>(
         Err(code) => WireReply::Error { code },
     };
     let mut bytes = serde_json::to_vec(&response).map_err(|_| ErrorCode::Storage)?;
-    if bytes.len() + 1 > MAX_FRAME_BYTES {
+    bytes.push(b'\n');
+    write_frame(stream, &bytes)
+}
+fn write_frame(stream: &mut UnixStream, bytes: &[u8]) -> Result<(), ErrorCode> {
+    if bytes.len() > MAX_FRAME_BYTES {
         return Err(ErrorCode::Storage);
     }
-    bytes.push(b'\n');
     let mut bounded = crate::supervisor::DeadlineIo::new(stream, Instant::now() + IO_TIMEOUT)
         .map_err(|_| ErrorCode::Storage)?;
-    bounded.write_all(&bytes).map_err(|_| ErrorCode::Storage)
+    bounded.write_all(bytes).map_err(|_| ErrorCode::Storage)
 }
 fn read_with_deadline<T>(
     stream: &mut UnixStream,
@@ -220,8 +223,25 @@ fn read_two(
 impl ControlService {
     pub fn handle_lifecycle_connection(&self, mut stream: UnixStream) -> Result<(), ErrorCode> {
         let peer = peer(&stream)?;
+        let body = match read_one(&mut stream, MAX_FRAME_BYTES) {
+            Ok(body) => body,
+            Err(code) => return reply::<ControlReply>(&mut stream, Err(code)),
+        };
+        if let Ok(frame) = serde_json::from_slice::<crate::pane_view::Frame>(&body) {
+            let result = if peer.uid != self.uid {
+                Err(ErrorCode::PeerUid)
+            } else {
+                self.pane_source
+                    .as_ref()
+                    .ok_or(ErrorCode::NotSupported)
+                    .and_then(|source| source.read(frame.pane_view, peer, now()))
+            };
+            return match result {
+                Ok(bytes) => write_frame(&mut stream, &bytes),
+                Err(code) => reply::<ControlReply>(&mut stream, Err(code)),
+            };
+        }
         let result = (|| {
-            let body = read_one(&mut stream, MAX_FRAME_BYTES)?;
             if self.bridge_configured() || self.owner_trust_enabled() {
                 let call: crate::control::LifecycleCall =
                     serde_json::from_slice(&body).map_err(|_| ErrorCode::MalformedFrame)?;

@@ -301,7 +301,7 @@ const ERROR_CODE = new Set([
 ]);
 const EXECUTOR_VERBS = new Set(["dispatch", "stop", "decide"]);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
-const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "live_view"]);
+const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "live_view", "pane_view"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 
@@ -553,6 +553,7 @@ export type ServerMessage =
       re: number;
       protocol: 1;
       capabilities: string[];
+      pane_view_node?: string;
       connection: string;
       actor: { principal: string; display: string; class: string };
       lease_expires_at: number;
@@ -586,6 +587,7 @@ export type ServerMessage =
   | PreparedCommand
   | CommandReceipt
   | { v: 1; type: "tick"; server_at: number }
+  | { v: 1; type: "pane_view"; re: number; node: string; session_id: string; generation: number; text: string; truncated: boolean }
   | {
       v: 1;
       type: "live_rows";
@@ -1039,7 +1041,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
 
   switch (type) {
     case "hello": {
-      asObject(o, "hello", new Set(["v", "type", "re", "protocol", "capabilities", "connection", "actor", "lease_expires_at", "server_at", "limits"]));
+      asObject(o, "hello", new Set(["v", "type", "re", "protocol", "capabilities", "pane_view_node", "connection", "actor", "lease_expires_at", "server_at", "limits"]));
       const actor = asObject(o.actor, "hello.actor", new Set(["principal", "display", "class"]));
       const limits = asObject(
         o.limits,
@@ -1053,6 +1055,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         re: asInt(o.re, "hello.re", 1),
         protocol: asInt(o.protocol, "hello.protocol", 1, 1) as 1,
         capabilities: caps,
+        pane_view_node: o.pane_view_node === undefined ? undefined : asString(o.pane_view_node, "hello.pane_view_node"),
         connection: asString(o.connection, "hello.connection"),
         actor: {
           principal: asString(actor.principal, "actor.principal"),
@@ -1196,6 +1199,20 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         at: asInt(o.at, "receipt.at", 0),
         lookup: o.lookup === undefined ? undefined : asBool(o.lookup, "receipt.lookup"),
         executor: o.executor,
+      };
+    }
+    case "pane_view": {
+      if (utf8ByteLength(raw) > 32 * 1024) throw new DecodeError("pane_view exceeds 32 KiB");
+      asObject(o, "pane_view", new Set(["v", "type", "re", "node", "session_id", "generation", "text", "truncated"]));
+      return {
+        v: 1,
+        type: "pane_view",
+        re: asInt(o.re, "pane_view.re", 1),
+        node: asString(o.node, "pane_view.node"),
+        session_id: asString(o.session_id, "pane_view.session_id"),
+        generation: asInt(o.generation, "pane_view.generation", 1),
+        text: asString(o.text, "pane_view.text"),
+        truncated: asBool(o.truncated, "pane_view.truncated"),
       };
     }
     case "live_rows": {

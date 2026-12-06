@@ -100,6 +100,7 @@ class FixtureState:
         self.grant_commands = False
         self.prepared_commands = {}
         self.grant_live_view = False
+        self.pane_view_node = None
         self.next_decide_refusal = None
         self.next_launch_session = None
         self.executor_view = None
@@ -310,8 +311,14 @@ def make_handler(state: FixtureState):
                             caps = ["observe", "activity"]
                             if state.grant_executor:
                                 caps.append("executor")
-                            if state.grant_commands and state.scenario != "requests_viewer":
+                            if state.grant_commands:
                                 caps.append("commands")
+                            if state.grant_live_view and "live_view" in msg["capabilities"]:
+                                caps.append("live_view")
+                            pane_capability = {}
+                            if state.pane_view_node and "pane_view" in msg["capabilities"]:
+                                caps.append("pane_view")
+                                pane_capability["pane_view_node"] = state.pane_view_node
                             ws_send_text(
                                 conn,
                                 json.dumps({
@@ -319,10 +326,8 @@ def make_handler(state: FixtureState):
                                     "type": "hello",
                                     "re": msg["id"],
                                     "protocol": 1,
-                                    "capabilities": ["observe", "activity"]
-                                    + (["executor"] if state.grant_executor else [])
-                                    + (["commands"] if state.grant_commands else [])
-                                    + (["live_view"] if (state.grant_live_view and "live_view" in msg["capabilities"]) else []),
+                                    "capabilities": caps,
+                                    **pane_capability,
                                     "connection": f"c_{state.ws_attempts}",
                                     "actor": {"principal": "p_1", "display": "owner", "class": "browser"},
                                     "lease_expires_at": 1795000010000,
@@ -720,6 +725,142 @@ def check_control_states(browser, origin, state):
     assert not failed, failed
 
 
+def check_pane_watch(browser, state, origin):
+    frame_start = len(state.client_frames)
+    with browser.new_context() as context:
+        page = context.new_page()
+        page.clock.install()
+        requests = []
+        page.on("request", lambda request: requests.append(request.url))
+        page.goto(f"{origin}/", wait_until="domcontentloaded")
+        page.locator("a[href='/login']").click()
+        tree = page.get_by_role("tree", name="Fleet")
+        node = tree.locator("[aria-level='2'][aria-label^='laptop-a,']")
+        node.focus()
+        page.keyboard.press("ArrowRight")
+        watch = page.get_by_role("button", name="Watch pane")
+        leaf = lambda generation: tree.locator(
+            f"""[data-tree-key='["executor","laptop-a","s-6",{generation}]']"""
+        )
+        leaf(1).click()
+        expect(watch).to_be_visible()
+        page.evaluate("""() => {
+            navigator.clipboard.writeText = () => { window.__paneClipboard = true; };
+            window.__setPaneVisibility = (visibilityState) => {
+                Object.defineProperty(document, "visibilityState", {configurable: true, value: visibilityState});
+                document.dispatchEvent(new Event("visibilitychange"));
+            };
+        }""")
+        pane = page.locator(".mc-pane")
+        close = page.get_by_role("button", name="Close pane")
+        frames = lambda: [msg for msg in state.client_frames[frame_start:] if msg["type"] == "pane_view"]
+        conn = state.ws_conns[-1]
+
+        def sent(count, generation):
+            deadline = time.monotonic() + 5
+            while len(frames()) < count:
+                assert time.monotonic() < deadline, f"Pane request {count} missing"
+                time.sleep(0.01)
+            msg = frames()[-1]
+            assert msg == {
+                "v": 1, "type": "pane_view", "id": msg["id"], "node": "laptop-a",
+                "session_id": "s-6", "generation": generation,
+            }
+            return msg
+
+        def reply(request, text, **overrides):
+            response = dict(
+                v=1, type="pane_view", re=request["id"], node=request["node"],
+                session_id=request["session_id"], generation=request["generation"],
+                text=text, truncated=False,
+            )
+            ws_send_text(conn, json.dumps(dict(response, **overrides)))
+
+        assert not frames()
+        watch.click()
+        first = sent(1, 1)
+        reply(first, "Wrong correlation", re=first["id"] + 1000)
+        expect(page.get_by_text("Loading pane…")).to_be_visible()
+        canary = (
+            '<img src="/pane-leak" onerror="window.__paneImage = true">'
+            '<a href="/pane-leak">literal link</a>\n'
+            '\x1b]8;;/pane-leak\x1b\\link\x1b]8;;\x07'
+            '\x1b]52;c;Y2FuYXJ5\x07\x1bPdevice\x1b\\\x1b[broken é🦊'
+        )
+        reply(first, canary, truncated=True)
+        expect(page.get_by_text("Pane snapshot truncated.")).to_be_visible()
+        assert pane.text_content() == canary
+        assert pane.locator("*").count() == 0
+        assert "monospace" in pane.evaluate("(el) => getComputedStyle(el).fontFamily")
+        assert not any(url.endswith("/pane-leak") for url in requests)
+        assert page.evaluate("() => [window.__paneImage, window.__paneClipboard]") == [None, None]
+        assert "pane-leak" not in page.evaluate("""() => Object.entries(localStorage)
+            .concat(Object.entries(sessionStorage)).flat().join()""")
+
+        page.clock.run_for(3_500)
+        assert len(frames()) == 1
+        page.clock.run_for(3_000)
+        second = sent(2, 1)
+        reply(second, "updated")
+        expect(pane).to_have_text("updated")
+        page.clock.run_for(6_000)
+        third = sent(3, 1)
+        page.clock.run_for(6_000)
+        assert len(frames()) == 3
+        page.evaluate("window.__setPaneVisibility('hidden')")
+        expect(pane).to_have_count(0)
+        reply(third, "late hidden")
+        page.clock.run_for(6_000)
+        assert len(frames()) == 3
+        expect(pane).to_have_count(0)
+
+        page.evaluate("window.__setPaneVisibility('visible')")
+        watch.click()
+        fourth = sent(4, 1)
+        leaf(2).click()
+        watch.click()
+        assert len(frames()) == 4
+        reply(fourth, "late old generation")
+        fifth = sent(5, 2)
+        reply(fifth, "Wrong generation", generation=1)
+        expect(pane).to_have_count(0)
+        page.clock.run_for(6_000)
+        sixth = sent(6, 2)
+        expect(pane).to_have_count(0)
+        reply(sixth, "current generation")
+        expect(pane).to_have_text("current generation")
+        page.clock.run_for(6_000)
+        seventh = sent(7, 2)
+        close.click()
+        expect(pane).to_have_count(0)
+        reply(seventh, "late closed")
+        page.clock.run_for(6_000)
+        assert len(frames()) == 7
+        expect(pane).to_have_count(0)
+
+        watch.click()
+        eighth = sent(8, 2)
+        reply(eighth, "before consent changed")
+        expect(pane).to_have_text("before consent changed")
+        page.clock.run_for(6_000)
+        ninth = sent(9, 2)
+        ws_send_text(conn, json.dumps({
+            "v": 1, "type": "error", "re": ninth["id"], "code": "not_found_or_denied", "fatal": False,
+        }))
+        expect(page.get_by_text("Pane unavailable.")).to_be_visible()
+        expect(pane).to_have_count(0)
+        page.clock.run_for(6_000)
+        assert len(frames()) == 9
+        close.click()
+        watch.click()
+        tenth = sent(10, 2)
+        reply(tenth, "before disconnect")
+        expect(pane).to_have_text("before disconnect")
+        ws_send_close(conn, 4403)
+        expect(pane).to_have_count(0)
+    print("Watch pane requires explicit open and keeps exact-generation snapshots inert and transient PASS")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--chromium", required=True)
@@ -815,7 +956,7 @@ def main():
                             for u in ws_urls:
                                 assert u in ws_allowlist, f"off-allowlist ws: {u}"
                             hello = state.client_hellos[-1]
-                            assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "live_view"]
+                            assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "live_view", "pane_view"]
                             assert hello["require"] == ["observe"]
                             rows = page.locator("[data-node='laptop-a'] tbody tr")
                             assert rows.nth(0).get_attribute("data-endpoint") == "b-input@laptop-a"
@@ -1108,6 +1249,7 @@ def main():
                     expect(selection.get_by_role("status")).to_have_text("Copied")
                     assert page.evaluate("() => window.__copiedAttach") == attach_command
                     print("tmux detail copies the exact owner command as inert text PASS")
+                    expect(selection.get_by_role("button", name="Watch pane")).to_have_count(0)
                     expect(selection.get_by_role("button", name="Watch live")).to_have_count(0)
                     expect(selection.get_by_role("button", name="Approve")).to_have_count(0)
                     sub = next(frame["sub"] for frame in state.client_frames[frame_start:]
@@ -1197,6 +1339,15 @@ def main():
                     )
                     page.wait_for_selector("text=Executor not in owner-trust or bridge mode.", timeout=5000)
                     ctx.close()
+
+                    state.pane_view_node = "laptop-a"
+                    state.executor_view = dict(state.executor_view, sessions=[
+                        *base_sessions,
+                        dict(base_sessions[5], generation=2),
+                    ])
+                    check_pane_watch(browser, state, origin)
+                    state.pane_view_node = None
+                    state.executor_view = dict(state.executor_view, sessions=base_sessions)
 
                     # LC-11 + Watch live: hidden without live_view, visible & clickable for owner with live_view, hidden for viewer.
                     state.grant_live_view = False
@@ -1564,7 +1715,7 @@ def main():
                     live_rows = page.locator("[data-live-session='session-7'] .mc-live-row")
                     expect(live_rows).to_have_count(len(state.live_rows), timeout=5000)
                     hello = state.client_hellos[-1]
-                    assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "live_view"], hello
+                    assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "live_view", "pane_view"], hello
                     cursors = [int(live_rows.nth(i).get_attribute("data-cursor")) for i in range(live_rows.count())]
                     assert cursors == sorted(cursors) == list(range(1, len(state.live_rows) + 1)), cursors
                     panel = page.locator("[data-live-session='session-7']")

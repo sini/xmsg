@@ -161,6 +161,10 @@
       {
         "tests": 1,
         "desc": "Mission Control unsafe template launch grant test"
+      },
+      {
+        "tests": 3,
+        "desc": "Mission Control pane view authority, audit, budget and log tests"
       }
     ]
   },

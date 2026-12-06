@@ -290,6 +290,27 @@ Harness support is listed only as verified end to end. None is listed yet: the
 read and the view are tested against fixtures shaped like `claude-agent-acp`,
 `codex-acp` and agy updates, not against a live harness session.
 
+### Watch a managed tmux pane
+
+<Status id="mission-control.pane-view" />
+
+**Watch pane** shows the current screen of a selected, running tmux execution.
+It refreshes at most every five seconds while its panel and tab are visible.
+The view clears when closed or when the execution changes. The browser displays
+plain text and has no terminal input or scrollback controls.
+
+Only an owner browser with `transcript`, `observe_full`, and scope over the
+executor can watch. A scoped grant using the owner preset does not enable
+pane viewing. Use the collector's configured local executor with
+observation enabled. On that executor, set `observe_pane: true` on the tmux
+multiplexer and use an explicit private socket. This opt-in defaults to off.
+Start a fresh managed session after enabling it so the executor records a
+pane binding.
+
+The screen may show credentials, tool output, and other secrets as printed by
+the TUI. Pane reads are audited with metadata, and the collector retains no pane
+text. This view is local to the collector's configured executor.
+
 ## Views
 
 - **Roster**: live node reachability, endpoint descriptors, coarse activity, and per-node detail.

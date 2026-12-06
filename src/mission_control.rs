@@ -37,6 +37,7 @@ pub(crate) mod limits;
 mod live_view;
 #[cfg(test)]
 mod live_view_tests;
+mod pane_view;
 #[allow(
     dead_code,
     reason = "Mission Control read-only hub staged before transport integration"
@@ -493,6 +494,7 @@ pub(crate) struct Issuer {
     authority: Arc<Authority>,
     key: Option<LessSafeKey>,
     commands: command::Commands,
+    pane_budget: pane_view::Budget,
     flows: Mutex<HashMap<[u8; 32], Flow>>,
     devices: device::Devices,
     refreshing: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
@@ -771,6 +773,7 @@ impl Issuer {
             authority,
             key: prepared.key,
             commands,
+            pane_budget: pane_view::Budget::default(),
             flows: Mutex::new(HashMap::new()),
             refreshing: Mutex::new(HashMap::new()),
         })

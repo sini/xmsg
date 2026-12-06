@@ -265,6 +265,11 @@ h1, h2, h3, h4, th {
   gap: 0.25rem;
 }
 
+.mc-pane {
+  font-family: monospace;
+  overflow-x: auto;
+  white-space: pre;
+}
 .mc-command-review {
   overflow-wrap: anywhere;
   white-space: pre-wrap;

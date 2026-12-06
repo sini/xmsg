@@ -107,6 +107,7 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
       CREATE TABLE IF NOT EXISTS startup_failures(session_id TEXT NOT NULL,generation INTEGER NOT NULL,failure TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS bus_registration_failures(session_id TEXT NOT NULL,generation INTEGER NOT NULL,report TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS execution_terminals(session_id TEXT NOT NULL,generation INTEGER NOT NULL,record TEXT NOT NULL,PRIMARY KEY(session_id,generation));
+      CREATE TABLE IF NOT EXISTS execution_pane_bindings(session_id TEXT NOT NULL,generation INTEGER NOT NULL,record TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS bus_addresses(session_id TEXT NOT NULL,generation INTEGER NOT NULL,address TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS replacements(admission_id INTEGER PRIMARY KEY,session_id TEXT NOT NULL,from_generation INTEGER NOT NULL,reason TEXT NOT NULL,note TEXT,state TEXT NOT NULL,record TEXT,next_workspace TEXT,created_at INTEGER NOT NULL);
       CREATE UNIQUE INDEX IF NOT EXISTS replacements_active ON replacements(session_id) WHERE state IN('admitted','stopped');").map_err(storage)?;
@@ -1086,8 +1087,13 @@ impl Journal {
         &mut self,
         id: &ExecutionIdentity,
         attach: &crate::protocol::TerminalAttach,
+        pane_binding: Option<&crate::pane_view::Binding>,
     ) -> Result<(), ErrorCode> {
-        let changed = self.db.execute(
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(journal::metadata_error)?;
+        let changed = tx.execute(
             "INSERT INTO execution_terminals SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?4 AND state='spawn_intent')",
             params![
                 id.session_id,
@@ -1100,7 +1106,18 @@ impl Journal {
         if changed != 1 {
             return Err(ErrorCode::RequestConflict);
         }
-        Ok(())
+        if let Some(binding) = pane_binding {
+            tx.execute(
+                "INSERT INTO execution_pane_bindings VALUES(?1,?2,?3)",
+                params![
+                    id.session_id,
+                    integer(id.generation)?,
+                    serde_json::to_string(binding).map_err(storage)?
+                ],
+            )
+            .map_err(journal::metadata_error)?;
+        }
+        tx.commit().map_err(journal::metadata_error)
     }
     pub(crate) fn set_bus_address(
         &mut self,

@@ -1092,7 +1092,7 @@ pub(super) enum ExecutorOutcome {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum ExchangeError {
+pub(super) enum ExchangeError {
     Unreachable,
     Unattested,
     MalformedRequest,
@@ -1318,7 +1318,23 @@ fn encode(call: &impl Serialize) -> Result<Vec<u8>, ExchangeError> {
     Ok(payload)
 }
 
+pub(super) fn exchange_bounded<T: serde::de::DeserializeOwned>(
+    socket: &Path,
+    call: &impl Serialize,
+    max_reply: usize,
+) -> Result<WireReply<T>, ExchangeError> {
+    exchange_with_limit(socket, &encode(call)?, max_reply)
+}
+
 fn exchange(socket: &Path, payload: &[u8]) -> Result<WireReply<ControlReply>, ExchangeError> {
+    exchange_with_limit(socket, payload, MAX_REPLY_BYTES)
+}
+
+fn exchange_with_limit<T: serde::de::DeserializeOwned>(
+    socket: &Path,
+    payload: &[u8],
+    max_reply: usize,
+) -> Result<WireReply<T>, ExchangeError> {
     use crate::client::caller_attribution as wire;
     let uid = crate::agent::current_uid();
     let endpoint = match wire::private_socket(socket, uid) {
@@ -1368,13 +1384,13 @@ fn exchange(socket: &Path, payload: &[u8]) -> Result<WireReply<ControlReply>, Ex
             Err(_) => return Err(ExchangeError::Ambiguous),
         };
         if let Some(end) = bytes[..count].iter().position(|byte| *byte == b'\n') {
-            if line.len() + end > MAX_REPLY_BYTES || end + 1 != count {
+            if line.len() + end > max_reply || end + 1 != count {
                 return Err(ExchangeError::Ambiguous);
             }
             line.extend_from_slice(&bytes[..end]);
             return serde_json::from_slice(&line).map_err(|_| ExchangeError::Ambiguous);
         }
-        if line.len() + count > MAX_REPLY_BYTES {
+        if line.len() + count > max_reply {
             return Err(ExchangeError::Ambiguous);
         }
         line.extend_from_slice(&bytes[..count]);

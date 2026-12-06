@@ -1448,7 +1448,7 @@ fn settle_stopped(
 /// When a process started, in the kernel's clock ticks since boot; with the pid it names one
 /// process for good. `None` where it cannot be read (no Linux /proc), which leaves the process
 /// unverifiable, so it is never fenced.
-fn process_start(pid: u32) -> Option<u64> {
+pub(crate) fn process_start(pid: u32) -> Option<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // Field 22; the command name before it is parenthesised and may hold spaces.
     stat.rsplit_once(')')?
@@ -1460,7 +1460,7 @@ fn process_start(pid: u32) -> Option<u64> {
 }
 
 /// This boot's (or pod sandbox's) id; `None` where it cannot be read.
-fn boot_id() -> Option<String> {
+pub(crate) fn boot_id() -> Option<String> {
     let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
     Some(id.trim().to_owned()).filter(|id| !id.is_empty())
 }

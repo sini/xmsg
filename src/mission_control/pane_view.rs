@@ -1,0 +1,596 @@
+//! One transient, scoped read of an executor's live tmux generation.
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::json;
+
+use super::authority::{Class, Grants, Permission, Record, Scope, State};
+use super::executor_wire::{ExecutorConfig, WireReply};
+use super::request::Code;
+use super::Issuer;
+
+pub(super) const MAX_FRAME: usize = 32 * 1024;
+const REFRESH: Duration = Duration::from_secs(5);
+const WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+pub(super) struct Budget(Mutex<Counts>);
+
+#[derive(Default)]
+struct Counts {
+    records: HashMap<String, (Instant, bool)>,
+    attempts: VecDeque<Instant>,
+    live: usize,
+}
+
+pub(super) struct Slot {
+    issuer: Arc<Issuer>,
+    record: String,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if let Ok(mut counts) = self.issuer.pane_budget.0.lock() {
+            counts.live -= 1;
+            if let Some((_, active)) = counts.records.get_mut(&self.record) {
+                *active = false;
+            }
+        }
+    }
+}
+
+impl Budget {
+    fn reserve(&self, record: &str, now: Instant) -> Result<(), Code> {
+        let mut counts = self.0.lock().map_err(|_| Code::Unavailable)?;
+        counts
+            .records
+            .retain(|_, (at, active)| *active || now.duration_since(*at) < REFRESH);
+        while counts
+            .attempts
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= WINDOW)
+        {
+            counts.attempts.pop_front();
+        }
+        if counts.live >= 2 || counts.attempts.len() >= 60 || counts.records.contains_key(record) {
+            return Err(Code::RateLimited);
+        }
+        counts.records.insert(record.into(), (now, true));
+        counts.attempts.push_back(now);
+        counts.live += 1;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Snapshot {
+    pub text: String,
+    pub truncated: bool,
+}
+
+pub(super) fn configured<'a>(issuer: &'a Issuer, record: &Record) -> Option<&'a ExecutorConfig> {
+    issuer
+        .config
+        .executor
+        .as_ref()
+        .filter(|exec| exec.observe && entitled(record, &exec.node))
+}
+
+fn entitled(record: &Record, node: &str) -> bool {
+    record.class == Class::Browser
+        && record.grants == Grants::Owner
+        && record.grants.has_permission(Permission::Transcript)
+        && record.grants.has_permission(Permission::ObserveFull)
+        && record.grants.allows_executor_node(node)
+}
+
+fn audit(
+    state: &State,
+    record: &Record,
+    action: &str,
+    target: &Scope,
+    outcome: &str,
+) -> Result<(), Code> {
+    let Scope::LiveView {
+        node, session_id, ..
+    } = target
+    else {
+        return Err(Code::BadMessage);
+    };
+    let scope = serde_json::to_string(&[target]).map_err(|_| Code::Unavailable)?;
+    state.conn.execute(
+        "INSERT INTO audit (at,action,principal,record_id,node,endpoint,verb,read_scope,outcome)
+         VALUES (?1,?2,?3,?4,?5,?6,'pane_view',?7,?8)",
+        rusqlite::params![crate::storage::now_epoch_secs(), action, record.principal, record.record_id,
+            node, session_id, scope, outcome],
+    ).map_err(|_| Code::Unavailable)?;
+    Ok(())
+}
+
+pub(super) fn complete(
+    issuer: &Issuer,
+    state: &State,
+    record: &Record,
+    target: &Scope,
+    bytes: usize,
+) -> bool {
+    let Scope::LiveView { node, .. } = target else {
+        return false;
+    };
+    state
+        .command_record(&record.record_id)
+        .is_ok_and(|current| {
+            configured(issuer, &current).is_some_and(|exec| exec.node == *node)
+                && audit(
+                    state,
+                    &current,
+                    "pane_view_complete",
+                    target,
+                    &format!("ok:{bytes}"),
+                )
+                .is_ok()
+        })
+}
+
+pub(super) async fn capture(
+    issuer: &Arc<Issuer>,
+    record: &Record,
+    target: &Scope,
+) -> Result<Snapshot, Code> {
+    let Scope::LiveView {
+        node,
+        session_id,
+        generation,
+    } = target
+    else {
+        return Err(Code::BadMessage);
+    };
+    let (socket, current, slot) = {
+        let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
+        let current = state
+            .command_record(&record.record_id)
+            .map_err(|_| Code::NotFoundOrDenied)?;
+        let exec = configured(issuer, &current)
+            .filter(|exec| exec.node == *node)
+            .ok_or(Code::NotFoundOrDenied)?;
+        if state.node_masked(node) {
+            return Err(Code::NotFoundOrDenied);
+        }
+        issuer
+            .pane_budget
+            .reserve(&record.record_id, Instant::now())?;
+        let slot = Slot {
+            issuer: issuer.clone(),
+            record: record.record_id.clone(),
+        };
+        audit(&state, &current, "pane_view_intent", target, "started")?;
+        (exec.lifecycle_socket.clone(), current, slot)
+    };
+    let session_id = session_id.clone();
+    let generation = *generation;
+    let result = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        read(&socket, &session_id, generation)
+    })
+    .await
+    .map_err(|_| Code::Unavailable)?;
+    if result.is_err() {
+        let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
+        audit(
+            &state,
+            &current,
+            "pane_view_complete",
+            target,
+            "unavailable",
+        )?;
+    }
+    result
+}
+
+fn read(socket: &Path, session_id: &str, generation: u64) -> Result<Snapshot, Code> {
+    let call = json!({"pane_view":{"session_id":session_id,"generation":generation}});
+    let response = super::executor_wire::exchange_bounded::<Snapshot>(socket, &call, MAX_FRAME)
+        .map_err(|_| Code::Unavailable)?;
+    match response {
+        WireReply::Error { code }
+            if matches!(code.as_str(), "grant_denied" | "stale_generation") =>
+        {
+            Err(Code::NotFoundOrDenied)
+        }
+        WireReply::Ok { result }
+            if result.text.len() < MAX_FRAME
+                && result.text.lines().count() <= 50
+                && result.text.chars().all(|c| c == '\n' || !c.is_control()) =>
+        {
+            Ok(result)
+        }
+        _ => Err(Code::Unavailable),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::authority::GrantPreset;
+    use super::*;
+    use crate::enroll_oidc::signed_fixture::Fixture;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn pane_rate_limits_record_node_and_concurrency() {
+        let budget = Budget::default();
+        let now = Instant::now();
+        budget.reserve("a", now).unwrap();
+        assert_eq!(budget.reserve("a", now), Err(Code::RateLimited));
+        budget.reserve("b", now).unwrap();
+        assert_eq!(budget.reserve("c", now), Err(Code::RateLimited));
+        let release = |record: &str| {
+            let mut state = budget.0.lock().unwrap();
+            state.live -= 1;
+            state.records.get_mut(record).unwrap().1 = false;
+        };
+        release("a");
+        release("b");
+        assert_eq!(
+            budget.reserve("a", now + REFRESH / 2),
+            Err(Code::RateLimited)
+        );
+        for index in 0..58 {
+            let record = format!("test-{index}");
+            budget.reserve(&record, now + REFRESH).unwrap();
+            release(&record);
+        }
+        assert_eq!(budget.reserve("new", now + REFRESH), Err(Code::RateLimited));
+        budget.reserve("a", now + WINDOW).unwrap();
+    }
+
+    const CANARY: &str = "pane-fixture-only-content-7ba4";
+    const LOG_CONTROL: &str = "XMSG_PANE_LOG_SCAN_CONTROL";
+
+    #[test]
+    fn pane_payload_has_no_process_log_output() {
+        let run = |plant| {
+            let mut process = std::process::Command::new(std::env::current_exe().unwrap());
+            process.args([
+                "--exact",
+                "mission_control::pane_view::tests::pane_authority_audit_and_transient_payload",
+                "--nocapture",
+            ]);
+            if plant {
+                process.env(LOG_CONTROL, "1");
+            } else {
+                process.env_remove(LOG_CONTROL);
+            }
+            let result = process.output().unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert!(
+                String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "inner test did not run"
+            );
+            [result.stdout, result.stderr].iter().any(|stream| {
+                stream
+                    .windows(CANARY.len())
+                    .any(|part| part == CANARY.as_bytes())
+            })
+        };
+        assert!(run(true), "log scanner missed the planted canary");
+        assert!(!run(false), "pane canary reached collector logs");
+    }
+
+    #[tokio::test]
+    async fn pane_authority_audit_and_transient_payload() {
+        if std::env::var_os(LOG_CONTROL).is_some() {
+            eprintln!("{CANARY}");
+            return;
+        }
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("pane.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut cfg = super::super::tests::config(&oidc.issuer());
+        cfg.executor = Some(ExecutorConfig {
+            lifecycle_socket: socket,
+            node: "fixture.node".into(),
+            observe: true,
+            commands: Vec::new(),
+            poll_ms: 5000,
+            approval_socket: None,
+            approval_credential_file: None,
+        });
+        let issuer = super::super::tests::issuer_with_config(&oidc, &dir, false, cfg).await;
+        let (owner, native, delegated) =
+            super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let node = "fixture.node";
+        let target = Scope::LiveView {
+            node: node.into(),
+            session_id: "session-42".into(),
+            generation: 4,
+        };
+        for class in [
+            Class::Native,
+            Class::Machine,
+            Class::Delegated,
+            Class::Viewer,
+        ] {
+            let mut record = owner.record.clone();
+            record.class = class;
+            assert!(!entitled(&record, node), "admitted {class:?}");
+        }
+        for (preset, permissions, scope) in [
+            (
+                GrantPreset::Operator,
+                vec![Permission::ObserveFull, Permission::Transcript],
+                node,
+            ),
+            (
+                GrantPreset::Owner,
+                vec![Permission::ObserveFull, Permission::Transcript],
+                node,
+            ),
+            (GrantPreset::Owner, vec![Permission::ObserveFull], node),
+            (GrantPreset::Owner, vec![Permission::Transcript], node),
+            (
+                GrantPreset::Owner,
+                vec![Permission::ObserveFull, Permission::Transcript],
+                "other.node",
+            ),
+        ] {
+            let mut record = owner.record.clone();
+            record.grants = Grants::Granted {
+                preset: Some(preset),
+                permissions,
+                scope: vec![Scope::Node { node: scope.into() }],
+                grant_name: "synthetic".into(),
+            };
+            assert!(!entitled(&record, node), "admitted {preset:?}");
+        }
+        issuer
+            .authority
+            .edit_fixture_record(&owner.record.record_id, |record| {
+                record.grants = Grants::Granted {
+                    preset: Some(GrantPreset::Owner),
+                    permissions: GrantPreset::Owner.permissions(),
+                    scope: vec![Scope::Node { node: node.into() }],
+                    grant_name: "scoped-owner".into(),
+                };
+            });
+        assert_eq!(
+            capture(&issuer, &owner.record, &target).await.unwrap_err(),
+            Code::NotFoundOrDenied
+        );
+        issuer
+            .authority
+            .edit_fixture_record(&owner.record.record_id, |record| {
+                record.grants = Grants::Owner;
+            });
+        assert!(capture(&issuer, &native.record, &target).await.is_err());
+        assert!(capture(&issuer, &delegated.record, &target).await.is_err());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        let trigger = |action: &str| {
+            issuer
+                .authority
+                .locked()
+                .unwrap()
+                .conn
+                .execute_batch(&format!(
+                    "CREATE TEMP TRIGGER fault BEFORE INSERT ON audit WHEN NEW.action='{action}'
+                 BEGIN SELECT RAISE(ABORT,'fixture audit unavailable'); END;"
+                ))
+                .unwrap();
+        };
+        let clear_trigger = || {
+            issuer
+                .authority
+                .locked()
+                .unwrap()
+                .conn
+                .execute_batch("DROP TRIGGER fault")
+                .unwrap()
+        };
+        trigger("pane_view_intent");
+        assert_eq!(
+            capture(&issuer, &owner.record, &target).await.unwrap_err(),
+            Code::Unavailable
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        clear_trigger();
+        *issuer.pane_budget.0.lock().unwrap() = Counts::default();
+
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::header, Message};
+
+        let collector =
+            crate::observe_collector::tests::Fixture::command_fixture(issuer.clone()).await;
+        let url = format!(
+            "{}/v1/mission-control/session",
+            collector.url.replacen("http:", "ws:", 1)
+        );
+        let mut request = url.into_client_request().unwrap();
+        request.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            "xmsg.mission-control.v1".parse().unwrap(),
+        );
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, "https://collector.example".parse().unwrap());
+        request.headers_mut().insert(
+            header::COOKIE,
+            format!("{}={}", super::super::SESSION_COOKIE, owner.handle)
+                .parse()
+                .unwrap(),
+        );
+        let (mut ws, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio_tungstenite::connect_async(request),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        ws.send(Message::Text(
+            json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":["pane_view"]})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let hello: serde_json::Value = tokio::time::timeout(Duration::from_secs(5), async {
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(hello["capabilities"], json!(["pane_view"]));
+        assert_eq!(hello["pane_view_node"], node);
+
+        let fake_issuer = issuer.clone();
+        let fake = std::thread::spawn(move || {
+            for fault in [false, true] {
+                let expires = Instant::now() + Duration::from_secs(4);
+                let mut peer = loop {
+                    match listener.accept() {
+                        Ok((peer, _)) => break peer,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < expires =>
+                        {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("test capture was not attempted: {error}"),
+                    }
+                };
+                peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut input = String::new();
+                BufReader::new(&peer).read_line(&mut input).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&input).unwrap(),
+                    json!({"pane_view":{"session_id":"session-42","generation":4}})
+                );
+                if fault {
+                    fake_issuer.authority.locked().unwrap().conn.execute_batch(
+                    "CREATE TEMP TRIGGER fault BEFORE INSERT ON audit WHEN NEW.action='pane_view_complete'
+                     BEGIN SELECT RAISE(ABORT,'fixture release audit unavailable'); END;"
+                ).unwrap();
+                }
+                writeln!(
+                    peer,
+                    "{}",
+                    json!({"status":"ok","result":{"text":CANARY,"truncated":false}})
+                )
+                .unwrap();
+            }
+        });
+        for (id, fault) in [(2, false), (3, true)] {
+            *issuer.pane_budget.0.lock().unwrap() = Counts::default();
+            ws.send(Message::Text(
+                json!({"v":1,"type":"pane_view","id":id,"node":node,
+                    "session_id":"session-42","generation":4})
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let view: serde_json::Value = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Message::Text(frame) = ws.next().await.unwrap().unwrap() {
+                        if fault {
+                            assert!(
+                                !frame.contains(CANARY),
+                                "audit failure released pane content"
+                            );
+                        }
+                        let body: serde_json::Value = serde_json::from_str(&frame).unwrap();
+                        if body["re"] == id {
+                            break body;
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            if fault {
+                assert_eq!(view["type"], "error");
+                assert_eq!(view["code"], "not_found_or_denied");
+            } else {
+                assert_eq!(
+                    view,
+                    json!({"v":1,"type":"pane_view","re":id,"node":node,
+                    "session_id":"session-42","generation":4,"text":CANARY,"truncated":false})
+                );
+            }
+        }
+        fake.join().unwrap();
+        clear_trigger();
+        let state = issuer.authority.locked().unwrap();
+        let database: String = state
+            .conn
+            .query_row("PRAGMA database_list", [], |row| row.get(2))
+            .unwrap();
+        assert!(Path::new(&database).is_file());
+        let contains = |file: &str| {
+            std::fs::read(file).is_ok_and(|bytes| {
+                bytes
+                    .windows(CANARY.len())
+                    .any(|window| window == CANARY.as_bytes())
+            })
+        };
+        let planted = dir.path().join("planted-control");
+        std::fs::write(&planted, CANARY).unwrap();
+        assert!(
+            contains(planted.to_str().unwrap()),
+            "canary scan control failed"
+        );
+        for file in [
+            database.clone(),
+            format!("{database}-wal"),
+            format!("{database}-journal"),
+        ] {
+            assert!(!contains(&file), "pane canary persisted to collector state");
+        }
+        fn scan(path: &Path, contains: &impl Fn(&str) -> bool) {
+            for entry in std::fs::read_dir(path).unwrap() {
+                let entry = entry.unwrap();
+                let kind = entry.file_type().unwrap();
+                if kind.is_dir() {
+                    scan(&entry.path(), contains);
+                } else if kind.is_file() {
+                    assert!(
+                        !contains(entry.path().to_str().unwrap()),
+                        "pane canary persisted"
+                    );
+                }
+            }
+        }
+        scan(collector.files_path(), &contains);
+        drop(state);
+        let rows = issuer.authority.audit_records().unwrap();
+        assert!(
+            rows.iter().any(|entry| {
+                entry.action == "pane_view_complete"
+                    && entry.read_scope.as_deref() == Some(std::slice::from_ref(&target))
+                    && entry.outcome.as_deref() == Some(format!("ok:{}", CANARY.len()).as_str())
+            }),
+            "{rows:?}"
+        );
+        issuer.authority.revoke(&owner.record.record_id).unwrap();
+        assert!(!complete(
+            &issuer,
+            &issuer.authority.locked().unwrap(),
+            &owner.record,
+            &target,
+            CANARY.len()
+        ));
+    }
+}

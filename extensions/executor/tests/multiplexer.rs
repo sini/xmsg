@@ -298,6 +298,7 @@ fn configuration(root: &Path, tmux: PinnedExecutable, quit_keys: Vec<String>) ->
         owner_trust: true,
         startup_timeout_ms: None,
         multiplexers: vec![MultiplexerConfig {
+            observe_pane: false,
             adapter: MultiplexerKind::Tmux,
             executable: tmux,
             socket: Some(root.join("tmux.sock")),
@@ -1797,4 +1798,313 @@ fn multiplexer_starter_timeout_records_composer_phase() {
     );
     assert!(failed["attach"].is_null(), "{failed}");
     assert!(!f.tmux(&["has-session", "-t", "=xmsg-team-session-1-g1"]).0);
+}
+
+fn read_pane(f: &Fixture, generation: u64) -> Value {
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::net::UnixStream,
+    };
+    let mut stream = UnixStream::connect(&f.configuration.paths.lifecycle_socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    writeln!(
+        stream,
+        "{}",
+        json!({"pane_view":{"session_id":"session-1","generation":generation}})
+    )
+    .unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+#[test]
+fn pane_view_requires_source_consent_and_a_recorded_live_binding() {
+    let Some(off) = start(&[]) else { return };
+    assert_eq!(
+        read_pane(&off, 1),
+        json!({"status":"error","code":"not_supported"})
+    );
+    drop(off);
+    let f = start_with(&[], |_, _, config| {
+        config.multiplexers[0].observe_pane = true
+    })
+    .unwrap();
+    let status = f.dispatch();
+    let session = status["attach"]["session"].as_str().unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !f.screen(session).contains(&f.token) {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(f.tmux(&["new-session", "-d", "-s", "other"]).0);
+    let view = read_pane(&f, 1);
+    assert_eq!(view["status"], "ok", "{view}");
+    assert!(view["result"]["text"].as_str().unwrap().contains(&f.token));
+    assert_eq!(read_pane(&f, 2)["code"], "stale_generation");
+
+    let db = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+    let rows: i64 = db.query_row(
+        "SELECT COUNT(*) FROM audit WHERE request_id LIKE 'session-1:1:%' AND principal LIKE 'local-collector:uid=%' AND event LIKE 'pane_view_%'",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(rows, 2);
+    let retained: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM audit WHERE instr(event, ?1) > 0",
+            [&f.token],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(retained, 0);
+
+    for event in ["pane_view_intent", "pane_view_success:%"] {
+        db.execute_batch(&format!(
+            "CREATE TRIGGER reject_pane_audit BEFORE INSERT ON audit WHEN NEW.event LIKE '{event}' BEGIN SELECT RAISE(ABORT, 'test audit fault'); END;"
+        )).unwrap();
+        assert_eq!(read_pane(&f, 1)["code"], "storage");
+        db.execute_batch("DROP TRIGGER reject_pane_audit").unwrap();
+    }
+    let target = format!("{session}:");
+    assert!(
+        f.tmux(&["resize-window", "-t", &target, "-x", "161", "-y", "51"])
+            .0
+    );
+    assert_eq!(read_pane(&f, 1)["code"], "resource_limit");
+    assert!(
+        f.tmux(&["resize-window", "-t", &target, "-x", "160", "-y", "50"])
+            .0
+    );
+    assert_eq!(read_pane(&f, 1)["status"], "ok");
+    let pane = status["attach"]["pane"].as_str().unwrap();
+    assert!(f.tmux(&["rename-session", "-t", session, "moved"]).0);
+    assert!(
+        f.tmux(&["display-message", "-p", "-t", pane, "#{pane_id}"])
+            .0
+    );
+    assert_eq!(read_pane(&f, 1)["code"], "stale_generation");
+}
+
+fn start_pane_capture_fixture(action: &str) -> Option<Fixture> {
+    start_with(&[], |tmux, socket, config| {
+        let wrapper = socket.with_file_name("capture-tmux");
+        std::fs::write(
+            &wrapper,
+            format!(
+                r#"#!/bin/sh
+case " $* " in
+    *" capture-pane "*)
+        {action}
+        ;;
+esac
+exec '{}' "$@"
+"#,
+                tmux.display(),
+                action = action
+                    .replace("TMUX_BIN", tmux.to_str().unwrap())
+                    .replace("SOCKET", socket.to_str().unwrap()),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        config.multiplexers[0].observe_pane = true;
+        config.multiplexers[0].executable = pinned(wrapper);
+    })
+}
+
+#[test]
+fn pane_view_rechecks_binding_after_capturing_text() {
+    let Some(f) = start_pane_capture_fixture(
+        r#"content=$('TMUX_BIN' "$@") || exit
+        case "$content" in
+            *"fake-tui ready "*) ;;
+            *) exit 1 ;;
+        esac
+        'TMUX_BIN' -S 'SOCKET' rename-session -t '=xmsg-team-session-1-g1' moved || exit
+        printf '%s\n' "$content"
+        exit 0"#,
+    ) else {
+        return;
+    };
+    let status = f.dispatch();
+    let pane = status["attach"]["pane"].as_str().unwrap();
+    let session = status["attach"]["session"].as_str().unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !f.screen(session).contains(&f.token) {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        read_pane(&f, 1),
+        json!({"status":"error","code":"stale_generation"})
+    );
+    let (ok, name) = f.tmux(&["display-message", "-p", "-t", pane, "#{session_name}"]);
+    assert!(ok);
+    assert_eq!(name.trim(), "moved");
+}
+
+#[test]
+fn pane_view_stall_is_reaped_without_blocking_stop_admission() {
+    let Some(f) = start_pane_capture_fixture(
+        r#"printf '%s\n' "$$" > 'SOCKET.capture-pid'
+        while :; do :; done"#,
+    ) else {
+        return;
+    };
+    f.dispatch();
+    let marker = f.socket.with_extension("sock.capture-pid");
+    std::thread::scope(|scope| {
+        let capture = scope.spawn(|| read_pane(&f, 1));
+        let until = Instant::now() + Duration::from_secs(3);
+        let pid = loop {
+            if let Ok(text) = std::fs::read_to_string(&marker) {
+                if let Ok(pid) = text.trim().parse::<u64>() {
+                    break pid;
+                }
+            }
+            assert!(
+                Instant::now() < until,
+                "the capture never reached the stall"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(alive(pid), "the capture must be stalled when Stop starts");
+        f.stop(json!({}));
+        assert!(alive(pid), "Stop admission waited for the stalled capture");
+        assert_eq!(
+            capture.join().unwrap(),
+            json!({"status":"error","code":"deadline_expired"})
+        );
+        assert!(!alive(pid), "the executor failed to reap the capture");
+    });
+    f.status_until("stopped after capture stall", |s| s["state"] == "stopped");
+}
+
+#[test]
+fn pane_view_refuses_replaced_generation_after_capture() {
+    let Some(f) = start_pane_capture_fixture(
+        r#"content=$('TMUX_BIN' "$@") || exit
+        : > 'SOCKET.captured'
+        while [ ! -f 'SOCKET.release' ]; do :; done
+        printf '%s\n' "$content"
+        exit 0"#,
+    ) else {
+        return;
+    };
+    let status = f.dispatch();
+    let pane = status["attach"]["pane"].as_str().unwrap();
+    let session = status["attach"]["session"].as_str().unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !f.screen(session).contains(&f.token) {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let journal = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+    let captured = f.socket.with_extension("sock.captured");
+    let release = f.socket.with_extension("sock.release");
+    std::thread::scope(|scope| {
+        let read = scope.spawn(|| read_pane(&f, 1));
+        let until = Instant::now() + Duration::from_secs(3);
+        while !captured.exists() {
+            assert!(Instant::now() < until, "capture did not reach its barrier");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            journal
+                .execute(
+                    "UPDATE sessions SET generation=2 WHERE id='session-1' AND generation=1",
+                    [],
+                )
+                .unwrap(),
+            1
+        );
+        std::fs::write(release, []).unwrap();
+        assert_eq!(
+            read.join().unwrap(),
+            json!({"status":"error","code":"stale_generation"})
+        );
+    });
+    assert_eq!(
+        f.tmux(&["display-message", "-p", "-t", pane, "#{pane_dead}"])
+            .1
+            .trim(),
+        "0"
+    );
+}
+
+#[test]
+fn pane_view_refuses_a_pane_moved_to_another_window() {
+    let Some(f) = start_with(&[], |_, _, config| {
+        config.multiplexers[0].observe_pane = true
+    }) else {
+        return;
+    };
+    let status = f.dispatch();
+    let attach = &status["attach"];
+    let pane = attach["pane"].as_str().unwrap();
+    let session = attach["session"].as_str().unwrap();
+    let identity = [
+        "display-message",
+        "-p",
+        "-t",
+        pane,
+        "#{session_id} #{window_id} #{pane_pid}",
+    ];
+    let (ok, before) = f.tmux(&identity);
+    assert!(ok);
+    assert_eq!(read_pane(&f, 1)["status"], "ok");
+    assert!(f.tmux(&["split-window", "-d", "-t", pane]).0);
+    assert!(
+        f.tmux(&["break-pane", "-d", "-s", pane, "-t", &format!("{session}:")])
+            .0
+    );
+    let (ok, after) = f.tmux(&identity);
+    assert!(ok);
+    let before: Vec<_> = before.split_whitespace().collect();
+    let after: Vec<_> = after.split_whitespace().collect();
+    assert_eq!(before[0], after[0], "session id");
+    assert_ne!(before[1], after[1], "window id");
+    assert_eq!(before[2], after[2], "pane pid");
+    assert_eq!(
+        read_pane(&f, 1),
+        json!({"status":"error","code":"stale_generation"})
+    );
+}
+
+#[test]
+fn pane_view_excludes_scrollback() {
+    let Some(f) = start_with(&[], |_, _, config| {
+        config.multiplexers[0].observe_pane = true
+    }) else {
+        return;
+    };
+    let status = f.dispatch();
+    let attach = &status["attach"];
+    let pane = attach["pane"].as_str().unwrap();
+    let session = attach["session"].as_str().unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !f.screen(session).contains(&f.token) {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut keys = vec!["send-keys", "-t", pane];
+    keys.extend(std::iter::repeat_n("Enter", 100));
+    assert!(f.tmux(&keys).0);
+    let until = Instant::now() + Duration::from_secs(10);
+    while f.screen(session).contains(&f.token) {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (ok, history) = f.tmux(&["capture-pane", "-p", "-t", pane, "-S", "-200"]);
+    assert!(
+        ok && history.contains(&f.token),
+        "canary must still be in scrollback"
+    );
+    let view = read_pane(&f, 1);
+    assert_eq!(view["status"], "ok", "{view}");
+    assert!(!view["result"]["text"].as_str().unwrap().contains(&f.token));
+    assert_eq!(view["result"]["truncated"], false);
 }

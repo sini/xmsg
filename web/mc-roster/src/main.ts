@@ -1,4 +1,4 @@
-import { executorSelection, type TreeSelection } from "./session-panel.ts";
+import { executorSelection, sessionPanel, type TreeSelection } from "./session-panel.ts";
 import { executorCommandEnabled, reviewMatches } from "./commands.ts";
 import type { CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import { CLIENT_DEFAULTS, RosterStore } from "./projection.ts";
@@ -7,6 +7,7 @@ import type { ServerMessage } from "./protocol.ts";
 import { RosterRenderer } from "./render.ts";
 import { executorTargets, hostGroup } from "./tree.ts";
 
+const PANE_REFRESH_MS = 5_000;
 const RECONNECT_BASE_MS = CLIENT_DEFAULTS.reconnect_base_ms;
 const RECONNECT_CAP_MS = CLIENT_DEFAULTS.reconnect_cap_ms;
 const RECONNECT_MAX_ATTEMPTS = CLIENT_DEFAULTS.reconnect_max_attempts;
@@ -45,6 +46,16 @@ class MissionControlClient {
   private subscriptionLimit = 16;
   private treeSelection: TreeSelection | null = null;
   private offeredLive = false;
+  private paneNode: string | undefined;
+  private pane: {
+    key: string;
+    nextAt: number;
+    requestId?: number;
+    snapshot?: { text: string; truncated: boolean };
+    unavailable?: boolean;
+  } | null = null;
+  // A retired panel still occupies the request slot until its response arrives.
+  private paneInFlight: number | null = null;
   private readonly pendingCommands = new Map<
     number,
     { key: string; requestId: string; choice: "approve" | "deny"; phase: "prepare" | "commit" }
@@ -61,6 +72,11 @@ class MissionControlClient {
 
   start(): void {
     window.addEventListener("hashchange", () => this.followHash());
+    document.addEventListener("visibilitychange", () => this.renderNow());
+    window.addEventListener("pagehide", () => {
+      this.pane = null;
+      this.renderNow();
+    });
     this.renderNow();
     this.connect();
     this.uiTickTimer = window.setInterval(() => {
@@ -69,6 +85,8 @@ class MissionControlClient {
   }
 
   private renderNow(): void {
+    const paneTarget = this.paneTarget();
+    this.refreshPane(paneTarget);
     this.renderer.render(this.store, Date.now(), {
       onSelectNode: (nodeName) => {
         this.pendingLaunch = null;
@@ -113,6 +131,11 @@ class MissionControlClient {
         this.view = view;
         this.syncExecutorSubs();
       },
+      pane: this.pane,
+      onTogglePane: paneTarget ? () => {
+        this.pane = this.pane ? null : { key: paneTarget.key, nextAt: 0 };
+        this.renderNow();
+      } : undefined,
       onStopLive: () => {
         window.location.hash = "";
       },
@@ -127,6 +150,69 @@ class MissionControlClient {
         }
       },
     });
+  }
+
+  private paneTarget() {
+    const { selectedNode: node, selectedExecutorSub } = this.store;
+    const sub = selectedExecutorSub ? this.store.subs.get(selectedExecutorSub) : undefined;
+    const selection = this.treeSelection;
+    if (this.viewer || this.ws?.readyState !== WebSocket.OPEN || this.store.stoppedAuth ||
+        document.visibilityState !== "visible" || !this.store.capabilities.includes("pane_view") ||
+        !node || node !== this.paneNode || selection?.kind !== "executor" ||
+        !this.store.subs.get("fleet")?.synced || !sub?.active || !sub.synced ||
+        this.store.nodes.get(node)?.status === "denied") return null;
+
+    const panel = sessionPanel(this.store, node, selection, this.viewer);
+    const row = panel?.executor;
+    if (!panel?.executorLive || row?.backend !== "tmux" ||
+        row.state === "stopped" || row.state === "closed" || row.state === "failed" ||
+        row.state === "unknown") return null;
+    return { node, key: selection.key, session_id: row.session_id, generation: row.generation };
+  }
+
+  private refreshPane(target: ReturnType<MissionControlClient["paneTarget"]>): void {
+    const pane = this.pane;
+    if (!pane || !target || target.key !== pane.key) {
+      this.pane = null;
+      return;
+    }
+    const now = performance.now();
+    if (this.paneInFlight !== null || now < pane.nextAt) return;
+    pane.nextAt = now + PANE_REFRESH_MS;
+    pane.requestId = this.nextId++;
+    this.paneInFlight = pane.requestId;
+    this.sendJson({
+      v: 1, type: "pane_view", id: pane.requestId, node: target.node,
+      session_id: target.session_id, generation: target.generation,
+    });
+  }
+
+  private receivePane(msg: ServerMessage): boolean {
+    if (msg.type !== "pane_view" && msg.type !== "error") return false;
+    const denied = msg.type === "error" && ["not_found_or_denied", "forbidden", "capability_unavailable"].includes(msg.code);
+    const authorityLost = msg.type === "error" &&
+      (msg.fatal || ["revoked", "policy_changed", "lease_expired", "unauthenticated"].includes(msg.code));
+    if (authorityLost) {
+      this.pane = null;
+      this.paneNode = undefined;
+      this.renderNow();
+    }
+    if (this.paneInFlight === null || msg.re !== this.paneInFlight) return msg.type === "pane_view";
+    this.paneInFlight = null;
+    const pane = this.pane;
+    const target = this.paneTarget();
+    if (pane && target?.key === pane.key && pane.requestId === msg.re) {
+      if (msg.type === "error") {
+        pane.snapshot = undefined;
+        pane.unavailable = true;
+        if (denied) pane.nextAt = Infinity;
+      } else if (msg.node === target.node && msg.session_id === target.session_id && msg.generation === target.generation) {
+        pane.snapshot = { text: msg.text, truncated: msg.truncated };
+        pane.unavailable = false;
+      }
+    }
+    this.renderNow();
+    return true;
   }
 
   private randomRequestId(): string {
@@ -465,6 +551,9 @@ class MissionControlClient {
     this.store.noteDialAttempt(Date.now());
     const ws = new WebSocket(url, "xmsg.mission-control.v1");
     this.ws = ws;
+    this.pane = null;
+    this.paneNode = undefined;
+    this.paneInFlight = null;
 
     ws.addEventListener("open", () => {
       if (this.ws !== ws) return;
@@ -483,7 +572,7 @@ class MissionControlClient {
         // live_view is offered for owner browsers so "Watch live" knows if the server granted it.
         capabilities: this.viewer
           ? ["observe", "activity"]
-          : ["observe", "activity", "executor", "commands", ...(this.offeredLive ? ["live_view"] : [])],
+          : ["observe", "activity", "executor", "commands", ...(this.offeredLive ? ["live_view"] : []), "pane_view"],
         require: ["observe"],
         client: { name: "mc-web", version: "0.1.0" },
       });
@@ -529,9 +618,11 @@ class MissionControlClient {
           ev.data, this.store.maxServerMessageBytes, this.store.capabilities.includes("commands"),
         );
         if (msg.type === "hello") {
+          this.paneNode = msg.pane_view_node;
           this.maxClientMessageBytes = msg.limits.max_client_message_bytes;
           this.subscriptionLimit = Math.min(16, msg.limits.subscriptions_per_connection);
         }
+        if (this.receivePane(msg)) return;
         const detailBefore = this.store.selectedDetailSub;
         if (msg.type === "prepared" && msg.re !== undefined) {
           const pending = this.pendingCommands.get(msg.re);
@@ -642,6 +733,9 @@ class MissionControlClient {
       if (this.ws !== ws) return;
       this.ws = null;
       this.store.wsOpen = false;
+      this.pane = null;
+      this.paneNode = undefined;
+      this.paneInFlight = null;
       for (const sub of this.executorSubs.values()) this.store.subs.delete(sub);
       this.executorSubs.clear();
       this.pendingSubscriptions.clear();

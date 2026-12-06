@@ -648,6 +648,16 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		owner: 'sini',
 		evidence: [{ path: 'extensions/executor/src/launch_environment.rs', anchor: 'pub pass_env: Vec<String>' }],
 	},
+		'mission-control.pane-view': {
+		id: 'mission-control.pane-view',
+		title: 'Mission Control read-only tmux pane',
+		owner: 'sini',
+		plannedSince: '2026-12-05',
+		evidence: [
+			{ path: 'src/mission_control/pane_view.rs', anchor: 'pane_view_intent' },
+			{ path: 'extensions/executor/src/pane_view.rs', anchor: 'observe_pane' },
+		],
+	},
 	'mission-control.executor-observe': {
 		id: 'mission-control.executor-observe',
 		title: 'Mission Control executor observation',

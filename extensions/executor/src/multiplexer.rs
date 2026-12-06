@@ -91,6 +91,7 @@ pub(crate) fn adapter(
             executable: config.executable.clone(),
             socket: config.socket.clone(),
             systemd_run: config.systemd_run.clone(),
+            observe_pane: config.observe_pane,
         })),
         MultiplexerKind::Zellij | MultiplexerKind::Herdr => Err(ErrorCode::NotSupported),
     }
@@ -114,6 +115,7 @@ struct Tmux {
     executable: PinnedExecutable,
     socket: Option<PathBuf>,
     systemd_run: Option<PinnedExecutable>,
+    observe_pane: bool,
 }
 
 impl Tmux {
@@ -223,10 +225,15 @@ impl MultiplexerAdapter for Tmux {
 
     fn launch_command(&self, name: &str, workspace: &Path, program: &[OsString]) -> Command {
         let mut command = self.command();
+        let format = if self.observe_pane {
+            "#{pane_id} #{pane_pid} #{socket_path}\n#{session_id} #{window_id} #{pid} #{start_time}"
+        } else {
+            "#{pane_id} #{pane_pid} #{socket_path}"
+        };
         command
             .args(["new-session", "-d", "-s", name, "-c"])
             .arg(workspace)
-            .args(["-P", "-F", "#{pane_id} #{pane_pid} #{socket_path}", "--"])
+            .args(["-P", "-F", format, "--"])
             .args(program)
             // The pane stays after its process exits, so its exit status can be read.
             .args([";", "set-option", "-w", "-t", name, "remain-on-exit", "on"]);
@@ -718,17 +725,31 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         // unreadable one may have created our session, which nothing would supervise.
         match finish(child, ready_by.min(Instant::now() + COMMAND_BOUND)) {
             Ok((false, _)) => Err(SupervisorError::BackendUnavailable),
-            Ok((true, output)) => adapter.launched(&name, &output).inspect_err(|_| {
-                adapter.abandon(&name);
-            }),
+            Ok((true, output)) => {
+                let (terminal, launched_binding) = if config.observe_pane {
+                    output
+                        .trim_end_matches('\n')
+                        .split_once('\n')
+                        .unwrap_or((&output, ""))
+                } else {
+                    (output.as_str(), "")
+                };
+                adapter
+                    .launched(&name, terminal)
+                    .map(|attach| {
+                        let binding = crate::pane_view::record(config, &attach, launched_binding);
+                        (attach, binding)
+                    })
+                    .inspect_err(|_| adapter.abandon(&name))
+            }
             Err(error) => {
                 adapter.abandon(&name);
                 Err(error)
             }
         }
     })();
-    let attach = match launched {
-        Ok(attach) => attach,
+    let (attach, pane_binding) = match launched {
+        Ok(launch) => launch,
         Err(error) => {
             // A pane that never started leaves its environment behind; remove it.
             let _ = std::fs::remove_file(&handoff);
@@ -737,7 +758,7 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
     };
     let supervised = (|| {
         retry_metadata(&mut journal, ready_by, |j| {
-            j.record_terminal(identity, &attach)
+            j.record_terminal(identity, &attach, pane_binding.as_ref())
         })?;
         if terminal.starter {
             startup_marker.phase = crate::protocol::StartupPhase::TerminalComposer;
@@ -1261,6 +1282,7 @@ mod tests {
             },
             socket: socket.map(PathBuf::from),
             systemd_run: None,
+            observe_pane: false,
         }
     }
 
@@ -1368,6 +1390,7 @@ mod tests {
             },
             socket: Some(socket),
             systemd_run: None,
+            observe_pane: false,
         };
         Some((dir, tmux, sleep))
     }
@@ -1441,6 +1464,7 @@ mod tests {
     fn only_tmux_has_an_adapter() {
         let config = |adapter| MultiplexerConfig {
             adapter,
+            observe_pane: false,
             executable: PinnedExecutable {
                 path: "/fixture/m".into(),
                 sha256: "a".repeat(64),

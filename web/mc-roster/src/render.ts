@@ -45,6 +45,11 @@ export interface RenderCallbacks {
   onCommit: () => void;
   onDismissCommand: () => void;
   onSelectView: (view: "roster" | "channel" | "graph" | "requests") => void;
+  pane: {
+    snapshot?: { text: string; truncated: boolean };
+    unavailable?: boolean;
+  } | null;
+  onTogglePane?: () => void;
   onStopLive: () => void;
   onWatchLive: (nodeName: string, sessionId: string, generation: number) => void;
   onDecideExecutor?: (
@@ -196,7 +201,9 @@ export class RosterRenderer {
     const focusedTree = insideRoster ? focused.dataset.treeKey : undefined;
     const field = insideRoster ? focused.dataset.executorField : undefined;
     const channelFilter = insideRoster ? focused.dataset.channelFilter : undefined;
+    const paneToggle = insideRoster && focused.hasAttribute("data-pane-toggle");
     this.liveRoot.replaceChildren(frag);
+    if (paneToggle) this.liveRoot.querySelector<HTMLElement>("[data-pane-toggle]")?.focus({ preventScroll: true });
     if (focusedView) {
       const restored = Array.from(this.liveRoot.querySelectorAll<HTMLElement>("[data-mc-view]"))
         .find((button) => button.getAttribute("data-mc-view") === focusedView);
@@ -1051,6 +1058,25 @@ export class RosterRenderer {
       if (!this.viewer && data.executorLive && executor.backend === "tmux" && executor.attach_command) {
         panel.appendChild(this.renderAttachCommand(executor.attach_command));
       }
+    }
+    if (executor && cb.onTogglePane) {
+      const section = el("section");
+      section.appendChild(el("h3", undefined, "Pane"));
+      const button = el("button", "mc-btn", cb.pane ? "Close pane" : "Watch pane");
+      button.type = "button";
+      button.setAttribute("data-pane-toggle", "");
+      button.setAttribute("aria-expanded", String(Boolean(cb.pane)));
+      button.addEventListener("click", cb.onTogglePane);
+      section.appendChild(button);
+      if (cb.pane?.snapshot) {
+        if (cb.pane.snapshot.truncated) section.appendChild(el("p", "mc-warn", "Pane snapshot truncated."));
+        section.appendChild(el("pre", "mc-pane", cb.pane.snapshot.text));
+      } else if (cb.pane) {
+        const status = el("p", "mc-muted", cb.pane.unavailable ? "Pane unavailable." : "Loading pane…");
+        status.setAttribute("role", "status");
+        section.appendChild(status);
+      }
+      panel.appendChild(section);
     }
     const context = !this.viewer && descriptor?.context;
     if (context) {

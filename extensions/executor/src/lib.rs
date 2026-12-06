@@ -47,5 +47,6 @@ mod execution;
 #[allow(dead_code)]
 mod membership;
 mod multiplexer;
+mod pane_view;
 #[allow(dead_code)]
 mod supervisor;

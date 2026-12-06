@@ -212,13 +212,22 @@ async fn session(
         .live_view
         .clone()
         .filter(|_| super::live_view::entitled(&record));
-    let capabilities: Vec<_> = ["observe", "activity", "executor", "commands", "live_view"]
-        .into_iter()
-        .filter(|name| *name != "executor" || observe_executor)
-        .filter(|name| *name != "commands" || commands)
-        .filter(|name| *name != "live_view" || live_view.is_some())
-        .filter(|name| offered.iter().any(|item| item == name))
-        .collect();
+    let pane_config = super::pane_view::configured(&issuer, &record);
+    let capabilities: Vec<_> = [
+        "observe",
+        "activity",
+        "executor",
+        "commands",
+        "live_view",
+        "pane_view",
+    ]
+    .into_iter()
+    .filter(|name| *name != "executor" || observe_executor)
+    .filter(|name| *name != "commands" || commands)
+    .filter(|name| *name != "live_view" || live_view.is_some())
+    .filter(|name| *name != "pane_view" || pane_config.is_some())
+    .filter(|name| offered.iter().any(|item| item == name))
+    .collect();
     if !required
         .iter()
         .all(|item| capabilities.contains(&item.as_str()))
@@ -249,11 +258,15 @@ async fn session(
         });
     }
     let connection = ulid::Ulid::new().to_string();
-    let hello = json!({"v":1,"type":"hello","re":id,"protocol":1,"capabilities":capabilities,
+    let mut hello = json!({"v":1,"type":"hello","re":id,"protocol":1,"capabilities":capabilities,
         "connection":connection,"actor":{"principal":record.principal,"display":display(&record),"class":record.class},
         "lease_expires_at":writer.lease_at,"server_at":stamp(),
         "limits":{"max_client_message_bytes":limits.max_client_message_bytes,"max_server_message_bytes":limits.max_server_message_bytes,
             "max_json_depth":limits.max_json_depth,"subscriptions_per_connection":limits.subscriptions_per_connection,"tick_interval_ms":limits.tick_interval_ms}});
+    let pane_view = capabilities.contains(&"pane_view");
+    if let Some(exec) = pane_config.filter(|_| pane_view) {
+        hello["pane_view_node"] = json!(exec.node);
+    }
     if send(&mut socket, &writer, &[], None, hello.to_string())
         .await
         .is_err()
@@ -281,6 +294,7 @@ async fn session(
     let mut live_tick =
         tokio::time::interval_at(tokio::time::Instant::now() + live_period, live_period);
     live_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut pane_reads = tokio::task::JoinSet::new();
     'session: loop {
         tokio::select! {
             biased;
@@ -295,6 +309,17 @@ async fn session(
             reply = async { writer.commands.as_ref().unwrap().receiver.lock().await.recv().await }, if commands => {
                 let Some(reply) = reply else { break };
                 if send_command_push(&mut socket, &writer, reply).await.is_err() { break; }
+            }
+            Some(Ok((id, target, result))) = pane_reads.join_next(), if !pane_reads.is_empty() => {
+                let refused = match result {
+                    Ok(snapshot) => match send_pane(&mut socket, &writer, &issuer, &record, id, &target, snapshot).await {
+                        Ok(()) => continue,
+                        Err(WriteFailure::ScopeBeforeHandoff) => Code::NotFoundOrDenied,
+                        Err(WriteFailure::Ended) => break,
+                    },
+                    Err(code) => code,
+                };
+                if send_error(&mut socket, Some(id), refused, false).await.is_err() { break; }
             }
             frame = socket.next() => {
                 match frame {
@@ -324,6 +349,26 @@ async fn session(
                                 subscriptions.remove(&sub);
                                 live.remove(&sub);
                                 if send_value(&mut socket,&writer,json!({"v":1,"type":"unsubscribed","re":id,"sub":sub})).await.is_err() { break; }
+                            }
+                            Ok(ClientMessage::PaneView { id, node, session_id, generation, .. }) => {
+                                let refused = if !pane_view {
+                                    Some(Code::NotFoundOrDenied)
+                                } else if !pane_reads.is_empty() {
+                                    Some(Code::RateLimited)
+                                } else {
+                                    None
+                                };
+                                if let Some(code) = refused {
+                                    if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }
+                                    continue;
+                                }
+                                let issuer = issuer.clone();
+                                let record = record.clone();
+                                pane_reads.spawn(async move {
+                                    let target = Scope::LiveView { node, session_id, generation };
+                                    let result = super::pane_view::capture(&issuer, &record, &target).await;
+                                    (id, target, result)
+                                });
                             }
                             Ok(ClientMessage::History { id, scope, before, limit, .. }) => {
                                 let masked = |node: &str| {
@@ -650,6 +695,71 @@ enum WriteFailure {
 
 impl From<WriteFailure> for () {
     fn from(_: WriteFailure) {}
+}
+
+async fn send_pane(
+    socket: &mut Socket,
+    writer: &SessionWriter,
+    issuer: &Issuer,
+    record: &Record,
+    id: u32,
+    target: &Scope,
+    snapshot: super::pane_view::Snapshot,
+) -> Result<(), WriteFailure> {
+    let Scope::LiveView {
+        node,
+        session_id,
+        generation,
+    } = target
+    else {
+        return Err(WriteFailure::ScopeBeforeHandoff);
+    };
+    let bytes = snapshot.text.len();
+    let payload = json!({"v":1, "type":"pane_view", "re":id, "node":node,
+        "session_id":session_id, "generation":generation, "text":snapshot.text,
+        "truncated":snapshot.truncated})
+    .to_string();
+    let limit = super::pane_view::MAX_FRAME
+        .min(writer.limits.max_server_frame_bytes)
+        .min(writer.limits.max_server_message_bytes);
+    if payload.len() > limit {
+        return Err(WriteFailure::ScopeBeforeHandoff);
+    }
+    tokio::time::timeout(
+        Duration::from_millis(writer.limits.slow_consumer_close_ms),
+        async {
+            poll_fn(|cx| {
+                match writer.handoff([node.as_str()], None, || {
+                    Pin::new(&mut *socket).poll_ready(cx)
+                }) {
+                    Ok(poll) => poll.map_err(|_| WriteFailure::Ended),
+                    Err(_) => Poll::Ready(Err(WriteFailure::ScopeBeforeHandoff)),
+                }
+            })
+            .await?;
+            let frame = RawFrame::message(payload.into_bytes(), OpCode::Data(Data::Text), true);
+            writer
+                .live
+                .authorize_payload_by_state(
+                    [node.as_str()],
+                    |state| super::pane_view::complete(issuer, state, record, target, bytes),
+                    || Pin::new(&mut *socket).start_send(Message::Frame(frame)),
+                )
+                .map_err(|_| WriteFailure::ScopeBeforeHandoff)?
+                .map_err(|_| WriteFailure::Ended)?;
+            poll_fn(|cx| {
+                match writer.handoff([node.as_str()], None, || {
+                    Pin::new(&mut *socket).poll_flush(cx)
+                }) {
+                    Ok(poll) => poll.map_err(|_| WriteFailure::Ended),
+                    Err(_) => Poll::Ready(Err(WriteFailure::Ended)),
+                }
+            })
+            .await
+        },
+    )
+    .await
+    .map_err(|_| WriteFailure::Ended)?
 }
 
 async fn send_value(socket: &mut Socket, writer: &SessionWriter, value: Value) -> Result<(), ()> {

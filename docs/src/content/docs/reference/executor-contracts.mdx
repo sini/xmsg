@@ -409,6 +409,21 @@ caller are not launch authority. Native startup and client I/O share an absolute
 wall-time bound. Control polling and scheduling remain fair while native output
 is buffered. The bootstrap channel is not inherited by the adapter.
 
+### Read-only tmux pane capture
+
+A tmux multiplexer can set `observe_pane: true` to allow bounded viewport
+snapshots over the private lifecycle socket. It defaults to false and requires
+an explicit tmux socket in an owner-only directory. The executor records the
+exact pane binding when it launches a session. A stale or unverifiable binding
+is unavailable. Restart an existing teammate to get an eligible binding after
+enabling the option.
+
+Pane reads address a session and generation, with no path or tmux command
+accepted from the caller. They show at most 160 columns × 50 rows and exclude
+history. The executor checks the binding before and after capture, strips
+terminal controls, and audits metadata without retaining the output. Secrets
+printed on the screen remain visible in the snapshot.
+
 ### Runtime startup
 
 After the spawn, `serve` waits for the runtime to report ready. In that time the

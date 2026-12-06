@@ -74,6 +74,8 @@ pub struct TerminalProgram {
 #[serde(deny_unknown_fields)]
 pub struct MultiplexerConfig {
     pub adapter: crate::protocol::MultiplexerKind,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observe_pane: bool,
     pub executable: PinnedExecutable,
     /// The server socket; absent means the owner's default server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -438,6 +440,11 @@ impl RuntimeConfig {
             if m.socket.as_deref().is_some_and(|s| !plain_socket_path(s)) {
                 return Some(format!(
                     "multiplexer {name} socket must be an absolute path under 100 bytes of letters, digits and /._-"
+                ));
+            }
+            if m.observe_pane && m.socket.is_none() {
+                return Some(format!(
+                    "multiplexer {name} observe_pane needs an explicit private socket"
                 ));
             }
             if !session_name_part(&m.session_prefix) {

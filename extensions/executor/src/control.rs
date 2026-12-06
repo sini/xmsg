@@ -295,7 +295,8 @@ pub struct AdmittedDispatch {
 
 pub struct ControlService {
     pub(crate) journal: Mutex<Journal>,
-    uid: u32,
+    pub(crate) uid: u32,
+    pub(crate) pane_source: Option<crate::pane_view::Source>,
     credentials: ProvisionedCredentials,
     attestor: Box<dyn HostAttestor>,
     next_call: AtomicU64,
@@ -329,9 +330,20 @@ impl WallClock for SystemClock {
 impl ControlService {
     /// Adds the reviewed runtime admission fence without enabling an unqualified tuple.
     pub fn with_runtime_configuration(
-        self,
+        mut self,
         configuration: crate::runtime_config::RuntimeConfig,
     ) -> Result<Self, ErrorCode> {
+        self.pane_source = configuration
+            .multiplexers
+            .iter()
+            .find(|config| {
+                config.adapter == crate::protocol::MultiplexerKind::Tmux && config.observe_pane
+            })
+            .map(|config| crate::pane_view::Source {
+                config: config.clone(),
+                journal: configuration.paths.journal.clone(),
+                budget: Mutex::default(),
+            });
         let policy = crate::runtime_policy::RuntimePolicy::reviewed(configuration)?;
         self.journal
             .lock()
@@ -375,6 +387,7 @@ impl ControlService {
         Ok(Self {
             journal: Mutex::new(Journal::open(&database_path, &configuration)?),
             uid,
+            pane_source: None,
             credentials,
             attestor: Box::new(auth::Unavailable),
             next_call: AtomicU64::new(1),
@@ -401,6 +414,7 @@ impl ControlService {
         Ok(Self {
             journal: Mutex::new(Journal::open(&database_path, &configuration)?),
             uid,
+            pane_source: None,
             credentials,
             attestor: Box::new(auth::Unavailable),
             next_call: AtomicU64::new(1),

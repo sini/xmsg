@@ -628,6 +628,10 @@ fn owner_for(record: &Record) -> &str {
 }
 
 impl State {
+    pub(super) fn node_masked(&self, node: &str) -> bool {
+        self.masked_nodes.contains(node)
+    }
+
     pub(super) fn grant_name(&self, record_id: &str) -> Result<Option<String>> {
         self.conn
             .query_row(

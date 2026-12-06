@@ -53,6 +53,13 @@ pub(super) enum Request {
         id: u32,
         sub: String,
     },
+    PaneView {
+        v: u8,
+        id: u32,
+        node: String,
+        session_id: String,
+        generation: u64,
+    },
     History {
         v: u8,
         id: u32,
@@ -106,13 +113,13 @@ pub(super) fn decode_for_role(
         .and_then(Value::as_str)
         .ok_or_else(|| bad(reply))?
     {
-        "prepare" | "commit" | "lookup" | "history" if viewer => {
+        "prepare" | "commit" | "lookup" | "history" | "pane_view" if viewer => {
             return Err(RequestError {
                 code: Code::Forbidden,
                 reply,
             })
         }
-        "hello" | "subscribe" | "unsubscribe" | "history" => {}
+        "hello" | "subscribe" | "unsubscribe" | "history" | "pane_view" => {}
         "prepare" | "commit" | "lookup" => {
             return Err(RequestError {
                 code: Code::Unsupported,
@@ -164,6 +171,19 @@ pub(super) fn decode_for_role(
             }
         }
         Request::Unsubscribe { sub, .. } if !valid_sub(sub) => return Err(bad(reply)),
+        Request::PaneView {
+            node,
+            session_id,
+            generation,
+            ..
+        } if !valid_scope(&Scope::LiveView {
+            node: node.clone(),
+            session_id: session_id.clone(),
+            generation: *generation,
+        }) =>
+        {
+            return Err(bad(reply))
+        }
         Request::History {
             scope,
             before,
