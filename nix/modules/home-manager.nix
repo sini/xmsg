@@ -504,6 +504,10 @@ let
       "--harness-transcript-config"
       "${pkgs.writeText "xmsg-harness-transcripts.json" (builtins.toJSON harnessTranscriptConfig)}"
     ]
+    ++ lib.optionals (cfg.observePublic != null) [
+      "--public-selection-config"
+      "${pkgs.writeText "xmsg-public-selection.json" (builtins.toJSON cfg.observePublic)}"
+    ]
     ++ lib.concatMap (p: [
       "--agy-exe"
       p
@@ -605,6 +609,17 @@ in
         default = 604800;
         description = "How long captured message bodies are kept, in seconds (`--message-body-retention-secs`; default 7 days). Expired bodies are never exported and are purged with replies.";
       };
+    };
+
+    observePublic = mkOption {
+      type = types.nullOr (types.attrsOf types.anything);
+      default = null;
+      example = {
+        rules = [ "repo" ];
+        public_roots = [ "/home/alice/src/den" ];
+        private_roots = [ "/home/alice/src/nix-config" ];
+      };
+      description = "Public observer selection config (`xmsg serve --public-selection-config`), written as JSON with the daemon's field names. Null (the default) publishes nothing. Requires a peers file; `xmsg serve` validates the fields at startup.";
     };
 
     harnessTranscripts =

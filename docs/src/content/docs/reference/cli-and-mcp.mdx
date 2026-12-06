@@ -8,7 +8,7 @@ import Status from '../../../components/Status.astro';
 ## Command-line interface (`src/main.rs`)
 
 The `xmsg` binary exposes `list`, `locate`, `watch`, `doctor`, `install`, `uninstall` (<Status id="xmsg.claude-install" />), `send`, `replies`, `show`, `service`, `serve`, `mcp`,
-`register`, `unregister`, `check-peers`, `enroll` (<Status id="xmsg.enroll-ca" />), `enroll-ca`, `harness` (<Status id="xmsg.harness-descriptors" />), and `observe-collector` (<Status id="fleet-observer.collector" />).
+`register`, `unregister`, `check-peers`, `enroll` (<Status id="xmsg.enroll-ca" />), `enroll-ca`, `harness` (<Status id="xmsg.harness-descriptors" />), `observe-collector` (<Status id="fleet-observer.collector" />), and `observe public` (<Status id="public-observer.selection" />).
 
 ```rust file=<rootDir>/src/main.rs#L53-L123
 ```
@@ -51,6 +51,31 @@ mode, the CLI also writes the server's error object to stdout.
 There is no operator CLI command to reply from an anonymous shell. Agents and registered services
 use their own reply interfaces.
 
+
+### `xmsg observe public`
+
+Per-generation public selection overrides, run as the node's user against the node state
+database (`--db-path`, `XMSG_DB_PATH`, default `xmsg.db` in the state directory). The CLI never
+creates a database.
+
+```bash
+xmsg observe public list [--config PATH]
+xmsg observe public set-public SESSION_ID GENERATION [--activation forward|backfill]
+xmsg observe public set-private SESSION_ID GENERATION
+xmsg observe public clear SESSION_ID GENERATION
+```
+
+- `list` prints every recorded generation as JSON: its harness, identity tuple, pinned working
+  directory, name, launch profiles, launch-journal status and latch. With `--config` (or
+  `XMSG_PUBLIC_SELECTION_CONFIG`) it adds each verdict.
+- `set-public`, `set-private` and `clear` append one override record for that exact generation,
+  with source `cli` and the caller's `(uid, pid, exe)`, and print its sequence number. A
+  generation the node has not recorded is refused with a non-zero exit. `clear` removes only the
+  CLI's own override.
+
+See [Public session selection](/operations/fleet-observer/#public-session-selection) for the
+rules, precedence, the optional `cli_override_boundary` guardrail and the same-UID threat it does
+not cover.
 
 ### `xmsg watch`
 
