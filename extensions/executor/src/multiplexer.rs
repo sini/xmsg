@@ -463,25 +463,46 @@ fn gone(pid: u32, wait: Duration) -> bool {
     }
 }
 
-/// The pane's process leads its own process group: SIGTERM it, then SIGKILL what remains.
-fn end_group(pid: u32) -> Result<(), SupervisorError> {
+fn end_group_with(
+    pid: u32,
+    stop_bound: Duration,
+    poll_interval: Duration,
+    mut signal_group: impl FnMut(i32, libc::c_int) -> Result<(), Option<i32>>,
+) -> Result<(), SupervisorError> {
     let group = i32::try_from(pid)
         .ok()
         .filter(|pid| *pid > 1)
         .ok_or(SupervisorError::Unknown)?;
     for signal in [libc::SIGTERM, libc::SIGKILL] {
-        if unsafe { libc::kill(-group, signal) } != 0 {
+        // Only ESRCH means the group is gone; Darwin returns EPERM while launchd reaps.
+        if signal_group(group, signal) == Err(Some(libc::ESRCH)) {
             return Ok(());
         }
-        let until = Instant::now() + STOP_BOUND;
+        let until = Instant::now() + stop_bound;
         while Instant::now() < until {
-            if unsafe { libc::kill(-group, 0) } != 0 {
+            if signal_group(group, 0) == Err(Some(libc::ESRCH)) {
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(poll_interval);
         }
     }
     Ok(())
+}
+
+/// The pane's process leads its own process group: SIGTERM it, then SIGKILL what remains.
+fn end_group(pid: u32) -> Result<(), SupervisorError> {
+    end_group_with(
+        pid,
+        STOP_BOUND,
+        Duration::from_millis(20),
+        |group, signal| {
+            if unsafe { libc::kill(-group, signal) } == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error().raw_os_error())
+            }
+        },
+    )
 }
 
 struct TerminalBus {
@@ -1486,5 +1507,58 @@ mod tests {
         for kind in [MultiplexerKind::Zellij, MultiplexerKind::Herdr] {
             assert_eq!(adapter(&config(kind)).err(), Some(ErrorCode::NotSupported));
         }
+    }
+
+    #[test]
+    fn end_group_does_not_treat_eperm_as_gone_and_waits_for_esrch() {
+        // Case 1: Darwin EPERM on kill(-group, 0) while launchd reaps must keep waiting for ESRCH.
+        let mut calls = Vec::new();
+        let mut polls = 0usize;
+        end_group_with(42, Duration::from_secs(1), Duration::ZERO, |group, sig| {
+            assert_eq!(group, 42);
+            calls.push(sig);
+            if sig == libc::SIGTERM {
+                return Ok(());
+            }
+            polls += 1;
+            if polls < 3 {
+                Err(Some(libc::EPERM))
+            } else {
+                Err(Some(libc::ESRCH))
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            vec![libc::SIGTERM, 0, 0, 0],
+            "end_group returned early on EPERM instead of waiting for ESRCH"
+        );
+
+        // Case 2: persistent EPERM through the SIGTERM bound escalates to SIGKILL and waits for ESRCH.
+        let mut escalated = Vec::new();
+        let mut seen_kill = false;
+        end_group_with(
+            42,
+            Duration::from_millis(5),
+            Duration::from_millis(1),
+            |_, sig| {
+                escalated.push(sig);
+                if sig == libc::SIGKILL {
+                    seen_kill = true;
+                    return Ok(());
+                }
+                if seen_kill && sig == 0 {
+                    Err(Some(libc::ESRCH))
+                } else {
+                    Err(Some(libc::EPERM))
+                }
+            },
+        )
+        .unwrap();
+        assert!(
+            escalated.contains(&libc::SIGKILL),
+            "end_group did not escalate to SIGKILL after persistent EPERM: {escalated:?}"
+        );
+        assert_eq!(escalated.last().copied(), Some(0));
     }
 }

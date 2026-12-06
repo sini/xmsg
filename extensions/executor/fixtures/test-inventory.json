@@ -306,6 +306,7 @@
   "multiplexer::terminal_trust::tests::claude_bypass_confirmation_is_scoped_to_approved_full_access",
   "multiplexer::terminal_trust::tests::claude_profile_references_login_and_settings_and_cleans_up",
   "multiplexer::terminal_trust::tests::codex_launch_trust_uses_one_exact_worktree_table",
+  "multiplexer::tests::end_group_does_not_treat_eperm_as_gone_and_waits_for_esrch",
   "multiplexer::tests::only_tmux_has_an_adapter",
   "multiplexer::tests::persist_does_not_retry_storage_errors",
   "multiplexer::tests::session_names_are_deterministic_and_refuse_separators",
