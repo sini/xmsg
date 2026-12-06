@@ -310,6 +310,7 @@
   "multiplexer::tests::only_tmux_has_an_adapter",
   "multiplexer::tests::persist_does_not_retry_storage_errors",
   "multiplexer::tests::session_names_are_deterministic_and_refuse_separators",
+  "multiplexer::tests::terminal_starter_requires_its_harness_composer_and_no_dialog",
   "multiplexer::tests::tmux_launch_output_becomes_the_attach_point",
   "multiplexer::tests::tmux_stop_of_a_gone_session_leaves_a_prefix_sibling_alone",
   "multiplexer::tests::tmux_stop_signals_only_the_recorded_pane_process_and_reports_a_survivor",

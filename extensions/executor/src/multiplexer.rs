@@ -49,6 +49,33 @@ const STARTER_PROMPT: &str = "Reply with only READY. Do not use tools.";
 /// How long a stop waits for the pane's process group after each signal.
 const STOP_BOUND: Duration = Duration::from_secs(2);
 
+fn starter_composer_ready(harness: &Harness, pane: &str) -> bool {
+    if [
+        "Folder access",
+        "Hooks need review",
+        "Quick safety check",
+        "Allow external CLAUDE.md file imports?",
+        "Do you want to use this API key?",
+        "WARNING: Claude Code running in Bypass Permissions mode",
+    ]
+    .iter()
+    .any(|dialog| pane.contains(dialog))
+    {
+        return false;
+    }
+
+    let prompt = match harness {
+        Harness::Agy => ">",
+        Harness::Codex => "› Ask Codex to do anything",
+        Harness::Claude => "❯",
+    };
+    pane.lines().any(|line| line.trim() == prompt)
+        && pane.lines().any(|line| match harness {
+            Harness::Agy => line.trim_start().starts_with("? for shortcuts"),
+            Harness::Codex | Harness::Claude => line.contains("? for shortcuts"),
+        })
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TerminalExec {
@@ -69,7 +96,8 @@ pub(crate) trait MultiplexerAdapter {
     /// The exit status of a pane whose process has exited, when the multiplexer kept it.
     fn exit_status(&self, attach: &TerminalAttach) -> Option<i32>;
     fn send_keys(&self, attach: &TerminalAttach, keys: &[String]) -> Result<(), SupervisorError>;
-    fn composer_ready(&self, attach: &TerminalAttach, deadline: Instant) -> bool;
+    fn composer_ready(&self, attach: &TerminalAttach, harness: &Harness, deadline: Instant)
+        -> bool;
     fn submit_line(
         &self,
         attach: &TerminalAttach,
@@ -294,17 +322,17 @@ impl MultiplexerAdapter for Tmux {
         self.run(&args).map(drop)
     }
 
-    fn composer_ready(&self, attach: &TerminalAttach, deadline: Instant) -> bool {
+    fn composer_ready(
+        &self,
+        attach: &TerminalAttach,
+        harness: &Harness,
+        deadline: Instant,
+    ) -> bool {
         self.run_before(
             &["capture-pane", "-p", "-t", &attach.pane],
             deadline.min(Instant::now() + TERMINAL_INPUT_BOUND),
         )
-        .is_ok_and(|pane| {
-            pane.lines().any(|line| line.trim() == ">")
-                && pane
-                    .lines()
-                    .any(|line| line.trim_start().starts_with("? for shortcuts"))
-        })
+        .is_ok_and(|pane| starter_composer_ready(harness, &pane))
     }
 
     fn submit_line(
@@ -802,7 +830,7 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
                 if !alive(attach.pid) {
                     return Err(SupervisorError::BackendUnavailable);
                 }
-                if adapter.composer_ready(&attach, ready_by) {
+                if adapter.composer_ready(&attach, &harness, ready_by) {
                     break;
                 }
                 std::thread::sleep(
@@ -1303,6 +1331,39 @@ pub(crate) fn exec(manifest: &Path) -> ErrorCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_starter_requires_its_harness_composer_and_no_dialog() {
+        let codex = "› Ask Codex to do anything\n← for agents · ? for shortcuts";
+        let claude = "❯\n⏸ manual mode on · ? for shortcuts · ← for agents";
+        let agy = ">\n? for shortcuts";
+        for (harness, composer) in [
+            (Harness::Codex, codex),
+            (Harness::Claude, claude),
+            (Harness::Agy, agy),
+        ] {
+            assert!(starter_composer_ready(&harness, composer), "{harness:?}");
+            assert!(!starter_composer_ready(&harness, "? for shortcuts"));
+        }
+        assert!(!starter_composer_ready(&Harness::Codex, agy));
+        assert!(!starter_composer_ready(&Harness::Claude, codex));
+        for dialog in ["Folder access", "Hooks need review"] {
+            assert!(!starter_composer_ready(
+                &Harness::Codex,
+                &format!("{codex}\n{dialog}")
+            ));
+        }
+        for dialog in [
+            "Quick safety check",
+            "Allow external CLAUDE.md file imports?",
+            "WARNING: Claude Code running in Bypass Permissions mode",
+        ] {
+            assert!(!starter_composer_ready(
+                &Harness::Claude,
+                &format!("{claude}\n{dialog}")
+            ));
+        }
+    }
 
     fn tmux(socket: Option<&str>) -> Tmux {
         Tmux {

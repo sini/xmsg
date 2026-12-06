@@ -76,7 +76,10 @@ selects default agent mode, tool review, and the terminal sandbox. The
 owner-selected full-access mode skips native tool prompts. It waits for the empty composer and shortcuts
 footer before typing the starter. A composer that never appears is reported
 as a startup timeout. Once the pane process registers, the original brief
-goes into that TUI once. The starter is off by default for Codex and Claude.
+goes into that TUI once. Both Codex templates also send one fixed starter after the empty Codex
+composer appears. This starts the first turn so Codex can register on the
+bus. The Claude templates leave the starter off. The original brief always
+waits for the pane's own registration.
 
 The exact attach command discloses the private socket path to the owner browser. Run it as the executor user on the host that runs the pane. Access to the socket controls attachment. Other Mission Control principals receive no command.
 

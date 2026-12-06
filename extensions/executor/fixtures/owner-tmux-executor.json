@@ -754,7 +754,8 @@
             "quit_keys": [
               "C-c",
               "C-c"
-            ]
+            ],
+            "starter": true
           }
         },
         "full-access": {
@@ -773,7 +774,8 @@
             "quit_keys": [
               "C-c",
               "C-c"
-            ]
+            ],
+            "starter": true
           }
         }
       }

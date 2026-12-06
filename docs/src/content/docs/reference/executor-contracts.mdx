@@ -571,7 +571,9 @@ no attach command.
 The `programs` entry is abbreviated: it keeps its usual fields, and `terminal`
 adds the TUI's arguments and the keys a graceful stop sends. The optional
 `terminal.starter` (default `false`) waits for the terminal composer and sends
-one fixed starter prompt. It requires a configured bus. For Antigravity the
+one fixed starter prompt. It requires a configured bus and uses a
+harness-specific composer check. The starter does not answer folder-trust or
+other startup dialogs. For Antigravity the
 executor supplies the exact owned worktree in per-launch `--settings`.
 A missing composer is recorded as a startup timeout in the terminal composer
 phase. The dispatch brief still waits for the pane's verified registration.

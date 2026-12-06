@@ -1618,10 +1618,10 @@ fn exercise_multiplexer_brief(starter: bool) {
         let gate = if starter {
             configuration.startup_timeout_ms = Some(60_000);
             format!(
-                ": > '{}'\nwhile [ ! -f '{}' ]; do '{}' 0.05; done\nprintf '>\\n? for shortcuts\\n'\n",
+                "printf '❯\\n? for shortcuts\\nAllow external CLAUDE.md file imports?\\n'\n: > '{}'\nwhile [ ! -f '{}' ]; do '{}' 0.05; done\nprintf '\\033[2J\\033[H❯\\n⏸ manual mode on · ? for shortcuts · ← for agents\\n'\n",
                 root.join("waiting-for-composer").display(),
                 root.join("composer").display(),
-                on_path("sleep").display(),
+                find("sleep").unwrap().display(),
             )
         } else {
             String::new()
