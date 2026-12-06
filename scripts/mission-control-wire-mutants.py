@@ -34,8 +34,8 @@ CASES = (
     (
         "oq13-drop-selector-from-digest",
         f"{PATH}/command_wire.rs",
-        "    pub selector: Selector,",
-        "    #[serde(skip_serializing)]\n    pub selector: Selector,",
+        "    pub selector: Selector,\n    pub state_epoch: String,",
+        "    #[serde(skip_serializing)]\n    pub selector: Selector,\n    pub state_epoch: String,",
         "oq13_digest_matches_frozen_selector_and_http_prepare",
         "canonical digest lost its selector",
     ),
@@ -66,16 +66,20 @@ CASES = (
     (
         "m36-allow-executor-text-limit-plus-one",
         f"{PATH}/command_wire.rs",
-        "self.params.text.len() <= MAX_EXECUTOR_TEXT_BYTES",
-        "self.params.text.len() <= MAX_EXECUTOR_TEXT_BYTES + 1",
+        "r.params.text.len() <= MAX_EXECUTOR_TEXT_BYTES",
+        "r.params.text.len() <= MAX_EXECUTOR_TEXT_BYTES + 1",
         "oq13_executor_text_limit_applies_with_raised_string_limit",
         "accepted text one byte over the executor limit",
     ),
     (
         "m37-allow-session-id-limit-plus-one",
         f"{PATH}/command_wire.rs",
-        "self.target.selector.session_id.len() <= 128",
-        "self.target.selector.session_id.len() <= 129",
+        """                    && r.target.selector.generation != 0
+                    && !r.target.selector.session_id.is_empty()
+                    && r.target.selector.session_id.len() <= 128""",
+        """                    && r.target.selector.generation != 0
+                    && !r.target.selector.session_id.is_empty()
+                    && r.target.selector.session_id.len() <= 129""",
         "oq13_session_id_limits_utf8_bytes",
         "accepted a 129-byte executor session ID",
     ),

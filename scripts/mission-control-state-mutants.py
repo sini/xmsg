@@ -387,10 +387,12 @@ pub(super) struct Transition""",
                 rusqlite::params![record.principal, request_id],
                 |row| row.get(0),
             ).map_err(store_error)?;
-            let submitted = PreparedRequest {
-                params: decode(&latest)?.params,
-                ..request.clone()
-            };
+            let mut submitted = request.clone();
+            if let (StoredCommandRequest::Send(submitted), StoredCommandRequest::Send(latest)) =
+                (&mut submitted, decode(&latest)?)
+            {
+                submitted.params = latest.params;
+            }
             self.spawn_command_double(row.clone(), submitted, slot);""",
             ),
         ),
