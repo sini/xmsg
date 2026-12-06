@@ -130,6 +130,62 @@ enum Commands {
 
     /// Capture or verify an online state-only SQLite backup
     Backup(xmsg::backup::BackupArgs),
+
+    /// Node-side public observer selection
+    Observe(ObserveArgs),
+}
+
+#[derive(Parser, Debug)]
+pub struct ObserveArgs {
+    #[command(subcommand)]
+    pub command: ObserveCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ObserveCommand {
+    /// Per-generation public overrides, keyed by session ID and recorded generation
+    Public(ObservePublicArgs),
+}
+
+#[derive(Parser, Debug)]
+pub struct ObservePublicArgs {
+    /// Node state database
+    #[arg(long = "db-path", env = "XMSG_DB_PATH", global = true)]
+    pub db_path: Option<PathBuf>,
+    #[command(subcommand)]
+    pub action: ObservePublicAction,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ObservePublicAction {
+    /// Force one recorded generation public
+    SetPublic {
+        session_id: String,
+        generation: String,
+        #[arg(long, value_enum, default_value_t = PublicActivation::Forward)]
+        activation: PublicActivation,
+    },
+    /// Force one recorded generation private
+    SetPrivate {
+        session_id: String,
+        generation: String,
+    },
+    /// Remove this source's (the CLI's) override for one generation
+    Clear {
+        session_id: String,
+        generation: String,
+    },
+    /// List recorded generations and, with a selection config, their verdicts
+    List {
+        #[arg(long, env = "XMSG_PUBLIC_SELECTION_CONFIG")]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublicActivation {
+    Forward,
+    Backfill,
 }
 
 #[derive(Parser, Debug)]
@@ -295,6 +351,10 @@ pub struct ServeArgs {
     /// Explicit node-local sources for Mission Control harness transcripts.
     #[arg(long, env = "XMSG_HARNESS_TRANSCRIPT_CONFIG")]
     pub harness_transcript_config: Option<PathBuf>,
+
+    /// Public observer selection config: which session generations this node may publish. Absent: none.
+    #[arg(long, env = "XMSG_PUBLIC_SELECTION_CONFIG")]
+    pub public_selection_config: Option<PathBuf>,
 
     /// Opt in to an owner-local attribution query for this lifecycle socket; qualification remains unavailable by default.
     #[arg(long)]
@@ -535,6 +595,69 @@ fn resolve_db_path(path: Option<PathBuf>) -> PathBuf {
     resolve_db_path_checked(path).unwrap_or_else(|_| PathBuf::new())
 }
 
+fn observe_public(args: ObservePublicArgs) -> Result<(), Box<dyn std::error::Error>> {
+    use xmsg::public_selection::{self as ps, Action, Activation, Key, Source};
+    let db_path = resolve_db_path_checked(args.db_path)?;
+    let mut db = ps::open_node_db(&db_path)?;
+    let (key, action, activation) = match args.action {
+        ObservePublicAction::List { config } => {
+            let config = config.map(|p| ps::Config::load(&p)).transpose()?;
+            let mut rows = Vec::new();
+            for generation in ps::generations(&db)? {
+                let verdict = config
+                    .as_ref()
+                    .map(|c| ps::verdict(&db, c, &generation.key))
+                    .transpose()?;
+                rows.push(serde_json::json!({ "generation": generation, "verdict": verdict }));
+            }
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+            return Ok(());
+        }
+        ObservePublicAction::SetPublic {
+            session_id,
+            generation,
+            activation,
+        } => (
+            Key::new(session_id, generation),
+            Action::Public,
+            match activation {
+                PublicActivation::Forward => Activation::Forward,
+                PublicActivation::Backfill => Activation::Backfill,
+            },
+        ),
+        ObservePublicAction::SetPrivate {
+            session_id,
+            generation,
+        } => (
+            Key::new(session_id, generation),
+            Action::Private,
+            Activation::Forward,
+        ),
+        ObservePublicAction::Clear {
+            session_id,
+            generation,
+        } => (
+            Key::new(session_id, generation),
+            Action::Clear,
+            Activation::Forward,
+        ),
+    };
+    let seq = ps::write_override(
+        &mut db,
+        &key,
+        Source::Cli,
+        action,
+        activation,
+        &ps::cli_actor(),
+        xmsg::storage::now_epoch_secs(),
+    )?;
+    println!(
+        "{}",
+        serde_json::json!({ "seq": seq, "key": key, "action": action, "activation": activation })
+    );
+    Ok(())
+}
+
 fn resolve_db_path_checked(
     path: Option<PathBuf>,
 ) -> Result<PathBuf, xmsg::install_paths::InstallError> {
@@ -672,6 +795,9 @@ fn main_from_args(
                 .build()?
                 .block_on(xmsg::mission_control_client::run(args))?;
         }
+        Commands::Observe(ObserveArgs {
+            command: ObserveCommand::Public(args),
+        }) => observe_public(args)?,
         Commands::List(args) => operator::list(args)?,
         Commands::Tag(args) => operator::tag(args)?,
         Commands::Locate(args) => operator::locate(args)?,
@@ -2125,6 +2251,9 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
         .as_ref()
         .map(|(_, address)| address.to_string());
     let discovery_listen = fed_listener.as_ref().map(|(_, address)| *address);
+    if args.public_selection_config.is_some() && args.peers_file.is_none() {
+        return Err("--public-selection-config requires --peers-file".into());
+    }
     let fed_state = if let Some(peers_file) = args.peers_file {
         let mut peers = xmsg::fed::PeersMap::load_from_file_for(&peers_file, own.as_ref())
             .map_err(|e| format!("failed to load peers file: {e}"))?;
@@ -2174,6 +2303,39 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
             let config = xmsg::harness_transcript::Config::load(path)
                 .map_err(|error| format!("failed to load harness transcript config: {error}"))?;
             xmsg::harness_transcript::install(&db, config);
+        }
+
+        if let Some(path) = &args.public_selection_config {
+            let config = xmsg::public_selection::Config::load(path)
+                .map_err(|error| format!("failed to load public selection config: {error}"))?;
+            let fs_public = fs.clone();
+            bg_tasks.push(tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(5));
+                loop {
+                    tick.tick().await;
+                    let (fs, config) = (fs_public.clone(), config.clone());
+                    let result = tokio::task::spawn_blocking(move || {
+                        let observations = xmsg::public_selection::observe(&fs);
+                        let mut db = fs
+                            .db
+                            .lock()
+                            .map_err(|_| "database lock poisoned".to_string())?;
+                        xmsg::public_selection::reconcile(
+                            &mut db,
+                            &config,
+                            &observations,
+                            xmsg::storage::now_epoch_secs(),
+                        )
+                        .map_err(|e| e.to_string())
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => tracing::warn!("public selection reconcile failed: {e}"),
+                        Err(e) => tracing::warn!("public selection reconcile task failed: {e}"),
+                    }
+                }
+            }));
         }
         if let Some(socket) = &args.executor_forward_socket {
             if !socket.is_absolute() {

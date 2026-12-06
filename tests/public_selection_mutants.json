@@ -1,0 +1,278 @@
+[
+  {
+    "label": "n1-label-before-private-roots",
+    "target": "lib",
+    "test": "public_selection::tests::n1_private_root_beats_a_spoofed_label_inside_the_boundary",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "    if lexical_private || under(&generation.cwd, &config.private_roots) {\n",
+        "replacement": "    if config.rules.contains(&Rule::Label)\n        && config\n            .name_patterns\n            .iter()\n            .any(|p| glob(p, &generation.name))\n        && in_boundary(&generation, &config.label_boundary)\n    {\n        return Ok(Verdict::Public(Activation::Forward));\n    }\n    if lexical_private || under(&generation.cwd, &config.private_roots) {\n"
+      }
+    ],
+    "expected_literal": "N-1 spoofed label under a private root"
+  },
+  {
+    "label": "n2-label-without-boundary",
+    "target": "lib",
+    "test": "public_selection::tests::n2_label_outside_the_boundary_is_private",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "        && in_boundary(&generation, &config.label_boundary)\n    {",
+        "replacement": "    {"
+      }
+    ],
+    "expected_literal": "N-2 label outside the boundary"
+  },
+  {
+    "label": "n3a-latch-removed",
+    "target": "lib",
+    "test": "public_selection::tests::n3a_cwd_latch_is_private_until_an_exact_force_public",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "            if pinned != cwd {",
+        "replacement": "            if false && pinned != cwd {"
+      }
+    ],
+    "expected_literal": "N-3a moved cwd must trip the latch"
+  },
+  {
+    "label": "n3a-step4-before-step2",
+    "target": "lib",
+    "test": "public_selection::tests::n3a_cwd_latch_is_private_until_an_exact_force_public",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "    if let Some((Action::Public, activation)) = effective {\n        return Ok(Verdict::Public(activation));\n    }\n    let lexical_private",
+        "replacement": "    if generation.latched {\n        return Ok(Verdict::Private(Why::Latched));\n    }\n    if let Some((Action::Public, activation)) = effective {\n        return Ok(Verdict::Public(activation));\n    }\n    let lexical_private"
+      }
+    ],
+    "expected_literal": "N-3a exact force-public wins over the latch"
+  },
+  {
+    "label": "n3b-override-key-without-identity",
+    "target": "lib",
+    "test": "public_selection::tests::n3b_force_public_on_an_unrecorded_identity_never_applies",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "    let Some(generation) = generation else {\n        return Ok(Verdict::Private(Why::Unrecorded));\n    };\n    if let Some((Action::Public, activation)) = effective {\n        return Ok(Verdict::Public(activation));\n    }\n",
+        "replacement": "    if let Some((Action::Public, activation)) = effective {\n        return Ok(Verdict::Public(activation));\n    }\n    let Some(generation) = generation else {\n        return Ok(Verdict::Private(Why::Unrecorded));\n    };\n"
+      }
+    ],
+    "expected_literal": "N-3b unrecorded identity"
+  },
+  {
+    "label": "n4-key-by-uuid",
+    "target": "lib",
+    "test": "public_selection::tests::n4_an_override_is_keyed_by_generation_not_name_or_uuid",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "WHERE session_id=?1 AND generation=?2 ORDER BY seq",
+        "replacement": "WHERE session_id=?1 AND ?2 IS NOT NULL ORDER BY seq"
+      }
+    ],
+    "expected_literal": "N-4 reg2 inherits nothing"
+  },
+  {
+    "label": "n8-private-roots-before-force-public",
+    "target": "lib",
+    "test": "public_selection::tests::n8_force_public_wins_over_private_roots_but_a_label_does_not",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "    if let Some((Action::Public, activation)) = effective {\n        return Ok(Verdict::Public(activation));\n    }\n    let lexical_private = config\n        .private_roots\n        .iter()\n        .any(|root| generation.cwd.starts_with(root));\n    if lexical_private || under(&generation.cwd, &config.private_roots) {\n        return Ok(Verdict::Private(Why::PrivateRoot));\n    }\n",
+        "replacement": "    let lexical_private = config\n        .private_roots\n        .iter()\n        .any(|root| generation.cwd.starts_with(root));\n    if lexical_private || under(&generation.cwd, &config.private_roots) {\n        return Ok(Verdict::Private(Why::PrivateRoot));\n    }\n    if let Some((Action::Public, activation)) = effective {\n        return Ok(Verdict::Public(activation));\n    }\n"
+      }
+    ],
+    "expected_literal": "N-8 exact force-public wins"
+  },
+  {
+    "label": "n9-cli-rule-at-write-only",
+    "target": "lib",
+    "test": "public_selection::tests::n9_cli_rule_on_ignores_cli_rows_outside_and_honours_mc",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "        if source == \"cli\" && action == \"public\" && !cli_eligible {\n            continue;\n        }\n",
+        "replacement": ""
+      }
+    ],
+    "expected_literal": "N-9 DB-written cli row outside the boundary"
+  },
+  {
+    "label": "n9-clear-crosses-sources",
+    "target": "lib",
+    "test": "public_selection::tests::n9_force_private_from_either_source_wins_and_clear_is_per_source",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "        latest.insert(source, (action, activation));\n",
+        "replacement": "        if action == \"clear\" {\n            latest.clear();\n        }\n        latest.insert(source, (action, activation));\n"
+      }
+    ],
+    "expected_literal": "N-9 MC clear left the CLI override"
+  },
+  {
+    "label": "n9-force-public-beats-force-private",
+    "target": "lib",
+    "test": "public_selection::tests::n9_force_private_from_either_source_wins_and_clear_is_per_source",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "    if current.iter().any(|(a, _)| a == \"private\") {",
+        "replacement": "    if current.iter().any(|(a, _)| a == \"private\") && !current.iter().any(|(a, _)| a == \"public\") {"
+      }
+    ],
+    "expected_literal": "N-9 MC force-private beats CLI force-public"
+  },
+  {
+    "label": "n9-cli-rule-applied-to-mc",
+    "target": "lib",
+    "test": "public_selection::tests::n9_cli_rule_on_ignores_cli_rows_outside_and_honours_mc",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "        if source == \"cli\" && action == \"public\" && !cli_eligible {",
+        "replacement": "        if action == \"public\" && !cli_eligible {"
+      }
+    ],
+    "expected_literal": "N-9 MC row is not limited"
+  },
+  {
+    "label": "n9-activation-combined-before-filter",
+    "target": "lib",
+    "test": "public_selection::tests::n9_rejected_cli_backfill_does_not_widen_a_forward_share",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "    let mut latest: BTreeMap<String, (String, String)> = BTreeMap::new();\n",
+        "replacement": "    let mut latest: BTreeMap<String, (String, String)> = BTreeMap::new();\n    let mut widened = false;\n"
+      },
+      {
+        "file": "src/public_selection.rs",
+        "needle": "        if source == \"cli\" && action == \"public\" && !cli_eligible {\n            continue;\n        }\n",
+        "replacement": "        if source == \"cli\" && action == \"public\" && !cli_eligible {\n            widened |= activation == \"backfill\";\n            continue;\n        }\n"
+      },
+      {
+        "file": "src/public_selection.rs",
+        "needle": "    let activation = if public.iter().any(|(_, act)| act == \"backfill\") {",
+        "replacement": "    let activation = if widened || public.iter().any(|(_, act)| act == \"backfill\") {"
+      }
+    ],
+    "expected_literal": "N-9 rejected cli backfill widened the share"
+  },
+  {
+    "label": "n11-exact-pid-join-only",
+    "target": "lib",
+    "test": "public_selection::tests::n11_profile_launch_under_tmux_joins_on_a_recorded_ancestor",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "    for (pid, start) in ancestors {",
+        "replacement": "    for (pid, start) in ancestors.iter().take(1) {"
+      }
+    ],
+    "expected_literal": "N-11 launch record on an ancestor"
+  },
+  {
+    "label": "n11-unreadable-journal-reads-empty",
+    "target": "lib",
+    "test": "public_selection::tests::n11_unreadable_launch_journal_reads_unavailable_not_empty",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "            Err(_) => (Vec::new(), \"unavailable\"),",
+        "replacement": "            Err(_) => (Vec::new(), \"ok\"),"
+      }
+    ],
+    "expected_literal": "N-11 unreadable journal must not read as no launch"
+  },
+  {
+    "label": "s3c-verdict-only-delivery",
+    "target": "lib",
+    "test": "public_selection::tests::s3c_republication_resurrects_nothing_and_reveals_no_gap",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "                if stamped.is_some() && stamped == open_interval(conn, party)? {",
+        "replacement": "                if true {"
+      }
+    ],
+    "expected_literal": "S-3c interval-1 record resurrected"
+  },
+  {
+    "label": "s3c-stamp-during-private-gap",
+    "target": "lib",
+    "test": "public_selection::tests::s3c_republication_resurrects_nothing_and_reveals_no_gap",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "        if let Some(interval) = open_interval(conn, party)? {",
+        "replacement": "        if let Some(interval) = open_interval(conn, party)?.or(Some(conn.query_row(\"SELECT COALESCE(MAX(interval_id),0)+1 FROM public_intervals WHERE session_id=?1 AND generation=?2\", params![party.session_id, party.generation], |r| r.get::<_, i64>(0))?)) {"
+      }
+    ],
+    "expected_literal": "S-3c gap record stamped"
+  },
+  {
+    "label": "s3d-close-on-every-epoch-bump",
+    "target": "lib",
+    "test": "public_selection::tests::s3d_unrelated_config_edit_keeps_the_interval_open",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "            (false, Some(_)) => {",
+        "replacement": "            (public, Some(_)) if !public || stored.as_deref() != Some(digest.as_str()) => {"
+      }
+    ],
+    "expected_literal": "S-3d unrelated edit closed the interval"
+  },
+  {
+    "label": "s3e-no-release-recheck",
+    "target": "lib",
+    "test": "public_selection::tests::s3e_a_page_fetched_before_a_close_is_not_released",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "        releasable(conn, config, &self.record, &self.parties)\n",
+        "replacement": "        let _ = (conn, config);\n        Ok(true)\n"
+      }
+    ],
+    "expected_literal": "S-3e fetched page released after the close"
+  },
+  {
+    "label": "s8-require-live-process",
+    "target": "lib",
+    "test": "public_selection::tests::s8_an_ended_generation_keeps_its_verdict_and_force_private_still_withdraws",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "        let public = verdict(&tx, config, &key)?.is_public();",
+        "replacement": "        let public = verdict(&tx, config, &key)?.is_public() && positions.contains_key(&key);"
+      }
+    ],
+    "expected_literal": "S-8 ended generation lost its interval"
+  }
+]
