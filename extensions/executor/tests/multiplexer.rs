@@ -1983,6 +1983,30 @@ fn pane_view_stall_is_reaped_without_blocking_stop_admission() {
     f.status_until("stopped after capture stall", |s| s["state"] == "stopped");
 }
 
+#[cfg(target_os = "linux")]
+fn pane_runtime_is_suspended(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit_once(')')
+            .is_some_and(|(_, fields)| fields.split_whitespace().next() == Some("T"))
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn pane_runtime_is_suspended(pid: i32) -> bool {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    let bytes = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    bytes == size && unsafe { info.assume_init() }.pbi_status == libc::SSTOP
+}
+
 #[test]
 fn pane_view_refuses_replaced_generation_after_capture() {
     let Some(f) = start_pane_capture_fixture(
@@ -2003,6 +2027,31 @@ fn pane_view_refuses_replaced_generation_after_capture() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let journal = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+    let pid: i32 = journal
+        .query_row(
+            "SELECT diagnostic_pid FROM executions WHERE session_id='session-1' AND generation=1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    struct ResumeRuntime(i32);
+    impl Drop for ResumeRuntime {
+        fn drop(&mut self) {
+            unsafe { libc::kill(self.0, libc::SIGCONT) };
+        }
+    }
+    // Prevent stale-generation cleanup from taking the pane down before the capture recheck.
+    assert!(pid > 1);
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let resume = ResumeRuntime(pid);
+    let until = Instant::now() + Duration::from_secs(3);
+    while !pane_runtime_is_suspended(pid) {
+        assert!(
+            Instant::now() < until,
+            "pane fixture runtime did not suspend"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let captured = f.socket.with_extension("sock.captured");
     let release = f.socket.with_extension("sock.release");
     std::thread::scope(|scope| {
@@ -2033,6 +2082,16 @@ fn pane_view_refuses_replaced_generation_after_capture() {
             .trim(),
         "0"
     );
+    assert_eq!(
+        journal
+            .execute(
+                "UPDATE sessions SET generation=1 WHERE id='session-1' AND generation=2",
+                []
+            )
+            .unwrap(),
+        1
+    );
+    drop(resume);
 }
 
 #[test]
