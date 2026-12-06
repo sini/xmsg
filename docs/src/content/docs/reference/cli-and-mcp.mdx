@@ -10,7 +10,7 @@ import Status from '../../../components/Status.astro';
 The `xmsg` binary exposes `list`, `locate`, `watch`, `doctor`, `install`, `uninstall` (<Status id="xmsg.claude-install" />), `send`, `replies`, `show`, `service`, `serve`, `mcp`,
 `register`, `unregister`, `check-peers`, `enroll` (<Status id="xmsg.enroll-ca" />), `enroll-ca`, `harness` (<Status id="xmsg.harness-descriptors" />), `observe-collector` (<Status id="fleet-observer.collector" />), and `observe public` (<Status id="public-observer.selection" />).
 
-```rust file=<rootDir>/src/main.rs#L53-L123
+```rust file=<rootDir>/src/main.rs#L54-L136
 ```
 
 ### Operator commands
@@ -368,7 +368,7 @@ for the Matrix destination, defaults, retention, and receipt behavior.
 
 Starts the local IPC and optional mTLS federation daemon:
 
-```rust file=<rootDir>/src/main.rs#L283-L459
+```rust file=<rootDir>/src/main.rs#L349-L533
 ```
 
 Planned (<Status id="xmsg.install-contract" />): in `--leaf` mode, `--leaf-register-sock`
@@ -390,6 +390,11 @@ Planned: `--harness-transcript-config <path>` (`XMSG_HARNESS_TRANSCRIPT_CONFIG`)
 enables configured harness stores for on-demand Mission Control transcript
 pages. It also requires the exporting node's collector peer to opt in.
 See [harness transcript sources](/operations/fleet-observer/#planned-harness-transcript-sources).
+
+<Status id="public-observer.selection" /> `--public-selection-config <path>`
+(`XMSG_PUBLIC_SELECTION_CONFIG`) loads the node's public session selection and records session
+generations as they are attested. It requires `--peers-file`. See
+[public session selection](/operations/fleet-observer/#public-session-selection).
 
 Planned: federation reload (`SIGHUP` or `--fed-reload-interval-secs`) accepts only
 certificates with the running node's derived name. Different-name credentials are
@@ -436,7 +441,7 @@ Starts the stdio Model Context Protocol (MCP) server for agent harnesses:
 An explicit CLI database pin wins over the environment. Explicit socket options
 retain precedence over derived endpoints.
 
-```rust file=<rootDir>/src/main.rs#L461-L489
+```rust file=<rootDir>/src/main.rs#L535-L563
 ```
 
 - **`xmsg tag add|remove <NAME>` (<Status id="xmsg.session-tags" />):** Connects over `agent.sock` (not `http.sock`), so it only succeeds when run from inside an attested session; outside a session it exits non-zero with `denied`.
@@ -451,7 +456,7 @@ the shared endpoint resolver. An explicit `--sock` / `XMSG_AGENT_SOCK` remains t
 agent endpoint override. The standalone [Claude adapter](/reference/claude-install/)
 pins these commands to the selected installation without invoking Claude. If the endpoint cannot be resolved from the selected database path, it prints `xmsg register claude error: endpoint_resolution` and exits with status 2.
 
-```rust file=<rootDir>/src/main.rs#L189-L247
+```rust file=<rootDir>/src/main.rs#L255-L313
 ```
 
 ### `xmsg check-peers`
