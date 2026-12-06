@@ -454,6 +454,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         conn.execute_batch(SCHEMA_N)?;
         conn.execute_batch(crate::session_context::SCHEMA)?;
         conn.execute_batch(crate::harness_transcript::AUDIT_SCHEMA)?;
+        conn.execute_batch(crate::message_body::SCHEMA)?;
         conn.execute_batch(crate::activity::SCHEMA)?;
         conn.execute_batch(crate::pairing::store::SCHEMA)?;
         let svc_has_expiry: bool = conn.query_row(
@@ -595,6 +596,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     tx.execute_batch(SCHEMA_N)?;
     tx.execute_batch(crate::session_context::SCHEMA)?;
     tx.execute_batch(crate::harness_transcript::AUDIT_SCHEMA)?;
+    tx.execute_batch(crate::message_body::SCHEMA)?;
     tx.execute_batch(crate::activity::SCHEMA)?;
     tx.execute_batch(crate::pairing::store::SCHEMA)?;
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
@@ -973,6 +975,7 @@ pub fn update_reply_push_outcome(
 }
 
 pub fn purge_replies(conn: &Connection, ttl_secs: u64) -> Result<usize> {
+    crate::message_body::purge(conn)?;
     let cutoff = now_epoch_secs() - (ttl_secs as i64);
     conn.execute("DELETE FROM replies WHERE created_at < ?1", params![cutoff])
 }

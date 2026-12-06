@@ -314,6 +314,8 @@ def make_handler(state: FixtureState):
                                 caps.append("harness_transcript")
                             if "transcript" in msg["capabilities"]:
                                 caps.append("transcript")
+                            if "message_body" in msg["capabilities"]:
+                                caps.append("message_body")
                             if state.grant_executor:
                                 caps.append("executor")
                             if state.grant_commands:
@@ -467,6 +469,16 @@ def make_handler(state: FixtureState):
                                         },
                                     ],
                                 }))
+                        elif msg.get("type") == "message_body":
+                            ws_send_text(conn, json.dumps({
+                                "v": 1, "type": "message_body", "re": msg["id"],
+                                "node": msg["node"], "message_id": msg["message_id"],
+                                "body": {
+                                    "created_at": 1794990000,
+                                    "text": "body-ok <img src=x onerror=window.__pwn=1>",
+                                    "truncated": True,
+                                },
+                            }))
                         elif msg.get("type") == "transcript":
                             ws_send_text(conn, json.dumps({
                                 "v": 1, "type": "transcript", "re": msg["id"],
@@ -1056,7 +1068,7 @@ def main():
                             for u in ws_urls:
                                 assert u in ws_allowlist, f"off-allowlist ws: {u}"
                             hello = state.client_hellos[-1]
-                            assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "transcript", "harness_transcript", "live_view", "pane_view"]
+                            assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "transcript", "harness_transcript", "message_body", "live_view", "pane_view"]
                             assert hello["require"] == ["observe"]
                             rows = page.locator("[data-node='laptop-a'] tbody tr")
                             assert rows.nth(0).get_attribute("data-endpoint") == "b-input@laptop-a"
@@ -1816,7 +1828,7 @@ def main():
                     live_rows = page.locator("[data-live-session='session-7'] .mc-live-row")
                     expect(live_rows).to_have_count(len(state.live_rows), timeout=5000)
                     hello = state.client_hellos[-1]
-                    assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "transcript", "harness_transcript", "live_view", "pane_view"], hello
+                    assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "transcript", "harness_transcript", "message_body", "live_view", "pane_view"], hello
                     cursors = [int(live_rows.nth(i).get_attribute("data-cursor")) for i in range(live_rows.count())]
                     assert cursors == sorted(cursors) == list(range(1, len(state.live_rows) + 1)), cursors
                     panel = page.locator("[data-live-session='session-7']")
@@ -2053,6 +2065,21 @@ def main():
                     assert page.evaluate("() => window.__pwn === undefined")
                     page.locator("[data-history-load='true']").click()
                     expect(page.locator("[data-channel-message='msg-hist-0']")).to_have_count(1, timeout=5000)
+                    # Show message: only on message rows (msg-hist-1 is a reply row), fetched from the
+                    # sender's node, rendered as text with its disclosure and truncation mark.
+                    expect(page.locator("[data-channel-message='msg-hist-1'] [data-message-body-load='true']")).to_have_count(0)
+                    show = page.locator("[data-channel-message='msg-hist-0'] [data-message-body-load='true']")
+                    expect(show).to_have_text("Show message")
+                    assert "audited" in (show.get_attribute("title") or "")
+                    show.click()
+                    body_box = page.locator("[data-message-body='true']")
+                    expect(body_box).to_contain_text("body-ok <img src=x onerror=window.__pwn=1>", timeout=5000)
+                    expect(body_box).to_contain_text("not stored by Mission Control")
+                    expect(body_box).to_contain_text("(truncated)")
+                    assert body_box.locator("img").count() == 0
+                    assert page.evaluate("() => window.__pwn === undefined")
+                    body_requests = [m for m in state.client_frames if m.get("type") == "message_body"]
+                    assert [(m["node"], m["message_id"]) for m in body_requests] == [("laptop-a", "msg-hist-0")], body_requests
                     expect(page.locator("[data-history-retained='true']")).to_contain_text("is not retained", timeout=5000)
                     page.locator("button[data-mc-view='graph']").click()
                     page.wait_for_selector("[data-mc-graph='true']", timeout=5000)

@@ -702,6 +702,24 @@ daemon and client upgrade.
 
 
 
+## Message body transport
+
+An authenticated collector reads one captured message body with
+`GET /fed/v2/observe/message?v=2&message_id=<id>`, or with
+`/fed/v2/observe/relay/{leaf}/message` for a relayed leaf. Both routes require
+`observe` and `observe_transcript`, and the node must run with
+`--capture-message-bodies`; otherwise the answer is HTTP 403. For a relay, the
+hub and the leaf each enforce their own rule. The response is
+`{"v":2,"node","message_id","body":{"created_at","text","truncated"} | null}`.
+`body` is `null` when nothing is stored, the text is past retention, or a
+`targets` rule excludes the sender or the recipient. The node commits an audit
+row before it answers.
+
+Mission Control owners send `{"type":"message_body","node","message_id"}` over
+their WebSocket when the `message_body` capability is offered. The answer has
+type `message_body` and carries `body`, or an error with the code `forbidden`,
+`rate_limited`, `not_found_or_denied`, `unavailable` or `internal`.
+
 ## Planned harness transcript transport
 
 An authenticated collector can post a bounded JSON request to

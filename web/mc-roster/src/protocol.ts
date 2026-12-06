@@ -301,7 +301,7 @@ const ERROR_CODE = new Set([
 ]);
 const EXECUTOR_VERBS = new Set(["dispatch", "stop", "decide"]);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
-const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "live_view", "pane_view", "transcript", "harness_transcript"]);
+const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "live_view", "pane_view", "transcript", "harness_transcript", "message_body"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 
@@ -555,6 +555,12 @@ export interface TranscriptReply {
   truncated: boolean;
 }
 
+export interface MessageBodyText {
+  created_at: number;
+  text: string;
+  truncated: boolean;
+}
+
 export type HarnessText = { text: string; truncated: boolean };
 export type HarnessEvent = (
   | { kind: "turn_started" | "turn_completed" | "turn_aborted" }
@@ -700,6 +706,7 @@ export type ServerMessage =
       replies: TranscriptReply[];
       has_more: boolean;
     }
+  | { v: 1; type: "message_body"; re: number; node: string; message_id: string; body: MessageBodyText | null }
   | { v: 1; type: "error"; re?: number; code: string; fatal: boolean };
 
 const SESSION_CTX_KEYS = new Set(["repo", "branch", "worktree", "task", "pr", "updated_at", "generation", "stale"]);
@@ -1390,6 +1397,26 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         message_id: asString(o.message_id, "transcript.message_id"),
         replies,
         has_more: asBool(o.has_more, "transcript.has_more"),
+      };
+    }
+    case "message_body": {
+      asObject(o, "message_body", new Set(["v", "type", "re", "node", "message_id", "body"]));
+      let body: MessageBodyText | null = null;
+      if (o.body !== null) {
+        const b = asObject(o.body, "message_body.body", new Set(["created_at", "text", "truncated"]));
+        body = {
+          created_at: asInt(b.created_at, "message_body.body.created_at", 0),
+          text: asString(b.text, "message_body.body.text"),
+          truncated: asBool(b.truncated, "message_body.body.truncated"),
+        };
+      }
+      return {
+        v: 1,
+        type: "message_body",
+        re: asInt(o.re, "message_body.re", 1),
+        node: asString(o.node, "message_body.node"),
+        message_id: asString(o.message_id, "message_body.message_id"),
+        body,
       };
     }
     case "tick": {

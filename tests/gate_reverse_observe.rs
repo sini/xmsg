@@ -4457,3 +4457,183 @@ async fn u6_relay_leaf_rechecks_authority_after_projection() {
         "leaf authorized release after consent was withdrawn"
     );
 }
+
+fn gveq_logs() -> &'static Arc<Mutex<Vec<u8>>> {
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    static LOGS: std::sync::OnceLock<Arc<Mutex<Vec<u8>>>> = std::sync::OnceLock::new();
+    LOGS.get_or_init(|| {
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+        logs.0
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gveq_hub_relay_message_body_needs_both_flags_capture_and_targets_and_keeps_nothing() {
+    let logs = gveq_logs();
+    let canary = format!(
+        "GVEQ_RELAY_BODY_{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let f = RelayFixture::new().await;
+    {
+        let db = f.leaf_state.db.lock().unwrap();
+        let labeled_from = format!("alice · sender@{}", f.leaf.node);
+        db.execute(
+            "INSERT INTO messages(id,created_at,session_id,from_name,bytes,outcome) VALUES('relay-body-msg',?1,'receiver',?2,1,'queued')",
+            rusqlite::params![xmsg::storage::now_epoch_secs(), labeled_from],
+        )
+        .unwrap();
+        xmsg::message_body::install(&db, Some(3600)).unwrap();
+        xmsg::message_body::capture(
+            &db,
+            "relay-body-msg",
+            &canary,
+            xmsg::storage::now_epoch_secs(),
+        )
+        .unwrap();
+    }
+    let uri = format!("{}?v=2&message_id=relay-body-msg", f.uri("message"));
+
+    // Leaf consents, hub does not: the hub refuses before any leaf read.
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]["observe_transcript"] = json!(true);
+    });
+    let (status, body) = f.request(&f.collector, "GET", &uri, vec![], &[]).await;
+    assert_eq!(status, 403, "hub without observe_transcript relayed a body");
+    assert!(!String::from_utf8_lossy(&body).contains(&canary));
+
+    // Hub consents, leaf does not: the leaf refuses.
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]["observe_transcript"] = json!(true);
+    });
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]["observe_transcript"] = json!(false);
+    });
+    let worker =
+        xmsg::observe_relay::test_hooks::start_worker(f.leaf_state.clone(), f.hub.node.clone());
+    let (status, body) = f.request(&f.collector, "GET", &uri, vec![], &[]).await;
+    assert_eq!(
+        status, 403,
+        "leaf without observe_transcript released a body"
+    );
+    assert!(!String::from_utf8_lossy(&body).contains(&canary));
+    worker.stop().await;
+
+    // Both consent: the body is relayed.
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]["observe_transcript"] = json!(true);
+    });
+    let worker =
+        xmsg::observe_relay::test_hooks::start_worker(f.leaf_state.clone(), f.hub.node.clone());
+    let (status, body) = f.request(&f.collector, "GET", &uri, vec![], &[]).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let parsed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["body"]["text"], canary.as_str());
+    worker.stop().await;
+
+    // The hub's own targets hide the receiver: the hub refuses the leaf's answer.
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]["targets"] = json!(["sender"]);
+    });
+    let worker =
+        xmsg::observe_relay::test_hooks::start_worker(f.leaf_state.clone(), f.hub.node.clone());
+    let (status, body) = f.request(&f.collector, "GET", &uri, vec![], &[]).await;
+    assert_eq!(
+        status,
+        403,
+        "hub targets did not hide the body: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(!String::from_utf8_lossy(&body).contains(&canary));
+    worker.stop().await;
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]["targets"] = json!(["sender", "receiver"]);
+    });
+    let worker =
+        xmsg::observe_relay::test_hooks::start_worker(f.leaf_state.clone(), f.hub.node.clone());
+    let (status, body) = f.request(&f.collector, "GET", &uri, vec![], &[]).await;
+    assert_eq!(
+        status,
+        200,
+        "hub targets over both endpoints refused: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(String::from_utf8_lossy(&body).contains(&canary));
+    worker.stop().await;
+
+    // The leaf turns capture off: the store is emptied and the read is refused.
+    {
+        let db = f.leaf_state.db.lock().unwrap();
+        assert_eq!(xmsg::message_body::install(&db, None).unwrap(), 1);
+    }
+    let _worker =
+        xmsg::observe_relay::test_hooks::start_worker(f.leaf_state.clone(), f.hub.node.clone());
+    let (status, body) = f.request(&f.collector, "GET", &uri, vec![], &[]).await;
+    assert_eq!(
+        status,
+        403,
+        "capture off still exported: {}",
+        String::from_utf8_lossy(&body)
+    );
+
+    // Nothing kept on the hub: neither its database nor any log line holds the body.
+    let contains = |name: &str| {
+        std::fs::read_dir(f._dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(name))
+            .any(|p| {
+                std::fs::read(&p)
+                    .unwrap()
+                    .windows(canary.len())
+                    .any(|w| w == canary.as_bytes())
+            })
+    };
+    {
+        let db = f.leaf_state.db.lock().unwrap();
+        xmsg::message_body::install(&db, Some(3600)).unwrap();
+        xmsg::message_body::capture(&db, "control", &canary, xmsg::storage::now_epoch_secs())
+            .unwrap();
+        db.execute_batch("PRAGMA wal_checkpoint(FULL)").unwrap();
+    }
+    assert!(
+        contains("leaf.sqlite"),
+        "disk scanner positive control did not fire"
+    );
+    {
+        let db = f.state.db.lock().unwrap();
+        let _ = db.execute_batch("PRAGMA wal_checkpoint(FULL)");
+    }
+    assert!(!contains("hub.sqlite"), "the hub persisted a relayed body");
+    let captured = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+    assert!(
+        captured.contains("observe message body read via relay"),
+        "relay read log was not captured"
+    );
+    assert!(
+        !captured.contains(&canary),
+        "a relayed body reached the logs"
+    );
+    tracing::info!("gveq log control {canary}");
+    assert!(String::from_utf8_lossy(&logs.lock().unwrap()).contains(&canary));
+}

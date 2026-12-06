@@ -142,6 +142,37 @@ individual replies over 16 KiB and capping responses at 192 KiB, auditing every
 request on both ends without logging text, and never storing reply text in the
 collector database.
 
+### On-demand message text
+
+Message exchanges in **Channel** offer **Show message** when the sending node
+captures message bodies. Three consents are needed:
+
+- The sending node runs with `--capture-message-bodies`
+  (`programs.xmsg.messageBodies.capture = true`). It is off by default.
+- That node sets `observe_transcript: true` on its collector peer or rule, as for
+  reply text. A relayed leaf needs it on both the leaf's and the hub's rules.
+- The Mission Control credential holds the exact owner grant with the
+  `observe_full` and `transcript` permissions. Granted, machine, delegated and
+  viewer credentials are refused, even those that may read reply text.
+
+**What is stored, where, and for how long.** The sending node keeps the text of
+each send it accepts in its own database, at most 16 KiB per message. Longer
+text is cut and shown as `(truncated)`. A send that is not delivered keeps no
+text. Bodies are kept for `--message-body-retention-secs` (default 7 days),
+are never exported after that, and are purged with replies. Mission Control
+stores nothing: the text goes from the node to the requesting browser tab and
+is gone when the page closes.
+
+**Each request** is authorized and audited on both ends before any text is
+released. The node writes a row to its own `message_body_audit` table and
+Mission Control writes a `message_body_fetch` row to its authority audit. If
+either audit cannot be written, no text is sent. Requests share the per-session
+reply-text rate limit. A node's `targets` narrowing hides the text unless both
+the sender and the recipient are in scope. Neither end logs the text.
+
+**Turning it off.** Restart the node without `--capture-message-bodies`. Startup
+deletes every stored body, and later requests are refused.
+
 ### Planned harness transcripts
 
 Open **Transcript** on a registered Codex, Claude Code or Antigravity session

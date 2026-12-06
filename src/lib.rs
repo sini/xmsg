@@ -157,6 +157,8 @@ pub(crate) mod usage;
 #[cfg(feature = "daemon")]
 pub mod harness_transcript;
 #[cfg(feature = "daemon")]
+pub mod message_body;
+#[cfg(feature = "daemon")]
 mod transcript;
 #[cfg(feature = "daemon")]
 mod transcript_fs;

@@ -72,7 +72,12 @@ text (`observe_transcript: true`, also off by default and requiring `observe`)
 reads only existing `replies.text` directly from the holding node on demand
 (for relayed leaves, requiring `observe_transcript: true` on **both** the leaf's
 and the hub's collector rules, in addition to `observe` on the hub path); the
-collector never stores message or reply bodies. IDs and opted-in
+collector never stores message or reply bodies. A node that also turns on
+message body capture (`--capture-message-bodies`, off by default) keeps each
+accepted send's text, up to 16 KiB, for a bounded retention, and serves it the
+same way: on demand to the exact owner, through the same peer opt-in and
+both-endpoint `targets` rule. Turning capture off deletes the stored text at the
+next start. IDs and opted-in
 labels are metadata entrusted to the collector; a compromised trusted node or
 collector can disclose them. See the [grant example](/operations/fleet-observer/#grant-a-collector-access).
 
@@ -123,7 +128,7 @@ The collector keeps bounded per-node metadata with visible retention and gap
 boundaries. Stored history is hidden after restart until its node validates the
 current scope; the view explicitly says “history hidden until this node answers”.
 Once validated in this process, retained metadata may remain visible as stale
-during a temporary outage. Denial and scope changes mask old history before purge. For owners, Mission Control's **Channel** tab merges live fleet exchange metadata (`from`, `to`, `message_id`, `reply_id`, `thread_id`, `kind`, `outcome`, and timestamps) by `message_id` and surfaces `source_gap` rows explicitly; it never shows message bodies (`body: not_recorded` or `retained at node`). Body detail and transcript views (<Status id="fleet-observer.body-transcript-views" />) remain unimplemented. See [operations](/operations/fleet-observer/) and the
+during a temporary outage. Denial and scope changes mask old history before purge. For owners, Mission Control's **Channel** tab merges live fleet exchange metadata (`from`, `to`, `message_id`, `reply_id`, `thread_id`, `kind`, `outcome`, and timestamps) by `message_id` and surfaces `source_gap` rows explicitly. It does not carry message bodies in this metadata (`body: not_recorded` or `retained at node`); an owner can fetch one on request with **Show message** from a node that captures bodies. Body detail and transcript views (<Status id="fleet-observer.body-transcript-views" />) remain unimplemented. See [operations](/operations/fleet-observer/) and the
 [wire reference](/reference/http-and-sockets/#node-observation-export).
 
 The planned **Graph** tab uses the same owner-visible live exchange

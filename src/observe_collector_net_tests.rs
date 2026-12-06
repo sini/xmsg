@@ -465,8 +465,11 @@ async fn wire_schema_and_fixed_paths_preserve_explicit_backfill() {
     let _ = client
         .reply_text(&client.sources[0].node, "m-1", Some(5))
         .await;
+    fixture.set_response("200 OK", "", br#"{}"#);
+    let _ = client.message_body(&client.sources[0].node, "m-1").await;
     let ledger = fixture.ledger.lock().unwrap();
     assert!(ledger[2].starts_with("GET /fed/v2/observe/reply?v=2&message_id=m-1&after=5 "));
+    assert!(ledger[3].starts_with("GET /fed/v2/observe/message?v=2&message_id=m-1 "));
     assert!(ledger[0].starts_with("GET /fed/v2/observe/snapshot?v=2&labels=false "));
     assert!(
         ledger[1].starts_with("GET /fed/v2/observe/events?v=2&after=0&limit=200&labels=false "),
@@ -1457,4 +1460,6 @@ async fn gate431_reply_text_exempt_from_poll_gate() {
     assert!(matches!(poll_err, Error::Pending));
     let reply_err = client.reply_text("n1", "m-1", None).await.unwrap_err();
     assert!(matches!(reply_err, Error::Configuration));
+    let body_err = client.message_body("n1", "m-1").await.unwrap_err();
+    assert!(matches!(body_err, Error::Configuration));
 }

@@ -82,6 +82,42 @@ union of later grants. A wildcard observe rule is refused. Follow the existing
 observer after a peer-policy reload. A pre-reload TLS connection cannot continue
 exporting under its old grant; a reload during a read discards the prepared page.
 
+### Message body capture
+
+By default a node records only message metadata. To let the owner read what was
+sent with Mission Control's **Show message**, start the sending node with:
+
+| Flag | Environment | Default |
+| --- | --- | --- |
+| `--capture-message-bodies` | `XMSG_CAPTURE_MESSAGE_BODIES` | off |
+| `--message-body-retention-secs` | `XMSG_MESSAGE_BODY_RETENTION_SECS` | `604800` (7 days) |
+
+- **What is stored:** the text of each send the node accepts, up to 16 KiB per
+  message. Longer text is cut and marked truncated. A send that is not
+  delivered keeps no text.
+- **Where:** the node's own state database, in the `message_bodies` table. It
+  is never copied to the collector or a hub.
+- **How long:** for the retention window. Expired text is never exported, and
+  it is purged on the same schedule as replies.
+- **Who can read it:** only an exact-owner Mission Control session with
+  `observe_full` and `transcript`, through a collector peer that has
+  `observe_transcript: true`. A relayed leaf also needs it on the hub. Each read
+  is recorded in the node's `message_body_audit` table before the text is
+  released.
+- **How to turn it off:** restart without the flag. Startup deletes every stored
+  body, and reads are refused from then on.
+
+With the Home Manager module:
+
+```nix
+programs.xmsg.messageBodies = {
+  capture = true;
+  retentionSecs = 604800;
+};
+```
+
+The collector peer still needs `observeTranscript = true`, as shown below.
+
 ### Planned harness transcript sources
 
 Pass `--harness-transcript-config` (or `XMSG_HARNESS_TRANSCRIPT_CONFIG`) to the

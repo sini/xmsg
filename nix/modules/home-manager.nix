@@ -495,6 +495,11 @@ let
     ]
     ++ lib.optionals cfg.activity.enable [ "--activity" ]
     ++ lib.optionals (cfg.activity.enable && cfg.activity.correlated) [ "--activity-correlated" ]
+    ++ lib.optionals cfg.messageBodies.capture [
+      "--capture-message-bodies"
+      "--message-body-retention-secs"
+      (toString cfg.messageBodies.retentionSecs)
+    ]
     ++ lib.optionals (harnessTranscriptConfig != { }) [
       "--harness-transcript-config"
       "${pkgs.writeText "xmsg-harness-transcripts.json" (builtins.toJSON harnessTranscriptConfig)}"
@@ -586,6 +591,19 @@ in
         type = types.bool;
         default = false;
         description = "Use correlated PostToolUse prompt resolution for Claude when native IDs are proven.";
+      };
+    };
+
+    messageBodies = {
+      capture = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Keep the text of each send this node accepts in its own database (`--capture-message-bodies`), at most 16 KiB per message (longer text is cut and marked truncated), so the owner's Mission Control can show it with Show message. Nothing leaves the node unless a collector peer has `observe_transcript` and the owner asks. Turning it off deletes every stored body when the daemon next starts.";
+      };
+      retentionSecs = mkOption {
+        type = types.ints.positive;
+        default = 604800;
+        description = "How long captured message bodies are kept, in seconds (`--message-body-retention-secs`; default 7 days). Expired bodies are never exported and are purged with replies.";
       };
     };
 

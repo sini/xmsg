@@ -1367,6 +1367,48 @@ in
           relative = false;
         };
       };
+    # messageBodies turns node-side message body capture on, with its retention; off passes nothing.
+    test-message-bodies =
+      let
+        serveLine =
+          extra:
+          builtins.unsafeDiscardStringContext (
+            lib.head (hmEval "x86_64-linux" extra).systemd.user.services.xmsg.Service.ExecStart
+          );
+      in
+      {
+        expr = {
+          off = lib.hasInfix "message-bod" (serveLine { });
+          on = lib.hasInfix "--capture-message-bodies --message-body-retention-secs 604800" (serveLine {
+            programs.xmsg.messageBodies.capture = true;
+          });
+          retention = lib.hasInfix "--message-body-retention-secs 3600" (serveLine {
+            programs.xmsg.messageBodies = {
+              capture = true;
+              retentionSecs = 3600;
+            };
+          });
+          retentionAlone = lib.hasInfix "message-bod" (serveLine {
+            programs.xmsg.messageBodies.retentionSecs = 3600;
+          });
+          zero =
+            (builtins.tryEval (
+              builtins.deepSeq (serveLine {
+                programs.xmsg.messageBodies = {
+                  capture = true;
+                  retentionSecs = 0;
+                };
+              }) true
+            )).success;
+        };
+        expected = {
+          off = false;
+          on = true;
+          retention = true;
+          retentionAlone = false;
+          zero = false;
+        };
+      };
     # An omitted address renders no `address` key; the loader decides whether omission is valid.
     test-peer-address-optional =
       let

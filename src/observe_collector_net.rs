@@ -444,6 +444,28 @@ impl Client {
         serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)
     }
 
+    /// One message's captured body, fetched on demand and never stored here. Like
+    /// `reply_text`, it bypasses the poller's start gate.
+    pub async fn message_body(
+        &self,
+        node: &str,
+        message_id: &str,
+    ) -> Result<crate::message_body::ExportMessageBodyResponse, Error> {
+        let index = self
+            .sources
+            .iter()
+            .position(|source| source.node == node)
+            .ok_or(Error::Configuration)?;
+        let mut url = reqwest::Url::parse("https://collector.invalid/fed/v2/observe/message")
+            .map_err(|_| Error::Configuration)?;
+        url.query_pairs_mut()
+            .append_pair("v", "2")
+            .append_pair("message_id", message_id);
+        let path = format!("{}?{}", url.path(), url.query().unwrap_or_default());
+        let bytes = self.get_with_gate(index, path, false, None).await?;
+        serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)
+    }
+
     pub(crate) async fn harness_transcript(
         &self,
         node: &str,

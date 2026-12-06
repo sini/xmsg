@@ -186,7 +186,7 @@ pub struct ExportRepliesResponse {
     pub endpoints: Option<(String, String)>,
 }
 
-fn normalize_message_endpoint(raw: &str) -> &str {
+pub(crate) fn normalize_message_endpoint(raw: &str) -> &str {
     raw.rsplit_once(" · ").map_or(raw, |(_, addr)| addr)
 }
 

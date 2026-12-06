@@ -46,6 +46,8 @@ It installs the `xmsg-executor` binary and starts nothing.
 | `programs.xmsg.server.execServices` | `--svc-exe NAME=<xmsg>` plus one `xmsg service exec` user service each | `{ }` |
 | `programs.xmsg.server.sessionsDirs` | `XMSG_SESSIONS_DIR` (colon-joined) | `[ "${config.home.homeDirectory}/.claude/sessions" ]` |
 | `programs.xmsg.server.extraSessionsDirs` | appended to `sessionsDirs` | `[ ]` |
+| `programs.xmsg.messageBodies.capture` | `--capture-message-bodies` (see [message body capture](/operations/fleet-observer/#message-body-capture)) | `false`: no flag, and stored bodies are deleted at the next start |
+| `programs.xmsg.messageBodies.retentionSecs` | `--message-body-retention-secs`, passed only with `capture` | `604800` (7 days) |
 | `programs.xmsg.harnessTranscripts` | `--harness-transcript-config` (a rendered JSON file; see [harness transcript sources](/operations/fleet-observer/#planned-harness-transcript-sources)) | every source off: no flag |
 | `programs.xmsg.server.stableExecutable` | — (macOS only) | `"${config.xdg.dataHome}/xmsg/serve/xmsg"` |
 

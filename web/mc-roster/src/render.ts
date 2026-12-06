@@ -141,6 +141,7 @@ export interface RenderCallbacks {
   ) => void;
   onLoadHistory?: () => void;
   onLoadTranscript?: (node: string, messageId: string, after?: number) => void;
+  onLoadMessageBody?: (node: string, messageId: string) => void;
 }
 
 export class RosterRenderer {
@@ -521,6 +522,50 @@ export class RosterRenderer {
     }
     const bodyText = row.available === "retained" ? "body: retained at node" : `body: ${row.available}`;
     li.appendChild(el("span", "mc-muted", bodyText));
+    // The sender's node captures the body when it accepts the send.
+    const bodyNode =
+      fromNode ?? row.stages.find((s) => s.kind === "message_recorded")?.node ?? row.stages[0]?.node;
+    if (
+      !this.viewer &&
+      store.capabilities.includes("message_body") &&
+      cb.onLoadMessageBody &&
+      row.message_id &&
+      row.reply_id === undefined &&
+      bodyNode
+    ) {
+      const bState = store.messageBodies.get(transcriptKey(bodyNode, row.message_id));
+      if (!bState || bState.error) {
+        const btn = el("button", "mc-btn mc-btn-small", "Show message");
+        btn.type = "button";
+        btn.title = `Fetch this message's text from ${bodyNode}. The request is audited; Mission Control does not store the text.`;
+        btn.setAttribute("data-message-body-load", "true");
+        btn.setAttribute("data-message-body-node", bodyNode);
+        btn.setAttribute("data-message-body-message", row.message_id);
+        btn.addEventListener("click", () => cb.onLoadMessageBody?.(bodyNode, row.message_id!));
+        li.appendChild(btn);
+        if (bState?.error) li.appendChild(el("span", "mc-muted", `(${bState.error})`));
+      } else if (bState.loading) {
+        const btn = el("button", "mc-btn mc-btn-small", "Loading message...");
+        btn.type = "button";
+        btn.disabled = true;
+        li.appendChild(btn);
+      } else if (!bState.body) {
+        const empty = el("div", "mc-muted", "message text not captured, purged or unavailable");
+        empty.setAttribute("data-message-body-empty", "true");
+        li.appendChild(empty);
+      } else {
+        const box = el("div", "mc-transcript-box");
+        box.setAttribute("data-message-body", "true");
+        box.appendChild(
+          el("div", "mc-muted", `Message text from ${bodyNode}, fetched on request and audited; not stored by Mission Control.`),
+        );
+        const line = el("div", "mc-transcript-line");
+        line.appendChild(el("span", "", bState.body.text));
+        if (bState.body.truncated) line.appendChild(el("span", "mc-muted", " (truncated)"));
+        box.appendChild(line);
+        li.appendChild(box);
+      }
+    }
     const replyStage = row.stages.find((s) => s.kind === "reply" || s.kind === "reply_recorded");
     const targetNode = replyStage?.node ?? row.stages[0]?.node;
     if (

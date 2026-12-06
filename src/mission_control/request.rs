@@ -82,6 +82,12 @@ pub(super) enum Request {
         message_id: String,
         after: Option<i64>,
     },
+    MessageBody {
+        v: u8,
+        id: u32,
+        node: String,
+        message_id: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -129,7 +135,7 @@ pub(super) fn decode_for_role(
         .ok_or_else(|| bad(reply))?
     {
         "prepare" | "commit" | "lookup" | "history" | "pane_view" | "transcript"
-        | "harness_transcript"
+        | "harness_transcript" | "message_body"
             if viewer =>
         {
             return Err(RequestError {
@@ -138,7 +144,7 @@ pub(super) fn decode_for_role(
             })
         }
         "hello" | "subscribe" | "unsubscribe" | "history" | "pane_view" | "transcript"
-        | "harness_transcript" => {}
+        | "harness_transcript" | "message_body" => {}
         "prepare" | "commit" | "lookup" => {
             return Err(RequestError {
                 code: Code::Unsupported,
@@ -160,8 +166,8 @@ pub(super) fn decode_for_role(
             client,
             ..
         } => {
-            if capabilities.len() > 8
-                || require.len() > 8
+            if capabilities.len() > 16
+                || require.len() > 16
                 || !require.iter().all(|name| capabilities.contains(name))
                 || client.as_ref().is_some_and(|client| {
                     client.name.len() > 64
@@ -239,6 +245,15 @@ pub(super) fn decode_for_role(
             || message_id.len() > 256
             || !message_id.bytes().all(|b| b.is_ascii_graphic())
             || after.is_some_and(|a| a < 0) =>
+        {
+            return Err(bad(reply));
+        }
+        Request::MessageBody {
+            node, message_id, ..
+        } if !super::authority::valid_node(node)
+            || message_id.is_empty()
+            || message_id.len() > 256
+            || !message_id.bytes().all(|b| b.is_ascii_graphic()) =>
         {
             return Err(bad(reply));
         }

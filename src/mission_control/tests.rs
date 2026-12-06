@@ -2224,6 +2224,14 @@ fn gate431_ws_transcript_end_to_end_and_canary_scan() {
     }
 
     impl super::upstream::TranscriptFetcher for StubTranscriptFetcher {
+        fn fetch_message_body<'a>(
+            &'a self,
+            _node: &'a str,
+            _message_id: &'a str,
+        ) -> super::upstream::MessageBodyFuture<'a> {
+            Box::pin(async { Err(crate::observe_collector_net::Error::Unavailable) })
+        }
+
         fn fetch_replies<'a>(
             &'a self,
             node: &'a str,
@@ -3034,4 +3042,390 @@ async fn exercise_u6_collector(canary: &str) {
     std::fs::write(&control, canary).unwrap();
     assert!(has_canary(collector.files_path()));
     std::fs::remove_file(control).unwrap();
+}
+
+#[test]
+fn gveq_message_body_authority_is_one_owner_only_function() {
+    use super::authority::{
+        allows_message_body, Class, GrantPreset, Grants, Permission, Record, Scope,
+    };
+    let record = |class, grants| Record {
+        record_id: "gveq-record".into(),
+        class,
+        session_id: "gveq-session".into(),
+        principal: "gveq-principal".into(),
+        on_behalf_of: None,
+        parent_record: None,
+        grants,
+        policy_generation: 1,
+        created_at: 1,
+        last_used_at: 1,
+        idle_expires_at: 100,
+        absolute_expires_at: 100,
+        revoked: false,
+    };
+    for class in [Class::Browser, Class::Native] {
+        assert!(allows_message_body(
+            &record(class, Grants::Owner),
+            Some("n1")
+        ));
+        assert!(allows_message_body(&record(class, Grants::Owner), None));
+    }
+    assert!(!allows_message_body(
+        &record(Class::Viewer, Grants::Owner),
+        Some("n1")
+    ));
+    let full = vec![Permission::ObserveFull, Permission::Transcript];
+    for grants in [
+        Grants::Granted {
+            grant_name: "g".into(),
+            preset: Some(GrantPreset::Owner),
+            permissions: GrantPreset::Owner.permissions(),
+            scope: vec![Scope::Fleet],
+        },
+        Grants::Granted {
+            grant_name: "g".into(),
+            preset: None,
+            permissions: full.clone(),
+            scope: vec![Scope::Fleet],
+        },
+        Grants::Machine {
+            name: "m".into(),
+            scope: vec![Scope::Fleet],
+            rate: 60,
+            permissions: full.clone(),
+        },
+    ] {
+        // Each of these may read reply text, so only the exact owner grant separates them.
+        assert!(grants.allows_transcript_node("n1"));
+        for class in [Class::Browser, Class::Native, Class::Machine] {
+            assert!(!allows_message_body(
+                &record(class, grants.clone()),
+                Some("n1")
+            ));
+            assert!(!allows_message_body(&record(class, grants.clone()), None));
+        }
+    }
+    assert_eq!(
+        request::decode_for_role(
+            br#"{"v":1,"type":"message_body","id":1,"node":"n1","message_id":"m-1"}"#,
+            16,
+            1024,
+            true,
+        )
+        .unwrap_err()
+        .code,
+        request::Code::Forbidden
+    );
+    for bad in [
+        br#"{"v":1,"type":"message_body","id":1,"node":"n1","message_id":""}"#.as_slice(),
+        br#"{"v":1,"type":"message_body","id":1,"node":"n1","message_id":"a b"}"#,
+        br#"{"v":1,"type":"message_body","id":1,"node":"n1","message_id":"m","after":1}"#,
+    ] {
+        assert_eq!(
+            request::decode(bad, 16, 1024).unwrap_err().code,
+            request::Code::BadMessage
+        );
+    }
+}
+
+#[test]
+fn gveq_ws_message_body_end_to_end_shared_rate_fail_closed_audit_and_canary_scan() {
+    use super::authority::{Permission, Scope};
+    use futures_util::{SinkExt, StreamExt};
+    use std::io::Write;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::{header, HeaderValue};
+    use tokio_tungstenite::tungstenite::Message;
+
+    struct Stub {
+        canary: String,
+        bodies: Arc<std::sync::Mutex<usize>>,
+    }
+    impl super::upstream::TranscriptFetcher for Stub {
+        fn fetch_replies<'a>(
+            &'a self,
+            node: &'a str,
+            message_id: &'a str,
+            _after: Option<i64>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            crate::observe_export::ExportRepliesResponse,
+                            crate::observe_collector_net::Error,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            let response = crate::observe_export::ExportRepliesResponse {
+                v: 2,
+                node: node.into(),
+                message_id: message_id.into(),
+                replies: vec![],
+                has_more: false,
+                endpoints: None,
+            };
+            Box::pin(async move { Ok(response) })
+        }
+        fn fetch_message_body<'a>(
+            &'a self,
+            node: &'a str,
+            message_id: &'a str,
+        ) -> super::upstream::MessageBodyFuture<'a> {
+            *self.bodies.lock().unwrap() += 1;
+            let response = crate::message_body::ExportMessageBodyResponse {
+                v: 2,
+                node: node.into(),
+                message_id: message_id.into(),
+                body: Some(crate::message_body::ExportMessageBody {
+                    created_at: 1000,
+                    text: self.canary.clone(),
+                    truncated: false,
+                }),
+                endpoints: None,
+            };
+            Box::pin(async move { Ok(response) })
+        }
+    }
+
+    #[derive(Clone)]
+    struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log_bytes = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer({
+            let b = log_bytes.clone();
+            move || LogBuf(b.clone())
+        })
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    let canary = format!(
+        "GVEQ_WS_BODY_{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    async fn next(
+        ws: &mut (impl StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin),
+    ) -> Value {
+        loop {
+            if let Some(Ok(Message::Text(t))) = ws.next().await {
+                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                if v["type"] != "tick" {
+                    return v;
+                }
+            }
+        }
+    }
+
+    tracing::subscriber::with_default(subscriber, || {
+        rt.block_on(async {
+            let oidc = crate::enroll_oidc::signed_fixture::Fixture::new_at(
+                crate::storage::now_epoch_secs(),
+            )
+            .await;
+            let directory = tempfile::tempdir().unwrap();
+            let (issuer, _owner) = transport_fixture(&oidc, &directory).await;
+            let collector =
+                crate::observe_collector::tests::Fixture::command_fixture(issuer.clone()).await;
+            let bodies = Arc::new(std::sync::Mutex::new(0));
+            collector
+                .command_read_hub()
+                .set_transcript_fetcher(Arc::new(Stub {
+                    canary: canary.clone(),
+                    bodies: bodies.clone(),
+                }));
+            let (browser, native, _) = transport_owner_records(&issuer, &oidc.issuer());
+            let mut url = reqwest::Url::parse(&collector.url).unwrap();
+            url.set_scheme("ws").unwrap();
+            url.set_path("/v1/mission-control/session");
+            let connect = |handle: String| {
+                let mut req = url.as_str().into_client_request().unwrap();
+                req.headers_mut().insert(
+                    header::SEC_WEBSOCKET_PROTOCOL,
+                    HeaderValue::from_static("xmsg.mission-control.v1"),
+                );
+                req.headers_mut().insert(
+                    header::AUTHORIZATION,
+                    HeaderValue::from_str(&format!("Bearer {handle}")).unwrap(),
+                );
+                async move {
+                    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+                    ws.send(Message::Text(
+                        serde_json::json!({
+                            "v": 1, "type": "hello", "id": 1, "protocol": 1,
+                            "capabilities": ["observe", "activity", "executor", "commands",
+                                "transcript", "harness_transcript", "live_view", "pane_view",
+                                "message_body"]
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                    let hello = next(&mut ws).await;
+                    assert_eq!(hello["type"], "hello", "{hello}");
+                    let has_body = hello["capabilities"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|c| c == "message_body");
+                    (ws, has_body)
+                }
+            };
+            let body_request = |id: u32| {
+                Message::Text(
+                    serde_json::json!({
+                        "v": 1, "type": "message_body", "id": id,
+                        "node": "fixture.node", "message_id": "m-canary"
+                    })
+                    .to_string()
+                    .into(),
+                )
+            };
+
+            // Non-owner grants that may read reply text are still refused a message body.
+            for (name, perms) in [
+                (
+                    "gveq-machine-full",
+                    vec![Permission::ObserveFull, Permission::Transcript],
+                ),
+                ("gveq-machine-observe", vec![Permission::ObserveFull]),
+            ] {
+                let issued = issuer
+                    .authority
+                    .mint_machine_with_permissions(
+                        &browser.record.principal,
+                        name,
+                        vec![Scope::Fleet],
+                        None,
+                        60,
+                        Some(perms),
+                    )
+                    .unwrap();
+                let (mut m_ws, has_body) = connect(issued.handle.clone()).await;
+                assert!(!has_body, "{name} was offered message_body");
+                m_ws.send(body_request(2)).await.unwrap();
+                let err = next(&mut m_ws).await;
+                assert_eq!(err["type"], "error", "{name}");
+                assert_eq!(err["code"], "forbidden", "{name}");
+            }
+            assert_eq!(
+                *bodies.lock().unwrap(),
+                0,
+                "a refused request reached the node"
+            );
+
+            // The owner fetches the body.
+            let (mut ws, has_body) = connect(native.handle.clone()).await;
+            assert!(has_body, "owner was not offered message_body");
+            ws.send(body_request(3)).await.unwrap();
+            let resp = next(&mut ws).await;
+            assert_eq!(resp["type"], "message_body", "{resp}");
+            assert_eq!(resp["re"], 3);
+            assert_eq!(resp["body"]["text"], canary.as_str());
+            let audits = issuer.authority.audit_records().unwrap();
+            assert!(audits.iter().any(|a| a.action == "message_body_fetch"
+                && a.node.as_deref() == Some("fixture.node")
+                && a.request_id.as_deref() == Some("m-canary")
+                && a.outcome.as_deref() == Some("ok")));
+            assert!(audits
+                .iter()
+                .filter(|a| a.action == "message_body_fetch")
+                .any(|a| a.outcome.as_deref() == Some("forbidden")));
+
+            // Nothing kept at the collector: authority dir, collector dir and logs.
+            let scan_dir = |root: &std::path::Path| -> usize {
+                std::fs::read_dir(root)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .filter(|p| p.is_file())
+                    .filter(|p| {
+                        std::fs::read(p)
+                            .unwrap()
+                            .windows(canary.len())
+                            .any(|w| w == canary.as_bytes())
+                    })
+                    .count()
+            };
+            assert_eq!(scan_dir(directory.path()), 0, "body found in authority dir");
+            assert_eq!(
+                scan_dir(collector.files_path()),
+                0,
+                "body found in collector dir"
+            );
+            let leaked = |bytes: &[u8]| bytes.windows(canary.len()).any(|w| w == canary.as_bytes());
+            assert!(!leaked(&log_bytes.lock().unwrap()), "body reached the logs");
+            tracing::info!("gveq control {canary}");
+            assert!(
+                leaked(&log_bytes.lock().unwrap()),
+                "log scanner control failed"
+            );
+            let control = directory.path().join("gveq-scan-control");
+            std::fs::write(&control, &canary).unwrap();
+            assert_eq!(scan_dir(directory.path()), 1, "disk scanner control failed");
+            std::fs::remove_file(control).unwrap();
+
+            // Reply text and message bodies draw on one per-record budget.
+            let mut transcript_limited = false;
+            for id in 10..60 {
+                ws.send(Message::Text(
+                    serde_json::json!({
+                        "v": 1, "type": "transcript", "id": id,
+                        "node": "fixture.node", "message_id": "m-canary"
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                let r = next(&mut ws).await;
+                if r["type"] == "error" && r["code"] == "rate_limited" {
+                    transcript_limited = true;
+                    break;
+                }
+            }
+            assert!(transcript_limited, "transcript budget never ran out");
+            let fetched = *bodies.lock().unwrap();
+            ws.send(body_request(70)).await.unwrap();
+            let r = next(&mut ws).await;
+            assert_eq!(
+                r["code"], "rate_limited",
+                "message body has its own budget: {r}"
+            );
+            assert_eq!(*bodies.lock().unwrap(), fetched);
+
+            // A failed audit releases nothing.
+            let native2 = issuer
+                .authority
+                .issue_native(&browser.record.record_id)
+                .unwrap();
+            let auth_db =
+                rusqlite::Connection::open(directory.path().join("authority.sqlite")).unwrap();
+            auth_db.execute_batch("DROP TABLE audit").unwrap();
+            drop(auth_db);
+            let (mut ws2, _) = connect(native2.handle.clone()).await;
+            ws2.send(body_request(4)).await.unwrap();
+            let r = next(&mut ws2).await;
+            assert_eq!(r["type"], "error", "{r}");
+            assert_eq!(r["code"], "internal");
+            assert!(!r.to_string().contains(&canary));
+        });
+    });
 }

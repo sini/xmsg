@@ -135,6 +135,17 @@ pub(crate) enum Class {
     Delegated,
 }
 
+/// The one authority decision for reading a captured message body: today the X7 transcript
+/// rule (not a viewer; `observe_full` and `transcript` over the node) held by the exact owner
+/// grant. `node: None` asks whether any node could be read (capability advertisement).
+pub(super) fn allows_message_body(record: &Record, node: Option<&str>) -> bool {
+    record.class != Class::Viewer
+        && record.grants == Grants::Owner
+        && node.is_none_or(|node| record.grants.allows_transcript_node(node))
+        && record.grants.has_permission(Permission::ObserveFull)
+        && record.grants.has_permission(Permission::Transcript)
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Carrier {
     Cookie,
@@ -1473,11 +1484,47 @@ impl Authority {
         message_id: &str,
         outcome: &str,
     ) -> Result<()> {
+        self.audit_text_fetch(
+            "transcript_fetch",
+            "transcript",
+            record,
+            node,
+            message_id,
+            outcome,
+        )
+    }
+
+    pub(crate) fn audit_message_body_fetch(
+        &self,
+        record: &Record,
+        node: &str,
+        message_id: &str,
+        outcome: &str,
+    ) -> Result<()> {
+        self.audit_text_fetch(
+            "message_body_fetch",
+            "message_body",
+            record,
+            node,
+            message_id,
+            outcome,
+        )
+    }
+
+    fn audit_text_fetch(
+        &self,
+        action: &str,
+        verb: &str,
+        record: &Record,
+        node: &str,
+        message_id: &str,
+        outcome: &str,
+    ) -> Result<()> {
         let mut state = self.locked()?;
         let tx = state.conn.transaction()?;
         tx.execute(
             "INSERT INTO audit(at, action, principal, record_id, on_behalf_of, node, verb, request_id, outcome)
-             VALUES (?1, 'transcript_fetch', ?2, ?3, ?4, ?5, 'transcript', ?6, ?7)",
+             VALUES (?1, ?8, ?2, ?3, ?4, ?5, ?9, ?6, ?7)",
             params![
                 now(),
                 record.principal,
@@ -1486,6 +1533,8 @@ impl Authority {
                 node,
                 message_id,
                 outcome,
+                action,
+                verb,
             ],
         )?;
         tx.commit()?;

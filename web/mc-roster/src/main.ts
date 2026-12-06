@@ -42,6 +42,7 @@ class MissionControlClient {
   private readonly executorSubs = new Map<string, string>();
   private readonly pendingSubscriptions = new Map<number, string>();
   private readonly pendingTranscripts = new Map<number, string>();
+  private readonly pendingMessageBodies = new Map<number, string>();
   private readonly expandedNodes = new Set<string>();
   private readonly hiddenHosts = new Set<string>();
   private subscriptionLimit = 16;
@@ -176,6 +177,7 @@ class MissionControlClient {
         }
       },
       onLoadTranscript: (node, messageId, after) => this.requestTranscript(node, messageId, after),
+      onLoadMessageBody: (node, messageId) => this.requestMessageBody(node, messageId),
     });
   }
 
@@ -298,6 +300,17 @@ class MissionControlClient {
     }
     this.renderNow();
     return true;
+  }
+
+  private requestMessageBody(node: string, messageId: string): void {
+    if (this.viewer || !this.store.wsOpen || !this.store.capabilities.includes("message_body")) return;
+    const key = transcriptKey(node, messageId);
+    if (this.store.messageBodies.get(key)?.loading) return;
+    const id = this.nextId++;
+    this.pendingMessageBodies.set(id, key);
+    this.store.messageBodies.set(key, { loading: true });
+    this.sendJson({ v: 1, type: "message_body", id, node, message_id: messageId });
+    this.renderNow();
   }
 
   private requestTranscript(node: string, messageId: string, after?: number): void {
@@ -692,6 +705,7 @@ class MissionControlClient {
               "commands",
               "transcript",
               "harness_transcript",
+              "message_body",
               ...(this.offeredLive ? ["live_view"] : []),
               "pane_view",
             ],
@@ -808,6 +822,8 @@ class MissionControlClient {
           }
         } else if (msg.type === "transcript") {
           this.pendingTranscripts.delete(msg.re);
+        } else if (msg.type === "message_body") {
+          this.pendingMessageBodies.delete(msg.re);
         } else if (msg.type === "error" && msg.re !== undefined) {
           const pending = this.pendingCommands.get(msg.re);
           if (pending) {
@@ -819,6 +835,13 @@ class MissionControlClient {
               code: msg.code,
               requestId: pending.requestId,
             });
+            this.renderNow();
+            return;
+          }
+          const bKey = this.pendingMessageBodies.get(msg.re);
+          if (bKey) {
+            this.pendingMessageBodies.delete(msg.re);
+            this.store.messageBodies.set(bKey, { loading: false, error: msg.code });
             this.renderNow();
             return;
           }
@@ -873,6 +896,7 @@ class MissionControlClient {
       this.executorSubs.clear();
       this.pendingSubscriptions.clear();
       this.pendingTranscripts.clear();
+      this.pendingMessageBodies.clear();
       this.store.executors.clear();
       this.store.executorRejections.clear();
       this.store.selectedExecutorSub = null;

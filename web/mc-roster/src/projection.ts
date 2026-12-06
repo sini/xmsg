@@ -9,6 +9,7 @@ import type {
   LiveRow,
   NodeView,
   ServerMessage,
+  MessageBodyText,
   TranscriptReply,
 } from "./protocol.ts";
 
@@ -188,6 +189,12 @@ export interface TranscriptState {
   error?: string;
 }
 
+export interface MessageBodyState {
+  loading: boolean;
+  body?: MessageBodyText | null;
+  error?: string;
+}
+
 export function transcriptKey(node: string, messageId: string): string {
   return `${node}\0${messageId}`;
 }
@@ -208,6 +215,7 @@ export class RosterStore {
   historyLoading = false;
   historyLoaded = false;
   transcripts = new Map<string, TranscriptState>();
+  messageBodies = new Map<string, MessageBodyState>();
   private channelByKey = new Map<string, ChannelMessageRow>();
   private nextGapSeq = 0;
   executorDecisions = new Map<string, ExecutorDecisionState>();
@@ -437,6 +445,10 @@ export class RosterStore {
           replies: merged,
           hasMore: msg.has_more,
         });
+        return true;
+      }
+      case "message_body": {
+        this.messageBodies.set(transcriptKey(msg.node, msg.message_id), { loading: false, body: msg.body });
         return true;
       }
       case "unsubscribed": {

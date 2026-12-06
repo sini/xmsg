@@ -363,6 +363,14 @@ pub struct ServeArgs {
     #[arg(long, env = "XMSG_REPLY_TTL", default_value_t = 604800)]
     pub reply_ttl: u64,
 
+    /// Keep the text of each send this node accepts in its database, so an owner's Mission Control can show it on request (off by default; starting with it off deletes every stored body)
+    #[arg(long, env = "XMSG_CAPTURE_MESSAGE_BODIES")]
+    pub capture_message_bodies: bool,
+
+    /// How long captured message bodies are kept, in seconds (default 7 days: 604800)
+    #[arg(long, env = "XMSG_MESSAGE_BODY_RETENTION_SECS", default_value_t = xmsg::message_body::DEFAULT_RETENTION_SECS, value_parser = clap::value_parser!(u64).range(1..=i64::MAX as u64))]
+    pub message_body_retention_secs: u64,
+
     /// Idempotency key retention window in seconds (default 24h: 86400)
     #[arg(long, env = "XMSG_IDEMPOTENCY_TTL", default_value_t = 86400)]
     pub idempotency_ttl: u64,
@@ -1805,6 +1813,18 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
 
     let reply_ttl = Duration::from_secs(args.reply_ttl);
     let idempotency_ttl = Duration::from_secs(args.idempotency_ttl);
+    {
+        let conn = db.lock().map_err(|_| "database lock poisoned")?;
+        let deleted = xmsg::message_body::install(
+            &conn,
+            args.capture_message_bodies
+                .then_some(args.message_body_retention_secs),
+        )
+        .map_err(|e| format!("failed to apply the message body capture policy: {e}"))?;
+        if deleted > 0 {
+            tracing::info!(deleted, "purged stored message bodies");
+        }
+    }
     storage::set_svc_queue_cap(&db, args.svc_queue_cap);
     storage::set_peer_mailbox_limits(
         &db,

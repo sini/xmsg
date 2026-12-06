@@ -229,6 +229,7 @@ async fn session(
         "pane_view",
         "transcript",
         "harness_transcript",
+        "message_body",
     ]
     .into_iter()
     .filter(|name| *name != "executor" || observe_executor)
@@ -236,6 +237,7 @@ async fn session(
     .filter(|name| *name != "live_view" || live_view.is_some())
     .filter(|name| *name != "pane_view" || pane_config.is_some())
     .filter(|name| *name != "transcript" || transcript)
+    .filter(|name| *name != "message_body" || super::authority::allows_message_body(&record, None))
     .filter(|name| {
         *name != "harness_transcript" || super::harness_transcript::entitled(&record, "")
     })
@@ -469,22 +471,34 @@ async fn session(
                                     (id, node, session, result)
                                 });
                             }
-                            Ok(ClientMessage::Transcript {
-                                id,
-                                node,
-                                message_id,
-                                after,
-                                ..
-                            }) => {
-                                if record.class == super::authority::Class::Viewer
-                                    || !record.grants.allows_transcript_node(&node)
-                                {
-                                    let _ = issuer.authority.audit_transcript_fetch(
-                                        &record,
-                                        &node,
-                                        &message_id,
-                                        "forbidden",
-                                    );
+                            Ok(request @ (ClientMessage::Transcript { .. } | ClientMessage::MessageBody { .. })) => {
+                                // Reply text and a captured message body share one authority path:
+                                // grant, rate limit, mask, fetch, then a committed `ok` audit before
+                                // any text is sent. Who may read a body is `allows_message_body` alone.
+                                let (id, node, message_id, after, body_fetch) = match request {
+                                    ClientMessage::Transcript { id, node, message_id, after, .. } => {
+                                        (id, node, message_id, after, false)
+                                    }
+                                    ClientMessage::MessageBody { id, node, message_id, .. } => {
+                                        (id, node, message_id, None, true)
+                                    }
+                                    _ => continue,
+                                };
+                                let audit = |outcome: &str| {
+                                    if body_fetch {
+                                        issuer.authority.audit_message_body_fetch(&record, &node, &message_id, outcome)
+                                    } else {
+                                        issuer.authority.audit_transcript_fetch(&record, &node, &message_id, outcome)
+                                    }
+                                };
+                                let allowed = if body_fetch {
+                                    super::authority::allows_message_body(&record, Some(&node))
+                                } else {
+                                    record.class != super::authority::Class::Viewer
+                                        && record.grants.allows_transcript_node(&node)
+                                };
+                                if !allowed {
+                                    let _ = audit("forbidden");
                                     if send_error(&mut socket, Some(id), Code::Forbidden, false).await.is_err() {
                                         break;
                                     }
@@ -495,12 +509,7 @@ async fn session(
                                     .take(&record, super::budgets::Mode::Transcript, &limits)
                                     .is_err()
                                 {
-                                    let _ = issuer.authority.audit_transcript_fetch(
-                                        &record,
-                                        &node,
-                                        &message_id,
-                                        "rate_limited",
-                                    );
+                                    let _ = audit("rate_limited");
                                     if send_error(&mut socket, Some(id), Code::RateLimited, false).await.is_err() {
                                         break;
                                     }
@@ -513,32 +522,39 @@ async fn session(
                                         .is_ok_and(|mask| mask.contains(n))
                                 };
                                 if masked(&node) {
-                                    let _ = issuer.authority.audit_transcript_fetch(
-                                        &record,
-                                        &node,
-                                        &message_id,
-                                        "not_found_or_denied",
-                                    );
+                                    let _ = audit("not_found_or_denied");
                                     if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() {
                                         break;
                                     }
                                     continue;
                                 }
-                                match hub
-                                    .fetch_transcript(grants(&record), &node, &message_id, after, &masked)
-                                    .await
-                                {
-                                    Ok(resp) => {
-                                        if issuer
-                                            .authority
-                                            .audit_transcript_fetch(
-                                                &record,
-                                                &node,
-                                                &message_id,
-                                                "ok",
-                                            )
-                                            .is_err()
-                                        {
+                                let fetched = if body_fetch {
+                                    hub.fetch_message_body(grants(&record), &node, &message_id, &masked)
+                                        .await
+                                        .map(|resp| json!({
+                                            "v": 1,
+                                            "type": "message_body",
+                                            "re": id,
+                                            "node": resp.node,
+                                            "message_id": resp.message_id,
+                                            "body": resp.body,
+                                        }))
+                                } else {
+                                    hub.fetch_transcript(grants(&record), &node, &message_id, after, &masked)
+                                        .await
+                                        .map(|resp| json!({
+                                            "v": 1,
+                                            "type": "transcript",
+                                            "re": id,
+                                            "node": resp.node,
+                                            "message_id": resp.message_id,
+                                            "replies": resp.replies,
+                                            "has_more": resp.has_more,
+                                        }))
+                                };
+                                match fetched {
+                                    Ok(payload) => {
+                                        if audit("ok").is_err() {
                                             if send_error(&mut socket, Some(id), Code::Internal, false)
                                                 .await
                                                 .is_err()
@@ -547,22 +563,7 @@ async fn session(
                                             }
                                             continue;
                                         }
-                                        if send_value(
-                                            &mut socket,
-                                            &writer,
-                                            json!({
-                                                "v": 1,
-                                                "type": "transcript",
-                                                "re": id,
-                                                "node": resp.node,
-                                                "message_id": resp.message_id,
-                                                "replies": resp.replies,
-                                                "has_more": resp.has_more,
-                                            }),
-                                        )
-                                        .await
-                                        .is_err()
-                                        {
+                                        if send_value(&mut socket, &writer, payload).await.is_err() {
                                             break;
                                         }
                                     }
@@ -572,12 +573,7 @@ async fn session(
                                         } else {
                                             "unavailable"
                                         };
-                                        let _ = issuer.authority.audit_transcript_fetch(
-                                            &record,
-                                            &node,
-                                            &message_id,
-                                            outcome,
-                                        );
+                                        let _ = audit(outcome);
                                         if send_error(&mut socket, Some(id), code, false).await.is_err() {
                                             break;
                                         }

@@ -137,6 +137,7 @@ pub fn router(fed: Arc<FedState>) -> Router {
         .route("/fed/v2/observe/events", get(events))
         .route("/fed/v2/observe/snapshot", get(snapshot))
         .route("/fed/v2/observe/reply", get(reply))
+        .route("/fed/v2/observe/message", get(message))
         .route(
             "/fed/v2/observe/harness-transcript",
             post(harness_transcript),
@@ -396,6 +397,101 @@ async fn reply_inner(
         count = payload.replies.len(),
         has_more = payload.has_more,
         "observe transcript reply read"
+    );
+    let response = Json(payload).into_response();
+    current(&state, &admission)?;
+    Ok(response)
+}
+
+async fn message(State(state): State<Arc<ExportState>>, request: Request) -> Response {
+    let mut log_peer: Option<String> = None;
+    let mut log_message_id = None;
+    match tokio::time::timeout(
+        REQUEST_BUDGET,
+        message_inner(state, request, &mut log_peer, &mut log_message_id),
+    )
+    .await
+    {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => {
+            let outcome = match &err {
+                AppError::Denied(_) | AppError::BadRequest(_) | AppError::NotFound(_) => "refused",
+                AppError::RateLimited(_) => "limited",
+                _ => "unavailable",
+            };
+            tracing::info!(
+                peer = %log_peer.as_deref().unwrap_or("-"),
+                message_id = %log_message_id.as_deref().unwrap_or("-"),
+                outcome,
+                "observe message body read failed"
+            );
+            err.into_response()
+        }
+        Err(_) => {
+            tracing::info!(
+                peer = %log_peer.as_deref().unwrap_or("-"),
+                message_id = %log_message_id.as_deref().unwrap_or("-"),
+                outcome = "unavailable",
+                "observe message body read timed out"
+            );
+            unavailable().into_response()
+        }
+    }
+}
+
+/// The message body twin of `reply_inner`: the same admission, `observe_transcript` peer
+/// opt-in, targets rule and slots, plus the node's own capture opt-in.
+async fn message_inner(
+    state: Arc<ExportState>,
+    request: Request,
+    log_peer: &mut Option<String>,
+    log_message_id: &mut Option<String>,
+) -> Result<Response, AppError> {
+    let admission = admit(&state, &request)?;
+    *log_peer = Some(admission.peer.clone());
+    if !admission.config.observe_transcript {
+        return Err(AppError::Denied(
+            "transcript export is not enabled for this peer".into(),
+        ));
+    }
+    query_shape(&request)?;
+    let Query(query) = Query::<crate::message_body::MessageQuery>::try_from_uri(request.uri())
+        .map_err(|_| bad_query())?;
+    query.validate().map_err(|_| bad_query())?;
+    *log_message_id = Some(query.message_id.clone());
+    let scope = Scope::new(
+        &state.fed.node_name,
+        &admission.peer,
+        admission.config.targets.as_deref(),
+        false,
+    )
+    .map_err(|_| unavailable())?;
+    let slot = state
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AppError::RateLimited("observation export busy".into()))?;
+    let reader = state.fed.clone();
+    let peer = admission.peer.clone();
+    let msg_id = query.message_id.clone();
+    let payload = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let db = reader.db.lock().map_err(|_| unavailable())?;
+        crate::message_body::export(&db, &scope, &peer, "direct", &msg_id).map_err(|e| match e {
+            crate::message_body::ReadError::Disabled => {
+                AppError::Denied("message body capture is not enabled on this node".into())
+            }
+            crate::message_body::ReadError::Unavailable => unavailable(),
+        })
+    })
+    .await
+    .map_err(|_| unavailable())??;
+    tracing::info!(
+        peer = %admission.peer,
+        message_id = %query.message_id,
+        outcome = "ok",
+        found = payload.body.is_some(),
+        "observe message body read"
     );
     let response = Json(payload).into_response();
     current(&state, &admission)?;

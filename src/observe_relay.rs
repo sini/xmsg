@@ -93,6 +93,7 @@ pub enum Kind {
     Snapshot,
     Reply,
     HarnessTranscript,
+    Message,
 }
 impl Kind {
     fn parse(value: &str) -> Result<Self, Failure> {
@@ -101,6 +102,7 @@ impl Kind {
             "snapshot" => Ok(Self::Snapshot),
             "reply" => Ok(Self::Reply),
             "harness-transcript" => Ok(Self::HarnessTranscript),
+            "message" => Ok(Self::Message),
             _ => Err(Failure::Invalid),
         }
     }
@@ -110,10 +112,11 @@ impl Kind {
             Self::Snapshot => "snapshot",
             Self::Reply => "reply",
             Self::HarnessTranscript => "harness-transcript",
+            Self::Message => "message",
         }
     }
     fn requires_transcript(self) -> bool {
-        matches!(self, Self::Reply | Self::HarnessTranscript)
+        matches!(self, Self::Reply | Self::HarnessTranscript | Self::Message)
     }
     fn labels(self, query: &str) -> Result<bool, Failure> {
         if query.len() > MAX_QUERY {
@@ -144,6 +147,13 @@ impl Kind {
             Self::Reply => {
                 let axum::extract::Query(q) =
                     axum::extract::Query::<crate::observe_export::ReplyQuery>::try_from_uri(&uri)
+                        .map_err(|_| Failure::Invalid)?;
+                q.validate().map_err(|_| Failure::Invalid)?;
+                Ok(false)
+            }
+            Self::Message => {
+                let axum::extract::Query(q) =
+                    axum::extract::Query::<crate::message_body::MessageQuery>::try_from_uri(&uri)
                         .map_err(|_| Failure::Invalid)?;
                 q.validate().map_err(|_| Failure::Invalid)?;
                 Ok(false)
@@ -1023,6 +1033,31 @@ fn validate_dto(body: &[u8], control: &Control, config: &PeerConfig) -> Result<(
                 return Err(Failure::Denied);
             }
         }
+        Kind::Message => {
+            if !config.observe_transcript {
+                return Err(Failure::Denied);
+            }
+            let resp: crate::message_body::ExportMessageBodyResponse =
+                serde_json::from_slice(body).map_err(|_| Failure::Invalid)?;
+            if resp.node != node
+                || resp.v != 2
+                || resp
+                    .body
+                    .as_ref()
+                    .is_some_and(|b| b.text.len() > crate::message_body::MAX_MESSAGE_BODY_BYTES)
+            {
+                return Err(Failure::Invalid);
+            }
+            if scope.has_targets()
+                && resp.body.is_some()
+                && !resp
+                    .endpoints
+                    .as_ref()
+                    .is_some_and(|(from, to)| scope.allows(from) && scope.allows(to))
+            {
+                return Err(Failure::Denied);
+            }
+        }
     }
     Ok(())
 }
@@ -1497,6 +1532,7 @@ async fn leaf_read(
     controls.before_read.pause().await;
     leaf_current(&fs, &admission, control)?;
     let read = control.read;
+    let hub_identity = control.hub.clone();
     let source = fs.clone();
     let leaf_admission = admission.clone();
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1583,6 +1619,35 @@ async fn leaf_read(
                     count = payload.replies.len(),
                     has_more = payload.has_more,
                     "observe transcript reply read via relay"
+                );
+                serde_json::to_vec(&payload).map_err(|_| Failure::Invalid)
+            }
+            Kind::Message => {
+                if !leaf_admission.config.observe_transcript {
+                    return Err(Failure::Denied);
+                }
+                let axum::extract::Query(query) =
+                    axum::extract::Query::<crate::message_body::MessageQuery>::try_from_uri(&uri)
+                        .map_err(|_| Failure::Invalid)?;
+                query.validate().map_err(|_| Failure::Invalid)?;
+                let db = source.db.lock().map_err(|_| Failure::Unreachable)?;
+                let route = format!("relay:{hub_identity}");
+                let payload = crate::message_body::export(
+                    &db,
+                    &scope,
+                    &leaf_admission.config.name,
+                    &route,
+                    &query.message_id,
+                )
+                .map_err(|e| match e {
+                    crate::message_body::ReadError::Disabled => Failure::Denied,
+                    crate::message_body::ReadError::Unavailable => Failure::Unreachable,
+                })?;
+                tracing::info!(
+                    peer = %leaf_admission.config.name,
+                    message_id = %query.message_id,
+                    found = payload.body.is_some(),
+                    "observe message body read via relay"
                 );
                 serde_json::to_vec(&payload).map_err(|_| Failure::Invalid)
             }

@@ -1708,3 +1708,135 @@ async fn u6_node_does_not_log_or_persist_projected_pages() {
     assert!(scan(), "source disk scanner positive control did not fire");
     std::fs::remove_file(control).unwrap();
 }
+
+#[tokio::test]
+async fn gveq_node_message_body_needs_peer_and_capture_opt_ins_targets_audit_and_no_log() {
+    let logs = observation_logs();
+    let canary = format!(
+        "GVEQ_NODE_BODY_{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let fixture = Fixture::new(&["observe"]).await;
+    let uri = "/fed/v2/observe/message?v=2&message_id=message-canary";
+    let stored = || -> i64 {
+        fixture
+            .state
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM message_bodies", [], |r| r.get(0))
+            .unwrap()
+    };
+    let capture = || {
+        let db = fixture.state.db.lock().unwrap();
+        xmsg::message_body::capture(
+            &db,
+            "message-canary",
+            &canary,
+            xmsg::storage::now_epoch_secs(),
+        )
+        .unwrap();
+    };
+
+    // Capture off (the default): a send stores nothing, and the peer opt-in alone exports nothing.
+    capture();
+    assert_eq!(stored(), 0, "capture off stored a body");
+    assert_eq!(
+        fixture.request(uri).await.0,
+        403,
+        "peer without observe_transcript"
+    );
+    fixture.configure(|c| c["observe_transcript"] = json!(true));
+    let (status, body) = fixture.request(uri).await;
+    assert_eq!(status, 403, "capture off still exported");
+    assert!(!body.to_string().contains(&canary));
+
+    // Capture on and the peer opt-in: the body is exported.
+    xmsg::message_body::install(&fixture.state.db.lock().unwrap(), Some(3600)).unwrap();
+    capture();
+    assert_eq!(stored(), 1);
+    let (status, body) = fixture.request(uri).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["body"]["text"], canary.as_str());
+    assert_eq!(body["body"]["truncated"], false);
+
+    // Peer opt-in withdrawn while capture stays on: refused.
+    fixture.configure(|c| c["observe_transcript"] = json!(false));
+    assert_eq!(fixture.request(uri).await.0, 403);
+
+    // Targets naming one endpoint hide the body; naming both show it.
+    fixture.configure(|c| {
+        c["observe_transcript"] = json!(true);
+        c["targets"] = json!(["sender"]);
+    });
+    let (status, body) = fixture.request(uri).await;
+    assert_eq!(status, 200);
+    assert!(
+        body["body"].is_null(),
+        "either-endpoint targets released the body"
+    );
+    assert!(!body.to_string().contains(&canary));
+    fixture.configure(|c| c["targets"] = json!(["sender", "receiver"]));
+    let (status, body) = fixture.request(uri).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["body"]["text"], canary.as_str());
+
+    // Every read wrote a durable node audit row before release.
+    let dispositions: Vec<String> = {
+        let db = fixture.state.db.lock().unwrap();
+        let mut stmt = db
+            .prepare("SELECT disposition FROM message_body_audit ORDER BY sequence")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        dispositions,
+        vec!["disabled", "released", "empty", "released"]
+    );
+
+    // A node audit that cannot be written releases nothing.
+    fixture
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch("ALTER TABLE message_body_audit RENAME TO message_body_audit_gone")
+        .unwrap();
+    let (status, body) = fixture.request(uri).await;
+    assert_eq!(status, 503, "audit failure still answered");
+    assert!(!body.to_string().contains(&canary));
+    fixture
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch("ALTER TABLE message_body_audit_gone RENAME TO message_body_audit")
+        .unwrap();
+
+    // Turning capture off deletes what was stored and refuses again.
+    assert_eq!(
+        xmsg::message_body::install(&fixture.state.db.lock().unwrap(), None).unwrap(),
+        1
+    );
+    assert_eq!(stored(), 0);
+    assert_eq!(fixture.request(uri).await.0, 403);
+
+    // The node logged its reads but never the text.
+    let captured = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+    assert!(
+        captured.contains("observe message body read"),
+        "node read log was not captured"
+    );
+    assert!(
+        !captured.contains(&canary),
+        "the node logged a message body"
+    );
+    tracing::info!("gveq node log control {canary}");
+    assert!(String::from_utf8_lossy(&logs.lock().unwrap()).contains(&canary));
+}

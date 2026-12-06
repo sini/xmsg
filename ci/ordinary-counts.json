@@ -177,6 +177,17 @@
       {
         "tests": 2,
         "desc": "harness transcript Claude project root tests"
+      },
+      {
+        "tests": 9,
+        "desc": "message body capture, export, relay and Mission Control authority tests"
+      },
+      {
+        "tests": 1,
+        "desc": "message body capture through a live local send",
+        "platforms": [
+          "linux"
+        ]
       }
     ]
   },

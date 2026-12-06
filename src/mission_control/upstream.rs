@@ -31,7 +31,25 @@ pub(super) struct HistoryPageOutput {
     pub truncated: bool,
 }
 
+pub(crate) type MessageBodyFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<
+                    crate::message_body::ExportMessageBodyResponse,
+                    crate::observe_collector_net::Error,
+                >,
+            > + Send
+            + 'a,
+    >,
+>;
+
 pub(crate) trait TranscriptFetcher: Send + Sync {
+    fn fetch_message_body<'a>(
+        &'a self,
+        node: &'a str,
+        message_id: &'a str,
+    ) -> MessageBodyFuture<'a>;
+
     fn fetch_replies<'a>(
         &'a self,
         node: &'a str,
@@ -48,6 +66,15 @@ pub(crate) trait TranscriptFetcher: Send + Sync {
                 + 'a,
         >,
     >;
+}
+
+fn fetch_code(err: crate::observe_collector_net::Error) -> super::request::Code {
+    match err {
+        crate::observe_collector_net::Error::Configuration => {
+            super::request::Code::NotFoundOrDenied
+        }
+        _ => super::request::Code::Unavailable,
+    }
 }
 
 pub(crate) struct ReadHub {
@@ -373,6 +400,31 @@ impl ReadHub {
         after: Option<i64>,
         masked: &(dyn Fn(&str) -> bool + Sync),
     ) -> Result<crate::observe_export::ExportRepliesResponse, super::request::Code> {
+        self.transcript_fetcher_for(grants, node, masked)?
+            .fetch_replies(node, message_id, after)
+            .await
+            .map_err(fetch_code)
+    }
+
+    pub(super) async fn fetch_message_body(
+        &self,
+        grants: &[super::authority::Scope],
+        node: &str,
+        message_id: &str,
+        masked: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Result<crate::message_body::ExportMessageBodyResponse, super::request::Code> {
+        self.transcript_fetcher_for(grants, node, masked)?
+            .fetch_message_body(node, message_id)
+            .await
+            .map_err(fetch_code)
+    }
+
+    fn transcript_fetcher_for(
+        &self,
+        grants: &[super::authority::Scope],
+        node: &str,
+        masked: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Result<std::sync::Arc<dyn TranscriptFetcher>, super::request::Code> {
         use super::request::Code;
         let scope = super::authority::Scope::Node {
             node: node.to_owned(),
@@ -397,19 +449,11 @@ impl ReadHub {
                 return Err(Code::NotFoundOrDenied);
             }
         }
-        let fetcher = self
-            .transcript_fetcher
+        self.transcript_fetcher
             .lock()
             .map_err(|_| Code::Internal)?
             .clone()
-            .ok_or(Code::Unavailable)?;
-        fetcher
-            .fetch_replies(node, message_id, after)
-            .await
-            .map_err(|err| match err {
-                crate::observe_collector_net::Error::Configuration => Code::NotFoundOrDenied,
-                _ => Code::Unavailable,
-            })
+            .ok_or(Code::Unavailable)
     }
 
     #[cfg(test)]

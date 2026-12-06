@@ -1118,6 +1118,29 @@ test("X7: transcript decodes strictly and stores replies on demand", () => {
   );
 });
 
+test("message_body decodes strictly and stores one body (or none) on demand", () => {
+  const store = new RosterStore();
+  const raw = JSON.stringify({
+    v: 1, type: "message_body", re: 5, node: "n1", message_id: "m-1",
+    body: { created_at: 1795000200, text: "hello from a", truncated: true },
+  });
+  store.applyMessage(decodeServerMessage(raw), Buffer.byteLength(raw), 2000);
+  const state = store.messageBodies.get(transcriptKey("n1", "m-1"));
+  assert.equal(state?.loading, false);
+  assert.equal(state?.body?.text, "hello from a");
+  assert.equal(state?.body?.truncated, true);
+  const none = JSON.stringify({ v: 1, type: "message_body", re: 6, node: "n1", message_id: "m-2", body: null });
+  store.applyMessage(decodeServerMessage(none), Buffer.byteLength(none), 2000);
+  assert.equal(store.messageBodies.get(transcriptKey("n1", "m-2"))?.body, null);
+  for (const bad of [
+    { v: 1, type: "message_body", re: 5, node: "n1", message_id: "m-1", body: null, extra: 1 },
+    { v: 1, type: "message_body", re: 5, node: "n1", message_id: "m-1", body: { created_at: 1, text: "x", truncated: false, html: "<b>" } },
+    { v: 1, type: "message_body", re: 5, node: "n1", message_id: "m-1", body: { created_at: 1, text: 7, truncated: false } },
+  ]) {
+    assert.throws(() => decodeServerMessage(JSON.stringify(bad)), DecodeError);
+  }
+});
+
 test("tmux metadata is decoded for executor snapshots and rejects invalid wire values", () => {
   const command = "tmux -S '/run/user/1000/xmsg-tmux' attach -t xmsg-test";
   const session = {

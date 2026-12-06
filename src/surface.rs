@@ -3053,6 +3053,7 @@ async fn deliver_send(
             },
         )
         .map_err(db_err)?;
+        crate::message_body::capture(&tx, &message_id, text, now).map_err(db_err)?;
         let held_downstream = attachments::list_rows(&tx, &message_id)?
             .first()
             .map(|r| r.downstream.clone())
@@ -3296,6 +3297,7 @@ async fn deliver_send(
                 )
                 .map_err(db_err)?;
                 storage::delete_message(&tx, &message_id).map_err(db_err)?;
+                crate::message_body::forget(&tx, &message_id).map_err(db_err)?;
                 tx.commit().map_err(db_err)
             }) {
                 tracing::warn!(target: "xmsg", message_id = %message_id, "undelivered message's record not removed: {de}");
