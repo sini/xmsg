@@ -1463,3 +1463,55 @@ async fn gate431_reply_text_exempt_from_poll_gate() {
     let body_err = client.message_body("n1", "m-1").await.unwrap_err();
     assert!(matches!(body_err, Error::Configuration));
 }
+
+#[tokio::test]
+async fn msgbody_collector_client_never_logs_a_fetched_body() {
+    #[derive(Clone)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = Logs(Arc::new(Mutex::new(Vec::new())));
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let canary = format!(
+        "MSGBODY_COLLECTOR_{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let fixture = Fixture::new().await;
+    let client = Client::new(&fixture.load().unwrap()).unwrap();
+    let node = client.sources[0].node.clone();
+    let body = json!({
+        "v": 2, "node": node, "message_id": "m-1",
+        "body": {"created_at": 1, "text": canary, "truncated": false}
+    })
+    .to_string();
+    fixture.set_response("200 OK", "", body.as_bytes());
+    let fetched = client.message_body(&node, "m-1").await.unwrap();
+    assert_eq!(
+        fetched.body.unwrap().text,
+        canary,
+        "the real client fetched the body"
+    );
+    let leaked = |logs: &Logs| {
+        let bytes = logs.0.lock().unwrap();
+        bytes.windows(canary.len()).any(|w| w == canary.as_bytes())
+    };
+    assert!(!leaked(&logs), "the collector's client logged a body");
+    tracing::trace!("collector log control {canary}");
+    assert!(leaked(&logs), "log scanner control did not fire");
+}

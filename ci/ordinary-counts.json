@@ -188,6 +188,10 @@
         "platforms": [
           "linux"
         ]
+      },
+      {
+        "tests": 2,
+        "desc": "message body daemon flag wiring and collector client log canary tests"
       }
     ]
   },

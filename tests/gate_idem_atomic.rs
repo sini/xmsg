@@ -69,6 +69,10 @@ struct Node {
 
 impl Node {
     fn start(dir: &Path, services: &[&str]) -> Node {
+        Node::start_with(dir, services, &[])
+    }
+
+    fn start_with(dir: &Path, services: &[&str], extra: &[&str]) -> Node {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
         let run = dir.join("run");
         let sessions = dir.join("sessions");
@@ -101,6 +105,7 @@ impl Node {
             .arg((2 * slow_body_len()).to_string())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        cmd.args(extra);
         for name in services {
             cmd.arg("--svc-exe")
                 .arg(format!("{name}={}", exe.display()));
@@ -729,4 +734,50 @@ async fn test_oracle_9_key_binds_recipient() {
     assert_eq!(st3, 404, "{r3}");
     assert_eq!(st4, 409, "failed key, another recipient: {r4}");
     assert_eq!(target.settled_count(Duration::from_millis(800)).await, 1);
+}
+
+// =============================================================================
+// Message body capture through the real daemon: `--capture-message-bodies` stores an
+// accepted send's text; a restart without it deletes every stored body and the policy, and
+// later sends store nothing.
+// Mutant: `run_serve` passes `Some(retention)` whatever the flag says => RED.
+// =============================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn msgbody_daemon_capture_flag_stores_and_restart_without_it_deletes() {
+    let tmp = tempdir().unwrap();
+    let counts = |dir: &Path| -> (i64, i64) {
+        let db = rusqlite::Connection::open(dir.join("xmsg.db")).unwrap();
+        let count = |table: &str| {
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        (count("message_bodies"), count("message_body_policy"))
+    };
+    let node = Node::start_with(tmp.path(), &[], &["--capture-message-bodies"]);
+    let (sleeper, target) = slow_target(&node, Duration::ZERO);
+    node.send("ci", ID_T, "msgbody daemon capture", "k-capture-1")
+        .await;
+    assert_eq!(target.settled_count(Duration::from_millis(500)).await, 1);
+    assert_eq!(
+        counts(tmp.path()),
+        (1, 1),
+        "the flag did not capture the send"
+    );
+    drop(node);
+
+    let node = Node::start(tmp.path(), &[]);
+    assert_eq!(
+        counts(tmp.path()),
+        (0, 0),
+        "a restart without the flag kept stored bodies or the policy"
+    );
+    node.send("ci", ID_T, "msgbody daemon no capture", "k-capture-2")
+        .await;
+    assert_eq!(target.settled_count(Duration::from_millis(500)).await, 2);
+    assert_eq!(
+        counts(tmp.path()),
+        (0, 0),
+        "a send without the flag was captured"
+    );
+    drop(sleeper);
 }

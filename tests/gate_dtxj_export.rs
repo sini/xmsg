@@ -1819,6 +1819,8 @@ async fn msgbody_node_message_body_needs_peer_and_capture_opt_ins_targets_audit_
         .execute_batch("ALTER TABLE message_body_audit_gone RENAME TO message_body_audit")
         .unwrap();
 
+    assert_audit_holds_no_body(&fixture.state.db.lock().unwrap(), &canary);
+
     // Turning capture off deletes what was stored and refuses again.
     assert_eq!(
         xmsg::message_body::install(&fixture.state.db.lock().unwrap(), None).unwrap(),
@@ -1839,4 +1841,54 @@ async fn msgbody_node_message_body_needs_peer_and_capture_opt_ins_targets_audit_
     );
     tracing::info!("msgbody node log control {canary}");
     assert!(String::from_utf8_lossy(&logs.lock().unwrap()).contains(&canary));
+}
+
+/// Rows of `message_body_audit` with `needle` in any column, every column read as text.
+fn audit_rows_holding(db: &rusqlite::Connection, needle: &str) -> usize {
+    let mut stmt = db.prepare("SELECT * FROM message_body_audit").unwrap();
+    let columns = stmt.column_count();
+    assert!(columns >= 7, "audit columns: {columns}");
+    let mut rows = stmt.query([]).unwrap();
+    let mut hits = 0;
+    while let Some(row) = rows.next().unwrap() {
+        if (0..columns).any(|i| {
+            let text = match row.get_ref(i).unwrap() {
+                rusqlite::types::ValueRef::Null => String::new(),
+                rusqlite::types::ValueRef::Integer(v) => v.to_string(),
+                rusqlite::types::ValueRef::Real(v) => v.to_string(),
+                rusqlite::types::ValueRef::Text(t) | rusqlite::types::ValueRef::Blob(t) => {
+                    String::from_utf8_lossy(t).into_owned()
+                }
+            };
+            text.contains(needle)
+        }) {
+            hits += 1;
+        }
+    }
+    hits
+}
+
+/// G13 arm: the audit table never holds the body; a planted row proves the scan reads it.
+fn assert_audit_holds_no_body(db: &rusqlite::Connection, canary: &str) {
+    assert!(
+        audit_rows_holding(db, "released") > 0,
+        "no released audit row to scan"
+    );
+    assert_eq!(
+        audit_rows_holding(db, canary),
+        0,
+        "an audit column holds the body"
+    );
+    db.execute(
+        "INSERT INTO message_body_audit(at, peer, route, message_id, disposition, response_bytes) VALUES (0, 'control', 'control', 'control', ?1, 0)",
+        [canary],
+    )
+    .unwrap();
+    assert_eq!(
+        audit_rows_holding(db, canary),
+        1,
+        "audit scanner control did not fire"
+    );
+    db.execute("DELETE FROM message_body_audit WHERE peer = 'control'", [])
+        .unwrap();
 }
