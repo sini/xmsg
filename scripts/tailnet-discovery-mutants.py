@@ -292,6 +292,7 @@ def main():
             shutil.copyfile(ROOT / name, tree / name)
         for name in ("src", "tests", "assets"):
             shutil.copytree(ROOT / name, tree / name)
+        shutil.copytree(ROOT / "web/mc-roster/src", tree / "web/mc-roster/src")
         for name in names:
             test, reason, edits = CASES[name]
             originals = {tree / FILES[file]: (tree / FILES[file]).read_text() for file, _, _ in edits}
