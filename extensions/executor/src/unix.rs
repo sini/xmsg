@@ -15,8 +15,10 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
@@ -159,7 +161,10 @@ pub(crate) fn peer(stream: &UnixStream) -> Result<PeerWitness, ErrorCode> {
         Err(ErrorCode::PeerUid)
     }
 }
-pub(crate) fn line(reader: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, ErrorCode> {
+pub(crate) fn line(
+    reader: &mut (impl BufRead + ?Sized),
+    limit: usize,
+) -> Result<Vec<u8>, ErrorCode> {
     let mut bytes = Vec::new();
     reader
         .take((limit + 1) as u64)
@@ -184,27 +189,39 @@ fn reply<T: Serialize>(
         return Err(ErrorCode::Storage);
     }
     bytes.push(b'\n');
-    stream.write_all(&bytes).map_err(|_| ErrorCode::Storage)
+    let mut bounded = crate::supervisor::DeadlineIo::new(stream, Instant::now() + IO_TIMEOUT)
+        .map_err(|_| ErrorCode::Storage)?;
+    bounded.write_all(&bytes).map_err(|_| ErrorCode::Storage)
 }
-fn prepare(stream: &UnixStream) -> Result<(), ErrorCode> {
-    stream
-        .set_nonblocking(false)
+fn read_with_deadline<T>(
+    stream: &mut UnixStream,
+    read: impl FnOnce(&mut dyn BufRead) -> Result<T, ErrorCode>,
+) -> Result<T, ErrorCode> {
+    let bounded = crate::supervisor::DeadlineIo::new(stream, Instant::now() + IO_TIMEOUT)
         .map_err(|_| ErrorCode::Storage)?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .map_err(|_| ErrorCode::Storage)?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(2)))
-        .map_err(|_| ErrorCode::Storage)
+    let mut reader = BufReader::new(bounded);
+    read(&mut reader)
+}
+fn read_one(stream: &mut UnixStream, limit: usize) -> Result<Vec<u8>, ErrorCode> {
+    read_with_deadline(stream, |reader| line(reader, limit))
+}
+fn read_two(
+    stream: &mut UnixStream,
+    first_limit: usize,
+    second_limit: usize,
+) -> Result<(Vec<u8>, Vec<u8>), ErrorCode> {
+    read_with_deadline(stream, |reader| {
+        let first = line(reader, first_limit)?;
+        let second = line(reader, second_limit)?;
+        Ok((first, second))
+    })
 }
 
 impl ControlService {
     pub fn handle_lifecycle_connection(&self, mut stream: UnixStream) -> Result<(), ErrorCode> {
-        prepare(&stream)?;
         let peer = peer(&stream)?;
-        let mut reader = BufReader::new(stream.try_clone().map_err(|_| ErrorCode::Storage)?);
         let result = (|| {
-            let body = line(&mut reader, MAX_FRAME_BYTES)?;
+            let body = read_one(&mut stream, MAX_FRAME_BYTES)?;
             if self.bridge_configured() || self.owner_trust_enabled() {
                 let call: crate::control::LifecycleCall =
                     serde_json::from_slice(&body).map_err(|_| ErrorCode::MalformedFrame)?;
@@ -217,12 +234,9 @@ impl ControlService {
         reply(&mut stream, result)
     }
     pub fn handle_owner_connection(&self, mut stream: UnixStream) -> Result<(), ErrorCode> {
-        prepare(&stream)?;
         let peer = peer(&stream)?;
-        let mut reader = BufReader::new(stream.try_clone().map_err(|_| ErrorCode::Storage)?);
         let result = (|| {
-            let proof = line(&mut reader, 256)?;
-            let body = line(&mut reader, MAX_FRAME_BYTES)?;
+            let (proof, body) = read_two(&mut stream, 256, MAX_FRAME_BYTES)?;
             let command: AdminCommand =
                 serde_json::from_slice(&body).map_err(|_| ErrorCode::MalformedFrame)?;
             self.admin(peer, &proof, command, now())
@@ -230,12 +244,9 @@ impl ControlService {
         reply(&mut stream, result)
     }
     pub fn handle_approval_connection(&self, mut stream: UnixStream) -> Result<(), ErrorCode> {
-        prepare(&stream)?;
         let peer = peer(&stream)?;
-        let mut reader = BufReader::new(stream.try_clone().map_err(|_| ErrorCode::Storage)?);
         let result: Result<ControlReply, ErrorCode> = (|| {
-            let proof = line(&mut reader, 256)?;
-            let body = line(&mut reader, MAX_FRAME_BYTES)?;
+            let (proof, body) = read_two(&mut stream, 256, MAX_FRAME_BYTES)?;
             let request: ControlRequest =
                 serde_json::from_slice(&body).map_err(|_| ErrorCode::MalformedFrame)?;
             self.approval(peer, &proof, request, now())
@@ -247,15 +258,9 @@ impl ControlService {
         &self,
         mut stream: UnixStream,
     ) -> Result<(), ErrorCode> {
-        prepare(&stream)?;
         let peer = peer(&stream)?;
-        let mut reader = BufReader::new(stream.try_clone().map_err(|_| ErrorCode::Storage)?);
-        let proof = match line(&mut reader, 256) {
-            Ok(proof) => proof,
-            Err(code) => return reply::<ControlReply>(&mut stream, Err(code)),
-        };
-        let body = match line(&mut reader, MAX_FRAME_BYTES) {
-            Ok(body) => body,
+        let (proof, body) = match read_two(&mut stream, 256, MAX_FRAME_BYTES) {
+            Ok(pair) => pair,
             Err(code) => return reply::<ControlReply>(&mut stream, Err(code)),
         };
         if let Ok(query) =

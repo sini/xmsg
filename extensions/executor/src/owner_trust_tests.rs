@@ -147,6 +147,146 @@ fn a_dispatch_the_client_gave_up_on_is_admitted_and_its_replay_returns_the_recei
     assert_eq!(replay.dispatch.unwrap().session_id, "session-1");
 }
 
+// A client that wrote its request and closed before serve reads (e.g. after a client timeout or
+// early disconnect) must still have its buffered request admitted, on macOS as well as Linux.
+#[test]
+fn a_dispatch_whose_client_closed_before_serve_reads_is_still_admitted() {
+    use std::io::Write;
+    use std::os::unix::{fs::PermissionsExt, net::UnixStream};
+    let f = base();
+    let service = service(&configuration(&f, true));
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let private = root.path().join("private");
+    std::fs::create_dir(&private).unwrap();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = private.join("lifecycle.sock");
+    let listener = crate::unix::bind_private_socket(&socket).unwrap();
+    let call = LifecycleCall {
+        request: ControlRequest::dispatch("closed-early".into(), "brief".into()),
+        caller_context: None,
+    };
+    {
+        let mut client = UnixStream::connect(&socket).unwrap();
+        let mut body = serde_json::to_vec(&call).unwrap();
+        body.push(b'\n');
+        client.write_all(&body).unwrap();
+        client.flush().unwrap();
+    }
+    let (stream, _) = listener.accept().unwrap();
+    let _ = service.handle_lifecycle_connection(stream);
+    let admitted: i64 = journal_db(&configuration(&f, true))
+        .db
+        .query_row(
+            "SELECT COUNT(*) FROM admissions WHERE request_id='closed-early'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        admitted, 1,
+        "request from a client that closed before serve read was not admitted"
+    );
+    let replay = call_through_handler(&service, "closed-early");
+    assert_eq!(replay["status"], "ok", "{replay}");
+    assert_eq!(replay["result"]["replayed"], true, "{replay}");
+    // A separate runtime child rechecks the persisted owner-trust receipt even when peer_pid was
+    // absent at admission time (as on macOS after peer close).
+    let c = configuration(&f, true);
+    let policy = RuntimePolicy::reviewed(c.clone()).unwrap();
+    let child_db = journal_db(&c);
+    let admission_id: i64 = child_db
+        .db
+        .query_row(
+            "SELECT id FROM admissions WHERE request_id='closed-early'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        policy.callers.require(&child_db.db, admission_id, 1, NOW),
+        Ok(())
+    );
+}
+
+#[test]
+fn attested_caller_without_peer_pid_and_owner_with_zero_pid_are_refused() {
+    use crate::caller_policy::MissingTrustProperty;
+    let uid = xmsg::client::current_uid();
+    let digest = "c".repeat(64);
+    let attested_no_pid = auth::principal(
+        &auth::fake::FakeAttestor {
+            principal: "worker".into(),
+            wrong_binding: false,
+        },
+        &CallBinding {
+            peer: PeerWitness { uid, pid: None },
+            call_nonce: 1,
+            input_digest: digest.clone(),
+        },
+        uid,
+    )
+    .unwrap();
+    assert_eq!(
+        TrustedCallerContext::from_attestation(&attested_no_pid),
+        Err(MissingTrustProperty::ScopedCallerEvidence)
+    );
+    // Through the full non-owner-trust admission path, missing peer_pid fails closed with
+    // caller_scope_unproven.
+    let f = base();
+    let req = ControlRequest::dispatch("attested-no-pid".into(), "brief".into());
+    let reply = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .admit_attested(
+            &attested_no_pid,
+            &serde_json::to_string(&req).unwrap(),
+            &req,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(
+        reply.receipt.authorization,
+        denied("caller_scope_unproven"),
+        "attested caller without peer_pid must be refused"
+    );
+
+    // Owner trust accepts pid None (peer UID is the whole proof) but still refuses explicit Some(0).
+    let owner_none = auth::principal(
+        &OwnerUid,
+        &CallBinding {
+            peer: PeerWitness { uid, pid: None },
+            call_nonce: 1,
+            input_digest: digest.clone(),
+        },
+        uid,
+    )
+    .unwrap();
+    let owner_ctx = TrustedCallerContext::owner(&owner_none).unwrap();
+    assert_eq!(owner_ctx.principal(), OWNER_PRINCIPAL);
+    // An owner-trust principal can never pass from_attestation.
+    assert_eq!(
+        TrustedCallerContext::from_attestation(&owner_none),
+        Err(MissingTrustProperty::ScopedCallerEvidence)
+    );
+
+    let owner_zero = auth::principal(
+        &OwnerUid,
+        &CallBinding {
+            peer: PeerWitness { uid, pid: Some(0) },
+            call_nonce: 1,
+            input_digest: digest,
+        },
+        uid,
+    )
+    .unwrap();
+    assert_eq!(
+        TrustedCallerContext::owner(&owner_zero),
+        Err(MissingTrustProperty::ScopedCallerEvidence)
+    );
+}
+
 // G1: caller attestation.
 #[test]
 fn owner_trust_attests_a_same_uid_lifecycle_stream_without_a_daemon() {

@@ -69,7 +69,7 @@ impl TrustedCallerContext {
         {
             return Err(MissingTrustProperty::ScopedCallerEvidence);
         }
-        checked_binding(principal.id(), binding)?;
+        checked_owner_binding(principal.id(), binding)?;
         Ok(Self {
             principal: principal.id().to_owned(),
             peer_uid: binding.peer.uid,
@@ -87,6 +87,20 @@ impl TrustedCallerContext {
     pub(crate) fn principal(&self) -> &str {
         &self.principal
     }
+}
+
+fn checked_owner_binding(
+    principal: &str,
+    binding: &crate::auth::CallBinding,
+) -> Result<(), MissingTrustProperty> {
+    if !bounded_text(principal, 1024)
+        || binding.call_nonce == 0
+        || binding.peer.pid == Some(0)
+        || !hex_digest(&binding.input_digest, 64)
+    {
+        return Err(MissingTrustProperty::ScopedCallerEvidence);
+    }
+    Ok(())
 }
 
 fn checked_binding(

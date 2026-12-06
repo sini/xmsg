@@ -4015,17 +4015,25 @@ fn production_handler_normalizes_nonblocking_before_fragmented_request() {
                 matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
                 "nonblocking handler returned before fragmented request completed"
             );
-            let flags = unsafe { libc::fcntl(observer.as_raw_fd(), libc::F_GETFL) };
-            assert!(flags >= 0);
-            if flags & libc::O_NONBLOCK == 0 {
+            let mut pending: libc::c_int = 0;
+            assert_eq!(
+                unsafe { libc::ioctl(observer.as_raw_fd(), libc::FIONREAD, &mut pending) },
+                0
+            );
+            if pending == 0 {
                 break;
             }
             assert!(
                 std::time::Instant::now() < expires,
-                "production handler never normalized accepted descriptor"
+                "production handler never read first fragment"
             );
             std::thread::yield_now();
         }
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+            "nonblocking handler returned before fragmented request completed"
+        );
         drop(observer);
         client.write_all(&request[split..]).unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();

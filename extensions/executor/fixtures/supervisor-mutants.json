@@ -314,8 +314,8 @@
   {
     "id": "pr3-production-accepted-mode",
     "file": "extensions/executor/src/unix.rs",
-    "needle": "    stream\n        .set_nonblocking(false)\n        .map_err(|_| ErrorCode::Storage)?;\n",
-    "replacement": "",
+    "needle": "    let bounded = crate::supervisor::DeadlineIo::new(stream, Instant::now() + IO_TIMEOUT)\n        .map_err(|_| ErrorCode::Storage)?;\n    let mut reader = BufReader::new(bounded);",
+    "replacement": "    let mut reader = BufReader::new(&mut *stream);",
     "test": "production_handler_normalizes_nonblocking_before_fragmented_request",
     "assertion": "nonblocking handler returned before fragmented request completed",
     "test_module": "supervisor::tests",
