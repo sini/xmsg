@@ -287,6 +287,122 @@ fn attested_caller_without_peer_pid_and_owner_with_zero_pid_are_refused() {
     );
 }
 
+#[test]
+fn silent_lifecycle_client_hits_the_read_deadline() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+    let f = base();
+    let service = service(&configuration(&f, true));
+    let (client, server) = UnixStream::pair().unwrap();
+    let mut client = Some(client);
+    let (outcome, elapsed) = std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let service_ref = &service;
+        scope.spawn(move || {
+            let start = Instant::now();
+            let outcome = service_ref.handle_lifecycle_connection(server);
+            let _ = tx.send((outcome, start.elapsed()));
+        });
+        match rx.recv_timeout(Duration::from_secs(4)) {
+            Ok(pair) => pair,
+            Err(_) => {
+                // Close the client fd so poll() observes POLLHUP and exits promptly on mutants.
+                drop(client.take());
+                panic!("silent client did not hit the 2 s read deadline within 4 s");
+            }
+        }
+    });
+    assert_eq!(outcome, Ok(()));
+    assert!(
+        elapsed >= Duration::from_millis(1_800) && elapsed < Duration::from_millis(3_500),
+        "silent client read deadline out of expected ~2 s window: {elapsed:?}"
+    );
+    let mut reply = String::new();
+    client.unwrap().read_to_string(&mut reply).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reply).unwrap(),
+        serde_json::json!({"status": "error", "code": "malformed_frame"})
+    );
+    let admitted: i64 = journal_db(&configuration(&f, true))
+        .db
+        .query_row("SELECT COUNT(*) FROM admissions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(admitted, 0);
+}
+
+#[test]
+fn slow_drip_lifecycle_client_hits_the_total_read_deadline() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let f = base();
+    let service = service(&configuration(&f, true));
+    let (client, server) = UnixStream::pair().unwrap();
+    let mut client = Some(client);
+    let stop = AtomicBool::new(false);
+    let (outcome, elapsed) = std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let service_ref = &service;
+        let stop_ref = &stop;
+        let mut feeder = client.as_ref().unwrap().try_clone().unwrap();
+        scope.spawn(move || {
+            let start = Instant::now();
+            let outcome = service_ref.handle_lifecycle_connection(server);
+            let _ = tx.send((outcome, start.elapsed()));
+        });
+        let feeder_thread = scope.spawn(move || {
+            // Drip 1 byte every 400 ms (up to 4.8 s): resets a per-read 2 s timeout,
+            // but must be cut off by a total 2 s DeadlineIo bound.
+            for i in 0..12 {
+                if stop_ref.load(Ordering::Relaxed) {
+                    break;
+                }
+                let byte = if i == 0 { b"{" } else { b" " };
+                if feeder.write_all(byte).is_err() {
+                    break;
+                }
+                for _ in 0..8 {
+                    if stop_ref.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        });
+        let got = rx.recv_timeout(Duration::from_secs(4));
+        stop.store(true, Ordering::Relaxed);
+        let _ = feeder_thread.join();
+        match got {
+            Ok(pair) => pair,
+            Err(_) => {
+                // Both client and feeder fds are now closed so the handler exits promptly.
+                drop(client.take());
+                panic!(
+                    "slow-drip client was not cut off by the total 2 s read deadline within 4 s"
+                );
+            }
+        }
+    });
+    assert_eq!(outcome, Ok(()));
+    assert!(
+        elapsed >= Duration::from_millis(1_800) && elapsed < Duration::from_millis(3_500),
+        "slow-drip total read deadline out of expected ~2 s window: {elapsed:?}"
+    );
+    let mut reply = String::new();
+    client.unwrap().read_to_string(&mut reply).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reply).unwrap(),
+        serde_json::json!({"status": "error", "code": "malformed_frame"})
+    );
+    let admitted: i64 = journal_db(&configuration(&f, true))
+        .db
+        .query_row("SELECT COUNT(*) FROM admissions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(admitted, 0);
+}
+
 // G1: caller attestation.
 #[test]
 fn owner_trust_attests_a_same_uid_lifecycle_stream_without_a_daemon() {

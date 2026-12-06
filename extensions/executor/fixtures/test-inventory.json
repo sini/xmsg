@@ -361,6 +361,8 @@
   "owner_trust_tests::serve_refuses_a_regular_file_at_a_socket_path_and_keeps_it",
   "owner_trust_tests::serve_starts_over_stale_sockets_and_removes_its_sockets_when_stopped",
   "owner_trust_tests::sigterm_stops_serve_and_removes_its_sockets",
+  "owner_trust_tests::silent_lifecycle_client_hits_the_read_deadline",
+  "owner_trust_tests::slow_drip_lifecycle_client_hits_the_total_read_deadline",
   "owner_trust_tests::without_owner_trust_a_lifecycle_stream_without_a_daemon_is_unattested",
   "owner_trust_tests::without_owner_trust_a_runtime_child_cannot_recheck_an_owner_admission",
   "owner_trust_tests::without_owner_trust_an_owner_caller_has_no_policy_store",
