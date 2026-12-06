@@ -90,7 +90,7 @@ CREATE INDEX IF NOT EXISTS community_records_identity
     ON community_records(provider, issuer, subject);
 ";
 
-pub(super) fn valid_provider_id(id: &str) -> bool {
+pub(crate) fn valid_provider_id(id: &str) -> bool {
     (1..=32).contains(&id.len())
         && id
             .bytes()
@@ -205,10 +205,6 @@ impl State {
 impl Authority {
     /// Admits a verified community-provider identity as `(Community, Community)`. It never
     /// consults the grants, owners, viewers or any email binding.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the community provider routes call this")
-    )]
     pub(crate) fn login_community(
         &self,
         provider: &str,
@@ -360,7 +356,7 @@ impl Authority {
     /// The capabilities a community record carries; empty for every other record.
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "the community provider routes call this")
+        allow(dead_code, reason = "the public projection reads these")
     )]
     pub(crate) fn community_capabilities(&self, record: &Record) -> Vec<CommunityCapability> {
         if record.class == Class::Community && record.grants == Grants::Community {
@@ -372,10 +368,6 @@ impl Authority {
 
     /// Sets each community provider's current configuration digest. A record minted under a
     /// digest no longer current, or under a removed provider, ends with 4403.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the community provider routes call this")
-    )]
     pub(crate) fn apply_community_providers(
         &self,
         providers: HashMap<String, String>,
@@ -425,6 +417,18 @@ impl Authority {
             Instant::now(),
             self.cutoff(),
         );
+        Ok(())
+    }
+
+    /// Audits a verified identity an entry's admission filter refused. No identity is stored.
+    pub(crate) fn community_admit_refused(&self, provider: &str) -> Result<()> {
+        let mut state = self.locked()?;
+        let tx = state.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO audit(at, action, via) VALUES (?1, 'community_admit_refused', ?2)",
+            params![now(), provider],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 

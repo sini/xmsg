@@ -1,11 +1,6 @@
 //! Community sign-in budgets. They are separate from the owner's flow map and draw at most a
 //! quarter of the global handshake pool, so a full community load leaves the owner's share.
 
-#![cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the community provider routes take these permits")
-)]
-
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};

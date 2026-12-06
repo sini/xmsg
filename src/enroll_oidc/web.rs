@@ -41,6 +41,18 @@ pub struct Config {
     pub clock_skew_secs: u64,
     #[serde(default = "jwks_refresh_default")]
     pub jwks_refresh_secs: u64,
+    /// Set for a Mission Control community provider entry; never read from configuration.
+    #[serde(skip)]
+    pub community: Option<Community>,
+}
+
+/// The two verifier parameters a community entry changes: its own callback path, and no
+/// email-or-groups requirement, because a community identity is the token's `sub`. Exactly
+/// `scopes` are requested; `groups_claim` may then name a single string claim as well.
+#[derive(Clone, Debug)]
+pub struct Community {
+    pub callback_path: String,
+    pub scopes: Vec<String>,
 }
 
 pub(crate) fn default_signing_algorithms() -> Vec<CoreJwsSigningAlgorithm> {
@@ -186,7 +198,11 @@ impl Provider {
             || !https_url(redirect.url())
             || redirect.url().origin() != origin.origin()
             || redirect.url().query().is_some()
-            || redirect.url().path() != "/login/callback"
+            || redirect.url().path()
+                != config
+                    .community
+                    .as_ref()
+                    .map_or("/login/callback", |community| &community.callback_path)
             || config.client_id.is_empty()
             || config.signing_algorithms.is_empty()
             || config
@@ -291,9 +307,18 @@ impl Provider {
                 Nonce::new_random,
             )
             .set_pkce_challenge(challenge)
-            .add_scope(Scope::new("email".into()))
             .add_extra_param("response_mode", "query");
-        if groups_claim.is_some() || grants_groups_claim.is_some() {
+        if let Some(community) = &self.config.community {
+            // `openid` is always sent by the client library.
+            for scope in community.scopes.iter().filter(|scope| *scope != "openid") {
+                request = request.add_scope(Scope::new(scope.clone()));
+            }
+        } else {
+            request = request.add_scope(Scope::new("email".into()));
+        }
+        if self.config.community.is_none()
+            && (groups_claim.is_some() || grants_groups_claim.is_some())
+        {
             request = request.add_scope(Scope::new("groups".into()));
         }
         if self.offline {
@@ -366,9 +391,11 @@ impl Provider {
             groups_claim: pending.groups_claim,
             grants_groups_claim: pending.grants_groups_claim,
             grants_groups,
-            refresh_token: response
-                .refresh_token
-                .filter(|value| self.offline && !value.is_empty()),
+            refresh_token: match response.refresh_token {
+                Some(value) if self.offline && !value.is_empty() => Some(value),
+                // An unused refresh token is wiped, not merely dropped.
+                other => other.map(zeroize::Zeroizing::new).and(None),
+            },
         })
     }
 
@@ -416,7 +443,7 @@ impl Provider {
             .await
             .map_err(|_| RefreshError::Unavailable)?;
         let status = response.status();
-        let mut bytes = Vec::new();
+        let mut bytes = zeroize::Zeroizing::new(Vec::new());
         while let Some(chunk) = response
             .chunk()
             .await
@@ -427,7 +454,7 @@ impl Provider {
             }
             bytes.extend_from_slice(&chunk);
         }
-        let result: TokenReply =
+        let mut result: TokenReply =
             serde_json::from_slice(&bytes).map_err(|_| RefreshError::Unavailable)?;
         if status == reqwest::StatusCode::BAD_REQUEST
             && result.error.as_deref() == Some("invalid_grant")
@@ -442,8 +469,8 @@ impl Provider {
             return Err(RefreshError::Unavailable);
         }
         Ok(TokenBody {
-            id_token: result.id_token,
-            refresh_token: result.refresh_token,
+            id_token: result.id_token.take().map(zeroize::Zeroizing::new),
+            refresh_token: result.refresh_token.take(),
         })
     }
 
@@ -485,14 +512,21 @@ impl Provider {
         let email = claims
             .email
             .filter(|email| claims.email_verified && !email.is_empty());
+        let community = self.config.community.is_some();
         let read_groups = |key: Option<&str>| {
             key.and_then(|name| claims.extra.get(name))
-                .and_then(|value| Vec::<String>::deserialize(value).ok())
+                .and_then(|value| {
+                    Vec::<String>::deserialize(value).ok().or_else(|| {
+                        community
+                            .then(|| value.as_str().map(|one| vec![one.to_owned()]))
+                            .flatten()
+                    })
+                })
                 .unwrap_or_default()
         };
         let groups = read_groups(groups_claim);
         let grants_groups = read_groups(grants_groups_claim);
-        if email.is_none() && groups.is_empty() && grants_groups.is_empty() {
+        if !community && email.is_none() && groups.is_empty() && grants_groups.is_empty() {
             return Err(Error::Token);
         }
         Ok((
@@ -524,8 +558,25 @@ struct TokenReply {
     error: Option<String>,
 }
 
+/// Provider tokens live in memory for the exchange only; their buffers are wiped on drop.
+impl Drop for TokenReply {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for token in [
+            &mut self.access_token,
+            &mut self.id_token,
+            &mut self.refresh_token,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            token.zeroize();
+        }
+    }
+}
+
 struct TokenBody {
-    id_token: Option<String>,
+    id_token: Option<zeroize::Zeroizing<String>>,
     refresh_token: Option<String>,
 }
 

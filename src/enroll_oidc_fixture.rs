@@ -296,6 +296,9 @@ impl Fixture {
             })
             .count()
     }
+    pub(crate) fn token_forms(&self) -> Vec<HashMap<String, String>> {
+        self.shared.lock().unwrap().forms.clone()
+    }
     pub(crate) fn request_paths(&self) -> Vec<String> {
         self.shared.lock().unwrap().requests.clone()
     }

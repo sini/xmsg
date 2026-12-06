@@ -72,6 +72,7 @@ async fn open(
             config,
             provider,
             key: None,
+            community: Vec::new(),
         },
         authority,
         fixture.clone(),

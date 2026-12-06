@@ -35,9 +35,19 @@ pub(super) fn escape_html(raw: &str) -> String {
     out
 }
 
-pub(super) fn signin_shell() -> String {
+/// `community` is `(id, label)` per community provider: one button each, after the owner's.
+pub(super) fn signin_shell(community: &[(String, String)]) -> String {
+    let mut buttons = String::new();
+    for (id, label) in community {
+        // `id` is validated to `[a-z0-9-]`; the label is escaped.
+        let _ = write!(
+            buttons,
+            "<a class=\"mc-btn\" href=\"/community/{id}/login\">{}</a>",
+            escape_html(label)
+        );
+    }
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Mission Control</title><link rel=\"stylesheet\" href=\"{CSS_PATH}\"></head><body><main><header class=\"mc-shell-bar\"><h1>Mission Control</h1><nav class=\"mc-shell-actions\"><a class=\"mc-btn\" href=\"/login\">Sign in</a></nav></header><p class=\"mc-muted\">Sign in to inspect this fleet.</p></main></body></html>"
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Mission Control</title><link rel=\"stylesheet\" href=\"{CSS_PATH}\"></head><body><main><header class=\"mc-shell-bar\"><h1>Mission Control</h1><nav class=\"mc-shell-actions\"><a class=\"mc-btn\" href=\"/login\">Sign in</a>{buttons}</nav></header><p class=\"mc-muted\">Sign in to inspect this fleet.</p></main></body></html>"
     )
 }
 
