@@ -6,6 +6,8 @@ pub const SESSION: &str = "33333333-3333-4333-8333-333333333333";
 pub const TEXT: &str = "synthetic U6 visible text";
 
 pub fn install(state: &FedState, directory: &Path) {
+    // Canonicalize so macOS /var -> /private/var symlinks do not fail transcript_fs::open_owned_directory.
+    let directory = directory.canonicalize().unwrap();
     let project = directory.join("project");
     let cwd = directory.join("cwd");
     let proc = state.agy_config.proc_root.join("42");
