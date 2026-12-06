@@ -247,10 +247,11 @@ async fn o2_one_email_through_two_issuers_is_two_principals() {
     let (_, a) = sign_in(&harness.issuer, "a", &harness.a, &shared("sub-a")).await;
     let (_, b) = sign_in(&harness.issuer, "b", &harness.b, &shared("sub-b")).await;
     let (a, b) = (a.unwrap(), b.unwrap());
-    let (record_a, record_b) = (
-        admitted_record(&harness.issuer, &a).unwrap(),
-        admitted_record(&harness.issuer, &b).unwrap(),
-    );
+    let record = |handle: &str| {
+        admitted_record(&harness.issuer, handle)
+            .expect("o2-two-principals: each issuer's identity keeps its own admitted record")
+    };
+    let (record_a, record_b) = (record(&a), record(&b));
     assert_ne!(
         record_a.principal, record_b.principal,
         "o2-two-principals: one email through two issuers must be two principals"
