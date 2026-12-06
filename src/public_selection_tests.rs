@@ -626,5 +626,406 @@ fn absent_rules_and_unknown_fields() {
     assert!(relative.validate().is_err());
     let pattern: Config = serde_json::from_str(r#"{"name_patterns":["den/../*"]}"#).unwrap();
     assert!(pattern.validate().is_err());
-    assert!(glob("den-*", "den-ag-design-1") && !glob("den-*", "xden-1") && glob("a*b*c", "aXbYc"));
+    assert!(glob("den-*", "den-example-1") && !glob("den-*", "xden-1") && glob("a*b*c", "aXbYc"));
+}
+
+// Gate probes P1-P8, F1 and F2 (PR 489 review).
+
+#[test]
+fn gate489_p1_nested_private_root_inside_public_root() {
+    let mut fx = Fx::new();
+    let mut config = fx.config();
+    config.private_roots.push(fx.dir("den/secret"));
+    let inner = claude(UUID_A, 100, "100-start");
+    fx.record(&config, &inner, "den/secret/x", "den-a");
+    let outer = claude(UUID_B, 101, "101-start");
+    fx.record(&config, &outer, "den/open", "den-a");
+    eprintln!(
+        "P1 inner={:?} outer={:?}",
+        fx.verdict(&config, &inner),
+        fx.verdict(&config, &outer)
+    );
+    assert_eq!(
+        fx.verdict(&config, &inner),
+        Verdict::Private(Why::PrivateRoot),
+        "GATE489-P1 private root under a public root"
+    );
+    assert_eq!(fx.verdict(&config, &outer), PUBLIC, "GATE489-P1 control");
+}
+
+#[test]
+fn gate489_p2_public_root_inside_private_root() {
+    let mut fx = Fx::new();
+    let mut config = fx.config();
+    config.private_roots = vec![fx.dir("p")];
+    config.public_roots = vec![fx.dir("p/den")];
+    let key = claude(UUID_A, 100, "100-start");
+    fx.record(&config, &key, "p/den/x", "den-a");
+    eprintln!("P2 {:?}", fx.verdict(&config, &key));
+    assert_eq!(
+        fx.verdict(&config, &key),
+        Verdict::Private(Why::PrivateRoot),
+        "GATE489-P2 public root under a private root"
+    );
+}
+
+#[test]
+fn gate489_p3_rules_select_the_rules() {
+    let mut fx = Fx::new();
+    let mut config = fx.config();
+    let key = claude(UUID_A, 100, "100-start");
+    fx.record(&config, &key, "den/x", "nomatch");
+    assert_eq!(
+        fx.verdict(&config, &key),
+        PUBLIC,
+        "GATE489-P3 control: repo on"
+    );
+    config.rules = BTreeSet::from([Rule::Label]);
+    assert_eq!(
+        fx.verdict(&config, &key),
+        Verdict::Private(Why::NoRule),
+        "GATE489-P3 repo off must not match public_roots"
+    );
+    config.rules = BTreeSet::new();
+    assert_eq!(
+        fx.verdict(&config, &key),
+        Verdict::Private(Why::NoRule),
+        "GATE489-P3 explicit-only"
+    );
+    fx.cli(&key, Action::Public, Activation::Forward);
+    assert_eq!(
+        fx.verdict(&config, &key),
+        PUBLIC,
+        "GATE489-P3 explicit-only force-public"
+    );
+}
+
+#[test]
+fn gate489_p4_containment_is_component_wise() {
+    let mut fx = Fx::new();
+    let config = fx.config();
+    // den-worktrees shares the byte prefix "den" with the public root but is not under it.
+    let key = claude(UUID_A, 100, "100-start");
+    fx.record(&config, &key, "den-worktrees/w", "nomatch");
+    eprintln!("P4 {:?}", fx.verdict(&config, &key));
+    assert_eq!(
+        fx.verdict(&config, &key),
+        Verdict::Private(Why::NoRule),
+        "GATE489-P4 sibling prefix matched a root"
+    );
+}
+
+#[test]
+fn gate489_p5_latch_is_sticky_and_force_private_beats_force_public_on_a_latched_generation() {
+    let mut fx = Fx::new();
+    let config = fx.config();
+    let key = claude(UUID_A, 100, "100-start");
+    fx.record(&config, &key, "den/a", "den-a");
+    assert_eq!(fx.verdict(&config, &key), PUBLIC, "GATE489-P5 control");
+    let moved = fx.obs(&key, "den/b", "den-a");
+    fx.reconcile(&config, &[moved]);
+    let back = fx.obs(&key, "den/a", "den-a");
+    fx.reconcile(&config, &[back]);
+    assert_eq!(
+        fx.verdict(&config, &key),
+        Verdict::Private(Why::Latched),
+        "GATE489-P5 latch reset on return"
+    );
+    fx.mc(&key, Action::Public, Activation::Backfill);
+    assert_eq!(
+        fx.verdict(&config, &key),
+        Verdict::Public(Activation::Backfill),
+        "GATE489-P5 force-public over latch"
+    );
+    fx.cli(&key, Action::Private, Activation::Forward);
+    assert_eq!(
+        fx.verdict(&config, &key),
+        Verdict::Private(Why::ForcePrivate),
+        "GATE489-P5 force-private over force-public"
+    );
+}
+
+#[test]
+fn gate489_p6_override_identity_is_the_exact_pair() {
+    let mut fx = Fx::new();
+    let config = fx.config();
+    let a = claude(UUID_A, 100, "100-start");
+    fx.record(&config, &a, "side", "x");
+    for key in [
+        Key::new(UUID_A, ""),
+        Key::new(UUID_A, UUID_A),
+        Key::new(UUID_B, a.generation.clone()),
+        Key::new("", a.generation.clone()),
+    ] {
+        let r = write_override(
+            &mut fx.conn,
+            &key,
+            Source::Cli,
+            Action::Public,
+            Activation::Forward,
+            "cli",
+            2,
+        );
+        assert!(
+            matches!(r, Err(Error::Unrecorded(..))),
+            "GATE489-P6 {key:?} accepted"
+        );
+    }
+    assert_eq!(fx.verdict(&config, &a), Verdict::Private(Why::NoRule));
+    fx.cli(&a, Action::Public, Activation::Forward);
+    assert_eq!(fx.verdict(&config, &a), PUBLIC, "GATE489-P6 control");
+}
+
+#[test]
+fn gate489_p7_epoch_and_position() {
+    let mut fx = Fx::new();
+    let config = fx.config();
+    let key = claude(UUID_A, 100, "100-start");
+    let mut o = fx.obs(&key, "den/x", "den-a");
+    o.position = Some(77);
+    fx.reconcile(&config, &[o]);
+    assert_eq!(
+        activation_position(&fx.conn, &key).unwrap(),
+        Some(77),
+        "GATE489-P7 activation position not recorded"
+    );
+    let before = epoch(&fx.conn).unwrap();
+    fx.cli(&key, Action::Public, Activation::Forward);
+    assert!(
+        epoch(&fx.conn).unwrap() > before,
+        "GATE489-P7 override did not bump the epoch"
+    );
+}
+
+#[test]
+fn gate489_p8_journal_without_the_table_is_unavailable() {
+    let mut fx = Fx::new();
+    let mut config = fx.config();
+    config.rules = BTreeSet::from([Rule::Label]);
+    let path = fx.base.join("empty.sqlite");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE other(x)")
+        .unwrap();
+    config.launch_journal = Some(path);
+    let key = claude(UUID_A, 100, "100-start");
+    fx.record(&config, &key, "side", "den-x");
+    let g = load_generation(&fx.conn, &key).unwrap().unwrap();
+    assert_eq!(g.launch_join, "unavailable", "GATE489-P8");
+    assert_eq!(fx.verdict(&config, &key), Verdict::Private(Why::NoRule));
+}
+
+/// FINDING probe: a record captured after `clear` made the verdict private, before the next
+/// reconcile, is stamped with the still-open interval and released after a fresh force-public.
+#[test]
+fn gate489_f1_gap_after_clear_is_never_releasable() {
+    let mut fx = Fx::new();
+    let config = fx.config();
+    // Arm A: clear then set-public with no reconcile between.
+    let a = claude(UUID_A, 100, "100-start");
+    fx.record(&config, &a, "nix-config", "nixos");
+    fx.cli(&a, Action::Public, Activation::Forward);
+    fx.reconcile(&config, &[]);
+    fx.cli(&a, Action::Clear, Activation::Forward);
+    let gap_verdict_a = fx.verdict(&config, &a);
+    let stamped_a = stamp(&fx.conn, "gap-a", std::slice::from_ref(&a)).unwrap();
+    fx.cli(&a, Action::Public, Activation::Forward);
+    let released_a = fx.releasable(&config, "gap-a", &a);
+    // Arm B (control): the same, with a reconcile inside the gap.
+    let b = claude(UUID_B, 200, "200-start");
+    fx.record(&config, &b, "nix-config", "nixos");
+    fx.cli(&b, Action::Public, Activation::Forward);
+    fx.reconcile(&config, &[]);
+    fx.cli(&b, Action::Clear, Activation::Forward);
+    fx.reconcile(&config, &[]);
+    let stamped_b = stamp(&fx.conn, "gap-b", std::slice::from_ref(&b)).unwrap();
+    fx.cli(&b, Action::Public, Activation::Forward);
+    fx.reconcile(&config, &[]);
+    let released_b = fx.releasable(&config, "gap-b", &b);
+    eprintln!("F1 armA gap_verdict={gap_verdict_a:?} stamped={stamped_a} released={released_a}; armB stamped={stamped_b} released={released_b}");
+    assert_eq!(
+        gap_verdict_a,
+        Verdict::Private(Why::PrivateRoot),
+        "GATE489-F1 control: the gap is private"
+    );
+    assert!(!released_b, "GATE489-F1 control arm B released");
+    assert!(!released_a, "GATE489-F1 gap record released (arm A)");
+}
+
+/// FINDING probe: removing the selection config (serve without --public-selection-config) runs
+/// no reconcile, so open intervals stay open; on re-enable, interval-1 and removal-period records
+/// are released.
+#[test]
+fn gate489_f2_config_removal_is_a_private_period() {
+    let mut fx = Fx::new();
+    let config = fx.config();
+    let key = claude(UUID_A, 100, "100-start");
+    fx.record(&config, &key, "den", "den-a");
+    stamp(&fx.conn, "before", std::slice::from_ref(&key)).unwrap();
+    // Config absent: every verdict is private (spec §2.2 "An absent block means nothing is
+    // public"). Serve runs no reconcile; at start it calls `disable`, as `xmsg serve` does.
+    disable(&fx.conn, 3).unwrap();
+    let during = stamp(&fx.conn, "during", std::slice::from_ref(&key)).unwrap();
+    // Re-enabled.
+    let changes = fx.reconcile(&config, &[]);
+    let (before, during_released) = (
+        fx.releasable(&config, "before", &key),
+        fx.releasable(&config, "during", &key),
+    );
+    // Control arm: the same sequence where the private period is a config that selects nothing.
+    let other = claude(UUID_B, 200, "200-start");
+    fx.record(&config, &other, "den", "den-b");
+    stamp(&fx.conn, "before-b", std::slice::from_ref(&other)).unwrap();
+    let mut nothing = config.clone();
+    nothing.public_roots.clear();
+    fx.reconcile(&nothing, &[]);
+    fx.reconcile(&config, &[]);
+    let control = fx.releasable(&config, "before-b", &other);
+    eprintln!("F2 removal: stamped_during={during} changes={changes:?} before={before} during={during_released}; control(before-b)={control}");
+    assert!(!control, "GATE489-F2 control arm released");
+    assert!(
+        !before && !during_released,
+        "GATE489-F2 resurrection across a config removal"
+    );
+}
+
+/// A node with a fake proc root: `(pid, start, ppid, cwd)` per process, the Claude sessions
+/// file per `(uuid, pid, start, cwd)`, and an active claim per sessions entry.
+fn observed_node(
+    dir: &Path,
+    procs: &[(u32, &str, u32, &Path)],
+    sessions: &[(&str, u32, &str, &Path)],
+) -> std::sync::Arc<crate::fed::FedState> {
+    use std::sync::{atomic::AtomicU64, Arc, Mutex};
+    let proc_root = dir.join("proc");
+    for (pid, start, ppid, cwd) in procs {
+        let entry = proc_root.join(pid.to_string());
+        std::fs::create_dir_all(&entry).unwrap();
+        let mut fields = vec!["S".to_string(), ppid.to_string()];
+        fields.extend(std::iter::repeat_n("0".to_string(), 17));
+        fields.push(start.to_string());
+        std::fs::write(
+            entry.join("stat"),
+            format!("{pid} (claude) {}", fields.join(" ")),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(cwd, entry.join("cwd")).unwrap();
+    }
+    let sessions_dir = dir.join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let conn = Connection::open(dir.join("xmsg.db")).unwrap();
+    crate::storage::init_db(&conn).unwrap();
+    for (uuid, pid, start, cwd) in sessions {
+        let entry = serde_json::json!({
+            "pid": pid, "sessionId": uuid, "name": "den-a", "cwd": cwd, "status": "idle",
+            "kind": "interactive", "startedAt": 1, "updatedAt": 1, "procStart": start,
+            "messagingSocketPath": dir.join("msg").join(format!("{pid}.sock")),
+        });
+        std::fs::write(sessions_dir.join(format!("{pid}.json")), entry.to_string()).unwrap();
+        conn.execute(
+            "INSERT INTO instance_claims (id, pid, proc_start, suffix, released, created_at) VALUES (?1, ?2, ?3, 1, 0, 1700000000)",
+            params![uuid, pid, start],
+        )
+        .unwrap();
+    }
+    let agy_config = crate::agy::AgyConfig {
+        proc_root,
+        ..Default::default()
+    };
+    Arc::new(crate::fed::FedState {
+        discovery: Default::default(),
+        node_name: "node-a".into(),
+        peers: Arc::new(crate::fed::PeersMap::empty()).into(),
+        cert_der: Vec::new(),
+        cert_chain_der: Vec::new(),
+        key_der: Vec::new(),
+        rate_limiter: Arc::new(crate::fed::RateLimiter::new(60, 20)),
+        db: Arc::new(Mutex::new(conn)),
+        sessions_dirs: vec![sessions_dir],
+        agy_config,
+        agy_store: crate::agy::new_agy_store(),
+        pi_store: crate::pi::new_pi_store(),
+        pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+        svc_store: crate::svc::new_svc_store(),
+        svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+        notify_tx: tokio::sync::broadcast::channel(16).0,
+        max_body: 65536,
+        max_attachment_bytes: 8 * 1024 * 1024,
+        is_leaf: false,
+        leaf_principal: None,
+        outbound_replies_pushed: Arc::new(AtomicU64::new(0)),
+        dynamic_tls: Default::default(),
+        reply_ttl: std::time::Duration::from_secs(3600),
+        list_queries: Default::default(),
+    })
+}
+
+#[test]
+fn observe_keys_claude_by_generation_and_requires_the_sessions_cwd() {
+    let fx = Fx::new();
+    let (work, elsewhere) = (fx.dir("den/work"), fx.dir("side"));
+    // 30 is the Claude process; 20 its parent (tmux); 31 a Claude whose process cwd differs
+    // from the cwd its sessions file reports.
+    let fs = observed_node(
+        &fx.base,
+        &[
+            (30, "3000", 20, &work),
+            (20, "2000", 1, &work),
+            (31, "3100", 20, &elsewhere),
+        ],
+        &[(UUID_A, 30, "3000", &work), (UUID_B, 31, "3100", &work)],
+    );
+    let observations = observe(&fs);
+    let keys: Vec<_> = observations.iter().map(|o| o.key.clone()).collect();
+    assert_eq!(
+        keys,
+        vec![claude(UUID_A, 30, "3000")],
+        "observe() must key Claude by (uuid, reg) and drop a sessions-cwd mismatch"
+    );
+    let observed = &observations[0];
+    assert_eq!(observed.cwd, work);
+    assert_eq!(
+        observed.ancestors,
+        vec![(30, "3000".to_string()), (20, "2000".to_string())],
+        "the recorded chain starts at the claim pid"
+    );
+}
+
+#[test]
+fn clear_that_leaves_the_generation_private_closes_its_interval() {
+    let mut fx = Fx::new();
+    let config = fx.config();
+    let key = claude(UUID_A, 100, "100-start");
+    fx.record(&config, &key, "nix-config", "nixos");
+    fx.cli(&key, Action::Public, Activation::Forward);
+    fx.reconcile(&config, &[]);
+    assert!(
+        open_interval(&fx.conn, &key).unwrap().is_some(),
+        "control: public and open"
+    );
+    fx.cli(&key, Action::Clear, Activation::Forward);
+    assert_eq!(
+        open_interval(&fx.conn, &key).unwrap(),
+        None,
+        "C1 clear to a private verdict left the interval open"
+    );
+}
+
+#[test]
+fn stamp_refuses_a_generation_whose_verdict_is_private() {
+    let mut fx = Fx::new();
+    let config = fx.config();
+    let key = claude(UUID_A, 100, "100-start");
+    fx.record(&config, &key, "den", "den-a");
+    assert!(
+        open_interval(&fx.conn, &key).unwrap().is_some(),
+        "control: public and open"
+    );
+    // A row written straight into the DB (same-UID) closes nothing until the next reconcile.
+    fx.raw(&key, "mc", "private", "forward");
+    assert_eq!(
+        stamp(&fx.conn, "r1", std::slice::from_ref(&key)).unwrap(),
+        0,
+        "C1 stamp ignored a private verdict"
+    );
 }

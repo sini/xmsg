@@ -1252,7 +1252,9 @@ From Home Manager, set `programs.xmsg.observePublic` to the same object.
   same-UID attribution, not proof. A journal the node cannot read is recorded as `unavailable`,
   never as "no launch", and the join is retried at the next attestation.
 
-Working directories are compared as canonical real paths. A symlinked path never matches.
+Containment compares canonical real paths component by component, so a root given through a
+symlink matches the directory it points to, and `den` does not contain `den-worktrees`. A
+`private_roots` entry also matches the working directory lexically.
 
 ### Generations and the verdict
 
@@ -1291,6 +1293,15 @@ sender or addressee. A public reader may receive a record only while its stamped
 open (**forward**, the default), or when a backfill override names that generation
 (**backfill**). Going private and public again does not resurrect the earlier interval or reveal
 what happened in between, and a page fetched before a close is not released after it.
+
+An interval closes as soon as an override leaves its generation private, whether by a
+force-private or by a `clear` that falls back to a private rule verdict. Starting `xmsg serve`
+without a selection config closes every open interval, so restoring the config later reopens
+nothing from before.
+
+The interval is meant to record the harness reader's position when it opens, so that forward
+transcripts start there. The node does not record that position yet: every interval's position
+is empty, and an empty position means no transcript is served forward.
 
 ### Overrides
 

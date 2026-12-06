@@ -291,5 +291,176 @@
       }
     ],
     "expected_literal": "CLI must refuse an unrecorded generation"
+  },
+  {
+    "label": "gate-g2-latch-resets-on-return",
+    "target": "lib",
+    "test": "public_selection::tests::gate489_p5_latch_is_sticky_and_force_private_beats_force_public_on_a_latched_generation",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "                )?;\n            }\n            conn.execute(\n                \"UPDATE public_generations SET name=?3",
+        "replacement": "                )?;\n            } else {\n                conn.execute(\"UPDATE public_generations SET latched=0 WHERE session_id=?1 AND generation=?2\", params![key.session_id, key.generation])?;\n            }\n            conn.execute(\n                \"UPDATE public_generations SET name=?3"
+      }
+    ],
+    "expected_literal": "GATE489-P5 latch reset on return"
+  },
+  {
+    "label": "gate-g3-repo-ignores-rules",
+    "target": "lib",
+    "test": "public_selection::tests::gate489_p3_rules_select_the_rules",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "    if config.rules.contains(&Rule::Repo) && under(&generation.cwd, &config.public_roots) {",
+        "replacement": "    if under(&generation.cwd, &config.public_roots) {"
+      }
+    ],
+    "expected_literal": "GATE489-P3 repo off must not match public_roots"
+  },
+  {
+    "label": "gate-g4-position-dropped",
+    "target": "lib",
+    "test": "public_selection::tests::gate489_p7_epoch_and_position",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "params![key.session_id, key.generation, next, epoch, now, position],",
+        "replacement": "params![key.session_id, key.generation, next, epoch, now, position.and(None::<i64>)],"
+      }
+    ],
+    "expected_literal": "GATE489-P7 activation position not recorded"
+  },
+  {
+    "label": "gate-g5-override-no-epoch-bump",
+    "target": "lib",
+    "test": "public_selection::tests::gate489_p7_epoch_and_position",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "    let seq = tx.last_insert_rowid();\n    bump_epoch(&tx)?;\n",
+        "replacement": "    let seq = tx.last_insert_rowid();\n"
+      }
+    ],
+    "expected_literal": "GATE489-P7 override did not bump the epoch"
+  },
+  {
+    "label": "gate-g6-string-prefix-containment",
+    "target": "lib",
+    "test": "public_selection::tests::gate489_p4_containment_is_component_wise",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": ".is_ok_and(|root| cwd.starts_with(root)))",
+        "replacement": ".is_ok_and(|root| cwd.to_string_lossy().starts_with(&*root.to_string_lossy())))"
+      }
+    ],
+    "expected_literal": "GATE489-P4 sibling prefix matched a root"
+  },
+  {
+    "label": "gate-g7-observe-keys-claude-by-uuid",
+    "target": "lib",
+    "test": "public_selection::tests::observe_keys_claude_by_generation_and_requires_the_sessions_cwd",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "                key: Key::new(&claim.id, claim.reg()),",
+        "replacement": "                key: Key::new(&claim.id, &claim.id),"
+      }
+    ],
+    "expected_literal": "observe() must key Claude by (uuid, reg)"
+  },
+  {
+    "label": "gate-g10-observe-drops-cwd-crosscheck",
+    "target": "lib",
+    "test": "public_selection::tests::observe_keys_claude_by_generation_and_requires_the_sessions_cwd",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "                    && std::fs::canonicalize(&e.cwd).is_ok_and(|c| c == cwd)\n",
+        "replacement": "\n"
+      }
+    ],
+    "expected_literal": "observe() must key Claude by (uuid, reg)"
+  },
+  {
+    "label": "gate-g12-journal-missing-table-reads-ok",
+    "target": "lib",
+    "test": "public_selection::tests::gate489_p8_journal_without_the_table_is_unavailable",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "            Err(_) => (Vec::new(), \"unavailable\"),",
+        "replacement": "            Err(e) if e.contains(\"no such table\") => (Vec::new(), \"ok\"),\n            Err(_) => (Vec::new(), \"unavailable\"),"
+      }
+    ],
+    "expected_literal": "GATE489-P8"
+  },
+  {
+    "label": "c1-close-only-on-force-private",
+    "target": "lib",
+    "test": "public_selection::tests::clear_that_leaves_the_generation_private_closes_its_interval",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "    if !public {\n        close_interval(&tx, key, now)?;\n    }\n",
+        "replacement": "    if !public && action == Action::Private {\n        close_interval(&tx, key, now)?;\n    }\n"
+      }
+    ],
+    "expected_literal": "C1 clear to a private verdict left the interval open"
+  },
+  {
+    "label": "c1-stamp-skips-the-verdict",
+    "target": "lib",
+    "test": "public_selection::tests::stamp_refuses_a_generation_whose_verdict_is_private",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "        if !verdict(conn, &config, party)?.is_public() {\n            continue;\n        }\n",
+        "replacement": ""
+      }
+    ],
+    "expected_literal": "C1 stamp ignored a private verdict"
+  },
+  {
+    "label": "c2-disable-leaves-intervals-open",
+    "target": "lib",
+    "test": "public_selection::tests::gate489_f2_config_removal_is_a_private_period",
+    "test_file": "src/public_selection_tests.rs",
+    "edits": [
+      {
+        "file": "src/public_selection.rs",
+        "needle": "        \"UPDATE public_intervals SET closed_at=?1 WHERE closed_at IS NULL\",",
+        "replacement": "        \"UPDATE public_intervals SET closed_at=?1 WHERE closed_at IS NULL AND 0\","
+      }
+    ],
+    "expected_literal": "GATE489-F2 resurrection across a config removal"
+  },
+  {
+    "label": "c2-serve-never-disables",
+    "target": "public_selection_cli",
+    "test": "serve_without_a_selection_config_closes_open_intervals",
+    "test_file": "tests/public_selection_cli.rs",
+    "edits": [
+      {
+        "file": "src/main.rs",
+        "needle": "    if args.public_selection_config.is_none() {\n        // No selection config",
+        "replacement": "    if false && args.public_selection_config.is_none() {\n        // No selection config"
+      }
+    ],
+    "expected_literal": "serve without a selection config left an activation interval open",
+    "binaries": [
+      "xmsg"
+    ]
   }
 ]

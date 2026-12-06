@@ -1,3 +1,7 @@
+#[path = "support/spawn.rs"]
+mod spawn;
+
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -125,4 +129,95 @@ fn cli_never_creates_a_node_db() {
     let out = run(&db, &["clear", UUID, "claude:1:1:1"]);
     assert!(!out.status.success());
     assert!(!db.exists(), "the CLI created a node database");
+}
+
+fn open_intervals(db: &Path) -> i64 {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM public_intervals WHERE closed_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+struct Daemon(std::process::Child);
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn serve_without_a_selection_config_closes_open_intervals() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    for name in ["run", "sessions"] {
+        std::fs::create_dir(dir.path().join(name)).unwrap();
+        std::fs::set_permissions(
+            dir.path().join(name),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+    }
+    let public = dir.path().join("den");
+    std::fs::create_dir_all(&public).unwrap();
+    let public = public.canonicalize().unwrap();
+    let config: ps::Config =
+        serde_json::from_value(serde_json::json!({ "public_roots": [public] })).unwrap();
+    let db_path = dir.path().join("xmsg.db");
+    let mut db = rusqlite::Connection::open(&db_path).unwrap();
+    xmsg::storage::init_db(&db).unwrap();
+    let observation = Observation {
+        harness: Harness::Claude,
+        key: Key::new(UUID, "claude:4242:4242-start:1700000000"),
+        tuple: "synthetic".into(),
+        cwd: public,
+        name: "den-a".into(),
+        ancestors: vec![(4242, "4242-start".into())],
+        position: None,
+    };
+    ps::reconcile(&mut db, &config, &[observation], 1).unwrap();
+    drop(db);
+    assert_eq!(
+        open_intervals(&db_path),
+        1,
+        "control: the generation is public"
+    );
+
+    let run = dir.path().join("run");
+    let _daemon = Daemon(
+        spawn::command(BIN)
+            .env("HOME", dir.path())
+            .env("CODEX_HOME", dir.path().join("codex"))
+            .env("XDG_RUNTIME_DIR", &run)
+            .arg("serve")
+            .arg("--codex-home")
+            .arg(dir.path().join("codex"))
+            .arg("--db-path")
+            .arg(&db_path)
+            .arg("--sessions-dir")
+            .arg(dir.path().join("sessions"))
+            .arg("--http-sock")
+            .arg(run.join("http.sock"))
+            .arg("--agent-sock")
+            .arg(run.join("agent.sock"))
+            .arg("--register-sock")
+            .arg(run.join("register.sock"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while open_intervals(&db_path) != 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(
+        open_intervals(&db_path),
+        0,
+        "serve without a selection config left an activation interval open"
+    );
 }
