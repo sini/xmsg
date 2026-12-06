@@ -185,11 +185,21 @@ jobs:
       - name: Require all registered cases and refusal controls
         env:
           SOURCE_RESULT: ${{ needs.runtime-source-faults.result }}
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          set -euo pipefail
           test "$SOURCE_RESULT" = success
-          python3 extensions/executor/scripts/runtime_faults_completion.py \
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          checkout=$(mktemp -d "$RUNNER_TEMP/executor-runtime-checkout.XXXXXX")
+          git_dir=$(git rev-parse --absolute-git-dir)
+          # Compare the hosted shard modes against Git's canonical checkout modes,
+          # independent of this runner's umask.
+          git -c tar.umask=0022 archive --format=tar "$SOURCE_HEAD" |
+            tar --same-permissions -xf - -C "$checkout"
+          GIT_DIR="$git_dir" GIT_WORK_TREE="$checkout" \
+            python3 "$checkout/extensions/executor/scripts/runtime_faults_completion.py" \
             --artifacts "$RUNNER_TEMP/executor-runtime-shards" \
-            --head '${{ github.event.pull_request.head.sha || github.sha }}' \
+            --head "$SOURCE_HEAD" \
             --output "$RUNNER_TEMP/executor-runtime-completion.json" --refusal-controls
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
