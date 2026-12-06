@@ -42,6 +42,9 @@ const JOURNAL_ROUND: Duration = Duration::from_millis(200);
 /// How long one journal attempt blocks inside SQLite while supervising.
 const JOURNAL_ATTEMPT: Duration = Duration::from_millis(100);
 const TERMINAL_INPUT_BOUND: Duration = Duration::from_millis(750);
+#[path = "terminal_trust.rs"]
+mod terminal_trust;
+
 const STARTER_PROMPT: &str = "Reply with only READY. Do not use tools.";
 /// How long a stop waits for the pane's process group after each signal.
 const STOP_BOUND: Duration = Duration::from_secs(2);
@@ -652,6 +655,14 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         environment.push(("XMSG_EXECUTOR_LAUNCH".into(), bus.nonce.clone().into()));
     }
     let mut arguments = terminal.arguments.clone();
+    let _claude_profile = terminal_trust::prepare(
+        &harness,
+        profile,
+        &manifest.workspace,
+        directory,
+        &mut arguments,
+        &mut environment,
+    )?;
     if terminal_bus.is_some()
         && harness == Harness::Codex
         && !arguments.iter().any(|arg| arg == "--no-daemon")

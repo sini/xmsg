@@ -57,6 +57,17 @@ Set `mission_control.executor.lifecycle_socket` to the rendered `paths.lifecycle
 
 The session reports `ready` once its own harness registration is visible on the local bus. The executor submits the brief once as literal text followed by Enter. Registration loss clears readiness and the bus address. A later registration restores them without sending the brief again.
 
+Codex receives the exact managed worktree's folder trust on its launch
+command line. Claude Code uses a private per-launch configuration directory
+that records trust for only that worktree and references the owner's existing
+login, settings, plugins, and session discovery directory. The executor
+removes the scoped profile when the supervised launch ends. The owner's
+global `~/.claude.json` is kept in place. Existing user MCP declarations can
+be referenced from that file. Claude templates need the executor user's
+configured account home, or an explicit `CLAUDE_CONFIG_DIR` in the launch
+environment. The owner-selected bypass-permissions mode receives its own
+launch confirmation setting when the template does not supply `--settings`.
+
 Antigravity 1.5.10 starts its xmsg registration after the first prompt. Both
 Antigravity templates set `terminal.starter: true` to send one short starter
 turn and establish that registration. The executor trusts the exact owned

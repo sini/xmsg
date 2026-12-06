@@ -1,0 +1,382 @@
+//! Per-launch folder trust for owner-approved terminal worktrees.
+
+use std::ffi::OsString;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use crate::capability::TrustProfile;
+use crate::control::ErrorCode;
+use crate::protocol::Harness;
+use crate::supervisor::SupervisorError;
+
+const CLAUDE_PROFILE: &str = "claude-profile";
+const MAX_GLOBAL_CONFIG: u64 = 8 * 1024 * 1024;
+
+pub(super) struct ClaudeProfile(PathBuf);
+
+impl Drop for ClaudeProfile {
+    fn drop(&mut self) {
+        // The profile owns links, never the referenced account files.
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(super) fn prepare(
+    harness: &Harness,
+    trust: TrustProfile,
+    workspace: &Path,
+    runtime: &Path,
+    arguments: &mut Vec<String>,
+    environment: &mut Vec<(OsString, OsString)>,
+) -> Result<Option<ClaudeProfile>, SupervisorError> {
+    match harness {
+        Harness::Codex => {
+            let key = serde_json::to_string(workspace)
+                .map_err(|_| ErrorCode::InvalidConfiguration)?
+                .replace('\u{7f}', "\\u007f");
+            // A whole table keeps dots and quotes in the path out of the CLI's dotted key parser.
+            arguments.splice(
+                0..0,
+                [
+                    "-c".into(),
+                    format!(r#"projects={{ {key} = {{ trust_level = "trusted" }} }}"#),
+                ],
+            );
+            Ok(None)
+        }
+        Harness::Claude => prepare_claude(trust, workspace, runtime, arguments, environment),
+        Harness::Agy => Ok(None),
+    }
+}
+
+fn env_path<'a>(environment: &'a [(OsString, OsString)], name: &str) -> Option<&'a Path> {
+    environment
+        .iter()
+        .find_map(|(key, value)| (key == name && !value.is_empty()).then(|| Path::new(value)))
+}
+
+fn prepare_claude(
+    trust: TrustProfile,
+    workspace: &Path,
+    runtime: &Path,
+    arguments: &mut Vec<String>,
+    environment: &mut Vec<(OsString, OsString)>,
+) -> Result<Option<ClaudeProfile>, SupervisorError> {
+    let configured = env_path(environment, "CLAUDE_CONFIG_DIR");
+    let (source, global) = if let Some(source) = configured {
+        if !source.is_absolute() {
+            return Err(ErrorCode::InvalidConfiguration.into());
+        }
+        (source.to_owned(), source.join(".claude.json"))
+    } else if let Some(home) = env_path(environment, "HOME") {
+        (home.join(".claude"), home.join(".claude.json"))
+    } else {
+        return Ok(None);
+    };
+
+    let directory = runtime.join(CLAUDE_PROFILE);
+    DirBuilder::new().mode(0o700).create(&directory)?;
+    let profile = ClaudeProfile(directory);
+    for name in [
+        ".credentials.json",
+        "settings.json",
+        "plugins",
+        "hooks",
+        "skills",
+        "commands",
+        "agents",
+        "CLAUDE.md",
+        "sessions",
+    ] {
+        let original = source.join(name);
+        if original.try_exists()? {
+            symlink(original, profile.0.join(name))?;
+        }
+    }
+
+    if !arguments.iter().any(|arg| arg == "--strict-mcp-config") && has_global_mcp(&global)? {
+        let file = global.to_str().ok_or(ErrorCode::InvalidConfiguration)?;
+        arguments.splice(0..0, ["--mcp-config".into(), file.into()]);
+    }
+
+    // An owner-selected bypass launch has already passed the executor's unsafe-launch gate.
+    // Keep an explicit owner settings file authoritative if the template supplied one.
+    if trust == TrustProfile::Unsafe
+        && bypass_permissions(arguments)
+        && !arguments
+            .iter()
+            .any(|arg| arg == "--settings" || arg.starts_with("--settings="))
+    {
+        arguments.splice(
+            0..0,
+            [
+                "--settings".into(),
+                r#"{"skipDangerousModePermissionPrompt":true}"#.into(),
+            ],
+        );
+    }
+
+    let config = serde_json::json!({
+        "hasCompletedOnboarding": true,
+        "theme": "dark",
+        "projects": {
+            workspace.to_str().ok_or(ErrorCode::InvalidConfiguration)?: {
+                "hasTrustDialogAccepted": true,
+            },
+        },
+    });
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(profile.0.join(".claude.json"))?;
+    file.write_all(&serde_json::to_vec(&config).map_err(|_| ErrorCode::InvalidConfiguration)?)?;
+    environment.retain(|(name, _)| name != "CLAUDE_CONFIG_DIR");
+    environment.push((
+        "CLAUDE_CONFIG_DIR".into(),
+        profile.0.clone().into_os_string(),
+    ));
+    Ok(Some(profile))
+}
+
+fn bypass_permissions(arguments: &[String]) -> bool {
+    arguments.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--permission-mode=bypassPermissions" | "--dangerously-skip-permissions"
+        )
+    }) || arguments
+        .windows(2)
+        .any(|pair| pair[0] == "--permission-mode" && pair[1] == "bypassPermissions")
+}
+
+fn has_global_mcp(filename: &Path) -> Result<bool, SupervisorError> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(filename)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(ErrorCode::InvalidConfiguration.into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_GLOBAL_CONFIG + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_GLOBAL_CONFIG {
+        return Err(ErrorCode::InvalidConfiguration.into());
+    }
+    let config: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| ErrorCode::InvalidConfiguration)?;
+    Ok(config["mcpServers"]
+        .as_object()
+        .is_some_and(|mcp| !mcp.is_empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    fn home_env(home: &Path) -> Vec<(OsString, OsString)> {
+        vec![("HOME".into(), home.as_os_str().into())]
+    }
+
+    fn fake_codex(workspace: &Path, args: &[String]) -> String {
+        let output = Command::new("sh")
+            .current_dir(workspace)
+            .env(
+                "EXPECTED",
+                r#"projects={ "/fixture/repo.with.dot/quote\"here" = { trust_level = "trusted" } }"#,
+            )
+            .args([
+                "-c",
+                r#"if [ "$1" = "-c" ] && [ "$2" = "$EXPECTED" ]; then
+                    printf '%s' 'trusted composer'
+                else
+                    printf '%s' 'Folder access'
+                fi"#,
+                "fake-codex",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn codex_launch_trust_uses_one_exact_worktree_table() {
+        let fixture = tempfile::tempdir().unwrap();
+        let workspace = Path::new("/fixture/repo.with.dot/quote\"here");
+        let original = vec![
+            "--no-daemon".into(),
+            "--sandbox".into(),
+            "workspace-write".into(),
+        ];
+        assert_eq!(fake_codex(fixture.path(), &original), "Folder access");
+        let mut args = original.clone();
+        let mut env = home_env(fixture.path());
+        assert!(prepare(
+            &Harness::Codex,
+            TrustProfile::Safe,
+            workspace,
+            fixture.path(),
+            &mut args,
+            &mut env
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(fake_codex(fixture.path(), &args), "trusted composer");
+        assert_eq!(&args[2..], original);
+        assert_eq!(env, home_env(fixture.path()));
+        let mut sibling = Vec::new();
+        prepare(
+            &Harness::Codex,
+            TrustProfile::Safe,
+            Path::new("/fixture/sibling"),
+            fixture.path(),
+            &mut sibling,
+            &mut env,
+        )
+        .unwrap();
+        assert_eq!(fake_codex(fixture.path(), &sibling), "Folder access");
+    }
+
+    fn fake_claude(workspace: &Path, env: &[(OsString, OsString)]) -> String {
+        let output = Command::new("sh")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .env("WORKTREE", workspace)
+            .args([
+                "-c",
+                r#"if [ -n "$CLAUDE_CONFIG_DIR" ] && grep -Fq "\"$WORKTREE\":" "$CLAUDE_CONFIG_DIR/.claude.json"; then
+                    printf '%s' 'trusted composer'
+                else
+                    printf '%s' 'Quick safety check'
+                fi"#,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn claude_profile_references_login_and_settings_and_cleans_up() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().join("home");
+        let original = home.join(".claude");
+        fs::create_dir_all(original.join("plugins")).unwrap();
+        fs::create_dir(original.join("sessions")).unwrap();
+        fs::write(original.join("settings.json"), "{}").unwrap();
+        fs::write(original.join(".credentials.json"), "SYNTHETIC-LOGIN").unwrap();
+        let global = home.join(".claude.json");
+        fs::write(
+            &global,
+            r#"{"mcpServers":{"fixture":{"command":"synthetic"}},"account":"SYNTHETIC-CANARY"}"#,
+        )
+        .unwrap();
+        let original_global = fs::read(&global).unwrap();
+        let mut args = vec!["--permission-mode".into(), "manual".into()];
+        let mut env = home_env(&home);
+        let target = Path::new("/fixture/approved-worktree");
+        assert_eq!(fake_claude(target, &env), "Quick safety check");
+
+        let profile = prepare(
+            &Harness::Claude,
+            TrustProfile::Safe,
+            target,
+            fixture.path(),
+            &mut args,
+            &mut env,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            fs::metadata(&profile.0).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            args,
+            [
+                "--mcp-config",
+                global.to_str().unwrap(),
+                "--permission-mode",
+                "manual"
+            ]
+        );
+        for name in ["settings.json", "plugins", ".credentials.json", "sessions"] {
+            assert_eq!(
+                fs::read_link(profile.0.join(name)).unwrap(),
+                original.join(name)
+            );
+        }
+        let synthetic = profile.0.join(".claude.json");
+        assert_eq!(
+            fs::metadata(&synthetic).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let config: serde_json::Value =
+            serde_json::from_slice(&fs::read(synthetic).unwrap()).unwrap();
+        assert_eq!(
+            config["projects"],
+            serde_json::json!({"/fixture/approved-worktree":{"hasTrustDialogAccepted":true}})
+        );
+        assert!(config.get("mcpServers").is_none() && config.get("account").is_none());
+        assert_eq!(fake_claude(target, &env), "trusted composer");
+        assert_eq!(
+            fake_claude(Path::new("/fixture/sibling"), &env),
+            "Quick safety check"
+        );
+        let path = profile.0.clone();
+        drop(profile);
+        assert!(!path.exists());
+        assert_eq!(fs::read(global).unwrap(), original_global);
+        assert_eq!(
+            fs::read_to_string(original.join(".credentials.json")).unwrap(),
+            "SYNTHETIC-LOGIN"
+        );
+    }
+
+    #[test]
+    fn claude_bypass_confirmation_is_scoped_to_approved_full_access() {
+        let fixture = tempfile::tempdir().unwrap();
+        for (trust, mode, explicit_settings, expected) in [
+            (TrustProfile::Safe, "manual", false, false),
+            (TrustProfile::Safe, "bypassPermissions", false, false),
+            (TrustProfile::Unsafe, "manual", false, false),
+            (TrustProfile::Unsafe, "bypassPermissions", true, false),
+            (TrustProfile::Unsafe, "bypassPermissions", false, true),
+        ] {
+            let mut args = vec!["--permission-mode".into(), mode.into()];
+            if explicit_settings {
+                args.extend(["--settings".into(), "owner-settings.json".into()]);
+            }
+            let mut env = home_env(fixture.path());
+            let _guard = prepare(
+                &Harness::Claude,
+                trust,
+                Path::new("/fixture/worktree"),
+                fixture.path(),
+                &mut args,
+                &mut env,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                args.iter()
+                    .any(|arg| arg.contains("skipDangerousModePermissionPrompt")),
+                expected
+            );
+            assert!(args
+                .windows(2)
+                .any(|pair| pair[0] == "--permission-mode" && pair[1] == mode));
+        }
+    }
+}
