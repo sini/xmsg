@@ -250,10 +250,18 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		id: 'mission-control.community',
 		title: 'Mission Control community observers',
 		owner: 'sini',
-		note: 'Off by default; no community sign-in provider exists yet.',
+		note: 'Off by default; signs in only through a configured community provider.',
 		evidence: [
 			{ path: 'src/mission_control/authority/community.rs', anchor: 'pub(crate) enum CommunityCapability' },
 		],
+		plannedSince: '2026-12-06',
+	},
+	'mission-control.community-providers': {
+		id: 'mission-control.community-providers',
+		title: 'Mission Control community sign-in providers',
+		owner: 'sini',
+		note: 'Off by default; generic OIDC entries only, GitHub planned.',
+		evidence: [{ path: 'src/mission_control/community_provider.rs', anchor: 'pub(super) fn validate(' }],
 		plannedSince: '2026-12-06',
 	},
 	'mission-control.grants': {

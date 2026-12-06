@@ -63,3 +63,59 @@ async fn a4_community_revocation_closes_the_socket_with_4403() {
         Err(Error::Http(response)) if response.status() == StatusCode::UNAUTHORIZED
     ));
 }
+
+/// O-3: removing a provider ends the records it minted with 4403; the other provider's stay.
+#[tokio::test]
+async fn o3_removing_a_provider_closes_its_sockets_with_4403() {
+    use crate::mission_control::community_provider::tests as provider;
+    let harness = provider::harness(|_| {}).await;
+    let issuer = harness.issuer.clone();
+    let (_, a) = provider::sign_in(&issuer, "a", &harness.a, &[]).await;
+    let (_, b) = provider::sign_in(&issuer, "b", &harness.b, &[]).await;
+    let (a, b) = (
+        format!("{SESSION_COOKIE}={}", a.unwrap()),
+        format!("{SESSION_COOKIE}={}", b.unwrap()),
+    );
+    let fixture = Fixture::command_fixture(issuer.clone()).await;
+    let mut socket_a = connect(&fixture, &a).await.unwrap();
+    hello(&mut socket_a).await;
+    let mut socket_b = connect(&fixture, &b).await.unwrap();
+    hello(&mut socket_b).await;
+
+    harness
+        .replace(
+            vec![provider::entry_json("a", &harness.a.issuer())],
+            &[&harness.a],
+        )
+        .await;
+    let close = tokio::time::timeout(
+        Duration::from_millis(issuer.config.revocation_slo_ms),
+        async {
+            loop {
+                match socket_b.next().await.unwrap().unwrap() {
+                    Message::Close(Some(close)) => break close,
+                    Message::Text(_) | Message::Ping(_) => {}
+                    other => panic!("unexpected frame during removal: {other:?}"),
+                }
+            }
+        },
+    )
+    .await
+    .expect("o3-stream: the removed provider's socket must close within the revocation SLO");
+    assert_eq!(u16::from(close.code), 4403);
+    let refused = match connect(&fixture, &b).await {
+        Err(Error::Http(response)) => response.status(),
+        other => panic!("o3-reconnect: the removed provider's cookie reconnected: {other:?}"),
+    };
+    assert!(refused.is_client_error(), "o3-reconnect: {refused}");
+    let quiet = tokio::time::timeout(Duration::from_millis(200), async {
+        loop {
+            if let Message::Close(_) = socket_a.next().await.unwrap().unwrap() {
+                panic!("o3-other: the remaining provider's socket closed");
+            }
+        }
+    })
+    .await;
+    assert!(quiet.is_err(), "the remaining provider's socket stays open");
+    assert!(connect(&fixture, &a).await.is_ok());
+}

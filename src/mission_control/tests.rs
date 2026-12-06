@@ -191,6 +191,7 @@ async fn prepared_fixture_for_nodes(
             config,
             provider,
             key: refresh.then(token_key),
+            community: Vec::new(),
         },
         authority,
     )

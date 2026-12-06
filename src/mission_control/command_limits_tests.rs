@@ -84,6 +84,7 @@ impl Harness {
                 config,
                 provider,
                 key: None,
+                community: Vec::new(),
             },
             state,
             authority.clone(),

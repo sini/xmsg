@@ -424,10 +424,76 @@ xmsg observe-collector admin --state-dir <dir> community restore <provider> <iss
 A revocation outlives the 30-day purge of idle community identities. Restoring
 lets the identity sign in again; it does not revive the sessions it ended.
 
-The community sign-in providers, the public selection of sessions, and the
-public projection itself are separate, later units. Until they ship, no
-community provider exists, so nobody can sign in this way, and a community
-session would see no fleet data.
+#### Community sign-in providers
+
+<Status id="mission-control.community-providers" />
+
+Community observers sign in through `community_providers`, a list beside
+`community`. Each entry is one sign-in button on the Mission Control sign-in
+page, under its `label`, after the owner's own **Sign in**. Today an entry is a
+generic OpenID Connect issuer (`"kind": "oidc"`); a GitHub entry is planned.
+
+```json
+"community": { "enable": true },
+"community_providers": [
+  {
+    "id": "gitlab",
+    "kind": "oidc",
+    "label": "GitLab",
+    "mints": ["community"],
+    "issuer": "https://gitlab.com",
+    "client_id": "<client id>",
+    "client_secret_file": "/run/secrets/mc-gitlab-client",
+    "redirect_uri": "https://mc.example.org/community/gitlab/callback",
+    "scopes": ["openid"],
+    "admit": { "email_domains": ["example.org"] }
+  }
+]
+```
+
+Register `redirect_uri` with the provider exactly as written. It must be
+`<public_origin>/community/<id>/callback`, with no query or fragment, and is
+never taken from a request's `Host` header. The collector refuses to start,
+naming the entry and the rule, when an entry:
+
+- has `mints` other than `["community"]`: a community provider can never sign
+  anyone in as the owner, an operator, a grantee or a viewer;
+- repeats an `id`, or uses one outside `[a-z0-9-]`, 1 to 32 characters;
+- names the owner's `issuer` (or one of its `accepted_iss`), or another entry's
+  issuer, or an issuer that is not `https`;
+- has a `redirect_uri` with the wrong origin or path, a query, or one that
+  repeats another entry's or the owner's `/login/callback`;
+- uses a `kind` other than `oidc` or `oauth2`, an unknown `preset`, or a filter
+  its kind cannot check (`admit.orgs` needs the GitHub preset; `admit.claim` and
+  `admit.email_domains` need `oidc`); `oauth2` entries are not yet accepted;
+- sets `pkce: false`, an unknown field, or `offline_access` in `scopes`.
+
+Sign-in uses the full OpenID Connect verification the owner's issuer uses
+(signature over `signing_algorithms`, issuer, audience, authorized party,
+expiry, issue time and nonce), with PKCE S256 on every flow. The identity is the
+token's `sub` under that entry's issuer, so a token needs no email or groups.
+Exactly `scopes` are requested (default `["openid"]`), plus `email` when
+`admit.email_domains` is set. Each sign-in is single use and bound to the
+browser that started it; a code or token from one entry is refused on another's
+callback, and so is an RFC 9207 `iss` naming another issuer.
+
+The optional `admit` filters narrow who may sign in; they never grant more:
+
+- `email_domains` admits only a verified email in one of the domains;
+- `claim` (`{ "name": "...", "values": [...] }`) admits only a token whose
+  claim, a string or a list, holds one of the values.
+
+A refusal is audited as `community_admit_refused`. Provider tokens are used only
+during sign-in: they are never stored, logged, audited or set in a cookie.
+
+Each entry's material settings (kind, issuer, `client_id`, `redirect_uri`,
+`scopes` and `admit`) are bound to every sign-in in progress and every session
+it creates. When you change them, or remove the entry, the collector refuses
+those sessions from its next start, and a new sign-in admits under the new
+settings. Rotating `client_secret_file` alone signs nobody out.
+
+The public selection of sessions and the public projection itself are separate,
+later units. Until they ship, a community session sees no fleet data.
 
 ### Future grant capabilities
 
