@@ -1,0 +1,24 @@
+╭───────────────────────────────────────────────────────────────╮
+│ ✨ Update available! 0.169.1 -> 0.174.0                       │
+│ See https://github.com/openai/codex for installation options. │
+│                                                               │
+│ See full release notes:                                       │
+│ https://github.com/openai/codex/releases/latest               │
+╰───────────────────────────────────────────────────────────────╯
+
+
+  >_ OpenAI Codex (v0.169.1)
+     ~/xmsg-teams/0f802af1b49d139c783ff2f8-1
+
+
+
+
+
+
+
+
+
+› Ask Codex to do anything
+
+  GPT-6.2-Sol default · ~/xmsg-teams/0f802af1b49d139c783ff2f8-1
+  ← for agents · ? for shortcuts                       ⚠ 1 warning · f2 to view

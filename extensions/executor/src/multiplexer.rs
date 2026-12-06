@@ -1365,6 +1365,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn terminal_starter_reads_captured_codex_banners_and_claude_imports_dialog() {
+        // Real 80x24 panes: Codex 0.169.1 with its update banner and an MCP warning in the
+        // footer, and Claude Code 2.1.327 at its external-imports dialog.
+        for pane in [
+            include_str!("../fixtures/panes/codex-update-banner-prompting.txt"),
+            include_str!("../fixtures/panes/codex-update-banner-full-access.txt"),
+        ] {
+            assert!(pane.contains("Update available!") && pane.contains("1 warning"));
+            assert!(starter_composer_ready(&Harness::Codex, pane));
+        }
+        let imports = include_str!("../fixtures/panes/claude-external-imports.txt");
+        assert!(imports.contains("❯ No, disable external imports"));
+        assert!(!starter_composer_ready(&Harness::Claude, imports));
+    }
+
     fn tmux(socket: Option<&str>) -> Tmux {
         Tmux {
             executable: PinnedExecutable {

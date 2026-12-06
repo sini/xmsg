@@ -682,6 +682,11 @@ fn git_directory(root: &Path) -> Result<PathBuf, WorkspaceError> {
         .canonicalize()
         .map_err(|_| WorkspaceError::Ownership)
 }
+/// The main checkout a linked worktree belongs to, or the checkout itself when it is not linked.
+pub(crate) fn main_checkout(root: &Path) -> Option<PathBuf> {
+    let common = common_directory(&git_directory(root).ok()?).ok()?;
+    (common.file_name()? == ".git").then(|| common.parent().map(Path::to_path_buf))?
+}
 fn common_directory(git_dir: &Path) -> Result<PathBuf, WorkspaceError> {
     let common = git_dir.join("commondir");
     if !common.exists() {

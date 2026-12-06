@@ -37,11 +37,14 @@ pub(super) fn prepare(
                 .map_err(|_| ErrorCode::InvalidConfiguration)?
                 .replace('\u{7f}', "\\u007f");
             // A whole table keeps dots and quotes in the path out of the CLI's dotted key parser.
+            // The update check's banner, or its update prompt, would stand above the composer.
             arguments.splice(
                 0..0,
                 [
                     "-c".into(),
                     format!(r#"projects={{ {key} = {{ trust_level = "trusted" }} }}"#),
+                    "-c".into(),
+                    "check_for_update_on_startup=false".into(),
                 ],
             );
             Ok(None)
@@ -128,14 +131,28 @@ fn prepare_claude(
         );
     }
 
+    let key = |path: &Path| {
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or(ErrorCode::InvalidConfiguration)
+    };
+    let mut projects = serde_json::Map::new();
+    projects.insert(
+        key(workspace)?,
+        serde_json::json!({ "hasTrustDialogAccepted": true }),
+    );
+    // What "Yes, allow external imports" records, where Claude Code reads it: under the main
+    // checkout of a linked worktree. An ancestor's rules may link to files outside the worktree.
+    let checkout = crate::workspace::main_checkout(workspace).unwrap_or_else(|| workspace.into());
+    let entry = projects
+        .entry(key(&checkout)?)
+        .or_insert_with(|| serde_json::json!({}));
+    entry["hasClaudeMdExternalIncludesApproved"] = true.into();
+    entry["hasClaudeMdExternalIncludesWarningShown"] = true.into();
     let config = serde_json::json!({
         "hasCompletedOnboarding": true,
         "theme": "dark",
-        "projects": {
-            workspace.to_str().ok_or(ErrorCode::InvalidConfiguration)?: {
-                "hasTrustDialogAccepted": true,
-            },
-        },
+        "projects": projects,
     });
     let mut file = OpenOptions::new()
         .write(true)
@@ -206,10 +223,12 @@ mod tests {
             )
             .args([
                 "-c",
-                r#"if [ "$1" = "-c" ] && [ "$2" = "$EXPECTED" ]; then
-                    printf '%s' 'trusted composer'
-                else
+                r#"if [ "$1" != "-c" ] || [ "$2" != "$EXPECTED" ]; then
                     printf '%s' 'Folder access'
+                elif [ "$3" != "-c" ] || [ "$4" != "check_for_update_on_startup=false" ]; then
+                    printf '%s' 'Update available!'
+                else
+                    printf '%s' 'trusted composer'
                 fi"#,
                 "fake-codex",
             ])
@@ -243,7 +262,7 @@ mod tests {
         .unwrap()
         .is_none());
         assert_eq!(fake_codex(fixture.path(), &args), "trusted composer");
-        assert_eq!(&args[2..], original);
+        assert_eq!(&args[4..], original);
         assert_eq!(env, home_env(fixture.path()));
         let mut sibling = Vec::new();
         prepare(
@@ -265,10 +284,13 @@ mod tests {
             .env("WORKTREE", workspace)
             .args([
                 "-c",
-                r#"if [ -n "$CLAUDE_CONFIG_DIR" ] && grep -Fq "\"$WORKTREE\":" "$CLAUDE_CONFIG_DIR/.claude.json"; then
-                    printf '%s' 'trusted composer'
-                else
+                r#"config="$CLAUDE_CONFIG_DIR/.claude.json"
+                if [ -z "$CLAUDE_CONFIG_DIR" ] || ! grep -Fq "\"$WORKTREE\":" "$config"; then
                     printf '%s' 'Quick safety check'
+                elif ! grep -Fq "\"$WORKTREE\":{\"hasClaudeMdExternalIncludesApproved\":true" "$config"; then
+                    printf '%s' 'Allow external CLAUDE.md file imports?'
+                else
+                    printf '%s' 'trusted composer'
                 fi"#,
             ])
             .output()
@@ -353,18 +375,22 @@ mod tests {
             fs::metadata(&synthetic).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        let config: serde_json::Value =
-            serde_json::from_slice(&fs::read(synthetic).unwrap()).unwrap();
-        assert_eq!(
-            config["projects"],
-            serde_json::json!({"/fixture/approved-worktree":{"hasTrustDialogAccepted":true}})
-        );
-        assert!(config.get("mcpServers").is_none() && config.get("account").is_none());
         assert_eq!(fake_claude(target, &env), "trusted composer");
         assert_eq!(
             fake_claude(Path::new("/fixture/sibling"), &env),
             "Quick safety check"
         );
+        let config: serde_json::Value =
+            serde_json::from_slice(&fs::read(synthetic).unwrap()).unwrap();
+        assert_eq!(
+            config["projects"],
+            serde_json::json!({"/fixture/approved-worktree":{
+                "hasTrustDialogAccepted":true,
+                "hasClaudeMdExternalIncludesApproved":true,
+                "hasClaudeMdExternalIncludesWarningShown":true,
+            }})
+        );
+        assert!(config.get("mcpServers").is_none() && config.get("account").is_none());
         let path = profile.0.clone();
         drop(profile);
         assert!(!path.exists());
@@ -377,6 +403,64 @@ mod tests {
             fs::read_to_string(projects.join("-fixture-approved-worktree/session.jsonl")).unwrap(),
             "SYNTHETIC-TRANSCRIPT"
         );
+    }
+
+    #[test]
+    fn claude_external_imports_are_approved_on_a_linked_worktrees_main_checkout() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let (repository, worktree) = (root.join("repo"), root.join("worktrees/w-1"));
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["-c", "user.name=f", "-c", "user.email=f@example.invalid"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        let repo = repository.to_str().unwrap();
+        git(&["init", "-q", repo]);
+        git(&["-C", repo, "commit", "-q", "--allow-empty", "-m", "f"]);
+        git(&[
+            "-C",
+            repo,
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            worktree.to_str().unwrap(),
+        ]);
+        let mut env = home_env(&root.join("home"));
+        let profile = prepare(
+            &Harness::Claude,
+            TrustProfile::Safe,
+            &worktree,
+            &root,
+            &mut Vec::new(),
+            &mut env,
+        )
+        .unwrap()
+        .unwrap();
+        let config: serde_json::Value =
+            serde_json::from_slice(&fs::read(profile.0.join(".claude.json")).unwrap()).unwrap();
+        // Claude Code takes folder trust from the worktree and the imports answer from its
+        // main checkout; neither is recorded for any other project.
+        let mut expected = serde_json::Map::new();
+        expected.insert(
+            worktree.to_str().unwrap().into(),
+            serde_json::json!({"hasTrustDialogAccepted": true}),
+        );
+        expected.insert(
+            repo.into(),
+            serde_json::json!({
+                "hasClaudeMdExternalIncludesApproved": true,
+                "hasClaudeMdExternalIncludesWarningShown": true,
+            }),
+        );
+        assert_eq!(config["projects"], serde_json::Value::Object(expected));
     }
 
     #[test]
