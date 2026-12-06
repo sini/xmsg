@@ -131,7 +131,7 @@ CASES = [
     (
         "q2-6-extend-monotonic-deadline",
         "src/pairing/service.rs",
-        "        let deadline = tokio::time::Instant::now()\n            + Duration::from_secs(u64::from(MAX_CEREMONY_WINDOW_SECS));",
+        "        let deadline =\n            tokio::time::Instant::now() + Duration::from_secs(u64::from(MAX_CEREMONY_WINDOW_SECS));",
         "        let deadline = tokio::time::Instant::now() + Duration::from_secs(86400);",
         int_test("q2_6_monotonic_120s_deadline_expires_intent"),
         False,
@@ -446,7 +446,7 @@ CASES = [
     (
         "r2-policy-rebuild-omits-own-device-id",
         "src/fed.rs",
-        "        merged.own_device_id = crate::pairing::ceremony::ed25519_device_id_from_cert(&inputs.certs[0])\n            .ok()\n            .map(|d| d.0);",
+        "        merged.own_device_id =\n            crate::pairing::ceremony::ed25519_device_id_from_cert(&inputs.certs[0])\n                .ok()\n                .map(|d| d.0);",
         "        merged.own_device_id = None;",
         int_test("r2_foreign_issuer_grant_refused_after_file_and_policy_only_rebuild"),
         False,
