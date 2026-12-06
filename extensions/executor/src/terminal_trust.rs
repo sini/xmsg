@@ -79,6 +79,11 @@ fn prepare_claude(
     let directory = runtime.join(CLAUDE_PROFILE);
     DirBuilder::new().mode(0o700).create(&directory)?;
     let profile = ClaudeProfile(directory);
+    // Transcripts must outlive the profile, so their directory is always the owner's.
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(source.join("projects"))?;
     for name in [
         ".credentials.json",
         "settings.json",
@@ -89,6 +94,11 @@ fn prepare_claude(
         "agents",
         "CLAUDE.md",
         "sessions",
+        "projects",
+        "history.jsonl",
+        "file-history",
+        "todos",
+        "plans",
     ] {
         let original = source.join(name);
         if original.try_exists()? {
@@ -276,6 +286,8 @@ mod tests {
         fs::create_dir(original.join("sessions")).unwrap();
         fs::write(original.join("settings.json"), "{}").unwrap();
         fs::write(original.join(".credentials.json"), "SYNTHETIC-LOGIN").unwrap();
+        fs::write(original.join("history.jsonl"), "").unwrap();
+        fs::create_dir(original.join("file-history")).unwrap();
         let global = home.join(".claude.json");
         fs::write(
             &global,
@@ -311,12 +323,31 @@ mod tests {
                 "manual"
             ]
         );
-        for name in ["settings.json", "plugins", ".credentials.json", "sessions"] {
+        for name in [
+            "settings.json",
+            "plugins",
+            ".credentials.json",
+            "sessions",
+            "projects",
+            "history.jsonl",
+            "file-history",
+        ] {
             assert_eq!(
                 fs::read_link(profile.0.join(name)).unwrap(),
                 original.join(name)
             );
         }
+        // An absent projects directory is created for the owner, never left to the profile.
+        let projects = original.join("projects");
+        assert_eq!(
+            fs::metadata(&projects).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let transcript = profile
+            .0
+            .join("projects/-fixture-approved-worktree/session.jsonl");
+        fs::create_dir(transcript.parent().unwrap()).unwrap();
+        fs::write(&transcript, "SYNTHETIC-TRANSCRIPT").unwrap();
         let synthetic = profile.0.join(".claude.json");
         assert_eq!(
             fs::metadata(&synthetic).unwrap().permissions().mode() & 0o777,
@@ -341,6 +372,10 @@ mod tests {
         assert_eq!(
             fs::read_to_string(original.join(".credentials.json")).unwrap(),
             "SYNTHETIC-LOGIN"
+        );
+        assert_eq!(
+            fs::read_to_string(projects.join("-fixture-approved-worktree/session.jsonl")).unwrap(),
+            "SYNTHETIC-TRANSCRIPT"
         );
     }
 

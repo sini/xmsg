@@ -60,8 +60,12 @@ The session reports `ready` once its own harness registration is visible on the 
 Codex receives the exact managed worktree's folder trust on its launch
 command line. Claude Code uses a private per-launch configuration directory
 that records trust for only that worktree and references the owner's existing
-login, settings, plugins, and session discovery directory. The executor
-removes the scoped profile when the supervised launch ends. The owner's
+login, settings, plugins, and session discovery directory. Conversation
+transcripts (`projects`, created if absent), prompt history, file checkpoints,
+todos, and plans are referenced from the owner's directory too, so a
+conversation can be resumed and its transcript read after the launch ends. The
+executor removes the scoped profile, never the owner's files, when the
+supervised launch ends. The owner's
 global `~/.claude.json` is kept in place. Existing user MCP declarations can
 be referenced from that file. Claude templates need the executor user's
 configured account home, or an explicit `CLAUDE_CONFIG_DIR` in the launch
