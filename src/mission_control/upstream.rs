@@ -56,6 +56,8 @@ pub(crate) struct ReadHub {
     pub(super) budgets: std::sync::Arc<super::budgets::Budgets>,
     history_store: Mutex<Option<std::sync::Arc<crate::observe_collector_store::Store>>>,
     transcript_fetcher: Mutex<Option<std::sync::Arc<dyn TranscriptFetcher>>>,
+    harness_client: Mutex<Option<std::sync::Arc<crate::observe_collector_net::Client>>>,
+    pub(super) harness_pages: super::harness_transcript::Pages,
     #[cfg(test)]
     snapshot_hold: Mutex<Option<Duration>>,
 }
@@ -74,6 +76,8 @@ impl ReadHub {
             budgets: std::sync::Arc::default(),
             history_store: Mutex::new(None),
             transcript_fetcher: Mutex::new(None),
+            harness_client: Mutex::new(None),
+            harness_pages: Default::default(),
             #[cfg(test)]
             snapshot_hold: Mutex::new(None),
             state: Mutex::new(ReadState {
@@ -323,6 +327,42 @@ impl ReadHub {
 
     pub(crate) fn set_transcript_fetcher(&self, fetcher: std::sync::Arc<dyn TranscriptFetcher>) {
         *self.transcript_fetcher.lock().unwrap() = Some(fetcher);
+    }
+
+    pub(crate) fn set_harness_transcript_client(
+        &self,
+        client: std::sync::Arc<crate::observe_collector_net::Client>,
+    ) {
+        *self.harness_client.lock().unwrap() = Some(client);
+    }
+
+    pub(super) fn harness_transcript_client(
+        &self,
+        node: &str,
+        session: &str,
+    ) -> Option<(std::sync::Arc<crate::observe_collector_net::Client>, String)> {
+        use crate::observe_export::{EndpointKind, Harness, RegistrationState};
+        let state = self.state.lock().ok()?;
+        let view = state.hub.nodes_ref().get(node)?;
+        let address = format!("{session}@{node}");
+        if view.status != Status::Healthy
+            || view.history_hidden
+            || !view.endpoints.iter().any(|entry| {
+                let entry = &entry.descriptor;
+                entry.id == address
+                    && entry.kind == EndpointKind::Instance
+                    && entry.state == RegistrationState::Registered
+                    && matches!(
+                        entry.harness,
+                        Harness::Codex | Harness::Claude | Harness::Agy
+                    )
+            })
+        {
+            return None;
+        }
+        let client = self.harness_client.lock().ok()?.clone()?;
+        let route = client.harness_route(node)?;
+        Some((client, route))
     }
 
     pub(super) async fn fetch_transcript(

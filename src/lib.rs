@@ -155,6 +155,7 @@ pub mod ca_health;
 pub(crate) mod usage;
 
 #[cfg(feature = "daemon")]
+pub mod harness_transcript;
 mod transcript;
 #[cfg(feature = "daemon")]
 mod transcript_fs;

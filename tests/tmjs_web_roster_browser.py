@@ -101,6 +101,7 @@ class FixtureState:
         self.prepared_commands = {}
         self.grant_live_view = False
         self.pane_view_node = None
+        self.harness_transcript = False
         self.next_decide_refusal = None
         self.next_launch_session = None
         self.executor_view = None
@@ -309,6 +310,8 @@ def make_handler(state: FixtureState):
                         if msg.get("type") == "hello":
                             state.client_hellos.append(msg)
                             caps = ["observe", "activity"]
+                            if state.harness_transcript and "harness_transcript" in msg["capabilities"]:
+                                caps.append("harness_transcript")
                             if "transcript" in msg["capabilities"]:
                                 caps.append("transcript")
                             if state.grant_executor:
@@ -547,6 +550,11 @@ def make_handler(state: FixtureState):
                 )
                 return
 
+            transcript_session = "33333333-3333-4333-8333-333333333333"
+            transcript_endpoint = {"descriptor": {
+                "id": f"{transcript_session}@laptop-a", "node": "laptop-a",
+                "kind": "instance", "harness": "claude", "state": "registered", "label": "Harness transcript fixture",
+            }}
             if kind == "node":
                 exchanges = []
                 if state.session_panel:
@@ -566,7 +574,7 @@ def make_handler(state: FixtureState):
                         "nodes": [{
                             "node": node_name, "status": "healthy", "delivery": "delayed", "last_source_at": 1794999998000,
                             "history_hidden": False, "activity_authority": "complete",
-                            "endpoints": [{
+                            "endpoints": [transcript_endpoint] if state.harness_transcript else [{
                                 "descriptor": {
                                     "id": f"claude-1@{node_name}", "node": node_name, "kind": "instance", "harness": "claude",
                                     "state": "released" if state.scenario == "requests_viewer" else "seen",
@@ -613,6 +621,8 @@ def make_handler(state: FixtureState):
                         "history_hidden": False, "endpoints": [], "endpoints_truncated": False, "exchanges": [], "source_gaps": [],
                     },
                 ]
+            if state.harness_transcript:
+                nodes[0]["endpoints"].append(transcript_endpoint)
             if state.scenario == "multipart":
                 ws_send_text(conn, json.dumps({"v": 1, "type": "snapshot", "sub": sub, "part": 0, "final": False, "stream_epoch": "e1", "server_at": 1795000000100, "nodes": nodes[:1]}))
                 return
@@ -875,6 +885,82 @@ def check_pane_watch(browser, state, origin):
     print("Watch pane requires explicit open and keeps exact-generation snapshots inert and transient PASS")
 
 
+def check_harness_transcript(browser, state, origin):
+    state.harness_transcript = True
+    frame_start = len(state.client_frames)
+    session = "33333333-3333-4333-8333-333333333333"
+    cursor = "a" * 32
+    canary = '<img src="/u6-network-canary" onerror="window.__u6=1">\n\x1b[31mfixture'
+    try:
+        with browser.new_context() as context:
+            page = context.new_page()
+            requests = []
+            page.on("request", lambda request: requests.append(request.url))
+            page.goto(f"{origin}/", wait_until="domcontentloaded")
+            page.locator("a[href='/login']").click()
+            tree = page.get_by_role("tree", name="Fleet")
+            node = tree.locator("[aria-level='2'][aria-label^='laptop-a,']")
+            node.focus()
+            page.keyboard.press("ArrowRight")
+            tree.locator("[aria-level='3'][aria-label*='Harness transcript fixture']").click()
+            section = page.locator("[data-harness-transcript]")
+            toggle = section.get_by_role("button", name="Open transcript")
+            expect(toggle).to_be_visible()
+            frames = lambda: [msg for msg in state.client_frames[frame_start:]
+                              if msg.get("type") == "harness_transcript"]
+
+            def sent(count):
+                deadline = time.monotonic() + 5
+                while len(frames()) < count:
+                    assert time.monotonic() < deadline, "missing harness transcript request"
+                    time.sleep(0.01)
+                msg = frames()[-1]
+                assert msg["session"] == session and msg["node"] == "laptop-a"
+                return msg
+
+            def send(request, text, next_cursor=None):
+                data = {
+                    "events": [
+                        {"kind": "message", "role": "user", "content": {"text": text, "truncated": True}},
+                        {"kind": "tool_call", "name": "fixture_tool", "arguments": {"text": "fixture argument", "truncated": False}},
+                    ],
+                    "ignored_records": 1, "oversized_records": 0, "malformed_records": 0,
+                    "incomplete_tail": False, "earlier_window_omitted": True,
+                }
+                if next_cursor:
+                    data["next_cursor"] = next_cursor
+                ws_send_text(state.ws_conns[-1], json.dumps({
+                    "v": 1, "type": "harness_transcript", "re": request["id"],
+                    "node": request["node"], "session": request["session"], "page": data,
+                }))
+
+            assert not frames()
+            toggle.click()
+            first = sent(1)
+            assert "cursor" not in first
+            send(first, canary, cursor)
+            body = section.locator(".mc-transcript-box")
+            expect(body.get_by_text("1 records omitted.")).to_be_visible()
+            assert body.locator("pre").first.text_content() == canary
+            assert body.locator("img").count() == 0
+            assert not body.locator("details").evaluate("(details) => details.open")
+            assert page.evaluate("() => window.__u6") is None
+            assert not any(url.endswith("/u6-network-canary") for url in requests)
+            assert "u6-network-canary" not in page.evaluate(
+                "() => JSON.stringify([Object.entries(localStorage), Object.entries(sessionStorage)])"
+            )
+            section.get_by_role("button", name="Next transcript page").click()
+            second = sent(2)
+            assert second["cursor"] == cursor
+            section.get_by_role("button", name="Close transcript").click()
+            send(second, "stale-page-canary")
+            expect(toggle).to_be_visible()
+            expect(section.get_by_text("stale-page-canary")).to_have_count(0)
+            print("U6 harness transcript disclosure, inert content, paging and late response PASS")
+    finally:
+        state.harness_transcript = False
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--chromium", required=True)
@@ -970,7 +1056,7 @@ def main():
                             for u in ws_urls:
                                 assert u in ws_allowlist, f"off-allowlist ws: {u}"
                             hello = state.client_hellos[-1]
-                            assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "transcript", "live_view", "pane_view"]
+                            assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "transcript", "harness_transcript", "live_view", "pane_view"]
                             assert hello["require"] == ["observe"]
                             rows = page.locator("[data-node='laptop-a'] tbody tr")
                             assert rows.nth(0).get_attribute("data-endpoint") == "b-input@laptop-a"
@@ -1360,6 +1446,7 @@ def main():
                         dict(base_sessions[5], generation=2),
                     ])
                     check_pane_watch(browser, state, origin)
+                    check_harness_transcript(browser, state, origin)
                     state.pane_view_node = None
                     state.executor_view = dict(state.executor_view, sessions=base_sessions)
 
@@ -1729,7 +1816,7 @@ def main():
                     live_rows = page.locator("[data-live-session='session-7'] .mc-live-row")
                     expect(live_rows).to_have_count(len(state.live_rows), timeout=5000)
                     hello = state.client_hellos[-1]
-                    assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "transcript", "live_view", "pane_view"], hello
+                    assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "transcript", "harness_transcript", "live_view", "pane_view"], hello
                     cursors = [int(live_rows.nth(i).get_attribute("data-cursor")) for i in range(live_rows.count())]
                     assert cursors == sorted(cursors) == list(range(1, len(state.live_rows) + 1)), cursors
                     panel = page.locator("[data-live-session='session-7']")

@@ -76,6 +76,11 @@ collector never stores message or reply bodies. IDs and opted-in
 labels are metadata entrusted to the collector; a compromised trusted node or
 collector can disclose them. See the [grant example](/operations/fleet-observer/#grant-a-collector-access).
 
+Planned harness transcript pages use the same peer opt-in and an explicit
+source-store configuration. The source and collector audit the read using
+metadata only. The collector does not persist or replay the projected page.
+See [harness transcript sources](/operations/fleet-observer/#planned-harness-transcript-sources).
+
 ## Reading the evidence
 
 Sequence order belongs to one node and epoch. Source clocks can disagree;

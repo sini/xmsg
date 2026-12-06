@@ -2612,3 +2612,331 @@ fn gate431_ws_transcript_end_to_end_and_canary_scan() {
         });
     });
 }
+
+#[test]
+fn u6_transcript_requires_exact_browser_owner() {
+    use super::authority::{Class, GrantPreset, Grants, Record, Scope};
+
+    let mut record = Record {
+        record_id: "u6-record".into(),
+        class: Class::Browser,
+        session_id: "u6-session".into(),
+        principal: "u6-principal".into(),
+        on_behalf_of: None,
+        parent_record: None,
+        grants: Grants::Owner,
+        policy_generation: 1,
+        created_at: 1,
+        last_used_at: 1,
+        idle_expires_at: 100,
+        absolute_expires_at: 100,
+        revoked: false,
+    };
+    assert!(super::harness_transcript::entitled(&record, "fixture.node"));
+    for class in [
+        Class::Viewer,
+        Class::Native,
+        Class::Machine,
+        Class::Delegated,
+    ] {
+        record.class = class;
+        assert!(
+            !super::harness_transcript::entitled(&record, "fixture.node"),
+            "{class:?}"
+        );
+    }
+    record.class = Class::Browser;
+    record.grants = Grants::Granted {
+        preset: Some(GrantPreset::Owner),
+        permissions: GrantPreset::Owner.permissions(),
+        scope: vec![Scope::Node {
+            node: "fixture.node".into(),
+        }],
+        grant_name: "scoped-owner".into(),
+    };
+    assert!(!super::harness_transcript::entitled(
+        &record,
+        "fixture.node"
+    ));
+}
+
+#[tokio::test]
+async fn u6_collector_audits_each_page_and_refuses_when_authority_changes() {
+    use super::harness_transcript::capture;
+    use crate::observe_collector_store::{CachedSnapshot, NodeStatus, NodeView};
+    use crate::observe_export::{
+        EndpointDescriptor, EndpointKind, ExportSnapshot, Harness, RegistrationState,
+        SnapshotAvailability,
+    };
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+    const SESSION: &str = "33333333-3333-4333-8333-333333333333";
+    const CANARY: &str = "u6-collector-transient-projection";
+    let source = crate::observe_collector_net::tests::Fixture::new().await;
+    let client =
+        Arc::new(crate::observe_collector_net::Client::new(&source.load().unwrap()).unwrap());
+    let node = client.sources[0].node.clone();
+    let oidc = Fixture::new_at(now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (issuer, _) = transport_with_settings(&oidc, &directory, 900, None, None, &[&node]).await;
+    let owner = issuer
+        .authority
+        .login("alice@example.org", &oidc.issuer(), "transport-owner", None)
+        .unwrap();
+    let native = issuer
+        .authority
+        .issue_native(&owner.record.record_id)
+        .unwrap();
+    let collector = crate::observe_collector::tests::Fixture::command_fixture(issuer.clone()).await;
+    let hub = collector.command_read_hub().clone();
+    hub.set_harness_transcript_client(client);
+    let now = now_epoch_secs();
+    hub.accept_poll(
+        NodeView {
+            failure: None,
+            origin_hub: None,
+            history_hidden: false,
+            has_stored_history: false,
+            node: node.clone(),
+            status: NodeStatus::Healthy,
+            events: Vec::new(),
+            latest_snapshot: Some(CachedSnapshot {
+                origin_hub: None,
+                received_at: now,
+                source_age_seconds: 0,
+                receipt_age_seconds: 0,
+                snapshot: ExportSnapshot {
+                    v: 2,
+                    node: node.clone(),
+                    scope: "0".repeat(64),
+                    observed_at: now,
+                    endpoints: vec![EndpointDescriptor {
+                        id: format!("{SESSION}@{node}"),
+                        node: node.clone(),
+                        kind: EndpointKind::Instance,
+                        harness: Harness::Claude,
+                        state: RegistrationState::Registered,
+                        source_at: Some(now),
+                        label: None,
+                        context: None,
+                        activity: None,
+                    }],
+                    truncated: false,
+                    available: SnapshotAvailability::Available,
+                    activity: crate::activity::SnapshotActivity {
+                        status: crate::activity::ActivityStatus::Disabled,
+                        complete: true,
+                    },
+                },
+            }),
+            cursor: None,
+            gaps: Vec::new(),
+            truncated: false,
+            backfill: false,
+            last_activity: None,
+        },
+        Some(now),
+        false,
+        now,
+    )
+    .unwrap();
+    let body = serde_json::json!({
+        "events": [{"kind":"message","role":"user","content":{"text":CANARY,"truncated":false}}],
+        "ignored_records": 0, "oversized_records": 0, "malformed_records": 0,
+        "earlier_window_omitted": false, "incomplete_tail": false, "next_cursor": "b".repeat(32)
+    })
+    .to_string();
+    let lease = (now + 60) * 1000;
+
+    assert!(matches!(
+        capture(
+            &issuer,
+            &hub,
+            &native.record,
+            lease,
+            node.clone(),
+            SESSION.into(),
+            None
+        )
+        .await,
+        Err(request::Code::Forbidden)
+    ));
+    issuer.authority.locked().unwrap().conn.execute_batch(
+        "CREATE TRIGGER u6_test_intent BEFORE INSERT ON audit WHEN NEW.action='harness_transcript_intent'
+         BEGIN SELECT RAISE(ABORT, 'fixture'); END;"
+    ).unwrap();
+    assert!(matches!(
+        capture(
+            &issuer,
+            &hub,
+            &owner.record,
+            lease,
+            node.clone(),
+            SESSION.into(),
+            None
+        )
+        .await,
+        Err(request::Code::Unavailable)
+    ));
+    assert!(
+        source.ledger.lock().unwrap().is_empty(),
+        "source called without a committed intent"
+    );
+    issuer
+        .authority
+        .locked()
+        .unwrap()
+        .conn
+        .execute_batch("DROP TRIGGER u6_test_intent")
+        .unwrap();
+
+    source.set_response("200 OK", "", body.as_bytes());
+    let url = format!(
+        "{}/v1/mission-control/session",
+        collector.url.replacen("http", "ws", 1)
+    );
+    let mut upgrade = url.as_str().into_client_request().unwrap();
+    let headers = upgrade.headers_mut();
+    headers.insert("origin", issuer.config.public_origin.parse().unwrap());
+    headers.insert(
+        "sec-websocket-protocol",
+        "xmsg.mission-control.v1".parse().unwrap(),
+    );
+    headers.insert(
+        "cookie",
+        format!("__Host-mc_session={}", owner.handle)
+            .parse()
+            .unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(upgrade).await.unwrap();
+    socket
+        .send(Message::Text(
+            serde_json::json!({
+                "v": 1, "type": "hello", "id": 1, "protocol": 1,
+                "capabilities": ["observe", "harness_transcript"]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let receive = |message: Message| -> Value {
+        serde_json::from_str(message.into_text().unwrap().as_str()).unwrap()
+    };
+    let hello = receive(socket.next().await.unwrap().unwrap());
+    assert_eq!(
+        hello["capabilities"],
+        serde_json::json!(["observe", "harness_transcript"])
+    );
+    socket
+        .send(Message::Text(
+            serde_json::json!({
+                "v": 1, "type": "harness_transcript", "id": 2,
+                "node": node, "session": SESSION
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let message = receive(socket.next().await.unwrap().unwrap());
+            if message["re"] == 2 {
+                break message;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(first["type"], "harness_transcript", "{first}");
+    assert_eq!(first["page"]["events"][0]["content"]["text"], CANARY);
+    assert!(!source.ledger.lock().unwrap()[0].contains("cursor="));
+    assert!(
+        source.ledger.lock().unwrap()[0].starts_with("POST /fed/v2/observe/harness-transcript ")
+    );
+    let cursor = first["page"]["next_cursor"].as_str().unwrap().to_owned();
+    assert_ne!(cursor, "b".repeat(32));
+    drop(socket);
+    source.set_response("200 OK", "", body.as_bytes());
+    let second = capture(
+        &issuer,
+        &hub,
+        &owner.record,
+        lease,
+        node.clone(),
+        SESSION.into(),
+        Some(cursor),
+    )
+    .await
+    .unwrap();
+    issuer.authority.locked().unwrap().conn.execute_batch(
+        "CREATE TRIGGER u6_test_complete BEFORE INSERT ON audit WHEN NEW.action='harness_transcript_complete'
+         BEGIN SELECT RAISE(ABORT, 'fixture'); END;"
+    ).unwrap();
+    assert!(!second.complete(
+        &hub,
+        &issuer.authority.locked().unwrap(),
+        &owner.record,
+        body.len()
+    ));
+    issuer
+        .authority
+        .locked()
+        .unwrap()
+        .conn
+        .execute_batch("DROP TRIGGER u6_test_complete")
+        .unwrap();
+    issuer.authority.set_node_masked(&node, true).unwrap();
+    assert!(issuer.authority.locked().unwrap().node_masked(&node));
+    // The same handoff state rejects masked nodes before the durable completion write.
+    assert!(!second.complete(
+        &hub,
+        &issuer.authority.locked().unwrap(),
+        &owner.record,
+        body.len()
+    ));
+    let audits = issuer.authority.audit_records().unwrap();
+    assert_eq!(
+        audits
+            .iter()
+            .filter(|a| a.action == "harness_transcript_intent")
+            .count(),
+        2
+    );
+    assert_eq!(
+        audits
+            .iter()
+            .filter(|a| a.action == "harness_transcript_complete")
+            .count(),
+        1
+    );
+    assert!(!serde_json::to_string(&audits).unwrap().contains(CANARY));
+    let has_canary = |root: &std::path::Path| {
+        let mut directories = vec![root.to_owned()];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let entry = entry.unwrap();
+                let kind = entry.file_type().unwrap();
+                if kind.is_dir() {
+                    directories.push(entry.path());
+                } else if kind.is_file()
+                    && std::fs::read(entry.path())
+                        .unwrap()
+                        .windows(CANARY.len())
+                        .any(|bytes| bytes == CANARY.as_bytes())
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    assert!(!has_canary(directory.path()));
+    assert!(!has_canary(collector.files_path()));
+    let control = collector.files_path().join("u6-scan-control");
+    std::fs::write(&control, CANARY).unwrap();
+    assert!(has_canary(collector.files_path()));
+    std::fs::remove_file(control).unwrap();
+}

@@ -1447,6 +1447,10 @@ pub struct FreshRootRegistration<'a> {
 }
 
 impl CodexStore {
+    pub(crate) fn transcript_generation(&self, root_id: &str) -> Option<u64> {
+        self.roots.get(root_id).map(|root| root.generation)
+    }
+
     pub fn new(max_persisted_generation: u64, initially_revoked: HashSet<String>) -> Self {
         Self::with_stale(max_persisted_generation, initially_revoked, HashMap::new())
     }

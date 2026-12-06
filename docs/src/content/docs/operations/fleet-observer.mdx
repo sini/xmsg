@@ -82,6 +82,30 @@ union of later grants. A wildcard observe rule is refused. Follow the existing
 observer after a peer-policy reload. A pre-reload TLS connection cannot continue
 exporting under its old grant; a reload during a read discards the prepared page.
 
+### Planned harness transcript sources
+
+Pass `--harness-transcript-config` (or `XMSG_HARNESS_TRANSCRIPT_CONFIG`) to the
+source daemon with a JSON file for the stores this node may read.
+
+```json
+{
+  "codex": true,
+  "claude_projects": {
+    "/home/alex/work/project": "/home/alex/.claude/projects/-home-alex-work-project"
+  },
+  "agy_conversations": "/home/alex/.gemini/antigravity-cli/conversations"
+}
+```
+
+Each Claude key is the exact working directory of a live registered process.
+The value is its existing transcript project directory. Both paths must be
+absolute. Codex uses its existing verified registration and rollout binding.
+Antigravity resolves a live registration inside the configured conversations
+directory. Omit any source you do not use. The daemon refuses ambiguous or
+unverified sessions. Only explicitly authorized collector peers with
+`observe_transcript: true` can fetch, including through an opted-in hub.
+The source records request and completion metadata in its state database.
+
 ## Read retained metadata
 
 Send these HTTP/1.1 requests over verified mTLS to `owner.node`'s existing

@@ -292,6 +292,10 @@ pub struct RegisterAgyArgs {
 
 #[derive(Parser, Debug)]
 pub struct ServeArgs {
+    /// Explicit node-local sources for Mission Control harness transcripts.
+    #[arg(long, env = "XMSG_HARNESS_TRANSCRIPT_CONFIG")]
+    pub harness_transcript_config: Option<PathBuf>,
+
     /// Opt in to an owner-local attribution query for this lifecycle socket; qualification remains unavailable by default.
     #[arg(long)]
     pub executor_lifecycle_socket: Option<PathBuf>,
@@ -2119,6 +2123,12 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
             reply_ttl,
             list_queries: Default::default(),
         });
+
+        if let Some(path) = &args.harness_transcript_config {
+            let config = xmsg::harness_transcript::Config::load(path)
+                .map_err(|error| format!("failed to load harness transcript config: {error}"))?;
+            xmsg::harness_transcript::install(&db, config);
+        }
 
         if let (Some(cert_path), Some(key_path)) = (&args.fed_cert, &args.fed_key) {
             let reloader = Arc::new(

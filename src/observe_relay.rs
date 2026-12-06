@@ -92,6 +92,7 @@ pub enum Kind {
     Events,
     Snapshot,
     Reply,
+    HarnessTranscript,
 }
 impl Kind {
     fn parse(value: &str) -> Result<Self, Failure> {
@@ -99,6 +100,7 @@ impl Kind {
             "events" => Ok(Self::Events),
             "snapshot" => Ok(Self::Snapshot),
             "reply" => Ok(Self::Reply),
+            "harness-transcript" => Ok(Self::HarnessTranscript),
             _ => Err(Failure::Invalid),
         }
     }
@@ -107,14 +109,19 @@ impl Kind {
             Self::Events => "events",
             Self::Snapshot => "snapshot",
             Self::Reply => "reply",
+            Self::HarnessTranscript => "harness-transcript",
         }
     }
     fn requires_transcript(self) -> bool {
-        matches!(self, Self::Reply)
+        matches!(self, Self::Reply | Self::HarnessTranscript)
     }
     fn labels(self, query: &str) -> Result<bool, Failure> {
         if query.len() > MAX_QUERY {
             return Err(Failure::Invalid);
+        }
+        if self == Self::HarnessTranscript {
+            harness_query(query)?;
+            return Ok(false);
         }
         let uri: axum::http::Uri = format!("/observe?{query}")
             .parse()
@@ -141,6 +148,7 @@ impl Kind {
                 q.validate().map_err(|_| Failure::Invalid)?;
                 Ok(false)
             }
+            Self::HarnessTranscript => Err(Failure::Invalid),
         }
     }
 }
@@ -190,6 +198,7 @@ enum Failure {
     Unreachable,
     Denied,
     Invalid,
+    StaleCursor,
 }
 impl Failure {
     fn text(self) -> &'static str {
@@ -199,6 +208,7 @@ impl Failure {
             Self::Unreachable => "unreachable",
             Self::Denied => "denied",
             Self::Invalid => "invalid",
+            Self::StaleCursor => "stale_cursor",
         }
     }
     fn parse(s: &str) -> Result<Self, Self> {
@@ -208,6 +218,7 @@ impl Failure {
             "unreachable" => Ok(Self::Unreachable),
             "denied" => Ok(Self::Denied),
             "invalid" => Ok(Self::Invalid),
+            "stale_cursor" => Ok(Self::StaleCursor),
             _ => Err(Self::Invalid),
         }
     }
@@ -220,6 +231,7 @@ impl IntoResponse for Failure {
             Self::Unreachable => StatusCode::SERVICE_UNAVAILABLE,
             Self::Denied => StatusCode::FORBIDDEN,
             Self::Invalid => StatusCode::BAD_REQUEST,
+            Self::StaleCursor => StatusCode::CONFLICT,
         };
         let mut response =
             (status, axum::Json(serde_json::json!({"error":self.text()}))).into_response();
@@ -340,6 +352,7 @@ struct RelayState {
     slot_capacity: usize,
     refusals: Arc<Semaphore>,
     posts: Arc<Semaphore>,
+    harness_epoch: Mutex<Option<(Arc<PeersMap>, [u8; 16])>>,
     #[cfg(any(test, feature = "test-hooks"))]
     controls: Arc<test_hooks::Controls>,
 }
@@ -362,6 +375,7 @@ fn shared(fs: &Arc<FedState>) -> Arc<RelayState> {
         slot_capacity,
         refusals: Arc::new(Semaphore::new(MAX_WAITERS)),
         posts: Arc::new(Semaphore::new(1)),
+        harness_epoch: Mutex::new(None),
         #[cfg(any(test, feature = "test-hooks"))]
         controls: test_hooks::controls(fs),
     });
@@ -380,6 +394,32 @@ impl RelayState {
             );
         now
     }
+    fn bind_harness_scope(
+        &self,
+        peers: &Arc<PeersMap>,
+        query: &mut crate::harness_transcript::Query,
+    ) -> Result<(), Failure> {
+        use sha2::{Digest, Sha256};
+        let mut epoch = self
+            .harness_epoch
+            .lock()
+            .map_err(|_| Failure::Unreachable)?;
+        if !epoch
+            .as_ref()
+            .is_some_and(|(previous, _)| Arc::ptr_eq(previous, peers))
+        {
+            let mut nonce = [0; 16];
+            getrandom::fill(&mut nonce).map_err(|_| Failure::Unreachable)?;
+            *epoch = Some((peers.clone(), nonce));
+        }
+        let (_, nonce) = epoch.as_ref().ok_or(Failure::Unreachable)?;
+        let mut hash = Sha256::new();
+        hash.update(nonce);
+        hash.update(query.scope.as_bytes());
+        query.scope = hex::encode(&hash.finalize()[..16]);
+        Ok(())
+    }
+
     fn authorize(&self, waiter: &Binding) -> Result<PeerConfig, Failure> {
         let peers = self.fed.current_peers();
         if !Arc::ptr_eq(&peers, &waiter.peers) {
@@ -403,6 +443,18 @@ impl RelayState {
             c.read.labels(&c.query)?,
             c.read.requires_transcript(),
         )?;
+        if c.read == Kind::HarnessTranscript {
+            let scope = Scope::new(
+                &identity_node(&c.leaf).ok_or(Failure::Invalid)?,
+                &c.collector,
+                config.targets.as_deref(),
+                false,
+            )
+            .map_err(|_| Failure::Invalid)?;
+            if !scope.allows(&harness_query(&c.query)?.session) {
+                return Err(Failure::Denied);
+            }
+        }
         crate::fed::check_peer_source(&config, &waiter.collector.remote_ip)
             .map_err(|_| Failure::Denied)?;
         let leaf = config_for_identity(&peers, &c.leaf).ok_or(Failure::Denied)?;
@@ -415,7 +467,10 @@ impl RelayState {
 
 pub(crate) fn router(fs: Arc<FedState>) -> Router {
     Router::new()
-        .route("/fed/v2/observe/relay/{leaf}/{kind}", get(relay))
+        .route(
+            "/fed/v2/observe/relay/{leaf}/{kind}",
+            get(relay).post(relay),
+        )
         .route("/fed/v2/observe/relay/answer/{id}", post(answer))
         .with_state(shared(&fs))
 }
@@ -455,9 +510,13 @@ async fn relay_inner(
 ) -> Result<Response, Failure> {
     let deadline = state.now() + BUDGET;
     let kind = Kind::parse(&kind)?;
-    let query = request.uri().query().unwrap_or_default().to_owned();
-    kind.labels(&query)?;
-    no_body(&request)?;
+    let posted = request.method() == axum::http::Method::POST;
+    if posted != (kind == Kind::HarnessTranscript) || (posted && request.uri().query().is_some()) {
+        return Err(Failure::Invalid);
+    }
+    if !posted {
+        no_body(&request)?;
+    }
     let collector = request
         .extensions()
         .get::<Arc<AuthenticatedPeer>>()
@@ -484,6 +543,25 @@ async fn relay_inner(
         .ok_or(Failure::Denied)?
         .clone();
     let leaf_config = config_for_identity(&peers, &route.leaf).ok_or(Failure::Denied)?;
+    let query = if posted {
+        grant(&tls.config, false, true)?;
+        let body = tokio::time::timeout_at(
+            deadline,
+            axum::body::to_bytes(
+                request.into_body(),
+                crate::harness_transcript::REQUEST_BYTES,
+            ),
+        )
+        .await
+        .map_err(|_| Failure::Unreachable)?
+        .map_err(|_| Failure::Invalid)?;
+        let input = std::str::from_utf8(&body).map_err(|_| Failure::Invalid)?;
+        let mut query = harness_query(input)?;
+        state.bind_harness_scope(&peers, &mut query)?;
+        serde_json::to_string(&query).map_err(|_| Failure::Invalid)?
+    } else {
+        request.uri().query().unwrap_or_default().to_owned()
+    };
     let control = Control {
         id: ulid::Ulid::new().to_string(),
         hub: route.hub,
@@ -563,6 +641,7 @@ async fn relay_inner(
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "application/json")
+        .header("cache-control", "no-store")
         .body(axum::body::Body::new(HeldBody {
             bytes: Some(body.into()),
             _reservations: reservations,
@@ -708,11 +787,16 @@ async fn answer_inner(state: Arc<RelayState>, id: String, request: Request) -> R
     } else {
         Err(Failure::parse(status)?)
     };
+    let max_bytes = if kind == Kind::HarnessTranscript {
+        crate::transcript::WIRE_PAGE_BYTES
+    } else {
+        MAX_BYTES
+    };
     let invalid_length = request.headers().get("content-length").is_some_and(|v| {
         v.to_str()
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .is_none_or(|n| n > MAX_BYTES)
+            .is_none_or(|n| n > max_bytes)
     });
     let (deadline, _reservations) = {
         let mut queue = state.queue.lock().unwrap();
@@ -735,7 +819,7 @@ async fn answer_inner(state: Arc<RelayState>, id: String, request: Request) -> R
     } else {
         tokio::time::timeout_at(
             deadline,
-            read_answer_body(request.into_body(), &state, &peer),
+            read_answer_body(request.into_body(), &state, &peer, max_bytes),
         )
         .await
         .map_err(|_| Failure::Unreachable)
@@ -789,6 +873,7 @@ async fn read_answer_body(
     mut body: axum::body::Body,
     state: &RelayState,
     peer: &AuthenticatedPeer,
+    max_bytes: usize,
 ) -> Result<Vec<u8>, Failure> {
     use http_body_util::BodyExt;
     #[cfg(not(any(test, feature = "test-hooks")))]
@@ -798,7 +883,7 @@ async fn read_answer_body(
         .controls
         .answer_read_attempts
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut bytes = Vec::with_capacity(MAX_BYTES);
+    let mut bytes = Vec::with_capacity(max_bytes);
     while let Some(frame) = body.frame().await {
         state
             .fed
@@ -809,7 +894,7 @@ async fn read_answer_body(
             .map_err(|_| Failure::Invalid)?
             .into_data()
             .map_err(|_| Failure::Invalid)?;
-        if chunk.len() > MAX_BYTES - bytes.len() {
+        if chunk.len() > max_bytes - bytes.len() {
             return Err(Failure::Invalid);
         }
         bytes.extend_from_slice(&chunk);
@@ -898,6 +983,13 @@ fn validate_dto(body: &[u8], control: &Control, config: &PeerConfig) -> Result<(
             }) {
                 return Err(Failure::Denied);
             }
+        }
+        Kind::HarnessTranscript => {
+            if !config.observe_transcript || !scope.allows(&harness_query(&control.query)?.session)
+            {
+                return Err(Failure::Denied);
+            }
+            crate::transcript::decode_wire_page(body).map_err(|_| Failure::Invalid)?;
         }
         Kind::Reply => {
             if !config.observe_transcript {
@@ -1345,6 +1437,13 @@ pub(crate) async fn spawn_answer(
         }
     }
 }
+fn harness_query(raw: &str) -> Result<crate::harness_transcript::Query, Failure> {
+    let query: crate::harness_transcript::Query =
+        serde_json::from_str(raw).map_err(|_| Failure::Invalid)?;
+    query.validate().map_err(|_| Failure::Invalid)?;
+    Ok(query)
+}
+
 async fn leaf_read(
     fs: Arc<FedState>,
     admission: Arc<LeafAdmission>,
@@ -1359,6 +1458,36 @@ async fn leaf_read(
         labels,
     )
     .map_err(|_| Failure::Invalid)?;
+    if control.read == Kind::HarnessTranscript {
+        use crate::transcript::ReadError;
+        let query = harness_query(&control.query)?;
+        if !scope.allows(&query.session) {
+            return Err(Failure::Denied);
+        }
+        leaf_current(&fs, &admission, control)?;
+        let control = control.clone();
+        let deadline = std::time::Instant::now() + Duration::from_millis(control.remaining_ms);
+        return tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            crate::harness_transcript::read_page(
+                &fs,
+                &admission.config.name,
+                &control.hub,
+                &query,
+                || {
+                    std::time::Instant::now() < deadline
+                        && leaf_current(&fs, &admission, &control).is_ok()
+                },
+            )
+            .map_err(|error| match error {
+                ReadError::Changed | ReadError::InvalidCursor => Failure::StaleCursor,
+                ReadError::Busy => Failure::Busy,
+                ReadError::Unavailable => Failure::Unreachable,
+            })
+        })
+        .await
+        .map_err(|_| Failure::Unreachable)?;
+    }
     let uri: axum::http::Uri = format!("/observe?{}", control.query)
         .parse()
         .map_err(|_| Failure::Invalid)?;
@@ -1413,6 +1542,7 @@ async fn leaf_read(
                 )
                 .map_err(|_| Failure::Invalid)
             }
+            Kind::HarnessTranscript => Err(Failure::Invalid),
             Kind::Reply => {
                 if !leaf_admission.config.observe_transcript {
                     return Err(Failure::Denied);

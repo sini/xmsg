@@ -15,7 +15,7 @@ import { buildTree } from "./tree.ts";
 import { executorSelection, sessionPanel } from "./session-panel.ts";
 import type { TreeSelection } from "./session-panel.ts";
 import type { ChannelMessageRow, ChannelRow } from "./projection.ts";
-import type { EndpointEntry, ExecutorSessionRow, ExecutorView, NodeView } from "./protocol.ts";
+import type { EndpointEntry, ExecutorSessionRow, ExecutorView, HarnessPage, HarnessText, NodeView } from "./protocol.ts";
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -26,6 +26,82 @@ function el<K extends keyof HTMLElementTagNameMap>(
   if (className) node.className = className;
   if (text !== undefined) node.textContent = text;
   return node;
+}
+
+interface HarnessControls {
+  view: { page?: HarnessPage; pending?: number; error?: string; expanded: Set<number> } | null;
+  toggle: () => void;
+  next: (cursor?: string) => void;
+}
+
+function renderHarnessTranscript(controls: HarnessControls): HTMLElement {
+  const section = el("section");
+  section.dataset.harnessTranscript = "";
+  section.appendChild(el("h3", undefined, "Transcript"));
+  const toggle = el("button", "mc-btn", controls.view ? "Close transcript" : "Open transcript");
+  toggle.type = "button";
+  toggle.setAttribute("aria-expanded", String(controls.view !== null));
+  toggle.onclick = controls.toggle;
+  section.appendChild(toggle);
+  const view = controls.view;
+  if (!view) return section;
+  if (view.pending !== undefined) {
+    section.appendChild(el("p", "mc-muted", "Loading transcript…"));
+  } else if (view.error) {
+    const stale = view.error === "stale_cursor";
+    section.appendChild(el("p", "mc-muted", stale ? "Transcript changed. Open it again to start over." : "Transcript unavailable."));
+    if (stale) {
+      const reset = el("button", "mc-btn", "Start over");
+      reset.type = "button";
+      reset.onclick = () => controls.next();
+      section.appendChild(reset);
+    }
+  } else if (view.page) {
+    const page = view.page;
+    const body = el("div", "mc-transcript-box");
+    const appendText = (parent: HTMLElement, field: HarnessText) => {
+      parent.appendChild(el("pre", "mc-pane", field.text));
+      if (field.truncated) parent.appendChild(el("p", "mc-muted", "Text truncated."));
+    };
+    if (page.earlier_window_omitted) body.appendChild(el("p", "mc-muted", "Earlier transcript omitted."));
+    if (page.incomplete_tail) body.appendChild(el("p", "mc-muted", "Incomplete final record omitted."));
+    const omitted = page.ignored_records + page.oversized_records + page.malformed_records;
+    if (omitted) body.appendChild(el("p", "mc-muted", `${omitted} records omitted.`));
+    if (!page.events.length) body.appendChild(el("p", "mc-muted", "No transcript events in this page."));
+    page.events.forEach((event, index) => {
+      switch (event.kind) {
+        case "message": {
+          const message = el("div");
+          message.appendChild(el("strong", undefined, event.role === "user" ? "User" : "Assistant"));
+          appendText(message, event.content);
+          body.appendChild(message);
+          break;
+        }
+        case "tool_call": case "tool_result": {
+          const details = el("details");
+          details.open = view.expanded.has(index);
+          details.ontoggle = () => {
+            if (details.open) view.expanded.add(index);
+            else view.expanded.delete(index);
+          };
+          details.appendChild(el("summary", undefined, event.kind === "tool_call" ? event.name : "Tool result"));
+          appendText(details, event.kind === "tool_call" ? event.arguments : event.output);
+          body.appendChild(details);
+          break;
+        }
+        default:
+          body.appendChild(el("p", "mc-muted", event.kind.replaceAll("_", " ")));
+      }
+    });
+    section.appendChild(body);
+    if (page.next_cursor) {
+      const next = el("button", "mc-btn", "Next transcript page");
+      next.type = "button";
+      next.onclick = () => controls.next(page.next_cursor);
+      section.appendChild(next);
+    }
+  }
+  return section;
 }
 
 export interface RenderCallbacks {
@@ -51,6 +127,7 @@ export interface RenderCallbacks {
     unavailable?: boolean;
   } | null;
   onTogglePane?: () => void;
+  harness?: HarnessControls;
   onStopLive: () => void;
   onWatchLive: (nodeName: string, sessionId: string, generation: number) => void;
   onDecideExecutor?: (
@@ -1138,6 +1215,7 @@ export class RosterRenderer {
       }
       panel.appendChild(section);
     }
+    if (cb.harness) panel.appendChild(renderHarnessTranscript(cb.harness));
     const context = !this.viewer && descriptor?.context;
     if (context) {
       const details = el("dl");

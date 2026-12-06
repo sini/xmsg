@@ -142,6 +142,27 @@ individual replies over 16 KiB and capping responses at 192 KiB, auditing every
 request on both ends without logging text, and never storing reply text in the
 collector database.
 
+### Planned harness transcripts
+
+Open **Transcript** on a registered Codex, Claude Code or Antigravity session
+to fetch a bounded page from its node. The action requires the browser
+credential with the exact owner grant and the `transcript` and `observe_full`
+permissions. Scoped owner-preset, native, machine, delegated and viewer
+credentials cannot use it. The source must configure its transcript store and
+opt in with `observe_transcript: true`. A relayed source requires the same
+opt-in at both the hub and the leaf.
+
+Mission Control shows user and assistant text and collapses tool calls and
+results. The projection drops system instructions, environment fields and
+path metadata. Secrets embedded in message or tool text remain visible to the
+owner. Each page is authorized and audited on both sides. The browser clears
+the page on close, selection changes and disconnect. The collector keeps no
+transcript content in its store or replay history.
+
+A page holds at most 64 events and 32 KiB of encoded source data. Its one-use
+continuation expires within 60 seconds and cannot outlast the browser lease.
+Start over if the session, route or file changes.
+
 ## Planned Mission Control command protocol
 
 The command protocol is planned. The production collector keeps the command

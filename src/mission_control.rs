@@ -28,6 +28,7 @@ mod command_wire;
 mod cursor;
 mod device;
 pub(crate) mod executor_wire;
+mod harness_transcript;
 #[allow(
     dead_code,
     reason = "Mission Control read-only hub staged before transport integration"

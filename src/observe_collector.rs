@@ -1229,6 +1229,7 @@ pub async fn run(args: Args) -> Result<(), Error> {
             .map_err(|_| Error::Storage)?;
         hub.set_history_store(store.clone());
         hub.set_transcript_fetcher(client.clone());
+        hub.set_harness_transcript_client(client.clone());
         for view in store.view(None, 200)? {
             hub.accept_poll(view, None, true, store.epoch_now())
                 .map_err(|_| Error::Storage)?;

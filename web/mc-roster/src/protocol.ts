@@ -287,7 +287,7 @@ const ERROR_CODE = new Set([
   "unsupported",
   "version_mismatch",
   "capability_unavailable",
-  "not_found_or_denied",
+  "not_found_or_denied", "stale_cursor",
   "duplicate_sub",
   "too_many_subscriptions",
   "rate_limited",
@@ -301,7 +301,7 @@ const ERROR_CODE = new Set([
 ]);
 const EXECUTOR_VERBS = new Set(["dispatch", "stop", "decide"]);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
-const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "live_view", "pane_view", "transcript"]);
+const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "live_view", "pane_view", "transcript", "harness_transcript"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 
@@ -555,6 +555,81 @@ export interface TranscriptReply {
   truncated: boolean;
 }
 
+export type HarnessText = { text: string; truncated: boolean };
+export type HarnessEvent = (
+  | { kind: "turn_started" | "turn_completed" | "turn_aborted" }
+  | { kind: "message"; role: "user" | "assistant"; content: HarnessText }
+  | { kind: "tool_call"; name: string; arguments: HarnessText }
+  | { kind: "tool_result"; output: HarnessText }
+) & { timestamp?: string };
+export interface HarnessPage {
+  events: HarnessEvent[];
+  ignored_records: number;
+  oversized_records: number;
+  malformed_records: number;
+  earlier_window_omitted: boolean;
+  incomplete_tail: boolean;
+  next_cursor?: string;
+}
+
+function decodeHarnessText(raw: unknown): HarnessText {
+  const value = asObject(raw, "harness text", new Set(["text", "truncated"]));
+  const text = asString(value.text, "harness text.text");
+  if (utf8ByteLength(text) > 2048) throw new DecodeError("harness text exceeds limit");
+  return { text, truncated: asBool(value.truncated, "harness text.truncated") };
+}
+
+function decodeHarnessPage(raw: unknown): HarnessPage {
+  const value = asObject(raw, "harness page", new Set([
+    "events", "ignored_records", "oversized_records", "malformed_records",
+    "earlier_window_omitted", "incomplete_tail", "next_cursor",
+  ]));
+  const events = asArray(value.events, "harness page.events");
+  if (events.length > 64) throw new DecodeError("too many harness events");
+  const next_cursor = value.next_cursor === undefined ? undefined
+    : asString(value.next_cursor, "harness page.next_cursor");
+  if (next_cursor !== undefined && !/^[a-f0-9]{32}$/.test(next_cursor)) {
+    throw new DecodeError("invalid harness transcript cursor");
+  }
+  return {
+    events: events.map((entry): HarnessEvent => {
+      const o = entry as Record<string, unknown> | null;
+      const kind = asString(o?.kind, "harness event.kind");
+      const timestamp = o?.timestamp === undefined ? undefined
+        : asString(o.timestamp, "harness event.timestamp");
+      const fields = ["kind", "timestamp"];
+      switch (kind) {
+        case "turn_started": case "turn_completed": case "turn_aborted":
+          asObject(o, "harness turn", new Set(fields));
+          return { kind, timestamp };
+        case "message": {
+          const item = asObject(o, "harness message", new Set([...fields, "role", "content"]));
+          const role = asString(item.role, "harness message.role");
+          if (role !== "user" && role !== "assistant") throw new DecodeError("invalid harness message role");
+          return { kind, timestamp, role, content: decodeHarnessText(item.content) };
+        }
+        case "tool_call": {
+          const item = asObject(o, "harness tool call", new Set([...fields, "name", "arguments"]));
+          const name = asString(item.name, "harness tool call.name");
+          if (!/^[a-zA-Z0-9_.-]{1,128}$/.test(name)) throw new DecodeError("invalid harness tool name");
+          return { kind, timestamp, name, arguments: decodeHarnessText(item.arguments) };
+        }
+        case "tool_result": {
+          const item = asObject(o, "harness tool result", new Set([...fields, "output"]));
+          return { kind, timestamp, output: decodeHarnessText(item.output) };
+        }
+        default: throw new DecodeError("invalid harness event");
+      }
+    }),
+    ignored_records: asInt(value.ignored_records, "harness page.ignored_records", 0, 128),
+    oversized_records: asInt(value.oversized_records, "harness page.oversized_records", 0, 128),
+    malformed_records: asInt(value.malformed_records, "harness page.malformed_records", 0, 128),
+    earlier_window_omitted: asBool(value.earlier_window_omitted, "harness page.earlier_window_omitted"),
+    incomplete_tail: asBool(value.incomplete_tail, "harness page.incomplete_tail"),
+    next_cursor,
+  };
+}
+
 export type ServerMessage =
   | {
       v: 1;
@@ -596,6 +671,7 @@ export type ServerMessage =
   | PreparedCommand
   | CommandReceipt
   | { v: 1; type: "tick"; server_at: number }
+  | { v: 1; type: "harness_transcript"; re: number; node: string; session: string; page: HarnessPage }
   | { v: 1; type: "pane_view"; re: number; node: string; session_id: string; generation: number; text: string; truncated: boolean }
   | {
       v: 1;
@@ -1217,6 +1293,17 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         at: asInt(o.at, "receipt.at", 0),
         lookup: o.lookup === undefined ? undefined : asBool(o.lookup, "receipt.lookup"),
         executor: o.executor,
+      };
+    }
+    case "harness_transcript": {
+      if (utf8ByteLength(raw) > 33 * 1024) throw new DecodeError("harness transcript exceeds limit");
+      asObject(o, "harness transcript", new Set(["v", "type", "re", "node", "session", "page"]));
+      return {
+        v: 1, type: "harness_transcript",
+        re: asInt(o.re, "harness transcript.re", 1),
+        node: asString(o.node, "harness transcript.node"),
+        session: asString(o.session, "harness transcript.session"),
+        page: decodeHarnessPage(o.page),
       };
     }
     case "pane_view": {

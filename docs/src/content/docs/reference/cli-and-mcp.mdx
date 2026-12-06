@@ -361,6 +361,11 @@ so open sessions survive store-path upgrades (`xmsg doctor` notes path drift as 
 or `--agy-exe-strict` (`XMSG_AGY_EXE_STRICT`) to require exact canonical path matching
 (`xmsg doctor` then warns when a live candidate was refused on path drift).
 
+Planned: `--harness-transcript-config <path>` (`XMSG_HARNESS_TRANSCRIPT_CONFIG`)
+enables configured harness stores for on-demand Mission Control transcript
+pages. It also requires the exporting node's collector peer to opt in.
+See [harness transcript sources](/operations/fleet-observer/#planned-harness-transcript-sources).
+
 Planned: federation reload (`SIGHUP` or `--fed-reload-interval-secs`) accepts only
 certificates with the running node's derived name. Different-name credentials are
 refused with the content-free `identity_changed` class, retaining the previous

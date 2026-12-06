@@ -3,7 +3,7 @@ import { executorCommandEnabled, reviewMatches } from "./commands.ts";
 import type { CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import { CLIENT_DEFAULTS, RosterStore, transcriptKey } from "./projection.ts";
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "./protocol.ts";
-import type { ServerMessage } from "./protocol.ts";
+import type { HarnessPage, ServerMessage } from "./protocol.ts";
 import { RosterRenderer } from "./render.ts";
 import { executorTargets, hostGroup } from "./tree.ts";
 
@@ -46,6 +46,14 @@ class MissionControlClient {
   private readonly hiddenHosts = new Set<string>();
   private subscriptionLimit = 16;
   private treeSelection: TreeSelection | null = null;
+  private harnessView: {
+    node: string;
+    session: string;
+    pending?: number;
+    page?: HarnessPage;
+    error?: string;
+    expanded: Set<number>;
+  } | null = null;
   private offeredLive = false;
   private paneNode: string | undefined;
   private pane: {
@@ -76,6 +84,7 @@ class MissionControlClient {
     document.addEventListener("visibilitychange", () => this.renderNow());
     window.addEventListener("pagehide", () => {
       this.pane = null;
+      this.harnessView = null;
       this.renderNow();
     });
     this.renderNow();
@@ -88,6 +97,9 @@ class MissionControlClient {
   private renderNow(): void {
     const paneTarget = this.paneTarget();
     this.refreshPane(paneTarget);
+    const target = this.harnessTarget();
+    if (this.harnessView && (!target || this.harnessView.node !== target.node ||
+        this.harnessView.session !== target.session)) this.harnessView = null;
     this.renderer.render(this.store, Date.now(), {
       onSelectNode: (nodeName) => {
         this.pendingLaunch = null;
@@ -132,6 +144,19 @@ class MissionControlClient {
         this.view = view;
         this.syncExecutorSubs();
       },
+      harness: target ? {
+        view: this.harnessView,
+        toggle: () => {
+          if (this.harnessView) {
+            this.harnessView = null;
+            this.renderNow();
+          } else {
+            this.harnessView = { ...target, expanded: new Set() };
+            this.loadHarnessPage();
+          }
+        },
+        next: (cursor) => this.loadHarnessPage(cursor),
+      } : undefined,
       pane: this.pane,
       onTogglePane: paneTarget ? () => {
         this.pane = this.pane ? null : { key: paneTarget.key, nextAt: 0 };
@@ -152,6 +177,64 @@ class MissionControlClient {
       },
       onLoadTranscript: (node, messageId, after) => this.requestTranscript(node, messageId, after),
     });
+  }
+
+  private harnessTarget(): { node: string; session: string } | null {
+    const node = this.store.selectedNode;
+    const selection = this.treeSelection;
+    if (this.viewer || this.view !== "roster" || this.ws?.readyState !== WebSocket.OPEN ||
+        this.store.stoppedAuth || document.visibilityState !== "visible" || !node || !selection ||
+        this.store.nodes.get(node)?.status !== "healthy" ||
+        !this.store.capabilities.includes("harness_transcript")) return null;
+    const descriptor = sessionPanel(this.store, node, selection, false)?.endpoint?.descriptor;
+    if (!descriptor || descriptor.kind !== "instance" || descriptor.state !== "registered" ||
+        !["codex", "claude", "agy"].includes(descriptor.harness)) return null;
+    const session = descriptor.id.slice(0, -(node.length + 1));
+    if (!descriptor.id.endsWith(`@${node}`) ||
+        !/^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$/.test(session)) return null;
+    return { node, session };
+  }
+
+  private loadHarnessPage(cursor?: string): void {
+    const view = this.harnessView;
+    const target = this.harnessTarget();
+    if (!view || !target || view.pending !== undefined || view.node !== target.node ||
+        view.session !== target.session || (cursor !== undefined && cursor !== view.page?.next_cursor)) return;
+    view.pending = this.nextId++;
+    view.page = undefined;
+    view.error = undefined;
+    view.expanded.clear();
+    this.sendJson({ v: 1, type: "harness_transcript", id: view.pending, ...target, cursor });
+    this.renderNow();
+  }
+
+  private receiveHarness(msg: ServerMessage): boolean {
+    const view = this.harnessView;
+    if (msg.type === "harness_transcript") {
+      const target = this.harnessTarget();
+      if (view && target && view.pending === msg.re && view.node === msg.node &&
+          view.session === msg.session && target.node === msg.node && target.session === msg.session) {
+        view.pending = undefined;
+        view.page = msg.page;
+        this.renderNow();
+      }
+      return true;
+    }
+    if (msg.type !== "error") return false;
+    if (msg.fatal || ["revoked", "policy_changed", "lease_expired", "unauthenticated"].includes(msg.code)) {
+      if (view) {
+        this.harnessView = null;
+        this.renderNow();
+      }
+      return false;
+    }
+    if (view && view.pending !== undefined && view.pending === msg.re) {
+      view.pending = undefined;
+      view.error = msg.code;
+      this.renderNow();
+      return true;
+    }
+    return false;
   }
 
   private paneTarget() {
@@ -608,6 +691,7 @@ class MissionControlClient {
               "executor",
               "commands",
               "transcript",
+              "harness_transcript",
               ...(this.offeredLive ? ["live_view"] : []),
               "pane_view",
             ],
@@ -655,6 +739,7 @@ class MissionControlClient {
         const msg = decodeServerMessage(
           ev.data, this.store.maxServerMessageBytes, this.store.capabilities.includes("commands"),
         );
+        if (this.receiveHarness(msg)) return;
         if (msg.type === "hello") {
           this.paneNode = msg.pane_view_node;
           this.maxClientMessageBytes = msg.limits.max_client_message_bytes;
@@ -781,6 +866,7 @@ class MissionControlClient {
       this.ws = null;
       this.store.wsOpen = false;
       this.pane = null;
+      this.harnessView = null;
       this.paneNode = undefined;
       this.paneInFlight = null;
       for (const sub of this.executorSubs.values()) this.store.subs.delete(sub);

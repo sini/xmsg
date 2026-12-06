@@ -3,7 +3,7 @@ use crate::fed::{AuthenticatedPeer, FedState, PeerConfig, PeersMap};
 use crate::observe_export::{ExportQuery, ReplyQuery, Scope, SnapshotQuery};
 use axum::extract::{Query, Request, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use std::sync::Arc;
 use std::time::Duration;
@@ -137,7 +137,99 @@ pub fn router(fed: Arc<FedState>) -> Router {
         .route("/fed/v2/observe/events", get(events))
         .route("/fed/v2/observe/snapshot", get(snapshot))
         .route("/fed/v2/observe/reply", get(reply))
+        .route(
+            "/fed/v2/observe/harness-transcript",
+            post(harness_transcript),
+        )
         .with_state(state)
+}
+
+async fn harness_transcript(State(state): State<Arc<ExportState>>, request: Request) -> Response {
+    match tokio::time::timeout(REQUEST_BUDGET, harness_transcript_inner(state, request)).await {
+        Ok(result) => result.unwrap_or_else(IntoResponse::into_response),
+        Err(_) => unavailable().into_response(),
+    }
+}
+
+async fn harness_transcript_inner(
+    state: Arc<ExportState>,
+    request: Request,
+) -> Result<Response, AppError> {
+    use crate::harness_transcript;
+    use crate::transcript::ReadError;
+
+    let deadline = std::time::Instant::now() + REQUEST_BUDGET;
+    let requester = request
+        .extensions()
+        .get::<Arc<AuthenticatedPeer>>()
+        .cloned()
+        .ok_or_else(denied)?;
+    let admission = admit(&state, &request)?;
+    if !admission.config.observe_transcript {
+        return Err(denied());
+    }
+    if request.uri().query().is_some() {
+        return Err(bad_query());
+    }
+    let body = axum::body::to_bytes(request.into_body(), harness_transcript::REQUEST_BYTES)
+        .await
+        .map_err(|_| bad_query())?;
+    let query: harness_transcript::Query =
+        serde_json::from_slice(&body).map_err(|_| bad_query())?;
+    query.validate().map_err(|_| bad_query())?;
+    let scope = Scope::new(
+        &state.fed.node_name,
+        &admission.peer,
+        admission.config.targets.as_deref(),
+        false,
+    )
+    .map_err(|_| denied())?;
+    if !scope.allows(&query.session) {
+        return Err(denied());
+    }
+    let reader = state.clone();
+    let permit = state
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AppError::RateLimited("observation export busy".into()))?;
+    let current_admission = admission.peers.clone();
+    let body = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        harness_transcript::read_page(&reader.fed, &admission.peer, "direct", &query, || {
+            std::time::Instant::now() < deadline
+                && current(&reader, &admission).is_ok()
+                && reader
+                    .fed
+                    .authorize_peer_op(
+                        &admission.peers,
+                        &requester,
+                        crate::pairing::auth::Operation::Observe,
+                        &crate::pairing::auth::Resource::default(),
+                    )
+                    .is_ok()
+        })
+    })
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(|error| match error {
+        ReadError::InvalidCursor | ReadError::Changed => {
+            AppError::Conflict("harness transcript cursor must be reset".into())
+        }
+        ReadError::Busy => AppError::RateLimited("harness transcript busy".into()),
+        ReadError::Unavailable => unavailable(),
+    })?;
+    if !Arc::ptr_eq(&state.fed.current_peers(), &current_admission) {
+        return Err(denied());
+    }
+    Ok((
+        [
+            ("content-type", "application/json"),
+            ("cache-control", "no-store"),
+        ],
+        body,
+    )
+        .into_response())
 }
 
 async fn events(State(state): State<Arc<ExportState>>, request: Request) -> Response {

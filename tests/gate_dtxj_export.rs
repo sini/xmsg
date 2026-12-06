@@ -1,3 +1,6 @@
+#[path = "support/harness_transcript.rs"]
+mod harness_transcript_fixture;
+
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
@@ -1302,4 +1305,67 @@ async fn assert_cursor_and_log_requests() {
         .request("/fed/v2/observe/reply?v=2&message_id=invalid-log-id%20")
         .await;
     assert_eq!(status, 400);
+}
+
+#[tokio::test]
+async fn u6_node_authenticates_binds_pages_and_requires_durable_audit() {
+    use harness_transcript_fixture::{SESSION, TEXT};
+    let fixture = Fixture::new(&["observe"]).await;
+    harness_transcript_fixture::install(&fixture.state, fixture.directory.path());
+
+    async fn fetch(fixture: &Fixture, query: Value) -> (u16, Value) {
+        let (mut sender, task) = fixture.connect().await;
+        let response = sender
+            .send_request(
+                hyper::Request::post("/fed/v2/observe/harness-transcript")
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from(query.to_string())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        task.abort();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    let scope = "0".repeat(32);
+    let first = json!({"session":SESSION, "scope":scope, "page":1});
+    assert_eq!(fetch(&fixture, first.clone()).await.0, 403);
+    fixture.configure(|peer| peer["observe_transcript"] = json!(true));
+    let (status, page) = fetch(&fixture, first.clone()).await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["events"].as_array().unwrap().len(), 64);
+    assert_eq!(page["events"][0]["content"]["text"], TEXT);
+    assert!(!page.to_string().contains("u6-excluded-field-canary"));
+    let cursor = page["next_cursor"].as_str().unwrap();
+    let next = json!({"session":SESSION, "scope":scope, "page":2, "cursor":cursor});
+    let mut wrong = next.clone();
+    wrong["scope"] = json!("1".repeat(32));
+    assert_eq!(fetch(&fixture, wrong).await.0, 409);
+    let (status, page) = fetch(&fixture, next.clone()).await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["events"].as_array().unwrap().len(), 6);
+    assert_eq!(fetch(&fixture, next).await.0, 409);
+
+    let count: i64 = fixture.state.db.lock().unwrap().query_row(
+        "SELECT count(*) FROM harness_transcript_audit WHERE disposition='released' AND response_bytes > 0",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(count, 2);
+    fixture
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_u6_audit BEFORE INSERT ON harness_transcript_audit
+         WHEN NEW.disposition='released' BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+        )
+        .unwrap();
+    let (status, body) = fetch(&fixture, first).await;
+    assert_eq!(status, 503);
+    assert!(!body.to_string().contains(TEXT));
 }

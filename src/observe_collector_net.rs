@@ -1,6 +1,6 @@
 use crate::fed::{PeerConfig, PeersMap};
 use crate::observe_collector_auth::AuthConfig;
-use http_body_util::{BodyExt, Empty, Limited};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName};
 use serde::Deserialize;
@@ -81,6 +81,8 @@ pub enum Error {
     Unavailable,
     #[error("observation endpoint not found/unsupported or misconfigured")]
     EndpointNotFound,
+    #[error("harness transcript cursor must be reset")]
+    StaleCursor,
     #[error("observation exporter timed out")]
     Timeout,
     #[error("observation grant denied")]
@@ -438,12 +440,46 @@ impl Client {
             }
         }
         let path = format!("{}?{}", url.path(), url.query().unwrap_or_default());
-        let bytes = self.get_with_gate(index, path, false).await?;
+        let bytes = self.get_with_gate(index, path, false, None).await?;
         serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)
     }
 
+    pub(crate) async fn harness_transcript(
+        &self,
+        node: &str,
+        query: &crate::harness_transcript::Query,
+    ) -> Result<crate::transcript::Page, Error> {
+        let index = self
+            .sources
+            .iter()
+            .position(|source| source.node == node)
+            .ok_or(Error::Configuration)?;
+        let body = serde_json::to_vec(query).map_err(|_| Error::Configuration)?;
+        let bytes = self
+            .get_with_gate(
+                index,
+                "/fed/v2/observe/harness-transcript".into(),
+                false,
+                Some(body),
+            )
+            .await?;
+        crate::transcript::decode_wire_page(&bytes).map_err(|_| Error::Malformed)
+    }
+
+    pub(crate) fn harness_route(&self, node: &str) -> Option<String> {
+        let source = self
+            .sources
+            .iter()
+            .find(|source| source.node == node && source.supported)?;
+        let peer = source.peer.as_ref()?;
+        Some(match &source.relay {
+            Some(relay) => format!("relay:{}:{}:{}", relay.hub, relay.leaf, peer.address),
+            None => format!("direct:{}:{}", source.server_name, peer.address),
+        })
+    }
+
     async fn get(&self, index: usize, path: String) -> Result<Vec<u8>, Error> {
-        self.get_with_gate(index, path, true).await
+        self.get_with_gate(index, path, true, None).await
     }
 
     async fn get_with_gate(
@@ -451,6 +487,7 @@ impl Client {
         index: usize,
         path: String,
         enforce_poll_gate: bool,
+        body: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, Error> {
         let source = self.sources.get(index).ok_or(Error::Configuration)?;
         if !source.supported {
@@ -521,14 +558,26 @@ impl Client {
             let _driver = Driver(tokio::spawn(async move {
                 let _ = connection.await;
             }));
-            let request = hyper::Request::get(path)
-                .header("host", &source.server_name)
-                .body(Empty::<Bytes>::new())
-                .map_err(|_| Error::Configuration)?;
+            let response_limit = if body.is_some() {
+                crate::transcript::WIRE_PAGE_BYTES
+            } else {
+                256 * 1024
+            };
+            let request = if body.is_some() {
+                hyper::Request::post(path).header("content-type", "application/json")
+            } else {
+                hyper::Request::get(path)
+            }
+            .header("host", &source.server_name)
+            .body(Full::new(Bytes::from(body.unwrap_or_default())))
+            .map_err(|_| Error::Configuration)?;
             let response = sender
                 .send_request(request)
                 .await
                 .map_err(|_| Error::Unavailable)?;
+            if response.status() == hyper::StatusCode::CONFLICT {
+                return Err(Error::StaleCursor);
+            }
             if response.status() == hyper::StatusCode::FORBIDDEN {
                 return Err(Error::Denied);
             }
@@ -562,7 +611,7 @@ impl Client {
             {
                 return Err(Error::Malformed);
             }
-            Limited::new(response.into_body(), 256 * 1024)
+            Limited::new(response.into_body(), response_limit)
                 .collect()
                 .await
                 .map(|body| body.to_bytes().to_vec())

@@ -1,3 +1,6 @@
+#[path = "support/harness_transcript.rs"]
+mod harness_transcript_fixture;
+
 use xmsg::fed::PeersMap;
 
 #[test]
@@ -193,6 +196,14 @@ impl RelayFixture {
         Self::with_identities(hub, leaf, Identity::new()).await
     }
     async fn with_identities(hub: Identity, leaf: Identity, collector: Identity) -> Self {
+        Self::with_transcript(hub, leaf, collector, false).await
+    }
+    async fn with_transcript(
+        hub: Identity,
+        leaf: Identity,
+        collector: Identity,
+        transcript: bool,
+    ) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = tempfile::tempdir().unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -219,7 +230,13 @@ impl RelayFixture {
         )
         .unwrap();
         let state = state(&hub, hub_peers, &dir.path().join("hub.sqlite"));
-        let leaf_state = self::state(&leaf, leaf_peers, &dir.path().join("leaf.sqlite"));
+        let mut leaf_state = self::state(&leaf, leaf_peers, &dir.path().join("leaf.sqlite"));
+        if transcript {
+            let source = Arc::get_mut(&mut leaf_state).unwrap();
+            source.sessions_dirs = vec![dir.path().join("sessions")];
+            source.agy_config.proc_root = dir.path().join("proc");
+            harness_transcript_fixture::install(source, dir.path());
+        }
         let observer = xmsg::observe::Observer::start(
             &leaf_state.db,
             &dir.path().join("journal.sqlite"),
@@ -4319,4 +4336,78 @@ async fn gate431_hub_relay_honours_after_cursor() {
         !String::from_utf8_lossy(&b1).contains("PROBE_AFTER_SECRET"),
         "relay ignored the after cursor"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn u6_relay_requires_both_opt_ins_and_resets_the_cursor_after_hub_reload() {
+    use harness_transcript_fixture::{SESSION, TEXT};
+    let fixture =
+        RelayFixture::with_transcript(Identity::new(), Identity::new(), Identity::new(), true)
+            .await;
+    let path = fixture.uri("harness-transcript");
+    let request = |page: Value| {
+        fixture.request(
+            &fixture.collector,
+            "POST",
+            &path,
+            page.to_string().into_bytes(),
+            &[("content-type", "application/json")],
+        )
+    };
+    let scope = "0".repeat(32);
+    let first = json!({"session": SESSION, "scope": scope, "page": 1});
+    assert_eq!(request(first.clone()).await.0, 403);
+    reload(&fixture.state, |config| {
+        config["peers"][&fixture.collector.node]["observe_transcript"] = json!(true);
+    });
+    let worker = xmsg::observe_relay::test_hooks::start_worker(
+        fixture.leaf_state.clone(),
+        fixture.hub.node.clone(),
+    );
+    assert_eq!(request(first.clone()).await.0, 403);
+    worker.stop().await;
+    reload(&fixture.leaf_state, |config| {
+        config["peers"][&fixture.collector.node]["observe_transcript"] = json!(true);
+    });
+    let worker = xmsg::observe_relay::test_hooks::start_worker(
+        fixture.leaf_state.clone(),
+        fixture.hub.node.clone(),
+    );
+    let (status, bytes) = request(first).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    let page: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(page["events"][0]["content"]["text"], TEXT);
+    let next =
+        json!({"session": SESSION, "scope": scope, "page": 2, "cursor": page["next_cursor"]});
+    worker.stop().await;
+    reload(&fixture.state, |config| {
+        config["peers"][&fixture.collector.node]["observe_transcript"] = json!(false);
+    });
+    assert_eq!(request(next.clone()).await.0, 403);
+    reload(&fixture.state, |config| {
+        config["peers"][&fixture.collector.node]["observe_transcript"] = json!(true);
+    });
+    let _worker = xmsg::observe_relay::test_hooks::start_worker(
+        fixture.leaf_state.clone(),
+        fixture.hub.node.clone(),
+    );
+    let (status, bytes) = request(next).await;
+    assert_eq!(status, 409, "{}", String::from_utf8_lossy(&bytes));
+    assert!(!String::from_utf8_lossy(&bytes).contains(TEXT));
+
+    let controls = xmsg::observe_relay::test_hooks::controls(&fixture.state);
+    controls.before_forward.arm(1);
+    let first = json!({"session": SESSION, "scope": scope, "page": 1});
+    let revoke = async {
+        tokio::time::timeout(Duration::from_secs(4), controls.before_forward.wait_for(1))
+            .await
+            .expect("node produced a page before hub opt-in was withdrawn");
+        reload(&fixture.state, |config| {
+            config["peers"][&fixture.collector.node]["observe_transcript"] = json!(false);
+        });
+        controls.before_forward.release();
+    };
+    let ((status, bytes), ()) = tokio::join!(request(first), revoke);
+    assert_eq!(status, 403);
+    assert!(!String::from_utf8_lossy(&bytes).contains(TEXT));
 }

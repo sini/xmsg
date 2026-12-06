@@ -228,6 +228,7 @@ async fn session(
         "live_view",
         "pane_view",
         "transcript",
+        "harness_transcript",
     ]
     .into_iter()
     .filter(|name| *name != "executor" || observe_executor)
@@ -235,6 +236,9 @@ async fn session(
     .filter(|name| *name != "live_view" || live_view.is_some())
     .filter(|name| *name != "pane_view" || pane_config.is_some())
     .filter(|name| *name != "transcript" || transcript)
+    .filter(|name| {
+        *name != "harness_transcript" || super::harness_transcript::entitled(&record, "")
+    })
     .filter(|name| offered.iter().any(|item| item == name))
     .collect();
     if !required
@@ -245,6 +249,7 @@ async fn session(
         let _ = close(&mut socket, 4409, "capability_unavailable").await;
         return;
     }
+    let harness_transcript = capabilities.contains(&"harness_transcript");
     let observe_activity = capabilities.contains(&"activity");
     let observe_executor = capabilities.contains(&"executor");
     let commands = capabilities.contains(&"commands");
@@ -304,6 +309,13 @@ async fn session(
         tokio::time::interval_at(tokio::time::Instant::now() + live_period, live_period);
     live_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pane_reads = tokio::task::JoinSet::new();
+    type HarnessRead = (
+        u32,
+        String,
+        String,
+        Result<super::harness_transcript::Capture, Code>,
+    );
+    let mut harness_reads = tokio::task::JoinSet::<HarnessRead>::new();
     'session: loop {
         tokio::select! {
             biased;
@@ -326,6 +338,25 @@ async fn session(
                         Err(WriteFailure::ScopeBeforeHandoff) => Code::NotFoundOrDenied,
                         Err(WriteFailure::Ended) => break,
                     },
+                    Err(code) => code,
+                };
+                if send_error(&mut socket, Some(id), refused, false).await.is_err() { break; }
+            }
+            Some(Ok((id, node, session, result))) = harness_reads.join_next(), if !harness_reads.is_empty() => {
+                let refused = match result {
+                    Ok(capture) => {
+                        let payload = json!({
+                            "v": 1, "type": "harness_transcript", "re": id,
+                            "node": node, "session": session, "page": capture.page,
+                        }).to_string();
+                        match send_audited_frame(&mut socket, &writer, &node, payload, |state, bytes| {
+                            capture.complete(&hub, state, &record, bytes)
+                        }).await {
+                            Ok(()) => continue,
+                            Err(WriteFailure::ScopeBeforeHandoff) => Code::NotFoundOrDenied,
+                            Err(WriteFailure::Ended) => break,
+                        }
+                    }
                     Err(code) => code,
                 };
                 if send_error(&mut socket, Some(id), refused, false).await.is_err() { break; }
@@ -414,6 +445,29 @@ async fn session(
                                         }
                                     }
                                 }
+                            }
+                            Ok(ClientMessage::HarnessTranscript { id, node, session, cursor, .. }) => {
+                                let refused = if !harness_transcript {
+                                    Some(Code::Forbidden)
+                                } else if !harness_reads.is_empty() {
+                                    Some(Code::RateLimited)
+                                } else {
+                                    None
+                                };
+                                if let Some(code) = refused {
+                                    if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }
+                                    continue;
+                                }
+                                let issuer = issuer.clone();
+                                let hub = hub.clone();
+                                let record = record.clone();
+                                let lease_at = writer.lease_at;
+                                harness_reads.spawn(async move {
+                                    let result = super::harness_transcript::capture(
+                                        &issuer, &hub, &record, lease_at, node.clone(), session.clone(), cursor,
+                                    ).await;
+                                    (id, node, session, result)
+                                });
                             }
                             Ok(ClientMessage::Transcript {
                                 id,
@@ -843,19 +897,35 @@ async fn send_pane(
         "session_id":session_id, "generation":generation, "text":snapshot.text,
         "truncated":snapshot.truncated})
     .to_string();
-    let limit = super::pane_view::MAX_FRAME
-        .min(writer.limits.max_server_frame_bytes)
+    if payload.len() > super::pane_view::MAX_FRAME {
+        return Err(WriteFailure::ScopeBeforeHandoff);
+    }
+    send_audited_frame(socket, writer, node, payload, |state, _| {
+        super::pane_view::complete(issuer, state, record, target, bytes)
+    })
+    .await
+}
+
+async fn send_audited_frame(
+    socket: &mut Socket,
+    writer: &SessionWriter,
+    node: &str,
+    payload: String,
+    complete: impl FnOnce(&super::authority::State, usize) -> bool,
+) -> Result<(), WriteFailure> {
+    let bytes = payload.len();
+    let limit = writer
+        .limits
+        .max_server_frame_bytes
         .min(writer.limits.max_server_message_bytes);
-    if payload.len() > limit {
+    if bytes > limit {
         return Err(WriteFailure::ScopeBeforeHandoff);
     }
     tokio::time::timeout(
         Duration::from_millis(writer.limits.slow_consumer_close_ms),
         async {
             poll_fn(|cx| {
-                match writer.handoff([node.as_str()], None, || {
-                    Pin::new(&mut *socket).poll_ready(cx)
-                }) {
+                match writer.handoff([node], None, || Pin::new(&mut *socket).poll_ready(cx)) {
                     Ok(poll) => poll.map_err(|_| WriteFailure::Ended),
                     Err(_) => Poll::Ready(Err(WriteFailure::ScopeBeforeHandoff)),
                 }
@@ -865,16 +935,14 @@ async fn send_pane(
             writer
                 .live
                 .authorize_payload_by_state(
-                    [node.as_str()],
-                    |state| super::pane_view::complete(issuer, state, record, target, bytes),
+                    [node],
+                    |state| complete(state, bytes),
                     || Pin::new(&mut *socket).start_send(Message::Frame(frame)),
                 )
                 .map_err(|_| WriteFailure::ScopeBeforeHandoff)?
                 .map_err(|_| WriteFailure::Ended)?;
             poll_fn(|cx| {
-                match writer.handoff([node.as_str()], None, || {
-                    Pin::new(&mut *socket).poll_flush(cx)
-                }) {
+                match writer.handoff([node], None, || Pin::new(&mut *socket).poll_flush(cx)) {
                     Ok(poll) => poll.map_err(|_| WriteFailure::Ended),
                     Err(_) => Poll::Ready(Err(WriteFailure::Ended)),
                 }

@@ -17,6 +17,7 @@ pub(super) enum Code {
     VersionMismatch,
     CapabilityUnavailable,
     NotFoundOrDenied,
+    StaleCursor,
     DuplicateSub,
     TooManySubscriptions,
     RateLimited,
@@ -66,6 +67,13 @@ pub(super) enum Request {
         scope: Scope,
         before: Option<String>,
         limit: Option<u32>,
+    },
+    HarnessTranscript {
+        v: u8,
+        id: u32,
+        node: String,
+        session: String,
+        cursor: Option<String>,
     },
     Transcript {
         v: u8,
@@ -120,13 +128,17 @@ pub(super) fn decode_for_role(
         .and_then(Value::as_str)
         .ok_or_else(|| bad(reply))?
     {
-        "prepare" | "commit" | "lookup" | "history" | "pane_view" | "transcript" if viewer => {
+        "prepare" | "commit" | "lookup" | "history" | "pane_view" | "transcript"
+        | "harness_transcript"
+            if viewer =>
+        {
             return Err(RequestError {
                 code: Code::Forbidden,
                 reply,
             })
         }
-        "hello" | "subscribe" | "unsubscribe" | "history" | "pane_view" | "transcript" => {}
+        "hello" | "subscribe" | "unsubscribe" | "history" | "pane_view" | "transcript"
+        | "harness_transcript" => {}
         "prepare" | "commit" | "lookup" => {
             return Err(RequestError {
                 code: Code::Unsupported,
@@ -201,6 +213,19 @@ pub(super) fn decode_for_role(
                 .as_ref()
                 .is_some_and(|b| b.is_empty() || b.len() > 512 || !b.is_ascii())
             || limit.is_some_and(|l| l == 0 || l > 500) =>
+        {
+            return Err(bad(reply));
+        }
+        Request::HarnessTranscript {
+            node,
+            session,
+            cursor,
+            ..
+        } if !super::authority::valid_node(node)
+            || !crate::claim::is_uuid_shaped(session)
+            || cursor
+                .as_deref()
+                .is_some_and(|cursor| !crate::transcript::valid_cursor(cursor)) =>
         {
             return Err(bad(reply));
         }

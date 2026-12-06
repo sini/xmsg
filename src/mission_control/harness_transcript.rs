@@ -1,0 +1,455 @@
+use super::authority::{Class, Grants, Permission, Record};
+use super::request::Code;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const CURSOR_TTL: Duration = Duration::from_secs(60);
+const MAX_CURSORS: usize = 64;
+
+pub(super) fn entitled(record: &Record, node: &str) -> bool {
+    !record.revoked
+        && record.class == Class::Browser
+        && record.grants == Grants::Owner
+        && record.grants.has_permission(Permission::Transcript)
+        && record.grants.has_permission(Permission::ObserveFull)
+        && record.grants.allows_transcript_node(node)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Binding {
+    record: String,
+    generation: i64,
+    node: String,
+    session: String,
+    route: String,
+}
+
+impl Binding {
+    fn new(record: &Record, node: &str, session: &str, route: &str) -> Self {
+        Self {
+            record: record.record_id.clone(),
+            generation: record.policy_generation,
+            node: node.to_owned(),
+            session: session.to_owned(),
+            route: route.to_owned(),
+        }
+    }
+}
+
+pub(super) struct Continuation {
+    pub scope: String,
+    pub cursor: Option<String>,
+    pub page: u32,
+    expires: Instant,
+}
+
+struct Saved {
+    binding: Binding,
+    continuation: Continuation,
+}
+
+#[derive(Default)]
+struct State {
+    cursors: HashMap<String, Saved>,
+    records: HashSet<String>,
+    nodes: HashSet<String>,
+}
+
+#[derive(Default)]
+pub(super) struct Pages {
+    state: Arc<Mutex<State>>,
+}
+
+pub(super) struct InFlight {
+    state: Arc<Mutex<State>>,
+    binding: Binding,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.records.remove(&self.binding.record);
+            state.nodes.remove(&self.binding.node);
+        }
+    }
+}
+
+impl Pages {
+    pub(super) fn start(
+        &self,
+        record: &Record,
+        node: &str,
+        session: &str,
+        route: &str,
+        cursor: Option<&str>,
+        lease: Duration,
+    ) -> Result<(Continuation, InFlight), Code> {
+        if !entitled(record, node) {
+            return Err(Code::Forbidden);
+        }
+        let binding = Binding::new(record, node, session, route);
+        let now = Instant::now();
+        let mut state = self.state.lock().map_err(|_| Code::Internal)?;
+        state
+            .cursors
+            .retain(|_, saved| saved.continuation.expires > now);
+        if state.records.contains(&binding.record) || state.nodes.contains(node) {
+            return Err(Code::RateLimited);
+        }
+        if lease.is_zero() {
+            return Err(Code::LeaseExpired);
+        }
+        let continuation = match cursor {
+            Some(cursor) => {
+                let saved = state.cursors.get(cursor).ok_or(Code::StaleCursor)?;
+                if saved.binding != binding {
+                    return Err(Code::StaleCursor);
+                }
+                state
+                    .cursors
+                    .remove(cursor)
+                    .ok_or(Code::StaleCursor)?
+                    .continuation
+            }
+            None => Continuation {
+                scope: token()?,
+                cursor: None,
+                page: 1,
+                expires: now + CURSOR_TTL.min(lease),
+            },
+        };
+        state.records.insert(binding.record.clone());
+        state.nodes.insert(binding.node.clone());
+        Ok((
+            continuation,
+            InFlight {
+                state: self.state.clone(),
+                binding,
+            },
+        ))
+    }
+}
+
+impl InFlight {
+    pub(super) fn next(
+        &self,
+        mut page: Continuation,
+        cursor: String,
+        lease: Duration,
+    ) -> Result<String, Code> {
+        let mut state = self.state.lock().map_err(|_| Code::Internal)?;
+        let now = Instant::now();
+        state
+            .cursors
+            .retain(|_, saved| saved.continuation.expires > now);
+        if state.cursors.len() >= MAX_CURSORS {
+            return Err(Code::RateLimited);
+        }
+        page.expires = page.expires.min(now + lease.min(CURSOR_TTL));
+        if page.expires <= now {
+            return Err(Code::StaleCursor);
+        }
+        page.cursor = Some(cursor);
+        page.page = page.page.checked_add(1).ok_or(Code::StaleCursor)?;
+        let handle = token()?;
+        if state.cursors.contains_key(&handle) {
+            return Err(Code::Internal);
+        }
+        state.cursors.insert(
+            handle.clone(),
+            Saved {
+                binding: self.binding.clone(),
+                continuation: page,
+            },
+        );
+        Ok(handle)
+    }
+}
+
+fn token() -> Result<String, Code> {
+    let mut random = [0; 16];
+    getrandom::fill(&mut random).map_err(|_| Code::Unavailable)?;
+    Ok(hex::encode(random))
+}
+
+pub(super) struct Capture {
+    pub page: crate::transcript::Page,
+    node: String,
+    session: String,
+    route: String,
+    index: u32,
+    _in_flight: InFlight,
+}
+
+fn audit(
+    state: &super::authority::State,
+    record: &Record,
+    node: &str,
+    session: &str,
+    action: &str,
+    outcome: &str,
+) -> Result<(), Code> {
+    state
+        .conn
+        .execute(
+            "INSERT INTO audit (at,action,principal,record_id,node,endpoint,verb,outcome)
+         VALUES (?1,?2,?3,?4,?5,?6,'harness_transcript',?7)",
+            rusqlite::params![
+                crate::storage::now_epoch_secs(),
+                action,
+                record.principal,
+                record.record_id,
+                node,
+                session,
+                outcome
+            ],
+        )
+        .map_err(|_| Code::Unavailable)?;
+    Ok(())
+}
+
+fn remaining(lease_at: i64, record: &Record) -> Duration {
+    let now = crate::storage::now_epoch_secs().saturating_mul(1000);
+    let current = record
+        .absolute_expires_at
+        .min(record.idle_expires_at)
+        .saturating_mul(1000);
+    Duration::from_millis(lease_at.min(current).saturating_sub(now).max(0) as u64)
+}
+
+pub(super) async fn capture(
+    issuer: &super::Issuer,
+    hub: &super::upstream::ReadHub,
+    record: &Record,
+    lease_at: i64,
+    node: String,
+    session: String,
+    cursor: Option<String>,
+) -> Result<Capture, Code> {
+    use crate::observe_collector_net::Error;
+    if !entitled(record, &node) {
+        return Err(Code::Forbidden);
+    }
+    let (client, route) = hub
+        .harness_transcript_client(&node, &session)
+        .ok_or(Code::NotFoundOrDenied)?;
+    let (continuation, in_flight) = {
+        let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
+        let current = state
+            .command_record(&record.record_id)
+            .map_err(|_| Code::NotFoundOrDenied)?;
+        if state.node_masked(&node)
+            || !entitled(&current, &node)
+            || current.policy_generation != record.policy_generation
+        {
+            return Err(Code::NotFoundOrDenied);
+        }
+        hub.budgets
+            .take(
+                &current,
+                super::budgets::Mode::Transcript,
+                &issuer.config.session_limits,
+            )
+            .map_err(|_| Code::RateLimited)?;
+        let page = hub.harness_pages.start(
+            &current,
+            &node,
+            &session,
+            &route,
+            cursor.as_deref(),
+            remaining(lease_at, &current),
+        )?;
+        audit(
+            &state,
+            &current,
+            &node,
+            &session,
+            "harness_transcript_intent",
+            &format!("started:{}", page.0.page),
+        )?;
+        page
+    };
+    let query = crate::harness_transcript::Query {
+        session: session.clone(),
+        scope: continuation.scope.clone(),
+        cursor: continuation.cursor.clone(),
+        page: continuation.page,
+    };
+    let result = client.harness_transcript(&node, &query).await;
+    let mut page = match result {
+        Ok(page) => page,
+        Err(error) => {
+            let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
+            audit(
+                &state,
+                record,
+                &node,
+                &session,
+                "harness_transcript_complete",
+                &format!("refused:{}", query.page),
+            )?;
+            return Err(match error {
+                Error::Denied | Error::Configuration => Code::NotFoundOrDenied,
+                Error::StaleCursor => Code::StaleCursor,
+                Error::Pending | Error::RateLimited(_) => Code::RateLimited,
+                _ => Code::Unavailable,
+            });
+        }
+    };
+    page.next_cursor = page
+        .next_cursor
+        .take()
+        .map(|cursor| in_flight.next(continuation, cursor, remaining(lease_at, record)))
+        .transpose()?;
+    Ok(Capture {
+        page,
+        node,
+        session,
+        route,
+        index: query.page,
+        _in_flight: in_flight,
+    })
+}
+
+impl Capture {
+    pub(super) fn complete(
+        &self,
+        hub: &super::upstream::ReadHub,
+        state: &super::authority::State,
+        record: &Record,
+        bytes: usize,
+    ) -> bool {
+        state
+            .command_record(&record.record_id)
+            .is_ok_and(|current| {
+                entitled(&current, &self.node)
+                    && !state.node_masked(&self.node)
+                    && current.policy_generation == record.policy_generation
+                    && hub
+                        .harness_transcript_client(&self.node, &self.session)
+                        .is_some_and(|(_, route)| route == self.route)
+                    && audit(
+                        state,
+                        &current,
+                        &self.node,
+                        &self.session,
+                        "harness_transcript_complete",
+                        &format!("ok:{}:{bytes}", self.index),
+                    )
+                    .is_ok()
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn u6_cursor_is_one_use_lease_capped_and_bound_to_the_full_selection() {
+        let mut record = Record {
+            record_id: "owner-record".into(),
+            class: Class::Browser,
+            session_id: "login".into(),
+            principal: "owner".into(),
+            on_behalf_of: None,
+            parent_record: None,
+            grants: Grants::Owner,
+            policy_generation: 7,
+            created_at: 1,
+            last_used_at: 1,
+            idle_expires_at: 100,
+            absolute_expires_at: 100,
+            revoked: false,
+        };
+        let pages = Pages::default();
+        let lease = Duration::from_secs(3);
+        let start = Instant::now();
+        let (page, flight) = pages
+            .start(&record, "a", "session", "direct", None, lease)
+            .unwrap();
+        assert!(page.expires <= start + lease + Duration::from_millis(50));
+        let scope = page.scope.clone();
+        assert!(matches!(
+            pages.start(&record, "b", "session", "direct", None, lease),
+            Err(Code::RateLimited)
+        ));
+        let mut second = record.clone();
+        second.record_id = "other-owner".into();
+        assert!(matches!(
+            pages.start(&second, "a", "session", "direct", None, lease),
+            Err(Code::RateLimited)
+        ));
+        let handle = flight.next(page, "source-cursor".into(), lease).unwrap();
+        drop(flight);
+        for (owner, node, session, route) in [
+            (&second, "a", "session", "direct"),
+            (&record, "b", "session", "direct"),
+            (&record, "a", "different", "direct"),
+            (&record, "a", "session", "relay"),
+        ] {
+            assert!(matches!(
+                pages.start(owner, node, session, route, Some(&handle), lease),
+                Err(Code::StaleCursor)
+            ));
+        }
+        record.policy_generation += 1;
+        assert!(matches!(
+            pages.start(&record, "a", "session", "direct", Some(&handle), lease),
+            Err(Code::StaleCursor)
+        ));
+        record.policy_generation -= 1;
+        let (page, flight) = pages
+            .start(&record, "a", "session", "direct", Some(&handle), lease)
+            .unwrap();
+        assert_eq!(page.cursor.as_deref(), Some("source-cursor"));
+        assert_eq!(page.scope, scope);
+        assert_eq!(page.page, 2);
+        drop(flight);
+        assert!(matches!(
+            pages.start(&record, "a", "session", "direct", Some(&handle), lease),
+            Err(Code::StaleCursor)
+        ));
+
+        let (page, flight) = pages
+            .start(&record, "a", "session", "direct", None, lease)
+            .unwrap();
+        let handle = flight.next(page, "source-cursor".into(), lease).unwrap();
+        drop(flight);
+        pages
+            .state
+            .lock()
+            .unwrap()
+            .cursors
+            .get_mut(&handle)
+            .unwrap()
+            .continuation
+            .expires = Instant::now();
+        assert!(matches!(
+            pages.start(&record, "a", "session", "direct", Some(&handle), lease),
+            Err(Code::StaleCursor)
+        ));
+    }
+
+    #[test]
+    fn u6_request_rejects_viewer_and_nonopaque_selection() {
+        let mut msg = serde_json::json!({
+            "v": 1, "type": "harness_transcript", "id": 1,
+            "node": "fixture.node", "session": "33333333-3333-4333-8333-333333333333",
+            "cursor": "a".repeat(32)
+        });
+        let decode = |msg: &serde_json::Value, viewer| {
+            super::super::request::decode_for_role(
+                &serde_json::to_vec(msg).unwrap(),
+                16,
+                1024,
+                viewer,
+            )
+        };
+        assert!(decode(&msg, false).is_ok());
+        assert_eq!(decode(&msg, true).unwrap_err().code, Code::Forbidden);
+        msg["session"] = serde_json::json!("/tmp/transcript-fixture");
+        assert_eq!(decode(&msg, false).unwrap_err().code, Code::BadMessage);
+    }
+}

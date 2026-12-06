@@ -89,7 +89,8 @@ pub struct Event {
     pub kind: EventKind,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Page {
     pub events: Vec<Event>,
     pub ignored_records: usize,
@@ -397,4 +398,88 @@ pub(crate) fn valid_tool_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+}
+
+pub(crate) const WIRE_PAGE_BYTES: usize = 32 * 1024;
+
+pub(crate) fn valid_cursor(cursor: &str) -> bool {
+    cursor.len() == 32
+        && cursor
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+pub(crate) fn decode_wire_page(bytes: &[u8]) -> Result<Page, ReadError> {
+    if bytes.len() > WIRE_PAGE_BYTES {
+        return Err(ReadError::Unavailable);
+    }
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| ReadError::Unavailable)?;
+    let page: Page = serde_json::from_value(value.clone()).map_err(|_| ReadError::Unavailable)?;
+    if serde_json::to_value(&page).map_err(|_| ReadError::Unavailable)? != value
+        || page.events.len() > PAGE_EVENTS
+        || page
+            .next_cursor
+            .as_deref()
+            .is_some_and(|cursor| !valid_cursor(cursor))
+        || [
+            page.ignored_records,
+            page.oversized_records,
+            page.malformed_records,
+        ]
+        .into_iter()
+        .any(|count| count > PAGE_RECORDS)
+        || !page.events.iter().all(valid_wire_event)
+    {
+        return Err(ReadError::Unavailable);
+    }
+    Ok(page)
+}
+
+fn valid_wire_event(event: &Event) -> bool {
+    if event.timestamp.as_deref().is_some_and(|stamp| {
+        stamp.len() > 40
+            || time::OffsetDateTime::parse(stamp, &time::format_description::well_known::Rfc3339)
+                .is_err()
+    }) {
+        return false;
+    }
+    match &event.kind {
+        EventKind::TurnStarted | EventKind::TurnCompleted | EventKind::TurnAborted => true,
+        EventKind::Message { content, .. } => content.text.len() <= TEXT_BYTES,
+        EventKind::ToolCall { name, arguments } => {
+            valid_tool_name(name) && arguments.text.len() <= TEXT_BYTES
+        }
+        EventKind::ToolResult { output } => output.text.len() <= TEXT_BYTES,
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn u6_wire_accepts_only_bounded_projected_pages() {
+        let mut page = json!({
+            "events": [{"kind":"message","role":"user","content":{"text":"fixture","truncated":false}}],
+            "ignored_records": 0,
+            "oversized_records": 0,
+            "malformed_records": 0,
+            "earlier_window_omitted": false,
+            "incomplete_tail": false
+        });
+        let decode = |page: &Value| decode_wire_page(&serde_json::to_vec(page).unwrap());
+        assert!(decode(&page).is_ok());
+        page["events"][0]["env"] = json!("fixture-unlisted-canary");
+        assert!(decode(&page).is_err());
+        page["events"][0].as_object_mut().unwrap().remove("env");
+        page["events"][0]["content"]["text"] = json!("x".repeat(TEXT_BYTES + 1));
+        assert!(decode(&page).is_err());
+        page["events"][0]["content"]["text"] = json!("fixture");
+        page["next_cursor"] = json!("/fixture/must-not-be-a-cursor");
+        assert!(decode(&page).is_err());
+        page.as_object_mut().unwrap().remove("next_cursor");
+        page["events"] = json!(vec![page["events"][0].clone(); PAGE_EVENTS + 1]);
+        assert!(decode(&page).is_err());
+    }
 }
