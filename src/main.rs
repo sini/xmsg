@@ -2256,6 +2256,13 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
     if args.public_selection_config.is_some() && args.peers_file.is_none() {
         return Err("--public-selection-config requires --peers-file".into());
     }
+    if args.public_selection_config.is_none() {
+        // No selection config means nothing is public: close intervals left open by an
+        // earlier run, so restoring the config later resurrects none of their records.
+        let db = db.lock().map_err(|_| "database lock poisoned")?;
+        xmsg::public_selection::disable(&db, xmsg::storage::now_epoch_secs())
+            .map_err(|e| format!("failed to close public activation intervals: {e}"))?;
+    }
     let fed_state = if let Some(peers_file) = args.peers_file {
         let mut peers = xmsg::fed::PeersMap::load_from_file_for(&peers_file, own.as_ref())
             .map_err(|e| format!("failed to load peers file: {e}"))?;

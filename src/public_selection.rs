@@ -237,7 +237,9 @@ CREATE TABLE IF NOT EXISTS public_overrides (
 );
 CREATE TABLE IF NOT EXISTS public_policy (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-    epoch INTEGER NOT NULL, config_digest TEXT NOT NULL
+    epoch INTEGER NOT NULL, config_digest TEXT NOT NULL,
+    -- The selection config reconcile last applied (JSON); NULL when serve runs without one.
+    config TEXT
 );
 CREATE TABLE IF NOT EXISTS public_intervals (
     session_id TEXT NOT NULL, generation TEXT NOT NULL, interval_id INTEGER NOT NULL,
@@ -666,11 +668,46 @@ pub fn write_override(
     )?;
     let seq = tx.last_insert_rowid();
     bump_epoch(&tx)?;
-    if action == Action::Private {
+    // Any write that leaves the generation private (a force-private, or a `clear` that falls
+    // back to a private rule verdict) closes its interval now, not at the next reconcile.
+    let public = match stored_config(&tx)? {
+        Some(config) => verdict(&tx, &config, key)?.is_public(),
+        None => false,
+    };
+    if !public {
         close_interval(&tx, key, now)?;
     }
     tx.commit()?;
     Ok(seq)
+}
+
+/// The selection config reconcile last applied, if serve is running with one.
+fn stored_config(conn: &Connection) -> rusqlite::Result<Option<Config>> {
+    let stored: Option<Option<String>> = conn
+        .query_row(
+            "SELECT config FROM public_policy WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    // An unreadable stored config reads as none: nothing is public.
+    Ok(stored
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok()))
+}
+
+/// Serve runs without a selection config: nothing is public, so every open interval closes
+/// and the stored config is dropped. Re-enabling later opens new intervals only.
+pub fn disable(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
+    let closed = conn.execute(
+        "UPDATE public_intervals SET closed_at=?1 WHERE closed_at IS NULL",
+        [now],
+    )?;
+    conn.execute(
+        "UPDATE public_policy SET config=NULL,config_digest='' WHERE singleton=1",
+        [],
+    )?;
+    Ok(closed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -703,8 +740,8 @@ pub fn reconcile(
     if stored.as_deref() != Some(digest.as_str()) {
         bump_epoch(&tx)?;
         tx.execute(
-            "UPDATE public_policy SET config_digest=?1 WHERE singleton=1",
-            [&digest],
+            "UPDATE public_policy SET config_digest=?1,config=?2 WHERE singleton=1",
+            params![digest, serde_json::to_string(config).unwrap_or_default()],
         )?;
     }
     let epoch = epoch(&tx)?;
@@ -747,8 +784,14 @@ pub fn reconcile(
 /// sender and addressees). A party with no open interval adds no stamp; an unstamped
 /// record is private.
 pub fn stamp(conn: &Connection, record: &str, parties: &[Key]) -> rusqlite::Result<usize> {
+    let Some(config) = stored_config(conn)? else {
+        return Ok(0);
+    };
     let mut stamped = 0;
     for party in parties {
+        if !verdict(conn, &config, party)?.is_public() {
+            continue;
+        }
         if let Some(interval) = open_interval(conn, party)? {
             stamped += conn.execute(
                 "INSERT OR IGNORE INTO public_stamps(record,session_id,generation,interval_id) VALUES (?1,?2,?3,?4)",
