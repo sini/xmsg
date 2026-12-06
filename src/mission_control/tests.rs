@@ -1586,14 +1586,15 @@ async fn logout_refusals_are_audited_and_null_origin_needs_same_origin_and_token
             .any(|r| r.record_id == record && r.revoked)
     };
     // (origin, sec-fetch-site, session, body, status, refusal code); "TOKEN" is the session's csrf.
-    let cases: &[(
-        Option<&str>,
-        Option<&str>,
+    type Case = (
+        Option<&'static str>,
+        Option<&'static str>,
         bool,
-        &str,
+        &'static str,
         StatusCode,
-        Option<&str>,
-    )] = &[
+        Option<&'static str>,
+    );
+    let cases: &[Case] = &[
         (
             Some("https://other.example"),
             Some("same-origin"),
