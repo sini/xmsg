@@ -598,7 +598,8 @@ fn resolve_db_path(path: Option<PathBuf>) -> PathBuf {
 fn observe_public(args: ObservePublicArgs) -> Result<(), Box<dyn std::error::Error>> {
     use xmsg::public_selection::{self as ps, Action, Activation, Key, Source};
     let db_path = resolve_db_path_checked(args.db_path)?;
-    let mut db = ps::open_node_db(&db_path)?;
+    // Display, not Debug: the error names what to do next.
+    let mut db = ps::open_node_db(&db_path).map_err(|e| e.to_string())?;
     let (key, action, activation) = match args.action {
         ObservePublicAction::List { config } => {
             let config = config.map(|p| ps::Config::load(&p)).transpose()?;
@@ -650,7 +651,8 @@ fn observe_public(args: ObservePublicArgs) -> Result<(), Box<dyn std::error::Err
         activation,
         &ps::cli_actor(),
         xmsg::storage::now_epoch_secs(),
-    )?;
+    )
+    .map_err(|e| e.to_string())?;
     println!(
         "{}",
         serde_json::json!({ "seq": seq, "key": key, "action": action, "activation": activation })

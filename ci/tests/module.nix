@@ -1314,6 +1314,36 @@ in
           hasPeersFile = true;
         };
       };
+    # observePublic writes the daemon's selection JSON (src/public_selection.rs Config) and passes it.
+    test-observe-public =
+      let
+        selection = {
+          rules = [ "repo" ];
+          public_roots = [ "/home/alice/src/den" ];
+        };
+        expectedConfig = nixpkgs.legacyPackages.x86_64-linux.writeText "xmsg-public-selection.json" (
+          builtins.toJSON selection
+        );
+        serveLine =
+          extra:
+          builtins.unsafeDiscardStringContext (
+            lib.head (hmEval "x86_64-linux" extra).systemd.user.services.xmsg.Service.ExecStart
+          );
+      in
+      {
+        expr = {
+          set =
+            lib.hasInfix "--public-selection-config ${builtins.unsafeDiscardStringContext expectedConfig}"
+              (serveLine {
+                programs.xmsg.observePublic = selection;
+              });
+          absent = lib.hasInfix "--public-selection-config" (serveLine { });
+        };
+        expected = {
+          set = true;
+          absent = false;
+        };
+      };
     # harnessTranscripts writes the daemon's JSON (src/harness_transcript.rs Config) and passes it.
     test-harness-transcripts =
       let
