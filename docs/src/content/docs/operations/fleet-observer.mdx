@@ -364,6 +364,11 @@ failure. No direct, custody, or alternate-hub fallback is attempted.
 
 ## Configure the collector
 
+To run the collector in Kubernetes rather than as a user service, see
+[Mission Control in Kubernetes (planned)](/operations/mission-control-kubernetes/): the
+Helm chart's `mode: collector` copies the files below in from Secrets and keeps the state
+directory on a retained volume.
+
 Collector config changes take effect on restart. The next collector start hides
 persisted history before purging old route keys and keeps it hidden if the purge
 fails; there is no live config reload.

@@ -444,6 +444,13 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		owner: 'sini',
 		evidence: [{ path: 'src/doctor_peers.rs', anchor: 'pub(crate) struct Report' }],
 	},
+	'xmsg.chart-collector': {
+		id: 'xmsg.chart-collector',
+		title: 'Helm chart Mission Control collector mode',
+		owner: 'sini',
+		evidence: [{ path: 'charts/xmsg/templates/collector.yaml', anchor: '- observe-collector' }],
+		plannedSince: '2026-12-06',
+	},
 	'xmsg.chart-leaf': {
 		id: 'xmsg.chart-leaf',
 		title: 'Helm chart leaf-sidecar mode',
