@@ -25,6 +25,7 @@ concurrency:
 env:
   FAST_CHECKS: >-
     agents-md-citations
+    chart-collector
     chart-leaf
     ci-plane-coverage
     ci-self-input

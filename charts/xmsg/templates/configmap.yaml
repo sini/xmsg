@@ -1,3 +1,4 @@
+{{- if ne .Values.mode "collector" }}
 {{- $peers := .Values.peers }}
 {{- if eq .Values.mode "leaf" }}
 {{- $peers = dict }}
@@ -14,3 +15,4 @@ metadata:
     {{- include "xmsg.labels" . | nindent 4 }}
 data:
   peers.json: {{ dict "peers" $peers | toJson | quote }}
+{{- end }}
