@@ -259,7 +259,7 @@ fn audit(
 }
 
 pub(crate) fn read_page(
-    fs: &FedState,
+    fs: &Arc<FedState>,
     peer: &str,
     route: &str,
     query: &Query,
@@ -296,6 +296,12 @@ pub(crate) fn read_page(
         ));
         let page = node.read(fs, &mut readers, &binding, &scope, query)?;
         let body = serde_json::to_vec(&page).map_err(|_| ReadError::Unavailable)?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        tokio::runtime::Handle::current().block_on(
+            crate::observe_fed::test_hooks::controls(fs)
+                .before_emit
+                .pause(),
+        );
         if body.len() > transcript::WIRE_PAGE_BYTES
             || binding != node.resolve(fs, &query.session)?
             || !current()

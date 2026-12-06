@@ -147,20 +147,22 @@ collector database.
 Open **Transcript** on a registered Codex, Claude Code or Antigravity session
 to fetch a bounded page from its node. The action requires the browser
 credential with the exact owner grant and the `transcript` and `observe_full`
-permissions. Scoped owner-preset, native, machine, delegated and viewer
-credentials cannot use it. The source must configure its transcript store and
+permissions. A fleet owner preset resolves to the same owner grant. A
+node-scoped owner preset and native, machine, delegated and viewer credentials
+cannot use it. The source must configure its transcript store and
 opt in with `observe_transcript: true`. A relayed source requires the same
 opt-in at both the hub and the leaf.
 
 Mission Control shows user and assistant text and collapses tool calls and
-results. The projection drops system instructions, environment fields and
-path metadata. Secrets embedded in message or tool text remain visible to the
+results. The projection drops system instructions, environment fields, path
+metadata and Codex-injected environment and instruction blocks. Secrets embedded in message or tool text remain visible to the
 owner. Each page is authorized and audited on both sides. The browser clears
 the page on close, selection changes and disconnect. The collector keeps no
 transcript content in its store or replay history.
 
-A page holds at most 64 events and 32 KiB of encoded source data. Its one-use
-continuation expires within 60 seconds and cannot outlast the browser lease.
+A page holds at most 64 events and 32 KiB of encoded source data. Each
+continuation is single-use. The paging window expires within 60 seconds of the
+first read and cannot outlast the browser lease.
 Start over if the session, route or file changes.
 
 ## Planned Mission Control command protocol

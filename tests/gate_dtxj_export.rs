@@ -1215,8 +1215,7 @@ async fn gate431_labeled_from_name_is_allowed_by_targets() {
     assert_eq!(replies[0]["text"], "labeled-reply-ok");
 }
 
-#[tokio::test]
-async fn gate431_cursor_is_scoped_to_message() {
+fn observation_logs() -> &'static Arc<Mutex<Vec<u8>>> {
     use std::io::{self, Write};
 
     #[derive(Clone, Default)]
@@ -1233,18 +1232,26 @@ async fn gate431_cursor_is_scoped_to_message() {
         }
     }
 
-    let logs = Logs::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer({
-            let logs = logs.clone();
-            move || logs.clone()
-        })
-        .with_ansi(false)
-        .finish();
-    tracing::subscriber::set_global_default(subscriber).unwrap();
+    static LOGS: std::sync::OnceLock<Arc<Mutex<Vec<u8>>>> = std::sync::OnceLock::new();
+    LOGS.get_or_init(|| {
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+        logs.0
+    })
+}
+
+#[tokio::test]
+async fn gate431_cursor_is_scoped_to_message() {
+    let logs = observation_logs();
     assert_cursor_and_log_requests().await;
 
-    let logs = logs.0.lock().unwrap();
+    let logs = logs.lock().unwrap();
     let captured = String::from_utf8_lossy(&logs);
     assert!(
         captured.contains("observe transcript reply read"),
@@ -1316,7 +1323,40 @@ async fn u6_node_authenticates_binds_pages_and_requires_durable_audit() {
     let scope = "0".repeat(32);
     let first = json!({"session":SESSION, "scope":scope, "page":1});
     assert_eq!(fetch_harness_page(&fixture, first.clone()).await.0, 403);
-    fixture.configure(|peer| peer["observe_transcript"] = json!(true));
+    fixture.configure(|peer| {
+        peer["observe_transcript"] = json!(true);
+        peer["targets"] = json!(["55555555-5555-4555-8555-555555555555"]);
+    });
+    let (outside, body) = fetch_harness_page(&fixture, first.clone()).await;
+    assert_eq!(outside, 403);
+    assert!(!body.to_string().contains(TEXT));
+    fixture.configure(|peer| peer["targets"] = json!([SESSION]));
+    {
+        let db = fixture.state.db.lock().unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM harness_transcript_audit", [], |r| r
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            0
+        );
+        db.execute_batch(
+            "CREATE TRIGGER fail_u6_intent BEFORE INSERT ON harness_transcript_audit
+            WHEN NEW.disposition='started' BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+        )
+        .unwrap();
+    }
+    let (status, body) = fetch_harness_page(&fixture, first.clone()).await;
+    assert_eq!(status, 503);
+    assert!(!body.to_string().contains(TEXT));
+    fixture
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER fail_u6_intent")
+        .unwrap();
     let (status, page) = fetch_harness_page(&fixture, first.clone()).await;
     assert_eq!(status, 200, "{page}");
     assert_eq!(page["events"].as_array().unwrap().len(), 64);
@@ -1427,7 +1467,46 @@ async fn u6_node_exports_a_registered_codex_rollout_over_tls() {
         "type": "message", "role": "user", "env": "u6-codex-excluded",
         "content": [{"type": "input_text", "text": TEXT}]
     }});
-    std::fs::write(&path, format!("{header}\n{event}\n")).unwrap();
+    let canaries = [
+        "u6-codex-base",
+        "u6-codex-turn-path",
+        "u6-codex-developer",
+        "u6-codex-encrypted",
+        "u6-codex-token",
+        "u6-codex-system",
+        "u6-codex-rate",
+        "u6-codex-injected-environment",
+        "u6-codex-injected-agents",
+        "u6-codex-injected-user-instructions",
+    ];
+    let user = |text: String| {
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":text}
+        ]}})
+    };
+    let rows = [
+        json!({"type": "session_meta", "payload": {"id": SESSION, "session_id": SESSION, "base_instructions": {"text": canaries[0]}}}),
+        json!({"type":"turn_context","payload":{"type":"turn_context","cwd":canaries[1]}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":canaries[2]}]}}),
+        json!({"type":"response_item","payload":{"type":"reasoning","encrypted_content":canaries[3]}}),
+        json!({"type":"event_msg","payload":{"type":"token_count","info":{"note":canaries[4]},"rate_limits":{"note":canaries[6]}}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"system","content":[{"type":"input_text","text":canaries[5]}]}}),
+        user(format!(
+            "<environment_context>\n<cwd>{}</cwd>\n</environment_context>",
+            canaries[7]
+        )),
+        user(format!(
+            "# AGENTS.md instructions for fixture\n{}",
+            canaries[8]
+        )),
+        user(format!(
+            "<user_instructions>\n{}\n</user_instructions>",
+            canaries[9]
+        )),
+        event.clone(),
+    ];
+    let rollout: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    std::fs::write(&path, rollout).unwrap();
     let runtime = xmsg::codex::init_for_db(
         &fixture.state.db,
         CodexConfig {
@@ -1467,8 +1546,19 @@ async fn u6_node_exports_a_registered_codex_rollout_over_tls() {
     let query = json!({"session":SESSION, "scope":"0".repeat(32), "page":1});
     let (status, page) = fetch_harness_page(&fixture, query.clone()).await;
     assert_eq!(status, 200, "{page}");
-    assert_eq!(page["events"][0]["content"]["text"], TEXT);
     assert!(!page.to_string().contains("u6-codex-excluded"));
+    let text = page.to_string();
+    let exposed: Vec<_> = canaries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, value)| text.contains(value).then_some(i))
+        .collect();
+    assert!(
+        exposed.is_empty(),
+        "projected forbidden Codex canaries at indices {exposed:?}"
+    );
+    assert_eq!(page["events"][0]["content"]["text"], TEXT);
+    assert_eq!(page["ignored_records"], 9);
 
     std::fs::rename(&path, sessions.join("detached")).unwrap();
     std::fs::write(path, format!("{header}\n{event}\n")).unwrap();
@@ -1550,4 +1640,69 @@ async fn u6_node_exports_a_registered_agy_sqlite_conversation_over_tls() {
     let (status, refused) = fetch_harness_page(&fixture, query).await;
     assert_ne!(status, 200);
     assert!(!refused.to_string().contains(TEXT));
+}
+
+#[tokio::test]
+async fn u6_node_does_not_log_or_persist_projected_pages() {
+    use harness_transcript_fixture::SESSION;
+
+    let logs = observation_logs();
+    let fixture = Fixture::new(&["observe"]).await;
+    let root = fixture.directory.path();
+    harness_transcript_fixture::install(&fixture.state, root);
+    fixture.configure(|peer| peer["observe_transcript"] = json!(true));
+    let canary = "u6-node-transient-projection";
+    let project = root.join("project");
+    let row = json!({"type":"user","sessionId":SESSION,"message":{"role":"user","content":canary}});
+    std::fs::write(
+        project.join(format!("{SESSION}.jsonl")),
+        format!("{row}\n").repeat(70),
+    )
+    .unwrap();
+    let scope = "0".repeat(32);
+    let (status, page) = fetch_harness_page(
+        &fixture,
+        json!({"session":SESSION, "scope":scope, "page":1}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(page.to_string().contains(canary));
+    let next = json!({"session":SESSION, "scope":scope, "page":2,"cursor":page["next_cursor"]});
+    assert_eq!(fetch_harness_page(&fixture, next.clone()).await.0, 200);
+    let (status, body) = fetch_harness_page(&fixture, next).await;
+    assert_eq!(status, 409);
+    assert!(!body.to_string().contains(canary));
+    tracing::info!("u6 source log scanner control");
+    let captured = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+    assert!(captured.contains("u6 source log scanner control"));
+    assert!(!captured.contains(canary), "the node logged projected text");
+
+    let scan = || {
+        let mut pending = vec![root.to_owned()];
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let entry = entry.unwrap();
+                let kind = entry.file_type().unwrap();
+                if kind.is_dir() && entry.path() != project {
+                    pending.push(entry.path());
+                } else if kind.is_file()
+                    && std::fs::read(entry.path())
+                        .unwrap()
+                        .windows(canary.len())
+                        .any(|candidate| candidate == canary.as_bytes())
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    assert!(
+        !scan(),
+        "the node persisted projected text outside the fixture transcript"
+    );
+    let control = root.join("u6-node-scan-control");
+    std::fs::write(&control, canary).unwrap();
+    assert!(scan(), "source disk scanner positive control did not fire");
+    std::fs::remove_file(control).unwrap();
 }

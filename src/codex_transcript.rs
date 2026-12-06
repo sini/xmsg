@@ -83,10 +83,19 @@ fn project_event(row: &Value) -> Option<Event> {
                 "assistant" => Role::Assistant,
                 _ => return None,
             };
-            EventKind::Message {
-                role,
-                content: content_text(&payload["content"])?,
+            let content = content_text(&payload["content"])?;
+            if matches!(role, Role::User)
+                && [
+                    "<environment_context>",
+                    "<user_instructions>",
+                    "# AGENTS.md instructions",
+                ]
+                .iter()
+                .any(|marker| content.text.trim_start().starts_with(marker))
+            {
+                return None;
             }
+            EventKind::Message { role, content }
         }
         ("response_item", "function_call" | "custom_tool_call") => {
             let name = payload["name"].as_str()?;

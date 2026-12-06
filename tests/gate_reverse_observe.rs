@@ -4411,3 +4411,49 @@ async fn u6_relay_requires_both_opt_ins_and_resets_the_cursor_after_hub_reload()
     assert_eq!(status, 403);
     assert!(!String::from_utf8_lossy(&bytes).contains(TEXT));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn u6_relay_leaf_rechecks_authority_after_projection() {
+    use harness_transcript_fixture::{SESSION, TEXT};
+    let fixture =
+        RelayFixture::with_transcript(Identity::new(), Identity::new(), Identity::new(), true)
+            .await;
+    for state in [&fixture.state, &fixture.leaf_state] {
+        reload(state, |config| {
+            config["peers"][&fixture.collector.node]["observe_transcript"] = json!(true);
+        });
+    }
+    let _worker = xmsg::observe_relay::test_hooks::start_worker(
+        fixture.leaf_state.clone(),
+        fixture.hub.node.clone(),
+    );
+    let controls = xmsg::observe_fed::test_hooks::controls(&fixture.leaf_state);
+    controls.before_emit.arm(1);
+    let uri = fixture.uri("harness-transcript");
+    let body = json!({"session": SESSION, "scope": "1".repeat(32), "page": 1}).to_string();
+    let request = fixture.request(&fixture.collector, "POST", &uri, body.into_bytes(), &[]);
+    let revoke = async {
+        tokio::time::timeout(Duration::from_secs(4), controls.before_emit.wait_for(1))
+            .await
+            .expect("leaf produced a page before opt-in was withdrawn");
+        reload(&fixture.leaf_state, |config| {
+            config["peers"][&fixture.collector.node]["observe_transcript"] = json!(false);
+        });
+        controls.before_emit.release();
+    };
+    let ((status, body), ()) = tokio::join!(request, revoke);
+    assert_ne!(status, 200);
+    assert!(!String::from_utf8_lossy(&body).contains(TEXT));
+    let db = fixture.leaf_state.db.lock().unwrap();
+    let released: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM harness_transcript_audit WHERE disposition='released'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        released, 0,
+        "leaf authorized release after consent was withdrawn"
+    );
+}

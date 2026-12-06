@@ -2671,6 +2671,30 @@ async fn u6_collector_audits_each_page_and_refuses_when_authority_changes() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
+    use std::io::Write;
+    use tracing::instrument::WithSubscriber;
+
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+    impl Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+
     const SESSION: &str = "33333333-3333-4333-8333-333333333333";
     const CANARY: &str = "u6-collector-transient-projection";
     let source = crate::observe_collector_net::tests::Fixture::new().await;
@@ -2762,6 +2786,40 @@ async fn u6_collector_audits_each_page_and_refuses_when_authority_changes() {
         .await,
         Err(request::Code::Forbidden)
     ));
+    let mut stale = owner.record.clone();
+    stale.policy_generation += 1;
+    assert!(matches!(
+        capture(
+            &issuer,
+            &hub,
+            &stale,
+            lease,
+            node.clone(),
+            SESSION.into(),
+            None
+        )
+        .await,
+        Err(request::Code::NotFoundOrDenied)
+    ));
+    issuer.authority.set_node_masked(&node, true).unwrap();
+    assert!(matches!(
+        capture(
+            &issuer,
+            &hub,
+            &owner.record,
+            lease,
+            node.clone(),
+            SESSION.into(),
+            None
+        )
+        .await,
+        Err(request::Code::NotFoundOrDenied)
+    ));
+    assert!(
+        source.ledger.lock().unwrap().is_empty(),
+        "source called after capture recheck refused"
+    );
+    issuer.authority.set_node_masked(&node, false).unwrap();
     issuer.authority.locked().unwrap().conn.execute_batch(
         "CREATE TRIGGER u6_test_intent BEFORE INSERT ON audit WHEN NEW.action='harness_transcript_intent'
          BEGIN SELECT RAISE(ABORT, 'fixture'); END;"
@@ -2869,6 +2927,7 @@ async fn u6_collector_audits_each_page_and_refuses_when_authority_changes() {
         SESSION.into(),
         Some(cursor),
     )
+    .with_subscriber(subscriber.clone())
     .await
     .unwrap();
     issuer.authority.locked().unwrap().conn.execute_batch(
@@ -2897,6 +2956,47 @@ async fn u6_collector_audits_each_page_and_refuses_when_authority_changes() {
         &owner.record,
         body.len()
     ));
+    tracing::dispatcher::with_default(&subscriber, || {
+        tracing::info!("u6 collector log scanner control")
+    });
+    let captured = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(captured.contains("u6 collector log scanner control"));
+    assert!(
+        !captured.contains(CANARY),
+        "collector logged projected text"
+    );
+
+    drop(second);
+    issuer.authority.set_node_masked(&node, false).unwrap();
+    let limit = issuer
+        .config
+        .session_limits
+        .transcript_requests_per_token_per_min;
+    for _ in 3..limit {
+        hub.budgets
+            .take(
+                &owner.record,
+                super::budgets::Mode::Transcript,
+                &issuer.config.session_limits,
+            )
+            .unwrap();
+    }
+    let requests = source.ledger.lock().unwrap().len();
+    source.set_response("200 OK", "", body.as_bytes());
+    assert!(matches!(
+        capture(
+            &issuer,
+            &hub,
+            &owner.record,
+            lease,
+            node.clone(),
+            SESSION.into(),
+            None
+        )
+        .await,
+        Err(request::Code::RateLimited)
+    ));
+    assert_eq!(source.ledger.lock().unwrap().len(), requests);
     let audits = issuer.authority.audit_records().unwrap();
     assert_eq!(
         audits

@@ -171,7 +171,7 @@
         "desc": "Mission Control message transcript authority, transport, and paging tests"
       },
       {
-        "tests": 9,
+        "tests": 11,
         "desc": "Mission Control harness transcript authorization, projection, and transport tests"
       }
     ]
