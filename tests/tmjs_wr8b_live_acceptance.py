@@ -561,6 +561,12 @@ def main() -> int:
         idp_origin = f"https://localhost:{idp_port}"
         idp_hits = []
         idp_srv = start_oidc_idp(pki, idp_origin, idp_port, idp_hits)
+        # A second mock issuer as a community-only provider. It issues the owner's allowlisted
+        # email and the same sub, which must still sign in as a community observer only.
+        community_port = free_port()
+        community_origin = f"https://127.0.0.1:{community_port}"
+        community_hits = []
+        community_srv = start_oidc_idp(pki, community_origin, community_port, community_hits)
 
         proxy_port = free_port()
         collector_port = free_port()
@@ -590,6 +596,16 @@ def main() -> int:
                 "redirect_uri": f"{proxy_origin}/login/callback",
                 "allowlist": ["owner@example.org"],
                 "native_client_id": "xmsg-tui",
+                "community": {"enable": True},
+                "community_providers": [{
+                    "id": "mock",
+                    "kind": "oidc",
+                    "label": "Mock community",
+                    "mints": ["community"],
+                    "issuer": community_origin,
+                    "client_id": "mc-web-client",
+                    "redirect_uri": f"{proxy_origin}/community/mock/callback",
+                }],
             },
         }))
         state_dir = work / "collector-state"
@@ -739,6 +755,37 @@ def main() -> int:
                     assert "<script>window.__pwn=1</script>" not in ssr_html, "raw unescaped script in SSR HTML"
                     ctx_nocsp.close()
 
+                    # 4. Community sign-in: one button per provider beside the owner's; the
+                    # provider's allowlisted email still yields a community session with no fleet data.
+                    ctx_c = browser.new_context(ignore_https_errors=True)
+                    pc = ctx_c.new_page()
+                    pc.goto(f"{proxy_origin}/", wait_until="domcontentloaded")
+                    assert pc.locator("a[href='/login']").count() == 1, "owner sign-in button"
+                    button = pc.locator("a[href='/community/mock/login']")
+                    assert button.count() == 1 and button.inner_text() == "Mock community", pc.inner_html("body")
+                    community_cb = {}
+                    def on_community(resp):
+                        if urllib.parse.urlparse(resp.url).path == "/community/mock/callback":
+                            community_cb["status"] = resp.status
+                    pc.on("response", on_community)
+                    button.click()
+                    pc.wait_for_url(f"{proxy_origin}/", timeout=10000)
+                    assert community_cb.get("status") == 200, (community_cb, collector_log.read_text())
+                    assert any(h.startswith("/authorize") for h in community_hits), community_hits
+                    c_cookie = next(c for c in ctx_c.cookies(proxy_origin) if c["name"] == "__Host-mc_session")
+                    req = urllib.request.Request(
+                        f"{proxy_origin}/",
+                        headers={
+                            "Cookie": f"__Host-mc_session={c_cookie['value']}",
+                            "Sec-Fetch-Site": "same-origin",
+                        },
+                    )
+                    with urllib.request.urlopen(req, context=ssl_ctx, timeout=5) as r:
+                        community_html = r.read().decode("utf-8")
+                    assert "data-ssr-node=\"live-j5\"" not in community_html, "community session saw fleet data"
+                    assert "/community/mock/login" not in community_html, "community session got the sign-in page"
+                    ctx_c.close()
+
                     if args.evidence_dir:
                         ev = Path(args.evidence_dir)
                         ev.mkdir(parents=True, exist_ok=True)
@@ -766,6 +813,7 @@ def main() -> int:
                 proc.kill()
             src_srv.shutdown()
             idp_srv.shutdown()
+            community_srv.shutdown()
             proxy_srv.shutdown()
 
 

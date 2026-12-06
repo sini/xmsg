@@ -1216,6 +1216,9 @@ pub async fn run(args: Args) -> Result<(), Error> {
         let listener = admin::bind(&directory, &authority).map_err(Error::Admin)?;
         let issuer = Issuer::start(prepared, authority.clone());
         issuer.set_remote_executor_client(client.clone());
+        issuer
+            .apply_community_providers()
+            .map_err(|_| Error::Storage)?;
         issuer.recover_commands().map_err(|_| Error::Storage)?;
         let command_maintenance = issuer.clone();
         issuer_tasks.spawn(async move {
@@ -1260,9 +1263,9 @@ pub async fn run(args: Args) -> Result<(), Error> {
     nodes.sort();
     let supported_sources = client.sources.iter().filter(|s| s.supported).count();
     let initial_succ = initial_success(&store);
-    let requests = issuer.as_ref().map_or_else(request_slots, |issuer| {
-        Arc::new(Semaphore::new(issuer.config().pending_handshakes_global))
-    });
+    let requests = issuer
+        .as_ref()
+        .map_or_else(request_slots, |issuer| issuer.request_slots());
     let store = Arc::new(store);
     let read_hub = if let Some(issuer) = &issuer {
         let hub = crate::mission_control::upstream::ReadHub::new(&issuer.config().session_limits)

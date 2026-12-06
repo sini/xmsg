@@ -22,6 +22,7 @@ mod command_store;
 mod command_transport_tests;
 mod command_wire;
 mod community_login;
+mod community_provider;
 #[cfg(test)]
 mod community_tests;
 #[allow(
@@ -206,6 +207,9 @@ pub struct Config {
     /// Community sign-in; off unless `enable` is set.
     #[serde(default)]
     pub(crate) community: authority::CommunityConfig,
+    /// Community-only identity providers; each mints the community class only.
+    #[serde(default)]
+    pub(crate) community_providers: Vec<community_provider::ProviderConfig>,
 }
 
 fn default_viewer_groups_claim() -> String {
@@ -337,6 +341,11 @@ impl Config {
             &mut self.allowlist_file,
         ]
         .into_iter()
+        .chain(
+            self.community_providers
+                .iter_mut()
+                .map(|entry| &mut entry.client_secret_file),
+        )
         .flatten()
         {
             if file.is_relative() {
@@ -409,6 +418,7 @@ impl Config {
             signing_algorithms: self.signing_algorithms.clone(),
             clock_skew_secs: self.clock_skew_secs,
             jwks_refresh_secs: self.jwks_refresh_secs,
+            community: None,
         }
     }
 
@@ -495,7 +505,7 @@ impl Config {
                 return Err(Error::Configuration(message));
             }
         }
-        Ok(())
+        community_provider::validate(self)
     }
 
     /// Each remote executor names a direct source, once, and never the local executor's node.
@@ -535,12 +545,15 @@ pub(crate) struct Issuer {
     flows: Mutex<HashMap<[u8; 32], Flow>>,
     devices: device::Devices,
     refreshing: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    requests: Arc<tokio::sync::Semaphore>,
+    community: community_provider::Community,
 }
 
 pub(crate) struct Prepared {
     config: Config,
     provider: Provider,
     key: Option<LessSafeKey>,
+    community: Vec<community_provider::Entry>,
 }
 
 fn digest(value: &str) -> [u8; 32] {
@@ -797,17 +810,29 @@ impl Issuer {
         if key.is_none() {
             tracing::info!("Mission Control upstream revalidation disabled");
         }
+        let community = community_provider::discover(&config).await?;
         Ok(Prepared {
             config,
             provider,
             key,
+            community,
         })
     }
 
     pub fn start(prepared: Prepared, authority: Arc<Authority>) -> Arc<Self> {
         let commands = command::Commands::configured(prepared.config.executor.clone())
             .with_remotes(&prepared.config.remote_executors);
+        let requests = Arc::new(tokio::sync::Semaphore::new(
+            prepared.config.pending_handshakes_global,
+        ));
+        let community = community_provider::Community::new(
+            &prepared.config,
+            prepared.community,
+            Arc::clone(&requests),
+        );
         Arc::new(Self {
+            requests,
+            community,
             devices: device::Devices::default(),
             config: prepared.config,
             provider: prepared.provider,
@@ -896,6 +921,12 @@ impl Issuer {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// The collector's `pending_handshakes_global` pool; community sign-in draws at most a
+    /// quarter of it.
+    pub(crate) fn request_slots(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.requests)
     }
 
     pub fn set_node_masked(&self, node: &str, masked: bool) {
@@ -1192,6 +1223,9 @@ impl Issuer {
         if route == "/favicon.ico" && method == Method::GET {
             return response(StatusCode::NO_CONTENT, "image/x-icon", "");
         }
+        if route.starts_with("/community/") {
+            return self.community_route(request).await;
+        }
         if !matches!(
             route,
             "/" | "/login"
@@ -1277,7 +1311,7 @@ impl Issuer {
                 None => response(
                     StatusCode::OK,
                     "text/html; charset=utf-8",
-                    web_shell::signin_shell(),
+                    web_shell::signin_shell(&self.community_buttons()),
                 ),
             },
             (Method::GET, "/device") => self.device_page(request.headers()).await,
