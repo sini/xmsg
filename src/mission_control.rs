@@ -81,6 +81,8 @@ const FLOW_COOKIE: &str = "__Host-mc_flow";
 const SESSION_COOKIE: &str = "__Host-mc_session";
 // The callback answers a cross-site navigation from the issuer; it hands the session over in a
 // short-lived Lax cookie and /login/finish sets the Strict session cookie on a same-site request.
+// The handoff carries the session handle itself; HANDOFF_SECS is only the browser Max-Age, not a
+// server-side limit, so the handle stays valid for the session's own lifetime.
 const HANDOFF_COOKIE: &str = "__Host-mc_handoff";
 const HANDOFF_SECS: u64 = 60;
 const MAX_FORM: usize = 16_384;
@@ -646,6 +648,7 @@ fn cookie<'a>(headers: &'a header::HeaderMap, name: &str) -> Option<&'a str> {
         for pair in line.to_str().ok()?.split(';') {
             if let Some((key, value)) = pair.trim().split_once('=') {
                 if key == name {
+                    // A duplicated name is ambiguous: refuse it rather than guess which one wins.
                     if found.is_some() || value.is_empty() {
                         return None;
                     }
@@ -970,6 +973,8 @@ impl Issuer {
             "Lax",
             HANDOFF_SECS,
         );
+        // Drop any stale session now; Lax so a browser applies it on this cross-site response.
+        set_cookie(&mut response, SESSION_COOKIE, "", "Lax", 0);
         response
     }
 

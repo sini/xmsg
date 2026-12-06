@@ -585,6 +585,22 @@ pub(super) async fn with_finish(issuer: &Issuer, mut callback: WebResponse) -> W
         headers.insert(header::COOKIE, handoff.parse().unwrap());
         let finish = issuer.login_finish(&headers).await;
         assert_eq!(finish.status(), StatusCode::SEE_OTHER);
+        // The browser applies the callback's stale-session clear, then the finish cookie.
+        let kept: Vec<_> = callback
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter(|v| {
+                !v.to_str()
+                    .unwrap()
+                    .starts_with(&format!("{SESSION_COOKIE}="))
+            })
+            .cloned()
+            .collect();
+        callback.headers_mut().remove(header::SET_COOKIE);
+        for value in kept {
+            callback.headers_mut().append(header::SET_COOKIE, value);
+        }
         for value in finish.headers().get_all(header::SET_COOKIE) {
             callback
                 .headers_mut()
@@ -845,11 +861,11 @@ async fn flow_cookie_and_callback_are_bound_single_use_and_expiring() {
         .callback(Some(&format!("code={code}&state={state}")), &headers)
         .await;
     assert_eq!(accepted.status(), StatusCode::OK);
-    assert!(!accepted
-        .headers()
-        .get_all(header::SET_COOKIE)
-        .iter()
-        .any(|v| v.to_str().unwrap().starts_with("__Host-mc_session=")));
+    // Its only session-cookie line clears a stale session.
+    assert_eq!(
+        set_cookie_header(&accepted, SESSION_COOKIE),
+        "__Host-mc_session=; Secure; HttpOnly; Path=/; SameSite=Lax; Max-Age=0"
+    );
     let handoff = set_cookie_header(&accepted, HANDOFF_COOKIE);
     assert!(handoff.starts_with("__Host-mc_handoff="));
     assert!(handoff.ends_with("; Secure; HttpOnly; Path=/; SameSite=Lax; Max-Age=60"));

@@ -558,7 +558,10 @@ answers the identity provider's cross-site redirect with `200`, a `SameSite=Lax`
 `<meta http-equiv="refresh" content="0;url=/login/finish">` and link.
 `GET /login/finish` is a same-site request. It sets the `SameSite=Strict`
 `__Host-mc_session` cookie from the handoff, clears the handoff, and redirects
-to `/`. A missing or dead handoff only clears the handoff cookie.
+to `/`. A missing or dead handoff only clears the handoff cookie. The handoff
+cookie carries the session handle itself: its 60 seconds is the browser's
+`Max-Age`, not a server-side limit, so the handle stays valid for the session's
+lifetime.
 `POST /logout` with the exact Origin revokes a live session (its synchronizer
 token is required, and the revocation is audited), clears the cookie and
 redirects to `/`. A missing, unknown, revoked or expired session gets the same
