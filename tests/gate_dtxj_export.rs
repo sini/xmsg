@@ -1710,10 +1710,10 @@ async fn u6_node_does_not_log_or_persist_projected_pages() {
 }
 
 #[tokio::test]
-async fn gveq_node_message_body_needs_peer_and_capture_opt_ins_targets_audit_and_no_log() {
+async fn msgbody_node_message_body_needs_peer_and_capture_opt_ins_targets_audit_and_no_log() {
     let logs = observation_logs();
     let canary = format!(
-        "GVEQ_NODE_BODY_{:x}",
+        "MSGBODY_NODE_BODY_{:x}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1837,6 +1837,6 @@ async fn gveq_node_message_body_needs_peer_and_capture_opt_ins_targets_audit_and
         !captured.contains(&canary),
         "the node logged a message body"
     );
-    tracing::info!("gveq node log control {canary}");
+    tracing::info!("msgbody node log control {canary}");
     assert!(String::from_utf8_lossy(&logs.lock().unwrap()).contains(&canary));
 }

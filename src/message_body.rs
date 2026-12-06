@@ -263,13 +263,13 @@ mod tests {
     }
 
     #[test]
-    fn gveq_capture_off_stores_nothing_and_refuses_export() {
+    fn msgbody_capture_off_stores_nothing_and_refuses_export() {
         let conn = db();
         install(&conn, None).unwrap();
         capture(
             &conn,
             "m-1",
-            "GVEQ_OFF_CANARY",
+            "MSGBODY_OFF_CANARY",
             crate::storage::now_epoch_secs(),
         )
         .unwrap();
@@ -284,14 +284,14 @@ mod tests {
         capture(
             &conn,
             "m-1",
-            "GVEQ_OFF_CANARY",
+            "MSGBODY_OFF_CANARY",
             crate::storage::now_epoch_secs(),
         )
         .unwrap();
         assert_eq!(count(&conn), 1);
     }
 
-    /// Sends through the bus to `to`; "pi-gveq" is a live pi session (this test process).
+    /// Sends through the bus to `to`; "pi-msgbody" is a live pi session (this test process).
     #[cfg(target_os = "linux")]
     async fn send_through_the_bus(capture_on: bool, to: &str, text: &str) -> Connection {
         use std::sync::{atomic::AtomicU64, Arc, Mutex};
@@ -311,7 +311,7 @@ mod tests {
             pi_notify_tx: tokio::sync::broadcast::channel(16).0,
             svc_store: crate::svc::new_svc_store(),
             svc_notify_tx: tokio::sync::broadcast::channel(16).0,
-            node_name: "gveq-host".into(),
+            node_name: "msgbody-host".into(),
             max_body: 65536,
             request_counter: AtomicU64::new(1),
             db: Arc::new(Mutex::new(conn)),
@@ -331,16 +331,16 @@ mod tests {
             crate::pi::PiSessionInfo {
                 pid,
                 session_id: session,
-                name: Some("pi-gveq".into()),
+                name: Some("pi-msgbody".into()),
                 starttime: start,
                 registered_at: 1000,
                 cwd: "/tmp".into(),
                 reg: String::new(),
             },
         );
-        let sender = crate::surface::Sender::Anonymous("gveq-sender".into());
+        let sender = crate::surface::Sender::Anonymous("msgbody-sender".into());
         let sent = crate::surface::send(&state, &sender, to, text, None).await;
-        assert_eq!(sent.is_ok(), to == "pi-gveq", "{:?}", sent.err());
+        assert_eq!(sent.is_ok(), to == "pi-msgbody", "{:?}", sent.err());
         let state = Arc::try_unwrap(state).ok().unwrap();
         Arc::try_unwrap(state.db)
             .ok()
@@ -351,8 +351,8 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn gveq_an_accepted_send_is_captured_only_with_the_opt_in() {
-        let on = send_through_the_bus(true, "pi-gveq", "GVEQ_SEND_BODY").await;
+    async fn msgbody_an_accepted_send_is_captured_only_with_the_opt_in() {
+        let on = send_through_the_bus(true, "pi-msgbody", "MSGBODY_SEND_BODY").await;
         let rows: Vec<(String, String)> = on
             .prepare(
                 "SELECT m.id, b.text FROM messages m JOIN message_bodies b ON b.message_id = m.id",
@@ -367,20 +367,20 @@ mod tests {
             1,
             "the send's body was not captured under its message id"
         );
-        assert_eq!(rows[0].1, "GVEQ_SEND_BODY");
-        let off = send_through_the_bus(false, "pi-gveq", "GVEQ_SEND_BODY").await;
+        assert_eq!(rows[0].1, "MSGBODY_SEND_BODY");
+        let off = send_through_the_bus(false, "pi-msgbody", "MSGBODY_SEND_BODY").await;
         let messages: i64 = off
             .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
             .unwrap();
         assert_eq!(messages, 1, "control: the send was recorded");
         assert_eq!(count(&off), 0, "capture off stored the send's body");
         // A send that is not delivered leaves neither its record nor its body.
-        let failed = send_through_the_bus(true, "nobody-here", "GVEQ_SEND_BODY").await;
+        let failed = send_through_the_bus(true, "nobody-here", "MSGBODY_SEND_BODY").await;
         assert_eq!(count(&failed), 0, "an undelivered send kept its body");
     }
 
     #[test]
-    fn gveq_turning_capture_off_deletes_stored_bodies() {
+    fn msgbody_turning_capture_off_deletes_stored_bodies() {
         let conn = db();
         install(&conn, Some(DEFAULT_RETENTION_SECS)).unwrap();
         let now = crate::storage::now_epoch_secs();
@@ -394,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn gveq_retention_purge_and_read_window() {
+    fn msgbody_retention_purge_and_read_window() {
         let conn = db();
         install(&conn, Some(3600)).unwrap();
         let now = crate::storage::now_epoch_secs();
@@ -419,7 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn gveq_size_cap_truncates_on_char_boundary_and_marks_it() {
+    fn msgbody_size_cap_truncates_on_char_boundary_and_marks_it() {
         let conn = db();
         install(&conn, Some(DEFAULT_RETENTION_SECS)).unwrap();
         let long = format!("é{}", "x".repeat(MAX_MESSAGE_BODY_BYTES));
@@ -442,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn gveq_targets_need_both_endpoints_and_audit_is_fail_closed() {
+    fn msgbody_targets_need_both_endpoints_and_audit_is_fail_closed() {
         let conn = db();
         install(&conn, Some(DEFAULT_RETENTION_SECS)).unwrap();
         let now = crate::storage::now_epoch_secs();

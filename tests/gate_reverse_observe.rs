@@ -4458,7 +4458,7 @@ async fn u6_relay_leaf_rechecks_authority_after_projection() {
     );
 }
 
-fn gveq_logs() -> &'static Arc<Mutex<Vec<u8>>> {
+fn msgbody_logs() -> &'static Arc<Mutex<Vec<u8>>> {
     #[derive(Clone, Default)]
     struct Logs(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for Logs {
@@ -4485,10 +4485,10 @@ fn gveq_logs() -> &'static Arc<Mutex<Vec<u8>>> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gveq_hub_relay_message_body_needs_both_flags_capture_and_targets_and_keeps_nothing() {
-    let logs = gveq_logs();
+async fn msgbody_hub_relay_message_body_needs_both_flags_capture_and_targets_and_keeps_nothing() {
+    let logs = msgbody_logs();
     let canary = format!(
-        "GVEQ_RELAY_BODY_{:x}",
+        "MSGBODY_RELAY_BODY_{:x}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -4634,6 +4634,6 @@ async fn gveq_hub_relay_message_body_needs_both_flags_capture_and_targets_and_ke
         !captured.contains(&canary),
         "a relayed body reached the logs"
     );
-    tracing::info!("gveq log control {canary}");
+    tracing::info!("msgbody log control {canary}");
     assert!(String::from_utf8_lossy(&logs.lock().unwrap()).contains(&canary));
 }

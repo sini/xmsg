@@ -3045,15 +3045,15 @@ async fn exercise_u6_collector(canary: &str) {
 }
 
 #[test]
-fn gveq_message_body_authority_is_one_owner_only_function() {
+fn msgbody_message_body_authority_is_one_owner_only_function() {
     use super::authority::{
         allows_message_body, Class, GrantPreset, Grants, Permission, Record, Scope,
     };
     let record = |class, grants| Record {
-        record_id: "gveq-record".into(),
+        record_id: "msgbody-record".into(),
         class,
-        session_id: "gveq-session".into(),
-        principal: "gveq-principal".into(),
+        session_id: "msgbody-session".into(),
+        principal: "msgbody-principal".into(),
         on_behalf_of: None,
         parent_record: None,
         grants,
@@ -3130,7 +3130,7 @@ fn gveq_message_body_authority_is_one_owner_only_function() {
 }
 
 #[test]
-fn gveq_ws_message_body_end_to_end_shared_rate_fail_closed_audit_and_canary_scan() {
+fn msgbody_ws_message_body_end_to_end_shared_rate_fail_closed_audit_and_canary_scan() {
     use super::authority::{Permission, Scope};
     use futures_util::{SinkExt, StreamExt};
     use std::io::Write;
@@ -3210,7 +3210,7 @@ fn gveq_ws_message_body_end_to_end_shared_rate_fail_closed_audit_and_canary_scan
         .with_max_level(tracing::Level::TRACE)
         .finish();
     let canary = format!(
-        "GVEQ_WS_BODY_{:x}",
+        "MSGBODY_WS_BODY_{:x}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -3303,10 +3303,10 @@ fn gveq_ws_message_body_end_to_end_shared_rate_fail_closed_audit_and_canary_scan
             // Non-owner grants that may read reply text are still refused a message body.
             for (name, perms) in [
                 (
-                    "gveq-machine-full",
+                    "msgbody-machine-full",
                     vec![Permission::ObserveFull, Permission::Transcript],
                 ),
-                ("gveq-machine-observe", vec![Permission::ObserveFull]),
+                ("msgbody-machine-observe", vec![Permission::ObserveFull]),
             ] {
                 let issued = issuer
                     .authority
@@ -3372,12 +3372,12 @@ fn gveq_ws_message_body_end_to_end_shared_rate_fail_closed_audit_and_canary_scan
             );
             let leaked = |bytes: &[u8]| bytes.windows(canary.len()).any(|w| w == canary.as_bytes());
             assert!(!leaked(&log_bytes.lock().unwrap()), "body reached the logs");
-            tracing::info!("gveq control {canary}");
+            tracing::info!("msgbody control {canary}");
             assert!(
                 leaked(&log_bytes.lock().unwrap()),
                 "log scanner control failed"
             );
-            let control = directory.path().join("gveq-scan-control");
+            let control = directory.path().join("msgbody-scan-control");
             std::fs::write(&control, &canary).unwrap();
             assert_eq!(scan_dir(directory.path()), 1, "disk scanner control failed");
             std::fs::remove_file(control).unwrap();
