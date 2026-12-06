@@ -379,6 +379,45 @@ fn revoke_and_restore_are_exact() {
     ));
 }
 
+/// Exact keys with both identities live: revoking A leaves B admitted, and restoring A leaves
+/// B's tombstone.
+#[test]
+fn revoke_and_restore_are_exact_with_both_identities_live() {
+    let (_directory, authority) = open(configured());
+    let old = authority
+        .login_community(PROVIDER, DIGEST, &member("same"))
+        .unwrap();
+    let new = authority
+        .login_community(PROVIDER, DIGEST, &claims(OTHER_ISS, "same", None))
+        .unwrap();
+    authority
+        .community_revoke(PROVIDER, COMMUNITY_ISS, "same")
+        .unwrap();
+    assert!(
+        authority.admit(&old.handle, Carrier::Cookie).is_err(),
+        "control: A revoked"
+    );
+    assert!(
+        authority.admit(&new.handle, Carrier::Cookie).is_ok(),
+        "revoking A must not end B's live record"
+    );
+    authority
+        .community_revoke(PROVIDER, OTHER_ISS, "same")
+        .unwrap();
+    authority
+        .community_restore(PROVIDER, COMMUNITY_ISS, "same")
+        .unwrap();
+    assert!(
+        authority
+            .login_community(PROVIDER, DIGEST, &claims(OTHER_ISS, "same", None))
+            .is_err(),
+        "restoring A must leave B's tombstone"
+    );
+    assert!(authority
+        .login_community(PROVIDER, DIGEST, &member("same"))
+        .is_ok());
+}
+
 /// A-6: a community handle is refused as Bearer, and admitted as Cookie only while its
 /// principal row exists.
 #[test]
@@ -568,11 +607,18 @@ const CENSUS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Wildcard arms whose sibling arms name `Class::`/`Grants::` variants: `(file, match header)`.
+/// Wildcard arms whose sibling arms name `Class::`/`Grants::` variants (or `Self::` inside
+/// `impl Class` and `impl Grants`): `(file, match header)`.
 fn wildcard_arms(file: &str, source: &str) -> Vec<(String, String)> {
     let lines: Vec<&str> = source.lines().collect();
     let mut found = Vec::new();
+    let mut in_class_or_grants = false;
     for (index, line) in lines.iter().enumerate() {
+        // `Self::` arms name Class or Grants variants only inside their own impl blocks.
+        if line.starts_with("impl") {
+            in_class_or_grants =
+                line.starts_with("impl Class ") || line.starts_with("impl Grants ");
+        }
         let indent = line.len() - line.trim_start().len();
         if !line.trim_start().starts_with("_ =>") {
             continue;
@@ -601,6 +647,7 @@ fn wildcard_arms(file: &str, source: &str) -> Vec<(String, String)> {
                 || arm.starts_with("Grants::")
                 || arm.starts_with("super::authority::Class::")
                 || arm.starts_with("super::authority::Grants::")
+                || (in_class_or_grants && arm.starts_with("Self::"))
         });
         if let (Some(header), true) = (header, on_class_or_grants) {
             found.push((file.to_owned(), header));
@@ -617,6 +664,17 @@ fn a6_census_of_wildcard_arms_on_class_and_grants() {
         wildcard_arms("planted.rs", planted),
         [("planted.rs".to_owned(), "match record.class {".to_owned())],
         "scanner positive control"
+    );
+    let planted_self = "impl Grants {\n    fn f(&self) -> bool {\n        match self {\n            Self::Owner => true,\n            _ => false,\n        }\n    }\n}\n";
+    assert_eq!(
+        wildcard_arms("planted.rs", planted_self),
+        [("planted.rs".to_owned(), "match self {".to_owned())],
+        "scanner positive control: Self:: arms inside impl Grants"
+    );
+    let other_self = "impl Delta {\n    fn f(&self) -> bool {\n        match self {\n            Self::Exchange => true,\n            _ => false,\n        }\n    }\n}\n";
+    assert!(
+        wildcard_arms("planted.rs", other_self).is_empty(),
+        "Self:: arms of other types are not in the census"
     );
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/mission_control");
     let mut files = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/mission_control.rs")];
