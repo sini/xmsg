@@ -60,7 +60,7 @@ SPAWN = """    #[cfg(test)]
     fn spawn_command_double("""
 REDRIVE = """    #[cfg(test)]
     pub(super) fn mutant_redrive_command(self: &Arc<Self>, row: Reservation) {
-        let request: PreparedRequest = serde_json::from_str(&row.request_json).unwrap();
+        let request = decode(&row.request_json).unwrap();
         let slot = self.commands.work_slot(&row.record_id, &self.config).unwrap();
         self.spawn_command_double(row, request, slot);
     }
