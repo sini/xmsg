@@ -79,6 +79,10 @@ use subtle::ConstantTimeEq;
 
 const FLOW_COOKIE: &str = "__Host-mc_flow";
 const SESSION_COOKIE: &str = "__Host-mc_session";
+// The callback answers a cross-site navigation from the issuer; it hands the session over in a
+// short-lived Lax cookie and /login/finish sets the Strict session cookie on a same-site request.
+const HANDOFF_COOKIE: &str = "__Host-mc_handoff";
+const HANDOFF_SECS: u64 = 60;
 const MAX_FORM: usize = 16_384;
 
 #[derive(Deserialize)]
@@ -961,13 +965,32 @@ impl Issuer {
         );
         set_cookie(
             &mut response,
-            SESSION_COOKIE,
+            HANDOFF_COOKIE,
             &issued.handle,
+            "Lax",
+            HANDOFF_SECS,
+        );
+        response
+    }
+
+    async fn login_finish(&self, headers: &header::HeaderMap) -> WebResponse {
+        let mut response = redirect("/");
+        set_cookie(&mut response, HANDOFF_COOKIE, "", "Lax", 0);
+        let Some(handle) = cookie(headers, HANDOFF_COOKIE) else {
+            return response;
+        };
+        let Ok(record) = self.admit(handle, Carrier::Cookie).await else {
+            return response;
+        };
+        set_cookie(
+            &mut response,
+            SESSION_COOKIE,
+            handle,
             "Strict",
-            issued
-                .record
+            record
                 .absolute_expires_at
-                .saturating_sub(issued.record.created_at) as u64,
+                .saturating_sub(now_epoch_secs())
+                .max(0) as u64,
         );
         response
     }
@@ -1090,6 +1113,7 @@ impl Issuer {
             route,
             "/" | "/login"
                 | "/login/callback"
+                | "/login/finish"
                 | "/logout"
                 | "/device"
                 | "/oauth/device_authorization"
@@ -1112,6 +1136,7 @@ impl Issuer {
                 self.callback(request.uri().query(), request.headers())
                     .await
             }
+            (Method::GET, "/login/finish") => self.login_finish(request.headers()).await,
             (Method::POST, "/logout") => self.logout(request).await,
             (Method::GET, "/") => match self.browser_reader(request.headers()).await {
                 Some((handle, record)) => {
@@ -1195,8 +1220,12 @@ impl Issuer {
         if !self.exact_origin(request.headers()) {
             return forbidden();
         }
+        let mut signed_out = redirect("/");
+        set_cookie(&mut signed_out, SESSION_COOKIE, "", "Strict", 0);
+        // An unknown, revoked or expired session has nothing to revoke: clear the cookie so a
+        // stale page can still sign out and land on the sign-in shell.
         let Some((handle, record)) = self.browser_reader(request.headers()).await else {
-            return denied();
+            return signed_out;
         };
         let Some(payload): Option<Logout> = form(request).await else {
             return forbidden();
@@ -1207,9 +1236,7 @@ impl Issuer {
         if self.authority.revoke(&record.record_id).is_err() {
             return unavailable();
         }
-        let mut response = redirect("/");
-        set_cookie(&mut response, SESSION_COOKIE, "", "Strict", 0);
-        response
+        signed_out
     }
 }
 

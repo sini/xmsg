@@ -246,16 +246,29 @@ def make_handler(state: FixtureState):
             elif path == "/login/callback":
                 tok = secrets.token_hex(16)
                 state.records[tok] = {"revoked": False}
-                body = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url=/\"><title>Signing in</title></head><body><main><p>Signed in. <a href=\"/\">Continue</a></p></main></body></html>"
+                body = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url=/login/finish\"><title>Signing in</title></head><body><main><p>Signed in. <a href=\"/login/finish\">Continue</a></p></main></body></html>"
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("Content-Security-Policy", CANONICAL_CSP)
-                self.send_header("Set-Cookie", f"__Host-mc_session={tok}; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=3600")
+                self.send_header("Set-Cookie", f"__Host-mc_handoff={tok}; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=60")
                 self.end_headers()
                 self.wfile.write(body)
+            elif path == "/login/finish":
+                handoff = None
+                for part in self.headers.get("Cookie", "").split(";"):
+                    k, _, v = part.strip().partition("=")
+                    if k == "__Host-mc_handoff" and v in state.records:
+                        handoff = v
+                self.send_response(303)
+                self.send_header("Location", "/")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Set-Cookie", "__Host-mc_handoff=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0")
+                if handoff:
+                    self.send_header("Set-Cookie", f"__Host-mc_session={handoff}; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=3600")
+                self.end_headers()
             elif path == "/v1/mission-control/snapshot/attention":
                 state.probe_count += 1
                 if state.probe_status == 302:
@@ -1273,6 +1286,40 @@ def main():
                     assert state.login_hits == 1, "logout re-triggered /login!"
                     assert len(state.records) == 1
                     assert all(r["revoked"] for r in state.records.values())
+                    ctx.close()
+
+                    # Stale sessions: a back-forward-cache restore re-bootstraps, and a revoked
+                    # session ends at a Signed out state offering Sign in, never a dead Sign out.
+                    ctx = browser.new_context()
+                    page = ctx.new_page()
+                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.locator("a[href='/login']").click()
+                    page.wait_for_selector("[data-connection-badge='Delayed']", timeout=5000)
+                    persisted = "(p) => { window.__stale = 1; window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: p })); }"
+                    page.evaluate(persisted, False)
+                    page.wait_for_timeout(300)
+                    assert page.evaluate("() => window.__stale") == 1, "a non-persisted pageshow must not reload"
+                    with page.expect_navigation(timeout=5000):
+                        page.evaluate(persisted, True)
+                    page.wait_for_selector("[data-connection-badge='Delayed']", timeout=5000)
+                    assert page.evaluate("() => window.__stale") is None, "a bfcache restore must reload the shell"
+                    for record in state.records.values():
+                        record["revoked"] = True
+                    state.ws_upgrade_status = 401
+                    state.probe_status = 401
+                    ws_send_close(state.ws_conns[-1], 4401, "session revoked")
+                    page.wait_for_selector("[data-signed-out='true']", timeout=5000)
+                    banner = page.locator(".mc-banner").text_content() or ""
+                    assert "Signed out" in banner, banner
+                    assert "request refused" not in (page.locator("body").text_content() or "")
+                    sign_in = page.locator(".mc-banner a[href='/login']")
+                    assert sign_in.count() == 1 and sign_in.text_content() == "Sign in"
+                    assert not page.locator("form[action='/logout']").is_visible(), "a dead session must not offer Sign out"
+                    state.ws_upgrade_status = 101
+                    state.probe_status = 200
+                    sign_in.click()
+                    page.wait_for_selector("[data-connection-badge='Delayed']", timeout=5000)
+                    assert page.locator("form[action='/logout']").is_visible()
                     ctx.close()
 
                     # LC-11: Executor sessions table (6 attention states, ready+address, hostile strings, unreachable stale, refused cleared)

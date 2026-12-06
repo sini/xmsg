@@ -83,6 +83,10 @@ class MissionControlClient {
   start(): void {
     window.addEventListener("hashchange", () => this.followHash());
     document.addEventListener("visibilitychange", () => this.renderNow());
+    // A page restored from the back-forward cache holds a stale synchronizer token and socket.
+    window.addEventListener("pageshow", (ev) => {
+      if (ev.persisted) window.location.reload();
+    });
     window.addEventListener("pagehide", () => {
       this.pane = null;
       this.harnessView = null;
@@ -997,6 +1001,8 @@ class MissionControlClient {
 
   private stopForReauth(): void {
     this.store.stoppedAuth = true;
+    // The shell's synchronizer token belongs to the dead session; offer Sign in only.
+    document.querySelector("form[action='/logout']")?.setAttribute("hidden", "");
     this.store.reconnecting = false;
     this.command = null;
     this.pendingLaunch = null;

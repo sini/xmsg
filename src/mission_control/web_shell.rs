@@ -48,7 +48,7 @@ pub(super) fn no_data_shell() -> String {
 }
 
 pub(super) fn callback_bridge() -> &'static str {
-    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url=/\"><title>Signing in</title></head><body><main><p>Signed in. <a href=\"/\">Continue</a></p></main></body></html>"
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url=/login/finish\"><title>Signing in</title></head><body><main><p>Signed in. <a href=\"/login/finish\">Continue</a></p></main></body></html>"
 }
 
 pub(super) fn authenticated_shell(csrf_token: &str, snapshot: Option<&Snapshot>) -> String {

@@ -17,6 +17,7 @@ message bus with durable custody across hosts and pods.
 - **Control who can launch with full access.** Full-access templates require `launch_unsafe` alongside `operate` and access to the executor node. After upgrading, owners using the owner preset must sign in again and re-mint machine tokens issued under that preset. [Grant permissions](#mission-control-grants).
 - **Load earlier activity.** Channel and Graph fill in retained activity when an owner opens them. **Load older** pages back to the collector's retention limit. [History backfill](#history-backfill).
 - **Update approval-channel settings.** Use `approval_socket` and `approval_credential_file` in place of the former `human_*` settings, and use `xmsg-executor approval`. [Renamed settings](/reference/executor-contracts/#renamed-configuration).
+- **Sign out after a session ends.** Sign out works even when an upgrade, an administrator or expiry has already ended the session. A page that has lost its session offers Sign in, and a page restored from the browser's back-forward cache reloads. [Sign in and sign out](#sign-in-and-sign-out).
 - **Planned pane view.** Owners will be able to watch an opted-in local tmux pane as read-only text in Mission Control. Anything visible in that pane, including secrets, may appear in the browser.
 
 ## The honest boundary
@@ -38,6 +39,23 @@ verified email address per line. In Home Manager, this keeps the addresses out
 of the generated store configuration. The collector reads the file at
 startup. See the [Mission Control issuer setup](/operations/fleet-observer/#mission-control-issuer)
 for file permissions and collector service options.
+
+### Sign in and sign out
+
+**Sign in** sends you to your identity provider. When you come back,
+Mission Control sets its session cookie on a same-site step (`/login/finish`)
+and then loads a fresh page, so a new session always replaces an older cookie in
+that browser.
+
+**Sign out** ends the session and returns you to the Sign-in page. If the
+session has already ended, for example because an upgrade or an administrator
+revoked it or because it expired, Sign out still clears the cookie and returns
+you to the Sign-in page.
+
+When an open page loses its session, it shows **Signed out** with a **Sign in**
+link in place of the roster, and it hides **Sign out**. A page that the browser
+restores from its back-forward cache (Back, or reopening a suspended tab) reloads
+itself, so it never reuses an old session's token or connection.
 
 ## Planned fleet tree
 

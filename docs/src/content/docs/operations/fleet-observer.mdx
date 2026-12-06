@@ -553,9 +553,17 @@ a target while the upstream is reachable and issued a refresh token.
 `GET /` serves a static Sign-in shell whenever no valid `__Host-mc_session`
 cookie is present (without auto-redirecting to `/login`), and serves a static
 no-data shell on cross-site arrivals even while signed in. `GET /login/callback`
-answers `200` with a same-origin `<meta http-equiv="refresh" content="0;url=/">`
-and link so the `SameSite=Strict` session cookie attaches on the hop to `/`.
-`POST /logout` revokes the session record, clears the cookie, and redirects to `/`.
+answers the identity provider's cross-site redirect with `200`, a `SameSite=Lax`
+`__Host-mc_handoff` cookie that lasts 60 seconds, and a same-origin
+`<meta http-equiv="refresh" content="0;url=/login/finish">` and link.
+`GET /login/finish` is a same-site request. It sets the `SameSite=Strict`
+`__Host-mc_session` cookie from the handoff, clears the handoff, and redirects
+to `/`. A missing or dead handoff only clears the handoff cookie.
+`POST /logout` with the exact Origin revokes a live session (its synchronizer
+token is required, and the revocation is audited), clears the cookie and
+redirects to `/`. A missing, unknown, revoked or expired session gets the same
+cookie clear and redirect. A request without the exact Origin is refused with
+`403`.
 The automated `mission-control-browser` check now exercises this live path
 through a loopback HTTPS reverse proxy, a cross-site HTTPS OIDC IdP, and a real
 `xmsg observe-collector` polling a mTLS source node; `mission-control.web`

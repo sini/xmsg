@@ -204,8 +204,9 @@ export class RosterRenderer {
     if (store.stoppedIncompatible) {
       banner.appendChild(el("span", "mc-error", "client incompatible"));
     } else if (store.stoppedAuth) {
-      banner.appendChild(el("span", "mc-error", "Session expired or revoked."));
-      const reauth = el("a", "mc-btn", "Re-authenticate");
+      banner.setAttribute("data-signed-out", "true");
+      banner.appendChild(el("span", "mc-error", "Signed out: this session expired or was revoked."));
+      const reauth = el("a", "mc-btn", "Sign in");
       reauth.setAttribute("href", "/login");
       banner.appendChild(reauth);
     } else if (store.defectMessage) {

@@ -5,6 +5,13 @@
     let
       package = inputs.xmsg.packages.${system}.default;
       py = pkgs.python3.withPackages (ps: [ ps.playwright ]);
+      # Safari's engine for the cross-site session handoff; headless WPE needs a software EGL.
+      webkit = pkgs.playwright-driver.browsers.override {
+        withChromium = false;
+        withChromiumHeadlessShell = false;
+        withFirefox = false;
+        withWebkit = true;
+      };
     in
     {
       checks = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
@@ -37,6 +44,14 @@
                 --xmsg-bin "${package}/bin/xmsg" \
                 --assets-dir assets/mc-roster \
                 --chromium "${lib.getExe pkgs.chromium}" | tee "$out/tmjs-wr8b-live-acceptance.log"
+              PLAYWRIGHT_BROWSERS_PATH="${webkit}" \
+                __EGL_VENDOR_LIBRARY_FILENAMES="${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json" \
+                LIBGL_ALWAYS_SOFTWARE=1 \
+                LD_LIBRARY_PATH="${pkgs.mesa}/lib:${pkgs.libglvnd}/lib" \
+                python3 tests/tmjs_wr8b_live_acceptance.py \
+                --xmsg-bin "${package}/bin/xmsg" \
+                --assets-dir assets/mc-roster \
+                --engine webkit | tee "$out/tmjs-wr8b-webkit-handoff.log"
             '';
       };
     };

@@ -748,20 +748,24 @@ A non-loopback collector listener requires configured server TLS.
 roster plus hash-pinned `/assets/mc-roster.<hash>.{js,css}` on same-origin or
 `none` navigations under a strict `'self'` CSP with
 `require-trusted-types-for 'script'`. `GET /login/callback` returns `200` with
-a same-origin refresh to `/`, and `POST /logout` redirects to `/`.
+a same-origin refresh to `/login/finish`, which sets the session cookie and
+redirects to `/`. `POST /logout` redirects to `/`.
 
 | Route | Credential or flow |
 | --- | --- |
 | `GET /login` | Begins authorization code login with PKCE S256, state, and nonce |
-| `GET /login/callback` | Consumes the matching single-use state and `__Host-mc_flow` cookie |
-| `POST /logout` | Revokes the browser session with exact Origin and a synchronizer token |
+| `GET /login/callback` | Consumes the matching single-use state and `__Host-mc_flow` cookie; sets the 60-second `__Host-mc_handoff` cookie |
+| `GET /login/finish` | Exchanges `__Host-mc_handoff` for the `__Host-mc_session` cookie and clears the handoff |
+| `POST /logout` | With exact Origin: revokes a live browser session (synchronizer token required) and clears the cookie; clears the cookie of a missing, unknown, revoked or expired session |
 | `POST /oauth/device_authorization` | Starts a device grant for the configured native client ID |
 | `GET /device` and `POST /device` | Browser review and approval or denial, with exact Origin and a synchronizer token for POST |
 | `POST /oauth/token` | Polls the device grant with its original client ID |
 
-Both cookies are host-only, Secure and HttpOnly with `Path=/`. The
+All three cookies are host-only, Secure and HttpOnly with `Path=/`. The
 flow cookie uses SameSite=Lax so the upstream top-level redirect carries it.
-The `__Host-mc_session` browser cookie uses SameSite=Strict. Native handles use
+The handoff cookie uses SameSite=Lax because the callback answers a cross-site
+navigation. The `__Host-mc_session` browser cookie uses SameSite=Strict and is
+set only on the same-site `/login/finish` response. Native handles use
 `Authorization: Bearer`. A successful device poll consumes the grant and
 returns `access_token`, `token_type`, and `expires_in` with
 `Cache-Control: no-store`. Early polls get `slow_down`. Each early poll

@@ -6,7 +6,9 @@ Exercises a real `xmsg observe-collector` binary with:
 - cross-site HTTPS OIDC IdP (`https://localhost:<port>`);
 - loopback HTTPS reverse proxy (`https://127.0.0.1:<port>`) forwarding HTTP + WebSocket;
 - Playwright/Chromium verifying WR-1, WR-2, WR-5 (Delayed, current §2.12),
-  authenticated SSR/WS projection, and identical checked-in asset hashes.
+  authenticated SSR/WS projection, and identical checked-in asset hashes;
+- `--engine webkit`: the cross-site login (callback -> /login/finish -> / -> WS) under WebKit,
+  replacing a stale session cookie and serving a fresh tab.
 """
 
 import argparse
@@ -483,11 +485,40 @@ def start_reverse_proxy(pki: dict, proxy_port: int, backend_port: int, mutant: s
     return srv
 
 
+def session_handoff(browser, proxy_origin: str, collector_log: Path) -> None:
+    """Cross-site login over a stale session cookie: the new session replaces it and serves a fresh tab."""
+    ctx = browser.new_context(ignore_https_errors=True)
+    ctx.add_cookies([{
+        "name": "__Host-mc_session", "value": "stale-revoked-handle", "url": f"{proxy_origin}/",
+        "secure": True, "httpOnly": True, "sameSite": "Strict",
+    }])
+    page = ctx.new_page()
+    page.goto(f"{proxy_origin}/", wait_until="domcontentloaded")
+    assert page.locator("form[action='/logout']").count() == 0, "a stale cookie must not authenticate"
+    page.locator("a[href='/login']").click()
+    try:
+        page.wait_for_selector("[data-connection-badge='Delayed']", timeout=15000)
+    except Exception as exc:
+        raise RuntimeError(f"{exc}\nURL: {page.url}\nBODY:\n{page.inner_html('body')}\nCOLLECTOR_LOG:\n{collector_log.read_text()}") from exc
+    assert urllib.parse.urlparse(page.url).path == "/", page.url
+    jar = {c["name"]: c for c in ctx.cookies(proxy_origin)}
+    session = jar.get("__Host-mc_session")
+    assert session and session["value"] != "stale-revoked-handle", jar
+    assert session["sameSite"] == "Strict", session
+    assert "__Host-mc_handoff" not in jar, jar
+    fresh = ctx.new_page()
+    fresh.goto(f"{proxy_origin}/", wait_until="domcontentloaded")
+    fresh.wait_for_selector("[data-connection-badge='Delayed']", timeout=15000)
+    assert fresh.locator("form[action='/logout']").count() == 1
+    ctx.close()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--xmsg-bin", required=True)
     ap.add_argument("--assets-dir", required=True)
     ap.add_argument("--chromium", default="")
+    ap.add_argument("--engine", default="chromium", choices=["chromium", "webkit"])
     ap.add_argument("--evidence-dir", default="")
     ap.add_argument("--mutant", default="none", choices=["none", "asset-hash", "asset-bytes", "proxy-drop-upgrade"])
     args = ap.parse_args()
@@ -508,7 +539,8 @@ def main() -> int:
         src_srv, src_port = start_source_node(pki, src_state)
 
         idp_port = free_port()
-        idp_origin = f"https://127.0.0.1:{idp_port}"
+        # A different site from the proxy origin, so the callback is a cross-site navigation.
+        idp_origin = f"https://localhost:{idp_port}"
         idp_hits = []
         idp_srv = start_oidc_idp(pki, idp_origin, idp_port, idp_hits)
 
@@ -585,8 +617,17 @@ def main() -> int:
                 launch_kw["executable_path"] = args.chromium
 
             with sync_playwright() as p:
+                if args.engine == "webkit":
+                    browser = p.webkit.launch(headless=True)
+                    try:
+                        session_handoff(browser, proxy_origin, collector_log)
+                    finally:
+                        browser.close()
+                    print("WR-8b live collector WebKit session handoff PASS")
+                    return 0
                 browser = p.chromium.launch(**launch_kw)
                 try:
+                    session_handoff(browser, proxy_origin, collector_log)
                     # 1. WR-1 + identical CSS hash on unauthenticated GET /
                     ctx = browser.new_context(ignore_https_errors=True)
                     page = ctx.new_page()

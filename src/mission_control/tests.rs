@@ -564,9 +564,34 @@ async fn login_with_claims(
     for (claim, value) in claims {
         oidc.set_code_claim(&code, claim, value.clone());
     }
-    issuer
+    let callback = issuer
         .callback(Some(&format!("code={code}&state={state}")), &headers)
-        .await
+        .await;
+    with_finish(issuer, callback).await
+}
+
+/// Completes the browser flow: the callback's bridge, carrying the session cookie that the
+/// same-site `/login/finish` hop sets from the callback's handoff cookie.
+pub(super) async fn with_finish(issuer: &Issuer, mut callback: WebResponse) -> WebResponse {
+    let handoff = callback
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find(|line| line.starts_with(&format!("{HANDOFF_COOKIE}=")))
+        .map(|line| line.split(';').next().unwrap().to_owned());
+    if let Some(handoff) = handoff {
+        let mut headers = header::HeaderMap::new();
+        headers.insert(header::COOKIE, handoff.parse().unwrap());
+        let finish = issuer.login_finish(&headers).await;
+        assert_eq!(finish.status(), StatusCode::SEE_OTHER);
+        for value in finish.headers().get_all(header::SET_COOKIE) {
+            callback
+                .headers_mut()
+                .append(header::SET_COOKIE, value.clone());
+        }
+    }
+    callback
 }
 
 #[tokio::test]
@@ -811,12 +836,54 @@ async fn flow_cookie_and_callback_are_bound_single_use_and_expiring() {
         StatusCode::UNAUTHORIZED
     );
 
-    let accepted = login(&issuer, &oidc).await;
+    // The callback answers a cross-site navigation: it sets only the Lax handoff, never the
+    // Strict session cookie, and bridges to the same-site /login/finish.
+    let begin = issuer.begin().unwrap();
+    let headers = request_cookie(&begin, FLOW_COOKIE);
+    let (code, state) = oidc.authorize(begin.headers()[header::LOCATION].to_str().unwrap());
+    let accepted = issuer
+        .callback(Some(&format!("code={code}&state={state}")), &headers)
+        .await;
     assert_eq!(accepted.status(), StatusCode::OK);
-    let session = set_cookie_header(&accepted, SESSION_COOKIE);
+    assert!(!accepted
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .any(|v| v.to_str().unwrap().starts_with("__Host-mc_session=")));
+    let handoff = set_cookie_header(&accepted, HANDOFF_COOKIE);
+    assert!(handoff.starts_with("__Host-mc_handoff="));
+    assert!(handoff.ends_with("; Secure; HttpOnly; Path=/; SameSite=Lax; Max-Age=60"));
+    let finish = issuer
+        .login_finish(&request_cookie(&accepted, HANDOFF_COOKIE))
+        .await;
+    assert_eq!(finish.status(), StatusCode::SEE_OTHER);
+    assert_eq!(finish.headers()[header::LOCATION], "/");
+    let session = set_cookie_header(&finish, SESSION_COOKIE);
     assert!(session.starts_with("__Host-mc_session="));
     assert!(session.contains("; Secure; HttpOnly; Path=/; SameSite=Strict;"));
+    assert_eq!(
+        session.split(';').next().unwrap()["__Host-mc_session=".len()..],
+        handoff.split(';').next().unwrap()["__Host-mc_handoff=".len()..]
+    );
+    assert!(set_cookie_header(&finish, HANDOFF_COOKIE).ends_with("Max-Age=0"));
     assert_eq!(issuer.authority.list().unwrap().len(), 1);
+
+    // Without a handoff, or with one that names no live session, finish only clears the handoff.
+    for cookie in [None, Some("__Host-mc_handoff=not-a-session")] {
+        let mut headers = header::HeaderMap::new();
+        if let Some(cookie) = cookie {
+            headers.insert(header::COOKIE, cookie.parse().unwrap());
+        }
+        let finish = issuer.login_finish(&headers).await;
+        assert_eq!(finish.status(), StatusCode::SEE_OTHER);
+        let set: Vec<_> = finish
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .collect();
+        assert_eq!(set.len(), 1, "{cookie:?}");
+        assert!(set[0].to_str().unwrap().starts_with("__Host-mc_handoff=;"));
+    }
 }
 
 struct TestServer {
@@ -1122,6 +1189,7 @@ async fn upstream_refresh_is_encrypted_rotates_and_rechecks_entitlement() {
     let accepted = issuer
         .callback(Some(&format!("code={code}&state={state}")), &flow_headers)
         .await;
+    let accepted = with_finish(&issuer, accepted).await;
     assert_eq!(accepted.status(), StatusCode::OK);
     let issued_files = state_files(&directory);
     let headers = request_cookie(&accepted, SESSION_COOKIE);
@@ -1277,8 +1345,8 @@ async fn callback_bridge_and_root_fetch_metadata_shells() {
     assert!(session_cookie.contains("SameSite=Strict"));
     let cb_body =
         String::from_utf8_lossy(&cb.into_body().collect().await.unwrap().to_bytes()).into_owned();
-    assert!(cb_body.contains("<meta http-equiv=\"refresh\" content=\"0;url=/\">"));
-    assert!(cb_body.contains("<a href=\"/\">Continue</a>"));
+    assert!(cb_body.contains("<meta http-equiv=\"refresh\" content=\"0;url=/login/finish\">"));
+    assert!(cb_body.contains("<a href=\"/login/finish\">Continue</a>"));
     assert!(!cb_body.contains("alice@example.org"));
 
     // 2. GET / with no cookie NEVER 303s to /login regardless of Sec-Fetch-Site, and omits logout form/bundle
@@ -1365,6 +1433,100 @@ async fn callback_bridge_and_root_fetch_metadata_shells() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn logout_clears_stale_sessions_behind_the_origin_check() {
+    let oidc = Fixture::new_at(now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let issuer = issuer(&oidc, &directory, false).await;
+    let revokes = |issuer: &Issuer| {
+        issuer
+            .authority
+            .audit_records()
+            .unwrap()
+            .iter()
+            .filter(|row| row.action == "revoke")
+            .count()
+    };
+    for state in ["none", "unknown", "revoked", "expired", "idle", "valid"] {
+        for origin in [true, false] {
+            let handle = match state {
+                "none" => None,
+                "unknown" => Some("not-a-session-handle".to_owned()),
+                _ => {
+                    let cb = login(&issuer, &oidc).await;
+                    let cookie = set_cookie_header(&cb, SESSION_COOKIE);
+                    let handle =
+                        cookie.split(';').next().unwrap()[SESSION_COOKIE.len() + 1..].to_owned();
+                    let record = issuer.admit(&handle, Carrier::Cookie).await.unwrap();
+                    match state {
+                        "revoked" => issuer.authority.revoke(&record.record_id).unwrap(),
+                        "expired" => set_expired(&issuer, &record, true),
+                        "idle" => set_expired(&issuer, &record, false),
+                        _ => {}
+                    }
+                    Some(handle)
+                }
+            };
+            let cookie = handle.as_ref().map(|h| format!("{SESSION_COOKIE}={h}"));
+            let form = format!("csrf={}", csrf(handle.as_deref().unwrap_or("")));
+            let mut headers = vec![("content-type", "application/x-www-form-urlencoded")];
+            if let Some(cookie) = &cookie {
+                headers.push(("cookie", cookie));
+            }
+            if origin {
+                headers.push(("origin", "https://collector.example"));
+            }
+            let before = revokes(&issuer);
+            let (status, hdrs, body) = send_to_issuer(
+                &issuer,
+                None,
+                Method::POST,
+                "/logout",
+                headers,
+                form.as_bytes(),
+            )
+            .await;
+            let case = format!("{state} origin={origin}");
+            if !origin {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{case}: {body}");
+                assert!(hdrs.get(header::SET_COOKIE).is_none(), "{case}");
+                assert_eq!(revokes(&issuer), before, "{case}");
+                continue;
+            }
+            assert_eq!(status, StatusCode::SEE_OTHER, "{case}: {body}");
+            assert_eq!(hdrs[header::LOCATION], "/", "{case}");
+            let cleared = hdrs[header::SET_COOKIE].to_str().unwrap();
+            assert!(
+                cleared.starts_with(&format!("{SESSION_COOKIE}=;"))
+                    && cleared.contains("Max-Age=0"),
+                "{case}: {cleared}"
+            );
+            let audited = usize::from(state == "valid");
+            assert_eq!(revokes(&issuer), before + audited, "{case}");
+        }
+    }
+
+    // A live session still needs its synchronizer token.
+    let cb = login(&issuer, &oidc).await;
+    let cookie = set_cookie_header(&cb, SESSION_COOKIE);
+    let cookie = cookie.split(';').next().unwrap();
+    let (status, hdrs, _) = send_to_issuer(
+        &issuer,
+        None,
+        Method::POST,
+        "/logout",
+        vec![
+            ("cookie", cookie),
+            ("origin", "https://collector.example"),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        format!("csrf={}", csrf("stale-page-handle")).as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(hdrs.get(header::SET_COOKIE).is_none());
 }
 
 #[tokio::test]
