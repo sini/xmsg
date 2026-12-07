@@ -76,6 +76,16 @@ fn starter_composer_ready(harness: &Harness, pane: &str) -> bool {
         })
 }
 
+fn confirm_starter_composer(harness: &Harness, previous: &mut bool, ready: bool) -> bool {
+    // agy can paint the markers before its composer is ready to receive input.
+    let consecutive = std::mem::replace(previous, ready) && ready;
+    if matches!(harness, Harness::Agy) {
+        consecutive
+    } else {
+        ready
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TerminalExec {
@@ -821,6 +831,7 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         if terminal.starter {
             startup_marker.phase = crate::protocol::StartupPhase::TerminalComposer;
             startup_marker.write(directory)?;
+            let mut previous = false;
             loop {
                 if Instant::now() >= ready_by {
                     startup_marker.timed_out = true;
@@ -830,7 +841,8 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
                 if !alive(attach.pid) {
                     return Err(SupervisorError::BackendUnavailable);
                 }
-                if adapter.composer_ready(&attach, &harness, ready_by) {
+                let ready = adapter.composer_ready(&attach, &harness, ready_by);
+                if confirm_starter_composer(&harness, &mut previous, ready) {
                     break;
                 }
                 std::thread::sleep(
@@ -1331,6 +1343,23 @@ pub(crate) fn exec(manifest: &Path) -> ErrorCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_starter_waits_through_a_transient_agy_paint() {
+        let harness = Harness::Agy;
+        let composer = ">\n? for shortcuts";
+        let captures = ["", composer, ">\n", composer, composer, composer];
+        let mut previous = false;
+        let submission = captures.iter().position(|pane| {
+            let ready = starter_composer_ready(&harness, pane);
+            confirm_starter_composer(&harness, &mut previous, ready)
+        });
+        assert_eq!(
+            submission,
+            Some(4),
+            "starter submitted before the stable agy composer"
+        );
+    }
 
     #[test]
     fn terminal_starter_requires_its_harness_composer_and_no_dialog() {
