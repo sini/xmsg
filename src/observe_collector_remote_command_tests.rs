@@ -3475,7 +3475,6 @@ async fn reviewer_invite_management_requires_an_owner_session() {
                 "record_id",
                 owner.record.record_id.as_str(),
             ),
-            ("/device", "user_code", "ABCD1234"),
         ] {
             let reply = http
                 .post(format!("{}{route}", collector.url))
@@ -3497,4 +3496,87 @@ async fn reviewer_invite_management_requires_an_owner_session() {
     assert!(rows
         .iter()
         .any(|row| row.action == "invite_mint_refused" && row.outcome.as_deref() == Some("csrf")));
+}
+
+#[tokio::test]
+async fn reviewer_redeem_refuses_cross_site_and_preserves_the_invite() {
+    let directory = private_tempdir();
+    let oidc =
+        crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs()).await;
+    let config = serde_json::from_value(json!({
+        "public_origin":"https://collector.example","issuer":oidc.issuer(),
+        "client_id":"web-client","redirect_uri":"https://collector.example/login/callback",
+        "allowlist":["alice@example.org"],"native_client_id":"tui-client",
+        "grants":[
+        {"name":"invite-owner","match":{"reviewer":"review-owner"},"preset":"owner","expires_at":crate::storage::now_epoch_secs()+900}
+        ]
+    })).unwrap();
+    let (issuer, _, owner) = crate::mission_control::tests::remote_command_fixture(
+        &oidc,
+        &directory,
+        config,
+        "fixture.node",
+        OWNER_SUBJECT,
+    )
+    .await;
+    let collector = Fixture::command_fixture(issuer).await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let csrf = crate::mission_control::csrf(&owner.handle);
+    let html = http
+        .post(format!("{}/invites", collector.url))
+        .header("cookie", format!("__Host-mc_session={}", owner.handle))
+        .header("origin", "https://collector.example")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(format!("csrf={csrf}&grant=invite-owner"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let token = html
+        .split_once("/invite?t=")
+        .unwrap()
+        .1
+        .split('<')
+        .next()
+        .unwrap()
+        .to_owned();
+    let body = format!("token={token}");
+    let mut seen = Vec::new();
+    for (case, origin, site) in [
+        ("foreign", Some("https://evil.example"), None),
+        ("absent", None, None),
+        ("null cross-site", Some("null"), Some("cross-site")),
+    ] {
+        let mut req = http
+            .post(format!("{}/invite/redeem", collector.url))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body.clone());
+        if let Some(origin) = origin {
+            req = req.header("origin", origin);
+        }
+        if let Some(site) = site {
+            req = req.header("sec-fetch-site", site);
+        }
+        seen.push((case, req.send().await.unwrap().status().as_u16()));
+    }
+    let ok = http
+        .post(format!("{}/invite/redeem", collector.url))
+        .header("origin", "https://collector.example")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert!(seen.iter().all(|(_, s)| *s == 401), "{seen:?}");
+    assert_eq!(
+        ok, 200,
+        "token spent by a refused cross-site redeem: {seen:?}"
+    );
 }

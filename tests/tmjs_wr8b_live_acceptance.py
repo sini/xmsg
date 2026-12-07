@@ -547,7 +547,10 @@ def reviewer_handoff(browser, proxy_origin: str) -> None:
         assert confirm.status == 200
         assert confirm.header_value("referrer-policy") == "no-referrer"
         assert "frame-ancestors 'none'" in confirm.header_value("content-security-policy")
-        assert "Sign in as fixture-reviewer" in page.locator("main").inner_text()
+        details = page.locator("main").inner_text()
+        assert "Sign in as fixture-reviewer" in details
+        assert "Grant preset: owner." in details
+        assert "Link expires:" in details and "UTC." in details
         assert "replaces the current session" in page.locator("main").inner_text()
     page.get_by_role("button", name="Sign in as reviewer").click()
     page.locator("form[action='/logout']").wait_for(timeout=15000)

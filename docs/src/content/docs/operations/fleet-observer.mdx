@@ -637,8 +637,9 @@ subcommand.
 
 <Status id="mission-control.grants" />
 
-Set `grants` under `mission_control` to configure email and group admissions.
-Each entry has one `match` selector, one preset, and an explicit expiry.
+Set `grants` under `mission_control` to configure subject, email, group,
+and reviewer admissions. Each entry has one `match` selector, a preset or
+explicit permissions, and an explicit expiry.
 Email selectors depend on the provider returning `email_verified: true`.
 Check this claim before relying on an email entry to narrow a group grant.
 An `expires_at` value of `"never"` keeps the grant eligible between sessions.
@@ -680,6 +681,17 @@ limits and conflict rules. The collector independently reads the configured
 `grants_groups_claim` and `viewer_groups_claim` keys in the verified ID token.
 Both default to `groups`. A group grant delegates access to the people who
 manage that group's membership at the identity provider.
+
+A `match: {"reviewer": "<label>"}` entry binds an owner-issued invite to a
+unique reviewer label. It requires a finite Unix-second `expires_at` and
+matches only invite redemption. A reviewer-only `grants` list enables the
+general grant resolver, which still considers the existing owner allowlist
+on sign-in. See [Reviewer invite links](/mission-control/#reviewer-invite-links).
+
+The `mission_control.reviewer` object has two optional fields.
+`invite_ttl_secs` defaults to 900 seconds and accepts 1–3,600 seconds.
+`pending_invites` defaults to 16 and caps the number of unspent,
+unexpired links.
 
 For Kanidm, add `groups` to the Mission Control OAuth client's scope mapping
 before or with the collector's first group grant. For example, a Nix

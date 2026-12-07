@@ -2,6 +2,12 @@ use super::*;
 
 pub(in crate::mission_control) const REVIEWER_ISSUER: &str = "urn:xmsg:mission-control:reviewer";
 
+pub(in crate::mission_control) struct InvitePreview {
+    pub label: String,
+    pub preset: Option<GrantPreset>,
+    pub expires_at: i64,
+}
+
 #[derive(Debug)]
 pub(in crate::mission_control) struct PendingInvite {
     pub invite_id: String,
@@ -122,20 +128,26 @@ impl Authority {
         Ok(token)
     }
 
-    pub(in crate::mission_control) fn invite_label(&self, token: &str) -> Result<Option<String>> {
+    pub(in crate::mission_control) fn invite_preview(
+        &self,
+        token: &str,
+    ) -> Result<Option<InvitePreview>> {
         let Ok(digest) = handle_digest(token) else {
             return Ok(None);
         };
         let state = self.locked()?;
         let at = now();
-        let row: Option<(String, String)> = state.conn.query_row(
-            "SELECT grant_name,label FROM reviewer_invites WHERE digest=?1 AND state='pending' AND expires_at>?2",
-            params![digest.as_slice(),at], |row| Ok((row.get(0)?,row.get(1)?)),
+        let row: Option<(String, String, i64)> = state.conn.query_row(
+            "SELECT grant_name,label,expires_at FROM reviewer_invites WHERE digest=?1 AND state='pending' AND expires_at>?2",
+            params![digest.as_slice(),at], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
         ).optional()?;
-        Ok(row.and_then(|(grant, label)| {
-            invite_grant(&state.grant_policy, &grant, at)
-                .is_some_and(|(_, current)| current == label)
-                .then_some(label)
+        Ok(row.and_then(|(grant, label, expires_at)| {
+            let (entry, current) = invite_grant(&state.grant_policy, &grant, at)?;
+            (current == label).then(|| InvitePreview {
+                label,
+                preset: entry.preset,
+                expires_at: expires_at.min(entry.expiry_limit()),
+            })
         }))
     }
 
@@ -422,11 +434,19 @@ mod tests {
         let token = authority.mint_invite(id, "review-viewer", 900, 1).unwrap();
         assert!(authority.mint_invite(id, "review-viewer", 900, 1).is_err());
         assert_eq!(
-            authority.invite_label(&token).unwrap().as_deref(),
+            authority
+                .invite_preview(&token)
+                .unwrap()
+                .map(|preview| preview.label)
+                .as_deref(),
             Some("r-viewer")
         );
         assert_eq!(
-            authority.invite_label(&token).unwrap().as_deref(),
+            authority
+                .invite_preview(&token)
+                .unwrap()
+                .map(|preview| preview.label)
+                .as_deref(),
             Some("r-viewer")
         );
         let db = std::fs::read(dir.path().join("authority.sqlite")).unwrap();
@@ -534,6 +554,37 @@ mod tests {
         assert_eq!(pending.len(), 1);
         authority.revoke_invite(id, &pending[0].invite_id).unwrap();
         assert!(authority.redeem_invite(&revoke).is_err());
+        let rows = authority.audit_records().unwrap();
+        let invite_id = pending[0].invite_id.as_str();
+        assert!(
+            rows.iter().any(|row| row.action == "invite_mint"
+                && row.principal.as_deref() == Some(owner.record.principal.as_str())
+                && row.record_id.as_deref() == Some(id)
+                && row.grant_name.as_deref() == Some("review-owner")
+                && row.outcome.as_deref() == Some(invite_id)),
+            "invite_mint audit missing"
+        );
+        assert!(
+            rows.iter().any(|row| row.action == "invite_revoke"
+                && row.principal.as_deref() == Some(owner.record.principal.as_str())
+                && row.record_id.as_deref() == Some(id)
+                && row.outcome.as_deref() == Some(invite_id)),
+            "invite_revoke audit missing"
+        );
+        assert!(
+            rows.iter().any(|row| row.action == "reviewer_revoke"
+                && row.principal.as_deref() == Some(reviewer.record.principal.as_str())
+                && row.record_id.as_deref() == Some(reviewer_id)
+                && row.outcome.as_deref() == Some(owner.record.principal.as_str())),
+            "reviewer_revoke audit missing"
+        );
+        assert!(
+            rows.iter().any(|row| row.action == "invite_redeem_refused"
+                && row.principal.is_none()
+                && row.grant_name.as_deref() == Some("review-owner")
+                && row.outcome.as_deref() == Some(invite_id)),
+            "invite_redeem_refused audit missing"
+        );
         let state = authority.locked().unwrap();
         for table in [
             "general_principals",
@@ -589,5 +640,37 @@ mod tests {
             )
             .unwrap();
         assert_eq!(actor, reviewer.record.principal);
+    }
+    #[test]
+    fn unknown_invite_token_does_not_write_audit_and_session_expiry_is_bounded() {
+        let (_dir, config, authority, owner) = fixture();
+        let count = |a: &Authority| -> i64 {
+            a.locked()
+                .unwrap()
+                .conn
+                .query_row("SELECT count(*) FROM audit", [], |r| r.get(0))
+                .unwrap()
+        };
+        let before = count(&authority);
+        assert!(authority.redeem_invite(&opaque().unwrap()).is_err());
+        assert_eq!(
+            count(&authority),
+            before,
+            "unknown token wrote an audit row"
+        );
+        let token = authority
+            .mint_invite(&owner.record.record_id, "review-owner", 900, 16)
+            .unwrap();
+        let reviewer = authority.redeem_invite(&token).unwrap();
+        let entry = config
+            .grant_policy
+            .entries
+            .iter()
+            .find(|e| e.name == "review-owner")
+            .unwrap();
+        assert!(
+            reviewer.record.absolute_expires_at <= entry.expiry_limit(),
+            "outlives entry"
+        );
     }
 }

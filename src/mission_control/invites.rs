@@ -136,14 +136,23 @@ impl Issuer {
         let Some(Query { t }) = query.and_then(|query| form_decode(query.as_bytes())) else {
             return denied();
         };
-        let Ok(Some(label)) = self.authority.invite_label(&t) else {
+        let Ok(Some(preview)) = self.authority.invite_preview(&t) else {
             return denied();
         };
-        let label = escape_html(&label);
+        let label = escape_html(&preview.label);
+        let preset = preview
+            .preset
+            .map_or("Custom permissions", |preset| preset.name());
+        let expires = chrono::DateTime::<chrono::Utc>::from_timestamp(preview.expires_at, 0)
+            .map_or_else(
+                || preview.expires_at.to_string(),
+                |time| time.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+            );
         let token = escape_html(&t);
         let mut page = response(StatusCode::OK, HTML, format!(
             "<!doctype html><title>Confirm reviewer sign-in</title><main><h1>Confirm reviewer sign-in</h1>\
              <p>Sign in as {label}. This replaces the current session in this browser.</p>\
+             <p>Grant preset: {preset}. Link expires: {expires}.</p>\
              <form method=post action=/invite/redeem><input type=hidden name=token value=\"{token}\">\
              <button>Sign in as reviewer</button></form></main>"
         ));
