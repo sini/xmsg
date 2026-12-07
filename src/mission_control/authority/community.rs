@@ -422,11 +422,20 @@ impl Authority {
 
     /// Audits a verified identity an entry's admission filter refused. No identity is stored.
     pub(crate) fn community_admit_refused(&self, provider: &str) -> Result<()> {
+        self.community_event(provider, "community_admit_refused")
+    }
+
+    /// Audits an entry whose issuer could not be discovered; the entry stays disabled.
+    pub(crate) fn community_provider_unavailable(&self, provider: &str) -> Result<()> {
+        self.community_event(provider, "community_provider_unavailable")
+    }
+
+    fn community_event(&self, provider: &str, action: &str) -> Result<()> {
         let mut state = self.locked()?;
         let tx = state.conn.transaction()?;
         tx.execute(
-            "INSERT INTO audit(at, action, via) VALUES (?1, 'community_admit_refused', ?2)",
-            params![now(), provider],
+            "INSERT INTO audit(at, action, via) VALUES (?1, ?2, ?3)",
+            params![now(), action, provider],
         )?;
         tx.commit()?;
         Ok(())

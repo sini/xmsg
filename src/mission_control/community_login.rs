@@ -33,7 +33,6 @@ pub(crate) struct LoginBudget {
     config: CommunityConfig,
     flows: Arc<Mutex<Flows>>,
     handshakes: Arc<Semaphore>,
-    global_handshakes: Arc<Semaphore>,
     exchanges: Arc<Semaphore>,
 }
 
@@ -60,23 +59,18 @@ impl Drop for FlowPermit {
 
 pub(crate) struct HandshakePermit {
     _community: OwnedSemaphorePermit,
-    _global: OwnedSemaphorePermit,
 }
 
 impl LoginBudget {
-    /// `global_handshakes` is the collector's `pending_handshakes_global` pool; community
-    /// handshakes hold at most a quarter of `global_size` of it, so none below four.
-    pub(crate) fn new(
-        config: CommunityConfig,
-        global_handshakes: Arc<Semaphore>,
-        global_size: usize,
-    ) -> Self {
+    /// `global_size` is the collector's `pending_handshakes_global`. Every request already holds
+    /// one permit of that pool for its lifetime, so a community handshake takes no second one:
+    /// at most a quarter of the requests in flight are community handshakes, none below four.
+    pub(crate) fn new(config: CommunityConfig, global_size: usize) -> Self {
         Self {
             handshakes: Arc::new(Semaphore::new(global_size / 4)),
             exchanges: Arc::new(Semaphore::new(config.token_exchanges)),
             config,
             flows: Arc::default(),
-            global_handshakes,
         }
     }
 
@@ -98,12 +92,8 @@ impl LoginBudget {
         let community = Arc::clone(&self.handshakes)
             .try_acquire_owned()
             .map_err(|_| Refused::Handshakes)?;
-        let global = Arc::clone(&self.global_handshakes)
-            .try_acquire_owned()
-            .map_err(|_| Refused::Handshakes)?;
         Ok(HandshakePermit {
             _community: community,
-            _global: global,
         })
     }
 
@@ -146,9 +136,22 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
+    /// The budget and a model of the collector's request pool, of which every request (the
+    /// community's included) holds one permit.
     fn budget(config: CommunityConfig, global: usize) -> (LoginBudget, Arc<Semaphore>) {
-        let pool = Arc::new(Semaphore::new(global));
-        (LoginBudget::new(config, Arc::clone(&pool), global), pool)
+        (
+            LoginBudget::new(config, global),
+            Arc::new(Semaphore::new(global)),
+        )
+    }
+
+    /// A community request: its pool lease, then the handshake permit.
+    fn community_request(
+        budget: &LoginBudget,
+        pool: &Arc<Semaphore>,
+    ) -> Option<(OwnedSemaphorePermit, HandshakePermit)> {
+        let lease = Arc::clone(pool).try_acquire_owned().ok()?;
+        budget.handshake().ok().map(|permit| (lease, permit))
     }
 
     fn ip(last: u8) -> IpAddr {
@@ -161,7 +164,7 @@ mod tests {
     fn l1_owner_keeps_a_handshake_at_every_pool_size() {
         for (global, community) in [(1, 0), (2, 0), (3, 0), (4, 1), (64, 16)] {
             let (budget, pool) = budget(CommunityConfig::default(), global);
-            let held: Vec<_> = std::iter::from_fn(|| budget.handshake().ok()).collect();
+            let held: Vec<_> = std::iter::from_fn(|| community_request(&budget, &pool)).collect();
             assert_eq!(held.len(), community, "global {global}");
             assert_eq!(
                 pool.available_permits(),
@@ -196,7 +199,7 @@ mod tests {
     #[test]
     fn l1_community_saturation_leaves_the_owner_handshake_reserve() {
         let (budget, global) = budget(CommunityConfig::default(), 64);
-        let held: Vec<_> = std::iter::from_fn(|| budget.handshake().ok()).collect();
+        let held: Vec<_> = std::iter::from_fn(|| community_request(&budget, &global)).collect();
         assert_eq!(held.len(), 16, "a quarter of the global pool");
         assert_eq!(budget.handshake().err(), Some(Refused::Handshakes));
         let owner: Vec<_> = (0..48)
