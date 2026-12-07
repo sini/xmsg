@@ -102,7 +102,7 @@ fn obs(dir: &TempDir, session_id: &str, gen: &str, rel_cwd: &str) -> Observation
         position: Some(1),
         pid: Some(pid),
         proc_start: xmsg::process::starttime(live, pid).ok(),
-        boot_id: xmsg::process::boot_id(live).ok(),
+        boot_id: xmsg::process_identity::launch_boot_id(),
     }
 }
 
@@ -1237,7 +1237,7 @@ fn u4a_b_dead_process_before_reconcile_does_not_stamp() {
     let live = std::path::Path::new(xmsg::process::LIVE_PROC_ROOT);
     observation.pid = Some(child.id());
     observation.proc_start = Some(xmsg::process::starttime(live, child.id()).unwrap());
-    observation.boot_id = Some(xmsg::process::boot_id(live).unwrap());
+    observation.boot_id = Some(xmsg::process_identity::launch_boot_id().unwrap());
     public_selection::reconcile(&mut conn, &cfg, &[observation], 100).unwrap();
 
     let stamped_live =
@@ -1315,7 +1315,7 @@ fn u4a_b_after_reboot_boot_id_mismatch_does_not_stamp() {
     let mut observation = obs(&dir, "pub-boot", "g1", "pub/p");
     observation.pid = Some(4242);
     observation.proc_start = Some(xmsg::process::starttime(&proc_root, 4242).unwrap());
-    observation.boot_id = Some(xmsg::process::boot_id(&proc_root).unwrap());
+    observation.boot_id = Some("boot-1".into());
     public_selection::reconcile(&mut conn, &cfg, &[observation], 100).unwrap();
 
     assert_eq!(
@@ -1350,4 +1350,139 @@ fn u4a_b_after_reboot_boot_id_mismatch_does_not_stamp() {
         )
         .unwrap();
     assert_eq!(party_rows, 0);
+}
+
+fn gate531_cfg(dir: &TempDir) -> Config {
+    Config {
+        public_roots: vec![dir.path().join("pub")],
+        private_roots: vec![dir.path().join("priv")],
+        rules: std::collections::BTreeSet::from([Rule::Repo]),
+        label_boundary: Default::default(),
+        name_patterns: Vec::new(),
+        cli_override_boundary: None,
+        launch_journal: None,
+    }
+}
+
+#[test]
+fn gate531_pid_reuse_same_boot_different_start_does_not_stamp() {
+    let dir = TempDir::new().unwrap();
+    let mut conn = Connection::open(dir.path().join("xmsg.db")).unwrap();
+    xmsg::storage::init_db(&conn).unwrap();
+    let cfg = gate531_cfg(&dir);
+    // control arm: true start of a live pid stamps
+    let ctl = obs(&dir, "ctl", "g1", "pub/p");
+    // probe arm: same live pid, a different recorded start (the pid was reused)
+    let mut reused = obs(&dir, "reused", "g1", "pub/p");
+    let real = reused.proc_start.clone().unwrap();
+    reused.proc_start = Some(format!("{}9", real));
+    public_selection::reconcile(&mut conn, &cfg, &[ctl, reused], 100).unwrap();
+    assert_eq!(
+        public_selection::stamp_record_for_sessions(&conn, "m:ctl", &["ctl"]).unwrap(),
+        1,
+        "control"
+    );
+    assert_eq!(
+        public_selection::stamp_record_for_sessions(&conn, "m:reused", &["reused"]).unwrap(),
+        0,
+        "pid reuse"
+    );
+}
+
+#[test]
+fn gate531_unreadable_boot_id_at_capture_does_not_stamp() {
+    let dir = TempDir::new().unwrap();
+    let proc_root = dir.path().join("proc");
+    std::fs::create_dir_all(proc_root.join("sys/kernel/random")).unwrap();
+    std::fs::create_dir_all(proc_root.join("4242")).unwrap();
+    std::fs::write(proc_root.join("sys/kernel/random/boot_id"), "boot-1\n").unwrap();
+    let mut fields = vec!["0"; 22];
+    fields[19] = "12345";
+    std::fs::write(
+        proc_root.join("4242/stat"),
+        format!("4242 (sleep) S {}", fields.join(" ")),
+    )
+    .unwrap();
+    let mut conn = Connection::open(dir.path().join("xmsg.db")).unwrap();
+    xmsg::storage::init_db(&conn).unwrap();
+    let cfg = gate531_cfg(&dir);
+    let mut o = obs(&dir, "pb", "g1", "pub/p");
+    o.pid = Some(4242);
+    o.proc_start = Some(xmsg::process::starttime(&proc_root, 4242).unwrap());
+    o.boot_id = Some("boot-1".into());
+    public_selection::reconcile(&mut conn, &cfg, &[o], 100).unwrap();
+    assert_eq!(
+        public_selection::stamp_record_for_sessions_with_proc_root(
+            &conn,
+            &proc_root,
+            "m:1",
+            &["pb"]
+        )
+        .unwrap(),
+        1,
+        "control"
+    );
+    std::fs::remove_file(proc_root.join("sys/kernel/random/boot_id")).unwrap();
+    assert_eq!(
+        public_selection::stamp_record_for_sessions_with_proc_root(
+            &conn,
+            &proc_root,
+            "m:2",
+            &["pb"]
+        )
+        .unwrap(),
+        0,
+        "no boot_id"
+    );
+}
+
+#[test]
+fn gate531_zombie_does_not_stamp() {
+    let dir = TempDir::new().unwrap();
+    let proc_root = dir.path().join("proc");
+    std::fs::create_dir_all(proc_root.join("sys/kernel/random")).unwrap();
+    std::fs::create_dir_all(proc_root.join("4242")).unwrap();
+    std::fs::write(proc_root.join("sys/kernel/random/boot_id"), "boot-1\n").unwrap();
+    let mut fields = vec!["0"; 22];
+    fields[19] = "12345";
+    std::fs::write(
+        proc_root.join("4242/stat"),
+        format!("4242 (sleep) S {}", fields.join(" ")),
+    )
+    .unwrap();
+    let mut conn = Connection::open(dir.path().join("xmsg.db")).unwrap();
+    xmsg::storage::init_db(&conn).unwrap();
+    let cfg = gate531_cfg(&dir);
+    let mut o = obs(&dir, "z", "g1", "pub/p");
+    o.pid = Some(4242);
+    o.proc_start = Some(xmsg::process::starttime(&proc_root, 4242).unwrap());
+    o.boot_id = Some("boot-1".into());
+    public_selection::reconcile(&mut conn, &cfg, &[o], 100).unwrap();
+    assert_eq!(
+        public_selection::stamp_record_for_sessions_with_proc_root(
+            &conn,
+            &proc_root,
+            "m:alive",
+            &["z"]
+        )
+        .unwrap(),
+        1,
+        "alive control must stamp"
+    );
+    std::fs::write(
+        proc_root.join("4242/stat"),
+        format!("4242 (sleep) Z {}", fields.join(" ")),
+    )
+    .unwrap();
+    assert_eq!(
+        public_selection::stamp_record_for_sessions_with_proc_root(
+            &conn,
+            &proc_root,
+            "m:zombie",
+            &["z"]
+        )
+        .unwrap(),
+        0,
+        "zombie (state Z) must not stamp"
+    );
 }

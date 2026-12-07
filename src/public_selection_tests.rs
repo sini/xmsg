@@ -54,7 +54,7 @@ impl Fx {
             position: Some(0),
             pid: Some(pid),
             proc_start: crate::process::starttime(live, pid).ok(),
-            boot_id: crate::process::boot_id(live).ok(),
+            boot_id: crate::process_identity::launch_boot_id(),
         }
     }
 
@@ -999,6 +999,34 @@ fn observe_keys_claude_by_generation_and_requires_the_sessions_cwd() {
         vec![(30, "3000".to_string()), (20, "2000".to_string())],
         "the recorded chain starts at the claim pid"
     );
+}
+
+#[test]
+fn gate531_observe_writes_boot_id_and_claude_proc_start() {
+    let fx = Fx::new();
+    let work = fx.dir("den/work");
+    let fs = observed_node(
+        &fx.base,
+        &[(30, "3000", 1, &work)],
+        &[(UUID_A, 30, "3000", &work)],
+    );
+    std::fs::create_dir_all(fs.agy_config.proc_root.join("sys/kernel/random")).unwrap();
+    std::fs::write(
+        fs.agy_config.proc_root.join("sys/kernel/random/boot_id"),
+        "obs-boot-1\n",
+    )
+    .unwrap();
+    let observations = observe(&fs);
+    assert_eq!(observations.len(), 1);
+    let observed = &observations[0];
+    assert_eq!(observed.pid, Some(30));
+    assert_eq!(observed.boot_id.as_deref(), Some("obs-boot-1"));
+    assert_eq!(
+        observed.proc_start,
+        crate::process::starttime(&fs.agy_config.proc_root, 30).ok()
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(observed.proc_start.as_deref(), Some("3000"));
 }
 
 #[test]
