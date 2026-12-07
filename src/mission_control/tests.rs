@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use tempfile::TempDir;
 
-pub(super) fn config(issuer: &str) -> Config {
+pub(crate) fn config(issuer: &str) -> Config {
     serde_json::from_value(json!({
         "public_origin": "https://collector.example",
         "issuer": issuer,
@@ -134,6 +134,23 @@ pub(super) async fn issuer_with_config(
 ) -> Arc<Issuer> {
     let (prepared, authority) = prepared_fixture(oidc, directory, refresh, config).await;
     Issuer::start(prepared, authority)
+}
+
+pub(crate) async fn remote_command_fixture(
+    oidc: &Fixture,
+    directory: &TempDir,
+    config: Config,
+    node: &str,
+    subject: &str,
+) -> (Arc<Issuer>, Arc<Authority>, authority::Issued) {
+    let (prepared, authority) =
+        prepared_fixture_for_nodes(oidc, directory, false, config, &[node]).await;
+    let issuer = Issuer::start(prepared, authority.clone());
+    issuer.recover_commands().unwrap();
+    let owner = authority
+        .login("alice@example.org", &oidc.issuer(), subject, None)
+        .unwrap();
+    (issuer, authority, owner)
 }
 
 async fn prepared_fixture(

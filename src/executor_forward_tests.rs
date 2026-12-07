@@ -26,7 +26,7 @@ fn peers(entry: Value) -> Arc<PeersMap> {
     Arc::new(PeersMap::load_from_json(&json!({ "collector": entry }).to_string()).unwrap())
 }
 
-fn state(peers: Arc<PeersMap>) -> Arc<FedState> {
+pub(crate) fn state(peers: Arc<PeersMap>) -> Arc<FedState> {
     let connection = rusqlite::Connection::open_in_memory().unwrap();
     crate::storage::init_db(&connection).unwrap();
     Arc::new(FedState {

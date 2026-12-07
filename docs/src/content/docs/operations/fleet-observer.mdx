@@ -1131,6 +1131,12 @@ sees for this collector's polls. A node appears in `executor` or in
 for now, and so are `approval_socket` and `approval_credential_file`: an approval
 credential never leaves its node.
 
+Set `commands: ["dispatch", "stop"]` on an observed direct source to
+offer those actions to owner browsers. The configured `actor` remains
+the identity used for background observations. Effects instead use
+the signed-in owner's verified issuer and subject with the original
+command timestamp. Review the [Mission Control command flow](/mission-control/#remote-launch-and-stop).
+
 The node records every forwarded call in `executor_forward_audit` in its own
 database before it forwards anything, and prunes read rows after 7 days and
 effect rows after 365 (`--executor-forward-read-retention-secs`,

@@ -31,6 +31,14 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		note: 'Off by default: needs a peer right, a node forward socket and an executor grant.',
 		plannedSince: '2026-12-06',
 	},
+	'mission-control.remote-executor-commands': {
+		id: 'mission-control.remote-executor-commands',
+		title: 'Mission Control remote Launch and Stop',
+		owner: 'sini',
+		plannedSince: '2026-12-06',
+		evidence: [{ path: 'src/mission_control/command.rs', anchor: 'async fn submit_remote_executor' }],
+		note: 'Off by default. A direct node and explicit command grants are required.',
+	},
 	'harness.codex-transcript-reader': {
 		id: 'harness.codex-transcript-reader',
 		title: 'Codex transcript drilldown',

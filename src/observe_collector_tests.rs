@@ -4035,3 +4035,6 @@ async fn mission_control_sc7_activity_never_prepares_a_command() {
         }
     }
 }
+
+#[path = "observe_collector_remote_command_tests.rs"]
+mod remote_command_tests;

@@ -223,6 +223,22 @@ continuation is single-use. The paging window expires within 60 seconds of the
 first read and cannot outlast the browser lease.
 Start over if the session, route or file changes.
 
+## Remote Launch and Stop
+
+<Status id="mission-control.remote-executor-commands" />
+
+An owner browser uses **Launch a teammate** or **Stop** on the selected node's
+executor. Remote commands default to off. Enable an observed direct node with
+`commands: ["dispatch", "stop"]` in its `mission_control.remote_executors`
+entry. The node must grant the collector peer `execute`, and the executor
+must separately grant the verified owner identity permission to dispatch the
+template or stop the execution. [Configure direct executor access](/operations/fleet-observer/#observe-remote-executor-sessions).
+
+The same review and confirmation flow applies. Every attempt keeps its
+original timestamp and is audited. If the request may have reached the
+executor, the receipt says the action **may have run**. Check the selected
+session before taking another action.
+
 ## Planned Mission Control command protocol
 
 The command protocol is planned. The production collector keeps the command

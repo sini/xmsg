@@ -1342,10 +1342,42 @@ where
     classify(exchange(value).await, request_id, &target, dispatch)
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RemoteEffectReply {
+    Refused(RemoteEffectRefusal),
+    Forwarded(RemoteForwardedReply),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoteEffectRefusal {
+    forwarded: bool,
+    code: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoteForwardedReply {
+    forwarded: bool,
+    reply: Box<WireReply<ControlReply>>,
+}
+
 pub(super) fn remote_effect_reply(
     wire: Result<Vec<u8>, ExchangeError>,
 ) -> Result<WireReply<ControlReply>, ExchangeError> {
-    remote_reply(Ok(wire?))
+    let bytes = wire?;
+    let reply = serde_json::from_slice::<RemoteEffectReply>(&bytes)
+        .map_err(|_| ExchangeError::Ambiguous)?;
+    match reply {
+        RemoteEffectReply::Refused(reply) if !reply.forwarded => match reply.code.as_str() {
+            "executor_unreachable" => Err(ExchangeError::Unreachable),
+            "not_found_or_denied" => Ok(WireReply::Error { code: reply.code }),
+            _ => Err(ExchangeError::Ambiguous),
+        },
+        RemoteEffectReply::Forwarded(reply) if reply.forwarded => Ok(*reply.reply),
+        _ => Err(ExchangeError::Ambiguous),
+    }
 }
 
 fn refused(code: &'static str, executor_code: Option<String>) -> ExecutorOutcome {
@@ -1608,6 +1640,30 @@ fn remaining(deadline: Instant) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remote_effect_requires_an_unambiguous_node_reply_to_claim_refusal() {
+        let decode = |body: &str| remote_effect_reply(Ok(body.as_bytes().to_vec()));
+        assert!(matches!(
+            decode(r#"{"forwarded":false,"code":"executor_unreachable"}"#),
+            Err(ExchangeError::Unreachable)
+        ));
+        assert!(
+            matches!(decode(r#"{"forwarded":false,"code":"not_found_or_denied"}"#),
+            Ok(WireReply::Error { code }) if code == "not_found_or_denied")
+        );
+        for body in [
+            r#"{"forwarded":true,"outcome":"effect_unknown"}"#,
+            r#"{"forwarded":false,"code":"executor_unreachable","reply":null}"#,
+            r#"{"forwarded":true,"forwarded":false,"code":"executor_unreachable"}"#,
+            r#"{"forwarded":false,"code":"unrecognized"}"#,
+        ] {
+            assert!(
+                matches!(decode(body), Err(ExchangeError::Ambiguous)),
+                "{body}"
+            );
+        }
+    }
+
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::{UnixListener, UnixStream};
 
