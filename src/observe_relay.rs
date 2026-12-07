@@ -170,6 +170,8 @@ pub struct Control {
     pub hub: String,
     pub leaf: String,
     pub collector: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collector_spki: Option<String>,
     pub read: Kind,
     pub query: String,
     pub remaining_ms: u64,
@@ -180,6 +182,9 @@ impl Control {
             || identity_node(&self.hub).is_none()
             || identity_node(&self.leaf).is_none()
             || identity_node(&self.collector).is_none()
+            || self.collector_spki.as_deref().is_some_and(|spki| {
+                spki.len() != 64 || !spki.bytes().all(|b| b.is_ascii_hexdigit())
+            })
             || self.remaining_ms == 0
             || self.remaining_ms > 5000
             || serde_json::to_vec(self)
@@ -572,11 +577,14 @@ async fn relay_inner(
     } else {
         request.uri().query().unwrap_or_default().to_owned()
     };
+    let collector_spki = Some(crate::fed::normalize_pin(&collector.pin))
+        .filter(|pin| pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()));
     let control = Control {
         id: ulid::Ulid::new().to_string(),
         hub: route.hub,
         leaf: route.leaf,
         collector: collector_identity,
+        collector_spki,
         read: kind,
         query,
         remaining_ms: 5000,
@@ -1263,6 +1271,7 @@ pub mod test_hooks {
             hub: "spiffe://test/host/hub/user/owner".to_owned(),
             leaf: "spiffe://test/ns/leaves/sa/leaf".to_owned(),
             collector: "spiffe://test/ns/observers/sa/collector".to_owned(),
+            collector_spki: None,
             read: super::Kind::Reply,
             query: query.to_owned(),
             remaining_ms: 1000,
@@ -1301,6 +1310,7 @@ pub mod test_hooks {
             hub: hub_uri.to_owned(),
             leaf: leaf.clone(),
             collector: collector.to_owned(),
+            collector_spki: None,
             read: super::Kind::Reply,
             query: query.to_owned(),
             remaining_ms: 1000,
@@ -1439,6 +1449,7 @@ pub mod test_hooks {
             hub: "spiffe://test/host/hub/user/owner".to_owned(),
             leaf: "spiffe://test/ns/leaves/sa/leaf".to_owned(),
             collector: "spiffe://test/ns/observers/sa/collector".to_owned(),
+            collector_spki: None,
             read: super::Kind::Reply,
             query: query.to_owned(),
             remaining_ms: 1000,
@@ -1527,6 +1538,7 @@ pub mod test_hooks {
 pub(crate) struct PollWitness {
     ip: std::net::IpAddr,
     identity: String,
+    authority: crate::fed::LeafAuthority,
 }
 impl PollWitness {
     pub(crate) fn new(
@@ -1545,7 +1557,19 @@ impl PollWitness {
             certificate_identity(cert)
                 .map_err(|_| AppError::Denied("observation transport denied".into()))?
         };
-        Ok(Self { ip, identity })
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.to_vec());
+        let mode = if config.ca.is_some() {
+            crate::fed::AdmissionMode::Ca
+        } else {
+            crate::fed::AdmissionMode::Pin
+        };
+        let authority = crate::fed::LeafAuthority::from_certificate(&cert_der, mode)
+            .map_err(|_| AppError::Denied("observation transport denied".into()))?;
+        Ok(Self {
+            ip,
+            identity,
+            authority,
+        })
     }
 }
 impl Control {
@@ -1559,6 +1583,50 @@ struct LeafAdmission {
     hub: String,
     witness: PollWitness,
 }
+fn check_leaf_collector_and_transport(
+    fs: &Arc<FedState>,
+    peers: &PeersMap,
+    control: &Control,
+    config: &PeerConfig,
+    witness: &PollWitness,
+) -> Result<(), Failure> {
+    witness
+        .authority
+        .check(peers)
+        .map_err(|_| Failure::Denied)?;
+    let normalized_hex = |pin: &str| -> Option<String> {
+        let norm = crate::fed::normalize_pin(pin);
+        (norm.len() == 64 && norm.bytes().all(|b| b.is_ascii_hexdigit())).then_some(norm)
+    };
+    let local_pin = config.pin.as_deref().and_then(normalized_hex);
+    let control_pin = control.collector_spki.as_deref().and_then(normalized_hex);
+    if let (Some(local), Some(remote)) = (&local_pin, &control_pin) {
+        if local != remote {
+            return Err(Failure::Denied);
+        }
+    }
+    let effective_pin = local_pin.or(control_pin);
+    if peers.deny.rejects(
+        effective_pin.as_deref().unwrap_or(""),
+        std::slice::from_ref(&control.collector),
+    ) {
+        return Err(Failure::Denied);
+    }
+    let mut auth_config = config.clone();
+    if auth_config.pin.is_none() {
+        auth_config.pin = effective_pin;
+    }
+    fs.authorize_peer_config_op(
+        peers,
+        &config.name,
+        &auth_config,
+        crate::pairing::auth::Operation::Observe,
+        &crate::pairing::auth::Resource::default(),
+    )
+    .map_err(|_| Failure::Denied)?;
+    Ok(())
+}
+
 fn leaf_admit(
     fs: &Arc<FedState>,
     peers: Arc<PeersMap>,
@@ -1594,6 +1662,7 @@ fn leaf_admit(
     if config.from.is_some() {
         return Err(Failure::Denied);
     }
+    check_leaf_collector_and_transport(fs, &peers, control, &config, &witness)?;
     if !fs
         .rate_limiter
         .check_and_consume(&format!("observe:{}", config.name), None)
@@ -1637,6 +1706,7 @@ fn leaf_current(
     if config.from.is_some() {
         return Err(Failure::Denied);
     }
+    check_leaf_collector_and_transport(fs, &peers, control, &config, &admission.witness)?;
     Ok(())
 }
 
