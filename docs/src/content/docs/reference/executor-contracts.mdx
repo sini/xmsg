@@ -208,8 +208,9 @@ seconds of wall time. Configure a dedicated local repository binding with
 repository ID `xmsg-demo`, an empty base commit and a private worktree root.
 The executor uses Git to prepare the otherwise empty directory. The demo
 binary does not read the checkout, start subprocesses, or use the network.
-Do not configure `pass_env` for a runtime that includes the demo pin. Demo
-launches accept neither a caller-selected workspace nor a caller-selected
+A configuration that combines `pass_env` with the demo pin is refused at
+startup. Use a separate demo runtime when other templates need inherited
+variables. Demo launches accept neither a caller-selected workspace nor a caller-selected
 base revision.
 
 - **demo-acp** uses the headless backend. The exact Launch brief

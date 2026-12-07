@@ -245,9 +245,6 @@ fn run_session(
     if prepared.path() != manifest.workspace {
         return Err(SupervisorError::Protocol);
     }
-    if selected.harness == crate::protocol::Harness::Demo {
-        owner.require_empty_base()?;
-    }
     let program = configuration.program_for(&selected)?;
     if let crate::protocol::EnvironmentBackend::Multiplexer { adapter } =
         selected.environment.backend

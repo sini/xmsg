@@ -2687,6 +2687,13 @@ fn demo_config(config: &mut RuntimeConfig, headless: bool) {
 fn demo_tmux_prints_and_closes_without_inheriting_a_token() {
     let Some(f) = start_with(&[], |_, _, cfg| {
         demo_config(cfg, false);
+        cfg.bus = Some(xmsg_executor::content::BusConfig {
+            node: "fixture.node".into(),
+            register_socket: cfg.paths.journal.with_file_name("register.sock"),
+            agent_socket: cfg.paths.journal.with_file_name("agent.sock"),
+            auto_input: false,
+        });
+
         let mut ungranted = cfg.control.defaults[0].clone();
         ungranted.team_id = "ungranted".into();
         cfg.control.defaults.push(ungranted);
@@ -2736,6 +2743,24 @@ fn demo_tmux_prints_and_closes_without_inheriting_a_token() {
         }
         assert!(Instant::now() < until, "{pane}");
         std::thread::sleep(Duration::from_millis(20));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let pid = status["attach"]["pid"].as_u64().unwrap();
+        let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
+        for entry in environ
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+        {
+            let key = entry.split(|byte| *byte == b'=').next().unwrap();
+            assert!(matches!(
+                key,
+                b"TERM" | b"COLORTERM" | b"TMUX" | b"TMUX_PANE"
+            ));
+        }
+        assert!(!environ
+            .windows(f.token.len())
+            .any(|window| window == f.token.as_bytes()));
     }
     let pane = read_pane(&f, 1);
     assert!(
@@ -2793,6 +2818,27 @@ fn demo_acp_uses_real_approval_socket_for_both_decisions() {
         f.status_until("demo awaiting approval", |s| {
             s["attention"]["state"] == "awaiting_approval"
         });
+        #[cfg(target_os = "linux")]
+        {
+            let journal = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+            let supervisor: u32 = journal.query_row(
+                "SELECT diagnostic_pid FROM executions WHERE session_id='session-1' AND generation=1",
+                [], |row| row.get(0),
+            ).unwrap();
+            let children =
+                std::fs::read_to_string(format!("/proc/{supervisor}/task/{supervisor}/children"))
+                    .unwrap();
+            let adapter = children
+                .split_whitespace()
+                .find(|pid| {
+                    std::fs::read_link(format!("/proc/{pid}/exe"))
+                        .is_ok_and(|exe| exe.ends_with("xmsg-executor-demo"))
+                })
+                .expect("live demo adapter");
+            assert!(std::fs::read(format!("/proc/{adapter}/environ"))
+                .unwrap()
+                .is_empty());
+        }
         let pending = demo_approval(
             &f,
             json!({"operation":"pending","session_id":"session-1","generation":1}),
@@ -2834,10 +2880,9 @@ fn demo_configuration_refuses_custom_launch_inputs() {
         ("/programs/0/terminal/arguments", json!(["tmux", "extra"])),
         ("/launch_environment/pass_env", json!(["SSH_AUTH_SOCK"])),
         (
-            "/control/defaults/0/resolved/workspace/repo_identity",
-            json!("other"),
+            "/control/defaults/0/resolved/budget/max_prompt_turns",
+            json!(2),
         ),
-        ("/control/defaults/0/resolved/profile/mode", json!("unsafe")),
         (
             "/control/defaults/0/resolved/budget/max_wall_ms",
             json!(120_001),
@@ -2849,6 +2894,76 @@ fn demo_configuration_refuses_custom_launch_inputs() {
         let candidate: RuntimeConfig = serde_json::from_value(config).unwrap();
         assert!(candidate.validate().is_err(), "{field} accepted");
     }
+
+    let mut unsafe_config = cfg.clone();
+    unsafe_config.control.profiles[0].mode = TrustProfile::Unsafe;
+    unsafe_config.control.profiles[0].owner_selected = true;
+    let resolved = &mut unsafe_config.control.defaults[0].resolved;
+    resolved.profile.mode = TrustProfile::Unsafe;
+    resolved.profile.owner_selection_required = true;
+    resolved.qualification.profile = TrustProfile::Unsafe;
+    assert!(
+        unsafe_config.validate().is_err(),
+        "consistent unsafe profile accepted"
+    );
+
+    let mut other_repo = cfg.clone();
+    other_repo.workspaces[0].repo_id = "other".into();
+    other_repo.control.defaults[0]
+        .resolved
+        .workspace
+        .repo_identity = "other".into();
+    assert!(
+        other_repo.validate().is_err(),
+        "other matching repo identity accepted"
+    );
+
+    let mut starter = cfg.clone();
+    starter.bus = Some(xmsg_executor::content::BusConfig {
+        node: "fixture.node".into(),
+        register_socket: root.join("register.sock"),
+        agent_socket: root.join("agent.sock"),
+        auto_input: false,
+    });
+    starter.programs[0].terminal.as_mut().unwrap().starter = true;
+    assert!(starter.validate().is_err(), "starter accepted");
+
+    let mut other_binary = cfg.clone();
+    let other_file = root.join("another-program");
+    std::fs::copy(&other_binary.programs[0].native.path, &other_file).unwrap();
+    other_binary.programs[0].native = pinned(other_file);
+    other_binary.programs[0].adapter = other_binary.programs[0].native.clone();
+    assert!(
+        other_binary.validate().is_err(),
+        "other executable name accepted"
+    );
+
+    let mut nonempty = cfg;
+    let repo = &nonempty.workspaces[0].repository;
+    std::fs::write(repo.join("tracked.txt"), b"synthetic fixture").unwrap();
+    git(repo, &["add", "tracked.txt"]);
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@invalid",
+            "commit",
+            "-qm",
+            "nonempty",
+        ],
+    );
+    let next = git(repo, &["rev-parse", "HEAD"]);
+    nonempty.workspaces[0].base_revision.clone_from(&next);
+    nonempty.control.defaults[0]
+        .resolved
+        .workspace
+        .base_revision = next;
+    assert!(
+        nonempty.validate().is_err(),
+        "non-empty demo commit accepted"
+    );
 }
 
 #[test]
