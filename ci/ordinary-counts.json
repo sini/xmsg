@@ -7,6 +7,10 @@
     },
     "additions": [
       {
+        "tests": 1,
+        "desc": "Mission Control sign-out origin and refusal audit test"
+      },
+      {
         "tests": 53,
         "desc": "platform-independent Mission Control command tests"
       },
