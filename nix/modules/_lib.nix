@@ -65,6 +65,11 @@ let
         default = false;
         description = "Allow Mission Control public-selection overrides (`POST /fed/v2/observe/public-override`); requires `\"observe\"` in `allow` (src/fed.rs).";
       };
+      observePublic = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Allow public-record reads over federation (`observe_public`); requires `\"observe\"` in `allow` (src/fed.rs).";
+      };
       from = mkOption {
         type = types.nullOr (types.listOf types.str);
         default = null;
@@ -156,6 +161,7 @@ let
     // lib.optionalAttrs p.observeLabels { observe_labels = true; }
     // lib.optionalAttrs (p.observeTranscript or false) { observe_transcript = true; }
     // lib.optionalAttrs (p.observePublicOverrides or false) { observe_public_overrides = true; }
+    // lib.optionalAttrs (p.observePublic or false) { observe_public = true; }
     // lib.optionalAttrs p.defaultRoute { default_route = true; }
     // lib.optionalAttrs (p.route or null != null) {
       route = {
@@ -249,6 +255,10 @@ let
         {
           ok = !(p.observePublicOverrides or false) || builtins.elem "observe" p.allow;
           msg = "observePublicOverrides requires \"observe\" in allow.";
+        }
+        {
+          ok = !(p.observePublic or false) || builtins.elem "observe" p.allow;
+          msg = "observePublic requires \"observe\" in allow.";
         }
         {
           ok = !(p.leaf && p.dial != null);
