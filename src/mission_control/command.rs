@@ -65,7 +65,11 @@ impl DecideReview {
     fn remote(pending: executor_wire::RemoteApprovalReview, choice: DecideChoice) -> Self {
         let option_id = match choice {
             DecideChoice::Approve => pending.allow_once_option_id,
-            DecideChoice::Deny => Some("@cancel".to_owned()),
+            DecideChoice::Deny => Some(
+                pending
+                    .reject_once_option_id
+                    .unwrap_or_else(|| "@cancel".to_owned()),
+            ),
         };
         Self {
             tool_label: pending.tool_label,
@@ -1039,15 +1043,18 @@ impl Issuer {
         }
     }
 
+    fn remote_decide_prepare(&self, message: &CommandRequest) -> bool {
+        matches!(message, CommandRequest::Prepare { request: PreparedRequest::Decide(decide), .. }
+            if self.commands.remote_decide(&decide.target.node))
+    }
+
     pub(super) async fn command_network(
         self: &Arc<Self>,
         record: &Record,
         carrier: &str,
         message: CommandRequest,
     ) -> Result<Reply, Refusal> {
-        if matches!(&message, CommandRequest::Prepare { request: PreparedRequest::Decide(decide), .. }
-            if self.commands.remote_decide(&decide.target.node))
-        {
+        if carrier != "http" && self.remote_decide_prepare(&message) {
             let issuer = Arc::clone(self);
             let record = record.clone();
             let carrier = carrier.to_owned();
@@ -1077,7 +1084,11 @@ impl Issuer {
                 ("command_lookup", request_id.clone(), None)
             }
         };
-        let result = self.command_inner(record, carrier, message);
+        let result = if carrier == "http" && self.remote_decide_prepare(&message) {
+            Err(Refusal::FORBIDDEN)
+        } else {
+            self.command_inner(record, carrier, message)
+        };
         let state = self.authority.locked()?;
         let stored_req = result
             .as_ref()
@@ -2885,6 +2896,60 @@ pub(super) mod tests {
         off.commands.clear();
         let commands = Commands::configured(None).with_remotes(&[off]);
         assert!(!commands.decide_allowed(&owner.record, "fixture.node", None));
+    }
+
+    #[tokio::test]
+    async fn gate_r3c_probe_decide_unset_with_other_commands_is_off() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (issuer, _) = super::super::tests::transport_fixture(&oidc, &dir).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let mk = |commands: serde_json::Value| -> RemoteExecutorConfig {
+            serde_json::from_value(json!({
+                "node":"fixture.node","observe":true,"commands":commands,
+                "actor":{"iss":"https://poll.fixture","sub":"poller"}
+            }))
+            .unwrap()
+        };
+        let on =
+            Commands::configured(None).with_remotes(&[mk(json!(["dispatch", "stop", "decide"]))]);
+        let off = Commands::configured(None).with_remotes(&[mk(json!(["dispatch", "stop"]))]);
+        let control = on.decide_allowed(&owner.record, "fixture.node", None);
+        let unset = off.decide_allowed(&owner.record, "fixture.node", None);
+        println!("GATE Q7 control_with_decide={control} decide_unset={unset}");
+        assert!(control);
+        assert!(!unset);
+    }
+
+    #[tokio::test]
+    async fn gate_r3c_http_remote_decide_refuses_before_blocking() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut issuer, _) = super::super::tests::transport_fixture(&oidc, &dir).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let remote: RemoteExecutorConfig = serde_json::from_value(json!({
+            "node":"fixture.node","observe":true,"commands":["decide"],
+            "actor":{"iss":"https://poll.fixture","sub":"poller"}
+        }))
+        .unwrap();
+        Arc::get_mut(&mut issuer).unwrap().commands =
+            Commands::configured(None).with_remotes(&[remote]);
+        let at = now_ms();
+        let prepare = super::super::command_wire::decode(
+            &serde_json::to_vec(&json!({
+                "v":1,"type":"prepare","id":2,"verb":"decide","request_id":"0123456789abcdef0123456789abcdef",
+                "requested_at":at,
+                "target":{"node":"fixture.node","selector":{"kind":"execution","session_id":"session-1","generation":1}},
+                "params":{"approval_ref":"approval-1","decision":"approve","tool_label":"execute","expires_at":at/1000+30}
+            })).unwrap(),
+            16,
+            4096,
+            super::super::command_wire::Carrier::WebSocket,
+        ).unwrap();
+        assert_eq!(
+            issuer.command(&owner.record, "http", prepare).err(),
+            Some(Refusal::FORBIDDEN)
+        );
     }
 
     #[tokio::test]

@@ -1236,6 +1236,7 @@ async fn remote_approval_review_projects_only_safe_fields_and_checks_binding() {
     let handoff = std::thread::spawn(move || {
         [
             reply_to_approval_call(&listener, &pending),
+            reply_to_approval_call(&listener, &pending_approval(expires)),
             reply_to_approval_call(&listener, &wrong),
             reply_to_approval_call(&listener, &json!({"status":"ok","result":null})),
         ]
@@ -1247,8 +1248,13 @@ async fn remote_approval_review_projects_only_safe_fields_and_checks_binding() {
         json!({"forwarded":true,"reply":{"status":"ok","result":{
             "approval_id":"approval-1","session_id":"session-1","generation":1,"turn_id":"turn-1",
             "operation_digest":"digest-1","expires_at":expires,"tool_label":"execute",
-            "allow_once_option_id":"once"
+            "allow_once_option_id":"once","reject_once_option_id":"reject"
         }}})
+    );
+    let response = post(&node.fed, &node.router, &body).await;
+    assert_eq!(
+        response["reply"]["result"].get("reject_once_option_id"),
+        Some(&Value::Null)
     );
     assert_eq!(post(&node.fed, &node.router, &body).await, refused());
     assert_eq!(
@@ -1274,7 +1280,7 @@ async fn remote_approval_review_projects_only_safe_fields_and_checks_binding() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(classes, 6);
+    assert_eq!(classes, 8);
 }
 
 #[tokio::test]
@@ -1305,6 +1311,49 @@ async fn remote_approve_deny_requires_cancel_and_exact_digest() {
     let call = handoffs.join().unwrap();
     assert_eq!(call["request"]["args"]["decision"], "deny");
     assert_eq!(call["request"]["args"]["option_id"], "@cancel");
+    assert_eq!(call["request"]["args"]["operation_digest"], "digest-1");
+    assert_eq!(call["request"]["target"]["turn_id"], "turn-1");
+    assert_eq!(call["carrier"]["actor"], PRINCIPAL);
+}
+
+#[tokio::test]
+async fn remote_approve_deny_requires_the_current_reject_once_when_offered() {
+    let (node, _dir, listener) = approval_node();
+    let now = chrono::Utc::now();
+    let mut pending = pending_approval(now.timestamp() + 60);
+    pending["result"]["options"] = json!([
+        {"option_id":"once","kind":"allow_once"},
+        {"option_id":"reject","kind":"reject_once"},
+        {"option_id":"persistently-reject","kind":"reject_always"},
+    ]);
+    let handoff = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let call = reply_to_approval_call(&listener, &pending);
+            assert_eq!(call["operation"], "approval_review");
+        }
+        reply_to_approval_call(&listener, &json!({"status":"error","code":"grant_denied"}))
+    });
+
+    let mut body = approve(now.timestamp_millis());
+    body["call"]["request"]["args"]["decision"] = json!("deny");
+    for bad_option in ["persistently-reject", "stale-reject", "@cancel"] {
+        body["call"]["request"]["args"]["option_id"] = json!(bad_option);
+        assert_eq!(post(&node.fed, &node.router, &body).await, refused());
+        assert_eq!(
+            node.audit().last().unwrap().2.as_deref(),
+            Some("approval_stale")
+        );
+    }
+
+    body["call"]["request"]["args"]["option_id"] = json!("reject");
+    let result = post(&node.fed, &node.router, &body).await;
+    assert_eq!(
+        result,
+        json!({"forwarded":true,"reply":{"status":"error","code":"grant_denied"}})
+    );
+    let call = handoff.join().unwrap();
+    assert_eq!(call["request"]["args"]["decision"], "deny");
+    assert_eq!(call["request"]["args"]["option_id"], "reject");
     assert_eq!(call["request"]["args"]["operation_digest"], "digest-1");
     assert_eq!(call["request"]["target"]["turn_id"], "turn-1");
     assert_eq!(call["carrier"]["actor"], PRINCIPAL);

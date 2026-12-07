@@ -906,6 +906,39 @@ async fn reply(stream: &mut BufReader<tokio::net::UnixStream>, reply: &Value) {
         .unwrap();
 }
 
+fn approval_sockets(
+    fed: &crate::fed::FedState,
+) -> (
+    tempfile::TempDir,
+    tokio::net::UnixListener,
+    tokio::net::UnixListener,
+) {
+    let root = private_tempdir();
+    let root_dir = root.path().canonicalize().unwrap();
+    let socket = root_dir.join("lifecycle.sock");
+    let approval = root_dir.join("approval.sock");
+    let credential_file = root_dir.join("proof");
+    let lifecycle = tokio::net::UnixListener::bind(&socket).unwrap();
+    let approvals = tokio::net::UnixListener::bind(&approval).unwrap();
+    std::fs::write(&credential_file, APPROVAL_PROOF).unwrap();
+    for file in [&socket, &approval, &credential_file] {
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    crate::executor_forward::install(
+        &fed.db,
+        crate::executor_forward::Config {
+            approval: Some(crate::executor_forward::ApprovalConfig {
+                socket: approval,
+                credential_file,
+            }),
+            socket,
+            read_retention_secs: crate::executor_forward::DEFAULT_READ_RETENTION_SECS,
+            effect_retention_secs: crate::executor_forward::DEFAULT_EFFECT_RETENTION_SECS,
+        },
+    );
+    (root, lifecycle, approvals)
+}
+
 #[tokio::test]
 async fn r3c_remote_approval_over_mutual_tls_uses_only_the_node_proof() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -969,29 +1002,8 @@ async fn r3c_remote_approval_over_mutual_tls_uses_only_the_node_proof() {
         )
         .unwrap();
 
-    let root = private_tempdir();
-    let root_dir = root.path().canonicalize().unwrap();
-    let socket = root_dir.join("lifecycle.sock");
-    let approval = root_dir.join("approval.sock");
-    let credential_file = root_dir.join("proof");
-    let lifecycle = tokio::net::UnixListener::bind(&socket).unwrap();
-    let approvals = Arc::new(tokio::net::UnixListener::bind(&approval).unwrap());
-    std::fs::write(&credential_file, APPROVAL_PROOF).unwrap();
-    for file in [&socket, &approval, &credential_file] {
-        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    crate::executor_forward::install(
-        &fed.db,
-        crate::executor_forward::Config {
-            approval: Some(crate::executor_forward::ApprovalConfig {
-                socket: approval,
-                credential_file,
-            }),
-            socket,
-            read_retention_secs: crate::executor_forward::DEFAULT_READ_RETENTION_SECS,
-            effect_retention_secs: crate::executor_forward::DEFAULT_EFFECT_RETENTION_SECS,
-        },
-    );
+    let (_root, lifecycle, approvals) = approval_sockets(fed);
+    let approvals = Arc::new(approvals);
     let expires_at = crate::storage::now_epoch_secs() + 120;
     let list = tokio::spawn(async move {
         let (stream, _) = lifecycle.accept().await.unwrap();
@@ -1100,7 +1112,7 @@ async fn r3c_remote_approval_over_mutual_tls_uses_only_the_node_proof() {
             "forwarded":true,"reply":{"status":"ok","result":{
                 "approval_id":APPROVAL_ID,"session_id":"session-1","generation":1,"turn_id":"turn-1",
                 "operation_digest":OPERATION_DIGEST,"expires_at":expires_at,"tool_label":"execute",
-                "allow_once_option_id":"once"
+                "allow_once_option_id":"once","reject_once_option_id":null
             }}
         })
     );
@@ -1246,4 +1258,276 @@ async fn settle_approval(
     })
     .await
     .expect("approval effect never settled")
+}
+
+struct RemoteApprovalFixture {
+    forwarding: ForwardingFixture,
+    authority: Arc<crate::mission_control::authority::Authority>,
+    issuer: Arc<crate::mission_control::Issuer>,
+    browser: BrowserSocket,
+    expires_at: i64,
+    native_decisions: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    socket_task: tokio::task::JoinHandle<()>,
+    owner_record: String,
+    _collector: Fixture,
+    _directory: tempfile::TempDir,
+    _node_directory: tempfile::TempDir,
+    _lifecycle: tokio::net::UnixListener,
+}
+
+impl Drop for RemoteApprovalFixture {
+    fn drop(&mut self) {
+        self.socket_task.abort();
+    }
+}
+
+impl RemoteApprovalFixture {
+    async fn start(reject_once: bool, cut_decision_reply: bool) -> Self {
+        let directory = private_tempdir();
+        let oidc =
+            crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs())
+                .await;
+        let forwarding =
+            ForwardingFixture::start(&directory, &["observe", "executor_observe", "approve"]).await;
+        let ForwardingFixture {
+            node,
+            peer,
+            fed,
+            net,
+            ..
+        } = &forwarding;
+        let mut settings = crate::mission_control::tests::config(&oidc.issuer());
+        settings.remote_executors.push(
+            serde_json::from_value(json!({
+                "node":node,"observe":true,"commands":["decide"],
+                "actor":{"iss":POLL_ISSUER,"sub":POLL_SUBJECT}
+            }))
+            .unwrap(),
+        );
+        let (issuer, authority, owner) = crate::mission_control::tests::remote_command_fixture(
+            &oidc,
+            &directory,
+            settings,
+            node,
+            OWNER_SUBJECT,
+        )
+        .await;
+        issuer.set_remote_executor_client(net.clone());
+        let collector = Fixture::command_fixture(issuer.clone()).await;
+        let (node_directory, lifecycle, approvals) = approval_sockets(fed);
+        let expires_at = crate::storage::now_epoch_secs() + 120;
+        let carrier = json!({
+            "kind":"mission_control","issuer":peer,"subject":format!("{}#{OWNER_SUBJECT}", oidc.issuer()),
+            "actor":format!("remote:{peer}/{}#{OWNER_SUBJECT}", oidc.issuer())
+        });
+        let (decisions, native_decisions) = tokio::sync::mpsc::unbounded_channel();
+        let socket_task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = approvals.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                assert_eq!(line(&mut stream).await.trim_end(), APPROVAL_PROOF);
+                let body: Value = serde_json::from_str(&line(&mut stream).await).unwrap();
+                if body["operation"] == "approval_review" {
+                    assert_eq!(
+                        body,
+                        json!({
+                            "operation":"approval_review","session_id":"session-1","generation":1,
+                            "approval_id":APPROVAL_ID,"carrier":carrier
+                        })
+                    );
+                    let mut options = vec![json!({"option_id":"once","kind":"allow_once"})];
+                    if reject_once {
+                        options.push(json!({"option_id":"no","kind":"reject_once"}));
+                    }
+                    reply(&mut stream, &json!({"status":"ok","result":{
+                        "approval_id":APPROVAL_ID,
+                        "binding":{"identity":{"session_id":"session-1","generation":1}},
+                        "turn_id":"turn-1","operation_digest":OPERATION_DIGEST,"policy_revision":7,
+                        "expires_at":expires_at,"options":options,"raw":{"toolCall":{"kind":"execute"}}
+                    }})).await;
+                    continue;
+                }
+
+                let request = &body["request"];
+                assert_eq!(request["verb"], "approve");
+                assert_eq!(body["carrier"], carrier);
+                decisions.send(body.clone()).unwrap();
+                if !cut_decision_reply {
+                    let mut result: Value = serde_json::from_str(include_str!(
+                        "../tests/vectors/executor-lifecycle/v1/stop_admitted_reply.json"
+                    ))
+                    .unwrap();
+                    result["result"]["request_id"] = request["request_id"].clone();
+                    result["result"]["receipt"]["request_id"] = request["request_id"].clone();
+                    result["result"]["receipt"]["target"] = request["target"].clone();
+                    result["result"]["receipt"]["authorization"]["policy_revision"] = json!("7");
+                    result["result"]["decision"] = request["args"].clone();
+                    reply(&mut stream, &result).await;
+                }
+            }
+        });
+        let browser = browser(&collector, &owner.handle, true).await;
+        Self {
+            forwarding,
+            authority,
+            issuer,
+            browser,
+            expires_at,
+            native_decisions,
+            socket_task,
+            owner_record: owner.record.record_id,
+            _collector: collector,
+            _directory: directory,
+            _node_directory: node_directory,
+            _lifecycle: lifecycle,
+        }
+    }
+
+    async fn prepare(&mut self, id: &str, decision: &str) -> Value {
+        let prepared = exchange(&mut self.browser, 2, json!({
+            "v":1,"type":"prepare","request_id":id,"requested_at":chrono::Utc::now().timestamp_millis(),
+            "verb":"decide","target":{"node":self.forwarding.node,"selector":{"kind":"execution","session_id":"session-1","generation":1}},
+            "params":{"approval_ref":APPROVAL_ID,"decision":decision,"tool_label":"execute","expires_at":self.expires_at}
+        })).await;
+        assert_eq!(prepared["type"], "prepared", "{prepared}");
+        json!({"v":1,"type":"commit","request_id":id,"intent":prepared["intent"],"digest":prepared["digest"]})
+    }
+
+    async fn outcome(&self, id: &str) -> crate::mission_control::authority::Audit {
+        tokio::time::timeout(LIMIT, async {
+            loop {
+                if let Some(row) = self
+                    .authority
+                    .audit_records()
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| {
+                        row.action == "remote_executor_outcome"
+                            && row.request_id.as_deref() == Some(id)
+                    })
+                {
+                    return row;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("remote decision did not settle")
+    }
+
+    fn node_decisions(&self) -> Vec<(String, Option<String>)> {
+        let db = self.forwarding.fed.db.lock().unwrap();
+        let mut query = db
+            .prepare(
+                "SELECT phase, outcome FROM executor_forward_audit
+            WHERE verb='approve' ORDER BY seq",
+            )
+            .unwrap();
+        query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    async fn native_decision(&mut self) -> Value {
+        tokio::time::timeout(LIMIT, self.native_decisions.recv())
+            .await
+            .expect("native decision did not arrive")
+            .unwrap()
+    }
+
+    async fn assert_no_more_native_decisions(&mut self) {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), self.native_decisions.recv())
+                .await
+                .is_err(),
+            "unexpected native decision or stopped approval fixture"
+        );
+    }
+}
+
+async fn check_remote_deny(reject_once: bool, option_id: &str) {
+    let mut fixture = RemoteApprovalFixture::start(reject_once, false).await;
+    let id = "00000000000000000000000000000031";
+    let commit = fixture.prepare(id, "deny").await;
+    let receipt = exchange(&mut fixture.browser, 3, commit).await;
+    let receipt = settle_approval(&mut fixture.browser, 10, id, receipt).await;
+    assert_eq!(receipt["outcome"], "admitted", "{receipt}");
+    let call = fixture.native_decision().await;
+    assert_eq!(
+        call["request"]["args"],
+        json!({
+            "approval_id":APPROVAL_ID,"operation_digest":OPERATION_DIGEST,"policy_revision":"7",
+            "expires_at":fixture.expires_at,"option_id":option_id,"decision":"deny"
+        })
+    );
+    fixture.assert_no_more_native_decisions().await;
+}
+
+#[tokio::test]
+async fn r3c_gate_remote_deny_uses_reject_once_when_offered() {
+    check_remote_deny(true, "no").await;
+}
+
+#[tokio::test]
+async fn r3c_gate_remote_deny_cancels_without_reject_once() {
+    check_remote_deny(false, "@cancel").await;
+}
+
+#[tokio::test]
+async fn r3c_gate_owner_revoked_before_first_write_never_reaches_node() {
+    let mut fixture = RemoteApprovalFixture::start(false, false).await;
+    let id = "00000000000000000000000000000032";
+    let commit = fixture.prepare(id, "approve").await;
+    let controls = crate::observe_fed::test_hooks::controls(&fixture.forwarding.fed);
+    controls.before_handshake.arm(1);
+    let receipt = exchange(&mut fixture.browser, 3, commit).await;
+    assert_eq!(receipt["outcome"], "effect_unknown", "{receipt}");
+    tokio::time::timeout(LIMIT, controls.before_handshake.wait_for(1))
+        .await
+        .expect("effect did not reach the TLS handshake");
+    fixture.authority.revoke(&fixture.owner_record).unwrap();
+    controls.before_handshake.release();
+
+    let row = fixture.outcome(id).await;
+    assert_eq!(row.outcome.as_deref(), Some("refused"), "{row:?}");
+    assert_eq!(row.code.as_deref(), Some("denied"));
+    assert!(
+        fixture.node_decisions().is_empty(),
+        "revoked owner's request reached the node route"
+    );
+    fixture.assert_no_more_native_decisions().await;
+}
+
+#[tokio::test]
+async fn r3c_gate_missing_native_reply_remains_unknown_without_redrive() {
+    let mut fixture = RemoteApprovalFixture::start(false, true).await;
+    let id = "00000000000000000000000000000033";
+    let commit = fixture.prepare(id, "approve").await;
+    let receipt = exchange(&mut fixture.browser, 3, commit.clone()).await;
+    let decision = fixture.native_decision().await;
+    let row = fixture.outcome(id).await;
+    assert_eq!(row.outcome.as_deref(), Some("effect_unknown"), "{row:?}");
+    assert_eq!(
+        row.executor_request_id.as_deref(),
+        decision["request"]["request_id"].as_str()
+    );
+    let lookup = json!({"v":1,"type":"lookup","request_id":id});
+    let settled = exchange(&mut fixture.browser, 4, lookup.clone()).await;
+    fixture.issuer.recover_commands().unwrap();
+    let retried = exchange(&mut fixture.browser, 5, commit).await;
+    let recovered = exchange(&mut fixture.browser, 6, lookup).await;
+    for current in [&settled, &retried, &recovered] {
+        assert_eq!(current["outcome"], "effect_unknown", "{current}");
+        assert_eq!(current["receipt_id"], receipt["receipt_id"], "{current}");
+    }
+    fixture.assert_no_more_native_decisions().await;
+    assert_eq!(
+        fixture.node_decisions(),
+        [
+            ("intent".into(), None),
+            ("outcome".into(), Some("effect_unknown".into())),
+        ]
+    );
 }

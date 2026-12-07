@@ -1131,7 +1131,8 @@ executor node. The collector sends the turn selector, approval ID, operation
 digest and allow-once option ID with the action's Unix-millisecond
 `requested_at`. Approval confirmations are valid for up to 30 seconds.
 The node caps future timestamps at its own current time. Remote Deny
-cancels the pending permission using the same binding and grants.
+uses the offered reject-once option or cancels when none is available.
+The same binding and grants apply.
 
 Then list the node in the collector's `mission_control.remote_executors`:
 
@@ -1172,8 +1173,8 @@ verified issuer and subject with the original command timestamp. Review the [Mis
 Add `"decide"` to the observed node's `commands` to offer owner-only
 Approve and Deny. The collector fetches a bounded review of the pending
 request using the signed-in owner identity. The node returns the safe tool
-label, approval binding and allow-once option ID after checking the peer
-right and executor grant. [Mission Control remote approvals](/mission-control/#remote-approvals).
+label, approval binding and allow-once or reject-once option IDs after
+checking the peer right and executor grant. [Mission Control remote approvals](/mission-control/#remote-approvals).
 
 The node records every forwarded call in `executor_forward_audit` in its own
 database before it forwards anything, and prunes read rows after 7 days and

@@ -70,6 +70,7 @@
       {"tests": 2, "desc": "Codex root MCP reconnect drain-only and unattested no-drain tests"},
       {"tests": 4, "platforms": ["linux"], "desc": "agy lock attestation fdinfo tests"},
       {"tests": 5, "desc": "Remote executor approval review, authority, and mutual TLS tests"},
+      {"tests": 7, "desc": "Remote approval gate and matching Deny option tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

@@ -541,6 +541,14 @@ fn exact_pending(
     Ok(result)
 }
 
+fn reject_once_option(pending: &NativePendingView) -> Option<&str> {
+    pending
+        .options
+        .iter()
+        .find(|option| option.kind == "reject_once")
+        .map(|option| option.option_id.as_str())
+}
+
 fn forward_approval_review(
     target: &Config,
     call: &Decoded,
@@ -599,6 +607,8 @@ fn forward_approval_review(
             "expires_at": pending.expires_at,
             "tool_label": pending.tool_label(),
             "allow_once_option_id": allow_once,
+            "reject_once_option_id": reject_once_option(pending)
+                .filter(|option_id| field(option_id) && *option_id != "@cancel"),
         })
     });
     serde_json::value::to_raw_value(&serde_json::json!({"status":"ok","result":result}))
@@ -684,7 +694,11 @@ fn forward_approval(
         {
             "allow_once"
         }
-        RemoteDecision::Deny if args.option_id == "@cancel" => "deny",
+        RemoteDecision::Deny => match reject_once_option(&pending) {
+            Some(option_id) if option_id != "@cancel" && option_id == args.option_id => "deny",
+            None if args.option_id == "@cancel" => "deny",
+            _ => return Err(("approval_stale", Outcome::Refused)),
+        },
         _ => return Err(("approval_stale", Outcome::Refused)),
     };
     if pending.operation_digest != args.operation_digest || pending.turn_id != turn_id {

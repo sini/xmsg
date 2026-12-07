@@ -1133,8 +1133,10 @@ that window. The approval credential stays on the node. The executor
 lifecycle socket returns `not_supported` for remote `approve`. The node's
 `approval_review` read through the federated executor route also requires
 the peer's `approve` right and the exact remote grant. It returns the
-approval binding, safe tool label and allow-once option. Remote Deny uses
-`decision: "deny"` and `option_id: "@cancel"` with the same binding checks.
+approval binding, safe tool label and allow-once or reject-once option IDs.
+Remote Deny uses `decision: "deny"` with the offered reject-once option ID.
+It uses `option_id: "@cancel"` when none is offered. The same binding checks
+apply.
 
 A remote principal finds only the grants written for it. Without one it sees
 only the sessions it dispatched. The opt-in grant target

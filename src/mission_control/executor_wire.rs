@@ -1424,6 +1424,7 @@ pub(super) struct RemoteApprovalReview {
     pub expires_at: i64,
     pub tool_label: String,
     pub allow_once_option_id: Option<String>,
+    pub reject_once_option_id: Option<String>,
 }
 
 pub(super) fn remote_approval_review_reply(
