@@ -9705,3 +9705,102 @@ async fn gate502_t4_two_roots_one_owner_both_readmitted() {
         "both roots of the owner must be re-admitted: r1={l1} r2={l2}"
     );
 }
+
+// ---- gate502 delta v1 probes (review-only) ----
+
+/// D-T1b: with no scheduler pass at all, the MCP re-admission's own drain delivers.
+#[tokio::test]
+async fn gate502d_t1b_mcp_reconnect_drain_alone_delivers() {
+    const ROOT: &str = "019a0000-0000-7000-8000-000000000b01";
+    let env = va41_restart_fixture(ROOT).await;
+    let sent = xmsg::surface::send(
+        &env.state,
+        &xmsg::surface::Sender::Anonymous("fixture".into()),
+        ROOT,
+        "G502D_DRAIN",
+        None,
+    )
+    .await
+    .unwrap();
+    restart_codex_fixture(&env);
+    let mut server = tokio::spawn(va41_accept_turn(va41_listener(&env), ROOT));
+    let (resp, _d) = gate502_mcp_start_hold(&env).await;
+    eprintln!("gate502d_t1b resp {resp}");
+    let turn = tokio::time::timeout(Duration::from_secs(4), &mut server).await;
+    if turn.is_err() {
+        server.abort();
+    }
+    eprintln!(
+        "gate502d_t1b state {:?}",
+        storage::get_codex_handoff_state(&env.state.db.lock().unwrap(), &sent.message_id)
+            .unwrap()
+            .map(|r| r.0)
+    );
+    turn.expect("MCP re-admission drain must deliver without any scheduler pass")
+        .unwrap();
+}
+
+/// D-T8: failed attestation must not drain (no relay connection is opened).
+#[tokio::test]
+async fn gate502d_t8_failed_attestation_never_drains() {
+    const ROOT: &str = "019a0000-0000-7000-8000-000000000b08";
+    let env = va41_restart_fixture(ROOT).await;
+    let _sent = xmsg::surface::send(
+        &env.state,
+        &xmsg::surface::Sender::Anonymous("fixture".into()),
+        ROOT,
+        "G502D_NODRAIN",
+        None,
+    )
+    .await
+    .unwrap();
+    restart_codex_fixture(&env);
+    let lock = env
+        .codex_home
+        .join("thread-writer-locks")
+        .join(format!("{ROOT}.lock"));
+    fs::rename(&lock, lock.with_extension("moved")).unwrap();
+    fs::write(&lock, b"").unwrap();
+    let listener = va41_listener(&env);
+    let (resp, _d) = gate502_mcp_start_hold(&env).await;
+    eprintln!("gate502d_t8 resp {resp}");
+    assert_eq!(resp["error"], "unattested");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), listener.accept())
+            .await
+            .is_err(),
+        "unattested mcp_start must not open a relay connection"
+    );
+}
+
+/// Like gate502_mcp_start but keeps the server alive for 3 s after the response so a
+/// post-response drain can run.
+async fn gate502_mcp_start_hold(env: &CodexTestEnv) -> (Value, tempfile::TempDir) {
+    let sock_dir = tempfile::Builder::new()
+        .prefix("g502d-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let agent_sock = sock_dir.path().join("agent.sock");
+    let listener = UnixListener::bind(&agent_sock).unwrap();
+    fs::set_permissions(&agent_sock, fs::Permissions::from_mode(0o600)).unwrap();
+    let srv_state = env.state.clone();
+    let my_uid = env.my_uid;
+    let srv = tokio::spawn(async move {
+        let _ = run_agent_server_with_listener(listener, srv_state, my_uid).await;
+    });
+    let mut stream = UnixStream::connect(&agent_sock).await.unwrap();
+    stream
+        .write_all(b"{\"action\":\"mcp_start\",\"schema_version\":2}\n")
+        .await
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    tokio::spawn(async move {
+        let _keep = reader;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        srv.abort();
+    });
+    (serde_json::from_str(&line).unwrap(), sock_dir)
+}
