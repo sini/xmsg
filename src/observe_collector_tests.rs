@@ -270,6 +270,33 @@ async fn eventually(mut predicate: impl FnMut() -> bool) {
 }
 
 #[tokio::test]
+async fn healthz_is_empty_and_unauthenticated_in_both_collector_modes() {
+    let oidc =
+        crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (issuer, _) = crate::mission_control::tests::transport_fixture(&oidc, &directory).await;
+    let client = reqwest::Client::new();
+    for issuer in [None, Some(issuer)] {
+        let mission_control = issuer.is_some();
+        let fixture = Fixture::with_issuer(false, true, issuer, None).await;
+        let _held = fixture.state.store_slots.acquire().await.unwrap();
+        let reply = client
+            .get(format!("{}/healthz", fixture.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.status(),
+            StatusCode::OK,
+            "mission_control={mission_control}"
+        );
+        assert_eq!(reply.headers()["cache-control"], "no-store");
+        assert!(reply.bytes().await.unwrap().is_empty());
+        assert_eq!(fixture.idp_calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
 async fn backend_reauthorizes_and_health_has_no_cache_data() {
     let fixture = Fixture::new().await;
     let reply = fixture.get("/?node=0").send().await.unwrap();

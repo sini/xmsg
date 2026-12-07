@@ -111,18 +111,17 @@ spec:
             - name: https
               containerPort: 9428
               protocol: TCP
-          # The collector opens both stores before it binds; a cookie-less GET / reads no
-          # authority row.
+          # The listener binds after opening its stores.
           readinessProbe:
             httpGet:
-              path: /
+              path: /healthz
               port: https
               scheme: HTTPS
             timeoutSeconds: 5
             periodSeconds: 10
           livenessProbe:
             httpGet:
-              path: /
+              path: /healthz
               port: https
               scheme: HTTPS
             timeoutSeconds: 5
