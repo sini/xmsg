@@ -9286,6 +9286,56 @@ async fn codex_restart_continuity_attestation_failure_on_mcp_reconnect_stays_awa
     srv.abort();
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn codex_session_end_park_stays_parked_on_mcp_reconnect() {
+    let root = "019a0000-0000-7000-8000-000000000903";
+    let (env, _sock_dir, agent_sock, _lock_file, self_pid, _) =
+        codex_restart_continuity_live_setup(root);
+    let peer = env.peer(self_pid);
+    for (event, payload) in [
+        (
+            "SessionStart",
+            json!({"session_id": root, "source": "startup"}),
+        ),
+        ("SessionEnd", json!({"session_id": root})),
+    ] {
+        handle_codex_hook_frame(&env.state, &peer, event, None, &payload)
+            .await
+            .unwrap();
+    }
+
+    let listener = UnixListener::bind(&agent_sock).unwrap();
+    fs::set_permissions(&agent_sock, fs::Permissions::from_mode(0o600)).unwrap();
+    let srv_state = env.state.clone();
+    let my_uid = env.my_uid;
+    let srv = tokio::spawn(async move {
+        let _ = run_agent_server_with_listener(listener, srv_state, my_uid).await;
+    });
+
+    // The writer lock is still held, so only the startup-recovery scope keeps this park parked.
+    let resp = codex_restart_continuity_send_mcp_start(&agent_sock).await;
+    assert_ne!(
+        resp["address"], root,
+        "mcp_start must not re-admit a SessionEnd-parked root: {resp}"
+    );
+    let live_after = serde_json::to_value(
+        xmsg::surface::list(&env.state, &Default::default())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !live_after["recipients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["address"].as_str().is_some_and(|a| a.starts_with(root))),
+        "SessionEnd-parked root must stay out of the live list after mcp_start: {live_after}"
+    );
+    srv.abort();
+}
+
 #[tokio::test]
 async fn codex_restart_continuity_same_owner_restart_rebind_keeps_tags() {
     let env = CodexTestEnv::new();

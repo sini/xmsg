@@ -1833,17 +1833,28 @@ sys.exit(proc.wait())
         # while child_x remains unlisted until re-spawned, and sibling `sib_p` remains continuously live!
         client.request("thread/unsubscribe", {"threadId": root_p})
         deadline = time.time() + 10.0
-        while time.time() < deadline:
-            loaded = client.request("thread/loaded/list", {}).get("result", {}).get("data", [])
-            if root_p not in loaded:
-                break
+        while root_p in client.request("thread/loaded/list", {}).get("result", {}).get("data", []):
+            assert time.time() < deadline, f"C9 failed: root {root_p} did not unload after unsubscribe"
             time.sleep(0.05)
-        client.request("thread/resume", {"threadId": root_p})
-        _, recips_revoked = unix_http_request(http_sock, "GET", "/v1/recipients")
+        _, recips_unloaded = unix_http_request(http_sock, "GET", "/v1/recipients")
         assert not any(
             r.get("address", "").startswith(f"{root_p}")
-            for r in recips_revoked.get("recipients", [])
-        ), f"C9 failed: unloaded root {root_p} or its child still listed before turn: {recips_revoked}"
+            for r in recips_unloaded.get("recipients", [])
+        ), f"C9 failed: unloaded root {root_p} or its child still listed: {recips_unloaded}"
+        r_res = client.request("thread/resume", {"threadId": root_p})
+        assert "result" in r_res, f"thread/resume failed: {r_res}"
+        # The resumed thread's MCP worker reconnects asynchronously; an unsubscribe-parked root
+        # must stay parked through that reconnect until its next turn re-attests it.
+        deadline = time.time() + 3.0
+        while True:
+            _, recips_revoked = unix_http_request(http_sock, "GET", "/v1/recipients")
+            assert not any(
+                r.get("address", "").startswith(f"{root_p}")
+                for r in recips_revoked.get("recipients", [])
+            ), f"C9 failed: unloaded root {root_p} or its child listed before turn: {recips_revoked}"
+            if time.time() >= deadline:
+                break
+            time.sleep(0.1)
 
         t_reb = client.request(
             "turn/start",

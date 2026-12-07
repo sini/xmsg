@@ -1342,7 +1342,9 @@ pub async fn run_agent_server_with_listener(
                                 // Re-attest Codex root on MCP worker reconnect using the same writer-lock
                                 // attestation as the hook path, or check Claude Code sessions via claim table.
                                 // Check stale candidates before already-live roots so owners with multiple
-                                // roots re-admit every stale root across reconnects.
+                                // roots re-admit every stale root across reconnects. Only startup-recovery
+                                // roots (`restart_pending`) qualify: an unsubscribe or SessionEnd park stays
+                                // parked until its next turn re-attests it.
                                 let codex_res = if let Ok(CallerTrace::CodexOwner {
                                     owner_pid,
                                     ref owner_starttime,
@@ -1354,7 +1356,8 @@ pub async fn run_agent_server_with_listener(
                                         if let Ok(mut stmt) = db.prepare(
                                             "SELECT root_id FROM codex_roots \
                                              WHERE owner_pid = ?1 AND owner_starttime = ?2 AND revoked = 0 \
-                                             ORDER BY restart_pending DESC, generation DESC",
+                                             AND restart_pending = 1 \
+                                             ORDER BY generation DESC",
                                         ) {
                                             if let Ok(rows) = stmt.query_map(
                                                 rusqlite::params![owner_pid, owner_starttime],
