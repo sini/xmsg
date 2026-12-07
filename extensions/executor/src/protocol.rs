@@ -15,7 +15,7 @@ pub enum ContractError {
     Receipt,
 }
 
-fn token(value: &str, field: &'static str) -> Result<(), ContractError> {
+pub(crate) fn token(value: &str, field: &'static str) -> Result<(), ContractError> {
     if value.is_empty() || value.len() > 128 || value.chars().any(char::is_control) {
         return Err(ContractError::Invalid(field));
     }
@@ -355,6 +355,7 @@ pub enum Verb {
     Approve,
     List,
     Events,
+    Pane,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -691,6 +692,7 @@ impl<'de> Deserialize<'de> for ControlRequest {
             Verb::Events => {
                 Action::Events(serde_json::from_str(r.args.get()).map_err(D::Error::custom)?)
             }
+            Verb::Pane => return Err(D::Error::custom("pane requires a dedicated frame")),
         };
         let request = Self {
             version: r.version,

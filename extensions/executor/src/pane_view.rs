@@ -1,12 +1,13 @@
 use crate::{
     auth::PeerWitness,
-    control::ErrorCode,
+    caller_policy::TrustedCallerContext,
+    control::{ErrorCode, RemoteCaller},
     journal::{metadata_error, Journal},
-    protocol::{MultiplexerKind, TerminalAttach},
+    protocol::{MultiplexerKind, Target, TerminalAttach, Verb},
     runtime_config::{ExecutableArtifact, MultiplexerConfig},
     unix::WireReply,
 };
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
@@ -30,6 +31,14 @@ const MAX_ROWS: usize = 50;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Frame {
     pub pane_view: Request,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ForwardedFrame {
+    pub pane_view: Request,
+    pub remote: RemoteCaller,
+    pub request_id: String,
 }
 
 #[derive(Deserialize)]
@@ -90,6 +99,7 @@ impl Source {
         ask: Request,
         peer: PeerWitness,
         now: i64,
+        remote: Option<(&TrustedCallerContext, &str)>,
     ) -> Result<Vec<u8>, ErrorCode> {
         if !crate::runtime_config::session_name_part(&ask.session_id) || ask.generation <= 0 {
             return Err(ErrorCode::MalformedFrame);
@@ -100,20 +110,26 @@ impl Source {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(metadata_error)?;
+        let (actor, request_id) = if let Some((caller, request_id)) = remote {
+            authorize_remote(&tx, &ask, caller)?;
+            (caller.principal().to_owned(), request_id.to_owned())
+        } else {
+            let actor = format!(
+                "local-collector:uid={}:pid={}",
+                peer.uid,
+                peer.pid.unwrap_or_default()
+            );
+            let mut nonce = [0u8; 16];
+            getrandom::fill(&mut nonce).map_err(|_| ErrorCode::Storage)?;
+            let request_id = format!(
+                "{}:{}:{}",
+                ask.session_id,
+                ask.generation,
+                hex::encode(nonce)
+            );
+            (actor, request_id)
+        };
         let bound = live_binding(&tx, &ask)?;
-        let actor = format!(
-            "local-collector:uid={}:pid={}",
-            peer.uid,
-            peer.pid.unwrap_or_default()
-        );
-        let mut nonce = [0u8; 16];
-        getrandom::fill(&mut nonce).map_err(|_| ErrorCode::Storage)?;
-        let request_id = format!(
-            "{}:{}:{}",
-            ask.session_id,
-            ask.generation,
-            hex::encode(nonce)
-        );
         crate::journal::audit(&tx, &actor, &request_id, "pane_view_intent", now)?;
         tx.commit().map_err(metadata_error)?;
 
@@ -123,6 +139,9 @@ impl Source {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(metadata_error)?;
         let result = result.and_then(|body| {
+            if let Some((caller, _)) = remote {
+                authorize_remote(&tx, &ask, caller)?;
+            }
             if live_binding(&tx, &ask)? != bound {
                 return Err(ErrorCode::StaleGeneration);
             }
@@ -142,6 +161,32 @@ impl Source {
         tx.commit().map_err(metadata_error)?;
         result
     }
+}
+
+fn authorize_remote(
+    tx: &Transaction<'_>,
+    ask: &Request,
+    caller: &TrustedCallerContext,
+) -> Result<(), ErrorCode> {
+    crate::caller_admission::require_record_not_revoked(
+        tx,
+        crate::caller_policy::REMOTE_RECORD,
+        1,
+    )?;
+    let target = Target::Execution {
+        session_id: ask.session_id.clone(),
+        generation: u64::try_from(ask.generation).map_err(|_| ErrorCode::MalformedFrame)?,
+    };
+    if !crate::journal::has_current_grant(
+        tx,
+        &crate::journal::config(tx)?,
+        caller.principal(),
+        Verb::Pane,
+        &target,
+    )? {
+        return Err(ErrorCode::GrantDenied);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
