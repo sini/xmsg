@@ -1012,14 +1012,36 @@ fn live_generation_for_session(
     proc_root: &Path,
     session_id: &str,
 ) -> rusqlite::Result<Option<String>> {
-    let row: Option<(String, i64, Option<i64>, Option<String>, Option<String>)> = conn
+    struct GenerationRow {
+        gen: String,
+        live: i64,
+        pid: Option<i64>,
+        proc_start: Option<String>,
+        boot_id: Option<String>,
+    }
+    let row = conn
         .query_row(
             "SELECT generation, live, pid, proc_start, boot_id FROM public_generations WHERE session_id=?1 ORDER BY recorded_at DESC, rowid DESC LIMIT 1",
             params![session_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok(GenerationRow {
+                    gen: r.get(0)?,
+                    live: r.get(1)?,
+                    pid: r.get(2)?,
+                    proc_start: r.get(3)?,
+                    boot_id: r.get(4)?,
+                })
+            },
         )
         .optional()?;
-    let Some((gen, live, pid, proc_start, boot_id)) = row else {
+    let Some(GenerationRow {
+        gen,
+        live,
+        pid,
+        proc_start,
+        boot_id,
+    }) = row
+    else {
         return Ok(None);
     };
     if live == 0 {
