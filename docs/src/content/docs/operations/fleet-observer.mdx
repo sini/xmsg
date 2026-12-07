@@ -577,7 +577,8 @@ foreign Origin is always refused with `403`. Each refused sign-out writes a
 `logout_refused` audit row, with the reason in `code` (`origin_mismatch`,
 `no_session`, `bad_form` or `csrf_mismatch`) and the Origin class in `outcome`
 (`absent`, `null`, `foreign` or `exact`), and logs a warning with the same
-values.
+values. An exact-Origin sign-out with no live session is not a refusal: it
+writes a `logout_stale_cleared` row instead.
 The automated `mission-control-browser` check now exercises this live path
 through a loopback HTTPS reverse proxy, a cross-site HTTPS OIDC IdP, and a real
 `xmsg observe-collector` polling a mTLS source node; `mission-control.web`

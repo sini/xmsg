@@ -1260,12 +1260,17 @@ impl Issuer {
         // stale page can still sign out and land on the sign-in shell. `Origin: null` is only
         // trusted alongside a live session's token, so it gets no such cleanup.
         let Some((handle, record)) = self.browser_reader(request.headers()).await else {
-            let refused = self.logout_refused(None, "no_session", origin);
-            return if origin == OriginClass::Exact {
-                signed_out
-            } else {
-                refused
-            };
+            if origin != OriginClass::Exact {
+                return self.logout_refused(None, "no_session", origin);
+            }
+            if self
+                .authority
+                .audit_logout("logout_stale_cleared", None, None, origin.as_str())
+                .is_err()
+            {
+                return unavailable();
+            }
+            return signed_out;
         };
         let Some(payload): Option<Logout> = form(request).await else {
             return self.logout_refused(Some(&record), "bad_form", origin);
@@ -1290,7 +1295,7 @@ impl Issuer {
         tracing::warn!(reason, origin, "Mission Control sign-out refused");
         if self
             .authority
-            .audit_logout_refusal(record, reason, origin)
+            .audit_logout("logout_refused", record, Some(reason), origin)
             .is_err()
         {
             return unavailable();

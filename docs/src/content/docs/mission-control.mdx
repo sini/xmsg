@@ -57,7 +57,9 @@ If Sign out shows "request refused", the audit log has a `logout_refused` entry.
 Its `code` field gives the reason: `origin_mismatch`, `no_session`, `bad_form` or
 `csrf_mismatch`. Its `outcome` field records the request's Origin as `absent`,
 `null`, `foreign` or `exact`. The collector also logs a warning with the same
-values. Neither one records the session handle or token.
+values. Neither one records the session handle or token. A sign-out from a page
+whose session had already ended is recorded as `logout_stale_cleared`, not as a
+refusal.
 
 When an open page loses its session, it shows **Signed out** with a **Sign in**
 link in place of the roster, and it hides **Sign out**. A page that the browser

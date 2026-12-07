@@ -1646,14 +1646,6 @@ async fn logout_refusals_are_audited_and_null_origin_needs_same_origin_and_token
         (
             Some("https://collector.example"),
             None,
-            false,
-            "csrf=TOKEN",
-            StatusCode::SEE_OTHER,
-            Some("no_session"),
-        ),
-        (
-            Some("https://collector.example"),
-            None,
             true,
             "csrf=TOKEN&extra=1",
             StatusCode::FORBIDDEN,
@@ -1753,6 +1745,73 @@ async fn logout_refusals_are_audited_and_null_origin_needs_same_origin_and_token
             "{case}: {text}"
         );
     }
+
+    // Several Origin headers are foreign, even when the first is exact.
+    let cb = login(&issuer, &oidc).await;
+    let cookie = set_cookie_header(&cb, SESSION_COOKIE);
+    let cookie = cookie.split(';').next().unwrap().to_owned();
+    let handle = &cookie[SESSION_COOKIE.len() + 1..];
+    let record = issuer.admit(handle, Carrier::Cookie).await.unwrap();
+    let before = refusals(&issuer).len();
+    let (status, _, _) = send_to_issuer(
+        &issuer,
+        None,
+        Method::POST,
+        "/logout",
+        vec![
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("cookie", &cookie),
+            ("origin", "https://collector.example"),
+            ("origin", "https://evil.example"),
+            ("sec-fetch-site", "same-origin"),
+        ],
+        format!("csrf={}", csrf(handle)).as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let rows = refusals(&issuer);
+    assert_eq!(rows.len(), before + 1);
+    assert_eq!(rows[0].code.as_deref(), Some("origin_mismatch"));
+    assert_eq!(rows[0].outcome.as_deref(), Some("foreign"));
+    assert!(live(&issuer, &record.record_id));
+
+    // An exact-Origin sign-out with no live session clears the cookie and is audited as such,
+    // not as a refusal.
+    let stale = |issuer: &Issuer| {
+        issuer
+            .authority
+            .audit_records()
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.action == "logout_stale_cleared")
+            .collect::<Vec<_>>()
+    };
+    let (before, cleared) = (refusals(&issuer).len(), stale(&issuer).len());
+    let (status, hdrs, _) = send_to_issuer(
+        &issuer,
+        None,
+        Method::POST,
+        "/logout",
+        vec![
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("origin", "https://collector.example"),
+        ],
+        b"csrf=anything",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(hdrs[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .contains("Max-Age=0"));
+    assert_eq!(refusals(&issuer).len(), before);
+    let rows = stale(&issuer);
+    assert_eq!(rows.len(), cleared + 1);
+    assert_eq!(rows[0].outcome.as_deref(), Some("exact"));
+    assert_eq!(
+        (rows[0].code.as_deref(), rows[0].record_id.as_deref()),
+        (None, None)
+    );
 }
 
 #[tokio::test]
