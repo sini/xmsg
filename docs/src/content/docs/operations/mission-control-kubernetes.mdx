@@ -109,6 +109,25 @@ networkPolicy:
 `networkPolicy` admits port 9428 from the listed peers only. Put your HTTP gateway in front
 of the Service; Mission Control keeps doing its own OIDC sign-in.
 
+## Shadow collector handoff
+
+- Run the pod on a separate HTTPS hostname with a fresh authority store. Use the federation
+  client certificate and key for `sini.collector` in `tls.existingSecret`. Keep the shadow
+  observation-only by omitting `mission_control.executor`, `mission_control.remote_executors`
+  and `mission_control.live_view`.
+- The shadow and cortex share the same peer read slots. Use a collector image that supports
+  `observe_poll_ms` and set the shadow's `observe_poll_ms` to at least twice cortex's
+  effective observation interval in milliseconds (at least `4000` if cortex uses the
+  default `2000`).
+- Put `collector.json` in `collector.configSecret`. List the web TLS and any OIDC
+  Secrets in `collector.secrets` and reference their copied paths under
+  `/etc/xmsg-collector/<secret-name>/` as shown above.
+- Keep `collector.restartImage` pinned to the chart's
+  `registry.k8s.io/kubectl:v1.36.7@sha256:3f2cf571aa96e47b5df0c4770aef92322e9c6542ca8c3c412a5cb6c108a24ecc`.
+- Use a PVC StorageClass with SQLite file locking. Avoid NFS unless verified on the
+  actual backend and mount configuration. Both probes expect an empty HTTP 200 from
+  unauthenticated `GET /healthz` over HTTPS on port 9428.
+
 ## What is not covered yet
 
 - **Executor controls.** Planned: each node exposes its executor to the collector over the
