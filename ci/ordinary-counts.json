@@ -82,6 +82,7 @@
       {"tests": 1, "desc": "retained expired federation attachment returns gone"},
       {"tests": 1, "desc": "remote executor polling interval startup floor"},
       {"tests": 6, "desc": "community public roster projection and withdrawal tests"},
+      {"tests": 3, "desc": "online backup progress, integrity, held-lock, and collector writer busy_timeout tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

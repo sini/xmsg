@@ -491,4 +491,41 @@ fn dcnm_collector_backup_with_concurrent_writer_never_hits_busy() {
         .query_row("PRAGMA integrity_check", [], |r| r.get(0))
         .unwrap();
     assert_eq!(integrity, "ok");
+
+    // Also verify observe.sqlite (which previously had busy_timeout=50ms) waits across a >50ms
+    // held read snapshot instead of failing with SQLITE_BUSY.
+    let obs_dir = tempfile::tempdir().unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(obs_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let obs_db = obs_dir.path().join("observe.sqlite");
+    let primary = Arc::new(std::sync::Mutex::new(Connection::open(&db_path).unwrap()));
+    let observer =
+        xmsg::observe::Observer::start(&primary, &obs_db, "obs-node", Default::default());
+    assert!(observer.flush_for_test(std::time::Duration::from_secs(2)));
+    observer.publish(vec![xmsg::observe::Observation {
+        kind: "message_recorded".into(),
+        message_id: Some("obs-during-backup".into()),
+        body_availability: "not_recorded".into(),
+        ..Default::default()
+    }]);
+    assert!(observer.flush_for_test(std::time::Duration::from_secs(2)));
+
+    let obs_lock = Connection::open(&obs_db).unwrap();
+    obs_lock.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        obs_lock.execute_batch("ROLLBACK;").unwrap();
+    });
+
+    // At 50ms busy_timeout this read_page fails with Error::Unavailable; at 5000ms it waits.
+    let page = observer.page(Default::default()).unwrap();
+    releaser.join().unwrap();
+    assert!(
+        page.events
+            .iter()
+            .any(|e| e.observation.message_id.as_deref() == Some("obs-during-backup")),
+        "published observation missing after busy wait"
+    );
 }
