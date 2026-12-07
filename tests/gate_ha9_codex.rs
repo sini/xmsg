@@ -9041,3 +9041,464 @@ async fn codex_post_enqueue_error_keeps_queue_custody(reply: bool, subaddress: b
         "accepted"
     );
 }
+
+#[cfg(target_os = "linux")]
+fn codex_restart_continuity_live_setup(
+    root: &str,
+) -> (
+    CodexTestEnv,
+    tempfile::TempDir,
+    PathBuf,
+    fs::File,
+    u32,
+    String,
+) {
+    let mut env = CodexTestEnv::new();
+    let self_exe = fs::read_link("/proc/self/exe").unwrap();
+    let self_pid = std::process::id();
+    let self_start = xmsg::process::starttime(&PathBuf::from("/proc"), self_pid).unwrap();
+    env.codex_exe = self_exe.clone();
+    let mut agy_cfg = env.state.agy_config.clone();
+    agy_cfg.proc_root = PathBuf::from(xmsg::process::LIVE_PROC_ROOT);
+    env.state = Arc::new(AppState {
+        max_attachment_bytes: env.state.max_attachment_bytes,
+        db: env.state.db.clone(),
+        sessions_dirs: env.state.sessions_dirs.clone(),
+        max_body: env.state.max_body,
+        node_name: env.state.node_name.clone(),
+        request_counter: AtomicU64::new(0),
+        notify_tx: env.state.notify_tx.clone(),
+        agy_config: agy_cfg,
+        agy_store: env.state.agy_store.clone(),
+        pi_store: env.state.pi_store.clone(),
+        pi_notify_tx: env.state.pi_notify_tx.clone(),
+        svc_store: env.state.svc_store.clone(),
+        svc_notify_tx: env.state.svc_notify_tx.clone(),
+        reply_ttl: env.state.reply_ttl,
+        idempotency_ttl: env.state.idempotency_ttl,
+        long_poll_semaphore: env.state.long_poll_semaphore.clone(),
+        fed_state: None,
+    });
+    init_for_state(
+        &env.state,
+        CodexConfig {
+            trusted_codex_exes: vec![self_exe],
+            codex_homes: vec![env.codex_home.clone()],
+            proc_root: PathBuf::from(xmsg::process::LIVE_PROC_ROOT),
+            ..Default::default()
+        },
+    );
+    let lock_dir = env.codex_home.join("thread-writer-locks");
+    fs::create_dir_all(&lock_dir).unwrap();
+    let lock_path = lock_dir.join(format!("{root}.lock"));
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0, "flock on {lock_path:?} failed");
+    env.write_root_rollout(&env.codex_home, root, "/workspace");
+
+    let sock_dir = tempfile::Builder::new()
+        .prefix("crc-s-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let agent_sock = sock_dir.path().join("agent.sock");
+    (env, sock_dir, agent_sock, lock_file, self_pid, self_start)
+}
+
+#[cfg(target_os = "linux")]
+async fn codex_restart_continuity_send_mcp_start(agent_sock: &Path) -> Value {
+    let mut stream = UnixStream::connect(agent_sock).await.unwrap();
+    stream
+        .write_all(b"{\"action\":\"mcp_start\",\"schema_version\":2}\n")
+        .await
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn codex_restart_continuity_codex_root_listed_after_restart_on_mcp_reconnect_without_turn() {
+    let root = "019a0000-0000-7000-8000-000000000901";
+    let (env, _sock_dir, agent_sock, _lock_file, self_pid, _) =
+        codex_restart_continuity_live_setup(root);
+    let peer = env.peer(self_pid);
+    handle_codex_hook_frame(
+        &env.state,
+        &peer,
+        "SessionStart",
+        None,
+        &json!({"session_id": root, "source": "startup"}),
+    )
+    .await
+    .unwrap();
+
+    // Restart daemon (sweep + codex::init_for_state) and bind agent.sock.
+    {
+        let db = env.state.db.lock().unwrap();
+        xmsg::session_context::sweep_startup_tags(&db, &env.state.agy_config.proc_root).unwrap();
+    }
+    init_for_state(
+        &env.state,
+        CodexConfig {
+            trusted_codex_exes: vec![env.codex_exe.clone()],
+            codex_homes: vec![env.codex_home.clone()],
+            proc_root: PathBuf::from(xmsg::process::LIVE_PROC_ROOT),
+            ..Default::default()
+        },
+    );
+
+    // Before MCP reconnect, root is awaiting_reattestation and absent from live list.
+    let live_before = serde_json::to_value(
+        xmsg::surface::list(&env.state, &Default::default())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !live_before["recipients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["address"].as_str().is_some_and(|a| a.starts_with(root))),
+        "awaiting root must not be in live list before mcp_start: {live_before}"
+    );
+
+    let listener = UnixListener::bind(&agent_sock).unwrap();
+    fs::set_permissions(&agent_sock, fs::Permissions::from_mode(0o600)).unwrap();
+    let srv_state = env.state.clone();
+    let my_uid = env.my_uid;
+    let srv = tokio::spawn(async move {
+        let _ = run_agent_server_with_listener(listener, srv_state, my_uid).await;
+    });
+
+    // MCP worker reconnects with mcp_start (no turn, no hook, no tool call).
+    let resp = codex_restart_continuity_send_mcp_start(&agent_sock).await;
+    assert_eq!(
+        resp["status"], "ok",
+        "mcp_start must re-admit attested codex root: {resp}"
+    );
+    assert_eq!(resp["address"], root);
+
+    let live_after = serde_json::to_value(
+        xmsg::surface::list(&env.state, &Default::default())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        live_after["recipients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["address"].as_str().is_some_and(|a| a.starts_with(root))),
+        "codex root must appear in live list immediately after mcp_start reconnect: {live_after}"
+    );
+    srv.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn codex_restart_continuity_attestation_failure_on_mcp_reconnect_stays_awaiting() {
+    let root = "019a0000-0000-7000-8000-000000000902";
+    let (env, _sock_dir, agent_sock, lock_file, self_pid, _) =
+        codex_restart_continuity_live_setup(root);
+    let peer = env.peer(self_pid);
+    handle_codex_hook_frame(
+        &env.state,
+        &peer,
+        "SessionStart",
+        None,
+        &json!({"session_id": root, "source": "startup"}),
+    )
+    .await
+    .unwrap();
+
+    // Restart daemon and drop the writer lock so attestation fails on reconnect.
+    init_for_state(
+        &env.state,
+        CodexConfig {
+            trusted_codex_exes: vec![env.codex_exe.clone()],
+            codex_homes: vec![env.codex_home.clone()],
+            proc_root: PathBuf::from(xmsg::process::LIVE_PROC_ROOT),
+            ..Default::default()
+        },
+    );
+    drop(lock_file);
+
+    let listener = UnixListener::bind(&agent_sock).unwrap();
+    fs::set_permissions(&agent_sock, fs::Permissions::from_mode(0o600)).unwrap();
+    let srv_state = env.state.clone();
+    let my_uid = env.my_uid;
+    let srv = tokio::spawn(async move {
+        let _ = run_agent_server_with_listener(listener, srv_state, my_uid).await;
+    });
+
+    let resp = codex_restart_continuity_send_mcp_start(&agent_sock).await;
+    assert_eq!(
+        resp["status"], "error",
+        "expected unattested when lock missing: {resp}"
+    );
+    assert_eq!(resp["error"], "unattested");
+
+    let live_after = serde_json::to_value(
+        xmsg::surface::list(&env.state, &Default::default())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!live_after["recipients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["address"].as_str().is_some_and(|a| a.starts_with(root))));
+    let inactive_after = serde_json::to_value(
+        xmsg::surface::list(
+            &env.state,
+            &xmsg::surface::ListQuery {
+                status: Some("inactive".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        inactive_after["recipients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| {
+                e["address"].as_str().is_some_and(|a| a.starts_with(root))
+                    && e["status"] == "awaiting_reattestation"
+            }),
+        "root must stay awaiting_reattestation when attestation fails: {inactive_after}"
+    );
+    srv.abort();
+}
+
+#[tokio::test]
+async fn codex_restart_continuity_same_owner_restart_rebind_keeps_tags() {
+    let env = CodexTestEnv::new();
+    let root = "019a0000-0000-7000-8000-000000000903";
+    let pid = 7903;
+    env.write_fake_proc(pid, 1, "7903", &env.codex_exe);
+    env.create_writer_lock(&env.codex_home, pid, root, 3);
+    env.write_root_rollout(&env.codex_home, root, "/workspace");
+    let peer = env.peer(pid);
+    handle_codex_hook_frame(
+        &env.state,
+        &peer,
+        "SessionStart",
+        None,
+        &json!({"session_id": root, "source": "startup"}),
+    )
+    .await
+    .unwrap();
+    let gen1 = xmsg::codex::resolve_codex_root(&env.state.db, root)
+        .unwrap()
+        .generation;
+    {
+        let db = env.state.db.lock().unwrap();
+        xmsg::session_context::add_tag_with_check(
+            &db,
+            root,
+            "codex",
+            &format!("codex:{gen1}"),
+            "alpha",
+            xmsg::storage::now_epoch_secs(),
+            || Ok(true),
+        )
+        .unwrap();
+    }
+
+    // Restart with same owner pid + starttime and rebind.
+    {
+        let db = env.state.db.lock().unwrap();
+        xmsg::session_context::sweep_startup_tags(&db, &env.state.agy_config.proc_root).unwrap();
+    }
+    restart_codex_fixture(&env);
+    handle_codex_hook_frame(
+        &env.state,
+        &peer,
+        "SessionStart",
+        None,
+        &json!({"session_id": root, "source": "resume"}),
+    )
+    .await
+    .unwrap();
+    let gen2 = xmsg::codex::resolve_codex_root(&env.state.db, root)
+        .unwrap()
+        .generation;
+    assert!(gen2 > gen1);
+
+    let live = serde_json::to_value(
+        xmsg::surface::list(
+            &env.state,
+            &xmsg::surface::ListQuery {
+                tag: Some("alpha".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let entry = live["recipients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["address"].as_str().is_some_and(|a| a.starts_with(root)))
+        .expect("same-owner rebind must keep root discoverable by tag alpha");
+    assert_eq!(entry["tags"], json!(["alpha"]));
+}
+
+#[tokio::test]
+async fn codex_restart_continuity_different_process_rebind_drops_tags() {
+    let env = CodexTestEnv::new();
+    let root = "019a0000-0000-7000-8000-000000000904";
+    let pid1 = 7904;
+    env.write_fake_proc(pid1, 1, "7904", &env.codex_exe);
+    env.create_writer_lock(&env.codex_home, pid1, root, 3);
+    env.write_root_rollout(&env.codex_home, root, "/workspace");
+    let peer1 = env.peer(pid1);
+    handle_codex_hook_frame(
+        &env.state,
+        &peer1,
+        "SessionStart",
+        None,
+        &json!({"session_id": root, "source": "startup"}),
+    )
+    .await
+    .unwrap();
+    let gen1 = xmsg::codex::resolve_codex_root(&env.state.db, root)
+        .unwrap()
+        .generation;
+    {
+        let db = env.state.db.lock().unwrap();
+        xmsg::session_context::add_tag_with_check(
+            &db,
+            root,
+            "codex",
+            &format!("codex:{gen1}"),
+            "alpha",
+            xmsg::storage::now_epoch_secs(),
+            || Ok(true),
+        )
+        .unwrap();
+    }
+
+    // Restart and resume from a DIFFERENT process pid2.
+    {
+        let db = env.state.db.lock().unwrap();
+        xmsg::session_context::sweep_startup_tags(&db, &env.state.agy_config.proc_root).unwrap();
+    }
+    restart_codex_fixture(&env);
+    let pid2 = 7905;
+    env.write_fake_proc(pid2, 1, "7905", &env.codex_exe);
+    env.create_writer_lock(&env.codex_home, pid2, root, 3);
+    let peer2 = env.peer(pid2);
+    handle_codex_hook_frame(
+        &env.state,
+        &peer2,
+        "SessionStart",
+        None,
+        &json!({"session_id": root, "source": "resume"}),
+    )
+    .await
+    .unwrap();
+
+    let live = serde_json::to_value(
+        xmsg::surface::list(&env.state, &Default::default())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let entry = live["recipients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["address"].as_str().is_some_and(|a| a.starts_with(root)))
+        .expect("root in live list");
+    assert!(
+        entry.get("tags").is_none() || entry["tags"].as_array().is_some_and(|t| t.is_empty()),
+        "different process rebind must drop tags, got {entry}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn codex_restart_continuity_long_poll_errors_on_daemon_restart() {
+    let root = "019a0000-0000-7000-8000-000000000905";
+    let (env, _sock_dir, agent_sock, _lock_file, self_pid, _) =
+        codex_restart_continuity_live_setup(root);
+    let peer = env.peer(self_pid);
+    handle_codex_hook_frame(
+        &env.state,
+        &peer,
+        "SessionStart",
+        None,
+        &json!({"session_id": root, "source": "startup"}),
+    )
+    .await
+    .unwrap();
+
+    let listener = UnixListener::bind(&agent_sock).unwrap();
+    fs::set_permissions(&agent_sock, fs::Permissions::from_mode(0o600)).unwrap();
+    let srv_state = env.state.clone();
+    let my_uid = env.my_uid;
+    let srv = tokio::spawn(async move {
+        let _ = run_agent_server_with_listener(listener, srv_state, my_uid).await;
+    });
+
+    let sent = xmsg::surface::send(
+        &env.state,
+        &xmsg::surface::Sender::Anonymous("sender".into()),
+        root,
+        "LONG_POLL_MSG",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let cfg = McpConfig::new(vec![], "http://127.0.0.1:0".to_string()).with_agent_sock(agent_sock);
+    let call_task = tokio::task::spawn_blocking(move || {
+        let http = reqwest::blocking::Client::new();
+        let meta = extract_codex_meta(Some(&json!({
+            "_meta": {
+                "sessionId": root,
+                "threadId": root
+            }
+        })));
+        execute_tool_with_meta(
+            &cfg,
+            &http,
+            "replies",
+            &json!({"message_id": sent.message_id, "wait": 30}),
+            &meta,
+        )
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    srv.abort();
+
+    let res = tokio::time::timeout(Duration::from_secs(5), call_task)
+        .await
+        .expect("long-poll must surface error promptly when daemon exits")
+        .unwrap();
+    assert_eq!(res["isError"], json!(true), "long-poll must error: {res}");
+    let text = res["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        text.contains("invalid response JSON from agent socket")
+            || text.contains("failed to read response from agent socket"),
+        "unexpected long-poll error text: {text}"
+    );
+}

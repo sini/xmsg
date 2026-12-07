@@ -1526,6 +1526,10 @@ impl CodexStore {
         self.roots.contains_key(root_id)
     }
 
+    pub fn roots_iter(&self) -> impl Iterator<Item = (&String, &CodexRootEntry)> {
+        self.roots.iter()
+    }
+
     /// Record that the one-shot unavailable note has been emitted for `root_id`.
     /// Returns `true` the first time it is called for `root_id`, and `false` on all subsequent calls.
     pub fn take_unavailable_note(&mut self, root_id: &str) -> bool {
@@ -2320,6 +2324,12 @@ pub struct CodexRuntime {
     pub store: CodexStore,
     restart: HashMap<String, RestartRecovery>,
     restart_cursor: usize,
+}
+
+impl CodexRuntime {
+    pub fn clear_restart_recovery(&mut self, root_id: &str) {
+        self.restart.remove(root_id);
+    }
 }
 
 #[derive(Debug, Clone)]
