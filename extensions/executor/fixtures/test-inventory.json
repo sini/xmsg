@@ -494,6 +494,7 @@
   "supervisor::tests::f1_stop_admitted_during_fence_cancels_without_bumping_generation",
   "supervisor::tests::f2_revoke_between_admission_and_launch_blocks_gen2",
   "supervisor::tests::fixture_accepted_stream_normalizes_forced_nonblocking_mode",
+  "supervisor::tests::fixture_inherited_unknown_preserves_failure_without_stderr_panic",
   "supervisor::tests::fixture_process_entrypoint",
   "supervisor::tests::for_user_chooses_readonly_namespace_and_unavailable_backend_has_no_effects",
   "supervisor::tests::forged_receipt_without_dispatch_row_cannot_create_workspace_or_child",
