@@ -176,6 +176,17 @@ let
         type = types.nullOr types.str;
         default = null;
       };
+      # A collector's reachable networks, in preference order. null keeps every non-leaf source
+      # direct by `addressFor` and derives no node route: the rollout switch.
+      networks = mkOption {
+        type = types.nullOr (types.listOf types.str);
+        default = null;
+      };
+      # Observation hub for a node the collector cannot reach directly, when `acceptRelayed` cannot serve.
+      observeHub = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+      };
     };
   };
 
@@ -401,6 +412,139 @@ let
           base.allow ++ lib.optional relayForward "forward" ++ lib.optional relayRelayed "relayed"
         );
       };
+
+  showList = xs: "[ ${lib.concatMapStrings (x: "\"${x}\" ") xs}]";
+
+  # One observation route per (node, collector) that grants observe, node-major in sorted name
+  # order. `relay` marks a route through `hub`; `error` is an F9b message (networks set only).
+  # With the collector's `networks` null no address is read beyond the legacy `addressFor`.
+  planOf =
+    f:
+    let
+      nodes = f.nodes;
+      names = lib.sort builtins.lessThan (builtins.attrNames nodes);
+      collectors = lib.filter (c: nodes.${c}.kind == "collector") names;
+      directNet =
+        c: n:
+        if builtins.hasAttr n nodes then
+          lib.findFirst (net: builtins.hasAttr net nodes.${n}.addresses) null nodes.${c}.networks
+        else
+          null;
+      entry =
+        n: c:
+        let
+          cn = nodes.${c};
+          nn = nodes.${n};
+          isLeaf = nn.kind == "leaf";
+          leafHub = f.relays.${n}.via;
+          via =
+            hub:
+            let
+              net = directNet c hub;
+            in
+            {
+              relay = true;
+              inherit hub;
+              address = if net == null then null else nodes.${hub}.addresses.${net};
+            };
+          derived =
+            if isLeaf then
+              let
+                r = via leafHub;
+              in
+              r
+              // {
+                error =
+                  if !(builtins.hasAttr n f.relays) then
+                    "F9b: collector '${c}' cannot reach leaf '${n}': it has no relay hub"
+                  else if r.address == null then
+                    "F9b: collector '${c}' cannot reach leaf '${n}': its relay hub '${leafHub}' is not directly reachable (collector: ${showList cn.networks}, hub: ${
+                      showList (builtins.attrNames nodes.${leafHub}.addresses)
+                    })"
+                  else
+                    null;
+              }
+            else
+              let
+                net = directNet c n;
+                reachable = lib.filter (h: directNet c h != null) nn.acceptRelayed;
+                missing = "F9b: collector '${c}' cannot reach '${n}': no shared network (collector: ${showList cn.networks}, node: ${showList (builtins.attrNames nn.addresses)})";
+              in
+              if net != null then
+                {
+                  relay = false;
+                  hub = null;
+                  address = nn.addresses.${net};
+                  error = null;
+                }
+              else if nn.observeHub != null then
+                via nn.observeHub
+                // {
+                  error =
+                    if directNet c nn.observeHub == null then
+                      "${missing} and its observeHub '${nn.observeHub}' is not directly reachable"
+                    else
+                      null;
+                }
+              else if reachable != [ ] then
+                via (builtins.head reachable) // { error = null; }
+              else
+                {
+                  relay = true;
+                  hub = null;
+                  address = null;
+                  error = "${missing} and no reachable hub in relayedBy ${showList nn.acceptRelayed}";
+                };
+          legacy =
+            if isLeaf then
+              {
+                relay = builtins.hasAttr n f.relays;
+                hub = leafHub;
+                address = addressFor cn leafHub nodes.${leafHub};
+                error = null;
+              }
+            else
+              {
+                relay = false;
+                hub = null;
+                address = addressFor cn n nn;
+                error = null;
+              };
+        in
+        {
+          collector = c;
+          node = n;
+          leaf = isLeaf;
+        }
+        // (if cn.networks == null then legacy else derived);
+    in
+    lib.concatMap (
+      n:
+      map (entry n) (
+        lib.filter (
+          c:
+          let
+            g = effectiveGrant f n c;
+          in
+          g != null && builtins.elem "observe" g.allow
+        ) collectors
+      )
+    ) names;
+
+  anyNetworks =
+    f: lib.any (n: n.kind == "collector" && n.networks != null) (builtins.attrValues f.nodes);
+
+  # F9f: a rendering never sets `leaf: true` on a peer that is not a fleet leaf.
+  leafBitCensusOf =
+    f: self: peers:
+    lib.concatLists (
+      lib.mapAttrsToList (
+        name: e:
+        lib.optional (
+          (e.leaf or false) == true && (f.nodes.${name}.kind or null) != "leaf"
+        ) "F9f: peers file for '${self}' sets leaf: true on non-leaf '${name}'"
+      ) peers
+    );
 
   check =
     raw:
@@ -897,6 +1041,82 @@ let
           ) (builtins.groupBy (x: x.m) routeMemberships)
         );
 
+      # F9a-F9e: derived observation routing (F9b-F9d only for a collector with `networks`).
+      f9aMsgs = lib.concatLists (
+        lib.mapAttrsToList (
+          name: n:
+          if n.networks == null then
+            [ ]
+          else if n.kind != "collector" then
+            [ "F9a: networks is set on '${name}', which is not a collector" ]
+          else
+            lib.optional (builtins.elem "" n.networks) "F9a: collector '${name}' lists an empty network name"
+            ++ lib.optional (
+              lib.unique n.networks != n.networks
+            ) "F9a: collector '${name}' lists a duplicate network name: ${showList n.networks}"
+        ) nodes
+      );
+      f9eMsgs = lib.concatLists (
+        lib.mapAttrsToList (
+          name: n:
+          let
+            h = n.observeHub;
+          in
+          if h == null then
+            [ ]
+          else if n.kind != "node" then
+            [ "F9e: observeHub is set on '${name}', which is not a node" ]
+          else if !isDeclared h then
+            [ "F9e: observeHub of '${name}' names undeclared '${h}'" ]
+          else if nodes.${h}.kind != "node" then
+            [ "F9e: observeHub of '${name}' names non-node '${h}' (${nodes.${h}.kind})" ]
+          else
+            lib.optional (h == name) "F9e: observeHub of '${name}' names the node itself"
+        ) nodes
+      );
+      derivedPlan = lib.filter (e: nodes.${e.collector}.networks != null) (planOf fleet);
+      f9bMsgs = lib.concatMap (e: lib.optional (e.error != null) e.error) derivedPlan;
+      f9cMsgs = lib.concatMap (
+        e:
+        let
+          inherit (e) hub node collector;
+          pre = "F9c: collector '${collector}' relays '${node}' via '${hub}'";
+          gHC = effectiveGrant fleet hub collector;
+          gNC = effectiveGrant fleet node collector;
+          has = g: op: g != null && builtins.elem op g.allow;
+          flag =
+            name:
+            lib.optional (
+              gNC.${name} && !(gHC != null && gHC.${name})
+            ) "${pre}: G(${hub}, ${collector}) lacks ${name}, which G(${node}, ${collector}) carries";
+        in
+        if e.leaf || !e.relay || e.error != null || !isDeclared hub then
+          [ ]
+        else
+          lib.optional (nodes.${hub}.kind != "node") "${pre}: the hub is not a node"
+          ++ lib.optional (hub == node) "${pre}: the hub is the node itself"
+          ++ lib.optional (
+            effectiveGrant fleet hub node == null || effectiveGrant fleet node hub == null
+          ) "${pre}: no peering both ways between '${hub}' and '${node}'"
+          ++ lib.optional (!has gHC "observe") "${pre}: G(${hub}, ${collector}) lacks observe"
+          ++ flag "observeLabels"
+          ++ flag "observeTranscript"
+          ++ flag "observePublic"
+          ++ lib.optional (
+            has gNC "executor_observe" && !has gHC "executor_observe"
+          ) "${pre}: G(${hub}, ${collector}) lacks executor_observe, which G(${node}, ${collector}) carries"
+          ++
+            lib.optional (ownerOf fleet hub != ownerOf fleet collector)
+              "${pre}: the hub's owner '${ownerOf fleet hub}' is not the collector's owner '${ownerOf fleet collector}'"
+      ) derivedPlan;
+      f9dMsgs = lib.concatMap (
+        e:
+        lib.optional (e.relay && nodes.${e.collector}.from != null)
+          "F9d: collector '${e.collector}' sets from ${
+            showList nodes.${e.collector}.from
+          }, which relayed '${e.node}' would carry on its collector entry (a relayed read refuses it)"
+      ) derivedPlan;
+
       allFailures =
         f1Undeclared
         ++ f2Msgs
@@ -910,7 +1130,12 @@ let
         ++ f9MeshMsgs
         ++ f9ExplicitMsgs
         ++ f10Msgs
-        ++ f11Msgs;
+        ++ f11Msgs
+        ++ f9aMsgs
+        ++ f9bMsgs
+        ++ f9cMsgs
+        ++ f9dMsgs
+        ++ f9eMsgs;
     in
     if allFailures == [ ] then
       [ ]
@@ -1046,11 +1271,15 @@ let
             pinFromCert = null;
             dial = null;
           };
+      peers = lib.filterAttrs (_: v: v != null) (lib.genAttrs others mkEntry);
+      census = if anyNetworks f then leafBitCensusOf f self peers else [ ];
     in
-    lib.filterAttrs (_: v: v != null) (lib.genAttrs others mkEntry);
+    if census == [ ] then peers else builtins.throw (lib.concatStringsSep "\n" census);
 
   peersRenderedFor = args: lib.mapAttrs xmsgLib.renderPeer (peersFor args);
 
+  # The hub's routes, the relayed node's routes and the collector's relay source all come from
+  # `planOf`: one function, one triple per relayed (node, collector).
   reverseObserveFor =
     {
       fleet,
@@ -1059,53 +1288,23 @@ let
     let
       f = assertFleet fleet;
       viewer = f.nodes.${self};
-      collectors = lib.sort builtins.lessThan (
-        lib.filter (c: f.nodes.${c}.kind == "collector") (builtins.attrNames f.nodes)
-      );
-      relayedLeaves = lib.sort builtins.lessThan (builtins.attrNames f.relays);
-      routesForLeaf =
-        l:
-        map
-          (c: {
-            hub = identityOf f f.relays.${l}.via;
-            leaf = identityOf f l;
-            collector = identityOf f c;
-          })
-          (
-            lib.filter (
-              c:
-              let
-                g = effectiveGrant f l c;
-              in
-              g != null && builtins.elem "observe" g.allow
-            ) collectors
-          );
+      relayed = lib.filter (e: e.relay) (planOf f);
+      asHub = lib.filter (e: e.hub == self) relayed;
+      asNode = lib.filter (e: e.node == self) relayed;
+      routes = map (e: {
+        hub = identityOf f e.hub;
+        leaf = identityOf f e.node;
+        collector = identityOf f e.collector;
+      }) (lib.filter (e: e.hub == self || e.node == self) relayed);
     in
-    if viewer.kind == "node" then
-      let
-        hubLeaves = lib.filter (l: f.relays.${l}.via == self) relayedLeaves;
-        routes = lib.concatMap routesForLeaf hubLeaves;
-      in
-      if routes == [ ] then
-        null
-      else
-        {
-          hub_enabled = true;
-          inherit routes;
-        }
-    else if viewer.kind == "leaf" && builtins.hasAttr self f.relays then
-      let
-        routes = routesForLeaf self;
-      in
-      if routes == [ ] then
-        null
-      else
-        {
-          leaf_enabled = true;
-          inherit routes;
-        }
+    if viewer.kind == "collector" || routes == [ ] then
+      null
     else
-      null;
+      lib.optionalAttrs (asHub != [ ]) { hub_enabled = true; }
+      // lib.optionalAttrs (asNode != [ ]) { leaf_enabled = true; }
+      // {
+        inherit routes;
+      };
 
   peersJsonFor =
     args:
@@ -1131,44 +1330,32 @@ let
       f = assertFleet fleet;
       viewer = f.nodes.${self};
       viewerCa = caFor f viewer;
-      sources = lib.filter (
-        nName:
-        let
-          g = effectiveGrant f nName self;
-        in
-        g != null && builtins.elem "observe" g.allow
-      ) (lib.sort builtins.lessThan (builtins.attrNames f.nodes));
     in
     if viewer.kind != "collector" then
       builtins.throw "collectorSourcesFor: '${self}' is not a collector"
     else
       map (
-        nName:
-        let
-          n = f.nodes.${nName};
-        in
-        if n.kind == "leaf" then
-          let
-            hubName = f.relays.${nName}.via;
-          in
+        e:
+        # A leaf is always a relay source; one with no relay fails on its missing hub, as before.
+        if e.relay || e.leaf then
           {
-            node = nName;
-            outbound_only = true;
+            node = e.node;
             relay = {
-              hub = identityOf f hubName;
-              leaf = identityOf f nName;
-              address = addressFor viewer hubName f.nodes.${hubName};
+              hub = identityOf f e.hub;
+              leaf = identityOf f e.node;
+              inherit (e) address;
               ca = viewerCa;
             };
           }
+          // lib.optionalAttrs e.leaf { outbound_only = true; }
         else
           {
-            node = nName;
-            address = addressFor viewer nName n;
-            identity = identityOf f nName;
+            node = e.node;
+            inherit (e) address;
+            identity = identityOf f e.node;
             ca = viewerCa;
           }
-      ) sources;
+      ) (lib.filter (e: e.collector == self) (planOf f));
 
   reachableFor =
     {
@@ -1198,6 +1385,16 @@ let
     {
       inherit direct relayed;
     };
+  observePlanFor = { fleet }: map (e: removeAttrs e [ "error" ]) (planOf (assertFleet fleet));
+
+  leafBitCensus =
+    {
+      fleet,
+      self,
+      peers,
+    }:
+    leafBitCensusOf (assertFleet fleet) self peers;
+
   checkFinal =
     {
       value,
@@ -1516,5 +1713,7 @@ in
     reverseObserveFor
     collectorSourcesFor
     reachableFor
+    observePlanFor
+    leafBitCensus
     ;
 }
