@@ -716,7 +716,7 @@ fn allowed_algs(metadata: &CoreProviderMetadata) -> Vec<CoreJwsSigningAlgorithm>
         .collect()
 }
 
-fn read_client_secret(file: &std::path::Path) -> Result<ClientSecret, Error> {
+pub(crate) fn read_client_secret(file: &std::path::Path) -> Result<ClientSecret, Error> {
     let opened = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -730,7 +730,7 @@ fn read_client_secret(file: &std::path::Path) -> Result<ClientSecret, Error> {
     {
         return Err(Error::Configuration);
     }
-    let mut value = String::new();
+    let mut value = zeroize::Zeroizing::new(String::new());
     opened
         .take(4097)
         .read_to_string(&mut value)

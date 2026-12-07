@@ -541,7 +541,7 @@ not automatically resubmit a write.
 Community observers sign in through `community_providers`, a list beside
 `community`. Each entry is one sign-in button on the Mission Control sign-in
 page, under its `label`, after the owner's own **Sign in**. Today an entry is a
-generic OpenID Connect issuer (`"kind": "oidc"`); a GitHub entry is planned.
+generic OpenID Connect issuer (`"kind": "oidc"`) or the planned GitHub OAuth App preset.
 
 ```json
 "community": { "enable": true },
@@ -575,7 +575,7 @@ naming the entry and the rule, when an entry:
   repeats another entry's or the owner's `/login/callback`;
 - uses a `kind` other than `oidc` or `oauth2`, an unknown `preset`, or a filter
   its kind cannot check (`admit.orgs` needs the GitHub preset; `admit.claim` and
-  `admit.email_domains` need `oidc`); `oauth2` entries are not yet accepted;
+  `admit.email_domains` need `oidc`); generic `oauth2` entries are refused;
 - sets `pkce: false`, an unknown field, or `offline_access` in `scopes`.
 
 Community sign-in also needs `pending_handshakes_global` of at least 4, since a
@@ -586,7 +586,7 @@ the owner signs in as usual, the failure is logged and audited as
 `community_provider_unavailable`, and the entry's button answers "issuer
 unavailable" until a later sign-in reaches the issuer.
 
-Sign-in uses the full OpenID Connect verification the owner's issuer uses
+OIDC sign-in uses the full OpenID Connect verification the owner's issuer uses
 (signature over `signing_algorithms`, issuer, audience, authorized party,
 expiry, issue time and nonce), with PKCE S256 on every flow. The identity is the
 token's `sub` under that entry's issuer, so a token needs no email or groups.
@@ -594,6 +594,38 @@ Exactly `scopes` are requested (default `["openid"]`), plus `email` when
 `admit.email_domains` is set. Each sign-in is single use and bound to the
 browser that started it; a code or token from one entry is refused on another's
 callback, and so is an RFC 9207 `iss` naming another issuer.
+
+##### Planned GitHub OAuth App sign-in
+
+Use a GitHub **OAuth App** for this preset. Register the exact callback and
+put its client secret in a file readable only by the collector user.
+
+```json
+{
+  "id": "github",
+  "kind": "oauth2",
+  "preset": "github",
+  "label": "GitHub",
+  "mints": ["community"],
+  "client_id": "<OAuth App client id>",
+  "client_secret_file": "/run/secrets/mc-github-client",
+  "redirect_uri": "https://mc.example.org/community/github/callback",
+  "admit": { "orgs": ["example-org"] }
+}
+```
+
+The preset fixes the issuer, endpoints, subject field, and S256 PKCE. The
+subject is the positive numeric GitHub user ID from `GET /user`, unchanged
+by login name changes. Email and other identities do not link the GitHub
+record to a different provider or role.
+
+Without `admit.orgs`, the preset requests no scopes. A nonempty filter requests
+`read:org` and accepts only a listed organization visible in the authenticated
+user's `/user/orgs` response. If the organization's third-party OAuth App
+restrictions hide its membership until it approves the App, sign-in is
+refused. Sign-in also refuses when it cannot verify a match within the bounded
+membership lookup. [GitHub's OAuth App access restrictions](https://docs.github.com/en/organizations/managing-oauth-access-to-your-organizations-data/about-oauth-app-access-restrictions).
+
 
 The optional `admit` filters narrow who may sign in; they never grant more:
 
