@@ -567,7 +567,7 @@ fn open_journal(
         return Err("private_file_required".into());
     }
     let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    conn.busy_timeout(Duration::from_millis(50))?;
+    conn.busy_timeout(Duration::from_millis(5000))?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version != 0 && version != 1 {
         return Err("unsupported_journal".into());
@@ -933,7 +933,7 @@ fn controls_ready(shared: &Shared) -> bool {
 
 fn read_page(path: &Path, shared: &Shared, query: Query) -> JournalResult<Page> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    conn.busy_timeout(Duration::from_millis(50))?;
+    conn.busy_timeout(Duration::from_millis(5000))?;
     let tx = conn.unchecked_transaction()?;
     let (node, epoch, capacity, ttl, queue): (String, String, i64, i64, i64) = tx.query_row(
         "SELECT node,epoch,capacity,ttl,queue FROM observer_meta WHERE singleton=1",

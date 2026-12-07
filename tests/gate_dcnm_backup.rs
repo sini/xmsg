@@ -360,3 +360,135 @@ fn dcnm_online_backup_final_step_held_lock_returns_err() {
     );
     drop(holder);
 }
+
+#[test]
+fn dcnm_collector_backup_with_concurrent_writer_never_hits_busy() {
+    use xmsg::observe_collector_store::{NodePolicy, Store};
+    use xmsg::observe_export::ExportPage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("xmsg.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        xmsg::storage::init_db(&conn).unwrap();
+    }
+
+    let collector_dir = dir.path().join("collector");
+    let node = "collector.node";
+    let seed_node = "seed-0";
+    let store = Arc::new(
+        Store::open(
+            &collector_dir,
+            vec![
+                NodePolicy {
+                    relay: None,
+                    node: seed_node.into(),
+                    labels: false,
+                    supported: true,
+                },
+                NodePolicy {
+                    relay: None,
+                    node: node.into(),
+                    labels: false,
+                    supported: true,
+                },
+            ],
+            Arc::new(|| 1700000000),
+        )
+        .unwrap(),
+    );
+    let scope = "a".repeat(64);
+    // Seed 5000 rows in collector.sqlite (DELETE journal mode).
+    let mut seed_seq = 1i64;
+    for _batch in 0..25 {
+        let events: Vec<_> = (0..200)
+            .map(|_| {
+                let s = seed_seq;
+                seed_seq += 1;
+                serde_json::json!({
+                    "sequence": s,
+                    "observed_at": 1700000000,
+                    "persisted_at": 1700000000,
+                    "kind": "message_recorded",
+                    "available": "not_recorded",
+                })
+            })
+            .collect();
+        let next = seed_seq - 1;
+        let page: ExportPage = serde_json::from_value(serde_json::json!({
+            "v": 2,
+            "node": seed_node,
+            "epoch": "ep-1",
+            "scope": scope,
+            "events": events,
+            "next": next,
+            "has_more": false,
+            "gaps": [],
+            "available": true,
+        }))
+        .unwrap();
+        store
+            .ingest_page(seed_node, &store.cursor(seed_node).unwrap(), page)
+            .unwrap();
+    }
+    let seq = 1i64;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer_stop = stop.clone();
+    let writer_store = store.clone();
+    let writer_scope = scope.clone();
+    let writer = std::thread::spawn(move || {
+        let mut s = seq;
+        let mut commits = 0usize;
+        while !writer_stop.load(Ordering::Relaxed) {
+            let page: ExportPage = serde_json::from_value(serde_json::json!({
+                "v": 2,
+                "node": node,
+                "epoch": "ep-1",
+                "scope": writer_scope,
+                "events": [{
+                    "sequence": s,
+                    "observed_at": 1700000000,
+                    "persisted_at": 1700000000,
+                    "kind": "message_recorded",
+                    "available": "not_recorded",
+                }],
+                "next": s,
+                "has_more": false,
+                "gaps": [],
+                "available": true,
+            }))
+            .unwrap();
+            writer_store
+                .ingest_page(node, &writer_store.cursor(node).unwrap(), page)
+                .unwrap();
+            s += 1;
+            commits += 1;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        commits
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    let backup_dir = dir.path().join("backup-collector");
+    let manifest = backup_to_dir(&db_path, Some(&collector_dir), &backup_dir).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    let commits = writer.join().unwrap();
+    assert!(
+        commits > 0,
+        "expected concurrent collector commits during backup"
+    );
+
+    assert_eq!(manifest.stores.len(), 2);
+    assert_eq!(verify_backup_dir(&backup_dir).unwrap(), manifest);
+    let ro = Connection::open_with_flags(
+        backup_dir.join("collector.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let integrity: String = ro
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+}
