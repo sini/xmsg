@@ -46,25 +46,14 @@ pub fn starttime(proc_root: &Path, pid: u32) -> io::Result<String> {
         return macos::bsdinfo(pid).map(|i| macos::starttime_token(&i));
     }
     let fields = stat_fields(proc_root, pid)?;
+    if fields.first().is_some_and(|state| state == "Z") {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "zombie process"));
+    }
     // Field 22 (starttime) is index 19 after the closing paren
     fields
         .get(19)
         .cloned()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "stat too short"))
-}
-
-/// Returns an opaque token identifying the current OS boot.
-pub fn boot_id(proc_root: &Path) -> io::Result<String> {
-    if is_live(proc_root) {
-        #[cfg(target_os = "macos")]
-        return macos::boot_id();
-    }
-    let raw = fs::read_to_string(proc_root.join("sys/kernel/random/boot_id"))?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "empty boot_id"));
-    }
-    Ok(trimmed.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1244,27 +1233,6 @@ mod macos {
             }
             cap *= 2;
         }
-    }
-
-    pub(super) fn boot_id() -> io::Result<String> {
-        let mut mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
-        let mut tv: libc::timeval = unsafe { std::mem::zeroed() };
-        let mut size: libc::size_t = std::mem::size_of::<libc::timeval>();
-        // SAFETY: `tv` is a valid writable `libc::timeval` of `size` bytes.
-        let rc = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                mib.len() as libc::c_uint,
-                (&raw mut tv).cast(),
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(format!("{}:{}", tv.tv_sec, tv.tv_usec))
     }
 
     fn procargs2_raw(pid: u32) -> io::Result<Vec<u8>> {

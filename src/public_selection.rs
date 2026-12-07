@@ -1004,6 +1004,16 @@ pub fn stamp(conn: &Connection, record: &str, parties: &[Key]) -> rusqlite::Resu
     Ok(stamped)
 }
 
+fn boot_id_for_proc_root(proc_root: &Path) -> Option<String> {
+    if proc_root == Path::new(crate::process::LIVE_PROC_ROOT) {
+        crate::process_identity::launch_boot_id()
+    } else {
+        let raw = std::fs::read_to_string(proc_root.join("sys/kernel/random/boot_id")).ok()?;
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+}
+
 /// Returns the newest recorded generation for `session_id` only if it was observed live by the
 /// latest `reconcile` AND its `(pid, proc_start, boot_id)` still matches the live OS process
 /// (F1 + capture liveness: never attributes capture records to an exited or post-reboot generation).
@@ -1052,7 +1062,7 @@ fn live_generation_for_session(
     else {
         return Ok(None);
     };
-    let Ok(current_boot) = crate::process::boot_id(proc_root) else {
+    let Some(current_boot) = boot_id_for_proc_root(proc_root) else {
         return Ok(None);
     };
     if current_boot != expected_boot {
@@ -1289,7 +1299,7 @@ pub fn observe(fs: &crate::fed::FedState) -> Vec<Observation> {
     };
     let started =
         |pid: u32, start: &str| crate::process::starttime(proc_root, pid).is_ok_and(|s| s == start);
-    let boot_id = crate::process::boot_id(proc_root).ok();
+    let boot_id = boot_id_for_proc_root(proc_root);
     let mut out = Vec::new();
 
     // Claude: the claim pid, cross-checked against the sessions file as U6 does.
@@ -1346,7 +1356,7 @@ pub fn observe(fs: &crate::fed::FedState) -> Vec<Observation> {
                 cwd,
                 position: None,
                 pid: Some(claim.pid),
-                proc_start: Some(claim.proc_start.clone()),
+                proc_start: crate::process::starttime(proc_root, claim.pid).ok(),
                 boot_id: boot_id.clone(),
             });
         }
