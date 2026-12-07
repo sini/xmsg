@@ -914,6 +914,9 @@ export class RosterRenderer {
           const lastActivity = stall
             ? ` · last activity ${formatAgeMs(serverNowMs - stall.last_activity * 1000)} ago`
             : "";
+          if (stall?.notice_registration_refused) {
+            requests.appendChild(el("li", undefined, `${nodeName} · ${sess.session_id}#${sess.generation} · lead notice registration refused`));
+          }
           if (stall && stall.reason !== "awaiting_approval") {
             const reason = stall.reason === "provider_refusal" ? "provider refusal" : "process exited";
             const row = el("li", undefined, `${nodeName} · ${sess.session_id}#${sess.generation} · ${reason}${lastActivity}`);

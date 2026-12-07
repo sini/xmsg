@@ -4190,6 +4190,15 @@ fn status_attention_follows_the_persisted_stop_reason() {
     ] {
         let mut f = fixture();
         finish_queued_with(&mut f, stop);
+        let events: i64 = f
+            .service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row("SELECT COUNT(*) FROM teammate_stalls", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(events, i64::from(stop == "refusal"), "{stop}");
         let status = attention_status(&f);
         assert_eq!(status.state, crate::protocol::SessionState::Background);
         assert_eq!(status.attention.state, expected, "{stop}");
@@ -4199,6 +4208,7 @@ fn status_attention_follows_the_persisted_stop_reason() {
             (stop == "refusal").then_some(crate::teammate_stall::Stall {
                 reason: crate::teammate_stall::Reason::ProviderRefusal,
                 last_activity: 103,
+                notice_registration_refused: false,
             })
         );
         assert_eq!(

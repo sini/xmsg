@@ -776,7 +776,8 @@ def check_control_states(browser, origin, state):
         **state.executor_view["sessions"][0], "session_id": "refusal-fixture", "state": "background",
         "attention": {"state": "turn_ended", "stop_reason": "refusal", "not_supported": [],
                       "refused_permissions": 0,
-                      "stall": {"reason": "provider_refusal", "last_activity": 1795000000}},
+                      "stall": {"reason": "provider_refusal", "last_activity": 1795000000,
+                                "notice_registration_refused": True}},
     })
     failed = []
     for case in ("roster guidance", "reuse Requests subscription", "no executor stays inspectable"):
@@ -798,6 +799,7 @@ def check_control_states(browser, origin, state):
                 stall = page.locator("[data-executor-stall='laptop-a:refusal-fixture:1']")
                 expect(stall).to_contain_text("provider refusal")
                 expect(stall).to_contain_text("last activity")
+                expect(page.get_by_text("lead notice registration refused")).to_be_visible()
                 frames = lambda: [f for f in state.client_frames[frame_start:] if
                                   f.get("scope") == {"kind": "executor", "node": "laptop-a"}]
                 original = frames()[0]["sub"]

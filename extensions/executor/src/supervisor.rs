@@ -1384,6 +1384,7 @@ fn reconcile_after_restart(
             service,
             observed,
             &format!("reconciled_stopped: {}", why.reason()),
+            why,
             now,
         );
     }
@@ -1404,6 +1405,7 @@ fn reconcile_after_restart(
         service,
         observed,
         &format!("reconciled_fenced: {}", why.reason()),
+        why,
         now,
     )
 }
@@ -1433,10 +1435,15 @@ fn settle_stopped(
     service: &ControlService,
     observed: ExecutionObservation,
     reason: &str,
+    why: Unanswered,
     now: i64,
 ) -> Result<ExecutionObservation, SupervisorError> {
     let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
-    journal.mark_stopped(&observed.identity, observed.cursor)?;
+    if matches!(why, Unanswered::Silent | Unanswered::NotRunning) {
+        journal.mark_exited(&observed.identity, observed.cursor, now)?;
+    } else {
+        journal.mark_stopped(&observed.identity, observed.cursor)?;
+    }
     journal.settle_pending_close(&observed.identity)?;
     reconcile_audit(&journal, &observed.identity, reason, now)?;
     Ok(ExecutionObservation {

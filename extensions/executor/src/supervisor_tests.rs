@@ -11,7 +11,7 @@ use crate::{
         Model, ResourceBudget, Target, Verb, WorkspaceSpec,
     },
 };
-use std::os::unix::fs::PermissionsExt;
+use std::{os::unix::fs::PermissionsExt, time::Instant};
 const OWNER: &[u8] = b"synthetic-owner-only-proof-0000000000";
 const APPROVAL_PROOF: &[u8] = b"synthetic-approval-channel-only-proof-0000000000";
 
@@ -3296,6 +3296,35 @@ fn fixture_process_entrypoint() {
             stream.read_exact(&mut done).unwrap();
             sender.health().unwrap();
         });
+    } else if role == "stall-lead" {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut client = rt
+            .block_on(xmsg::client::RegisteredService::register(
+                xmsg::client::ClientOptions {
+                    register_socket: std::env::var_os("XMSG_STALL_FIXTURE_REGISTER")
+                        .unwrap()
+                        .into(),
+                    agent_socket: std::env::var_os("XMSG_STALL_FIXTURE_AGENT").unwrap().into(),
+                    max_frame_bytes: 1024 * 1024,
+                    operation_timeout: Duration::from_secs(5),
+                    service: "stall-fixture-lead".into(),
+                    expected_node: None,
+                    daemon_uid: xmsg::client::current_uid(),
+                },
+            ))
+            .unwrap();
+        let output = PathBuf::from(std::env::var_os("XMSG_STALL_FIXTURE_OUT").unwrap());
+        fs::write(output.with_extension("ready"), b"ready").unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            if let Ok(Some(delivery)) = rt.block_on(client.poll(1)) {
+                fs::write(&output, format!("{delivery:?}")).unwrap();
+                break;
+            }
+        }
     } else {
         panic!("unexpected fixture role")
     }
@@ -8060,4 +8089,226 @@ fn teammate_stall_notice_survives_restart_and_only_uses_the_configured_lead() {
         panic!("replaced generation sent a notice")
     })
     .unwrap();
+}
+
+#[test]
+fn teammate_exit_while_serve_is_down_is_reported_at_reconciliation() {
+    let f = fixture();
+    let pid = launched_then_serve_exited(&f);
+    kill_group_and_wait(pid);
+    let service = restarted_serve(&f);
+    reconcile_on_start(&f.runtime.root, &service, 101).unwrap();
+    assert_eq!(execution_state(&service).state, ExecutionState::Stopped);
+    assert_eq!(
+        session_status(&service, 102)
+            .attention
+            .stall
+            .unwrap()
+            .reason,
+        crate::teammate_stall::Reason::ProcessExit,
+    );
+}
+
+#[test]
+fn stall_notice_worker_respects_daemon_executable_trust() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for trusted in [true, false] {
+        let mut f = fixture();
+        f.config.revision = 2;
+        f.config.stall_leads.insert(
+            "team-a".into(),
+            format!("stall-fixture-lead@{}", local_node_name()),
+        );
+        f.service
+            .admin(
+                peer(),
+                OWNER,
+                crate::control::AdminCommand::ReplacePolicy {
+                    request_id: "trust-fixture-lead".into(),
+                    expected_revision: 1,
+                    configuration: f.config.clone(),
+                },
+                99,
+            )
+            .unwrap();
+        admit(&f);
+        {
+            let mut journal = f.service.journal.lock().unwrap();
+            let id = journal.reserve_launch(1, 100).unwrap().identity;
+            journal.mark_exited(&id, 0, 101).unwrap();
+        }
+        let root = f.dir.path().canonicalize().unwrap();
+        let bus_dir = root.join("stall-bus");
+        fs::create_dir(&bus_dir).unwrap();
+        fs::set_permissions(&bus_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let bus = crate::content::BusConfig {
+            node: local_node_name(),
+            register_socket: bus_dir.join("register.sock"),
+            agent_socket: bus_dir.join("agent.sock"),
+            auto_input: false,
+        };
+        let executable = std::env::current_exe().unwrap();
+        let mut trust = vec![
+            ("team_*".to_owned(), executable.clone()),
+            ("stall-fixture-lead".to_owned(), executable.clone()),
+        ];
+        if trusted {
+            trust.push(("executor-stall-notices".to_owned(), executable.clone()));
+        }
+        let _daemon = start_readiness_daemon(&root, &bus, &trust);
+        let output = root.join("stall-notice");
+        let _lead = FixtureDaemon::new(
+            Command::new(executable)
+                .args([
+                    "--exact",
+                    "supervisor::tests::fixture_process_entrypoint",
+                    "--include-ignored",
+                ])
+                .env("XMSG_EXECUTOR_FIXTURE_ROLE", "stall-lead")
+                .env("XMSG_STALL_FIXTURE_REGISTER", &bus.register_socket)
+                .env("XMSG_STALL_FIXTURE_AGENT", &bus.agent_socket)
+                .env("XMSG_STALL_FIXTURE_OUT", &output)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !output.with_extension("ready").is_file() {
+            assert!(Instant::now() < deadline, "lead did not register");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let service = Arc::new(restarted_serve(&f));
+        let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let worker = {
+            let service = service.clone();
+            std::thread::spawn(move || crate::teammate_stall::run_notices(service, bus, stop))
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = false;
+        while Instant::now() < deadline {
+            let attention = serde_json::to_value(session_status(&service, 105).attention).unwrap();
+            seen = if trusted {
+                output.is_file()
+            } else {
+                attention["stall"]["notice_registration_refused"] == true
+            };
+            if seen {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+        assert!(
+            seen,
+            "expected worker outcome not observed (trusted={trusted})"
+        );
+        if trusted {
+            let delivered = fs::read_to_string(&output).unwrap();
+            assert!(delivered.contains("executor-stall-notices@"), "{delivered}");
+            assert!(
+                delivered.contains("session-1#1 · process_exit · last activity 101"),
+                "{delivered}"
+            );
+        } else {
+            assert!(!output.exists(), "untrusted worker delivered a notice");
+        }
+    }
+}
+
+#[test]
+fn team_stall_exit_suppresses_planned_stop() {
+    let f = fixture();
+    admit(&f);
+    let journal = &mut *f.service.journal.lock().unwrap();
+    let id = journal.reserve_launch(1, 100).unwrap().identity;
+    journal
+        .db
+        .execute(
+            "INSERT INTO execution_effects(admission_id,operation,identity) VALUES(1,'stop',?1)",
+            [serde_json::to_string(&id).unwrap()],
+        )
+        .unwrap();
+    journal.mark_exited(&id, 0, 104).unwrap();
+    assert!(crate::teammate_stall::status(
+        &journal.db,
+        "session-1",
+        1,
+        crate::teammate_stall::Reason::ProcessExit
+    )
+    .unwrap()
+    .is_none());
+}
+
+#[test]
+fn team_stall_distinguishes_events_and_rechecks_replaced_lead() {
+    use crate::teammate_stall::{notify_one, record, Reason};
+    let f = fixture();
+    admit(&f);
+    let id = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .reserve_launch(1, 100)
+        .unwrap()
+        .identity;
+    let change = |revision, address: &str| {
+        let mut cfg = f.config.clone();
+        cfg.revision = revision;
+        cfg.stall_leads.insert("team-a".into(), address.into());
+        f.service
+            .admin(
+                peer(),
+                OWNER,
+                crate::control::AdminCommand::ReplacePolicy {
+                    request_id: format!("lead-{revision}"),
+                    expected_revision: revision - 1,
+                    configuration: cfg,
+                },
+                102,
+            )
+            .unwrap();
+    };
+    change(2, "old-lead@fixture.node");
+    {
+        let j = f.service.journal.lock().unwrap();
+        record(&j.db, &id, Reason::AwaitingApproval, "first", 103).unwrap();
+        record(&j.db, &id, Reason::AwaitingApproval, "second", 104).unwrap();
+        let count: i64 =
+            j.db.query_row("SELECT COUNT(*) FROM teammate_stalls", [], |r| r.get(0))
+                .unwrap();
+        assert_eq!(count, 2, "second approval was deduplicated");
+    }
+    change(3, "new-lead@fixture.node");
+    for _ in 0..2 {
+        notify_one(&f.service, &mut |_, _, _| {
+            panic!("notice went to the replaced lead")
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn stall_lead_configuration_requires_known_team_and_valid_address() {
+    let mut config = fixture().config.clone();
+    config
+        .stall_leads
+        .insert("team-a".into(), "lead@fixture.node".into());
+    assert_eq!(config.validate_config(false), Ok(()));
+    for (team, lead) in [
+        ("not-a-team", "lead@fixture.node"),
+        ("team-a", ""),
+        ("team-a", "lead with space"),
+        ("team-a", "lead\nwith-control"),
+    ] {
+        config.stall_leads = [(team.into(), lead.into())].into();
+        assert!(
+            config
+                .validate_config(false)
+                .unwrap_err()
+                .contains("stall_leads"),
+            "{team} {lead:?}"
+        );
+    }
 }
