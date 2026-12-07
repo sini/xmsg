@@ -1632,6 +1632,25 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
         serde_json::json!([]),
         "native child inherited an unowned socket"
     );
+    if cfg!(target_os = "linux") && matches!(scenario, AcpScenario::Bootstrap) {
+        let pid = u32::try_from(proof["pid"].as_u64().unwrap()).unwrap();
+        let start = process_start(pid).unwrap().to_string();
+        let row: (String, i64, String, String, u32, String) = service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT session_id,generation,profile_id,profile_revision,pid,proc_start FROM public_launch_records",
+                [],
+                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            ("session-1".into(), 1, "safe".into(), "1".into(), pid, start)
+        );
+    }
     let expected_pin = &configuration.programs[0].native.path;
     let pin_env: serde_json::Value =
         serde_json::from_slice(&fs::read(trace.with_extension("native-env")).unwrap()).unwrap();
@@ -7837,4 +7856,118 @@ fn a_runtime_exit_with_group_members_left_is_recorded_unknown() {
         (Some(ExecutionState::Unknown), 1),
         "a runtime exit with group members left was not recorded unknown"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn terminal_profile_record_uses_profile_revision_and_rejects_policy_replacement() {
+    for stale in [false, true] {
+        let f = fixture();
+        let replace = |revision, profile: &str| {
+            let mut cfg = f.config.clone();
+            cfg.revision = revision;
+            cfg.profiles[0].revision = profile.into();
+            f.service
+                .admin(
+                    peer(),
+                    OWNER,
+                    crate::control::AdminCommand::ReplacePolicy {
+                        request_id: format!("profile-policy-{revision}"),
+                        expected_revision: revision - 1,
+                        configuration: cfg,
+                    },
+                    100,
+                )
+                .unwrap();
+        };
+        replace(2, "profile-r7");
+        admit(&f);
+        let lease = {
+            let mut journal = f.service.journal.lock().unwrap();
+            let lease = journal.reserve_launch(1, 100).unwrap();
+            journal.commit_spawn_intent(&lease, 100).unwrap();
+            lease
+        };
+        if stale {
+            replace(3, "profile-r8");
+        }
+        let pid = std::process::id();
+        let attach = crate::protocol::TerminalAttach {
+            kind: crate::protocol::MultiplexerKind::Tmux,
+            session: "fixture".into(),
+            pane: "%1".into(),
+            pid,
+            socket: None,
+            command: "fixture".into(),
+        };
+        let mut journal = f.service.journal.lock().unwrap();
+        journal
+            .record_terminal(&lease.identity, &attach, None, process_start(pid))
+            .unwrap();
+        let rows: Vec<String> = journal
+            .db
+            .prepare("SELECT profile_revision FROM public_launch_records")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            if stale {
+                vec![]
+            } else {
+                vec!["profile-r7".to_owned()]
+            }
+        );
+    }
+}
+
+#[test]
+fn opening_a_launch_journal_prunes_legacy_and_other_boot_rows() {
+    let f = fixture();
+    let journal_file = f.dir.path().join("launch-migration.db");
+    let legacy = rusqlite::Connection::open(&journal_file).unwrap();
+    legacy
+        .execute_batch(
+            "CREATE TABLE public_launch_records(
+             session_id TEXT NOT NULL, generation INTEGER NOT NULL,
+             profile_id TEXT NOT NULL, profile_revision TEXT NOT NULL,
+             pid INTEGER NOT NULL, proc_start TEXT NOT NULL,
+             PRIMARY KEY(session_id,generation)
+         );
+         INSERT INTO public_launch_records VALUES('legacy',1,'safe','1',5,'42');",
+        )
+        .unwrap();
+    drop(legacy);
+
+    let journal = crate::journal::Journal::open(&journal_file, &f.config).unwrap();
+    let count = |journal: &crate::journal::Journal| {
+        journal
+            .db
+            .query_row("SELECT COUNT(*) FROM public_launch_records", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(count(&journal), 0, "legacy row without a boot survived");
+    for (session, boot) in [
+        ("previous", "previous-boot".to_owned()),
+        ("current", xmsg::process_identity::launch_boot_id().unwrap()),
+    ] {
+        journal.db.execute(
+            "INSERT INTO public_launch_records(session_id,generation,profile_id,profile_revision,pid,proc_start,boot_id)
+             VALUES(?1,1,'safe','1',5,'42',?2)", (session, boot),
+        ).unwrap();
+    }
+    drop(journal);
+    let journal = crate::journal::Journal::open(&journal_file, &f.config).unwrap();
+    assert_eq!(count(&journal), 1);
+    let session: String = journal
+        .db
+        .query_row("SELECT session_id FROM public_launch_records", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(session, "current");
 }

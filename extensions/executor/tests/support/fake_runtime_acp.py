@@ -35,7 +35,7 @@ for descriptor in range(limit):
             matching.append(identity)
 with open(base + ".fd-proof", "w", encoding="utf-8") as output:
     json.dump({"matching_startup_sockets": matching, "inherited_sockets": inherited,
-               "scanned": limit, "expected": expected}, output)
+               "scanned": limit, "expected": expected, "pid": os.getpid()}, output)
 import time
 if len(sys.argv) > 4 and sys.argv[3] == "slow-start":
     # A cold native start: nothing on the wire until the adapter is ready.

@@ -1446,7 +1446,7 @@ fn settle_stopped(
 }
 
 /// When a process started, in the kernel's clock ticks since boot; with the pid it names one
-/// process for good. `None` where it cannot be read.
+/// process within that boot. `None` where it cannot be read.
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn process_start(pid: u32) -> Option<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -1482,11 +1482,7 @@ pub(crate) fn process_start(pid: u32) -> Option<u64> {
         .checked_add(info.pbi_start_tvusec)
 }
 
-/// This boot's (or pod sandbox's) id; `None` where it cannot be read.
-pub(crate) fn boot_id() -> Option<String> {
-    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-    Some(id.trim().to_owned()).filter(|id| !id.is_empty())
-}
+pub(crate) use xmsg::process_identity::{boot_id, launch_boot_id};
 
 /// Kills the supervisor's process group when its leader is still the process recorded at launch
 /// (same boot, same pid, same start time, still leading its group), then waits for the group to

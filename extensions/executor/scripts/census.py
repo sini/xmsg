@@ -16,6 +16,7 @@ LINUX_ONLY_TESTS = {
     "lifecycle::tests::kill_a_orphaned_setsid_descendant_refused_via_matched_pid",
     "lifecycle::tests::n1_dead_prior_generation_pid_does_not_block_target_generation_approval",
     "supervisor::tests::serve_restart_fences_a_live_supervisor_that_does_not_answer",
+    "supervisor::tests::terminal_profile_record_uses_profile_revision_and_rejects_policy_replacement",
 }
 
 def census(inventory, listing, results, platform, linux_only=LINUX_ONLY_TESTS):

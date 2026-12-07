@@ -429,12 +429,17 @@ fn n9_force_private_from_either_source_wins_and_clear_is_per_source() {
 fn journal(fx: &Fx, rows: &[(&str, u32, &str)]) -> PathBuf {
     let path = fx.base.join("executor.sqlite");
     let db = Connection::open(&path).unwrap();
-    db.execute_batch("CREATE TABLE public_launch_records(profile_id TEXT NOT NULL,profile_revision TEXT NOT NULL,pid INTEGER NOT NULL,proc_start TEXT NOT NULL)")
+    db.execute_batch("CREATE TABLE public_launch_records(profile_id TEXT NOT NULL,profile_revision TEXT NOT NULL,pid INTEGER NOT NULL,proc_start TEXT NOT NULL,boot_id TEXT NOT NULL)")
         .unwrap();
     for (id, pid, start) in rows {
         db.execute(
-            "INSERT INTO public_launch_records VALUES (?1,'r1',?2,?3)",
-            params![id, pid, start],
+            "INSERT INTO public_launch_records VALUES (?1,'r1',?2,?3,?4)",
+            params![
+                id,
+                pid,
+                start,
+                crate::process_identity::launch_boot_id().unwrap()
+            ],
         )
         .unwrap();
     }
@@ -1028,6 +1033,23 @@ fn stamp_refuses_a_generation_whose_verdict_is_private() {
         0,
         "C1 stamp ignored a private verdict"
     );
+}
+
+#[test]
+fn an_old_boot_launch_cannot_publish_a_matching_process() {
+    let mut fx = Fx::new();
+    let mut config = fx.config();
+    config.rules = BTreeSet::from([Rule::Label]);
+    let path = journal(&fx, &[("den-public", 10, "same-start")]);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("UPDATE public_launch_records SET boot_id='previous-boot'")
+        .unwrap();
+    config.launch_journal = Some(path);
+    let key = claude(UUID_A, 10, "same-start");
+    let mut observation = fx.obs(&key, "side", "den-x");
+    observation.ancestors = vec![(10, "same-start".into())];
+    fx.reconcile(&config, &[observation]);
+    assert_eq!(fx.verdict(&config, &key), Verdict::Private(Why::NoRule));
 }
 
 #[test]
