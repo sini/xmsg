@@ -1,6 +1,6 @@
 //! One transient, scoped read of an executor's live tmux generation.
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::authority::{Class, Grants, Permission, Record, Scope, State};
-use super::executor_wire::{ExecutorConfig, WireReply};
+use super::executor_wire::{ExchangeError, ExecutorConfig, RemoteActorConfig, WireReply};
 use super::request::Code;
 use super::Issuer;
 
@@ -70,6 +70,19 @@ impl Budget {
 pub(super) struct Snapshot {
     pub text: String,
     pub truncated: bool,
+    #[serde(skip)]
+    pub(super) remote: Option<RemoteRead>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct RemoteRead {
+    actor: RemoteActorConfig,
+    request_id: String,
+}
+
+enum PaneSource {
+    Local(PathBuf),
+    Remote(RemoteRead),
 }
 
 pub(super) fn configured<'a>(issuer: &'a Issuer, record: &Record) -> Option<&'a ExecutorConfig> {
@@ -88,12 +101,62 @@ fn entitled(record: &Record, node: &str) -> bool {
         && record.grants.allows_executor_node(node)
 }
 
+pub(super) fn configured_remote_nodes(issuer: &Issuer, record: &Record) -> Vec<String> {
+    let Ok(masked) = issuer.authority.masked_nodes() else {
+        return Vec::new();
+    };
+    issuer
+        .config
+        .remote_executors
+        .iter()
+        .filter(|config| {
+            config.observe
+                && config.pane
+                && !masked.contains(&config.node)
+                && entitled(record, &config.node)
+                && record.on_behalf_of.is_none()
+        })
+        .map(|config| config.node.clone())
+        .collect()
+}
+
+fn remote_actor(
+    issuer: &Issuer,
+    state: &State,
+    record: &Record,
+    node: &str,
+) -> Option<RemoteActorConfig> {
+    let current = state.command_record(&record.record_id).ok()?;
+    if !entitled(&current, node)
+        || current.on_behalf_of.is_some()
+        || current.policy_generation != record.policy_generation
+        || state.node_masked(node)
+        || !issuer
+            .config
+            .remote_executors
+            .iter()
+            .any(|config| config.node == node && config.observe && config.pane)
+    {
+        return None;
+    }
+    let super::executor_wire::ApprovalChannelDecisionCarrier::MissionControl {
+        issuer,
+        subject,
+        ..
+    } = state.approval_decision_carrier(&record.record_id).ok()??;
+    Some(RemoteActorConfig {
+        iss: issuer,
+        sub: subject,
+    })
+}
+
 fn audit(
     state: &State,
     record: &Record,
     action: &str,
     target: &Scope,
     outcome: &str,
+    request_id: Option<&str>,
 ) -> Result<(), Code> {
     let Scope::LiveView {
         node, session_id, ..
@@ -102,13 +165,13 @@ fn audit(
         return Err(Code::BadMessage);
     };
     let scope = serde_json::to_string(&[target]).map_err(|_| Code::Unavailable)?;
-    state.conn.execute(
-        "INSERT INTO audit (at,action,principal,record_id,node,endpoint,verb,read_scope,outcome)
-         VALUES (?1,?2,?3,?4,?5,?6,'pane_view',?7,?8)",
+    let inserted = state.conn.execute(
+        "INSERT INTO audit (at,action,principal,record_id,node,endpoint,verb,read_scope,outcome,request_id,executor_request_id)
+         VALUES (?1,?2,?3,?4,?5,?6,'pane_view',?7,?8,?9,?9)",
         rusqlite::params![crate::storage::now_epoch_secs(), action, record.principal, record.record_id,
-            node, session_id, scope, outcome],
+            node, session_id, scope, outcome, request_id],
     ).map_err(|_| Code::Unavailable)?;
-    Ok(())
+    (inserted == 1).then_some(()).ok_or(Code::Unavailable)
 }
 
 pub(super) fn complete(
@@ -117,6 +180,7 @@ pub(super) fn complete(
     record: &Record,
     target: &Scope,
     bytes: usize,
+    remote: Option<&RemoteRead>,
 ) -> bool {
     let Scope::LiveView { node, .. } = target else {
         return false;
@@ -124,13 +188,23 @@ pub(super) fn complete(
     state
         .command_record(&record.record_id)
         .is_ok_and(|current| {
-            configured(issuer, &current).is_some_and(|exec| exec.node == *node)
+            let entitled = match remote {
+                Some(remote) => {
+                    remote_actor(issuer, state, record, node).as_ref() == Some(&remote.actor)
+                }
+                None => {
+                    configured(issuer, &current).is_some_and(|exec| exec.node == *node)
+                        && !state.node_masked(node)
+                }
+            };
+            entitled
                 && audit(
                     state,
                     &current,
                     "pane_view_complete",
                     target,
                     &format!("ok:{bytes}"),
+                    remote.map(|read| read.request_id.as_str()),
                 )
                 .is_ok()
         })
@@ -149,17 +223,28 @@ pub(super) async fn capture(
     else {
         return Err(Code::BadMessage);
     };
-    let (socket, current, slot) = {
+    let (source, current, slot) = {
         let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
         let current = state
             .command_record(&record.record_id)
             .map_err(|_| Code::NotFoundOrDenied)?;
-        let exec = configured(issuer, &current)
-            .filter(|exec| exec.node == *node)
-            .ok_or(Code::NotFoundOrDenied)?;
         if state.node_masked(node) {
             return Err(Code::NotFoundOrDenied);
         }
+        let source = if let Some(exec) =
+            configured(issuer, &current).filter(|exec| exec.node == *node)
+        {
+            PaneSource::Local(exec.lifecycle_socket.clone())
+        } else {
+            let actor = remote_actor(issuer, &state, record, node).ok_or(Code::NotFoundOrDenied)?;
+            PaneSource::Remote(RemoteRead {
+                actor,
+                request_id: format!(
+                    "pane-{}",
+                    ulid::Ulid::new().to_string().to_ascii_lowercase()
+                ),
+            })
+        };
         issuer
             .pane_budget
             .reserve(&record.record_id, Instant::now())?;
@@ -167,17 +252,38 @@ pub(super) async fn capture(
             issuer: issuer.clone(),
             record: record.record_id.clone(),
         };
-        audit(&state, &current, "pane_view_intent", target, "started")?;
-        (exec.lifecycle_socket.clone(), current, slot)
+        let request_id = match &source {
+            PaneSource::Local(_) => None,
+            PaneSource::Remote(remote) => Some(remote.request_id.as_str()),
+        };
+        audit(
+            &state,
+            &current,
+            "pane_view_intent",
+            target,
+            "started",
+            request_id,
+        )?;
+        (source, current, slot)
     };
-    let session_id = session_id.clone();
-    let generation = *generation;
-    let result = tokio::task::spawn_blocking(move || {
-        let _slot = slot;
-        read(&socket, &session_id, generation)
-    })
-    .await
-    .map_err(|_| Code::Unavailable)?;
+    let (result, request_id) = match source {
+        PaneSource::Local(socket) => {
+            let session_id = session_id.clone();
+            let generation = *generation;
+            let result = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                read(&socket, &session_id, generation)
+            })
+            .await
+            .map_err(|_| Code::Unavailable)?;
+            (result, None)
+        }
+        PaneSource::Remote(remote) => {
+            let _slot = slot;
+            let result = read_remote(issuer, record, node, session_id, *generation, &remote).await;
+            (result, Some(remote.request_id))
+        }
+    };
     if result.is_err() {
         let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
         audit(
@@ -186,15 +292,97 @@ pub(super) async fn capture(
             "pane_view_complete",
             target,
             "unavailable",
+            request_id.as_deref(),
         )?;
     }
     result
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RemoteReply {
+    Forwarded(ForwardedPane),
+    Refused(RefusedPane),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForwardedPane {
+    forwarded: bool,
+    reply: WireReply<Snapshot>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefusedPane {
+    forwarded: bool,
+    code: String,
+}
+
+async fn read_remote(
+    issuer: &Arc<Issuer>,
+    record: &Record,
+    node: &str,
+    session_id: &str,
+    generation: u64,
+    remote: &RemoteRead,
+) -> Result<Snapshot, Code> {
+    let client = issuer.commands.remote_client().ok_or(Code::Unavailable)?;
+    let call = json!({
+        "actor":{"iss":remote.actor.iss,"sub":remote.actor.sub,"class":"owner","grant":"pane"},
+        "call":{"request":{
+            "version":1,"request_id":remote.request_id,"verb":"pane",
+            "target":{"kind":"execution","session_id":session_id,"generation":generation},
+            "args":{},"deadline":null
+        }}
+    });
+    let issuer_guard = issuer.clone();
+    let record_guard = record.clone();
+    let node_guard = node.to_owned();
+    let expected = remote.actor.clone();
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.executor_guarded_read(node, &call, move || {
+            issuer_guard.authority.locked().is_ok_and(|state| {
+                remote_actor(&issuer_guard, &state, &record_guard, &node_guard).as_ref()
+                    == Some(&expected)
+            })
+        }),
+    )
+    .await
+    .map_err(|_| Code::Unavailable)?
+    .map_err(|error| match error {
+        ExchangeError::Withdrawn => Code::NotFoundOrDenied,
+        _ => Code::Unavailable,
+    })?;
+    let mut snapshot = decode_remote(&bytes)?;
+    snapshot.remote = Some(remote.clone());
+    Ok(snapshot)
+}
+
+fn decode_remote(bytes: &[u8]) -> Result<Snapshot, Code> {
+    if bytes.len() > MAX_FRAME {
+        return Err(Code::Unavailable);
+    }
+    match serde_json::from_slice::<RemoteReply>(bytes) {
+        Ok(RemoteReply::Forwarded(answer)) if answer.forwarded => validate_snapshot(answer.reply),
+        Ok(RemoteReply::Refused(answer)) if !answer.forwarded => match answer.code.as_str() {
+            "not_found_or_denied" => Err(Code::NotFoundOrDenied),
+            "rate_limited" => Err(Code::RateLimited),
+            _ => Err(Code::Unavailable),
+        },
+        _ => Err(Code::Unavailable),
+    }
 }
 
 fn read(socket: &Path, session_id: &str, generation: u64) -> Result<Snapshot, Code> {
     let call = json!({"pane_view":{"session_id":session_id,"generation":generation}});
     let response = super::executor_wire::exchange_bounded::<Snapshot>(socket, &call, MAX_FRAME)
         .map_err(|_| Code::Unavailable)?;
+    validate_snapshot(response)
+}
+
+fn validate_snapshot(response: WireReply<Snapshot>) -> Result<Snapshot, Code> {
     match response {
         WireReply::Error { code }
             if matches!(code.as_str(), "grant_denied" | "stale_generation") =>
@@ -247,6 +435,34 @@ mod tests {
         }
         assert_eq!(budget.reserve("new", now + REFRESH), Err(Code::RateLimited));
         budget.reserve("a", now + WINDOW).unwrap();
+    }
+
+    #[test]
+    fn remote_pane_reply_requires_bounded_inert_forwarded_data() {
+        let wrap = |forwarded, text: &str| {
+            serde_json::to_vec(&json!({
+                "forwarded":forwarded,
+                "reply":{"status":"ok","result":{"text":text,"truncated":false}}
+            }))
+            .unwrap()
+        };
+        let valid = wrap(true, "fixture");
+        assert_eq!(decode_remote(&valid).unwrap().text, "fixture");
+        assert_eq!(
+            decode_remote(&wrap(false, "fixture")).unwrap_err(),
+            Code::Unavailable
+        );
+        assert_eq!(
+            decode_remote(&wrap(true, "fixture\u{1b}[31m")).unwrap_err(),
+            Code::Unavailable
+        );
+        let mut oversized = valid;
+        oversized.resize(MAX_FRAME + 1, b' ');
+        assert_eq!(decode_remote(&oversized).unwrap_err(), Code::Unavailable);
+        assert_eq!(
+            decode_remote(br#"{"forwarded":false,"code":"rate_limited"}"#).unwrap_err(),
+            Code::RateLimited
+        );
     }
 
     const CANARY: &str = "pane-fixture-only-content-7ba4";
@@ -459,7 +675,11 @@ mod tests {
 
         let fake_issuer = issuer.clone();
         let fake = std::thread::spawn(move || {
-            for fault in [false, true] {
+            for fault in [
+                None,
+                Some("ABORT, 'fixture release audit unavailable'"),
+                Some("IGNORE"),
+            ] {
                 let expires = Instant::now() + Duration::from_secs(4);
                 let mut peer = loop {
                     match listener.accept() {
@@ -481,11 +701,11 @@ mod tests {
                     serde_json::from_str::<serde_json::Value>(&input).unwrap(),
                     json!({"pane_view":{"session_id":"session-42","generation":4}})
                 );
-                if fault {
-                    fake_issuer.authority.locked().unwrap().conn.execute_batch(
-                    "CREATE TEMP TRIGGER fault BEFORE INSERT ON audit WHEN NEW.action='pane_view_complete'
-                     BEGIN SELECT RAISE(ABORT,'fixture release audit unavailable'); END;"
-                ).unwrap();
+                if let Some(fault) = fault {
+                    fake_issuer.authority.locked().unwrap().conn.execute_batch(&format!(
+                        "CREATE TEMP TRIGGER fault BEFORE INSERT ON audit WHEN NEW.action='pane_view_complete'
+                         BEGIN SELECT RAISE({fault}); END;"
+                    )).unwrap();
                 }
                 writeln!(
                     peer,
@@ -495,7 +715,7 @@ mod tests {
                 .unwrap();
             }
         });
-        for (id, fault) in [(2, false), (3, true)] {
+        for (id, fault) in [(2, false), (3, true), (4, true)] {
             *issuer.pane_budget.0.lock().unwrap() = Counts::default();
             ws.send(Message::Text(
                 json!({"v":1,"type":"pane_view","id":id,"node":node,
@@ -526,6 +746,7 @@ mod tests {
             if fault {
                 assert_eq!(view["type"], "error");
                 assert_eq!(view["code"], "not_found_or_denied");
+                clear_trigger();
             } else {
                 assert_eq!(
                     view,
@@ -535,7 +756,6 @@ mod tests {
             }
         }
         fake.join().unwrap();
-        clear_trigger();
         let state = issuer.authority.locked().unwrap();
         let database: String = state
             .conn
@@ -593,7 +813,8 @@ mod tests {
             &issuer.authority.locked().unwrap(),
             &owner.record,
             &target,
-            CANARY.len()
+            CANARY.len(),
+            None,
         ));
     }
 }

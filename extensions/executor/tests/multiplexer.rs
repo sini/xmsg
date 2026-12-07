@@ -2015,16 +2015,177 @@ fn read_line_with_poll(stream: std::os::unix::net::UnixStream, timeout: Duration
 }
 
 fn read_pane(f: &Fixture, generation: u64) -> Value {
+    pane_frame(
+        f,
+        json!({"pane_view":{"session_id":"session-1","generation":generation}}),
+    )
+}
+
+fn pane_frame(f: &Fixture, frame: Value) -> Value {
     use std::os::unix::net::UnixStream;
     let mut stream = UnixStream::connect(&f.configuration.paths.lifecycle_socket).unwrap();
-    writeln!(
-        stream,
-        "{}",
-        json!({"pane_view":{"session_id":"session-1","generation":generation}})
-    )
-    .unwrap();
+    writeln!(stream, "{frame}").unwrap();
     let line = read_line_with_poll(stream, Duration::from_secs(30));
     serde_json::from_str(&line).unwrap()
+}
+
+const REMOTE_PANE_ACTOR: &str = "remote:collector/issuer#reader";
+
+fn remote_pane(f: &Fixture, session: &str, generation: u64, actor: &str) -> Value {
+    pane_frame(
+        f,
+        json!({
+            "pane_view":{"session_id":session,"generation":generation},
+            "remote":{"principal":actor,"peer":"collector","requested_at":1},
+            "request_id":"remote-pane-fixture"
+        }),
+    )
+}
+
+#[test]
+fn remote_pane_requires_an_exact_grant_and_audits_the_remote_actor() {
+    let Some(f) = start_with(&[], |_, _, config| {
+        config.multiplexers[0].observe_pane = true;
+        for principal in ["owner", REMOTE_PANE_ACTOR] {
+            config.control.grants.push(Grant {
+                principal: principal.into(),
+                verb: Verb::Pane,
+                target: GrantTarget::Session {
+                    session_id: "session-1".into(),
+                    generation: 1,
+                },
+            });
+        }
+    }) else {
+        return;
+    };
+    f.dispatch();
+    assert_eq!(
+        remote_pane(&f, "session-1", 1, "remote:collector/issuer#other")["code"],
+        "grant_denied"
+    );
+    assert_eq!(
+        remote_pane(&f, "session-1", 2, REMOTE_PANE_ACTOR)["code"],
+        "grant_denied"
+    );
+    assert_eq!(
+        remote_pane(&f, "other", 1, REMOTE_PANE_ACTOR)["code"],
+        "grant_denied"
+    );
+    assert_eq!(
+        remote_pane(&f, "session-1", 1, "remote:wrong/issuer#reader")["code"],
+        "malformed_frame"
+    );
+    let result = remote_pane(&f, "session-1", 1, REMOTE_PANE_ACTOR);
+    assert_eq!(result["status"], "ok", "{result}");
+    let db = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+    let audited: i64 = db.query_row(
+        "SELECT COUNT(*) FROM audit WHERE request_id='remote-pane-fixture' AND principal=?1 AND (event='pane_view_intent' OR event LIKE 'pane_view_success:%')",
+        [REMOTE_PANE_ACTOR], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(audited, 2);
+    for event in ["pane_view_intent", "pane_view_success:%"] {
+        db.execute_batch(&format!(
+            "CREATE TRIGGER reject_remote_pane_audit BEFORE INSERT ON audit WHEN NEW.event LIKE '{event}' BEGIN SELECT RAISE(ABORT, 'test audit fault'); END;"
+        )).unwrap();
+        assert_eq!(
+            remote_pane(&f, "session-1", 1, REMOTE_PANE_ACTOR),
+            json!({"status":"error","code":"storage"})
+        );
+        db.execute_batch("DROP TRIGGER reject_remote_pane_audit")
+            .unwrap();
+    }
+}
+
+fn grant_remote_node_pane(config: &mut RuntimeConfig) {
+    config.control.grants.push(Grant {
+        principal: REMOTE_PANE_ACTOR.into(),
+        verb: Verb::Pane,
+        target: GrantTarget::NodeSessions {},
+    });
+}
+
+#[test]
+fn remote_pane_requires_owner_trust_and_source_opt_in() {
+    let Some(f) = start_with(&[], |_, _, config| grant_remote_node_pane(config)) else {
+        return;
+    };
+    assert_eq!(
+        remote_pane(&f, "session-1", 1, REMOTE_PANE_ACTOR)["code"],
+        "not_supported"
+    );
+    drop(f);
+
+    let f = start_with(&[], |_, _, config| {
+        grant_remote_node_pane(config);
+        config.multiplexers[0].observe_pane = true;
+        config.owner_trust = false;
+    })
+    .unwrap();
+    assert_eq!(
+        remote_pane(&f, "session-1", 1, REMOTE_PANE_ACTOR)["code"],
+        "attestation_unavailable"
+    );
+}
+
+#[test]
+fn remote_pane_rechecks_the_grant_and_record_before_releasing_text() {
+    for (sql, denied) in [
+        (
+            "UPDATE configuration SET body=json_remove(body, '$.grants[1]')",
+            "grant_denied",
+        ),
+        (
+            "INSERT INTO caller_revocations VALUES('remote', 1, 1)",
+            "caller_qualification_unavailable",
+        ),
+    ] {
+        let Some(f) = start_pane_capture_fixture_with(
+            r#"content=$('TMUX_BIN' "$@") || exit
+            : > 'SOCKET.captured'
+            while [ ! -f 'SOCKET.release' ]; do :; done
+            printf '%s\n' "$content"
+            exit 0"#,
+            grant_remote_node_pane,
+        ) else {
+            return;
+        };
+        f.dispatch();
+        let db = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+        let captured = f.socket.with_extension("sock.captured");
+        let release = f.socket.with_extension("sock.release");
+        assert_eq!(
+            remote_pane(&f, "session-1", 1, "remote:collector/issuer#other")["code"],
+            "grant_denied"
+        );
+        assert!(!captured.exists());
+        let denied_result = std::thread::scope(|scope| {
+            let capture = scope.spawn(|| remote_pane(&f, "session-1", 1, REMOTE_PANE_ACTOR));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !captured.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the granted capture never started"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            db.execute_batch(sql).unwrap();
+            std::fs::write(&release, []).unwrap();
+            capture.join().unwrap()
+        });
+        assert_eq!(denied_result, json!({"status":"error","code":denied}));
+        assert_eq!(
+            remote_pane(&f, "session-1", 1, REMOTE_PANE_ACTOR)["code"],
+            denied
+        );
+        let recorded: i64 = db.query_row(
+            "SELECT COUNT(*) FROM audit WHERE principal=?1 AND request_id='remote-pane-fixture' AND event=?2",
+            rusqlite::params![REMOTE_PANE_ACTOR, format!("pane_view_{denied}:0")],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(recorded, 1);
+        assert_eq!(read_pane(&f, 1)["status"], "ok");
+    }
 }
 
 #[test]
@@ -2096,6 +2257,13 @@ fn pane_view_requires_source_consent_and_a_recorded_live_binding() {
 }
 
 fn start_pane_capture_fixture(action: &str) -> Option<Fixture> {
+    start_pane_capture_fixture_with(action, |_| {})
+}
+
+fn start_pane_capture_fixture_with(
+    action: &str,
+    configure: impl FnOnce(&mut RuntimeConfig),
+) -> Option<Fixture> {
     start_with(&[], |tmux, socket, config| {
         let wrapper = socket.with_file_name("capture-tmux");
         std::fs::write(
@@ -2119,6 +2287,7 @@ exec '{}' "$@"
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
         config.multiplexers[0].observe_pane = true;
         config.multiplexers[0].executable = pinned(wrapper);
+        configure(config);
     })
 }
 

@@ -56,7 +56,7 @@ class MissionControlClient {
     expanded: Set<number>;
   } | null = null;
   private offeredLive = false;
-  private paneNode: string | undefined;
+  private readonly paneNodes = new Set<string>();
   private pane: {
     key: string;
     nextAt: number;
@@ -249,7 +249,7 @@ class MissionControlClient {
     const selection = this.treeSelection;
     if (this.viewer || this.ws?.readyState !== WebSocket.OPEN || this.store.stoppedAuth ||
         document.visibilityState !== "visible" || !this.store.capabilities.includes("pane_view") ||
-        !node || node !== this.paneNode || selection?.kind !== "executor" ||
+        !node || !this.paneNodes.has(node) || selection?.kind !== "executor" ||
         !this.store.subs.get("fleet")?.synced || !sub?.active || !sub.synced ||
         this.store.nodes.get(node)?.status === "denied") return null;
 
@@ -285,7 +285,7 @@ class MissionControlClient {
       (msg.fatal || ["revoked", "policy_changed", "lease_expired", "unauthenticated"].includes(msg.code));
     if (authorityLost) {
       this.pane = null;
-      this.paneNode = undefined;
+      this.paneNodes.clear();
       this.renderNow();
     }
     if (this.paneInFlight === null || msg.re !== this.paneInFlight) return msg.type === "pane_view";
@@ -686,7 +686,7 @@ class MissionControlClient {
     const ws = new WebSocket(url, "xmsg.mission-control.v1");
     this.ws = ws;
     this.pane = null;
-    this.paneNode = undefined;
+    this.paneNodes.clear();
     this.paneInFlight = null;
 
     ws.addEventListener("open", () => {
@@ -763,7 +763,9 @@ class MissionControlClient {
         );
         if (this.receiveHarness(msg)) return;
         if (msg.type === "hello") {
-          this.paneNode = msg.pane_view_node;
+          this.paneNodes.clear();
+          if (msg.pane_view_node !== undefined) this.paneNodes.add(msg.pane_view_node);
+          for (const node of msg.pane_view_nodes ?? []) this.paneNodes.add(node);
           this.maxClientMessageBytes = msg.limits.max_client_message_bytes;
           this.subscriptionLimit = Math.min(16, msg.limits.subscriptions_per_connection);
         }
@@ -898,7 +900,7 @@ class MissionControlClient {
       this.store.wsOpen = false;
       this.pane = null;
       this.harnessView = null;
-      this.paneNode = undefined;
+      this.paneNodes.clear();
       this.paneInFlight = null;
       for (const sub of this.executorSubs.values()) this.store.subs.delete(sub);
       this.executorSubs.clear();

@@ -101,6 +101,7 @@ class FixtureState:
         self.prepared_commands = {}
         self.grant_live_view = False
         self.pane_view_node = None
+        self.pane_view_nodes = []
         self.harness_transcript = False
         self.next_decide_refusal = None
         self.next_launch_session = None
@@ -337,9 +338,12 @@ def make_handler(state: FixtureState):
                             if state.grant_live_view and "live_view" in msg["capabilities"]:
                                 caps.append("live_view")
                             pane_capability = {}
-                            if state.pane_view_node and "pane_view" in msg["capabilities"]:
+                            if (state.pane_view_node or state.pane_view_nodes) and "pane_view" in msg["capabilities"]:
                                 caps.append("pane_view")
-                                pane_capability["pane_view_node"] = state.pane_view_node
+                                if state.pane_view_node:
+                                    pane_capability["pane_view_node"] = state.pane_view_node
+                                if state.pane_view_nodes:
+                                    pane_capability["pane_view_nodes"] = state.pane_view_nodes
                             ws_send_text(
                                 conn,
                                 json.dumps({
@@ -779,7 +783,7 @@ def check_control_states(browser, origin, state):
     assert not failed, failed
 
 
-def check_pane_watch(browser, state, origin):
+def check_pane_watch(browser, state, origin, *, allowed=True):
     frame_start = len(state.client_frames)
     with browser.new_context() as context:
         page = context.new_page()
@@ -797,7 +801,13 @@ def check_pane_watch(browser, state, origin):
             f"""[data-tree-key='["executor","laptop-a","s-6",{generation}]']"""
         )
         leaf(1).click()
-        expect(watch).to_be_visible()
+        expect(leaf(1)).to_have_attribute("aria-selected", "true")
+        if not allowed:
+            expect(page.get_by_role("heading", name="Pane", exact=True)).to_have_count(0)
+            assert not any(msg["type"] == "pane_view" for msg in state.client_frames[frame_start:])
+            print("R5_UNADVERTISED_NODE PASS")
+            return
+        expect(watch, "R5_REMOTE_HELLO: advertised node offers pane viewing").to_be_visible()
         page.evaluate("""() => {
             navigator.clipboard.writeText = () => { window.__paneClipboard = true; };
             window.__setPaneVisibility = (visibilityState) => {
@@ -832,6 +842,10 @@ def check_pane_watch(browser, state, origin):
 
         assert not frames()
         watch.click()
+        expect(
+            page.get_by_text("Refreshes about every 5 seconds while open."),
+            "R5_CADENCE_TEXT: open pane explains its refresh cadence",
+        ).to_be_visible()
         first = sent(1, 1)
         reply(first, "Wrong correlation", re=first["id"] + 1000)
         expect(page.get_by_text("Loading pane…")).to_be_visible()
@@ -860,7 +874,7 @@ def check_pane_watch(browser, state, origin):
         page.clock.run_for(6_000)
         third = sent(3, 1)
         page.clock.run_for(6_000)
-        assert len(frames()) == 3
+        assert len(frames()) == 3, "R5_PENDING_OVERLAP: refresh sent while a pane request was pending"
         page.evaluate("window.__setPaneVisibility('hidden')")
         expect(pane).to_have_count(0)
         reply(third, "late hidden")
@@ -1511,6 +1525,12 @@ def main():
                     ])
                     check_pane_watch(browser, state, origin)
                     check_harness_transcript(browser, state, origin)
+                    state.pane_view_node = "home"
+                    state.pane_view_nodes = ["laptop-a"]
+                    check_pane_watch(browser, state, origin)
+                    state.pane_view_nodes = ["another-remote"]
+                    check_pane_watch(browser, state, origin, allowed=False)
+                    state.pane_view_nodes = []
                     state.pane_view_node = None
                     state.executor_view = dict(state.executor_view, sessions=base_sessions)
 

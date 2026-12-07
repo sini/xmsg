@@ -274,6 +274,22 @@ expires or changes, refresh the session before preparing a new decision.
 If the decision outcome is unknown, check the existing receipt or the
 session before acting again.
 
+## Remote pane view
+
+<Status id="mission-control.remote-executor-pane" />
+
+An owner browser can open **Watch pane** for a configured direct executor
+node. The pane shows the current tmux viewport as inert text. While visible,
+it refreshes about every five seconds and waits for the pending snapshot
+before making another request. Closing the panel or switching sessions
+clears the old snapshot. Pane output can include secrets visible in the
+terminal.
+
+Remote pane view is off by default. Enable it for an observed direct node
+with `pane: true` in `mission_control.remote_executors`. The executor node
+must opt in to pane capture. The node's peer policy and executor grants
+must both allow the read. [Configure remote pane access](/operations/fleet-observer/#remote-pane-view).
+
 ## Planned Mission Control command protocol
 
 The command protocol is planned. The production collector keeps the command

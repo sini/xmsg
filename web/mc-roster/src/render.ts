@@ -1251,6 +1251,9 @@ export class RosterRenderer {
       button.setAttribute("aria-expanded", String(Boolean(cb.pane)));
       button.addEventListener("click", cb.onTogglePane);
       section.appendChild(button);
+      if (cb.pane && !cb.pane.unavailable) {
+        section.appendChild(el("p", "mc-muted", "Refreshes about every 5 seconds while open."));
+      }
       if (cb.pane?.snapshot) {
         if (cb.pane.snapshot.truncated) section.appendChild(el("p", "mc-warn", "Pane snapshot truncated."));
         section.appendChild(el("pre", "mc-pane", cb.pane.snapshot.text));

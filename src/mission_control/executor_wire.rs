@@ -89,9 +89,9 @@ impl RemoteExecutorConfig {
                 "mission_control.remote_executors node '{node}': poll_ms must be at least 1000"
             ));
         }
-        if self.pane {
+        if self.pane && !self.observe {
             return Err(format!(
-                "mission_control.remote_executors node '{node}': pane is not supported yet"
+                "mission_control.remote_executors node '{node}': pane requires observe"
             ));
         }
         if self
@@ -1742,6 +1742,29 @@ fn remaining(deadline: Instant) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remote_pane_requires_direct_observed_opt_in() {
+        let mut config: RemoteExecutorConfig = serde_json::from_value(serde_json::json!({
+            "node":"pane.fixture",
+            "observe":true,
+            "actor":{"iss":"https://issuer.fixture","sub":"poller"}
+        }))
+        .unwrap();
+        assert!(!config.pane);
+        assert!(config.validate(true).is_ok());
+        config.pane = true;
+        assert!(
+            config.validate(true).is_ok(),
+            "allow an observed direct pane source"
+        );
+        assert!(config.validate(false).is_err(), "no relayed pane source");
+        config.observe = false;
+        assert!(
+            config.validate(true).is_err(),
+            "pane needs an observed executor"
+        );
+    }
+
     #[test]
     fn remote_effect_requires_an_unambiguous_node_reply_to_claim_refusal() {
         let decode = |body: &str| remote_effect_reply(Ok(body.as_bytes().to_vec()));

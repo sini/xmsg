@@ -646,6 +646,7 @@ export type ServerMessage =
       protocol: 1;
       capabilities: string[];
       pane_view_node?: string;
+      pane_view_nodes?: string[];
       connection: string;
       actor: { principal: string; display: string; class: string };
       lease_expires_at: number;
@@ -1144,7 +1145,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
 
   switch (type) {
     case "hello": {
-      asObject(o, "hello", new Set(["v", "type", "re", "protocol", "capabilities", "pane_view_node", "connection", "actor", "lease_expires_at", "server_at", "limits"]));
+      asObject(o, "hello", new Set(["v", "type", "re", "protocol", "capabilities", "pane_view_node", "pane_view_nodes", "connection", "actor", "lease_expires_at", "server_at", "limits"]));
       const actor = asObject(o.actor, "hello.actor", new Set(["principal", "display", "class"]));
       const limits = asObject(
         o.limits,
@@ -1159,6 +1160,9 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         protocol: asInt(o.protocol, "hello.protocol", 1, 1) as 1,
         capabilities: caps,
         pane_view_node: o.pane_view_node === undefined ? undefined : asString(o.pane_view_node, "hello.pane_view_node"),
+        pane_view_nodes: o.pane_view_nodes === undefined ? undefined : asArray(o.pane_view_nodes, "hello.pane_view_nodes").map(
+          (node) => asString(node, "hello.pane_view_nodes[]"),
+        ),
         connection: asString(o.connection, "hello.connection"),
         actor: {
           principal: asString(actor.principal, "actor.principal"),

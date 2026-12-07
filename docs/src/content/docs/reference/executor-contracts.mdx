@@ -1138,10 +1138,22 @@ Remote Deny uses `decision: "deny"` with the offered reject-once option ID.
 It uses `option_id: "@cancel"` when none is offered. The same binding checks
 apply.
 
+#### Remote pane reads
+
+<Status id="mission-control.remote-executor-pane" />
+
+A remote pane read requires the `pane` peer right, the executor's
+`observe_pane` opt-in, and a `pane` grant for the exact remote principal.
+The executor resolves the selected session and generation and rechecks
+the grant and binding before releasing a snapshot. The snapshot preserves
+the local 160-column by 50-row, 32 KiB and 250 ms capture limits.
+`node_sessions` may scope a pane grant. Node audit rows contain request and
+outcome metadata.
+
 A remote principal finds only the grants written for it. Without one it sees
 only the sessions it dispatched. The opt-in grant target
 `{"kind": "node_sessions"}` matches every execution and turn on this executor,
-whoever dispatched it; it loads only with `status`, `result`, `stop`, `approve`, or `events`, so a
+whoever dispatched it; it loads only with `status`, `result`, `stop`, `approve`, `events`, or `pane`, so a
 `node_sessions` grant with any other verb, `dispatch` included, is a
 configuration error. It never makes the caller `owner`.
 

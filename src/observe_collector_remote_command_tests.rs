@@ -53,6 +53,14 @@ impl Drop for ForwardingFixture {
 
 impl ForwardingFixture {
     async fn start(directory: &tempfile::TempDir, rights: &[&str]) -> Self {
+        Self::start_with_database(directory, rights, None).await
+    }
+
+    async fn start_with_database(
+        directory: &tempfile::TempDir,
+        rights: &[&str],
+        database: Option<&std::path::Path>,
+    ) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let server = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let client = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -70,7 +78,13 @@ impl ForwardingFixture {
             .unwrap(),
         );
         let mut fed = crate::executor_forward::tests::state(peers.clone());
-        Arc::get_mut(&mut fed).unwrap().node_name = node.clone();
+        let state = Arc::get_mut(&mut fed).unwrap();
+        state.node_name = node.clone();
+        if let Some(database) = database {
+            let connection = rusqlite::Connection::open(database).unwrap();
+            crate::storage::init_db(&connection).unwrap();
+            state.db = Arc::new(Mutex::new(connection));
+        }
         let acceptor = crate::fed::make_tls_acceptor(
             &[server.cert.der().clone()],
             &server.signing_key.serialize_der(),
@@ -109,27 +123,7 @@ impl ForwardingFixture {
 type BrowserSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn browser(collector: &Fixture, handle: &str, commands: bool) -> BrowserSocket {
-    let mut request = format!(
-        "{}/v1/mission-control/session",
-        collector.url.replace("http://", "ws://")
-    )
-    .into_client_request()
-    .unwrap();
-    request.headers_mut().insert(
-        "sec-websocket-protocol",
-        "xmsg.mission-control.v1".parse().unwrap(),
-    );
-    request.headers_mut().insert(
-        "cookie",
-        format!("__Host-mc_session={}", handle).parse().unwrap(),
-    );
-    request
-        .headers_mut()
-        .insert("origin", "https://collector.example".parse().unwrap());
-    let (mut ws, _) = tokio::time::timeout(LIMIT, tokio_tungstenite::connect_async(request))
-        .await
-        .unwrap()
-        .unwrap();
+    let mut ws = browser_socket(collector, handle).await;
     let hello = exchange(
         &mut ws,
         1,
@@ -1530,4 +1524,256 @@ async fn r3c_gate_missing_native_reply_remains_unknown_without_redrive() {
             ("outcome".into(), Some("effect_unknown".into())),
         ]
     );
+}
+
+async fn browser_socket(collector: &Fixture, handle: &str) -> BrowserSocket {
+    let mut request = format!(
+        "{}/v1/mission-control/session",
+        collector.url.replace("http://", "ws://")
+    )
+    .into_client_request()
+    .unwrap();
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        "xmsg.mission-control.v1".parse().unwrap(),
+    );
+    request.headers_mut().insert(
+        "cookie",
+        format!("__Host-mc_session={}", handle).parse().unwrap(),
+    );
+    request
+        .headers_mut()
+        .insert("origin", "https://collector.example".parse().unwrap());
+    let (ws, _) = tokio::time::timeout(LIMIT, tokio_tungstenite::connect_async(request))
+        .await
+        .unwrap()
+        .unwrap();
+    ws
+}
+
+#[tokio::test]
+async fn r5_owner_reads_one_remote_pane_over_mutual_tls_without_retention() {
+    const CANARY: &str = "synthetic-pane-fixture-6f2d";
+    let node_dir = private_tempdir();
+    let database = node_dir.path().join("xmsg.db");
+    let oidc =
+        crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs()).await;
+    let forwarding = ForwardingFixture::start_with_database(
+        &node_dir,
+        &["observe", "pane", "executor_observe"],
+        Some(&database),
+    )
+    .await;
+    let ForwardingFixture {
+        fed,
+        net,
+        peer,
+        node,
+        ..
+    } = &forwarding;
+    let socket_path = node_dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("lifecycle.sock");
+    let executor = tokio::net::UnixListener::bind(&socket_path).unwrap();
+    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    crate::executor_forward::install(
+        &fed.db,
+        crate::executor_forward::Config {
+            approval: None,
+            socket: socket_path,
+            read_retention_secs: crate::executor_forward::DEFAULT_READ_RETENTION_SECS,
+            effect_retention_secs: crate::executor_forward::DEFAULT_EFFECT_RETENTION_SECS,
+        },
+    );
+
+    let capture = json!({
+        "v":1,"type":"pane_view","node":node,"session_id":"fixture-pane","generation":4
+    });
+    let greeting = json!({"v":1,"type":"hello","protocol":1,"capabilities":["pane_view"]});
+    let settings = |pane: bool| {
+        let mut remote = json!({
+            "node":node,"observe":true,
+            "actor":{"iss":POLL_ISSUER,"sub":POLL_SUBJECT}
+        });
+        if pane {
+            remote["pane"] = json!(true);
+        }
+        serde_json::from_value::<crate::mission_control::Config>(json!({
+            "public_origin":"https://collector.example",
+            "issuer":oidc.issuer(),
+            "client_id":"web-client",
+            "native_client_id":"tui-client",
+            "redirect_uri":"https://collector.example/login/callback",
+            "allowlist":["alice@example.org"],
+            "viewer_allowlist":[{
+                "email":"viewer@example.org",
+                "scope":[{"kind":"node","node":node}],
+                "expires_at":crate::storage::now_epoch_secs() + 300
+            }],
+            "remote_executors":[remote]
+        }))
+        .unwrap()
+    };
+
+    let disabled_dir = private_tempdir();
+    let (issuer, _, owner) = crate::mission_control::tests::remote_command_fixture(
+        &oidc,
+        &disabled_dir,
+        settings(false),
+        node,
+        OWNER_SUBJECT,
+    )
+    .await;
+    issuer.set_remote_executor_client(net.clone());
+    let disabled = Fixture::command_fixture(issuer).await;
+    let mut ws = browser_socket(&disabled, &owner.handle).await;
+    let hello = exchange(&mut ws, 1, greeting.clone()).await;
+    assert_eq!(hello["capabilities"], json!([]), "{hello}");
+    let denied = exchange(&mut ws, 2, capture.clone()).await;
+    assert_eq!(denied["code"], "not_found_or_denied", "{denied}");
+
+    let settings = settings(true);
+    settings.remote_executors[0].validate(true).unwrap();
+    let collector_dir = private_tempdir();
+    let (issuer, authority, owner) = crate::mission_control::tests::remote_command_fixture(
+        &oidc,
+        &collector_dir,
+        settings,
+        node,
+        OWNER_SUBJECT,
+    )
+    .await;
+    issuer.set_remote_executor_client(net.clone());
+    let collector = Fixture::command_fixture(issuer).await;
+    let viewer = authority
+        .login_verified(
+            &crate::enroll_ca::VerifiedClaims {
+                provider: oidc.issuer(),
+                iss: oidc.issuer(),
+                sub: "viewer-subject".into(),
+                email: Some("viewer@example.org".into()),
+                email_verified: true,
+                hd: None,
+                groups: vec![],
+                preferred_username: None,
+            },
+            &oidc.issuer(),
+            None,
+            None,
+        )
+        .unwrap();
+    let mut ws = browser_socket(&collector, &viewer.handle).await;
+    let hello = exchange(&mut ws, 1, greeting.clone()).await;
+    assert_eq!(hello["capabilities"], json!([]), "{hello}");
+    let denied = exchange(&mut ws, 2, capture.clone()).await;
+    assert_eq!(denied["code"], "forbidden", "{denied}");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), executor.accept())
+            .await
+            .is_err(),
+        "disabled pane or viewer reached the executor"
+    );
+
+    let mut ws = browser_socket(&collector, &owner.handle).await;
+    let hello = exchange(&mut ws, 1, greeting).await;
+    assert_eq!(hello["capabilities"], json!(["pane_view"]), "{hello}");
+    let earliest = chrono::Utc::now().timestamp_millis();
+    let serve_pane = async {
+        let (stream, _) = executor.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        let reply = json!({"status":"ok","result":{"text":CANARY,"truncated":false}});
+        stream
+            .get_mut()
+            .write_all(format!("{reply}\n").as_bytes())
+            .await
+            .unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let (response, request) = tokio::join!(
+        exchange(&mut ws, 2, capture),
+        tokio::time::timeout(LIMIT, serve_pane)
+    );
+    assert_eq!(
+        response,
+        json!({"v":1,"type":"pane_view","re":2,"node":node,
+            "session_id":"fixture-pane","generation":4,"text":CANARY,"truncated":false})
+    );
+    let request = request.expect("node did not contact the executor");
+    let actor = format!("remote:{peer}/{}#{OWNER_SUBJECT}", oidc.issuer());
+    let request_id = request["request_id"].as_str().unwrap();
+    assert!(!request_id.is_empty());
+    let requested_at = request["remote"]["requested_at"].as_i64().unwrap();
+    assert!((earliest..=chrono::Utc::now().timestamp_millis()).contains(&requested_at));
+    assert_eq!(
+        request,
+        json!({"pane_view":{"session_id":"fixture-pane","generation":4},
+            "remote":{"principal":actor,"peer":peer,"requested_at":requested_at},
+            "request_id":request_id})
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), executor.accept())
+            .await
+            .is_err(),
+        "one pane request made multiple executor connections"
+    );
+
+    let db = fed.db.lock().unwrap();
+    let mut statement = db
+        .prepare(
+            "SELECT phase,outcome,peer,actor,request_id,target_digest,request_digest
+         FROM executor_forward_audit WHERE class='read' AND verb='pane' ORDER BY seq",
+        )
+        .unwrap();
+    let mut rows = statement.query([]).unwrap();
+    let mut digests = Vec::new();
+    for (phase, outcome) in [("intent", None), ("outcome", Some("forwarded"))] {
+        let row = rows.next().unwrap().unwrap();
+        assert_eq!(row.get::<_, String>(0).unwrap(), phase);
+        assert_eq!(row.get::<_, Option<String>>(1).unwrap().as_deref(), outcome);
+        assert_eq!(row.get::<_, String>(2).unwrap(), *peer);
+        assert_eq!(row.get::<_, String>(3).unwrap(), actor);
+        assert_eq!(row.get::<_, String>(4).unwrap(), request_id);
+        digests.push((
+            row.get::<_, String>(5).unwrap(),
+            row.get::<_, String>(6).unwrap(),
+        ));
+    }
+    assert!(rows.next().unwrap().is_none());
+    assert!(!digests[0].0.is_empty() && !digests[0].1.is_empty());
+    assert_eq!(digests[0], digests[1]);
+
+    fn contains(file: &std::path::Path, needle: &[u8]) -> bool {
+        let kind = std::fs::symlink_metadata(file).unwrap().file_type();
+        if kind.is_dir() {
+            std::fs::read_dir(file)
+                .unwrap()
+                .any(|entry| contains(&entry.unwrap().path(), needle))
+        } else {
+            kind.is_file()
+                && std::fs::read(file)
+                    .unwrap()
+                    .windows(needle.len())
+                    .any(|window| window == needle)
+        }
+    }
+    let control = private_tempdir();
+    std::fs::write(control.path().join("planted-control"), CANARY).unwrap();
+    assert!(contains(control.path(), CANARY.as_bytes()));
+    assert!(database.is_file());
+    assert!(collector_dir.path().join("authority.sqlite").is_file());
+    for source in [
+        node_dir.path(),
+        disabled_dir.path(),
+        collector_dir.path(),
+        collector.files_path(),
+    ] {
+        assert!(
+            !contains(source, CANARY.as_bytes()),
+            "pane bytes persisted: {source:?}"
+        );
+    }
 }

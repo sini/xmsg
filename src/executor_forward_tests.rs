@@ -836,7 +836,6 @@ fn remote_executor_configuration_allows_only_staged_commands_on_observed_direct_
     for (field, value) in [
         ("commands", json!(["replace"])),
         ("commands", json!(["approve"])),
-        ("pane", json!(true)),
         ("poll_ms", json!(0)),
     ] {
         let mut entry = remote_entry();
@@ -1357,4 +1356,237 @@ async fn remote_approve_deny_requires_the_current_reject_once_when_offered() {
     assert_eq!(call["request"]["args"]["operation_digest"], "digest-1");
     assert_eq!(call["request"]["target"]["turn_id"], "turn-1");
     assert_eq!(call["carrier"]["actor"], PRINCIPAL);
+}
+
+fn pane() -> Value {
+    let mut body = call(json!({
+        "version":1,"request_id":"pane-1","verb":"pane",
+        "target":{"kind":"execution","session_id":"session-42","generation":4},
+        "args":{},"deadline":null
+    }));
+    body["actor"]["grant"] = json!("pane");
+    body
+}
+
+fn pane_right() -> Value {
+    json!({"allow":["observe","pane"],"targets":["session-42"]})
+}
+
+const PANE_CANARY: &str = "synthetic-pane-Nm8Kx";
+
+#[tokio::test]
+async fn pane_route_authority_wire_audit_and_prune() {
+    let node = Node::with_reply(
+        pane_right(),
+        Some(json!({"status":"ok","result":{"text":PANE_CANARY,"truncated":false}})),
+        |_| Box::new(|| {}),
+    );
+    let expected = json!({"forwarded":true,"reply":{"status":"ok","result":{
+        "text":PANE_CANARY,"truncated":false
+    }}});
+    assert_eq!(
+        post(&node.fed, &node.router, &pane()).await,
+        expected,
+        "pane positive control"
+    );
+    let lines = node.executor.lines.lock().unwrap().clone();
+    assert_eq!(lines.len(), 1);
+    let at = lines[0]["remote"]["requested_at"].as_i64().unwrap();
+    assert!(at > 0);
+    assert_eq!(
+        lines[0],
+        json!({
+            "pane_view":{"session_id":"session-42","generation":4},
+            "request_id":"pane-1","remote":{"principal":PRINCIPAL,"peer":"collector","requested_at":at}
+        })
+    );
+    for (field, value) in [("class", json!("member")), ("grant", json!("wrong"))] {
+        let mut denied = pane();
+        denied["actor"][field] = value;
+        assert_eq!(
+            post(&node.fed, &node.router, &denied).await["forwarded"],
+            false
+        );
+    }
+    let mut denied = pane();
+    denied["call"]["request"]["target"]["session_id"] = json!("other");
+    assert_eq!(
+        post(&node.fed, &node.router, &denied).await["forwarded"],
+        false
+    );
+    assert_eq!(node.connections(), 1);
+    let db = node.fed.db.lock().unwrap();
+    let (class, reason): (String, String) = db
+        .query_row(
+            "SELECT class,reason FROM executor_forward_audit WHERE outcome='forwarded'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(class, "read");
+    assert_eq!(
+        reason,
+        format!("pane_bytes={};generation=4", PANE_CANARY.len())
+    );
+    let containing = |needle: &str| {
+        db.query_row(
+            "SELECT count(*) FROM executor_forward_audit WHERE instr(
+         actor||verb||target_digest||request_id||request_digest||coalesce(reason,''), ?1)>0",
+            [needle],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(containing("pane-1"), 8);
+    assert_eq!(containing(PANE_CANARY), 0);
+    let now = crate::storage::now_epoch_secs();
+    db.execute("UPDATE executor_forward_audit SET at=?1", [now - 8 * 86400])
+        .unwrap();
+    assert_eq!(super::prune(&db, now, 7 * 86400, 365 * 86400).unwrap(), 8);
+}
+
+#[tokio::test]
+async fn pane_route_requires_exact_request_shape_and_peer_right() {
+    let node = Node::new(pane_right());
+    for (pointer, value) in [
+        ("/call/request/version", json!(2)),
+        ("/call/request/deadline", json!(5)),
+        ("/call/request/args", json!({"pane":"%9"})),
+        ("/call/request/target/kind", json!("turn")),
+        ("/call/request/target/generation", json!(0)),
+        ("/call/request/target/generation", json!(-1)),
+    ] {
+        let mut body = pane();
+        *body.pointer_mut(pointer).unwrap() = value;
+        assert_eq!(
+            post(&node.fed, &node.router, &body).await,
+            refused(),
+            "{pointer}"
+        );
+    }
+    let mut body = pane();
+    body["requested_at"] = Value::Null;
+    assert_eq!(post(&node.fed, &node.router, &body).await, refused());
+    body.as_object_mut().unwrap().remove("requested_at");
+    body["call"]["request"]
+        .as_object_mut()
+        .unwrap()
+        .remove("deadline");
+    assert_eq!(post(&node.fed, &node.router, &body).await, refused());
+    assert_eq!(node.connections(), 0);
+
+    let node = Node::new(observer());
+    assert_eq!(post(&node.fed, &node.router, &pane()).await, refused());
+    assert_eq!(node.connections(), 0);
+}
+
+#[tokio::test]
+async fn pane_route_withdrawal_and_failed_audit_keep_capture_private() {
+    let reply = || Some(json!({"status":"ok","result":{"text":PANE_CANARY,"truncated":false}}));
+    let withdrawn = Node::with_reply(pane_right(), reply(), |fed| {
+        Box::new(move || fed.fixture_replace_initial_peers(peers(observer())))
+    });
+    let answer = post(&withdrawn.fed, &withdrawn.router, &pane()).await;
+    assert_eq!(withdrawn.connections(), 1);
+    assert!(
+        !answer.to_string().contains(PANE_CANARY),
+        "post-capture withdrawal leaks pane"
+    );
+    assert_eq!(
+        withdrawn.audit().last().unwrap().2.as_deref(),
+        Some("peers_changed_after_capture")
+    );
+
+    for (phase, failure) in [
+        ("intent", "FAIL, 'synthetic audit fault'"),
+        ("outcome", "FAIL, 'synthetic audit fault'"),
+        ("intent", "IGNORE"),
+        ("outcome", "IGNORE"),
+    ] {
+        let node = Node::with_reply(pane_right(), reply(), |_| Box::new(|| {}));
+        node.fed
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER audit_failure BEFORE INSERT ON executor_forward_audit
+             WHEN NEW.phase='{phase}'
+             BEGIN SELECT RAISE({failure}); END;"
+            ))
+            .unwrap();
+        let answer = post(&node.fed, &node.router, &pane()).await;
+        assert_eq!(node.connections(), usize::from(phase == "outcome"));
+        assert!(
+            !answer.to_string().contains(PANE_CANARY),
+            "failed {phase} leaks pane"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pane_route_caps_entire_federated_reply() {
+    let text = |n| format!("{PANE_CANARY}{}", "a".repeat(n));
+    let reply = |n| json!({"status":"ok","result":{"text":text(n),"truncated":false}});
+    let overhead = json!({"forwarded":true,"reply":reply(0)}).to_string().len();
+    let exact = super::MAX_PANE_REPLY_BYTES - overhead;
+    for (size, release) in [(exact, true), (exact + 1, false)] {
+        let node = Node::with_reply(pane_right(), Some(reply(size)), |_| Box::new(|| {}));
+        let result = post(&node.fed, &node.router, &pane()).await;
+        assert_eq!(
+            result.to_string().contains(PANE_CANARY),
+            release,
+            "full federated reply cap"
+        );
+        assert!(result.to_string().len() <= super::MAX_PANE_REPLY_BYTES);
+        assert_eq!(node.connections(), 1);
+    }
+}
+
+#[tokio::test]
+async fn pane_route_has_two_slots_and_sixty_attempts_per_node() {
+    let node = Node::with_reply(
+        json!({"allow":["observe","pane","executor_observe"]}),
+        Some(json!({"status":"ok","result":{"text":PANE_CANARY,"truncated":false}})),
+        |_| Box::new(|| {}),
+    );
+    let controls = crate::observe_fed::test_hooks::controls(&node.fed);
+    controls.before_forward.arm(2);
+    let start = || {
+        let (fed, router) = (node.fed.clone(), node.router.clone());
+        tokio::spawn(async move { post(&fed, &router, &pane()).await })
+    };
+    let (first, second) = (start(), start());
+    tokio::time::timeout(Duration::from_secs(5), controls.before_forward.wait_for(2))
+        .await
+        .unwrap();
+    let third = tokio::time::timeout(
+        Duration::from_secs(1),
+        post(&node.fed, &node.router, &pane()),
+    )
+    .await;
+    controls.before_forward.release();
+    assert_eq!(
+        third.unwrap()["code"],
+        "rate_limited",
+        "third in-flight pane must refuse"
+    );
+    assert!(first.await.unwrap().to_string().contains(PANE_CANARY));
+    assert!(second.await.unwrap().to_string().contains(PANE_CANARY));
+
+    for _ in 2..60 {
+        assert!(post(&node.fed, &node.router, &pane())
+            .await
+            .to_string()
+            .contains(PANE_CANARY));
+    }
+    assert_eq!(
+        post(&node.fed, &node.router, &pane()).await["code"],
+        "rate_limited",
+        "61st pane must refuse"
+    );
+    assert_eq!(node.connections(), 60);
+    assert_eq!(
+        post(&node.fed, &node.router, &call(list())).await["forwarded"],
+        true
+    );
 }

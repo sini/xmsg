@@ -238,6 +238,7 @@ async fn session(
             .grants
             .has_permission(super::authority::Permission::Transcript);
     let pane_config = super::pane_view::configured(&issuer, &record);
+    let remote_pane_nodes = super::pane_view::configured_remote_nodes(&issuer, &record);
     let capabilities: Vec<_> = [
         "public_roster",
         "observe",
@@ -261,7 +262,7 @@ async fn session(
     .filter(|name| *name != "executor" || observe_executor)
     .filter(|name| *name != "commands" || commands)
     .filter(|name| *name != "live_view" || live_view.is_some() || remote_live)
-    .filter(|name| *name != "pane_view" || pane_config.is_some())
+    .filter(|name| *name != "pane_view" || pane_config.is_some() || !remote_pane_nodes.is_empty())
     .filter(|name| *name != "transcript" || transcript)
     .filter(|name| *name != "message_body" || super::authority::allows_message_body(&record, None))
     .filter(|name| {
@@ -309,6 +310,9 @@ async fn session(
     let pane_view = capabilities.contains(&"pane_view");
     if let Some(exec) = pane_config.filter(|_| pane_view) {
         hello["pane_view_node"] = json!(exec.node);
+    }
+    if pane_view && !remote_pane_nodes.is_empty() {
+        hello["pane_view_nodes"] = json!(remote_pane_nodes);
     }
     if send(&mut socket, &writer, &[], None, hello.to_string())
         .await
@@ -1116,7 +1120,14 @@ async fn send_pane(
         return Err(WriteFailure::ScopeBeforeHandoff);
     }
     send_audited_frame(socket, writer, &[node], payload, None, |state, _| {
-        super::pane_view::complete(issuer, state, record, target, bytes)
+        super::pane_view::complete(
+            issuer,
+            state,
+            record,
+            target,
+            bytes,
+            snapshot.remote.as_ref(),
+        )
     })
     .await
 }

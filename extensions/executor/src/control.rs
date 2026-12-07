@@ -146,11 +146,12 @@ impl OwnerConfig {
                         | crate::protocol::Verb::Stop
                         | crate::protocol::Verb::Approve
                         | crate::protocol::Verb::Events
+                        | crate::protocol::Verb::Pane
                 )
             {
                 let verb = serde_json::to_string(&grant.verb).unwrap_or_default();
                 return Err(format!(
-                    "control.grants[{index}].target: node_sessions does not take verb {verb}; it is valid only with status, result, stop, approve or events"
+                    "control.grants[{index}].target: node_sessions does not take verb {verb}; it is valid only with status, result, stop, approve, events or pane"
                 ));
             }
         }
@@ -549,6 +550,42 @@ impl ControlService {
                 Err(current) => value = current,
             }
         }
+    }
+    pub(crate) fn forwarded_pane(
+        &self,
+        frame: crate::pane_view::ForwardedFrame,
+        peer: auth::PeerWitness,
+        body: &[u8],
+        now: i64,
+    ) -> Result<Vec<u8>, ErrorCode> {
+        use sha2::{Digest, Sha256};
+
+        if !frame.remote.valid() {
+            return Err(ErrorCode::MalformedFrame);
+        }
+        crate::protocol::token(&frame.request_id, "request_id")
+            .map_err(|_| ErrorCode::MalformedFrame)?;
+        if !self.owner_trust {
+            return Err(ErrorCode::AttestationUnavailable);
+        }
+        let binding = auth::CallBinding {
+            peer,
+            call_nonce: self.call_nonce()?,
+            input_digest: hex::encode(Sha256::digest(body)),
+        };
+        let owner = auth::principal(self.attestor.as_ref(), &binding, self.uid)?;
+        let remote = auth::TrustedPrincipal::remote(owner, frame.remote)?;
+        let caller = crate::caller_policy::TrustedCallerContext::remote(&remote)
+            .map_err(|_| ErrorCode::CallerScopeUnproven)?;
+        self.pane_source
+            .as_ref()
+            .ok_or(ErrorCode::NotSupported)?
+            .read(
+                frame.pane_view,
+                peer,
+                now,
+                Some((&caller, &frame.request_id)),
+            )
     }
     #[cfg(test)]
     pub(crate) fn lifecycle_from_stream(

@@ -234,9 +234,15 @@ impl ControlService {
                 self.pane_source
                     .as_ref()
                     .ok_or(ErrorCode::NotSupported)
-                    .and_then(|source| source.read(frame.pane_view, peer, now()))
+                    .and_then(|source| source.read(frame.pane_view, peer, now(), None))
             };
             return match result {
+                Ok(bytes) => write_frame(&mut stream, &bytes),
+                Err(code) => reply::<ControlReply>(&mut stream, Err(code)),
+            };
+        }
+        if let Ok(frame) = serde_json::from_slice::<crate::pane_view::ForwardedFrame>(&body) {
+            return match self.forwarded_pane(frame, peer, &body, now()) {
                 Ok(bytes) => write_frame(&mut stream, &bytes),
                 Err(code) => reply::<ControlReply>(&mut stream, Err(code)),
             };

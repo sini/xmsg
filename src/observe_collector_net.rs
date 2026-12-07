@@ -691,9 +691,12 @@ impl Client {
             .iter()
             .position(|source| source.node == node && source.relay.is_none())
             .ok_or(Error::Configuration)?;
+        let limit = if body["call"]["request"]["verb"] == "pane" {
+            crate::executor_forward::MAX_PANE_REPLY_BYTES
+        } else {
+            crate::executor_forward::MAX_REPLY_BYTES + 1024
+        };
         let body = serde_json::to_vec(body).map_err(|_| Error::Configuration)?;
-        // The executor's reply bound plus the route's wrapper.
-        let limit = crate::executor_forward::MAX_REPLY_BYTES + 1024;
         self.request_bounded(
             index,
             "/fed/v2/executor/call".into(),

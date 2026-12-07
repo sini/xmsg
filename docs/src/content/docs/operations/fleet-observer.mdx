@@ -1150,7 +1150,7 @@ Then list the node in the collector's `mission_control.remote_executors`:
 `node` must name a direct `sources[]` entry; the call uses that source's address
 and the collector's `client_cert`/`client_key`. `actor` is the identity the node
 sees for this collector's polls. A node appears in `executor` or in
-`remote_executors`, never both. Remote pane is unavailable. `approval_socket` and
+`remote_executors`, never both. `approval_socket` and
 `approval_credential_file` belong on the executor node.
 
 Planned: remote executor `poll_ms` defaults to `5000`. The collector refuses to start
@@ -1187,6 +1187,24 @@ The node records every forwarded call in `executor_forward_audit` in its own
 database before it forwards anything, and prunes read rows after 7 days and
 effect rows after 365 (`--executor-forward-read-retention-secs`,
 `--executor-forward-effect-retention-secs`).
+
+#### Remote pane view
+
+<Status id="mission-control.remote-executor-pane" />
+
+Set `observe: true` and `pane: true` on a direct remote executor entry to
+offer pane viewing to the owner browser. On the executor node, enable
+`observe_pane` in the tmux configuration, give the direct collector peer
+`pane` alongside `observe`, and grant `pane` to the signed-in owner's
+`remote:<peer>/<iss>#<sub>` principal. A grant on `node_sessions` covers all
+eligible running sessions on that executor. The pane setting defaults to
+off.
+
+Each node allows two in-flight pane reads and 60 captures per minute.
+The node audit records request metadata only and the hourly sweep prunes
+read rows after seven days by default. Two viewers at the five-second
+cadence can write up to 48 successful-pane audit rows per minute before
+counting refused requests. [Remote pane controls](/mission-control/#remote-pane-view).
 
 ### Observe local executor sessions
 

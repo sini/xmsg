@@ -6,7 +6,9 @@
 //!
 //! `list`, `status` and `result` require `executor_observe`. `dispatch` and `stop` require
 //! `execute`; `approve` and `approval_review` require the `approve` right and the node-local approval channel.
-//! Effects carry the collector's original Unix-millisecond timestamp. Forwarding is off
+//! `pane` requires the pane peer right and an owner actor. It uses a dedicated executor
+//! request and rechecks peer authority after capture. Effects carry the collector's
+//! original Unix-millisecond timestamp. Forwarding is off
 //! unless `xmsg serve --executor-forward-socket` names the executor's lifecycle socket.
 
 use crate::mission_control::executor_wire::{ApprovalChannelDecisionCarrier, NativePendingView};
@@ -25,6 +27,9 @@ pub const DEFAULT_READ_RETENTION_SECS: u64 = 7 * 86_400;
 pub const DEFAULT_EFFECT_RETENTION_SECS: u64 = 365 * 86_400;
 const PRUNE_BATCH: i64 = 10_000;
 const MAX_FIELD: usize = 512;
+pub(crate) const MAX_PANE_REPLY_BYTES: usize = 32 * 1024;
+const PANE_WINDOW: Duration = Duration::from_secs(60);
+const PANE_REQUESTS_PER_WINDOW: usize = 60;
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS executor_forward_audit (
@@ -54,6 +59,8 @@ struct Target {
     config: Config,
     events: Mutex<VecDeque<Instant>>,
     event_slots: tokio::sync::Semaphore,
+    pane_attempts: Mutex<VecDeque<Instant>>,
+    pane_slots: tokio::sync::Semaphore,
 }
 type Registry = Mutex<HashMap<usize, (Weak<Db>, Arc<Target>)>>;
 static NODES: OnceLock<Registry> = OnceLock::new();
@@ -72,6 +79,8 @@ pub fn install(db: &Arc<Db>, config: Config) {
                 config,
                 events: Mutex::default(),
                 event_slots: tokio::sync::Semaphore::new(2),
+                pane_attempts: Mutex::default(),
+                pane_slots: tokio::sync::Semaphore::new(2),
             }),
         ),
     );
@@ -123,6 +132,59 @@ struct Inner {
     deadline: Option<i64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PaneBody {
+    #[serde(rename = "actor")]
+    _actor: Actor,
+    call: PaneCall,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PaneCall {
+    request: PaneRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PaneRequest {
+    version: u16,
+    #[serde(rename = "request_id")]
+    _request_id: String,
+    #[serde(rename = "verb")]
+    _verb: String,
+    target: PaneScope,
+    #[serde(rename = "args")]
+    _args: PaneArgs,
+    #[serde(rename = "deadline")]
+    _deadline: (),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PaneArgs {}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields, rename_all = "snake_case")]
+enum PaneScope {
+    Execution { session_id: String, generation: u64 },
+}
+
+#[derive(Serialize)]
+struct PaneView {
+    session_id: String,
+    generation: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PaneSnapshot {
+    text: String,
+    #[serde(rename = "truncated")]
+    _truncated: bool,
+}
+
 pub(crate) struct Decoded {
     actor: Actor,
     request: Box<RawValue>,
@@ -130,6 +192,7 @@ pub(crate) struct Decoded {
     verb: &'static str,
     request_id: String,
     session: Option<String>,
+    pane: Option<PaneView>,
     request_digest: String,
     target_digest: String,
 }
@@ -162,6 +225,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded, &'static str> {
         "approve",
         "approval_review",
         "events",
+        "pane",
         "send",
         "steer",
         "interrupt",
@@ -182,6 +246,23 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded, &'static str> {
     {
         return Err("page_bounds");
     }
+    let pane = if verb == "pane" {
+        let pane: PaneBody = serde_json::from_slice(bytes).map_err(|_| "pane_shape")?;
+        let request = pane.call.request;
+        let PaneScope::Execution {
+            session_id,
+            generation,
+        } = request.target;
+        if request.version != 1 || generation == 0 || !field(&session_id) {
+            return Err("pane_shape");
+        }
+        Some(PaneView {
+            session_id,
+            generation,
+        })
+    } else {
+        None
+    };
     let session = inner
         .target
         .as_ref()
@@ -201,6 +282,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded, &'static str> {
         verb,
         request_id: inner.request_id,
         session,
+        pane,
     })
 }
 
@@ -210,6 +292,7 @@ fn right(verb: &str) -> Option<&'static str> {
         "dispatch" | "stop" => Some("execute"),
         "approve" | "approval_review" => Some("approve"),
         "events" => Some("live_view"),
+        "pane" => Some("pane"),
         _ => None,
     }
 }
@@ -217,7 +300,7 @@ fn right(verb: &str) -> Option<&'static str> {
 fn class(verb: &str) -> &'static str {
     if !matches!(
         verb,
-        "list" | "status" | "result" | "events" | "approval_review"
+        "list" | "status" | "result" | "events" | "approval_review" | "pane"
     ) {
         "effect"
     } else {
@@ -233,7 +316,11 @@ pub(crate) fn permitted(
 ) -> Result<(), &'static str> {
     let has = |op: &str| config.allow.iter().any(|item| item == op);
     let right = right(call.verb).ok_or("verb_not_forwarded")?;
-    if !has("observe") || !has(right) || (call.verb == "events" && call.actor.class != "owner") {
+    if !has("observe")
+        || !has(right)
+        || (call.verb == "events" && call.actor.class != "owner")
+        || (call.verb == "pane" && (call.actor.class != "owner" || call.actor.grant != "pane"))
+    {
         return Err("no_right");
     }
     if let Some(targets) = &config.targets {
@@ -301,7 +388,7 @@ fn write_row(
     reason: Option<&str>,
 ) -> Result<(), ()> {
     let db = db.lock().map_err(|_| ())?;
-    db.execute(
+    let written = db.execute(
         "INSERT INTO executor_forward_audit(at,class,peer,actor,verb,target_digest,request_id,request_digest,phase,outcome,reason)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
         params![
@@ -318,8 +405,8 @@ fn write_row(
             reason,
         ],
     )
-    .map(|_| ())
-    .map_err(|_| ())
+    .map_err(|_| ())?;
+    (written == 1).then_some(()).ok_or(())
 }
 
 /// Runs one forward on a blocking thread, bounded by `deadline` for its own wait. Nothing
@@ -343,7 +430,11 @@ pub(crate) fn forward(
         tracing::info!(peer, verb = call.verb, reason, "executor forward refused");
         outcome
     };
-    if write_row(db, &row, "intent", None, None).is_err() {
+    let pane_intent = call
+        .pane
+        .as_ref()
+        .map(|pane| format!("generation={}", pane.generation));
+    if write_row(db, &row, "intent", None, pane_intent.as_deref()).is_err() {
         tracing::warn!(peer, verb = call.verb, "executor forward audit unavailable");
         return Outcome::Refused;
     }
@@ -358,6 +449,36 @@ pub(crate) fn forward(
     let Some(target) = configured(db) else {
         return refuse("forwarding_off", Outcome::Refused);
     };
+    if let Some(pane) = &call.pane {
+        let Ok(_slot) = target.pane_slots.try_acquire() else {
+            return refuse("pane_in_flight", Outcome::RateLimited);
+        };
+        if !reserve_pane_attempt(&target.pane_attempts) {
+            return refuse("pane_budget", Outcome::RateLimited);
+        }
+        let remote = Remote {
+            principal: &principal,
+            peer,
+            requested_at,
+        };
+        let (outcome, bytes) = match forward_pane(
+            &target.config,
+            pane,
+            &call.request_id,
+            remote,
+            deadline,
+            recheck,
+        ) {
+            Ok(reply) => reply,
+            Err((reason, outcome)) => return refuse(reason, outcome),
+        };
+        let metadata = format!("pane_bytes={bytes};generation={}", pane.generation);
+        if write_row(db, &row, "outcome", Some("forwarded"), Some(&metadata)).is_err() {
+            tracing::warn!(peer, "pane forward outcome row not written");
+            return Outcome::EffectUnknown;
+        }
+        return outcome;
+    }
     let _event_slot = if call.verb == "events" {
         let Ok(slot) = target.event_slots.try_acquire() else {
             return refuse("events_in_flight", Outcome::RateLimited);
@@ -422,6 +543,97 @@ pub(crate) fn forward(
 }
 
 type ForwardResult = Result<Outcome, (&'static str, Outcome)>;
+
+fn reserve_pane_attempt(attempts: &Mutex<VecDeque<Instant>>) -> bool {
+    let Ok(mut attempts) = attempts.lock() else {
+        return false;
+    };
+    let now = Instant::now();
+    while attempts
+        .front()
+        .is_some_and(|at| now.saturating_duration_since(*at) >= PANE_WINDOW)
+    {
+        attempts.pop_front();
+    }
+    if attempts.len() >= PANE_REQUESTS_PER_WINDOW {
+        return false;
+    }
+    attempts.push_back(now);
+    true
+}
+
+fn forward_pane(
+    target: &Config,
+    pane: &PaneView,
+    request_id: &str,
+    remote: Remote<'_>,
+    deadline: Instant,
+    recheck: impl Fn() -> bool,
+) -> Result<(Outcome, usize), (&'static str, Outcome)> {
+    use crate::mission_control::executor_wire::{exchange_line, ExchangeError, WireReply};
+
+    #[derive(Serialize)]
+    struct PaneEnvelope<'a> {
+        pane_view: &'a PaneView,
+        remote: Remote<'a>,
+        request_id: &'a str,
+    }
+
+    let mut payload = serde_json::to_vec(&PaneEnvelope {
+        pane_view: pane,
+        remote,
+        request_id,
+    })
+    .map_err(|_| ("encode", Outcome::Refused))?;
+    payload.push(b'\n');
+    let line = match exchange_line(
+        &target.socket,
+        &payload,
+        MAX_PANE_REPLY_BYTES - 1,
+        deadline.saturating_duration_since(Instant::now()),
+        &recheck,
+        || {},
+    ) {
+        Ok(line) => line,
+        Err(ExchangeError::Withdrawn) => return Err(("peers_changed", Outcome::Refused)),
+        Err(ExchangeError::Unreachable | ExchangeError::Unattested) => {
+            return Err(("executor_unreachable", Outcome::Unreachable));
+        }
+        Err(ExchangeError::MalformedRequest) => return Err(("encode", Outcome::Refused)),
+        Err(ExchangeError::Ambiguous) => {
+            return Err(("pane_reply_unavailable", Outcome::EffectUnknown))
+        }
+    };
+
+    let invalid = || ("pane_reply_invalid", Outcome::EffectUnknown);
+    let bytes =
+        match serde_json::from_slice::<WireReply<PaneSnapshot>>(&line).map_err(|_| invalid())? {
+            WireReply::Ok { result }
+                if result.text.lines().count() <= 50
+                    && result.text.chars().all(|c| c == '\n' || !c.is_control()) =>
+            {
+                result.text.len()
+            }
+            WireReply::Error { .. } => 0,
+            _ => return Err(invalid()),
+        };
+    let raw = String::from_utf8(line)
+        .ok()
+        .and_then(|line| RawValue::from_string(line).ok())
+        .ok_or_else(invalid)?;
+    let outcome = Outcome::Forwarded(raw);
+    if serde_json::to_vec(&outcome.body())
+        .map_err(|_| invalid())?
+        .len()
+        > MAX_PANE_REPLY_BYTES
+    {
+        return Err(("pane_reply_oversize", Outcome::EffectUnknown));
+    }
+    if !recheck() {
+        return Err(("peers_changed_after_capture", Outcome::EffectUnknown));
+    }
+    Ok((outcome, bytes))
+}
 
 fn forward_lifecycle(
     target: &Config,
