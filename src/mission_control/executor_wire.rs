@@ -1391,9 +1391,8 @@ fn classify(
     dispatch: bool,
 ) -> ExecutorOutcome {
     match reply {
-        Err(ExchangeError::Unreachable | ExchangeError::Withdrawn) => {
-            refused("executor_unreachable", None)
-        }
+        Err(ExchangeError::Unreachable) => refused("executor_unreachable", None),
+        Err(ExchangeError::Withdrawn) => refused("denied", None),
         Err(ExchangeError::Unattested) => refused("unattested", None),
         Err(ExchangeError::MalformedRequest) => {
             refused("executor_refused", Some("malformed_frame".into()))

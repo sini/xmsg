@@ -1669,19 +1669,17 @@ impl Issuer {
                 issuer.remote_actor(&state, &record_id, &frozen).as_ref() == Some(&guard_actor)
             })
         };
-        let result =
-            super::executor_wire::submit_executor_action(request_id, action, |call| async move {
-                let body = json!({
-                    "actor":{"iss":actor.iss,"sub":actor.sub,"class":"owner","grant":"execute"},
-                    "requested_at":row.requested_at,
-                    "call":call,
-                });
-                super::executor_wire::remote_effect_reply(
-                    client.executor_effect(node, &body, recheck).await,
-                )
-            })
-            .await;
-        result
+        super::executor_wire::submit_executor_action(request_id, action, |call| async move {
+            let body = json!({
+                "actor":{"iss":actor.iss,"sub":actor.sub,"class":"owner","grant":"execute"},
+                "requested_at":row.requested_at,
+                "call":call,
+            });
+            super::executor_wire::remote_effect_reply(
+                client.executor_effect(node, &body, recheck).await,
+            )
+        })
+        .await
     }
 
     fn settle_executor(
