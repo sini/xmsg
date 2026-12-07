@@ -2652,6 +2652,23 @@ mod strict_vnode_tests {
         )
         .unwrap();
         assert!(rows[0].has_flock);
+        // Another process's lock on the same file does not make this one a holder.
+        std::fs::write(
+            root.path().join("100/fdinfo/4"),
+            format!(
+                "lock: 1: FLOCK ADVISORY WRITE 101 ff:fe:{} 0 EOF\n",
+                std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&target).unwrap())
+            ),
+        )
+        .unwrap();
+        let rows = super::strict_open_file_vnodes(
+            root.path(),
+            pid,
+            "42",
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(!rows[0].has_flock);
         std::fs::write(
             root.path().join("100/fdinfo/4"),
             "lock: 1: FLOCK ADVISORY WRITE invalid\n",
