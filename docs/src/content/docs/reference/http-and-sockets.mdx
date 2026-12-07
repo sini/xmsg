@@ -761,14 +761,24 @@ Only `list`, `status` and `result` are forwarded for now.
 An authenticated collector can post a bounded JSON request to
 `/fed/v2/observe/harness-transcript` or to
 `/fed/v2/observe/relay/{leaf}/harness-transcript`. The body carries the registered
-root UUID, a collector-generated scope, a page number and an optional source
-cursor. Both routes require `observe` and `observe_transcript`; for a relay the
-hub and leaf enforce both. Responses carry a closed event projection and
-`Cache-Control: no-store`. Stale or changed cursors return HTTP 409.
+root UUID, a collector-generated scope, a page number, an optional source
+cursor, and an optional `audience` (`"owner"`, default, or `"public"`). Both routes
+require `observe` and `observe_transcript`; `audience: "public"` also requires
+`observe_public: true` on the node (and relay leaf when relayed) and refuses
+non-public or ineligible sessions with opaque HTTP 404 `not_found_or_denied`.
+In `audience: "public"`, forward-activated intervals cut at `activation_position`
+(or refuse when `None`), backfill cuts at the generation's `start_position` for
+Codex and agy only (Claude backfill and ended Claude sessions remain disabled),
+and ended Codex/agy generations continue serving while their interval/backfill
+consent holds. Responses carry a closed event projection and
+`Cache-Control: no-store`. Stale or changed cursors return HTTP 409 for owner
+reads and opaque HTTP 404 for public reads.
 
 Mission Control operators request `harness_transcript` over their existing
 WebSocket with `node`, `session` and an optional collector-issued `cursor`.
-This capability is available only with the exact owner browser grant.
+Owner reads require the exact owner browser grant; community sessions with the
+`public_transcripts` capability can negotiate `harness_transcript` to read
+public generations through `audience: "public"` with writer-handoff rechecks.
 The collector returns the projected page directly to the requesting socket
 after auditing. It never sends the source cursor to the browser.
 

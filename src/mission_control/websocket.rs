@@ -211,6 +211,10 @@ async fn session(
         .authority
         .community_capabilities(&record)
         .contains(&super::authority::CommunityCapability::PublicMessages);
+    let public_transcripts = issuer
+        .authority
+        .community_capabilities(&record)
+        .contains(&super::authority::CommunityCapability::PublicTranscripts);
     let commands = issuer.commands.advertises_to(&record);
     let observe_executor = !viewer
         && (issuer
@@ -258,7 +262,9 @@ async fn session(
     .into_iter()
     .filter(|name| {
         if community {
-            *name == "public_roster" && public_roster
+            (*name == "public_roster" && public_roster)
+                || (*name == "transcript" && public_messages)
+                || (*name == "harness_transcript" && public_transcripts)
         } else {
             *name != "public_roster"
         }
@@ -270,7 +276,9 @@ async fn session(
     .filter(|name| *name != "transcript" || transcript)
     .filter(|name| *name != "message_body" || super::authority::allows_message_body(&record, None))
     .filter(|name| {
-        *name != "harness_transcript" || super::harness_transcript::entitled(&record, "")
+        *name != "harness_transcript"
+            || (community && public_transcripts)
+            || (!community && super::harness_transcript::entitled(&record, ""))
     })
     .filter(|name| offered.iter().any(|item| item == name))
     .collect();
@@ -404,7 +412,11 @@ async fn session(
                             "node": node, "session": session, "page": capture.page,
                         }).to_string();
                         match send_audited_frame(&mut socket, &writer, &[&node], payload, None, |state, bytes| {
-                            capture.complete(&hub, state, &record, bytes)
+                            if community {
+                                capture.complete_public(&issuer, &hub, state, &record, bytes)
+                            } else {
+                                capture.complete(&hub, state, &record, bytes)
+                            }
                         }).await {
                             Ok(()) => continue,
                             Err(WriteFailure::ScopeBeforeHandoff) => Code::NotFoundOrDenied,
@@ -433,7 +445,7 @@ async fn session(
                         }
                         refused = 0;
                         client_tokens -= 1.0;
-                        match request::decode_for_role_with_public(text.as_bytes(),limits.max_json_depth,limits.max_string_bytes,viewer || community,community && public_messages) {
+                        match request::decode_for_role_with_public(text.as_bytes(),limits.max_json_depth,limits.max_string_bytes,viewer || community,community && public_messages,community && public_transcripts) {
                             Ok(ClientMessage::Hello { id, .. }) => {
                                 let _ = send_error(&mut socket,Some(id),Code::BadMessage,true).await;
                                 let _ = close(&mut socket,4400,"bad_message").await;
@@ -503,7 +515,11 @@ async fn session(
                             }
                             Ok(ClientMessage::HarnessTranscript { id, node, session, cursor, .. }) => {
                                 let refused = if !harness_transcript {
-                                    Some(Code::Forbidden)
+                                    Some(if community {
+                                        Code::NotFoundOrDenied
+                                    } else {
+                                        Code::Forbidden
+                                    })
                                 } else if !harness_reads.is_empty() {
                                     Some(Code::RateLimited)
                                 } else {
@@ -518,9 +534,15 @@ async fn session(
                                 let record = record.clone();
                                 let lease_at = writer.lease_at;
                                 harness_reads.spawn(async move {
-                                    let result = super::harness_transcript::capture(
-                                        &issuer, &hub, &record, lease_at, node.clone(), session.clone(), cursor,
-                                    ).await;
+                                    let result = if community {
+                                        super::harness_transcript::capture_public(
+                                            &issuer, &hub, &record, lease_at, node.clone(), session.clone(), cursor,
+                                        ).await
+                                    } else {
+                                        super::harness_transcript::capture(
+                                            &issuer, &hub, &record, lease_at, node.clone(), session.clone(), cursor,
+                                        ).await
+                                    };
                                     (id, node, session, result)
                                 });
                             }

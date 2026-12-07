@@ -736,6 +736,18 @@ impl State {
         Ok(record.clone())
     }
 
+    pub(super) fn community_record(&self, id: &str) -> Result<Record> {
+        let record = &self.records.get(id).ok_or(AuthorityError::Denied)?.record;
+        if record.class != Class::Community
+            || record.grants != Grants::Community
+            || !fresh(record, now())
+            || !self.record_entitled(record, now())?
+        {
+            return Err(AuthorityError::Denied);
+        }
+        Ok(record.clone())
+    }
+
     pub(super) fn approval_decision_carrier(
         &self,
         record_id: &str,

@@ -147,6 +147,12 @@ pub enum Audience {
     Public,
 }
 
+impl Audience {
+    pub fn is_owner(&self) -> bool {
+        *self == Self::Owner
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplyQuery {

@@ -995,8 +995,14 @@ fn validate_dto(body: &[u8], control: &Control, config: &PeerConfig) -> Result<(
             }
         }
         Kind::HarnessTranscript => {
-            if !config.observe_transcript || !scope.allows(&harness_query(&control.query)?.session)
-            {
+            if !config.observe_transcript {
+                return Err(Failure::Denied);
+            }
+            let query = harness_query(&control.query)?;
+            if query.audience == crate::observe_export::Audience::Public && !config.observe_public {
+                return Err(Failure::Denied);
+            }
+            if !scope.allows(&query.session) {
                 return Err(Failure::Denied);
             }
             crate::transcript::decode_wire_page(body).map_err(|_| Failure::Invalid)?;
@@ -1334,6 +1340,95 @@ pub mod test_hooks {
             .await
             .map_err(|f| f.text())
     }
+
+    pub async fn leaf_read_public_harness(
+        fs: Arc<FedState>,
+        hub_name: &str,
+        hub_uri: &str,
+        collector: &str,
+        query: &str,
+        observe_public: bool,
+    ) -> Result<Vec<u8>, &'static str> {
+        let peers = fs.current_peers();
+        let leaf = super::own_identity(&fs).map_err(|f| f.text())?;
+        let control = super::Control {
+            id: "ctrl-1".to_owned(),
+            hub: hub_uri.to_owned(),
+            leaf: leaf.clone(),
+            collector: collector.to_owned(),
+            read: super::Kind::HarnessTranscript,
+            query: query.to_owned(),
+            remaining_ms: 1000,
+        };
+        let config = PeerConfig {
+            name: collector.to_owned(),
+            address: String::new(),
+            pin: None,
+            ca: None,
+            identities: Some(vec![leaf]),
+            allow: vec!["observe".to_owned()],
+            observe_labels: true,
+            observe_transcript: true,
+            observe_public,
+            observe_public_overrides: false,
+            from: None,
+            leaf: false,
+            principals: Vec::new(),
+            targets: None,
+            dial: None,
+        };
+        let witness = PollWitness::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            Some(&fs.cert_der),
+            &config,
+        )
+        .map_err(|_| "denied")?;
+        let admission = Arc::new(LeafAdmission {
+            peers,
+            config,
+            hub: hub_name.to_owned(),
+            witness,
+        });
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let slot = Arc::new(sem.acquire_owned().await.unwrap());
+        super::leaf_read(fs, admission, &control, slot)
+            .await
+            .map_err(|f| f.text())
+    }
+    pub fn validate_public_harness_dto(
+        body: &[u8],
+        query: &str,
+        observe_public: bool,
+    ) -> Result<(), &'static str> {
+        let control = super::Control {
+            id: "ctrl-1".to_owned(),
+            hub: "spiffe://test/host/hub/user/owner".to_owned(),
+            leaf: "spiffe://test/ns/leaves/sa/leaf".to_owned(),
+            collector: "spiffe://test/ns/observers/sa/collector".to_owned(),
+            read: super::Kind::HarnessTranscript,
+            query: query.to_owned(),
+            remaining_ms: 1000,
+        };
+        let config = PeerConfig {
+            name: "collector".to_owned(),
+            address: String::new(),
+            pin: Some("pin".to_owned()),
+            ca: None,
+            identities: None,
+            allow: vec!["observe".to_owned()],
+            observe_labels: true,
+            observe_transcript: true,
+            observe_public,
+            observe_public_overrides: false,
+            from: None,
+            leaf: false,
+            principals: Vec::new(),
+            targets: None,
+            dial: None,
+        };
+        super::validate_dto(body, &control, &config).map_err(|f| f.text())
+    }
+
     pub fn validate_public_reply_dto(
         body: &[u8],
         query: &str,
@@ -1641,6 +1736,11 @@ async fn leaf_read(
     if control.read == Kind::HarnessTranscript {
         use crate::transcript::ReadError;
         let query = harness_query(&control.query)?;
+        if query.audience == crate::observe_export::Audience::Public
+            && !admission.config.observe_public
+        {
+            return Err(Failure::Denied);
+        }
         if !scope.allows(&query.session) {
             return Err(Failure::Denied);
         }
@@ -1659,10 +1759,21 @@ async fn leaf_read(
                         && leaf_current(&fs, &admission, &control).is_ok()
                 },
             )
-            .map_err(|error| match error {
-                ReadError::Changed | ReadError::InvalidCursor => Failure::StaleCursor,
-                ReadError::Busy => Failure::Busy,
-                ReadError::Unavailable => Failure::Unreachable,
+            .map_err(|error| {
+                if query.audience == crate::observe_export::Audience::Public {
+                    match error {
+                        ReadError::Changed | ReadError::InvalidCursor | ReadError::Unavailable => {
+                            Failure::Denied
+                        }
+                        ReadError::Busy => Failure::Busy,
+                    }
+                } else {
+                    match error {
+                        ReadError::Changed | ReadError::InvalidCursor => Failure::StaleCursor,
+                        ReadError::Busy => Failure::Busy,
+                        ReadError::Unavailable => Failure::Unreachable,
+                    }
+                }
             })
         })
         .await

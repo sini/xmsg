@@ -508,6 +508,10 @@ async fn harness_transcript_inner(
     let query: harness_transcript::Query =
         serde_json::from_slice(&body).map_err(|_| bad_query())?;
     query.validate().map_err(|_| bad_query())?;
+    let public_read = query.audience == crate::observe_export::Audience::Public;
+    if public_read && !admission.config.observe_public {
+        return Err(AppError::NotFound("not_found_or_denied".into()));
+    }
     let scope = Scope::new(
         &state.fed.node_name,
         &admission.peer,
@@ -516,6 +520,9 @@ async fn harness_transcript_inner(
     )
     .map_err(|_| denied())?;
     if !scope.allows(&query.session) {
+        if public_read {
+            return Err(AppError::NotFound("not_found_or_denied".into()));
+        }
         return Err(denied());
     }
     let reader = state.clone();
@@ -543,14 +550,27 @@ async fn harness_transcript_inner(
     })
     .await
     .map_err(|_| unavailable())?
-    .map_err(|error| match error {
-        ReadError::InvalidCursor | ReadError::Changed => {
-            AppError::Conflict("harness transcript cursor must be reset".into())
+    .map_err(|error| {
+        if public_read {
+            return match error {
+                ReadError::Busy => AppError::RateLimited("harness transcript busy".into()),
+                ReadError::InvalidCursor | ReadError::Changed | ReadError::Unavailable => {
+                    AppError::NotFound("not_found_or_denied".into())
+                }
+            };
         }
-        ReadError::Busy => AppError::RateLimited("harness transcript busy".into()),
-        ReadError::Unavailable => unavailable(),
+        match error {
+            ReadError::InvalidCursor | ReadError::Changed => {
+                AppError::Conflict("harness transcript cursor must be reset".into())
+            }
+            ReadError::Busy => AppError::RateLimited("harness transcript busy".into()),
+            ReadError::Unavailable => unavailable(),
+        }
     })?;
     if !Arc::ptr_eq(&state.fed.current_peers(), &current_admission) {
+        if public_read {
+            return Err(AppError::NotFound("not_found_or_denied".into()));
+        }
         return Err(denied());
     }
     Ok((

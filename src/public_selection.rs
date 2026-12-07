@@ -183,6 +183,16 @@ impl Harness {
             Harness::Svc => "svc",
         }
     }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "claude" => Some(Harness::Claude),
+            "codex" => Some(Harness::Codex),
+            "agy" => Some(Harness::Agy),
+            "svc" => Some(Harness::Svc),
+            _ => None,
+        }
+    }
 }
 
 /// A recorded generation's key: the session ID and the identity tuple's generation component.
@@ -231,6 +241,8 @@ CREATE TABLE IF NOT EXISTS public_generations (
     latched INTEGER NOT NULL DEFAULT 0, recorded_at INTEGER NOT NULL,
     live INTEGER NOT NULL DEFAULT 0,
     pid INTEGER, proc_start TEXT, boot_id TEXT,
+    start_position INTEGER,
+    end_position INTEGER,
     PRIMARY KEY(session_id, generation)
 );
 CREATE TABLE IF NOT EXISTS public_overrides (
@@ -592,8 +604,9 @@ pub fn attest(
                 .cloned()
                 .collect();
             let (profiles, join) = join_status(config, &ancestors);
+            let start_position = observation.position.and_then(|p| i64::try_from(p).ok());
             conn.execute(
-                "INSERT INTO public_generations(session_id,generation,harness,tuple,cwd,name,ancestors,launch_profiles,launch_join,recorded_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                "INSERT INTO public_generations(session_id,generation,harness,tuple,cwd,name,ancestors,launch_profiles,launch_join,recorded_at,start_position,end_position) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                 params![
                     key.session_id,
                     key.generation,
@@ -604,7 +617,9 @@ pub fn attest(
                     serde_json::to_string(&ancestors).unwrap_or_default(),
                     serde_json::to_string(&profiles).unwrap_or_default(),
                     join,
-                    now
+                    now,
+                    start_position,
+                    start_position
                 ],
             )?;
         }
@@ -688,6 +703,58 @@ pub fn activation_position(conn: &Connection, key: &Key) -> rusqlite::Result<Opt
         .optional()?
         .flatten()
         .and_then(|p| u64::try_from(p).ok()))
+}
+
+/// The start position recorded when `key` was first attested (used to cut backfill at generation start).
+pub fn generation_start_position(conn: &Connection, key: &Key) -> rusqlite::Result<Option<u64>> {
+    Ok(conn
+        .query_row(
+            "SELECT start_position FROM public_generations WHERE session_id=?1 AND generation=?2",
+            params![key.session_id, key.generation],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+        .flatten()
+        .and_then(|p| u64::try_from(p).ok()))
+}
+
+/// The last observed position persisted while `key` was live (upper bound for ended-session reads).
+pub fn generation_end_position(conn: &Connection, key: &Key) -> rusqlite::Result<Option<u64>> {
+    Ok(conn
+        .query_row(
+            "SELECT end_position FROM public_generations WHERE session_id=?1 AND generation=?2",
+            params![key.session_id, key.generation],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+        .flatten()
+        .and_then(|p| u64::try_from(p).ok()))
+}
+
+/// Lists all recorded `(Key, Harness, tuple)` entries for `session_id` (newest first).
+pub fn public_generations_for_session(
+    conn: &Connection,
+    session_id: &str,
+) -> rusqlite::Result<Vec<(Key, Harness, String)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT generation, harness, tuple FROM public_generations WHERE session_id=?1 ORDER BY recorded_at DESC, rowid DESC",
+    )?;
+    let rows = stmt.query_map(params![session_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (gen, harness_str, tuple) = row?;
+        let Some(harness) = Harness::parse(&harness_str) else {
+            continue;
+        };
+        out.push((Key::new(session_id, gen), harness, tuple));
+    }
+    Ok(out)
 }
 
 /// Appends one override record. Every record names an exact recorded generation; nothing
@@ -920,14 +987,16 @@ pub fn reconcile(
     tx.execute("UPDATE public_generations SET live=0", [])?;
     for observation in observations {
         attest(&tx, config, observation, now)?;
+        let end_position = observation.position.and_then(|p| i64::try_from(p).ok());
         tx.execute(
-            "UPDATE public_generations SET live=1, pid=?3, proc_start=?4, boot_id=?5 WHERE session_id=?1 AND generation=?2",
+            "UPDATE public_generations SET live=1, pid=?3, proc_start=?4, boot_id=?5, end_position=COALESCE(?6, end_position) WHERE session_id=?1 AND generation=?2",
             params![
                 observation.key.session_id,
                 observation.key.generation,
                 observation.pid.map(i64::from),
                 observation.proc_start,
-                observation.boot_id
+                observation.boot_id,
+                end_position,
             ],
         )?;
     }
@@ -1302,6 +1371,8 @@ pub fn observe(fs: &crate::fed::FedState) -> Vec<Observation> {
     let boot_id = boot_id_for_proc_root(proc_root);
     let mut out = Vec::new();
 
+    let transcript_cfg = crate::harness_transcript::config_for_db(&fs.db);
+
     // Claude: the claim pid, cross-checked against the sessions file as U6 does.
     let claims: Vec<crate::claim::InstanceClaim> = fs
         .db
@@ -1346,6 +1417,12 @@ pub fn observe(fs: &crate::fed::FedState) -> Vec<Observation> {
             let (Some(entry), None) = (matching.next(), matching.next()) else {
                 continue;
             };
+            let position = transcript_cfg
+                .as_ref()
+                .and_then(|cfg| cfg.claude_project(&cwd))
+                .and_then(|project_dir| {
+                    crate::claude_transcript::current_byte_len(&project_dir, &claim.id)
+                });
             out.push(Observation {
                 harness: Harness::Claude,
                 key: Key::new(&claim.id, claim.reg()),
@@ -1354,10 +1431,10 @@ pub fn observe(fs: &crate::fed::FedState) -> Vec<Observation> {
                 name: entry.name.clone().unwrap_or_else(|| claim.id.clone()),
                 ancestors: ancestors(claim.pid),
                 cwd,
-                position: None,
                 pid: Some(claim.pid),
                 proc_start: crate::process::starttime(proc_root, claim.pid).ok(),
                 boot_id: boot_id.clone(),
+                position,
             });
         }
     }
@@ -1377,6 +1454,12 @@ pub fn observe(fs: &crate::fed::FedState) -> Vec<Observation> {
                 let Some(cwd) = canonical(root.owner_pid) else {
                     continue;
                 };
+                let position = crate::codex::rollout_length_for_root(
+                    &root.codex_home,
+                    &root.root_id,
+                    root.rollout_dev,
+                    root.rollout_ino,
+                );
                 out.push(Observation {
                     harness: Harness::Codex,
                     key: Key::new(&root.root_id, root.generation.to_string()),
@@ -1384,10 +1467,10 @@ pub fn observe(fs: &crate::fed::FedState) -> Vec<Observation> {
                     name: root.label.clone(),
                     ancestors: ancestors(root.owner_pid),
                     cwd,
-                    position: None,
                     pid: Some(root.owner_pid),
                     proc_start: Some(root.owner_starttime.clone()),
                     boot_id: boot_id.clone(),
+                    position,
                 });
             }
         }
@@ -1402,6 +1485,12 @@ pub fn observe(fs: &crate::fed::FedState) -> Vec<Observation> {
             let Some(cwd) = canonical(info.pid) else {
                 continue;
             };
+            let position = transcript_cfg
+                .as_ref()
+                .and_then(|cfg| cfg.agy_conversations.as_deref())
+                .and_then(|convs| {
+                    crate::agy_transcript::current_next_step(convs, &info.conversation_id)
+                });
             out.push(Observation {
                 harness: Harness::Agy,
                 key: Key::new(&info.conversation_id, &info.reg),
@@ -1409,10 +1498,10 @@ pub fn observe(fs: &crate::fed::FedState) -> Vec<Observation> {
                 name: info.label.clone().unwrap_or_else(|| "agy".into()),
                 ancestors: ancestors(info.pid),
                 cwd,
-                position: None,
                 pid: Some(info.pid),
                 proc_start: Some(info.starttime.clone()),
                 boot_id: boot_id.clone(),
+                position,
             });
         }
     }
