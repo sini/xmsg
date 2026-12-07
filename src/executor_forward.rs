@@ -5,10 +5,11 @@
 //! After the write the only answers are the executor's reply or `effect_unknown`.
 //!
 //! `list`, `status` and `result` require `executor_observe`. `dispatch` and `stop` require
-//! `execute`; `approve` requires its own peer right and a node-local approval channel.
+//! `execute`; `approve` and `approval_review` require the `approve` right and the node-local approval channel.
 //! Effects carry the collector's original Unix-millisecond timestamp. Forwarding is off
 //! unless `xmsg serve --executor-forward-socket` names the executor's lifecycle socket.
 
+use crate::mission_control::executor_wire::{ApprovalChannelDecisionCarrier, NativePendingView};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -159,6 +160,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded, &'static str> {
         "dispatch",
         "stop",
         "approve",
+        "approval_review",
         "events",
         "send",
         "steer",
@@ -206,14 +208,17 @@ fn right(verb: &str) -> Option<&'static str> {
     match verb {
         "list" | "status" | "result" => Some("executor_observe"),
         "dispatch" | "stop" => Some("execute"),
-        "approve" => Some("approve"),
+        "approve" | "approval_review" => Some("approve"),
         "events" => Some("live_view"),
         _ => None,
     }
 }
 
 fn class(verb: &str) -> &'static str {
-    if !matches!(verb, "list" | "status" | "result" | "events") {
+    if !matches!(
+        verb,
+        "list" | "status" | "result" | "events" | "approval_review"
+    ) {
         "effect"
     } else {
         "read"
@@ -375,8 +380,11 @@ pub(crate) fn forward(
     } else {
         None
     };
-    let forwarded = if call.verb == "approve" {
-        forward_approval(
+    let result = match call.verb {
+        "approval_review" => {
+            forward_approval_review(&target.config, call, peer, &principal, deadline, recheck)
+        }
+        "approve" => forward_approval(
             &target.config,
             call,
             peer,
@@ -384,9 +392,8 @@ pub(crate) fn forward(
             requested_at,
             deadline,
             recheck,
-        )
-    } else {
-        forward_lifecycle(
+        ),
+        _ => forward_lifecycle(
             &target.config,
             call,
             peer,
@@ -394,9 +401,9 @@ pub(crate) fn forward(
             requested_at,
             deadline,
             recheck,
-        )
+        ),
     };
-    let outcome = match forwarded {
+    let outcome = match result {
         Ok(outcome) => outcome,
         Err((reason, outcome)) => return refuse(reason, outcome),
     };
@@ -470,10 +477,151 @@ fn forward_lifecycle(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ReviewArgs {
+    approval_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields, rename_all = "snake_case")]
+enum ReviewTarget {
+    Execution { session_id: String, generation: u64 },
+}
+
+fn remote_approval_carrier(
+    call: &Decoded,
+    peer: &str,
+    principal: &str,
+) -> ApprovalChannelDecisionCarrier {
+    ApprovalChannelDecisionCarrier::MissionControl {
+        issuer: peer.to_owned(),
+        subject: format!("{}#{}", call.actor.iss, call.actor.sub),
+        actor: principal.to_owned(),
+    }
+}
+
+fn exact_pending(
+    config: &ApprovalConfig,
+    session_id: &str,
+    generation: u64,
+    approval_id: &str,
+    carrier: &ApprovalChannelDecisionCarrier,
+    deadline: Instant,
+    recheck: impl FnOnce() -> bool,
+) -> Result<Option<NativePendingView>, (&'static str, Outcome)> {
+    use crate::mission_control::executor_wire::{ExchangeError, WireReply};
+
+    let query = serde_json::json!({
+        "operation": "approval_review",
+        "session_id": session_id,
+        "generation": generation,
+        "approval_id": approval_id,
+        "carrier": carrier,
+    });
+    let unavailable = || ("approval_pending_unavailable", Outcome::Unreachable);
+    let line = exchange_node_approval(config, &query, deadline, recheck).map_err(|err| {
+        if matches!(err, ExchangeError::Withdrawn) {
+            ("peers_changed", Outcome::Refused)
+        } else {
+            unavailable()
+        }
+    })?;
+    let result = match serde_json::from_slice::<WireReply<Option<NativePendingView>>>(&line) {
+        Ok(WireReply::Ok { result }) => result,
+        Ok(WireReply::Error { .. }) => return Err(("approval_pending_refused", Outcome::Refused)),
+        Err(_) => return Err(unavailable()),
+    };
+    if result.as_ref().is_some_and(|pending| {
+        pending.approval_id != approval_id
+            || pending.binding.identity.session_id != session_id
+            || pending.binding.identity.generation != generation
+            || pending.expires_at <= chrono::Utc::now().timestamp()
+    }) {
+        return Err(("approval_stale", Outcome::Refused));
+    }
+    Ok(result)
+}
+
+fn forward_approval_review(
+    target: &Config,
+    call: &Decoded,
+    peer: &str,
+    principal: &str,
+    deadline: Instant,
+    recheck: impl FnOnce() -> bool,
+) -> ForwardResult {
+    let config = target
+        .approval
+        .as_ref()
+        .ok_or(("approval_off", Outcome::Refused))?;
+    if call.actor.class != "owner" || call.actor.grant != "approve" {
+        return Err(("approval_owner_required", Outcome::Refused));
+    }
+    let invalid = || ("approval_shape", Outcome::Refused);
+    let inner: Inner = serde_json::from_str(call.request.get()).map_err(|_| invalid())?;
+    let ReviewTarget::Execution {
+        session_id,
+        generation,
+    } = serde_json::from_value(inner.target.ok_or_else(invalid)?).map_err(|_| invalid())?;
+    let args: ReviewArgs = serde_json::from_value(inner.args).map_err(|_| invalid())?;
+    if inner.version != 1
+        || inner.deadline.is_some()
+        || call.requested_at.is_some()
+        || !field(&session_id)
+        || session_id.len() > 256
+        || generation == 0
+        || i64::try_from(generation).is_err()
+        || !field(&args.approval_id)
+    {
+        return Err(invalid());
+    }
+    let carrier = remote_approval_carrier(call, peer, principal);
+    let pending = exact_pending(
+        config,
+        &session_id,
+        generation,
+        &args.approval_id,
+        &carrier,
+        deadline,
+        recheck,
+    )?;
+    let result = pending.as_ref().map(|pending| {
+        let allow_once = pending
+            .options
+            .iter()
+            .find(|option| option.kind == "allow_once" && field(&option.option_id))
+            .map(|option| &option.option_id);
+        serde_json::json!({
+            "approval_id": args.approval_id,
+            "session_id": session_id,
+            "generation": generation,
+            "turn_id": pending.turn_id,
+            "operation_digest": pending.operation_digest,
+            "expires_at": pending.expires_at,
+            "tool_label": pending.tool_label(),
+            "allow_once_option_id": allow_once,
+        })
+    });
+    serde_json::value::to_raw_value(&serde_json::json!({"status":"ok","result":result}))
+        .map(Outcome::Forwarded)
+        .map_err(|_| invalid())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ApprovalArgs {
     approval_id: String,
     operation_digest: String,
     option_id: String,
+    #[serde(default)]
+    decision: RemoteDecision,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RemoteDecision {
+    #[default]
+    AllowOnce,
+    Deny,
 }
 
 #[derive(Deserialize)]
@@ -496,8 +644,7 @@ fn forward_approval(
     recheck: impl FnOnce() -> bool,
 ) -> ForwardResult {
     use crate::mission_control::executor_wire::{
-        approval_decide_call, approval_pending_call, ApprovalChannelDecideParams,
-        ApprovalChannelDecisionCarrier, ControlReply, ExchangeError, NativePendingView, WireReply,
+        approval_decide_call, ApprovalChannelDecideParams, ControlReply, ExchangeError, WireReply,
     };
 
     let config = target
@@ -518,38 +665,31 @@ fn forward_approval(
     if inner.version != 1 || inner.deadline.is_some() {
         return Err(invalid());
     }
-    let pending = exchange_node_approval(
+    let carrier = remote_approval_carrier(call, peer, principal);
+    let pending = exact_pending(
         config,
-        &approval_pending_call(&session_id, generation),
+        &session_id,
+        generation,
+        &args.approval_id,
+        &carrier,
         deadline,
         || true,
-    )
-    .map_err(|_| ("approval_pending_unavailable", Outcome::Unreachable))?;
-    let pending = match serde_json::from_slice::<WireReply<Option<NativePendingView>>>(&pending) {
-        Ok(WireReply::Ok {
-            result: Some(pending),
-        }) => pending,
-        Ok(_) => return Err(("approval_stale", Outcome::Refused)),
-        Err(_) => return Err(("approval_pending_unavailable", Outcome::Unreachable)),
+    )?
+    .ok_or(("approval_stale", Outcome::Refused))?;
+    let decision = match args.decision {
+        RemoteDecision::AllowOnce
+            if pending.options.iter().any(|option| {
+                option.option_id == args.option_id && option.kind == "allow_once"
+            }) =>
+        {
+            "allow_once"
+        }
+        RemoteDecision::Deny if args.option_id == "@cancel" => "deny",
+        _ => return Err(("approval_stale", Outcome::Refused)),
     };
-    if pending.approval_id != args.approval_id
-        || pending.operation_digest != args.operation_digest
-        || pending.binding.identity.session_id != session_id
-        || pending.binding.identity.generation != generation
-        || pending.turn_id != turn_id
-        || pending.expires_at <= chrono::Utc::now().timestamp()
-        || !pending
-            .options
-            .iter()
-            .any(|option| option.option_id == args.option_id && option.kind == "allow_once")
-    {
+    if pending.operation_digest != args.operation_digest || pending.turn_id != turn_id {
         return Err(("approval_stale", Outcome::Refused));
     }
-    let carrier = ApprovalChannelDecisionCarrier::MissionControl {
-        issuer: peer.to_owned(),
-        subject: format!("{}#{}", call.actor.iss, call.actor.sub),
-        actor: principal.to_owned(),
-    };
     let decision = approval_decide_call(&ApprovalChannelDecideParams {
         request_id: &call.request_id,
         session_id: &session_id,
@@ -560,7 +700,7 @@ fn forward_approval(
         policy_revision: &pending.policy_revision.to_string(),
         expires_at: pending.expires_at,
         option_id: &args.option_id,
-        decision: "allow_once",
+        decision,
         confirmed_at: requested_at
             .div_euclid(1_000)
             .min(chrono::Utc::now().timestamp()),

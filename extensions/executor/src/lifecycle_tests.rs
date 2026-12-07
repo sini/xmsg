@@ -7086,3 +7086,77 @@ fn remote_approval_grant_must_match_target_and_principal() {
         );
     }
 }
+
+#[test]
+fn remote_approval_review_requires_credential_current_grant_and_exact_pending() {
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let mut f = fixture();
+    let decision = remote_approval_with_grant(
+        &mut f,
+        REMOTE_APPROVER,
+        crate::auth::GrantTarget::Turn {
+            session_id: "session-1".into(),
+            generation: 1,
+            turn_id: "turn-2".into(),
+        },
+    );
+    let query = json!({"operation":"approval_review","session_id":"session-1","generation":1,
+        "approval_id":decision.confirmation.approval_id,"carrier":decision.carrier});
+    let request = |proof: &[u8], query: &serde_json::Value| -> serde_json::Value {
+        std::thread::scope(|scope| {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let handler = scope.spawn(|| f.service.handle_native_approval_connection(server));
+            client.write_all(proof).unwrap();
+            writeln!(client, "\n{query}").unwrap();
+            let mut reply = String::new();
+            BufReader::new(client).read_line(&mut reply).unwrap();
+            handler.join().unwrap().unwrap();
+            serde_json::from_str(&reply).unwrap()
+        })
+    };
+    assert_eq!(
+        request(OWNER, &query),
+        json!({"status":"error","code":"credential_denied"})
+    );
+    assert_eq!(
+        request(APPROVAL_PROOF, &query)["result"]["approval_id"],
+        query["approval_id"]
+    );
+    for (key, value) in [
+        ("approval_id", json!("another-approval")),
+        ("generation", json!(2)),
+        ("session_id", json!("another-session")),
+    ] {
+        let mut wrong = query.clone();
+        wrong[key] = value;
+        assert_eq!(
+            request(APPROVAL_PROOF, &wrong),
+            json!({"status":"ok","result":null})
+        );
+    }
+    let mut wrong_actor = query.clone();
+    wrong_actor["carrier"]["subject"] = json!("https://issuer.example.test#other");
+    wrong_actor["carrier"]["actor"] = json!("remote:collector/https://issuer.example.test#other");
+    assert_eq!(
+        request(APPROVAL_PROOF, &wrong_actor),
+        json!({"status":"error","code":"grant_denied"})
+    );
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute("INSERT INTO caller_revocations VALUES('remote',1,0)", [])
+        .unwrap();
+    assert_eq!(
+        request(APPROVAL_PROOF, &query),
+        json!({"status":"error","code":"caller_qualification_unavailable"})
+    );
+    assert_eq!(decision_count(&f), 0);
+}

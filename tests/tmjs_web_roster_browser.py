@@ -2072,8 +2072,7 @@ def main():
                     print("X5 deterministic traffic graph and reduced-motion browser gate PASS")
                     ctx.close()
 
-                    # U5: Owner Requests tab enables Approve/Deny when commands capability is active,
-                    # surfaces Decision recorded on admitted, and Refused: expired / already decided on refusal.
+                    # U5 / R3c: a routed approval uses the existing Decide gesture and receipt UI.
                     state.scenario = "auth_ssr_fixture"
                     state.grant_executor = True
                     state.grant_commands = True
@@ -2083,13 +2082,14 @@ def main():
                         "available": {"state": "ok"},
                         "sessions": [u2_session],
                         "templates": [],
+                        "commands": ["decide"],
                         "truncated": False,
                         "observed_at": 1795000000000,
                     }
                     ctx = browser.new_context()
                     page = ctx.new_page()
                     page.goto(f"{origin}/", wait_until="domcontentloaded")
-                    page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
+                    expect(page.locator("[data-node='laptop-a']")).to_contain_text("hub-1")
                     page.locator("button[data-mc-view='requests']").click()
                     req_row = page.locator("[data-executor-request='laptop-a:s-u2:2']")
                     expect(req_row).to_have_count(1, timeout=5000)
@@ -2114,6 +2114,7 @@ def main():
                             }),
                         )
                     update_approval_row(unapproved_row, 1)
+                    expect(req_row).to_contain_text("needs approval (execute)")
                     expect(req_row.locator("[data-decide-action]")).to_have_count(0)
                     sent_types = old_approve.evaluate("""button => {
                         const types = [];
@@ -2140,10 +2141,32 @@ def main():
                     req_row.locator("[data-decide-action='approve']").click()
                     expect(req_row.locator("[data-decide-status='refused']")).to_contain_text("Refused: already decided", timeout=5000)
 
-                    # 3. Admitted decision surfaces Decision recorded.
-                    req_row.locator("[data-decide-action='approve']").click()
-                    expect(req_row.locator("[data-decide-status='admitted']")).to_contain_text("Decision recorded", timeout=5000)
+                    # One approval sends one prepare and its correlated commit.
+                    decide_start = len(state.client_frames)
+                    approve = req_row.locator("[data-decide-action='approve']")
+                    approve.click()
+                    expect(req_row.locator("[data-decide-status='admitted']")).to_have_text("Decision recorded", timeout=5000)
+                    expect(approve).to_be_disabled()
+                    expect(req_row.locator("[data-decide-action='deny']")).to_be_disabled()
                     ctx.close()
+                    decide_frames = [f for f in state.client_frames[decide_start:]
+                                     if f["type"] in ("prepare", "commit")]
+                    assert [f["type"] for f in decide_frames] == ["prepare", "commit"], decide_frames
+                    prepare, commit = decide_frames
+                    assert prepare["verb"] == "decide"
+                    assert prepare["target"] == {
+                        "node": "laptop-a", "selector": {"kind": "execution", "session_id": "s-u2", "generation": 2},
+                    }
+                    assert prepare["params"] == {
+                        "decision": "approve", "tool_label": "execute", "expires_at": 1795000060,
+                        "approval_ref": "appr-u2-1",
+                    }
+                    # The browser command digest binds the intent; executor review material stays off these frames.
+                    assert set(prepare) == {"v", "type", "id", "request_id", "requested_at", "verb", "target", "params"}
+                    assert set(commit) == {"v", "type", "id", "request_id", "intent", "digest"}
+                    assert commit["request_id"] == prepare["request_id"]
+                    assert commit["intent"] == "intent_" + prepare["request_id"]
+                    assert commit["digest"] == "sha256:" + "b" * 64
 
                     # 4. Viewer never gets commands or decide controls.
                     state.scenario = "requests_viewer"
@@ -2159,6 +2182,7 @@ def main():
                     state.grant_commands = False
                     state.grant_executor = False
 
+                    print("R3C routed Approve and redacted projection browser gate PASS")
                     print("G3 withdrawn approval reference blocks stale Decide control PASS")
                     print("WR-1..WR-8a + LC-11 + U2 + NV + X4 + U5 browser gate PASS")
 

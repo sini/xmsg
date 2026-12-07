@@ -292,6 +292,11 @@ impl ControlService {
         {
             return reply(&mut stream, self.pending_approval(peer, &proof, query));
         }
+        if let Ok(query) =
+            serde_json::from_slice::<crate::approval::ApprovalChannelReviewQuery>(&body)
+        {
+            return reply(&mut stream, self.review_approval(peer, &proof, query));
+        }
         let result = (|| {
             let call: crate::approval::ApprovalChannelDecisionCall =
                 serde_json::from_slice(&body).map_err(|_| ErrorCode::MalformedFrame)?;

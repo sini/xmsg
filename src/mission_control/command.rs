@@ -9,8 +9,9 @@ use super::admission::Refusal;
 use super::authority::{Class, Grants, Record, Scope, State};
 use super::command_store::{self as store, Intent, Reservation, State as Phase};
 use super::command_wire::{
-    CommandRequest, DecideChoice, ExecutorParams, ExecutorSelector, FrozenApproval, FrozenDecide,
-    PreparedRequest, SendPreparedRequest, StoredCommandRequest, Target,
+    CommandRequest, DecideChoice, DecidePreparedRequest, ExecutorParams, ExecutorSelector,
+    FrozenApproval, FrozenDecide, PreparedRequest, SendPreparedRequest, StoredCommandRequest,
+    Target,
 };
 use super::executor_wire::{
     self, ApprovalChannelConfig, ApprovalChannelError, ExecutorAction, ExecutorAvailability,
@@ -21,6 +22,68 @@ use super::Issuer;
 
 pub(super) struct UnattestedSubmitter;
 const _: () = assert!(std::mem::size_of::<UnattestedSubmitter>() == 0);
+
+struct DecideReview {
+    approval: FrozenApproval,
+    tool_label: String,
+    option_available: bool,
+}
+
+impl DecideReview {
+    fn local(pending: executor_wire::NativePendingView, choice: DecideChoice) -> Self {
+        let tool_label = pending.tool_label().to_owned();
+        let option_id = match choice {
+            DecideChoice::Approve => pending
+                .options
+                .into_iter()
+                .find(|option| option.kind == "allow_once")
+                .map(|option| option.option_id),
+            DecideChoice::Deny => Some(
+                pending
+                    .options
+                    .into_iter()
+                    .find(|option| option.kind == "reject_once")
+                    .map_or_else(|| "@cancel".to_owned(), |option| option.option_id),
+            ),
+        };
+        Self {
+            tool_label,
+            option_available: option_id.is_some(),
+            approval: FrozenApproval {
+                approval_id: pending.approval_id,
+                expires_at: pending.expires_at,
+                generation: pending.binding.identity.generation,
+                operation_digest: pending.operation_digest,
+                option_id: option_id.unwrap_or_default(),
+                policy_revision: pending.policy_revision.to_string(),
+                session_id: pending.binding.identity.session_id,
+                turn_id: pending.turn_id,
+            },
+        }
+    }
+
+    fn remote(pending: executor_wire::RemoteApprovalReview, choice: DecideChoice) -> Self {
+        let option_id = match choice {
+            DecideChoice::Approve => pending.allow_once_option_id,
+            DecideChoice::Deny => Some("@cancel".to_owned()),
+        };
+        Self {
+            tool_label: pending.tool_label,
+            option_available: option_id.is_some(),
+            approval: FrozenApproval {
+                approval_id: pending.approval_id,
+                expires_at: pending.expires_at,
+                generation: pending.generation,
+                operation_digest: pending.operation_digest,
+                option_id: option_id.unwrap_or_default(),
+                // The node binds the policy revision from its pending approval at the decide site.
+                policy_revision: String::new(),
+                session_id: pending.session_id,
+                turn_id: pending.turn_id,
+            },
+        }
+    }
+}
 
 pub(super) struct Commands {
     local: UnattestedSubmitter,
@@ -456,12 +519,21 @@ impl Commands {
         })
     }
 
+    fn remote_decide(&self, node: &str) -> bool {
+        self.remotes.iter().any(|remote| {
+            remote.node == node && remote.commands.iter().any(|verb| verb == "decide")
+        })
+    }
+
     pub(super) fn decide_allowed(
         &self,
         record: &Record,
         node: &str,
         target: Option<(&str, u64)>,
     ) -> bool {
+        if self.remote_decide(node) {
+            return Self::remote_owner(record, node);
+        }
         if !Self::can_approve(record)
             || !self
                 .approval_channel
@@ -918,6 +990,12 @@ impl Issuer {
                 Ok(record)
             }
             PreparedRequest::Decide(decide) => {
+                if self.commands.remote_decide(&decide.target.node) {
+                    return self
+                        .remote_decide_actor(state, &record.record_id, &decide.target.node)
+                        .map(|_| record)
+                        .ok_or(Refusal::NOT_FOUND);
+                }
                 if !Commands::can_approve(&record) {
                     return Err(Refusal::FORBIDDEN);
                 }
@@ -959,6 +1037,25 @@ impl Issuer {
                 &PreparedRequest::Decide(frozen.request.clone()),
             ),
         }
+    }
+
+    pub(super) async fn command_network(
+        self: &Arc<Self>,
+        record: &Record,
+        carrier: &str,
+        message: CommandRequest,
+    ) -> Result<Reply, Refusal> {
+        if matches!(&message, CommandRequest::Prepare { request: PreparedRequest::Decide(decide), .. }
+            if self.commands.remote_decide(&decide.target.node))
+        {
+            let issuer = Arc::clone(self);
+            let record = record.clone();
+            let carrier = carrier.to_owned();
+            return tokio::task::spawn_blocking(move || issuer.command(&record, &carrier, message))
+                .await
+                .map_err(|_| Refusal::UNAVAILABLE)?;
+        }
+        self.command(record, carrier, message)
     }
 
     pub(super) fn command(
@@ -1212,23 +1309,58 @@ impl Issuer {
                         }
                     }
                     PreparedRequest::Decide(decide) => {
-                        let door = self
-                            .commands
-                            .approval_channel
-                            .clone()
-                            .ok_or(Refusal::UNAVAILABLE)?;
+                        let node = &decide.target.node;
+                        let remote_actor = if self.commands.remote_decide(node) {
+                            Some(
+                                self.remote_decide_actor(&state, &record.record_id, node)
+                                    .ok_or(Refusal::NOT_FOUND)?,
+                            )
+                        } else {
+                            None
+                        };
                         drop(state);
-                        let pending = executor_wire::approval_pending(
-                            &door,
-                            &decide.target.selector.session_id,
-                            decide.target.selector.generation,
-                        );
+                        let pending = if let Some(actor) = &remote_actor {
+                            let runtime = tokio::runtime::Handle::try_current()
+                                .map_err(|_| Refusal::UNAVAILABLE)?;
+                            runtime
+                                .block_on(self.lookup_remote_approval(&record, actor, &decide))
+                                .map(|pending| {
+                                    pending.map(|pending| {
+                                        DecideReview::remote(pending, decide.params.decision)
+                                    })
+                                })
+                        } else {
+                            let door = self
+                                .commands
+                                .approval_channel
+                                .as_ref()
+                                .ok_or(Refusal::UNAVAILABLE)?;
+                            executor_wire::approval_pending(
+                                door,
+                                &decide.target.selector.session_id,
+                                decide.target.selector.generation,
+                            )
+                            .map(|pending| {
+                                pending.map(|pending| {
+                                    DecideReview::local(pending, decide.params.decision)
+                                })
+                            })
+                        };
                         state = self.authority.locked()?;
                         let _ = self.command_entitled(
                             &state,
                             &record.record_id,
                             &PreparedRequest::Decide(decide.clone()),
                         )?;
+                        if let Some(actor) = &remote_actor {
+                            if self
+                                .remote_decide_actor(&state, &record.record_id, node)
+                                .as_ref()
+                                != Some(actor)
+                            {
+                                return Err(Refusal::NOT_FOUND);
+                            }
+                        }
                         let pending = match pending {
                             Ok(Some(pending)) => pending,
                             Ok(None) => {
@@ -1251,15 +1383,14 @@ impl Issuer {
                                 return Err(Refusal::UNAVAILABLE);
                             }
                         };
-                        if pending.expires_at <= at / 1000 {
+                        if pending.approval.expires_at <= at / 1000 {
                             return refused(&self.commands, id, &request_id, "expired", at, None);
                         }
-                        if pending.binding.identity.session_id != decide.target.selector.session_id
-                            || pending.binding.identity.generation
-                                != decide.target.selector.generation
-                            || pending.approval_id != decide.params.approval_ref
-                            || pending.expires_at != decide.params.expires_at
-                            || pending.tool_label() != decide.params.tool_label
+                        if pending.approval.session_id != decide.target.selector.session_id
+                            || pending.approval.generation != decide.target.selector.generation
+                            || pending.approval.approval_id != decide.params.approval_ref
+                            || pending.approval.expires_at != decide.params.expires_at
+                            || pending.tool_label != decide.params.tool_label
                         {
                             return refused(
                                 &self.commands,
@@ -1270,20 +1401,7 @@ impl Issuer {
                                 None,
                             );
                         }
-                        let option_id = match decide.params.decision {
-                            DecideChoice::Approve => pending
-                                .options
-                                .iter()
-                                .find(|o| o.kind == "allow_once")
-                                .map(|o| o.option_id.clone()),
-                            DecideChoice::Deny => pending
-                                .options
-                                .iter()
-                                .find(|o| o.kind == "reject_once")
-                                .map(|o| o.option_id.clone())
-                                .or_else(|| Some("@cancel".to_owned())),
-                        };
-                        let Some(option_id) = option_id else {
+                        if !pending.option_available {
                             return refused(
                                 &self.commands,
                                 id,
@@ -1292,7 +1410,7 @@ impl Issuer {
                                 at,
                                 None,
                             );
-                        };
+                        }
                         let target_node = decide.target.node.clone();
                         let target_selector = decide.target.selector.clone();
                         let decision_str = match decide.params.decision {
@@ -1302,16 +1420,7 @@ impl Issuer {
                         let tool_label = decide.params.tool_label.clone();
                         let shown_expires_at = decide.params.expires_at;
                         let frozen = FrozenDecide {
-                            approval: FrozenApproval {
-                                approval_id: pending.approval_id,
-                                expires_at: pending.expires_at,
-                                generation: pending.binding.identity.generation,
-                                operation_digest: pending.operation_digest,
-                                option_id,
-                                policy_revision: pending.policy_revision.to_string(),
-                                session_id: pending.binding.identity.session_id,
-                                turn_id: pending.turn_id,
-                            },
+                            approval: pending.approval,
                             request: decide,
                         };
                         let presentation = json!({
@@ -1722,6 +1831,146 @@ impl Issuer {
         })
     }
 
+    fn remote_decide_actor(
+        &self,
+        state: &State,
+        record_id: &str,
+        node: &str,
+    ) -> Option<RemoteActorConfig> {
+        let record = state.command_record(record_id).ok()?;
+        if !self.commands.remote_decide(node)
+            || !Commands::remote_owner(&record, node)
+            || state.node_masked(node)
+        {
+            return None;
+        }
+        let super::executor_wire::ApprovalChannelDecisionCarrier::MissionControl {
+            issuer,
+            subject,
+            ..
+        } = state.approval_decision_carrier(record_id).ok()??;
+        Some(RemoteActorConfig {
+            iss: issuer,
+            sub: subject,
+        })
+    }
+
+    async fn lookup_remote_approval(
+        self: &Arc<Self>,
+        record: &Record,
+        actor: &RemoteActorConfig,
+        decide: &DecidePreparedRequest,
+    ) -> Result<Option<executor_wire::RemoteApprovalReview>, ApprovalChannelError> {
+        let client = self
+            .commands
+            .remote_client
+            .get()
+            .ok_or(ApprovalChannelError::Unreachable)?;
+        let node = &decide.target.node;
+        let request_id = executor_request_id(&record.principal, &decide.request_id);
+        let body = json!({
+            "actor": {"iss": actor.iss, "sub": actor.sub, "class": "owner", "grant": "approve"},
+            "call": {"request": {
+                "version": 1, "request_id": format!("{request_id}-review"), "verb": "approval_review",
+                "target": {
+                    "kind": "execution",
+                    "session_id": decide.target.selector.session_id,
+                    "generation": decide.target.selector.generation,
+                },
+                "args": {"approval_id": decide.params.approval_ref},
+            }},
+        });
+        let issuer = Arc::clone(self);
+        let record_id = record.record_id.clone();
+        let guard_node = node.clone();
+        let guard_actor = actor.clone();
+        let recheck = move || {
+            issuer.authority.locked().is_ok_and(|state| {
+                issuer
+                    .remote_decide_actor(&state, &record_id, &guard_node)
+                    .as_ref()
+                    == Some(&guard_actor)
+            })
+        };
+        executor_wire::remote_approval_review_reply(
+            client.executor_guarded_read(node, &body, recheck).await,
+        )
+    }
+
+    async fn submit_remote_decide(
+        self: &Arc<Self>,
+        row: &Reservation,
+        request_id: &str,
+        frozen: &FrozenDecide,
+    ) -> Result<(), ApprovalChannelError> {
+        let denied = ApprovalChannelError::Refused("denied");
+        let node = &frozen.request.target.node;
+        let client = self
+            .commands
+            .remote_client
+            .get()
+            .ok_or(ApprovalChannelError::Unreachable)?;
+        let approval = &frozen.approval;
+        let actor = {
+            let state = self.authority.locked().map_err(|_| denied.clone())?;
+            let actor = self
+                .remote_decide_actor(&state, &row.record_id, node)
+                .ok_or_else(|| denied.clone())?;
+            let now = self.commands.now() / 1000;
+            if now >= approval.expires_at {
+                return Err(ApprovalChannelError::Refused("expired"));
+            }
+            state.conn.execute(
+                "INSERT INTO audit(at,action,principal,record_id,node,verb,request_id,executor_request_id,outcome)
+                 VALUES (?1,'remote_executor_intent',?2,?3,?4,'decide',?5,?6,'started')",
+                rusqlite::params![now, row.principal, row.record_id, node, row.request_id, request_id],
+            ).map_err(|_| denied)?;
+            actor
+        };
+        let mut args = json!({
+            "approval_id": approval.approval_id,
+            "operation_digest": approval.operation_digest,
+            "option_id": approval.option_id,
+        });
+        if frozen.request.params.decision == DecideChoice::Deny {
+            args["decision"] = json!("deny");
+        }
+        let body = json!({
+            "actor": {"iss": actor.iss, "sub": actor.sub, "class": "owner", "grant": "approve"},
+            "requested_at": row.requested_at,
+            "call": {"request": {
+                "version": 1, "request_id": request_id, "verb": "approve",
+                "target": {
+                    "kind": "turn",
+                    "session_id": approval.session_id,
+                    "generation": approval.generation,
+                    "turn_id": approval.turn_id,
+                },
+                "args": args,
+            }},
+        });
+        let issuer = Arc::clone(self);
+        let record_id = row.record_id.clone();
+        let guard_node = node.clone();
+        let expires_at = approval.expires_at;
+        let recheck = move || {
+            issuer.authority.locked().is_ok_and(|state| {
+                issuer.commands.now() / 1000 < expires_at
+                    && issuer
+                        .remote_decide_actor(&state, &record_id, &guard_node)
+                        .as_ref()
+                        == Some(&actor)
+            })
+        };
+        let reply = client.executor_effect(node, &body, recheck).await;
+        if matches!(reply, Err(executor_wire::ExchangeError::Withdrawn))
+            && self.commands.now() / 1000 >= expires_at
+        {
+            return Err(ApprovalChannelError::Refused("expired"));
+        }
+        executor_wire::remote_approval_decision_reply(reply, request_id, approval)
+    }
+
     async fn submit_remote_executor(
         self: &Arc<Self>,
         row: &Reservation,
@@ -2098,9 +2347,8 @@ impl Issuer {
     }
 
     fn spawn_decide(self: &Arc<Self>, row: Reservation, frozen: FrozenDecide, slot: WorkSlot) {
-        let Some(door) = self.commands.approval_channel.clone() else {
-            return;
-        };
+        let remote = self.commands.remote_decide(&frozen.request.target.node);
+        let door = self.commands.approval_channel.clone();
         let issuer = Arc::downgrade(self);
         let mut tasks = self.commands.tasks.lock().unwrap();
         while tasks.try_join_next().is_some() {}
@@ -2114,7 +2362,13 @@ impl Issuer {
             let frozen_for_io = frozen.clone();
             let effect_issuer = issuer.clone();
             let record_id = row.record_id.clone();
-            let outcome = tokio::task::spawn_blocking(move || {
+            let executor_id = remote.then(|| executor_request_id(&row.principal, &request_id));
+            let outcome = if let Some(id) = &executor_id {
+                let Some(issuer) = issuer.upgrade() else { return };
+                Ok(issuer.submit_remote_decide(&row, id, &frozen).await)
+            } else {
+                let Some(door) = door else { return };
+                tokio::task::spawn_blocking(move || {
                 use std::io::Write;
                 let issuer = effect_issuer.upgrade().ok_or(ApprovalChannelError::Refused("denied"))?;
                 let request = PreparedRequest::Decide(frozen_for_io.request.clone());
@@ -2174,8 +2428,9 @@ impl Issuer {
                         Ok(())
                     },
                 )
-            })
-            .await;
+                })
+                .await
+            };
 
             let (to, code) = match outcome {
                 Ok(Ok(())) => (Phase::Admitted, None),
@@ -2217,15 +2472,18 @@ impl Issuer {
             if matches!(result, Ok(true)) {
                 let outcome_str = match to {
                     Phase::Admitted => "admitted",
-                    Phase::Refused => code.unwrap_or("refused"),
+                    Phase::Refused if !remote => code.unwrap_or("refused"),
+                    Phase::Refused => "refused",
                     _ => "effect_unknown",
                 };
                 let grant_name = state.grant_name(&row.record_id).ok().flatten();
+                let action = if remote { "remote_executor_outcome" } else { "command_decide" };
                 let _ = state.conn.execute(
-                    "INSERT INTO audit(at, action, principal, record_id, actor, on_behalf_of, node, endpoint, verb, request_id, outcome, grant_name, receipt_id)
-                     VALUES (?, 'command_decide', ?, ?, ?, NULL, ?, NULL, 'decide', ?, ?, ?, ?)",
+                    "INSERT INTO audit(at, action, principal, record_id, actor, on_behalf_of, node, endpoint, verb, request_id, outcome, grant_name, receipt_id, executor_request_id, code)
+                     VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, 'decide', ?, ?, ?, ?, ?, ?)",
                     rusqlite::params![
                         now / 1_000,
+                        action,
                         row.principal,
                         row.record_id,
                         row.principal,
@@ -2233,7 +2491,9 @@ impl Issuer {
                         row.request_id,
                         outcome_str,
                         grant_name,
-                        row.receipt_id
+                        row.receipt_id,
+                        executor_id,
+                        if remote { code } else { None }
                     ],
                 );
                 if let Ok(Some(settled)) =
@@ -2589,6 +2849,42 @@ pub(super) mod tests {
                 .edit_fixture_record(&record.record_id, |r| *r = record.clone());
             assert_denied(name, &record, "ws", id);
         }
+    }
+
+    #[tokio::test]
+    async fn remote_approval_review_and_decision_require_the_owner_browser() {
+        use super::super::authority::Permission;
+
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (issuer, _) = super::super::tests::transport_fixture(&oidc, &dir).await;
+        let (owner, native, delegated) =
+            super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let mut granted = owner.record.clone();
+        granted.grants = Grants::Granted {
+            preset: None,
+            permissions: vec![Permission::Operate, Permission::Approve],
+            scope: vec![Scope::Node {
+                node: "fixture.node".into(),
+            }],
+            grant_name: "review-fixture".into(),
+        };
+        let remote: RemoteExecutorConfig = serde_json::from_value(json!({
+            "node":"fixture.node","observe":true,"commands":["decide"],
+            "actor":{"iss":"https://poll.fixture","sub":"poller"}
+        }))
+        .unwrap();
+        let commands = Commands::configured(None).with_remotes(std::slice::from_ref(&remote));
+        for target in [None, Some(("session-1", 2))] {
+            assert!(commands.decide_allowed(&owner.record, "fixture.node", target));
+            for record in [&granted, &native.record, &delegated.record] {
+                assert!(!commands.decide_allowed(record, "fixture.node", target));
+            }
+        }
+        let mut off = remote;
+        off.commands.clear();
+        let commands = Commands::configured(None).with_remotes(&[off]);
+        assert!(!commands.decide_allowed(&owner.record, "fixture.node", None));
     }
 
     #[tokio::test]

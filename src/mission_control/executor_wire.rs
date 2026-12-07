@@ -97,10 +97,10 @@ impl RemoteExecutorConfig {
         if self
             .commands
             .iter()
-            .any(|verb| !matches!(verb.as_str(), "dispatch" | "stop"))
+            .any(|verb| !matches!(verb.as_str(), "dispatch" | "stop" | "decide"))
             || (!self.observe && !self.commands.is_empty())
         {
-            return Err(format!("mission_control.remote_executors node '{node}': commands require observe and support only dispatch or stop"));
+            return Err(format!("mission_control.remote_executors node '{node}': commands require observe and support only dispatch, stop or decide"));
         }
         let bounded = |v: &str| !v.is_empty() && v.len() <= 512 && !v.chars().any(char::is_control);
         if !bounded(&self.actor.iss) || !bounded(&self.actor.sub) || self.actor.iss.contains('#') {
@@ -1371,9 +1371,9 @@ where
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum RemoteEffectReply {
+enum RemoteEffectReply<T> {
     Refused(RemoteEffectRefusal),
-    Forwarded(RemoteForwardedReply),
+    Forwarded(RemoteForwardedReply<T>),
 }
 
 #[derive(Deserialize)]
@@ -1385,16 +1385,22 @@ struct RemoteEffectRefusal {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RemoteForwardedReply {
+struct RemoteForwardedReply<T> {
     forwarded: bool,
-    reply: Box<WireReply<ControlReply>>,
+    reply: Box<WireReply<T>>,
 }
 
 pub(super) fn remote_effect_reply(
     wire: Result<Vec<u8>, ExchangeError>,
 ) -> Result<WireReply<ControlReply>, ExchangeError> {
+    remote_executor_reply(wire)
+}
+
+fn remote_executor_reply<T: serde::de::DeserializeOwned>(
+    wire: Result<Vec<u8>, ExchangeError>,
+) -> Result<WireReply<T>, ExchangeError> {
     let bytes = wire?;
-    let reply = serde_json::from_slice::<RemoteEffectReply>(&bytes)
+    let reply = serde_json::from_slice::<RemoteEffectReply<T>>(&bytes)
         .map_err(|_| ExchangeError::Ambiguous)?;
     match reply {
         RemoteEffectReply::Refused(reply) if !reply.forwarded => match reply.code.as_str() {
@@ -1404,6 +1410,65 @@ pub(super) fn remote_effect_reply(
         },
         RemoteEffectReply::Forwarded(reply) if reply.forwarded => Ok(*reply.reply),
         _ => Err(ExchangeError::Ambiguous),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RemoteApprovalReview {
+    pub approval_id: String,
+    pub session_id: String,
+    pub generation: u64,
+    pub turn_id: String,
+    pub operation_digest: String,
+    pub expires_at: i64,
+    pub tool_label: String,
+    pub allow_once_option_id: Option<String>,
+}
+
+pub(super) fn remote_approval_review_reply(
+    wire: Result<Vec<u8>, ExchangeError>,
+) -> Result<Option<RemoteApprovalReview>, ApprovalChannelError> {
+    match remote_executor_reply(wire) {
+        Ok(WireReply::Ok { result }) => Ok(result),
+        Ok(WireReply::Error { code }) => Err(ApprovalChannelError::Refused(
+            map_executor_error_code(&code),
+        )),
+        Err(ExchangeError::Withdrawn) => Err(ApprovalChannelError::Refused("denied")),
+        Err(_) => Err(ApprovalChannelError::Unreachable),
+    }
+}
+
+pub(super) fn remote_approval_decision_reply(
+    wire: Result<Vec<u8>, ExchangeError>,
+    request_id: &str,
+    approval: &super::command_wire::FrozenApproval,
+) -> Result<(), ApprovalChannelError> {
+    let target = LifecycleTarget::Turn {
+        session_id: approval.session_id.clone(),
+        generation: approval.generation,
+        turn_id: approval.turn_id.clone(),
+    };
+    match remote_effect_reply(wire) {
+        Ok(WireReply::Ok { result })
+            if result.request_id == request_id
+                && result.receipt.request_id == request_id
+                && result.receipt.target.as_ref() == Some(&target)
+                && matches!(result.receipt.authorization, Authorization::Allowed { .. })
+                && matches!(result.receipt.admission, Admission::Durable { generation, .. } if generation == approval.generation)
+                && result.decision.is_some() =>
+        {
+            Ok(())
+        }
+        Ok(WireReply::Error { code }) => Err(ApprovalChannelError::Refused(
+            map_executor_error_code(&code),
+        )),
+        Err(ExchangeError::Withdrawn) => Err(ApprovalChannelError::Refused("denied")),
+        Err(ExchangeError::Unreachable | ExchangeError::Unattested) => {
+            Err(ApprovalChannelError::Unreachable)
+        }
+        Err(ExchangeError::MalformedRequest) => Err(ApprovalChannelError::Refused("refused")),
+        Ok(_) | Err(ExchangeError::Ambiguous) => Err(ApprovalChannelError::EffectUnknown),
     }
 }
 

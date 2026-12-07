@@ -782,6 +782,26 @@ impl ControlService {
             }
         })
     }
+    pub(crate) fn review_approval(
+        &self,
+        peer: PeerWitness,
+        credential: &[u8],
+        query: crate::approval::ApprovalChannelReviewQuery,
+    ) -> Result<Option<crate::approval::NativePending>, ErrorCode> {
+        self.authorize_role(peer, credential, CredentialRole::ApprovalChannel)?;
+        self.journal
+            .lock()
+            .map_err(|_| ErrorCode::Storage)?
+            .review_approval(&query, &|| {
+                let at = self.clock.now();
+                if at <= 0 {
+                    Err(ErrorCode::DeadlineExpired)
+                } else {
+                    Ok(at)
+                }
+            })
+    }
+
     pub(crate) fn pending_approval(
         &self,
         peer: PeerWitness,

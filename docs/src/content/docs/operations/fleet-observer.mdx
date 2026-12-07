@@ -1130,8 +1130,8 @@ executor `approve` grant for its remote principal. Keep the credential file on t
 executor node. The collector sends the turn selector, approval ID, operation
 digest and allow-once option ID with the action's Unix-millisecond
 `requested_at`. Approval confirmations are valid for up to 30 seconds.
-The node caps future timestamps at its own current time. Remote Decide
-from the Mission Control browser is planned.
+The node caps future timestamps at its own current time. Remote Deny
+cancels the pending permission using the same binding and grants.
 
 Then list the node in the collector's `mission_control.remote_executors`:
 
@@ -1149,8 +1149,8 @@ Then list the node in the collector's `mission_control.remote_executors`:
 `node` must name a direct `sources[]` entry; the call uses that source's address
 and the collector's `client_cert`/`client_key`. `actor` is the identity the node
 sees for this collector's polls. A node appears in `executor` or in
-`remote_executors`, never both. Remote pane and approval credential options are
-reserved. The approval credential stays on its node.
+`remote_executors`, never both. Remote pane is unavailable. `approval_socket` and
+`approval_credential_file` belong on the executor node.
 
 Planned: set `live_view: true` for a direct remote node to offer the owner browser's
 live view. The peer needs `observe` and `live_view`. The executor must grant
@@ -1168,6 +1168,12 @@ the identity used for background observations. The executor lists sessions the p
 templates that actor may dispatch. Use the owner's identity as the poll
 actor if both should see the same set. Effects use the signed-in owner's
 verified issuer and subject with the original command timestamp. Review the [Mission Control command flow](/mission-control/#remote-launch-and-stop).
+
+Add `"decide"` to the observed node's `commands` to offer owner-only
+Approve and Deny. The collector fetches a bounded review of the pending
+request using the signed-in owner identity. The node returns the safe tool
+label, approval binding and allow-once option ID after checking the peer
+right and executor grant. [Mission Control remote approvals](/mission-control/#remote-approvals).
 
 The node records every forwarded call in `executor_forward_audit` in its own
 database before it forwards anything, and prunes read rows after 7 days and

@@ -3,7 +3,7 @@ use crate::{
     control::ErrorCode,
     framing::RequestId,
     lifecycle::NativeBinding,
-    protocol::{Action, ControlRequest},
+    protocol::{Action, ControlRequest, Target},
 };
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
@@ -297,6 +297,23 @@ pub(crate) struct ApprovalChannelPendingQuery {
     pub(crate) operation: ApprovalChannelQueryKind,
     pub(crate) session_id: String,
     pub(crate) generation: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ApprovalChannelReviewKind {
+    ApprovalReview,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApprovalChannelReviewQuery {
+    #[serde(rename = "operation")]
+    _operation: ApprovalChannelReviewKind,
+    session_id: String,
+    generation: u64,
+    approval_id: String,
+    carrier: ApprovalChannelCarrier,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -660,6 +677,91 @@ fn require_current_pending(
 }
 
 impl crate::journal::Journal {
+    pub(crate) fn review_approval(
+        &mut self,
+        query: &ApprovalChannelReviewQuery,
+        clock: &dyn Fn() -> Result<i64, ErrorCode>,
+    ) -> Result<Option<NativePending>, ErrorCode> {
+        let ApprovalChannelCarrier::MissionControl {
+            issuer,
+            subject,
+            actor,
+        } = &query.carrier;
+        query.carrier.validate()?;
+        let generation = i64::try_from(query.generation).map_err(|_| ErrorCode::MalformedFrame)?;
+        if actor != &format!("remote:{issuer}/{subject}")
+            || query.session_id.is_empty()
+            || query.session_id.len() > 256
+            || query.session_id.chars().any(char::is_control)
+            || generation == 0
+            || query.approval_id.is_empty()
+            || query.approval_id.len() > 512
+            || query.approval_id.chars().any(char::is_control)
+        {
+            return Err(ErrorCode::MalformedFrame);
+        }
+        let policy = self.runtime_policy.clone();
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+            .map_err(|_| ErrorCode::Storage)?;
+        crate::caller_admission::require_record_not_revoked(
+            &tx,
+            crate::caller_policy::REMOTE_RECORD,
+            1,
+        )?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT p.record FROM native_pending p JOIN approvals a ON a.id=p.approval_id
+                 WHERE p.approval_id=?1 AND p.session_id=?2 AND p.generation=?3
+                   AND p.state='pending' AND a.consumed=0 AND a.expires_at>?4",
+                params![query.approval_id, query.session_id, generation, clock()?],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| ErrorCode::Storage)?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let pending: NativePending = serde_json::from_str(&raw).map_err(|_| ErrorCode::Storage)?;
+        if pending.binding.identity.session_id != query.session_id
+            || pending.binding.identity.generation != query.generation
+            || pending.approval_id != query.approval_id
+        {
+            return Err(ErrorCode::PendingMismatch);
+        }
+        let configuration = crate::journal::config(&tx)?;
+        if configuration.approval.as_ref().is_some_and(|policy| {
+            !policy
+                .approvers
+                .iter()
+                .any(|selector| matches!(selector, ApproverSelector::Operator {}))
+        }) {
+            return Err(ErrorCode::ApprovalChannelRequired);
+        }
+        let target = Target::Turn {
+            session_id: query.session_id.clone(),
+            generation: query.generation,
+            turn_id: pending.turn_id.clone(),
+        };
+        if !crate::journal::has_current_grant(
+            &tx,
+            &configuration,
+            actor,
+            crate::protocol::Verb::Approve,
+            &target,
+        )? {
+            return Err(ErrorCode::GrantDenied);
+        }
+        match require_current_pending(&tx, &pending, policy.as_deref(), clock) {
+            Ok(()) => Ok(Some(pending)),
+            Err(ErrorCode::PendingMismatch | ErrorCode::StaleTurn | ErrorCode::AlreadyConsumed) => {
+                Ok(None)
+            }
+            Err(code) => Err(code),
+        }
+    }
+
     pub(crate) fn pending_approval(
         &mut self,
         query: &ApprovalChannelPendingQuery,

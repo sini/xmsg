@@ -652,7 +652,7 @@ async fn session(
                                     | super::command_wire::CommandRequest::Commit { id, .. }
                                     | super::command_wire::CommandRequest::Lookup { id, .. } => *id,
                                 };
-                                let reply = issuer.command(&record, &connection, command);
+                                let reply = issuer.command_network(&record, &connection, command).await;
                                 match reply {
                                     Ok(reply) => {
                                         match send_checked(&mut socket, &writer, &[], None, reply.body.to_string(),

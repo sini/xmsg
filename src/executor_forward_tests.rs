@@ -795,7 +795,7 @@ fn remote_executor_configuration_allows_only_staged_commands_on_observed_direct_
         Ok(())
     );
     let mut enabled = remote_entry();
-    enabled["commands"] = json!(["dispatch", "stop"]);
+    enabled["commands"] = json!(["dispatch", "stop", "decide"]);
     assert_eq!(
         mission_control(json!([enabled.clone()]), None).validate_remote_executors(direct),
         Ok(())
@@ -835,6 +835,7 @@ fn remote_executor_configuration_allows_only_staged_commands_on_observed_direct_
     assert!(refused(json!([relayed]), None).contains("direct source"));
     for (field, value) in [
         ("commands", json!(["replace"])),
+        ("commands", json!(["approve"])),
         ("pane", json!(true)),
         ("poll_ms", json!(0)),
     ] {
@@ -979,7 +980,9 @@ async fn remote_approve_matches_pending_on_node_and_never_forwards_the_proof() {
     let calls = handoffs.join().unwrap();
     assert_eq!(
         calls[0],
-        json!({"operation":"pending","session_id":"session-1","generation":1})
+        json!({"operation":"approval_review","session_id":"session-1","generation":1,
+            "approval_id":"approval-1","carrier":{"kind":"mission_control","issuer":"collector",
+                "subject":"https://issuer.fixture#subject-1","actor":PRINCIPAL}})
     );
     assert_eq!(calls[1]["carrier"]["actor"], PRINCIPAL);
     assert_eq!(calls[1]["request"]["args"]["policy_revision"], "7");
@@ -1033,7 +1036,9 @@ async fn remote_approve_rechecks_peers_after_pending_before_decide_write() {
     let (listener, call) = handoff.join().unwrap();
     assert_eq!(
         call,
-        json!({"operation":"pending","session_id":"session-1","generation":1})
+        json!({"operation":"approval_review","session_id":"session-1","generation":1,
+            "approval_id":"approval-1","carrier":{"kind":"mission_control","issuer":"collector",
+                "subject":"https://issuer.fixture#subject-1","actor":PRINCIPAL}})
     );
     listener.set_nonblocking(true).unwrap();
     match listener.accept() {
@@ -1168,4 +1173,139 @@ async fn r4_events_limit_in_flight_reads_at_the_node() {
         assert_eq!(call.await.unwrap()["forwarded"], true);
     }
     assert_eq!(node.connections(), 2);
+}
+
+fn approval_review() -> Value {
+    let mut body = call(json!({"version":1,"request_id":"mc-review-1",
+        "target":{"kind":"execution","session_id":"session-1","generation":1},
+        "verb":"approval_review","args":{"approval_id":"approval-1"}}));
+    body["actor"]["grant"] = json!("approve");
+    body
+}
+
+#[tokio::test]
+async fn remote_approval_review_refuses_before_connecting() {
+    let (node, _dir, listener) = approval_node();
+    for (field, value, reason) in [
+        ("class", json!("member"), "approval_owner_required"),
+        ("grant", json!("observe"), "approval_owner_required"),
+    ] {
+        let mut body = approval_review();
+        body["actor"][field] = value;
+        assert_eq!(post(&node.fed, &node.router, &body).await, refused());
+        assert_eq!(node.audit().last().unwrap().2.as_deref(), Some(reason));
+    }
+    for (allow, targets, reason) in [
+        (json!(["observe"]), json!(["session-1"]), "no_right"),
+        (
+            json!(["observe", "approve"]),
+            json!(["another"]),
+            "outside_targets",
+        ),
+    ] {
+        let node = Node::new(json!({"allow":allow,"targets":targets}));
+        assert_eq!(
+            post(&node.fed, &node.router, &approval_review()).await,
+            refused()
+        );
+        assert_eq!(node.audit().last().unwrap().2.as_deref(), Some(reason));
+    }
+    let unobserved = Node::new(json!({"allow":["send"]}));
+    assert_eq!(
+        post(&unobserved.fed, &unobserved.router, &approval_review()).await,
+        refused()
+    );
+    assert!(unobserved.audit().is_empty());
+    assert_no_approval_connection(&listener);
+}
+
+#[tokio::test]
+async fn remote_approval_review_projects_only_safe_fields_and_checks_binding() {
+    let (node, _dir, listener) = approval_node();
+    let expires = chrono::Utc::now().timestamp() + 60;
+    let mut pending = pending_approval(expires);
+    pending["result"]["raw"] =
+        json!({"toolCall":{"kind":"execute","title":"private-title","rawInput":"private-input"}});
+    pending["result"]["options"] = json!([
+        {"option_id":"once","kind":"allow_once"},
+        {"option_id":"forever","kind":"allow_always"},
+        {"option_id":"reject","kind":"reject_once"}
+    ]);
+    let mut wrong = pending.clone();
+    wrong["result"]["approval_id"] = json!("another-approval");
+    let handoff = std::thread::spawn(move || {
+        [
+            reply_to_approval_call(&listener, &pending),
+            reply_to_approval_call(&listener, &wrong),
+            reply_to_approval_call(&listener, &json!({"status":"ok","result":null})),
+        ]
+    });
+    let body = approval_review();
+    let response = post(&node.fed, &node.router, &body).await;
+    assert_eq!(
+        response,
+        json!({"forwarded":true,"reply":{"status":"ok","result":{
+            "approval_id":"approval-1","session_id":"session-1","generation":1,"turn_id":"turn-1",
+            "operation_digest":"digest-1","expires_at":expires,"tool_label":"execute",
+            "allow_once_option_id":"once"
+        }}})
+    );
+    assert_eq!(post(&node.fed, &node.router, &body).await, refused());
+    assert_eq!(
+        post(&node.fed, &node.router, &body).await,
+        json!({"forwarded":true,"reply":{"status":"ok","result":null}})
+    );
+    for call in handoff.join().unwrap() {
+        assert_eq!(
+            call,
+            json!({"operation":"approval_review","session_id":"session-1",
+            "generation":1,"approval_id":"approval-1","carrier":{
+                "kind":"mission_control","issuer":"collector",
+                "subject":"https://issuer.fixture#subject-1","actor":PRINCIPAL
+            }})
+        );
+    }
+    assert_eq!(node.connections(), 0);
+    let journal = node.fed.db.lock().unwrap();
+    let classes: i64 = journal
+        .query_row(
+            "SELECT COUNT(*) FROM executor_forward_audit WHERE class='read'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(classes, 6);
+}
+
+#[tokio::test]
+async fn remote_approve_deny_requires_cancel_and_exact_digest() {
+    let (node, _dir, listener) = approval_node();
+    let now = chrono::Utc::now();
+    let expires = now.timestamp() + 60;
+    let handoffs = std::thread::spawn(move || {
+        for _ in 0..3 {
+            reply_to_approval_call(&listener, &pending_approval(expires));
+        }
+        reply_to_approval_call(&listener, &json!({"status":"error","code":"grant_denied"}))
+    });
+
+    let mut body = approve(now.timestamp_millis());
+    body["call"]["request"]["args"]["decision"] = json!("deny");
+    assert_eq!(post(&node.fed, &node.router, &body).await, refused());
+
+    body["call"]["request"]["args"]["option_id"] = json!("@cancel");
+    body["call"]["request"]["args"]["operation_digest"] = json!("digest-other");
+    assert_eq!(post(&node.fed, &node.router, &body).await, refused());
+
+    body["call"]["request"]["args"]["operation_digest"] = json!("digest-1");
+    assert_eq!(
+        post(&node.fed, &node.router, &body).await,
+        json!({"forwarded":true,"reply":{"status":"error","code":"grant_denied"}})
+    );
+    let call = handoffs.join().unwrap();
+    assert_eq!(call["request"]["args"]["decision"], "deny");
+    assert_eq!(call["request"]["args"]["option_id"], "@cancel");
+    assert_eq!(call["request"]["args"]["operation_digest"], "digest-1");
+    assert_eq!(call["request"]["target"]["turn_id"], "turn-1");
+    assert_eq!(call["carrier"]["actor"], PRINCIPAL);
 }

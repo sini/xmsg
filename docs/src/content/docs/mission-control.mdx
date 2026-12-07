@@ -249,6 +249,27 @@ browser and keeps them out of history and replay.
 
 See [remote executor access](/operations/fleet-observer/#observe-remote-executor-sessions).
 
+## Remote approvals
+
+<Status id="mission-control.remote-executor-decide" />
+
+An owner browser can use **Approve** or **Deny** on a pending request in
+**Requests** or in the executor session detail. Approve allows the displayed
+request once. Deny cancels that permission request. Both use the existing
+review and confirmation gesture.
+
+Remote Decide is off by default. Add `"decide"` to `commands` on the observed
+direct node in `mission_control.remote_executors`. The node needs an approval
+channel and must grant the direct collector peer `approve`. The executor
+must also grant `approve` to the signed-in owner's remote identity on the
+session or turn. The approval credential stays on the executor node.
+[Configure remote approval forwarding](/operations/fleet-observer/#remote-approval-forwarding).
+
+Review and confirmation bind the exact pending request. If the approval
+expires or changes, refresh the session before preparing a new decision.
+If the decision outcome is unknown, check the existing receipt or the
+session before acting again.
+
 ## Planned Mission Control command protocol
 
 The command protocol is planned. The production collector keeps the command
