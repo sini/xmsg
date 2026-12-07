@@ -287,40 +287,69 @@ fn run_online_backup(src: &Connection, dst: &mut Connection) -> Result<(), Backu
 
     const PAGES_PER_STEP: i32 = 256;
     const STEP_PAUSE: Duration = Duration::from_millis(5);
-    const MAX_RESTARTS: usize = 4;
-    const FINAL_STEP_RETRIES: usize = 10;
+    const MAX_BUSY_RETRIES: usize = 20;
+
+    struct ReadSnapshotGuard<'a> {
+        conn: &'a Connection,
+        active: bool,
+    }
+
+    impl Drop for ReadSnapshotGuard<'_> {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+            }
+        }
+    }
+
+    // Pin a read snapshot on the source connection so WAL writers cannot reset backup progress.
+    let _snapshot = if src.is_autocommit() {
+        src.execute_batch("BEGIN; SELECT count(*) FROM sqlite_master;")?;
+        ReadSnapshotGuard {
+            conn: src,
+            active: true,
+        }
+    } else {
+        ReadSnapshotGuard {
+            conn: src,
+            active: false,
+        }
+    };
 
     let backup = rusqlite::backup::Backup::new(src, dst)?;
-    let mut prev_remaining: Option<i32> = None;
-    let mut restarts: usize = 0;
+    let mut busy_retries: usize = 0;
 
     loop {
         match backup.step(PAGES_PER_STEP) {
             Ok(StepResult::Done) => return Ok(()),
-            Ok(StepResult::Busy | StepResult::Locked) => {
-                restarts += 1;
-                if restarts >= MAX_RESTARTS {
-                    break;
+            Ok(StepResult::More) => {
+                busy_retries = 0;
+                std::thread::sleep(STEP_PAUSE);
+            }
+            Ok(StepResult::Busy) => {
+                busy_retries += 1;
+                if busy_retries >= MAX_BUSY_RETRIES {
+                    return Err(BackupError::Sqlite(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                        Some("online backup step remained busy".to_string()),
+                    )));
                 }
                 std::thread::sleep(STEP_PAUSE);
             }
-            Ok(StepResult::More) => {
-                let remaining = backup.progress().remaining;
-                if prev_remaining.is_some_and(|prev| remaining >= prev) {
-                    restarts += 1;
-                    if restarts >= MAX_RESTARTS {
-                        break;
-                    }
+            Ok(StepResult::Locked) => {
+                busy_retries += 1;
+                if busy_retries >= MAX_BUSY_RETRIES {
+                    return Err(BackupError::Sqlite(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
+                        Some("online backup step remained locked".to_string()),
+                    )));
                 }
-                prev_remaining = Some(remaining);
                 std::thread::sleep(STEP_PAUSE);
             }
             Ok(_) => {
-                restarts += 1;
-                if restarts >= MAX_RESTARTS {
-                    break;
-                }
-                std::thread::sleep(STEP_PAUSE);
+                return Err(BackupError::Io(io::Error::other(
+                    "online backup step returned unexpected StepResult",
+                )));
             }
             Err(err)
                 if matches!(
@@ -328,49 +357,15 @@ fn run_online_backup(src: &Connection, dst: &mut Connection) -> Result<(), Backu
                     Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
                 ) =>
             {
-                restarts += 1;
-                if restarts >= MAX_RESTARTS {
-                    break;
+                busy_retries += 1;
+                if busy_retries >= MAX_BUSY_RETRIES {
+                    return Err(err.into());
                 }
                 std::thread::sleep(STEP_PAUSE);
             }
             Err(err) => return Err(err.into()),
         }
     }
-
-    // Finish remaining pages in one atomic step so sustained writes cannot livelock progress.
-    for attempt in 0..FINAL_STEP_RETRIES {
-        match backup.step(-1)? {
-            StepResult::Done => return Ok(()),
-            StepResult::Busy | StepResult::Locked if attempt + 1 < FINAL_STEP_RETRIES => {
-                std::thread::sleep(STEP_PAUSE);
-            }
-            StepResult::Busy => {
-                return Err(BackupError::Sqlite(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-                    Some("online backup final step remained busy".to_string()),
-                )));
-            }
-            StepResult::Locked => {
-                return Err(BackupError::Sqlite(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
-                    Some("online backup final step remained locked".to_string()),
-                )));
-            }
-            StepResult::More => {
-                return Err(BackupError::Io(io::Error::other(
-                    "online backup final step(-1) returned StepResult::More",
-                )));
-            }
-            _ => {
-                return Err(BackupError::Io(io::Error::other(
-                    "online backup final step(-1) returned unexpected StepResult",
-                )));
-            }
-        }
-    }
-
-    unreachable!("FINAL_STEP_RETRIES loop always returns")
 }
 
 /// Captures an online, consistent snapshot of the state-only SQLite stores into `dest_dir`.
