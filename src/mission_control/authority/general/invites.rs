@@ -383,7 +383,7 @@ mod tests {
             assert_eq!(
                 record.grants,
                 general_grants(
-                    &config
+                    config
                         .grant_policy
                         .entries
                         .iter()
