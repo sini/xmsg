@@ -1052,6 +1052,9 @@ one way to configure it, not a requirement.
 
 - **Coordinated cut:** Node daemons, relay hubs, and collectors must cut over
   together; there is no mixed-version compatibility window.
+- **Leaf relay deny and authority enforcement:** Upgrade leaves first, then
+  hubs; roll back in reverse. An upgraded hub sends `collector_spki` on relayed
+  `Control` messages, which older leaves refuse under strict decoding.
 - **v1 HTTP 400 refusal:** Upgraded node exporters and relay hubs refuse `v=1`
   or omitted `v` queries with HTTP 400 (`invalid`), so an un-upgraded v1
   collector reports `invalid` until it is upgraded too.

@@ -124,6 +124,13 @@
         "replacement": "false",
         "start": "fn grant(",
         "end": "fn leaf_route("
+      },
+      {
+        "file": "src/observe_relay.rs",
+        "needle": "    .map_err(|_| Failure::Denied)?;\n    Ok(())\n}",
+        "replacement": "    .ok();\n    Ok(())\n}",
+        "start": "fn check_leaf_collector_and_transport(",
+        "end": "fn leaf_admit("
       }
     ],
     "rationale": "The same production grant helper serves hub authorization and leaf admission/current checks; each side has its own refusal scenario."
@@ -141,6 +148,13 @@
         "replacement": "false",
         "start": "fn grant(",
         "end": "fn leaf_route("
+      },
+      {
+        "file": "src/observe_relay.rs",
+        "needle": "    .map_err(|_| Failure::Denied)?;\n    Ok(())\n}",
+        "replacement": "    .ok();\n    Ok(())\n}",
+        "start": "fn check_leaf_collector_and_transport(",
+        "end": "fn leaf_admit("
       }
     ],
     "rationale": "The same production grant helper serves hub authorization and leaf admission/current checks; each side has its own refusal scenario."

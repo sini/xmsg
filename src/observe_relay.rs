@@ -1260,6 +1260,9 @@ pub mod test_hooks {
         let held = state.slot_capacity - state.slots.available_permits();
         (held, held * PER_WAITER_BYTES)
     }
+    pub fn validate_control(control: &super::Control) -> bool {
+        control.validate().is_ok()
+    }
     pub fn validate_public_reply_dto_with_targets(
         body: &[u8],
         query: &str,

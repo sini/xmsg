@@ -4859,3 +4859,204 @@ async fn ualw_leaf_relay_enforces_deny_revocation_and_ca_expiry() {
         "expired CA certificate on leaf relay must be refused"
     );
 }
+
+async fn ualw_read(f: &RelayFixture) -> u16 {
+    f.request(
+        &f.collector,
+        "GET",
+        &format!("{}?v=2", f.uri("snapshot")),
+        vec![],
+        &[],
+    )
+    .await
+    .0
+}
+
+async fn ualw_after_leaf(f: &RelayFixture, edit: impl FnOnce(&mut Value)) -> u16 {
+    reload(&f.leaf_state, edit);
+    let w = xmsg::observe_relay::test_hooks::start_worker(f.leaf_state.clone(), f.hub.node.clone());
+    let s = ualw_read(f).await;
+    w.stop().await;
+    s
+}
+
+async fn ualw_spki_deny_and_revocation(f: &RelayFixture, label: &str) {
+    let gates = xmsg::observe_relay::test_hooks::controls(&f.leaf_state);
+    let s0 = ualw_after_leaf(f, |_| {}).await;
+    let got = gates
+        .received_control
+        .lock()
+        .unwrap()
+        .clone()
+        .map(|c| c.collector_spki);
+    assert_eq!(s0, 200, "{label}: positive control");
+    assert_eq!(
+        got,
+        Some(Some(f.collector.pin.clone())),
+        "{label}: hub sends the presented SPKI"
+    );
+    let pin = f.collector.pin.clone();
+    let s1 = ualw_after_leaf(f, |c| c["deny"] = json!({"spkis": [pin]})).await;
+    assert_eq!(s1, 403, "{label}: leaf SPKI deny refuses");
+    let s2 = ualw_after_leaf(f, |c| {
+        c.as_object_mut().unwrap().remove("deny");
+    })
+    .await;
+    assert_eq!(s2, 200, "{label}: recovery");
+    let dev = xmsg::pairing::auth::device_id_from_pin(&f.collector.pin).unwrap();
+    let revocations = xmsg::pairing::store::revocations_for_db(&f.leaf_state.db);
+    {
+        let db = f.leaf_state.db.lock().unwrap();
+        xmsg::pairing::store::block_device_with_marks(
+            &db,
+            &dev,
+            xmsg::storage::now_epoch_secs(),
+            Some(&revocations),
+        )
+        .unwrap();
+    }
+    let s3 = ualw_after_leaf(f, |_| {}).await;
+    assert_eq!(s3, 403, "{label}: pending revocation refuses");
+}
+
+#[tokio::test]
+async fn ualw_ca_collector_spki_deny_and_revocation() {
+    let (_d, f) = uri_fixture().await;
+    ualw_spki_deny_and_revocation(&f, "ca").await;
+}
+
+#[tokio::test]
+async fn ualw_pin_mismatch_guard() {
+    let f = RelayFixture::new().await;
+    let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let other = Identity::new().pin;
+    let mut out = Vec::new();
+    for (name, spki) in [
+        ("none", None),
+        ("same", Some(f.collector.pin.clone())),
+        ("same_upper", Some(f.collector.pin.to_ascii_uppercase())),
+        ("other", Some(other)),
+    ] {
+        let mut c = policy_control(&f);
+        c.id = format!("ualw-mismatch-{name}").replace('_', "-");
+        c.collector_spki = spki;
+        let s = xmsg::observe_relay::test_hooks::admit_control(
+            &f.leaf_state,
+            &f.hub.node,
+            &f.hub.cert,
+            ip,
+            &c,
+        );
+        out.push((name, s));
+    }
+    assert_eq!(
+        out,
+        vec![
+            ("none", 200),
+            ("same", 200),
+            ("same_upper", 200),
+            ("other", 403)
+        ]
+    );
+}
+
+async fn ualw_ca_hub(expired: bool) -> u16 {
+    let f_ca = RelayFixture::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let ca_file = dir.path().join("ca.pem");
+    let kp = rcgen::KeyPair::generate().unwrap();
+    let hub_spiffe = format!("spiffe://test/ns/nodes/sa/{}", f_ca.hub.node);
+    let hub_ca_key = format!("{}.nodes", f_ca.hub.node);
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params
+        .subject_alt_names
+        .push(rcgen::SanType::URI(hub_spiffe.clone().try_into().unwrap()));
+    if expired {
+        params.not_before = time::OffsetDateTime::from_unix_timestamp(1_000_000_000).unwrap();
+        params.not_after = time::OffsetDateTime::from_unix_timestamp(1_000_001_000).unwrap();
+    } else {
+        params.not_before = time::OffsetDateTime::from_unix_timestamp(1_000_000_000).unwrap();
+        params.not_after = time::OffsetDateTime::from_unix_timestamp(4_000_000_000).unwrap();
+    }
+    let cert = params.self_signed(&kp).unwrap();
+    std::fs::write(&ca_file, cert.pem()).unwrap();
+    reload(&f_ca.leaf_state, |c| {
+        let mut hub_entry = c["peers"]
+            .as_object_mut()
+            .unwrap()
+            .remove(&f_ca.hub.node)
+            .unwrap();
+        let obj = hub_entry.as_object_mut().unwrap();
+        obj.remove("pin");
+        obj.insert("name".into(), json!(hub_ca_key));
+        obj.insert("ca".into(), json!(ca_file.display().to_string()));
+        obj.insert("identities".into(), json!([hub_spiffe]));
+        c["peers"]
+            .as_object_mut()
+            .unwrap()
+            .insert(hub_ca_key.clone(), hub_entry);
+        c["reverse_observe"]["routes"][0]["hub"] = json!(hub_spiffe);
+    });
+    let mut ctrl = policy_control(&f_ca);
+    ctrl.id = "ualw-ca-hub".into();
+    ctrl.hub = hub_spiffe;
+    xmsg::observe_relay::test_hooks::admit_control(
+        &f_ca.leaf_state,
+        &hub_ca_key,
+        cert.der().as_ref(),
+        "127.0.0.1".parse().unwrap(),
+        &ctrl,
+    )
+}
+
+#[tokio::test]
+async fn ualw_ca_hub_expiry_two_arms() {
+    let live = ualw_ca_hub(false).await;
+    let dead = ualw_ca_hub(true).await;
+    assert_eq!((live, dead), (200, 403));
+}
+
+#[tokio::test]
+async fn ualw_leaf_current_refuses_mid_read_revocation_mark() {
+    let f = Arc::new(RelayFixture::new().await);
+    let _worker =
+        xmsg::observe_relay::test_hooks::start_worker(f.leaf_state.clone(), f.hub.node.clone());
+    let reads = xmsg::observe_fed::test_hooks::controls(&f.leaf_state);
+    reads.before_read.arm(1);
+    let f_req = f.clone();
+    let req_task = tokio::spawn(async move { ualw_read(&f_req).await });
+    reads.before_read.wait_for(1).await;
+    let dev = xmsg::pairing::auth::device_id_from_pin(&f.collector.pin).unwrap();
+    let revocations = xmsg::pairing::store::revocations_for_db(&f.leaf_state.db);
+    {
+        let db = f.leaf_state.db.lock().unwrap();
+        xmsg::pairing::store::block_device_with_marks(
+            &db,
+            &dev,
+            xmsg::storage::now_epoch_secs(),
+            Some(&revocations),
+        )
+        .unwrap();
+    }
+    reads.before_read.release();
+    let status = req_task.await.unwrap();
+    assert_eq!(
+        status, 403,
+        "leaf_current must refuse a revocation mark placed after leaf_admit"
+    );
+}
+
+#[tokio::test]
+async fn ualw_control_validate_rejects_non_hex_collector_spki() {
+    let f = RelayFixture::new().await;
+    let mut ctrl = policy_control(&f);
+    ctrl.collector_spki = None;
+    assert!(xmsg::observe_relay::test_hooks::validate_control(&ctrl));
+    ctrl.collector_spki = Some("a".repeat(64));
+    assert!(xmsg::observe_relay::test_hooks::validate_control(&ctrl));
+    ctrl.collector_spki = Some("z".repeat(64));
+    assert!(!xmsg::observe_relay::test_hooks::validate_control(&ctrl));
+    ctrl.collector_spki = Some("ab".into());
+    assert!(!xmsg::observe_relay::test_hooks::validate_control(&ctrl));
+}

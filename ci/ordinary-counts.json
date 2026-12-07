@@ -98,6 +98,7 @@
       {"tests": 10, "desc": "Awaited reply assignment, fencing, and Codex error-path tests"},
       {"tests": 7, "desc": "scoped named-human remote approval mTLS, withdrawal, peer-right and scope tests"},
       {"tests": 1, "desc": "leaf relay deny, pending revocation, and CA expiry enforcement test"},
+      {"tests": 5, "desc": "leaf relay CA-collector SPKI, mismatch guard, CA expiry two-arm, leaf_current mid-read revocation, and collector_spki hex validation tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
