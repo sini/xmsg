@@ -19,6 +19,23 @@ pub struct Route {
     pub collector: String,
 }
 
+const MAX_PUSH_BODY: usize = MAX_CONTROL + 16 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Transport {
+    Queue,
+    Push,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct PushRequest {
+    control: Control,
+    hub_targets: Option<Vec<String>>,
+    collector_spki: Option<String>,
+    executor: Option<serde_json::Value>,
+}
+
 pub(crate) fn identity_node(value: &str) -> Option<String> {
     if value.len() > 512
         || value.contains('*')
@@ -435,7 +452,7 @@ impl RelayState {
         Ok(())
     }
 
-    fn authorize(&self, waiter: &Binding) -> Result<PeerConfig, Failure> {
+    fn authorize(&self, waiter: &Binding) -> Result<(PeerConfig, Transport), Failure> {
         let peers = self.fed.current_peers();
         if !Arc::ptr_eq(&peers, &waiter.peers) {
             return Err(Failure::Denied);
@@ -473,10 +490,15 @@ impl RelayState {
         crate::fed::check_peer_source(&config, &waiter.collector.remote_ip)
             .map_err(|_| Failure::Denied)?;
         let leaf = config_for_identity(&peers, &c.leaf).ok_or(Failure::Denied)?;
-        if !leaf.leaf || leaf.name != waiter.expected_leaf {
+        if leaf.name != waiter.expected_leaf {
             return Err(Failure::Denied);
         }
-        Ok(config)
+        let transport = if leaf.leaf {
+            Transport::Queue
+        } else {
+            Transport::Push
+        };
+        Ok((config, transport))
     }
 }
 
@@ -487,8 +509,207 @@ pub(crate) fn router(fs: Arc<FedState>) -> Router {
             get(relay).post(relay),
         )
         .route("/fed/v2/observe/relay/answer/{id}", post(answer))
+        .route("/fed/v2/observe/relay/push", post(push))
         .with_state(shared(&fs))
 }
+async fn push(State(state): State<Arc<RelayState>>, request: Request) -> Response {
+    match push_inner(state, request).await {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn push_inner(state: Arc<RelayState>, request: Request) -> Result<Response, Failure> {
+    if request.uri().query().is_some() {
+        return Err(Failure::Invalid);
+    }
+    let peer = request
+        .extensions()
+        .get::<Arc<AuthenticatedPeer>>()
+        .cloned()
+        .ok_or(Failure::Denied)?;
+    let tls = request
+        .extensions()
+        .get::<crate::observe_fed::TlsAdmission>()
+        .ok_or(Failure::Denied)?;
+    let peers = state.fed.current_peers();
+    if !Arc::ptr_eq(&peers, &tls.peers) || tls.config.name != peer.name {
+        return Err(Failure::Denied);
+    }
+    let witness =
+        PollWitness::from_authenticated_peer(&peer, &tls.config).map_err(|_| Failure::Denied)?;
+    let body = axum::body::to_bytes(request.into_body(), MAX_PUSH_BODY)
+        .await
+        .map_err(|_| Failure::Invalid)?;
+    let push: PushRequest = serde_json::from_slice(&body).map_err(|_| Failure::Invalid)?;
+    if push.executor.is_some() {
+        return Err(Failure::Invalid);
+    }
+    let mut control = push.control;
+    if let Some(spki) = push.collector_spki {
+        if let Some(existing) = &control.collector_spki {
+            if !existing.eq_ignore_ascii_case(&spki) {
+                return Err(Failure::Denied);
+            }
+        }
+        control.collector_spki = Some(spki);
+    }
+    control.validate()?;
+    let admission = leaf_admit(
+        &state.fed,
+        peers,
+        &peer.name,
+        witness,
+        &control,
+        push.hub_targets,
+    )?;
+    let slots = crate::observe_fed::read_slots(&state.fed);
+    let reservation = slots.try_acquire_owned();
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::observe_fed::test_hooks::controls(&state.fed).read_decision(reservation.is_ok());
+    let slot = reservation.map_err(|_| Failure::Busy)?;
+    let deadline = Instant::now() + Duration::from_millis(control.remaining_ms.min(5000));
+    let result = tokio::time::timeout_at(
+        deadline,
+        leaf_read(
+            state.fed.clone(),
+            Arc::new(admission),
+            &control,
+            Arc::new(slot),
+        ),
+    )
+    .await
+    .map_err(|_| Failure::Unreachable)??;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .header("cache-control", "no-store")
+        .body(axum::body::Body::from(result))
+        .map_err(|_| Failure::Invalid)
+}
+
+async fn push_dispatch(
+    state: &Arc<RelayState>,
+    binding: &Binding,
+    collector_config: &PeerConfig,
+    deadline: Instant,
+) -> Result<Vec<u8>, Failure> {
+    use http_body_util::BodyExt;
+    let mut control = binding.control.clone();
+    let remaining_ms = deadline
+        .checked_duration_since(state.now())
+        .ok_or(Failure::Unreachable)?
+        .as_millis()
+        .min(5000) as u64;
+    if remaining_ms == 0 {
+        return Err(Failure::Unreachable);
+    }
+    control.remaining_ms = remaining_ms;
+    let push = PushRequest {
+        control,
+        hub_targets: collector_config.targets.clone(),
+        collector_spki: binding.control.collector_spki.clone(),
+        executor: None,
+    };
+    let req_body = serde_json::to_vec(&push).map_err(|_| Failure::Invalid)?;
+    if req_body.len() > MAX_PUSH_BODY {
+        return Err(Failure::Invalid);
+    }
+    let target_entry = binding
+        .peers
+        .get(&binding.expected_leaf)
+        .ok_or(Failure::Denied)?;
+    tokio::time::timeout_at(deadline, async {
+        let crate::discovery::dial::PreparedDirect {
+            stream: tls,
+            authority,
+        } = crate::discovery::dial::resolve_dial(&state.fed, target_entry)
+            .await
+            .and_then(|dial| dial.into_direct())
+            .map_err(|_| Failure::Unreachable)?;
+        let remote_ip = tls
+            .get_ref()
+            .0
+            .peer_addr()
+            .map_err(|_| Failure::Unreachable)?
+            .ip();
+        let cert = tls
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|c| c.first())
+            .ok_or(Failure::Denied)?;
+        if !certificate_matches(cert.as_ref(), &binding.control.leaf) {
+            return Err(Failure::Denied);
+        }
+        crate::fed::check_peer_source(target_entry, &remote_ip).map_err(|_| Failure::Denied)?;
+        let (sender, connection) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
+                .await
+                .map_err(|_| Failure::Unreachable)?;
+        let mut sender = authority.sender(sender);
+        let connection = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        struct Abort(tokio::task::JoinHandle<()>);
+        impl Drop for Abort {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _connection = Abort(connection);
+        let request = hyper::Request::post("/fed/v2/observe/relay/push")
+            .header("host", &target_entry.name)
+            .header("content-type", "application/json")
+            .body(http_body_util::Full::new(bytes::Bytes::from(req_body)))
+            .map_err(|_| Failure::Invalid)?;
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|_| Failure::Unreachable)?;
+        let status = response.status();
+        let max_bytes = if binding.control.read == Kind::HarnessTranscript {
+            crate::transcript::WIRE_PAGE_BYTES
+        } else {
+            MAX_BYTES
+        };
+        if response
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<usize>().ok())
+            .is_some_and(|n| n > max_bytes)
+        {
+            return Err(Failure::Invalid);
+        }
+        let mut body_stream = response.into_body();
+        let mut resp_body = Vec::new();
+        while let Some(frame) = body_stream.frame().await {
+            let frame = frame.map_err(|_| Failure::Unreachable)?;
+            if let Ok(chunk) = frame.into_data() {
+                if chunk.len() > max_bytes - resp_body.len() {
+                    return Err(Failure::Invalid);
+                }
+                resp_body.extend_from_slice(&chunk);
+            }
+        }
+        match status {
+            StatusCode::OK => Ok(resp_body),
+            StatusCode::FORBIDDEN => Err(Failure::Denied),
+            StatusCode::TOO_MANY_REQUESTS => Err(Failure::Busy),
+            StatusCode::CONFLICT => Err(Failure::StaleCursor),
+            StatusCode::BAD_REQUEST => Err(Failure::Invalid),
+            StatusCode::SERVICE_UNAVAILABLE => Err(Failure::Unreachable),
+            StatusCode::NOT_FOUND
+            | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::NOT_IMPLEMENTED => Err(Failure::Unsupported),
+            _ => Err(Failure::Unreachable),
+        }
+    })
+    .await
+    .map_err(|_| Failure::Unreachable)?
+}
+
 struct Forget {
     state: Arc<RelayState>,
     id: String,
@@ -605,7 +826,7 @@ async fn relay_inner(
         tx,
         reservations: None,
     };
-    state.authorize(&waiter)?;
+    let (_, _transport) = state.authorize(&waiter)?;
     if !state
         .fed
         .rate_limiter
@@ -623,7 +844,7 @@ async fn relay_inner(
     let reservations = Arc::new(slot);
     let mut waiter = waiter;
     waiter.reservations = Some(reservations.clone());
-    {
+    let (config, rx_or_push) = {
         let mut queue = state.queue.lock().unwrap();
         if queue
             .pairs
@@ -631,30 +852,39 @@ async fn relay_inner(
         {
             return Err(Failure::Busy);
         }
-        state.authorize(&waiter)?;
+        let (rechecked_config, rechecked_transport) = state.authorize(&waiter)?;
         queue
             .pairs
             .insert((control.leaf.clone(), control.collector.clone()));
-        queue.waiting.insert(control.id.clone(), waiter);
-    }
+        if rechecked_transport == Transport::Queue {
+            queue.waiting.insert(control.id.clone(), waiter);
+            (rechecked_config, Some(rx))
+        } else {
+            (rechecked_config, None)
+        }
+    };
     let forget = Forget {
         state: state.clone(),
         id: control.id.clone(),
         pair: (control.leaf.clone(), control.collector.clone()),
     };
-    let _ = state.fed.notify_tx.send(leaf_config.name);
-    let body = tokio::time::timeout_at(deadline, rx)
-        .await
-        .map_err(|_| Failure::Unreachable)?
-        .map_err(|_| Failure::Unreachable)??;
+    let body = if let Some(rx) = rx_or_push {
+        let _ = state.fed.notify_tx.send(leaf_config.name);
+        tokio::time::timeout_at(deadline, rx)
+            .await
+            .map_err(|_| Failure::Unreachable)?
+            .map_err(|_| Failure::Unreachable)??
+    } else {
+        push_dispatch(&state, &binding, &config, deadline).await?
+    };
     #[cfg(any(test, feature = "test-hooks"))]
     state.controls.before_forward.pause().await;
     {
         if state.now() >= deadline {
             return Err(Failure::Unreachable);
         }
-        let config = state.authorize(&binding)?;
-        validate_dto(&body, &control, &config)?;
+        let (config, transport) = state.authorize(&binding)?;
+        validate_dto(&body, &control, &config, transport)?;
     }
     Response::builder()
         .status(StatusCode::OK)
@@ -729,13 +959,22 @@ pub(crate) fn next_for(
         if w.expected_leaf != peer.name || w.dispatched {
             continue;
         }
-        let valid = state.authorize(w).map(|_| ()).and_then(|()| {
-            if state.now() < w.deadline {
-                Ok(())
-            } else {
-                Err(Failure::Unreachable)
-            }
-        });
+        let valid = state
+            .authorize(w)
+            .and_then(|(_, transport)| {
+                if transport == Transport::Queue {
+                    Ok(())
+                } else {
+                    Err(Failure::Denied)
+                }
+            })
+            .and_then(|()| {
+                if state.now() < w.deadline {
+                    Ok(())
+                } else {
+                    Err(Failure::Unreachable)
+                }
+            });
         if let Err(error) = valid {
             let w = queue.waiting.remove(&id)?;
             let _ = w.tx.send(Err(error));
@@ -828,7 +1067,10 @@ async fn answer_inner(state: Arc<RelayState>, id: String, request: Request) -> R
         {
             return Err(Failure::Invalid);
         }
-        state.authorize(w)?;
+        let (_, transport) = state.authorize(w)?;
+        if transport != Transport::Queue {
+            return Err(Failure::Denied);
+        }
         w.answering = true;
         (w.deadline, w.reservations.clone())
     };
@@ -860,10 +1102,13 @@ async fn answer_inner(state: Arc<RelayState>, id: String, request: Request) -> R
             return Err(Failure::Invalid);
         }
         let body = body?;
-        let config = state.authorize(&w)?;
+        let (config, transport) = state.authorize(&w)?;
+        if transport != Transport::Queue {
+            return Err(Failure::Denied);
+        }
         match status {
             Ok(()) => {
-                validate_dto(&body, &w.control, &config)?;
+                validate_dto(&body, &w.control, &config, transport)?;
                 Ok(body)
             }
             Err(e) => {
@@ -926,7 +1171,12 @@ async fn read_answer_body(
     }
     Ok(bytes)
 }
-fn validate_dto(body: &[u8], control: &Control, config: &PeerConfig) -> Result<(), Failure> {
+fn validate_dto(
+    body: &[u8],
+    control: &Control,
+    config: &PeerConfig,
+    transport: Transport,
+) -> Result<(), Failure> {
     if body.len() > MAX_BYTES {
         return Err(Failure::Invalid);
     }
@@ -1026,7 +1276,8 @@ fn validate_dto(body: &[u8], control: &Control, config: &PeerConfig) -> Result<(
                 axum::extract::Query::<crate::observe_export::ReplyQuery>::try_from_uri(&uri)
                     .map_err(|_| Failure::Invalid)?;
             if query.audience == crate::observe_export::Audience::Public {
-                if !config.observe_public || scope.has_targets() {
+                let forbid_targets = transport == Transport::Queue && scope.has_targets();
+                if !config.observe_public || forbid_targets {
                     return Err(Failure::Denied);
                 }
                 let resp: crate::observe_export::PublicRepliesResponse =
@@ -1296,7 +1547,7 @@ pub mod test_hooks {
             targets,
             dial: None,
         };
-        super::validate_dto(body, &control, &config).map_err(|f| f.text())
+        super::validate_dto(body, &control, &config, super::Transport::Queue).map_err(|f| f.text())
     }
     pub async fn leaf_read_public_reply(
         fs: Arc<FedState>,
@@ -1346,6 +1597,7 @@ pub mod test_hooks {
             config,
             hub: hub_name.to_owned(),
             witness,
+            hub_targets: None,
         });
         let sem = Arc::new(tokio::sync::Semaphore::new(1));
         let slot = Arc::new(sem.acquire_owned().await.unwrap());
@@ -1476,7 +1728,7 @@ pub mod test_hooks {
             targets: None,
             dial: None,
         };
-        super::validate_dto(body, &control, &config).map_err(|f| f.text())
+        super::validate_dto(body, &control, &config, super::Transport::Queue).map_err(|f| f.text())
     }
     fn control_admission(
         fs: &Arc<FedState>,
@@ -1488,7 +1740,7 @@ pub mod test_hooks {
         let peers = fs.current_peers();
         let peer = peers.get(hub).ok_or(Failure::Denied)?;
         let witness = PollWitness::new(ip, Some(cert), peer).map_err(|_| Failure::Denied)?;
-        leaf_admit(fs, peers, hub, witness, control)
+        leaf_admit(fs, peers, hub, witness, control, None)
     }
     pub fn admit_control(
         fs: &Arc<FedState>,
@@ -1546,6 +1798,28 @@ pub(crate) struct PollWitness {
     authority: crate::fed::LeafAuthority,
 }
 impl PollWitness {
+    pub(crate) fn from_authenticated_peer(
+        peer: &AuthenticatedPeer,
+        config: &PeerConfig,
+    ) -> Result<Self, AppError> {
+        let identity = if let Some(pin) = &config.pin {
+            let expected = format!("sha256:{}", crate::fed::normalize_pin(pin));
+            let presented = format!("sha256:{}", crate::fed::normalize_pin(&peer.pin));
+            if presented != expected {
+                return Err(AppError::Denied("observation transport denied".into()));
+            }
+            presented
+        } else {
+            peer.uri
+                .clone()
+                .ok_or_else(|| AppError::Denied("observation transport denied".into()))?
+        };
+        Ok(Self {
+            ip: peer.remote_ip,
+            identity,
+            authority: peer.leaf_authority.clone(),
+        })
+    }
     pub(crate) fn new(
         ip: std::net::IpAddr,
         cert: Option<&[u8]>,
@@ -1587,6 +1861,7 @@ struct LeafAdmission {
     config: PeerConfig,
     hub: String,
     witness: PollWitness,
+    hub_targets: Option<Vec<String>>,
 }
 fn check_leaf_collector_and_transport(
     fs: &Arc<FedState>,
@@ -1638,6 +1913,7 @@ fn leaf_admit(
     hub: &str,
     witness: PollWitness,
     control: &Control,
+    hub_targets: Option<Vec<String>>,
 ) -> Result<LeafAdmission, Failure> {
     control.validate()?;
     if unsupported_leaf(fs, &control.leaf) {
@@ -1679,6 +1955,7 @@ fn leaf_admit(
         config,
         hub: hub.into(),
         witness,
+        hub_targets,
     })
 }
 fn leaf_current(
@@ -1734,7 +2011,7 @@ pub(crate) async fn spawn_answer(
         .controls_received
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let deadline = Instant::now() + Duration::from_millis(control.remaining_ms.min(5000));
-    let admission = leaf_admit(fs, peers, hub, witness, &control).and_then(|admission| {
+    let admission = leaf_admit(fs, peers, hub, witness, &control, None).and_then(|admission| {
         let reservation = slots.clone().try_acquire_owned();
         #[cfg(any(test, feature = "test-hooks"))]
         crate::observe_fed::test_hooks::controls(fs).read_decision(reservation.is_ok());
@@ -1801,10 +2078,11 @@ async fn leaf_read(
     slot: Arc<OwnedSemaphorePermit>,
 ) -> Result<Vec<u8>, Failure> {
     let labels = control.read.labels(&control.query)? && admission.config.observe_labels;
-    let scope = Scope::new(
+    let scope = Scope::intersect_targets(
         &fs.node_name,
         &admission.config.name,
         admission.config.targets.as_deref(),
+        admission.hub_targets.as_deref(),
         labels,
     )
     .map_err(|_| Failure::Invalid)?;

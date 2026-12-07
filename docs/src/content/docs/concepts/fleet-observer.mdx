@@ -38,8 +38,13 @@ nodes must separately grant the end collector `observe`. Existing `list`, `leaf`
 `forward`, and outbound transport configuration never imply that grant.
 
 The hub authenticates the collector with mTLS and attests its actual identity to
-the leaf. The leaf authenticates the hub and applies its own current collector
-grant, endpoint targets, and label opt-ins. The hub also checks its collector
+the target node. One exact `(hub, node, collector)` route triple authorizes both
+transports: `leaf: true` queues for the leaf's control poll, and `leaf: false`
+pushes directly to the node (`POST /fed/v2/observe/relay/push`). The node
+authenticates the hub and applies its own current collector grant, `deny` list,
+pending revocation marks, endpoint targets (intersected canonically with
+`hub_targets` on push), and label opt-ins, sharing the `observe:<collector>` rate
+budget with direct reads. The hub also checks its collector
 policy and refuses an entire excluded response; it forwards accepted DTO bytes
 unchanged. Caller origin headers and browser bearer tokens are not forwarded.
 The hub is trusted to inspect, withhold, or fabricate its attested metadata;
