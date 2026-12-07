@@ -3153,6 +3153,45 @@ mod tests {
         );
     }
 
+    /// A lock line naming our inode on an fd whose file is another one (an equal inode on another
+    /// filesystem) is not a holder: only the fd that `stat` matches on device and inode counts.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fdinfo_lock_on_another_file_with_our_inode_is_not_a_holder() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let root = tempfile::tempdir().unwrap();
+        let lock = root.path().join("p.lock");
+        let other = root.path().join("other.lock");
+        fs::write(&lock, b"").unwrap();
+        fs::write(&other, b"").unwrap();
+        let meta = fs::metadata(&lock).unwrap();
+        fs::create_dir_all(root.path().join("77/fd")).unwrap();
+        fs::create_dir_all(root.path().join("77/fdinfo")).unwrap();
+        symlink(&lock, root.path().join("77/fd/5")).unwrap();
+        fs::write(root.path().join("77/fdinfo/5"), "pos:\t0\nflags:\t02\n").unwrap();
+        symlink(&other, root.path().join("77/fd/6")).unwrap();
+        fs::write(
+            root.path().join("77/fdinfo/6"),
+            format!(
+                "lock:\t1: FLOCK  ADVISORY  WRITE 77 {:02x}:{:02x}:{} 0 EOF\n",
+                dev_major(meta.dev()) + 1,
+                dev_minor(meta.dev()),
+                meta.ino()
+            ),
+        )
+        .unwrap();
+        let locks = root.path().join("locks");
+        fs::write(&locks, "").unwrap();
+        assert_eq!(
+            attested_lock_holder(root.path(), &locks, 77, meta.dev(), meta.ino()).unwrap(),
+            None
+        );
+        assert_eq!(
+            find_lock_holder_fdinfo(root.path(), &locks, meta.dev(), meta.ino()).unwrap(),
+            None
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn attested_lock_holder_reads_the_live_flock_from_fdinfo() {
