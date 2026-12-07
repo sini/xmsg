@@ -119,7 +119,7 @@ fn request(session: &str, generation: u64, after: u64) -> serde_json::Value {
     })
 }
 
-fn actor(
+pub(super) fn actor(
     state: &super::authority::State,
     record: &Record,
     node: &str,
@@ -167,21 +167,21 @@ pub(super) async fn read_remote(
     generation: u64,
     after: u64,
     mut cancelled: tokio::sync::watch::Receiver<()>,
-) -> Read {
+) -> (Read, Option<super::executor_wire::RemoteActorConfig>) {
     use super::executor_wire::ExchangeError;
     if cancelled.has_changed().is_err() {
-        return Read::Withdrawn;
+        return (Read::Withdrawn, None);
     }
     let Some(client) = issuer.commands.remote_client() else {
-        return Read::Failed("unreachable".into());
+        return (Read::Failed("unreachable".into()), None);
     };
     let request = request(session, generation, after);
     let claimed = {
         let Ok(state) = issuer.authority.locked() else {
-            return Read::Withdrawn;
+            return (Read::Withdrawn, None);
         };
         let Some(claimed) = actor(&state, record, node) else {
-            return Read::Withdrawn;
+            return (Read::Withdrawn, None);
         };
         if audit(
             &state,
@@ -193,7 +193,7 @@ pub(super) async fn read_remote(
         )
         .is_err()
         {
-            return Read::Failed("unavailable".into());
+            return (Read::Failed("unavailable".into()), None);
         }
         claimed
     };
@@ -225,7 +225,7 @@ pub(super) async fn read_remote(
         },
     };
     let Ok(state) = issuer.authority.locked() else {
-        return Read::Withdrawn;
+        return (Read::Withdrawn, None);
     };
     let current = actor(&state, record, node).as_ref() == Some(&claimed);
     let cancelled = cancelled.has_changed().is_err();
@@ -251,9 +251,10 @@ pub(super) async fn read_remote(
     )
     .is_err()
     {
-        return Read::Withdrawn;
+        return (Read::Withdrawn, None);
     }
-    page
+    let sender = matches!(page, Read::Rows { .. }).then_some(claimed);
+    (page, sender)
 }
 
 fn decode_remote(bytes: &[u8], session: &str, generation: u64, after: u64) -> Read {

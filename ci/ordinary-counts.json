@@ -72,6 +72,7 @@
       {"tests": 5, "desc": "Remote executor approval review, authority, and mutual TLS tests"},
       {"tests": 7, "desc": "Remote approval gate and matching Deny option tests"},
       {"tests": 1, "desc": "Remote live page isolation and cancellation test"},
+      {"tests": 4, "desc": "Remote live identity handoff and pacing regression tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
