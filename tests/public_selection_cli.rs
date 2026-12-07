@@ -1,5 +1,7 @@
+mod agy_env;
 #[path = "support/spawn.rs"]
 mod spawn;
+use agy_env::ScrubAgyEnv;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -190,6 +192,7 @@ fn serve_without_a_selection_config_closes_open_intervals() {
     let run = dir.path().join("run");
     let _daemon = Daemon(
         spawn::command(BIN)
+            .scrub_agy_env()
             .env("HOME", dir.path())
             .env("CODEX_HOME", dir.path().join("codex"))
             .env("XDG_RUNTIME_DIR", &run)
