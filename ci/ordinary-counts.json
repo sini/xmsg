@@ -68,7 +68,7 @@
       {"tests": 3, "desc": "Codex root MCP reconnect and long-poll error on daemon restart tests", "platforms": ["linux"]},
       {"tests": 4, "desc": "Codex root restart continuity gate probes (queue drain, pid reuse, failed key, multi-root)"},
       {"tests": 2, "desc": "Codex root MCP reconnect drain-only and unattested no-drain tests"},
-      {"tests": 2, "desc": "online backup progress, integrity, and held-lock tests"},
+      {"tests": 3, "desc": "online backup progress, integrity, held-lock, and collector writer busy_timeout tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
