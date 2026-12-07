@@ -3163,6 +3163,10 @@ pub fn startup_invalidate_codex(
             params![msg_id, now],
         )?;
         update_message_outcome(&tx, &msg_id, "delivery_unknown")?;
+        tx.execute(
+            "UPDATE idempotency_keys SET outcome = 'delivery_unknown' WHERE message_id = ?1",
+            params![msg_id],
+        )?;
         update_reply_push_outcome(&tx, &msg_id, "push_failed")?;
     }
 
@@ -3251,6 +3255,13 @@ fn rebind_codex_root_in(
     tx: &Transaction<'_>,
     snap: &crate::codex::CodexRootSnapshot,
 ) -> Result<()> {
+    let prior: Option<(u32, String, i64, i64)> = tx
+        .query_row(
+            "SELECT owner_pid, owner_starttime, generation, revoked FROM codex_roots WHERE root_id = ?1",
+            params![snap.root_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
     record_codex_registration(tx, snap)?;
     let now = now_epoch_secs();
     tx.execute(
@@ -3282,6 +3293,21 @@ fn rebind_codex_root_in(
             snap.rollout_ino as i64,
         ],
     )?;
+    if let Some((old_pid, old_starttime, old_gen, old_revoked)) = prior {
+        if old_revoked == 0
+            && old_pid == snap.owner_pid
+            && old_starttime == snap.owner_starttime
+            && old_gen >= 0
+            && old_gen as u64 != snap.generation
+        {
+            let old_reg = format!("codex:{old_gen}");
+            let new_reg = format!("codex:{}", snap.generation);
+            tx.execute(
+                "UPDATE session_tag SET reg = ?1 WHERE id = ?2 AND harness = 'codex' AND reg = ?3",
+                params![new_reg, snap.root_id, old_reg],
+            )?;
+        }
+    }
     mark_live(tx, &snap.root_id, "codex", now)?;
     rebind_pending_codex_handoffs(tx, snap, now)?;
     let child_ids: Vec<String> = {

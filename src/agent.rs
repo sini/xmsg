@@ -1339,8 +1339,115 @@ pub async fn run_agent_server_with_listener(
                                         .await;
                                     continue;
                                 }
-                                // Check Claude Code sessions via claim table (stopping if caller is a Codex process)
-                                let claude_res = if matches!(caller_trace, Ok(CallerTrace::CodexOwner { .. })) {
+                                // Re-attest Codex root on MCP worker reconnect using the same writer-lock
+                                // attestation as the hook path, or check Claude Code sessions via claim table.
+                                let codex_res = if let Ok(CallerTrace::CodexOwner {
+                                    owner_pid,
+                                    ref owner_starttime,
+                                }) = caller_trace
+                                {
+                                    let runtime = crate::codex::for_state(&state_clone);
+                                    let mut candidates: Vec<String> = Vec::new();
+                                    let mut already_live: Option<(String, String)> = None;
+                                    {
+                                        let rt = runtime.lock().unwrap();
+                                        let mut cfg = rt.config.clone();
+                                        cfg.proc_root = state_clone.agy_config.proc_root.clone();
+                                        for (rid, entry) in rt.store.roots_iter() {
+                                            if entry.owner_pid == owner_pid
+                                                && entry.owner_starttime == *owner_starttime
+                                                && entry
+                                                    .watch
+                                                    .verify_continuity(
+                                                        &cfg.proc_root,
+                                                        owner_pid,
+                                                        owner_starttime,
+                                                    )
+                                                    .is_ok()
+                                            {
+                                                already_live = Some((
+                                                    rid.clone(),
+                                                    format!("codex:{}", entry.generation),
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if let Some(live) = already_live {
+                                        Some(live)
+                                    } else {
+                                        if let Ok(db) = state_clone.db.lock() {
+                                            if let Ok(mut stmt) = db.prepare(
+                                                "SELECT root_id FROM codex_roots \
+                                                 WHERE owner_pid = ?1 AND owner_starttime = ?2 AND revoked = 0 \
+                                                 ORDER BY restart_pending DESC, generation DESC",
+                                            ) {
+                                                if let Ok(rows) = stmt.query_map(
+                                                    rusqlite::params![owner_pid, owner_starttime],
+                                                    |r| r.get::<_, String>(0),
+                                                ) {
+                                                    for r in rows.flatten() {
+                                                        candidates.push(r);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let mut rebound_snap = None;
+                                        if !candidates.is_empty() {
+                                            let mut rt = runtime.lock().unwrap();
+                                            let mut cfg = rt.config.clone();
+                                            cfg.proc_root =
+                                                state_clone.agy_config.proc_root.clone();
+                                            for root_id in candidates {
+                                                if !rt.store.is_stale(&root_id)
+                                                    || rt.store.is_revoked(&root_id)
+                                                {
+                                                    continue;
+                                                }
+                                                if let Ok(snap) = rt.store.rebind_resumed_root(
+                                                    &cfg,
+                                                    owner_pid,
+                                                    owner_starttime,
+                                                    &root_id,
+                                                    None,
+                                                    None,
+                                                ) {
+                                                    rt.clear_restart_recovery(&root_id);
+                                                    rebound_snap = Some(snap);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if let Some(snap) = rebound_snap {
+                                            let db_ok = state_clone
+                                                .db
+                                                .lock()
+                                                .ok()
+                                                .and_then(|db| {
+                                                    crate::storage::rebind_codex_root(&db, &snap)
+                                                        .ok()
+                                                })
+                                                .is_some();
+                                            if db_ok {
+                                                Some((
+                                                    snap.root_id,
+                                                    format!("codex:{}", snap.generation),
+                                                ))
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+
+                                let claude_res = if matches!(
+                                    caller_trace,
+                                    Ok(CallerTrace::CodexOwner { .. })
+                                ) {
                                     None
                                 } else {
                                     crate::claim::sync_claims(
@@ -1369,7 +1476,21 @@ pub async fn run_agent_server_with_listener(
                                     })
                                 };
 
-                                if let Some((address, registration)) = claude_res {
+                                if let Some((address, registration)) = codex_res {
+                                    record_executor_launch(
+                                        &state_clone,
+                                        executor_launch.as_deref(),
+                                        &address,
+                                        "codex",
+                                        &registration,
+                                    );
+                                    let resp = serde_json::json!({
+                                        "status": "ok",
+                                        "sessionId": address,
+                                        "address": address,
+                                    });
+                                    let _ = writer.write_all(format!("{resp}\n").as_bytes()).await;
+                                } else if let Some((address, registration)) = claude_res {
                                     record_executor_launch(
                                         &state_clone,
                                         executor_launch.as_deref(),

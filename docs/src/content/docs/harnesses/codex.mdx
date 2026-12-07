@@ -76,7 +76,9 @@ xmsg serve \
 <Status id="xmsg.codex-restart-custody" />
 
 xmsg can wake a known Codex root after its own daemon restarts, without waiting for
-that root to make an MCP call. This applies only to roots loaded as recovery candidates at
+that root to make an MCP call. When an attested root's MCP worker reconnects, the daemon
+also re-attests it immediately via its writer-lock lease and re-admits it with no turn
+needed. This applies only to roots loaded as recovery candidates at
 startup with no operator revocation. If the same trusted owner process is still running,
 startup opens a new reply TTL window for the formerly active root. A send can queue
 before the recovery scheduler runs. If that window expires, the daemon rechecks the
@@ -197,7 +199,7 @@ background-task gaps remain unclassified (`unknown(unreported)`).
 
 <Status id="xmsg.session-tags" />
 
-Codex session tags are keyed by `codex:<generation>`. Startup recovery after a daemon restart takes a new generation, so **all Codex tags are dropped on daemon restart**; a Codex orchestrator must re-add its tags after every daemon restart. Parking, closing, or resuming also starts a new generation.
+Codex session tags are keyed by `codex:<generation>`. On a daemon restart, a same-owner rebind (unchanged `pid` and process `start_time`) carries the root's tags forward to the new generation; any other rebind (different process, park, close, or resume by a new process) drops them and starts a new generation.
 
 
 ## Transcript drilldown

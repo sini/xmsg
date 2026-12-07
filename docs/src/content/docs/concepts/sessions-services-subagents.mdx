@@ -70,12 +70,12 @@ records them in the persistent SQLite `instance_claims` table:
 
 <Status id="xmsg.session-tags" />
 
-Session capability tags (`tag(add?, remove?)`) are scoped to the live registration key (`reg`). Only Claude session tags survive a daemon restart; every non-Claude orchestrator (including Codex) must re-add its tags after every daemon restart:
+Session capability tags (`tag(add?, remove?)`) are scoped to the live registration key (`reg`). Claude session tags survive a daemon restart; Codex root tags are also carried forward across a daemon restart when the same owner process (`pid` + `start_time`) rebinds, and are dropped if a different process rebinds:
 
 | Harness | Daemon restart | Park | Resume or re-register | Close |
 | --- | --- | --- | --- | --- |
 | `claude` | kept | dropped | new claim timestamp, starts empty | dropped |
-| `codex` | dropped (new generation) | dropped | new generation, starts empty | dropped |
+| `codex` | kept if same owner (`pid` + `start_time`); dropped on process change | dropped | new generation, starts empty | dropped |
 | `agy` | dropped (new mint) | dropped | new mint (including takeover), starts empty | dropped |
 | `pi` | dropped | — | new mint, starts empty | dropped |
 | `opencode` / `hermes` / plugin | dropped (`TEMP` table) | dropped | new mint, starts empty | dropped |
