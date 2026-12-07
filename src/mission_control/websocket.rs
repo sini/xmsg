@@ -207,6 +207,10 @@ async fn session(
         .authority
         .community_capabilities(&record)
         .contains(&super::authority::CommunityCapability::PublicRoster);
+    let public_messages = issuer
+        .authority
+        .community_capabilities(&record)
+        .contains(&super::authority::CommunityCapability::PublicMessages);
     let commands = issuer.commands.advertises_to(&record);
     let observe_executor = !viewer
         && (issuer
@@ -429,7 +433,7 @@ async fn session(
                         }
                         refused = 0;
                         client_tokens -= 1.0;
-                        match request::decode_for_role(text.as_bytes(),limits.max_json_depth,limits.max_string_bytes,viewer || community) {
+                        match request::decode_for_role_with_public(text.as_bytes(),limits.max_json_depth,limits.max_string_bytes,viewer || community,community && public_messages) {
                             Ok(ClientMessage::Hello { id, .. }) => {
                                 let _ = send_error(&mut socket,Some(id),Code::BadMessage,true).await;
                                 let _ = close(&mut socket,4400,"bad_message").await;
@@ -542,6 +546,11 @@ async fn session(
                                 };
                                 let allowed = if body_fetch {
                                     super::authority::allows_message_body(&record, Some(&node))
+                                } else if community {
+                                    issuer
+                                        .authority
+                                        .community_capabilities(&record)
+                                        .contains(&super::authority::CommunityCapability::PublicMessages)
                                 } else {
                                     record.class != super::authority::Class::Viewer
                                         && record.grants.allows_transcript_node(&node)
@@ -588,6 +597,43 @@ async fn session(
                                             "message_id": resp.message_id,
                                             "body": resp.body,
                                         }))
+                                } else if community {
+                                    let fetched_mode = issuer.config.community.private_counterparty;
+                                    let resp = hub
+                                        .fetch_public_transcript(
+                                            &node,
+                                            &message_id,
+                                            after,
+                                            fetched_mode,
+                                            &masked,
+                                        )
+                                        .await;
+                                    // Recheck entitlement, capability, source consent (public_poll), and mask at writer handoff.
+                                    let has_public_source = hub.public_poll.borrow().nodes.iter().any(|s| {
+                                        s.node == node
+                                            && s.endpoints.iter().any(|e| e.verdict.is_public())
+                                    });
+                                    let still_entitled = issuer.authority.community_record_entitled(&record)
+                                        && issuer
+                                            .authority
+                                            .community_capabilities(&record)
+                                            .contains(&super::authority::CommunityCapability::PublicMessages)
+                                        && issuer.config.community.private_counterparty == fetched_mode
+                                        && has_public_source
+                                        && !masked(&node);
+                                    if !still_entitled {
+                                        Err(Code::NotFoundOrDenied)
+                                    } else {
+                                        resp.map(|resp| json!({
+                                            "v": 1,
+                                            "type": "transcript",
+                                            "re": id,
+                                            "node": resp.node,
+                                            "message_id": resp.message_id,
+                                            "replies": resp.replies,
+                                            "has_more": resp.has_more,
+                                        }))
+                                    }
                                 } else {
                                     hub.fetch_transcript(grants(&record), &node, &message_id, after, &masked)
                                         .await

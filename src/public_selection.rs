@@ -225,6 +225,7 @@ CREATE TABLE IF NOT EXISTS public_generations (
     tuple TEXT NOT NULL, cwd TEXT NOT NULL, name TEXT NOT NULL, ancestors TEXT NOT NULL,
     launch_profiles TEXT NOT NULL DEFAULT '[]', launch_join TEXT NOT NULL,
     latched INTEGER NOT NULL DEFAULT 0, recorded_at INTEGER NOT NULL,
+    live INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(session_id, generation)
 );
 CREATE TABLE IF NOT EXISTS public_overrides (
@@ -251,6 +252,10 @@ CREATE TABLE IF NOT EXISTS public_stamps (
     record TEXT NOT NULL, session_id TEXT NOT NULL, generation TEXT NOT NULL,
     interval_id INTEGER NOT NULL,
     PRIMARY KEY(record, session_id, generation)
+);
+CREATE TABLE IF NOT EXISTS public_party_generations (
+    record TEXT NOT NULL, session_id TEXT NOT NULL, generation TEXT NOT NULL,
+    PRIMARY KEY(record, session_id)
 );";
 
 #[derive(Debug, thiserror::Error)]
@@ -682,7 +687,7 @@ pub fn write_override(
 }
 
 /// The selection config reconcile last applied, if serve is running with one.
-fn stored_config(conn: &Connection) -> rusqlite::Result<Option<Config>> {
+pub fn stored_config(conn: &Connection) -> rusqlite::Result<Option<Config>> {
     let stored: Option<Option<String>> = conn
         .query_row(
             "SELECT config FROM public_policy WHERE singleton=1",
@@ -726,8 +731,13 @@ pub fn reconcile(
     now: i64,
 ) -> rusqlite::Result<Vec<Change>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute("UPDATE public_generations SET live=0", [])?;
     for observation in observations {
         attest(&tx, config, observation, now)?;
+        tx.execute(
+            "UPDATE public_generations SET live=1 WHERE session_id=?1 AND generation=?2",
+            params![observation.key.session_id, observation.key.generation],
+        )?;
     }
     let digest = config.digest();
     let stored: Option<String> = tx
@@ -800,6 +810,124 @@ pub fn stamp(conn: &Connection, record: &str, parties: &[Key]) -> rusqlite::Resu
         }
     }
     Ok(stamped)
+}
+
+/// Returns the newest recorded generation for `session_id` only if it was observed live by the
+/// latest `reconcile` (F1: never attributes capture records to an ended generation).
+fn live_generation_for_session(
+    conn: &Connection,
+    session_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    let row: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT generation, live FROM public_generations WHERE session_id=?1 ORDER BY recorded_at DESC, rowid DESC LIMIT 1",
+            params![session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.and_then(|(gen, live)| (live != 0).then_some(gen)))
+}
+
+/// Returns the `(session_id, generation)` key for each session whose live (newest recorded)
+/// generation currently has an open activation interval (C1: never stamps ended prior generations).
+pub fn active_keys_for_sessions(
+    conn: &Connection,
+    sessions: &[&str],
+) -> rusqlite::Result<Vec<Key>> {
+    let mut keys = Vec::new();
+    let mut stmt = conn.prepare_cached(
+        "SELECT 1 FROM public_intervals WHERE session_id=?1 AND generation=?2 AND closed_at IS NULL LIMIT 1",
+    )?;
+    for &session_id in sessions {
+        if session_id.is_empty() {
+            continue;
+        }
+        let Some(gen) = live_generation_for_session(conn, session_id)? else {
+            continue;
+        };
+        if stmt.exists(params![session_id, &gen])? {
+            let key = Key::new(session_id, gen);
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    Ok(keys)
+}
+
+/// Records each party's live generation at capture (even when private, for C2 backfill isolation)
+/// and stamps `record` for all `sessions` whose live generation has an open public interval.
+pub fn stamp_record_for_sessions(
+    conn: &Connection,
+    record: &str,
+    sessions: &[&str],
+) -> rusqlite::Result<usize> {
+    let mut rec_stmt = conn.prepare_cached(
+        "INSERT OR IGNORE INTO public_party_generations(record,session_id,generation) VALUES (?1,?2,?3)",
+    )?;
+    for &session_id in sessions {
+        if session_id.is_empty() {
+            continue;
+        }
+        if let Some(gen) = live_generation_for_session(conn, session_id)? {
+            rec_stmt.execute(params![record, session_id, gen])?;
+        }
+    }
+    let keys = active_keys_for_sessions(conn, sessions)?;
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    stamp(conn, record, &keys)
+}
+
+/// Returns candidate `(session_id, generation)` keys for `record` and `sessions`: stamped keys
+/// on `record` plus the live party generation recorded on `record` at capture (C2: never other
+/// generations of the same session ID).
+pub fn candidate_keys_for_parties(
+    conn: &Connection,
+    record: &str,
+    sessions: &[&str],
+) -> rusqlite::Result<Vec<Key>> {
+    let mut keys = Vec::new();
+    let mut stamp_stmt =
+        conn.prepare_cached("SELECT session_id, generation FROM public_stamps WHERE record=?1")?;
+    for row in stamp_stmt.query_map(params![record], |r| {
+        Ok(Key::new(r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let key = row?;
+        if sessions.contains(&key.session_id.as_str()) && !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    let mut party_stmt = conn.prepare_cached(
+        "SELECT session_id, generation FROM public_party_generations WHERE record=?1",
+    )?;
+    for row in party_stmt.query_map(params![record], |r| {
+        Ok(Key::new(r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let key = row?;
+        if sessions.contains(&key.session_id.as_str()) && !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    Ok(keys)
+}
+
+/// Returns whether any recorded generation of `session_id` currently has a public verdict.
+pub fn is_public_session(
+    conn: &Connection,
+    config: &Config,
+    session_id: &str,
+) -> rusqlite::Result<bool> {
+    let mut stmt =
+        conn.prepare_cached("SELECT generation FROM public_generations WHERE session_id=?1")?;
+    for row in stmt.query_map(params![session_id], |r| r.get::<_, String>(0))? {
+        let key = Key::new(session_id, row?);
+        if verdict(conn, config, &key)?.is_public() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a record may be released to a public reader now (§2.3): one of its own parties

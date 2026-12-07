@@ -275,6 +275,7 @@ async fn test_oracle_1_ca_peer_accepted_and_delivered() {
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "client-a".to_string(),
                 address: "127.0.0.1:0".to_string(),
                 pin: None,
@@ -301,6 +302,7 @@ async fn test_oracle_1_ca_peer_accepted_and_delivered() {
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "server-b".to_string(),
                 address: node_b.fed_addr.to_string(),
                 pin: None,
@@ -362,6 +364,7 @@ async fn test_oracle_2_different_ca_refused() {
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "client-a".to_string(),
                 address: "127.0.0.1:0".to_string(),
                 pin: None,
@@ -388,6 +391,7 @@ async fn test_oracle_2_different_ca_refused() {
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "server-b".to_string(),
                 address: node_b.fed_addr.to_string(),
                 pin: None,
@@ -460,6 +464,7 @@ async fn test_oracle_3_uri_not_in_identities_refused() {
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "client-a".to_string(),
                 address: "127.0.0.1:0".to_string(),
                 pin: None,
@@ -486,6 +491,7 @@ async fn test_oracle_3_uri_not_in_identities_refused() {
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "server-b".to_string(),
                 address: node_b.fed_addr.to_string(),
                 pin: None,
@@ -573,6 +579,7 @@ async fn test_oracle_4_expired_and_not_yet_valid_refused() {
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "client-a".to_string(),
                 address: "127.0.0.1:0".to_string(),
                 pin: None,
@@ -599,6 +606,7 @@ async fn test_oracle_4_expired_and_not_yet_valid_refused() {
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "server-b".to_string(),
                 address: node_b.fed_addr.to_string(),
                 pin: None,
@@ -732,6 +740,7 @@ async fn test_oracle_5_zero_and_two_uri_sans_refused() {
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "client-a".to_string(),
                 address: "127.0.0.1:0".to_string(),
                 pin: None,
@@ -758,6 +767,7 @@ async fn test_oracle_5_zero_and_two_uri_sans_refused() {
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "server-b".to_string(),
                 address: node_b.fed_addr.to_string(),
                 pin: None,
@@ -962,6 +972,7 @@ async fn test_oracle_7_overlapping_ca_peers_refused() {
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "peer-1".to_string(),
                 address: "127.0.0.1:0".to_string(),
                 pin: None,
@@ -983,6 +994,7 @@ async fn test_oracle_7_overlapping_ca_peers_refused() {
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "peer-2".to_string(),
                 address: "127.0.0.1:0".to_string(),
                 pin: None,
@@ -1009,6 +1021,7 @@ async fn test_oracle_7_overlapping_ca_peers_refused() {
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "server-b".to_string(),
                 address: node_b.fed_addr.to_string(),
                 pin: None,
@@ -1080,6 +1093,7 @@ async fn test_oracle_8_outbound_wrong_uri_fails() {
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "client-a".to_string(),
                 address: "127.0.0.1:0".to_string(),
                 pin: None,
@@ -1107,6 +1121,7 @@ async fn test_oracle_8_outbound_wrong_uri_fails() {
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "server-b".to_string(),
                 address: node_b.fed_addr.to_string(),
                 pin: None,
@@ -1172,6 +1187,7 @@ async fn test_oracle_8b_outbound_different_ca_fails() {
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "client-a".to_string(),
                 address: "127.0.0.1:0".to_string(),
                 pin: None,
@@ -1199,6 +1215,7 @@ async fn test_oracle_8b_outbound_different_ca_fails() {
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "server-b".to_string(),
                 address: node_b.fed_addr.to_string(),
                 pin: None,
@@ -1265,6 +1282,7 @@ async fn test_oracle_9_ca_peer_policy_targets_enforced() {
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "client-a".to_string(),
                 address: "127.0.0.1:0".to_string(),
                 pin: None,
@@ -1296,6 +1314,7 @@ async fn test_oracle_9_ca_peer_policy_targets_enforced() {
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "server-b".to_string(),
                 address: node_b.fed_addr.to_string(),
                 pin: None,
@@ -1571,6 +1590,7 @@ fn test_oracle_11_duplicate_peer_name_refused() {
     let p1 = PeerConfig {
         observe_labels: false,
         observe_transcript: false,
+        observe_public: false,
         name: "peer-prog".to_string(),
         address: "127.0.0.1:9000".to_string(),
         pin: Some("sha256:abcd".to_string()),
@@ -1586,6 +1606,7 @@ fn test_oracle_11_duplicate_peer_name_refused() {
     let p2 = PeerConfig {
         observe_labels: false,
         observe_transcript: false,
+        observe_public: false,
         name: "peer-prog".to_string(),
         address: "127.0.0.1:9001".to_string(),
         pin: Some("sha256:ef01".to_string()),
@@ -1640,6 +1661,7 @@ async fn test_oracle_12_outbound_only_pin_and_ca_double_match_refused() {
         .insert(PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "pin-outbound-only".to_string(),
             address: "127.0.0.1:0".to_string(),
             pin: Some(pin_a),
@@ -1660,6 +1682,7 @@ async fn test_oracle_12_outbound_only_pin_and_ca_double_match_refused() {
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "ca-peer".to_string(),
                 address: "127.0.0.1:0".to_string(),
                 pin: None,
@@ -1686,6 +1709,7 @@ async fn test_oracle_12_outbound_only_pin_and_ca_double_match_refused() {
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "server-b".to_string(),
                 address: node_b.fed_addr.to_string(),
                 pin: None,

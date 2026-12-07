@@ -113,6 +113,16 @@ pub(super) fn decode_for_role(
     strings: usize,
     viewer: bool,
 ) -> Result<Request, RequestError> {
+    decode_for_role_with_public(bytes, depth, strings, viewer, false)
+}
+
+pub(super) fn decode_for_role_with_public(
+    bytes: &[u8],
+    depth: usize,
+    strings: usize,
+    viewer: bool,
+    allow_public_transcript: bool,
+) -> Result<Request, RequestError> {
     let bad = |reply| RequestError {
         code: Code::BadMessage,
         reply,
@@ -134,10 +144,16 @@ pub(super) fn decode_for_role(
         .and_then(Value::as_str)
         .ok_or_else(|| bad(reply))?
     {
-        "prepare" | "commit" | "lookup" | "history" | "pane_view" | "transcript"
-        | "harness_transcript" | "message_body"
+        "prepare" | "commit" | "lookup" | "history" | "pane_view" | "harness_transcript"
+        | "message_body"
             if viewer =>
         {
+            return Err(RequestError {
+                code: Code::Forbidden,
+                reply,
+            })
+        }
+        "transcript" if viewer && !allow_public_transcript => {
             return Err(RequestError {
                 code: Code::Forbidden,
                 reply,

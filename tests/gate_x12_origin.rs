@@ -520,6 +520,7 @@ async fn test_oracle_2_federated_message_origin() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-b".to_string(),
             address: b_addr.to_string(),
             pin: Some(creds_b.2.clone()),
@@ -543,6 +544,7 @@ async fn test_oracle_2_federated_message_origin() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: node_a.fed_addr.to_string(),
             pin: Some(creds_a.2.clone()),
@@ -658,6 +660,7 @@ async fn test_oracle_3_text_containing_fake_origin_still_reads_fed() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-b".to_string(),
             address: b_addr.to_string(),
             pin: Some(creds_b.2.clone()),
@@ -681,6 +684,7 @@ async fn test_oracle_3_text_containing_fake_origin_still_reads_fed() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: node_a.fed_addr.to_string(),
             pin: Some(creds_a.2.clone()),

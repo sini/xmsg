@@ -564,6 +564,46 @@ impl Client {
         serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)
     }
 
+    pub async fn public_reply_text(
+        &self,
+        node: &str,
+        message_id: &str,
+        after: Option<i64>,
+        private_counterparty: crate::mission_control::public_projection::PrivateCounterparty,
+    ) -> Result<crate::observe_export::PublicRepliesResponse, Error> {
+        let index = self
+            .sources
+            .iter()
+            .position(|source| source.node == node)
+            .ok_or(Error::Configuration)?;
+        let mut url = reqwest::Url::parse("https://collector.invalid/fed/v2/observe/reply")
+            .map_err(|_| Error::Configuration)?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs
+                .append_pair("v", "2")
+                .append_pair("message_id", message_id)
+                .append_pair("audience", "public")
+                .append_pair(
+                    "private_counterparty",
+                    match private_counterparty {
+                        crate::mission_control::public_projection::PrivateCounterparty::Label => {
+                            "label"
+                        }
+                        crate::mission_control::public_projection::PrivateCounterparty::Masked => {
+                            "masked"
+                        }
+                    },
+                );
+            if let Some(after) = after {
+                pairs.append_pair("after", &after.to_string());
+            }
+        }
+        let path = format!("{}?{}", url.path(), url.query().unwrap_or_default());
+        let bytes = self.get_with_gate(index, path, false, None).await?;
+        serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)
+    }
+
     /// One message's captured body, fetched on demand and never stored here. Like
     /// `reply_text`, it bypasses the poller's start gate.
     pub async fn message_body(

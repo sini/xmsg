@@ -543,6 +543,16 @@ pub fn init_db(conn: &Connection) -> Result<()> {
                 }
             }
         }
+        let has_live: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('public_generations') WHERE name = 'live'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_live {
+            conn.execute_batch(
+                "ALTER TABLE public_generations ADD COLUMN live INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
         for (col, ddl) in [
             ("last_active", "INTEGER NOT NULL DEFAULT 0"),
             ("stopped_at", "INTEGER"),
@@ -703,7 +713,22 @@ fn write_message(conn: &Connection, msg: &MessageRecord, on_conflict: &str) -> R
         ],
     )?;
     crate::observe_effects::message_after(conn, &msg.id, observed);
+    if on_conflict.is_empty() {
+        let to_id = normalize_public_party_id(&msg.session_id);
+        let from_id = normalize_public_party_id(&msg.from_name);
+        let ret_id = normalize_public_party_id(msg.return_session_id.as_deref().unwrap_or(""));
+        let _ = crate::public_selection::stamp_record_for_sessions(
+            conn,
+            &format!("msg:{}", msg.id),
+            &[to_id, from_id, ret_id],
+        );
+    }
     Ok(())
+}
+
+fn normalize_public_party_id(raw: &str) -> &str {
+    let addr = raw.rsplit_once(" · ").map_or(raw, |(_, addr)| addr);
+    addr.split_once('@').map_or(addr, |(id, _)| id)
 }
 
 pub fn get_message(conn: &Connection, id: &str) -> Result<Option<MessageRecord>> {
@@ -890,6 +915,15 @@ pub fn insert_reply(
     let seq = conn.last_insert_rowid();
 
     crate::observe_effects::reply_inserted(conn, seq);
+    let replier_id = normalize_public_party_id(replier_session_id);
+    let mut parties = vec![replier_id];
+    let endpoints = get_message_endpoints(conn, message_id).ok().flatten();
+    if let Some((ref from, ref to)) = endpoints {
+        parties.push(normalize_public_party_id(from));
+        parties.push(normalize_public_party_id(to));
+    }
+    let _ =
+        crate::public_selection::stamp_record_for_sessions(conn, &format!("reply:{seq}"), &parties);
     Ok(ReplyRecord {
         seq,
         message_id: message_id.to_string(),

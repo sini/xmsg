@@ -453,6 +453,7 @@ async fn test_oracle_1_full_node_svc_federated_reply() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "node_b".to_string(),
             address: format!("127.0.0.1:{port_b}"),
             pin: Some(pin_b),
@@ -720,6 +721,7 @@ fn service_test_peer(name: &str, address: std::net::SocketAddr, pin: String) -> 
     PeerConfig {
         observe_labels: false,
         observe_transcript: false,
+        observe_public: false,
         name: name.to_owned(),
         address: address.to_string(),
         pin: Some(pin),

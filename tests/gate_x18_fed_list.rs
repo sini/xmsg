@@ -342,6 +342,7 @@ async fn test_oracle_1_peer_with_list_allowed() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-b".to_string(),
             address: b_addr.to_string(),
             pin: Some(creds_b.2.clone()),
@@ -366,6 +367,7 @@ async fn test_oracle_1_peer_with_list_allowed() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: a_addr.to_string(),
             pin: Some(creds_a.2.clone()),
@@ -458,6 +460,7 @@ async fn test_oracle_2_peer_without_list_allowed_403() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-b".to_string(),
             address: b_addr.to_string(),
             pin: Some(creds_b.2.clone()),
@@ -483,6 +486,7 @@ async fn test_oracle_2_peer_without_list_allowed_403() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: a_addr.to_string(),
             pin: Some(creds_a.2.clone()),
@@ -552,6 +556,7 @@ async fn test_oracle_3_peer_with_targets() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-b".to_string(),
             address: b_addr.to_string(),
             pin: Some(creds_b.2.clone()),
@@ -576,6 +581,7 @@ async fn test_oracle_3_peer_with_targets() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: a_addr.to_string(),
             pin: Some(creds_a.2.clone()),
@@ -662,6 +668,7 @@ async fn test_oracle_4_no_cwd_or_pid() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-b".to_string(),
             address: b_addr.to_string(),
             pin: Some(creds_b.2.clone()),
@@ -686,6 +693,7 @@ async fn test_oracle_4_no_cwd_or_pid() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: a_addr.to_string(),
             pin: Some(creds_a.2.clone()),
@@ -806,6 +814,7 @@ async fn test_oracle_5_mcp_list_host() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-b".to_string(),
             address: b_addr.to_string(),
             pin: Some(creds_b.2.clone()),
@@ -830,6 +839,7 @@ async fn test_oracle_5_mcp_list_host() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: a_addr.to_string(),
             pin: Some(creds_a.2.clone()),
@@ -939,6 +949,7 @@ async fn test_oracle_6_source_outside_from_cidr_refused() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-b".to_string(),
             address: b_addr.to_string(),
             pin: Some(creds_b.2.clone()),
@@ -963,6 +974,7 @@ async fn test_oracle_6_source_outside_from_cidr_refused() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: a_addr.to_string(),
             pin: Some(creds_a.2.clone()),
@@ -1157,6 +1169,7 @@ async fn list_limit_federation_oracle() {
     let peer = |name: &str, listener: &TcpListener, pin: String| PeerConfig {
         observe_labels: false,
         observe_transcript: false,
+        observe_public: false,
         name: name.into(),
         address: listener.local_addr().unwrap().to_string(),
         pin: Some(pin),
@@ -1183,6 +1196,7 @@ async fn list_limit_federation_oracle() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "a".into(),
             address: a.fed_addr.to_string(),
             pin: Some(creds_a.2),
@@ -1242,6 +1256,7 @@ async fn observe_only_peer_skipped_in_list_fanout() {
     let peer = |name: &str, address: String, pin: String, allow: Vec<&str>| PeerConfig {
         observe_labels: false,
         observe_transcript: false,
+        observe_public: false,
         name: name.into(),
         address,
         pin: Some(pin),

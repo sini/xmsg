@@ -1005,32 +1005,56 @@ fn validate_dto(body: &[u8], control: &Control, config: &PeerConfig) -> Result<(
             if !config.observe_transcript {
                 return Err(Failure::Denied);
             }
-            let resp: crate::observe_export::ExportRepliesResponse =
-                serde_json::from_slice(body).map_err(|_| Failure::Invalid)?;
-            if resp.node != node
-                || resp.v != 2
-                || resp.replies.len() > crate::observe_export::MAX_REPLIES_PER_RESPONSE
-                || resp
+            let uri: axum::http::Uri = format!("/?{}", control.query)
+                .parse()
+                .map_err(|_| Failure::Invalid)?;
+            let axum::extract::Query(query) =
+                axum::extract::Query::<crate::observe_export::ReplyQuery>::try_from_uri(&uri)
+                    .map_err(|_| Failure::Invalid)?;
+            if query.audience == crate::observe_export::Audience::Public {
+                if !config.observe_public || scope.has_targets() {
+                    return Err(Failure::Denied);
+                }
+                let resp: crate::observe_export::PublicRepliesResponse =
+                    serde_json::from_slice(body).map_err(|_| Failure::Invalid)?;
+                if resp.node != node
+                    || resp.v != 2
+                    || resp.replies.len() > crate::observe_export::MAX_REPLIES_PER_RESPONSE
+                    || resp
+                        .replies
+                        .iter()
+                        .any(|r| r.text.len() > crate::observe_export::MAX_REPLY_TEXT_BYTES)
+                {
+                    return Err(Failure::Invalid);
+                }
+            } else {
+                let resp: crate::observe_export::ExportRepliesResponse =
+                    serde_json::from_slice(body).map_err(|_| Failure::Invalid)?;
+                if resp.node != node
+                    || resp.v != 2
+                    || resp.replies.len() > crate::observe_export::MAX_REPLIES_PER_RESPONSE
+                    || resp
+                        .replies
+                        .iter()
+                        .any(|r| r.text.len() > crate::observe_export::MAX_REPLY_TEXT_BYTES)
+                {
+                    return Err(Failure::Invalid);
+                }
+                if scope.has_targets()
+                    && !resp
+                        .endpoints
+                        .as_ref()
+                        .is_some_and(|(from, to)| scope.allows(from) && scope.allows(to))
+                {
+                    return Err(Failure::Denied);
+                }
+                if resp
                     .replies
                     .iter()
-                    .any(|r| r.text.len() > crate::observe_export::MAX_REPLY_TEXT_BYTES)
-            {
-                return Err(Failure::Invalid);
-            }
-            if scope.has_targets()
-                && !resp
-                    .endpoints
-                    .as_ref()
-                    .is_some_and(|(from, to)| scope.allows(from) && scope.allows(to))
-            {
-                return Err(Failure::Denied);
-            }
-            if resp
-                .replies
-                .iter()
-                .any(|r| !scope.allows(&r.replier_session_id))
-            {
-                return Err(Failure::Denied);
+                    .any(|r| !scope.allows(&r.replier_session_id))
+                {
+                    return Err(Failure::Denied);
+                }
             }
         }
         Kind::Message => {
@@ -1221,6 +1245,124 @@ pub mod test_hooks {
         let state = shared(fs);
         let held = state.slot_capacity - state.slots.available_permits();
         (held, held * PER_WAITER_BYTES)
+    }
+    pub fn validate_public_reply_dto_with_targets(
+        body: &[u8],
+        query: &str,
+        observe_public: bool,
+        targets: Option<Vec<String>>,
+    ) -> Result<(), &'static str> {
+        let control = super::Control {
+            id: "ctrl-1".to_owned(),
+            hub: "spiffe://test/host/hub/user/owner".to_owned(),
+            leaf: "spiffe://test/ns/leaves/sa/leaf".to_owned(),
+            collector: "spiffe://test/ns/observers/sa/collector".to_owned(),
+            read: super::Kind::Reply,
+            query: query.to_owned(),
+            remaining_ms: 1000,
+        };
+        let config = PeerConfig {
+            name: "collector".to_owned(),
+            address: String::new(),
+            pin: Some("pin".to_owned()),
+            ca: None,
+            identities: None,
+            allow: vec!["observe".to_owned()],
+            observe_labels: true,
+            observe_transcript: true,
+            observe_public,
+            from: None,
+            leaf: false,
+            principals: Vec::new(),
+            targets,
+            dial: None,
+        };
+        super::validate_dto(body, &control, &config).map_err(|f| f.text())
+    }
+    pub async fn leaf_read_public_reply(
+        fs: Arc<FedState>,
+        hub_name: &str,
+        hub_uri: &str,
+        collector: &str,
+        query: &str,
+        observe_public: bool,
+    ) -> Result<Vec<u8>, &'static str> {
+        let peers = fs.current_peers();
+        let leaf = super::own_identity(&fs).map_err(|f| f.text())?;
+        let control = super::Control {
+            id: "ctrl-1".to_owned(),
+            hub: hub_uri.to_owned(),
+            leaf: leaf.clone(),
+            collector: collector.to_owned(),
+            read: super::Kind::Reply,
+            query: query.to_owned(),
+            remaining_ms: 1000,
+        };
+        let config = PeerConfig {
+            name: collector.to_owned(),
+            address: String::new(),
+            pin: None,
+            ca: None,
+            identities: Some(vec![leaf.clone()]),
+            allow: vec!["observe".to_owned()],
+            observe_labels: true,
+            observe_transcript: true,
+            observe_public,
+            from: None,
+            leaf: false,
+            principals: Vec::new(),
+            targets: None,
+            dial: None,
+        };
+        let witness = PollWitness::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            Some(&fs.cert_der),
+            &config,
+        )
+        .map_err(|_| "denied")?;
+        let admission = Arc::new(LeafAdmission {
+            peers,
+            config,
+            hub: hub_name.to_owned(),
+            witness,
+        });
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let slot = Arc::new(sem.acquire_owned().await.unwrap());
+        super::leaf_read(fs, admission, &control, slot)
+            .await
+            .map_err(|f| f.text())
+    }
+    pub fn validate_public_reply_dto(
+        body: &[u8],
+        query: &str,
+        observe_public: bool,
+    ) -> Result<(), &'static str> {
+        let control = super::Control {
+            id: "ctrl-1".to_owned(),
+            hub: "spiffe://test/host/hub/user/owner".to_owned(),
+            leaf: "spiffe://test/ns/leaves/sa/leaf".to_owned(),
+            collector: "spiffe://test/ns/observers/sa/collector".to_owned(),
+            read: super::Kind::Reply,
+            query: query.to_owned(),
+            remaining_ms: 1000,
+        };
+        let config = PeerConfig {
+            name: "collector".to_owned(),
+            address: String::new(),
+            pin: Some("pin".to_owned()),
+            ca: None,
+            identities: None,
+            allow: vec!["observe".to_owned()],
+            observe_labels: true,
+            observe_transcript: true,
+            observe_public,
+            from: None,
+            leaf: false,
+            principals: Vec::new(),
+            targets: None,
+            dial: None,
+        };
+        super::validate_dto(body, &control, &config).map_err(|f| f.text())
     }
     fn control_admission(
         fs: &Arc<FedState>,
@@ -1587,6 +1729,10 @@ async fn leaf_read(
                     axum::extract::Query::<crate::observe_export::ReplyQuery>::try_from_uri(&uri)
                         .map_err(|_| Failure::Invalid)?;
                 query.validate().map_err(|_| Failure::Invalid)?;
+                let public_read = query.audience == crate::observe_export::Audience::Public;
+                if public_read && !leaf_admission.config.observe_public {
+                    return Err(Failure::Denied);
+                }
                 let db = source.db.lock().map_err(|_| Failure::Unreachable)?;
                 let mut records = crate::storage::get_replies_after(
                     &db,
@@ -1607,6 +1753,45 @@ async fn leaf_read(
                     .map_or(query.message_id.as_str(), |r| r.message_id.as_str());
                 let endpoints = crate::storage::get_message_endpoints(&db, lookup_id)
                     .map_err(|_| Failure::Unreachable)?;
+                if public_read {
+                    let Some(config) = crate::public_selection::stored_config(&db)
+                        .map_err(|_| Failure::Unreachable)?
+                    else {
+                        return Err(Failure::Denied);
+                    };
+                    let (mut payload, held_items) = crate::observe_export::project_public_replies(
+                        &db,
+                        &config,
+                        &scope,
+                        &query.message_id,
+                        endpoints.as_ref(),
+                        records,
+                        query.private_counterparty,
+                    )
+                    .ok_or(Failure::Denied)?;
+                    let mut released = Vec::with_capacity(held_items.len());
+                    for (item, held) in held_items {
+                        if held
+                            .release(&db, &config)
+                            .map_err(|_| Failure::Unreachable)?
+                        {
+                            released.push(item);
+                        }
+                    }
+                    if released.is_empty() {
+                        return Err(Failure::Denied);
+                    }
+                    payload.replies = released;
+                    tracing::info!(
+                        peer = %leaf_admission.config.name,
+                        message_id = %query.message_id,
+                        audience = "public",
+                        count = payload.replies.len(),
+                        has_more = payload.has_more,
+                        "observe public reply read via relay"
+                    );
+                    return serde_json::to_vec(&payload).map_err(|_| Failure::Invalid);
+                }
                 let payload = crate::observe_export::project_replies(
                     &scope,
                     &query.message_id,

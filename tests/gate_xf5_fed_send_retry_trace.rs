@@ -254,6 +254,7 @@ async fn c1_connect_timeout_retries_once_and_mcp_send_succeeds() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "node-a".to_string(),
             address: "127.0.0.1:1".to_string(),
             pin: Some(creds_a.2.clone()),
@@ -305,6 +306,7 @@ async fn c1_connect_timeout_retries_once_and_mcp_send_succeeds() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "peer-b".to_string(),
             address: proxy_addr.to_string(),
             pin: Some(creds_b.2.clone()),
@@ -449,6 +451,7 @@ async fn c2_request_phase_timeout_never_retries_and_records_failed_outbound_and_
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "peer-b".to_string(),
                 address: stall_addr.to_string(),
                 pin: Some(creds_b.2.clone()),
@@ -464,6 +467,7 @@ async fn c2_request_phase_timeout_never_retries_and_records_failed_outbound_and_
             PeerConfig {
                 observe_labels: false,
                 observe_transcript: false,
+                observe_public: false,
                 name: "peer-c".to_string(),
                 address: eof_addr.to_string(),
                 pin: Some(creds_c.2.clone()),

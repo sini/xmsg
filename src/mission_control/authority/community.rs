@@ -368,6 +368,21 @@ impl Authority {
         }
     }
 
+    pub(crate) fn community_record_entitled(&self, record: &Record) -> bool {
+        if record.class != Class::Community || record.grants != Grants::Community {
+            return false;
+        }
+        let at = now();
+        if !fresh(record, at) {
+            return false;
+        }
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.record_entitled(record, at).ok())
+            .unwrap_or(false)
+    }
+
     /// Sets each community provider's current configuration digest. A record minted under a
     /// digest no longer current, or under a removed provider, ends with 4403.
     pub(crate) fn apply_community_providers(

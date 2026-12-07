@@ -139,6 +139,14 @@ pub const MAX_REPLY_TEXT_BYTES: usize = 16 * 1024;
 pub const MAX_REPLIES_PER_RESPONSE: usize = 64;
 pub const MAX_REPLY_RESPONSE_BYTES: usize = 192 * 1024;
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Audience {
+    #[default]
+    Owner,
+    Public,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplyQuery {
@@ -147,6 +155,10 @@ pub struct ReplyQuery {
     pub message_id: String,
     #[serde(default)]
     pub after: Option<i64>,
+    #[serde(default)]
+    pub audience: Audience,
+    #[serde(default)]
+    pub private_counterparty: crate::mission_control::public_projection::PrivateCounterparty,
 }
 
 impl ReplyQuery {
@@ -184,6 +196,80 @@ pub struct ExportRepliesResponse {
     pub has_more: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoints: Option<(String, String)>,
+}
+
+/// Community X7 reply item (§2.4 gate P1): `endpoints` and `replier_session_id` are never released.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PublicReplyItem {
+    pub seq: i64,
+    pub created_at: i64,
+    pub replier: String,
+    pub text: String,
+    pub truncated: bool,
+}
+
+/// Community X7 reply response (§2.4 gate P1).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PublicRepliesResponse {
+    pub v: u8,
+    pub node: String,
+    pub message_id: String,
+    pub replies: Vec<PublicReplyItem>,
+    pub has_more: bool,
+}
+
+/// Extracts the local session ID from `raw` only if it belongs to `local_node` (or is unqualified).
+/// Remote `@other_node` addresses return `None` so remote copies never claim local consent (S-6).
+pub fn local_party_id<'a>(raw: &'a str, local_node: &str) -> Option<&'a str> {
+    let addr = normalize_message_endpoint(raw);
+    match addr.split_once('@') {
+        Some((id, node)) => (node == local_node && !id.is_empty()).then_some(id),
+        None => (!addr.is_empty()).then_some(addr),
+    }
+}
+
+/// Renders a replier identity for community X7 responses under `private_counterparty` (P-2a/P-2b).
+/// Reuses U3's `party_name` rule: filtered label, then canonical slug name, then `"Private"`.
+/// Never falls back to a raw session ID (C4).
+pub fn render_public_replier(
+    conn: &rusqlite::Connection,
+    config: &crate::public_selection::Config,
+    local_node: &str,
+    raw_replier: &str,
+    mode: crate::mission_control::public_projection::PrivateCounterparty,
+) -> String {
+    use crate::mission_control::public_projection::{slug, valid_label, PrivateCounterparty};
+
+    let local_id = local_party_id(raw_replier, local_node);
+    let canonical_name = |id: &str| -> Option<String> {
+        conn.query_row(
+            "SELECT name FROM public_generations WHERE session_id=?1 ORDER BY recorded_at DESC, rowid DESC LIMIT 1",
+            rusqlite::params![id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .filter(|name| slug(name))
+    };
+    let is_public = local_id.is_some_and(|id| {
+        crate::public_selection::is_public_session(conn, config, id).unwrap_or(false)
+    });
+    if is_public {
+        return local_id
+            .and_then(canonical_name)
+            .unwrap_or_else(|| "Private".to_owned());
+    }
+    match mode {
+        PrivateCounterparty::Masked => "Private".to_owned(),
+        PrivateCounterparty::Label => raw_replier
+            .rsplit_once(" · ")
+            .map(|(label, _)| label)
+            .filter(|label| valid_label(label))
+            .map(str::to_owned)
+            .or_else(|| local_id.and_then(canonical_name))
+            .unwrap_or_else(|| "Private".to_owned()),
+    }
 }
 
 pub(crate) fn normalize_message_endpoint(raw: &str) -> &str {
@@ -269,6 +355,103 @@ pub fn project_replies(
         has_more,
         endpoints: normalized_endpoints,
     }
+}
+
+/// Projects eligible, release-checked replies into the community X7 schema (`PublicRepliesResponse`).
+pub fn project_public_replies(
+    conn: &rusqlite::Connection,
+    config: &crate::public_selection::Config,
+    scope: &Scope,
+    message_id: &str,
+    endpoints: Option<&(String, String)>,
+    records: Vec<crate::storage::ReplyRecord>,
+    mode: crate::mission_control::public_projection::PrivateCounterparty,
+) -> Option<(
+    PublicRepliesResponse,
+    Vec<(PublicReplyItem, crate::public_selection::Held)>,
+)> {
+    let normalized_endpoints = endpoints.map(|(from, to)| {
+        (
+            normalize_message_endpoint(from).to_owned(),
+            normalize_message_endpoint(to).to_owned(),
+        )
+    });
+    if scope.has_targets()
+        && !normalized_endpoints
+            .as_ref()
+            .is_some_and(|(from, to)| scope.allows(from) && scope.allows(to))
+    {
+        return None;
+    }
+
+    let local_node = scope.node();
+    let mut held_items = Vec::new();
+    let mut has_more = false;
+    let mut total_bytes = 256usize;
+
+    for rec in records {
+        if !scope.allows(&rec.replier_session_id) {
+            continue;
+        }
+        let mut party_ids = Vec::new();
+        if let Some(id) = local_party_id(&rec.replier_session_id, local_node) {
+            party_ids.push(id);
+        }
+        if let Some((ref from, ref to)) = endpoints {
+            if let Some(id) = local_party_id(from, local_node) {
+                party_ids.push(id);
+            }
+            if let Some(id) = local_party_id(to, local_node) {
+                party_ids.push(id);
+            }
+        }
+        let record_key = format!("reply:{}", rec.seq);
+        let keys =
+            crate::public_selection::candidate_keys_for_parties(conn, &record_key, &party_ids)
+                .ok()?;
+        let Some(held) =
+            crate::public_selection::Held::fetch(conn, config, &record_key, &keys).ok()?
+        else {
+            continue;
+        };
+        if held_items.len() >= MAX_REPLIES_PER_RESPONSE {
+            has_more = true;
+            break;
+        }
+        let (text, truncated) = truncate_reply_text(&rec.text);
+        let replier =
+            render_public_replier(conn, config, local_node, &rec.replier_session_id, mode);
+        let item = PublicReplyItem {
+            seq: rec.seq,
+            created_at: rec.created_at,
+            replier,
+            text,
+            truncated,
+        };
+        let item_bytes = serde_json::to_vec(&item)
+            .map(|b| b.len())
+            .unwrap_or(MAX_REPLY_TEXT_BYTES + 256)
+            + 1;
+        if total_bytes + item_bytes > MAX_REPLY_RESPONSE_BYTES {
+            has_more = true;
+            break;
+        }
+        total_bytes += item_bytes;
+        held_items.push((item, held));
+    }
+
+    if held_items.is_empty() {
+        return None;
+    }
+
+    let response = PublicRepliesResponse {
+        v: 2,
+        node: local_node.to_owned(),
+        message_id: message_id.to_owned(),
+        replies: Vec::new(),
+        has_more,
+    };
+    Some((response, held_items))
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -430,6 +430,10 @@ async fn reply_inner(
     query_shape(&request)?;
     let Query(query) = Query::<ReplyQuery>::try_from_uri(request.uri()).map_err(|_| bad_query())?;
     query.validate().map_err(|_| bad_query())?;
+    let public_read = query.audience == crate::observe_export::Audience::Public;
+    if public_read && !admission.config.observe_public {
+        return Err(AppError::NotFound("not_found_or_denied".into()));
+    }
     *log_message_id = Some(query.message_id.clone());
     let scope = Scope::new(
         &state.fed.node_name,
@@ -444,8 +448,87 @@ async fn reply_inner(
         .try_acquire_owned()
         .map_err(|_| AppError::RateLimited("observation export busy".into()))?;
     let reader = state.fed.clone();
+    let release_reader = state.fed.clone();
     let msg_id = query.message_id.clone();
     let after = query.after;
+    let counterparty_mode = query.private_counterparty;
+    if public_read {
+        let (mut payload, held_items) = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let db = reader.db.lock().map_err(|_| unavailable())?;
+            let Some(config) =
+                crate::public_selection::stored_config(&db).map_err(|_| unavailable())?
+            else {
+                return Err(AppError::NotFound("not_found_or_denied".into()));
+            };
+            let mut records = crate::storage::get_replies_after(&db, &msg_id, after.unwrap_or(0))
+                .map_err(|_| unavailable())?;
+            if records.is_empty() && after.is_none() {
+                if let Some(pushed) = crate::storage::get_reply_by_pushed_id(&db, &msg_id)
+                    .map_err(|_| unavailable())?
+                {
+                    records.push(pushed);
+                }
+            }
+            let lookup_id = if records.len() == 1 && records[0].message_id != msg_id {
+                records[0].message_id.as_str()
+            } else {
+                msg_id.as_str()
+            };
+            let endpoints =
+                crate::storage::get_message_endpoints(&db, lookup_id).map_err(|_| unavailable())?;
+            crate::observe_export::project_public_replies(
+                &db,
+                &config,
+                &scope,
+                &msg_id,
+                endpoints.as_ref(),
+                records,
+                counterparty_mode,
+            )
+            .ok_or_else(|| AppError::NotFound("not_found_or_denied".into()))
+        })
+        .await
+        .map_err(|_| unavailable())??;
+        let held_count = held_items.len();
+        #[cfg(any(test, feature = "test-hooks"))]
+        test_hooks::controls(&state.fed).before_emit.pause().await;
+        let released = tokio::task::spawn_blocking(move || {
+            let db = release_reader.db.lock().map_err(|_| unavailable())?;
+            let Some(config) =
+                crate::public_selection::stored_config(&db).map_err(|_| unavailable())?
+            else {
+                return Ok::<_, AppError>(Vec::new());
+            };
+            let mut out = Vec::with_capacity(held_items.len());
+            for (item, held) in held_items {
+                if held.release(&db, &config).map_err(|_| unavailable())? {
+                    out.push(item);
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|_| unavailable())??;
+        if released.is_empty() {
+            return Err(AppError::NotFound("not_found_or_denied".into()));
+        }
+        if released.len() < held_count {
+            payload.has_more = false;
+        }
+        payload.replies = released;
+        tracing::info!(
+            peer = %admission.peer,
+            message_id = %query.message_id,
+            audience = "public",
+            outcome = "ok",
+            count = payload.replies.len(),
+            has_more = payload.has_more,
+            "observe public reply read"
+        );
+        let response = Json(payload).into_response();
+        return Ok(response);
+    }
     let payload = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let db = reader.db.lock().map_err(|_| unavailable())?;

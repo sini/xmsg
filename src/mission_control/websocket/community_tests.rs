@@ -326,3 +326,355 @@ async fn u3_rechecks_the_poll_after_projection_before_handoff() {
         json!({"nodes":[],"events":[]})
     );
 }
+
+#[tokio::test]
+async fn u4a_community_ws_transcript_and_message_body_refusal() {
+    use super::viewer_tests::{receive, send_json};
+    use crate::mission_control::community_provider::tests as provider;
+
+    struct StubPublicFetcher;
+    impl crate::mission_control::upstream::TranscriptFetcher for StubPublicFetcher {
+        fn fetch_message_body<'a>(
+            &'a self,
+            _node: &'a str,
+            _message_id: &'a str,
+        ) -> crate::mission_control::upstream::MessageBodyFuture<'a> {
+            Box::pin(async { Err(crate::observe_collector_net::Error::Denied) })
+        }
+
+        fn fetch_replies<'a>(
+            &'a self,
+            _node: &'a str,
+            _message_id: &'a str,
+            _after: Option<i64>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            crate::observe_export::ExportRepliesResponse,
+                            crate::observe_collector_net::Error,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Err(crate::observe_collector_net::Error::Denied) })
+        }
+
+        fn fetch_public_replies<'a>(
+            &'a self,
+            node: &'a str,
+            message_id: &'a str,
+            _after: Option<i64>,
+            private_counterparty: crate::mission_control::public_projection::PrivateCounterparty,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            crate::observe_export::PublicRepliesResponse,
+                            crate::observe_collector_net::Error,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            let replier = match private_counterparty {
+                crate::mission_control::public_projection::PrivateCounterparty::Label => {
+                    "secret-label".to_owned()
+                }
+                crate::mission_control::public_projection::PrivateCounterparty::Masked => {
+                    "Private".to_owned()
+                }
+            };
+            Box::pin(async move {
+                Ok(crate::observe_export::PublicRepliesResponse {
+                    v: 2,
+                    node: node.to_owned(),
+                    message_id: message_id.to_owned(),
+                    replies: vec![crate::observe_export::PublicReplyItem {
+                        seq: 1,
+                        created_at: 1700000000,
+                        replier,
+                        text: "public-reply".to_owned(),
+                        truncated: false,
+                    }],
+                    has_more: false,
+                })
+            })
+        }
+    }
+
+    let harness = provider::harness(|settings| {
+        settings.community.private_counterparty =
+            crate::mission_control::public_projection::PrivateCounterparty::Masked;
+    })
+    .await;
+    let issuer = harness.issuer.clone();
+    let (_, member) = provider::sign_in(&issuer, "a", &harness.a, &[]).await;
+    let cookie = format!("{SESSION_COOKIE}={}", member.unwrap());
+    let fixture = Fixture::command_fixture(issuer.clone()).await;
+    let hub = fixture.command_read_hub();
+    hub.set_transcript_fetcher(Arc::new(StubPublicFetcher));
+    hub.public_poll
+        .send_replace(Arc::new(crate::mission_control::public_projection::Poll {
+            nodes: vec![crate::mission_control::public_projection::tests::source(
+                "node-a",
+            )],
+        }));
+
+    let mut socket = connect(&fixture, &cookie).await.unwrap();
+    send_json(
+        &mut socket,
+        json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":["public_roster"]}),
+    )
+    .await;
+    let _ = receive(&mut socket).await;
+
+    // 1. Public X7 transcript succeeds and carries only community fields.
+    send_json(
+        &mut socket,
+        json!({"v":1,"type":"transcript","id":2,"node":"node-a","message_id":"m1"}),
+    )
+    .await;
+    let ok = receive(&mut socket).await;
+    assert_eq!(ok["type"], "transcript");
+    assert_eq!(ok["replies"][0]["replier"], "Private");
+    assert_eq!(ok["replies"][0]["text"], "public-reply");
+    assert!(ok["replies"][0].get("replier_session_id").is_none());
+    assert!(ok.get("endpoints").is_none());
+
+    // 2. MessageBody stays refused for Community even though it shares the X7 branch.
+    send_json(
+        &mut socket,
+        json!({"v":1,"type":"message_body","id":3,"node":"node-a","message_id":"m1"}),
+    )
+    .await;
+    let denied_body = receive(&mut socket).await;
+    assert_eq!(denied_body["code"], "not_found_or_denied");
+
+    // 3. HarnessTranscript stays refused for Community in U4a.
+    send_json(
+        &mut socket,
+        json!({"v":1,"type":"harness_transcript","id":4,"node":"node-a","session":"s1"}),
+    )
+    .await;
+    let denied_harness = receive(&mut socket).await;
+    assert_eq!(denied_harness["code"], "not_found_or_denied");
+}
+
+// ---- community WS handoff and refusal tests ----
+mod u4a_handoff_and_refusal_tests {
+    use super::super::viewer_tests::{receive, send_json};
+    use super::*;
+    use crate::mission_control::community_provider::tests as provider;
+    use crate::observe_export::{PublicRepliesResponse, PublicReplyItem};
+
+    #[derive(Clone)]
+    struct Gated {
+        go: Arc<tokio::sync::Notify>,
+        entered: Arc<tokio::sync::Notify>,
+        err: bool,
+    }
+    type RepFut<'a, T> = std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<T, crate::observe_collector_net::Error>>
+                + Send
+                + 'a,
+        >,
+    >;
+    impl crate::mission_control::upstream::TranscriptFetcher for Gated {
+        fn fetch_message_body<'a>(
+            &'a self,
+            _n: &'a str,
+            _m: &'a str,
+        ) -> crate::mission_control::upstream::MessageBodyFuture<'a> {
+            Box::pin(async { Err(crate::observe_collector_net::Error::Denied) })
+        }
+        fn fetch_replies<'a>(
+            &'a self,
+            _n: &'a str,
+            _m: &'a str,
+            _a: Option<i64>,
+        ) -> RepFut<'a, crate::observe_export::ExportRepliesResponse> {
+            Box::pin(async { Err(crate::observe_collector_net::Error::Denied) })
+        }
+        fn fetch_public_replies<'a>(
+            &'a self,
+            node: &'a str,
+            message_id: &'a str,
+            _a: Option<i64>,
+            _m: crate::mission_control::public_projection::PrivateCounterparty,
+        ) -> RepFut<'a, PublicRepliesResponse> {
+            let me = self.clone();
+            Box::pin(async move {
+                me.entered.notify_one();
+                me.go.notified().await;
+                if me.err {
+                    return Err(crate::observe_collector_net::Error::EndpointNotFound);
+                }
+                Ok(PublicRepliesResponse {
+                    v: 2,
+                    node: node.to_owned(),
+                    message_id: message_id.to_owned(),
+                    replies: vec![PublicReplyItem {
+                        seq: 1,
+                        created_at: 1,
+                        replier: "Private".into(),
+                        text: "HELD-PAGE".into(),
+                        truncated: false,
+                    }],
+                    has_more: false,
+                })
+            })
+        }
+    }
+
+    async fn setup(err: bool) -> (provider::Harness, Fixture, Gated, String) {
+        let harness = provider::harness(|_| {}).await;
+        let issuer = harness.issuer.clone();
+        let (_, member) =
+            provider::sign_in(&issuer, "a", &harness.a, &[("sub", json!("sub-a"))]).await;
+        let cookie = format!("{SESSION_COOKIE}={}", member.unwrap());
+        let fixture = Fixture::command_fixture(issuer.clone()).await;
+        let g = Gated {
+            go: Arc::new(tokio::sync::Notify::new()),
+            entered: Arc::new(tokio::sync::Notify::new()),
+            err,
+        };
+        fixture
+            .command_read_hub()
+            .set_transcript_fetcher(Arc::new(g.clone()));
+        fixture
+            .command_read_hub()
+            .public_poll
+            .send_replace(Arc::new(crate::mission_control::public_projection::Poll {
+                nodes: vec![crate::mission_control::public_projection::tests::source(
+                    "node-a",
+                )],
+            }));
+        (harness, fixture, g, cookie)
+    }
+
+    async fn outcome(
+        socket: &mut (impl futures_util::StreamExt<
+            Item = Result<Message, tokio_tungstenite::tungstenite::Error>,
+        > + Unpin),
+    ) -> String {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), socket.next()).await {
+                Ok(Some(Ok(Message::Text(t)))) => {
+                    let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                    if v["re"] == 2 || v["id"] == 2 || v["type"] == "error" {
+                        return v.to_string();
+                    }
+                }
+                Ok(Some(Ok(Message::Close(c)))) => return format!("close {c:?}"),
+                Ok(Some(Ok(_))) => {}
+                other => return format!("end {other:?}"),
+            }
+        }
+    }
+
+    async fn held(arm: u8) -> String {
+        let (h, fixture, g, cookie) = setup(false).await;
+        let hub = fixture.command_read_hub();
+        let mut socket = connect(&fixture, &cookie).await.unwrap();
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":["public_roster"]}),
+        )
+        .await;
+        let _ = receive(&mut socket).await;
+        if arm == 2 {
+            hub.public_poll.send_replace(Arc::new(
+                crate::mission_control::public_projection::Poll { nodes: vec![] },
+            ));
+        }
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"transcript","id":2,"node":"node-a","message_id":"m1"}),
+        )
+        .await;
+        if arm != 2 {
+            g.entered.notified().await;
+            match arm {
+                0 => {
+                    hub.public_poll.send_replace(Arc::new(
+                        crate::mission_control::public_projection::Poll { nodes: vec![] },
+                    ));
+                }
+                1 => {
+                    h.issuer
+                        .authority
+                        .community_revoke("a", &h.a.issuer(), "sub-a")
+                        .unwrap();
+                }
+                _ => {}
+            }
+            g.go.notify_one();
+        }
+        let out = outcome(&mut socket).await;
+        eprintln!("PROBE-HANDOFF arm={arm}: {out}");
+        out
+    }
+
+    /// CHECK (7) collector arm, finding: a held page across a source withdrawal the collector saw.
+    #[tokio::test]
+    async fn probe_handoff_withdrawal_finding() {
+        assert!(
+            !held(0).await.contains("HELD-PAGE"),
+            "held page released after the collector saw the source withdrawal"
+        );
+    }
+    /// Control: revoke between fetch and handoff is refused (the builder's recheck).
+    #[tokio::test]
+    async fn probe_handoff_revoke_control() {
+        assert!(!held(1).await.contains("HELD-PAGE"));
+    }
+    /// Control: the collector precheck refuses a node absent from the public feed.
+    #[tokio::test]
+    async fn probe_handoff_precheck_control() {
+        let o = held(2).await;
+        assert!(o.contains("not_found_or_denied"), "{o}");
+    }
+    /// Control: the plain release (arm 3: nothing changes) delivers the page, so the arms discriminate.
+    #[tokio::test]
+    async fn probe_handoff_plain_control() {
+        assert!(held(3).await.contains("HELD-PAGE"));
+    }
+
+    /// CHECK (4) collector arm: the refusal code for an item the node refuses (absent, private or
+    /// withdrawn: node 404) versus the collector's own refusal.
+    #[tokio::test]
+    async fn probe_refusal_codes() {
+        let (_h, fixture, g, cookie) = setup(true).await;
+        let mut socket = connect(&fixture, &cookie).await.unwrap();
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":["public_roster"]}),
+        )
+        .await;
+        let _ = receive(&mut socket).await;
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"transcript","id":2,"node":"node-a","message_id":"m-private"}),
+        )
+        .await;
+        g.entered.notified().await;
+        g.go.notify_one();
+        let node_refused = outcome(&mut socket).await;
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"transcript","id":2,"node":"node-x","message_id":"m-private"}),
+        )
+        .await;
+        let collector_refused = outcome(&mut socket).await;
+        eprintln!(
+            "PROBE-P3 node-404 item: {node_refused}\nPROBE-P3 non-public node: {collector_refused}"
+        );
+        assert!(
+            node_refused.contains("not_found_or_denied"),
+            "spec §2.4: private item refusal is not_found_or_denied"
+        );
+    }
+}

@@ -793,6 +793,7 @@ async fn test_oracle_4_federated_send_queues_unregistered_and_checks_starttime()
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-b".to_string(),
             address: b_addr.to_string(),
             pin: Some(creds_b.2.clone()),
@@ -816,6 +817,7 @@ async fn test_oracle_4_federated_send_queues_unregistered_and_checks_starttime()
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: node_a.fed_addr.to_string(),
             pin: Some(creds_a.2.clone()),

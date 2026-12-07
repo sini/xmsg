@@ -54,6 +54,8 @@ pub struct LegacyPredicates {
     pub observe_labels: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub observe_transcript: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observe_public: bool,
 }
 
 impl LegacyPredicates {
@@ -67,6 +69,7 @@ impl LegacyPredicates {
             leaf: peer.leaf,
             observe_labels: peer.observe_labels,
             observe_transcript: peer.observe_transcript,
+            observe_public: peer.observe_public,
         }
     }
 

@@ -361,6 +361,7 @@ async fn test_oracle_1_attested_cross_host_send() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-b".to_string(),
             address: fed_addr_b.to_string(),
             pin: Some(pin_b.clone()),
@@ -384,6 +385,7 @@ async fn test_oracle_1_attested_cross_host_send() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: node_a.fed_addr.to_string(),
             pin: Some(pin_a),
@@ -460,6 +462,7 @@ async fn test_oracle_2_reply_pushed_back_and_recorded() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-b".to_string(),
             address: fed_addr_b.to_string(),
             pin: Some(pin_b.clone()),
@@ -483,6 +486,7 @@ async fn test_oracle_2_reply_pushed_back_and_recorded() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: fed_addr_a.to_string(),
             pin: Some(pin_a),
@@ -620,6 +624,7 @@ async fn test_oracle_1_from_cidr_allowlist_enforced() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_a.clone()),
@@ -665,6 +670,7 @@ async fn test_oracle_1_from_cidr_allowlist_enforced() {
                 PeerConfig {
                     observe_labels: false,
                     observe_transcript: false,
+                    observe_public: false,
                     name: "host-b".to_string(),
                     address: node_b_allow.fed_addr.to_string(),
                     pin: Some(node_b_allow.pin.clone()),
@@ -724,6 +730,7 @@ async fn test_oracle_1_from_cidr_allowlist_enforced() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_a.clone()),
@@ -769,6 +776,7 @@ async fn test_oracle_1_from_cidr_allowlist_enforced() {
                 PeerConfig {
                     observe_labels: false,
                     observe_transcript: false,
+                    observe_public: false,
                     name: "host-b".to_string(),
                     address: node_b_deny.fed_addr.to_string(),
                     pin: Some(node_b_deny.pin.clone()),
@@ -837,6 +845,7 @@ async fn test_oracle_2_from_absent_pin_only_accepted() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_a.clone()),
@@ -882,6 +891,7 @@ async fn test_oracle_2_from_absent_pin_only_accepted() {
                 PeerConfig {
                     observe_labels: false,
                     observe_transcript: false,
+                    observe_public: false,
                     name: "host-b".to_string(),
                     address: node_b.fed_addr.to_string(),
                     pin: Some(node_b.pin.clone()),
@@ -979,6 +989,7 @@ async fn test_oracle_4_reply_route_source_check() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-b".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_b.clone()),
@@ -1036,6 +1047,7 @@ async fn test_oracle_4_reply_route_source_check() {
                 PeerConfig {
                     observe_labels: false,
                     observe_transcript: false,
+                    observe_public: false,
                     name: "host-a".to_string(),
                     address: node_a.fed_addr.to_string(),
                     pin: Some(node_a.pin.clone()),
@@ -1147,6 +1159,7 @@ async fn test_oracle_5_host_field_in_body_rejected() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_a.clone()),
@@ -1219,6 +1232,7 @@ async fn test_oracle_6_anonymous_from_with_colon_gives_400() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_a.clone()),
@@ -1264,6 +1278,7 @@ async fn test_oracle_6_anonymous_from_with_colon_gives_400() {
                 PeerConfig {
                     observe_labels: false,
                     observe_transcript: false,
+                    observe_public: false,
                     name: "host-b".to_string(),
                     address: node_b.fed_addr.to_string(),
                     pin: Some(node_b.pin.clone()),
@@ -1326,6 +1341,7 @@ async fn test_oracle_7_root_harness_rejected_and_badge_spoof_sanitized() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_a.clone()),
@@ -1351,6 +1367,7 @@ async fn test_oracle_7_root_harness_rejected_and_badge_spoof_sanitized() {
                 PeerConfig {
                     observe_labels: false,
                     observe_transcript: false,
+                    observe_public: false,
                     name: "host-b".to_string(),
                     address: node_b.fed_addr.to_string(),
                     pin: Some(node_b.pin.clone()),
@@ -1466,6 +1483,7 @@ async fn test_n4_attested_name_ascii_only_u0387() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_a.clone()),
@@ -1491,6 +1509,7 @@ async fn test_n4_attested_name_ascii_only_u0387() {
                 PeerConfig {
                     observe_labels: false,
                     observe_transcript: false,
+                    observe_public: false,
                     name: "host-b".to_string(),
                     address: node_b.fed_addr.to_string(),
                     pin: Some(node_b.pin.clone()),
@@ -1570,6 +1589,7 @@ async fn test_oracle_8_no_forward_rejected() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_a.clone()),
@@ -1595,6 +1615,7 @@ async fn test_oracle_8_no_forward_rejected() {
                 PeerConfig {
                     observe_labels: false,
                     observe_transcript: false,
+                    observe_public: false,
                     name: "host-b".to_string(),
                     address: node_b.fed_addr.to_string(),
                     pin: Some(node_b.pin.clone()),
@@ -1674,6 +1695,7 @@ async fn test_oracle_9_forged_reply_id_gives_403() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-b".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_b.clone()),
@@ -1699,6 +1721,7 @@ async fn test_oracle_9_forged_reply_id_gives_403() {
                 PeerConfig {
                     observe_labels: false,
                     observe_transcript: false,
+                    observe_public: false,
                     name: "host-a".to_string(),
                     address: node_a.fed_addr.to_string(),
                     pin: Some(node_a.pin.clone()),
@@ -1825,6 +1848,7 @@ async fn test_oracle_10_duplicate_id_delivered_once() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_a.clone()),
@@ -1850,6 +1874,7 @@ async fn test_oracle_10_duplicate_id_delivered_once() {
                 PeerConfig {
                     observe_labels: false,
                     observe_transcript: false,
+                    observe_public: false,
                     name: "host-b".to_string(),
                     address: node_b.fed_addr.to_string(),
                     pin: Some(node_b.pin.clone()),
@@ -1951,6 +1976,7 @@ async fn test_oracle_11_rate_limit_429() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_a.clone()),
@@ -1976,6 +2002,7 @@ async fn test_oracle_11_rate_limit_429() {
                 PeerConfig {
                     observe_labels: false,
                     observe_transcript: false,
+                    observe_public: false,
                     name: "host-b".to_string(),
                     address: node_b.fed_addr.to_string(),
                     pin: Some(node_b.pin.clone()),
@@ -2081,6 +2108,7 @@ async fn test_oracle_12_router_isolation() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_a.clone()),
@@ -2149,6 +2177,7 @@ async fn test_amendment_a_peer_without_send_gets_403_op_denied() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_a.clone()),
@@ -2174,6 +2203,7 @@ async fn test_amendment_a_peer_without_send_gets_403_op_denied() {
                 PeerConfig {
                     observe_labels: false,
                     observe_transcript: false,
+                    observe_public: false,
                     name: "host-b".to_string(),
                     address: node_b.fed_addr.to_string(),
                     pin: Some(node_b.pin.clone()),
@@ -2375,6 +2405,7 @@ exit 0
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:0".to_string(),
             pin: Some(pin_a.clone()),
@@ -2416,6 +2447,7 @@ exit 0
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-b".to_string(),
             address: node_b.fed_addr.to_string(),
             pin: Some(node_b.pin.clone()),
@@ -2543,6 +2575,7 @@ fn make_client_fed_state(
                 PeerConfig {
                     observe_labels: false,
                     observe_transcript: false,
+                    observe_public: false,
                     name: peer_name.to_string(),
                     address: peer_addr,
                     pin: Some(peer_pin),
@@ -2597,6 +2630,7 @@ async fn test_f2_anon_origin_reply_stored() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-b".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_b.clone()),
@@ -2694,6 +2728,7 @@ async fn test_f2_session_sender_always_pushed() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-b".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_b.clone()),
@@ -2796,6 +2831,7 @@ async fn test_f2_unknown_harness_reply_stored() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-b".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_b.clone()),
@@ -2896,6 +2932,7 @@ async fn test_f3_http_origin_federated_send() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_a.clone()),
@@ -2917,6 +2954,7 @@ async fn test_f3_http_origin_federated_send() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-b".to_string(),
             address: node_b.fed_addr.to_string(),
             pin: Some(node_b.pin.clone()),
@@ -2973,6 +3011,7 @@ async fn test_f4_empty_allow_pin_refused_at_handshake() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_a),
@@ -3022,6 +3061,7 @@ async fn test_f4_one_way_link() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_a.clone()),
@@ -3043,6 +3083,7 @@ async fn test_f4_one_way_link() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-b".to_string(),
             address: node_b.fed_addr.to_string(),
             pin: Some(node_b.pin.clone()),
@@ -3197,6 +3238,7 @@ async fn test_f8_verbatim_remote_outcome_relay_and_dedup() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_a.clone()),
@@ -3271,6 +3313,7 @@ async fn test_f9_kind_qualified_principal_filter() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_a),
@@ -3428,6 +3471,7 @@ async fn test_f10_reply_deduplication_and_rate_limit() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-b".to_string(),
             address: "127.0.0.1:9999".to_string(),
             pin: Some(pin_b.clone()),
@@ -3570,6 +3614,7 @@ async fn test_oracle_server_pin_verified() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:9".into(),
             pin: Some(pin_a),
@@ -3650,6 +3695,7 @@ async fn test_oracle_reply_allow_check() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-b".to_string(),
             address: "127.0.0.1:9".into(),
             pin: Some(pin_b.clone()),
@@ -3779,6 +3825,7 @@ async fn test_n1_offsource_replay_known_reply_id_rejected() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-b".to_string(),
             address: "127.0.0.1:9".to_string(),
             pin: Some(pin_b.clone()),
@@ -3852,6 +3899,7 @@ async fn test_n1_offsource_flood_leaves_legit_bucket_intact() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:9".to_string(),
             pin: Some(pin_a.clone()),
@@ -3876,6 +3924,7 @@ async fn test_n1_offsource_flood_leaves_legit_bucket_intact() {
                 PeerConfig {
                     observe_labels: false,
                     observe_transcript: false,
+                    observe_public: false,
                     name: "host-a".to_string(),
                     address: "127.0.0.1:9".to_string(),
                     pin: Some(pin_a.clone()),
@@ -4004,6 +4053,7 @@ async fn test_n2_idle_authenticated_connection_closed_within_timeout() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:9".to_string(),
             pin: Some(pin_a),
@@ -4050,6 +4100,7 @@ async fn test_n3_unauthenticated_socket_bound_leaves_slot_for_peer() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:9".to_string(),
             pin: Some(pin_a),
@@ -4199,6 +4250,7 @@ async fn test_n7_mf6_tcp_peer_address_source() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "host-a".to_string(),
             address: "127.0.0.1:9".to_string(),
             pin: Some(pin_a),
@@ -4550,6 +4602,7 @@ fn route_peer(name: &str, pin: &str, address: String, allow: &[&str]) -> PeerCon
     PeerConfig {
         observe_labels: false,
         observe_transcript: false,
+        observe_public: false,
         name: name.to_string(),
         address,
         pin: Some(pin.to_string()),

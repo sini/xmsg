@@ -59,6 +59,8 @@ pub struct PeerConfig {
     pub observe_labels: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub observe_transcript: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observe_public: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<Vec<String>>,
     #[serde(default)]
@@ -332,6 +334,7 @@ pub struct HubRule {
     pub allow: Vec<String>,
     pub observe_labels: bool,
     pub observe_transcript: bool,
+    pub observe_public: bool,
     pub targets: Option<Vec<String>>,
     pub leaf: bool,
 }
@@ -1168,6 +1171,7 @@ impl PeersMap {
         config.allow = rule.map(|r| r.allow.clone()).unwrap_or_default();
         config.observe_labels = rule.is_some_and(|r| r.observe_labels);
         config.observe_transcript = rule.is_some_and(|r| r.observe_transcript);
+        config.observe_public = rule.is_some_and(|r| r.observe_public);
         config.leaf = rule.is_some_and(|r| r.leaf);
         config.targets = rule.and_then(|r| r.targets.clone());
         Some(config)
@@ -1255,6 +1259,7 @@ impl PeersMap {
             allow: Vec::new(),
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             from: None,
             leaf: false,
             principals: Vec::new(),
@@ -1440,7 +1445,7 @@ fn parse_hub_config(hub_val: &serde_json::Value) -> Result<HubConfig, String> {
             for k in r_obj.keys() {
                 match k.as_str() {
                     "pattern" | "allow" | "leaf" | "targets" | "observe_labels"
-                    | "observe_transcript" => {}
+                    | "observe_transcript" | "observe_public" => {}
                     other => return Err(format!("unknown field '{other}' in hub rule")),
                 }
             }
@@ -1488,6 +1493,8 @@ fn parse_hub_config(hub_val: &serde_json::Value) -> Result<HubConfig, String> {
                 .map_err(|e| format!("hub rule for pattern '{pat}': {e}"))?;
             let observe_transcript = parse_observe_flag(r_obj, &allow, "observe_transcript")
                 .map_err(|e| format!("hub rule for pattern '{pat}': {e}"))?;
+            let observe_public = parse_observe_flag(r_obj, &allow, "observe_public")
+                .map_err(|e| format!("hub rule for pattern '{pat}': {e}"))?;
             let targets = if let Some(value) = r_obj.get("targets") {
                 let values = value.as_array().ok_or_else(|| {
                     format!("hub rule for pattern '{pat}': 'targets' must be an array")
@@ -1516,6 +1523,7 @@ fn parse_hub_config(hub_val: &serde_json::Value) -> Result<HubConfig, String> {
                 allow,
                 observe_labels,
                 observe_transcript,
+                observe_public,
                 targets,
                 leaf: r_obj
                     .get("leaf")
@@ -1681,7 +1689,8 @@ impl PeersMap {
                 match k.as_str() {
                     "name" | "address" | "pin" | "ca" | "identities" | "allow" | "from"
                     | "leaf" | "principals" | "targets" | "dial" | "default_route"
-                    | "observe_labels" | "observe_transcript" | "route" | "routed" => {}
+                    | "observe_labels" | "observe_transcript" | "observe_public" | "route"
+                    | "routed" => {}
                     other => {
                         return Err(format!(
                             "unknown field '{other}' in peer config for '{name}'"
@@ -1809,6 +1818,8 @@ impl PeersMap {
             let observe_labels = parse_observe_flag(obj, &allow, "observe_labels")
                 .map_err(|e| format!("peer '{name}': {e}"))?;
             let observe_transcript = parse_observe_flag(obj, &allow, "observe_transcript")
+                .map_err(|e| format!("peer '{name}': {e}"))?;
+            let observe_public = parse_observe_flag(obj, &allow, "observe_public")
                 .map_err(|e| format!("peer '{name}': {e}"))?;
             if !allow.iter().any(|op| op == "observe") {
                 if let Some(right) = allow
@@ -1990,6 +2001,7 @@ impl PeersMap {
             let peer_config = PeerConfig {
                 observe_labels,
                 observe_transcript,
+                observe_public,
                 name: name.clone(),
                 address,
                 pin,
@@ -2225,6 +2237,7 @@ impl PeersMap {
                         let peer_config = PeerConfig {
                             observe_labels: rule.is_some_and(|r| r.observe_labels),
                             observe_transcript: rule.is_some_and(|r| r.observe_transcript),
+                            observe_public: rule.is_some_and(|r| r.observe_public),
                             name: canonical.clone(),
                             address: String::new(),
                             pin: Some(norm_pin.clone()),

@@ -449,6 +449,7 @@ async fn start_pair() -> Pair {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "node_b".to_string(),
             address: format!("127.0.0.1:{port_b}"),
             pin: Some(pin_b),

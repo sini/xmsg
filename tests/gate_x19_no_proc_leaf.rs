@@ -370,6 +370,7 @@ async fn leaf_svc_without_proc_and_pidfd_dead_controls() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "leaf".to_string(),
             address: "127.0.0.1:54321".to_string(),
             pin: Some(creds_leaf.2.clone()),
@@ -392,6 +393,7 @@ async fn leaf_svc_without_proc_and_pidfd_dead_controls() {
         vec![PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "hub".to_string(),
             address: hub.fed_addr.to_string(),
             pin: Some(creds_hub.2.clone()),

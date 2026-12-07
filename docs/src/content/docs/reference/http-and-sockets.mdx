@@ -715,6 +715,18 @@ hub and the leaf each enforce their own rule. The response is
 `targets` rule excludes the sender or the recipient. The node commits an audit
 row before it answers.
 
+For X7 reply transcript reads (`GET /fed/v2/observe/reply` and
+`/fed/v2/observe/relay/{leaf}/reply`), passing `audience=public` (with optional
+`private_counterparty=label|masked`) requires `observe_public: true` on the
+peer or hub rule in addition to `observe` and `observe_transcript`, checks
+record interval stamps and release rechecks, and returns only the community X7
+fields (`seq`, `created_at`, `replier`, `text`, `truncated`), omitting
+`endpoints` and `replier_session_id`. Direct node reads enforce `targets`; on
+relayed public reads, if the hub sets `targets` for the collector, the hub
+refuses the read even when every party falls inside `targets` (the leaf still
+enforces its own `targets` rule for the hub). Private, nonexistent, and
+withdrawn items return an identical opaque `404` (`not_found_or_denied`).
+
 Mission Control owners send `{"type":"message_body","node","message_id"}` over
 their WebSocket when the `message_body` capability is offered. The answer has
 type `message_body` and carries `body`, or an error with the code `forbidden`,

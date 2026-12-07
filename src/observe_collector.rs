@@ -1345,6 +1345,26 @@ impl crate::mission_control::upstream::TranscriptFetcher for Client {
         Box::pin(self.reply_text(node, message_id, after))
     }
 
+    fn fetch_public_replies<'a>(
+        &'a self,
+        node: &'a str,
+        message_id: &'a str,
+        after: Option<i64>,
+        private_counterparty: crate::mission_control::public_projection::PrivateCounterparty,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        crate::observe_export::PublicRepliesResponse,
+                        crate::observe_collector_net::Error,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(self.public_reply_text(node, message_id, after, private_counterparty))
+    }
+
     fn fetch_message_body<'a>(
         &'a self,
         node: &'a str,

@@ -10,7 +10,7 @@ use crate::public_selection::{Key, Verdict};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum PrivateCounterparty {
+pub enum PrivateCounterparty {
     #[default]
     Label,
     Masked,
@@ -118,11 +118,15 @@ impl Roster {
     }
 }
 
-fn slug(value: &str) -> bool {
+pub(crate) fn slug(value: &str) -> bool {
     !matches!(value, "" | "." | "..")
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+pub(crate) fn valid_label(label: &str) -> bool {
+    !label.is_empty() && label.len() <= 128 && !label.chars().any(char::is_control)
 }
 
 fn context(fields: Option<&crate::session_context::SessionContext>) -> Context {
@@ -155,9 +159,7 @@ fn party_name(party: &Party, public: &BTreeMap<&Key, &str>, mode: PrivateCounter
         PrivateCounterparty::Label => party
             .label
             .as_deref()
-            .filter(|label| {
-                !label.is_empty() && label.len() <= 128 && !label.chars().any(char::is_control)
-            })
+            .filter(|label| valid_label(label))
             .or_else(|| slug(&party.name).then_some(party.name.as_str()))
             .unwrap_or("Private")
             .to_owned(),

@@ -302,6 +302,7 @@ async fn test_oracle_1_outbound_presents_reloaded_cert() {
         PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "node-a".to_string(),
             address: "127.0.0.1:1".to_string(),
             pin: None,
@@ -329,6 +330,7 @@ async fn test_oracle_1_outbound_presents_reloaded_cert() {
         PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "node-b".to_string(),
             address: node_b.fed_addr.to_string(),
             pin: None,
@@ -458,6 +460,7 @@ async fn test_oracle_2_peer_ca_bundle_reload_refuses_old_ca() {
         PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "node-b".to_string(),
             address: "127.0.0.1:1".to_string(),
             pin: None,
@@ -485,6 +488,7 @@ async fn test_oracle_2_peer_ca_bundle_reload_refuses_old_ca() {
         PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "node-a".to_string(),
             address: node_a.fed_addr.to_string(),
             pin: None,
@@ -566,6 +570,7 @@ async fn test_oracle_3_garbage_cert_preserves_old_config() {
         PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "node-a".to_string(),
             address: "127.0.0.1:1".to_string(),
             pin: None,
@@ -592,6 +597,7 @@ async fn test_oracle_3_garbage_cert_preserves_old_config() {
         PeerConfig {
             observe_labels: false,
             observe_transcript: false,
+            observe_public: false,
             name: "node-b".to_string(),
             address: node_b.fed_addr.to_string(),
             pin: None,

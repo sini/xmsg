@@ -66,6 +66,26 @@ pub(crate) trait TranscriptFetcher: Send + Sync {
                 + 'a,
         >,
     >;
+
+    fn fetch_public_replies<'a>(
+        &'a self,
+        _node: &'a str,
+        _message_id: &'a str,
+        _after: Option<i64>,
+        _private_counterparty: super::public_projection::PrivateCounterparty,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        crate::observe_export::PublicRepliesResponse,
+                        crate::observe_collector_net::Error,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async { Err(crate::observe_collector_net::Error::Configuration) })
+    }
 }
 
 fn fetch_code(err: crate::observe_collector_net::Error) -> super::request::Code {
@@ -407,6 +427,41 @@ impl ReadHub {
             .fetch_replies(node, message_id, after)
             .await
             .map_err(fetch_code)
+    }
+
+    pub(super) async fn fetch_public_transcript(
+        &self,
+        node: &str,
+        message_id: &str,
+        after: Option<i64>,
+        private_counterparty: super::public_projection::PrivateCounterparty,
+        masked: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Result<crate::observe_export::PublicRepliesResponse, super::request::Code> {
+        use super::request::Code;
+        let has_public = self
+            .public_poll
+            .borrow()
+            .nodes
+            .iter()
+            .any(|s| s.node == node && s.endpoints.iter().any(|e| e.verdict.is_public()));
+        if masked(node) || !has_public {
+            return Err(Code::NotFoundOrDenied);
+        }
+        let fetcher = self
+            .transcript_fetcher
+            .lock()
+            .map_err(|_| Code::Internal)?
+            .clone()
+            .ok_or(Code::Unavailable)?;
+        fetcher
+            .fetch_public_replies(node, message_id, after, private_counterparty)
+            .await
+            .map_err(|err| match err {
+                crate::observe_collector_net::Error::Configuration
+                | crate::observe_collector_net::Error::EndpointNotFound
+                | crate::observe_collector_net::Error::Denied => Code::NotFoundOrDenied,
+                other => fetch_code(other),
+            })
     }
 
     pub(super) async fn fetch_message_body(
