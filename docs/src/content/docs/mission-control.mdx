@@ -442,6 +442,14 @@ naming the entry and the rule, when an entry:
   `admit.email_domains` need `oidc`); `oauth2` entries are not yet accepted;
 - sets `pkce: false`, an unknown field, or `offline_access` in `scopes`.
 
+Community sign-in also needs `pending_handshakes_global` of at least 4, since a
+quarter of it is the most community sign-ins can hold at once.
+
+An entry whose issuer cannot be reached at start does not stop the collector:
+the owner signs in as usual, the failure is logged and audited as
+`community_provider_unavailable`, and the entry's button answers "issuer
+unavailable" until a later sign-in reaches the issuer.
+
 Sign-in uses the full OpenID Connect verification the owner's issuer uses
 (signature over `signing_algorithms`, issuer, audience, authorized party,
 expiry, issue time and nonce), with PKCE S256 on every flow. The identity is the
@@ -460,8 +468,8 @@ The optional `admit` filters narrow who may sign in; they never grant more:
 A refusal is audited as `community_admit_refused`. Provider tokens are used only
 during sign-in: they are never stored, logged, audited or set in a cookie.
 
-Each entry's material settings (kind, issuer, `client_id`, `redirect_uri`,
-`scopes` and `admit`) are bound to every sign-in in progress and every session
+Each entry's material settings (kind, `preset`, issuer, `accepted_iss`,
+`client_id`, `redirect_uri`, `scopes` and `admit`) are bound to every sign-in in progress and every session
 it creates. When you change them, or remove the entry, the collector refuses
 those sessions from its next start, and a new sign-in admits under the new
 settings. Rotating `client_secret_file` alone signs nobody out.

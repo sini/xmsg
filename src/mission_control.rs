@@ -761,6 +761,25 @@ fn set_cookie(response: &mut WebResponse, name: &str, value: &str, same_site: &s
     }
 }
 
+/// A sign-in callback's answer to the issuer's cross-site navigation: the session handle goes
+/// over in the Lax handoff cookie, and `/login/finish` sets the Strict session cookie.
+fn handoff(handle: &str) -> WebResponse {
+    let mut response = response(
+        StatusCode::OK,
+        "text/html; charset=utf-8",
+        web_shell::callback_bridge(),
+    );
+    // The bridge's URL carries the authorization code: keep it out of the /login/finish Referer.
+    response.headers_mut().insert(
+        "referrer-policy",
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    set_cookie(&mut response, HANDOFF_COOKIE, handle, "Lax", HANDOFF_SECS);
+    // Drop any stale session now; Lax so a browser applies it on this cross-site response.
+    set_cookie(&mut response, SESSION_COOKIE, "", "Lax", 0);
+    response
+}
+
 fn form_decode<T: serde::de::DeserializeOwned>(encoded: &[u8]) -> Option<T> {
     if encoded.len() > MAX_FORM {
         return None;
@@ -825,11 +844,7 @@ impl Issuer {
         let requests = Arc::new(tokio::sync::Semaphore::new(
             prepared.config.pending_handshakes_global,
         ));
-        let community = community_provider::Community::new(
-            &prepared.config,
-            prepared.community,
-            Arc::clone(&requests),
-        );
+        let community = community_provider::Community::new(&prepared.config, prepared.community);
         Arc::new(Self {
             requests,
             community,
@@ -1044,26 +1059,7 @@ impl Issuer {
             }
             Err(_) => return denied(),
         };
-        let mut response = response(
-            StatusCode::OK,
-            "text/html; charset=utf-8",
-            web_shell::callback_bridge(),
-        );
-        // The bridge's URL carries the authorization code: keep it out of the /login/finish Referer.
-        response.headers_mut().insert(
-            "referrer-policy",
-            header::HeaderValue::from_static("no-referrer"),
-        );
-        set_cookie(
-            &mut response,
-            HANDOFF_COOKIE,
-            &issued.handle,
-            "Lax",
-            HANDOFF_SECS,
-        );
-        // Drop any stale session now; Lax so a browser applies it on this cross-site response.
-        set_cookie(&mut response, SESSION_COOKIE, "", "Lax", 0);
-        response
+        handoff(&issued.handle)
     }
 
     async fn login_finish(&self, headers: &header::HeaderMap) -> WebResponse {
