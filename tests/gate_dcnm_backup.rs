@@ -257,3 +257,64 @@ fn dcnm_backup_enforces_private_modes_and_refuses_group_world_readable() {
     fs::set_permissions(&backup_dir, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(verify_backup_dir(&backup_dir).is_err());
 }
+
+#[test]
+fn dcnm_online_backup_makes_progress_under_sustained_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("xmsg.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        xmsg::storage::init_db(&conn).unwrap();
+        // Seed ~1500 pages so step(100) needs many steps and 10ms pauses.
+        let pad = "x".repeat(2000);
+        let tx = conn.unchecked_transaction().unwrap();
+        for i in 0..3000 {
+            tx.execute(
+                "INSERT INTO messages(id, created_at, session_id, from_name, bytes, outcome) VALUES(?1, ?2, 's1', ?3, 2000, 'queued')",
+                rusqlite::params![format!("seed-{i}"), 1700000000 + i, pad],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer_stop = stop.clone();
+    let writer_db = db_path.clone();
+    let writer = std::thread::spawn(move || {
+        let conn = Connection::open(&writer_db).unwrap();
+        conn.execute_batch("PRAGMA synchronous = OFF;").unwrap();
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let mut seq = 0i64;
+        while !writer_stop.load(Ordering::Relaxed) {
+            conn.execute(
+                "INSERT INTO messages(id, created_at, session_id, from_name, bytes, outcome) VALUES(?1, ?2, 's1', 'a', 10, 'queued')",
+                rusqlite::params![format!("sustained-{seq}"), 1700002000 + seq],
+            )
+            .unwrap();
+            seq += 1;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        seq
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let backup_dir = dir.path().join("backup-sustained");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let db_clone = db_path.clone();
+    let bdir_clone = backup_dir.clone();
+    std::thread::spawn(move || {
+        let res = backup_to_dir(&db_clone, None, &bdir_clone);
+        let _ = tx.send(res);
+    });
+
+    let res = rx.recv_timeout(std::time::Duration::from_secs(5));
+    stop.store(true, Ordering::Relaxed);
+    let _ = writer.join();
+    let manifest = res
+        .expect("online backup livelocked under sustained 1ms writes (timed out at 5s)")
+        .unwrap();
+    assert_eq!(verify_backup_dir(&backup_dir).unwrap(), manifest);
+}
