@@ -1,6 +1,7 @@
 use super::*;
 use crate::auth::{fake::FakeAttestor, Grant, GrantTarget};
 use crate::protocol::{Action, Authorization, Harness, SendArgs, Verb};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 
 const OWNER: &[u8] = b"synthetic-owner-only-proof-0000000000";
@@ -8,7 +9,6 @@ const APPROVAL_PROOF: &[u8] = b"synthetic-approval-channel-only-proof-0000000000
 
 #[test]
 fn owner_disable_transport_is_independent_of_runtime_qualification_and_approval_role() {
-    use std::os::fd::AsRawFd;
     let f = fixture(config(vec![]));
     for (proof, expected) in [(APPROVAL_PROOF, false), (OWNER, true)] {
         let socket = f._dir.path().join(if expected {
@@ -35,6 +35,7 @@ fn owner_disable_transport_is_independent_of_runtime_qualification_and_approval_
                     "owner fixture did not connect"
                 );
                 let (stream, _) = listener.accept().unwrap();
+                stream.set_nonblocking(false).unwrap();
                 f.service.handle_owner_connection(stream)
             });
             let result = crate::approval_operator::request::<_, u64>(&socket, proof, &command);
@@ -228,15 +229,31 @@ fn run_scripted_bridge_frame(
             let stream = loop {
                 match query.accept() {
                     Ok((stream, _)) => break stream,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        if Instant::now() >= deadline {
-                            return Err("executor did not reach the scripted query socket");
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) => {}
                     Err(_) => return Err("scripted query accept failed"),
                 }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err("executor did not reach the scripted query socket");
+                }
+                let mut ready = libc::pollfd {
+                    fd: query.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let timeout_ms = remaining.as_millis().clamp(1, 100) as i32;
+                if unsafe { libc::poll(&mut ready, 1, timeout_ms) } < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::Interrupted {
+                        return Err("scripted query poll failed");
+                    }
+                }
             };
+            stream.set_nonblocking(false).unwrap();
             let (request, original) = wire::receive_query(&stream, deadline).unwrap();
             let (peer_uid, peer_pid) = wire::socket_peer(original.as_fd()).unwrap();
             let mut reply = Reply::Ok {
@@ -286,12 +303,28 @@ fn run_scripted_bridge_frame(
             match client.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(size) => result.extend_from_slice(&chunk[..size]),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(
-                        Instant::now() < reply_deadline,
-                        "executor reply did not finish"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    let remaining = reply_deadline.saturating_duration_since(Instant::now());
+                    assert!(!remaining.is_zero(), "executor reply did not finish");
+                    let mut ready = libc::pollfd {
+                        fd: client.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let timeout_ms = remaining.as_millis().clamp(1, 100) as i32;
+                    if unsafe { libc::poll(&mut ready, 1, timeout_ms) } < 0 {
+                        let err = std::io::Error::last_os_error();
+                        assert_eq!(
+                            err.kind(),
+                            std::io::ErrorKind::Interrupted,
+                            "executor reply poll: {err}"
+                        );
+                    }
                 }
                 Err(error) => panic!("reading executor fixture reply: {error}"),
             }
