@@ -74,6 +74,7 @@
       {"tests": 1, "desc": "Remote live page isolation and cancellation test"},
       {"tests": 4, "desc": "Remote live identity handoff and pacing regression tests"},
       {"tests": 21, "desc": "Mission Control community principal, sign-in budget, and revocation tests"},
+      {"tests": 22, "desc": "Mission Control community provider validation, flow, verifier, and callback-bridge tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
