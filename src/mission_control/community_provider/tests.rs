@@ -543,7 +543,7 @@ fn o6_o10_o12_startup_refuses_each_invalid_entry() {
             "o12-orgs-on-oidc",
             "a",
             "admit.orgs needs the github preset",
-            Box::new(|e| e[0]["admit"] = json!({"orgs": ["acme"]})),
+            Box::new(|e| e[0]["admit"] = json!({"orgs": [9001]})),
         ),
         (
             "o12-claim-on-oauth2",
@@ -1435,7 +1435,7 @@ fn u1o_fixed_github_preset_is_admitted_at_startup() {
             "mints":["community"],"client_id":"synthetic-app",
             "client_secret_file":"synthetic-file",
             "redirect_uri":"https://collector.example/community/github/callback",
-            "admit":{"orgs":["fixture-org"]}
+            "admit":{"orgs":[9001]}
         })],
     );
     settings.validate().unwrap();
@@ -1443,9 +1443,19 @@ fn u1o_fixed_github_preset_is_admitted_at_startup() {
     let mut changed = entry.clone();
     changed.client_secret_file = Some("rotated-fixture".into());
     assert_eq!(changed.digest(), entry.digest());
-    changed.admit.orgs = vec!["another-org".into()];
+    changed.admit.orgs = vec![9002];
     assert_ne!(changed.digest(), entry.digest());
 
+    let mut settings = settings;
+    settings.community_providers[0].admit.orgs = vec![0];
+    assert!(settings
+        .validate()
+        .unwrap_err()
+        .to_string()
+        .contains("positive GitHub organization IDs"));
+    assert!(serde_json::from_value::<super::Admit>(json!({"orgs":["fixture-org"]})).is_err());
+
+    settings.community_providers[0].admit.orgs = vec![9001];
     let mut custom_scope = settings;
     custom_scope.community_providers[0].scopes = Some(vec!["repo".into()]);
     assert!(

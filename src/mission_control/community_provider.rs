@@ -54,7 +54,7 @@ pub(crate) struct Admit {
     #[serde(default)]
     pub claim: Option<ClaimFilter>,
     #[serde(default)]
-    pub orgs: Vec<String>,
+    pub orgs: Vec<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -195,15 +195,8 @@ pub(super) fn validate(config: &Config) -> Result<(), Error> {
             if entry.client_secret_file.is_none() {
                 return fail("github preset needs client_secret_file");
             }
-            if entry.admit.orgs.iter().any(|org| {
-                !token_like(org, 39)
-                    || !org
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                    || !org.as_bytes()[0].is_ascii_alphanumeric()
-                    || org.ends_with('-')
-            }) {
-                return fail("admit.orgs must contain GitHub organization names");
+            if entry.admit.orgs.contains(&0) {
+                return fail("admit.orgs must contain positive GitHub organization IDs");
             }
         }
         let Some(issuer) = entry.issuer() else {

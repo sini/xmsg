@@ -162,19 +162,15 @@ impl Github {
             .bearer_auth(token)
     }
 
-    async fn in_org(&self, token: &str, allowed: &[String]) -> Result<bool, ()> {
+    async fn in_org(&self, token: &str, allowed: &[u64]) -> Result<bool, ()> {
         for page in 1..=MAX_ORG_PAGES {
             let reply = read(
                 self.api(&self.orgs, token)
                     .query(&[("page", page), ("per_page", ORGS_PER_PAGE)]),
             )
             .await?;
-            let orgs: Vec<Organization<'_>> = serde_json::from_slice(&reply).map_err(|_| ())?;
-            if orgs.iter().any(|org| {
-                allowed
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(org.login))
-            }) {
+            let orgs: Vec<Organization> = serde_json::from_slice(&reply).map_err(|_| ())?;
+            if orgs.iter().any(|org| allowed.contains(&org.id)) {
                 return Ok(true);
             }
             if orgs.len() < ORGS_PER_PAGE {
@@ -207,8 +203,8 @@ struct User<'a> {
 }
 
 #[derive(Deserialize)]
-struct Organization<'a> {
-    login: &'a str,
+struct Organization {
+    id: u64,
 }
 
 async fn read(request: reqwest::RequestBuilder) -> Result<Zeroizing<Vec<u8>>, ()> {
