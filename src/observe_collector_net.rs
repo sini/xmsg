@@ -268,6 +268,7 @@ pub struct Source {
     peer: Option<PeerConfig>,
     connector: Option<tokio_rustls::TlsConnector>,
     slot: Arc<Semaphore>,
+    effect_slot: Arc<Semaphore>,
     last_start: Mutex<Option<Instant>>,
 }
 
@@ -455,6 +456,7 @@ impl Client {
                 peer,
                 connector,
                 slot: Arc::new(Semaphore::new(1)),
+                effect_slot: Arc::new(Semaphore::new(1)),
                 last_start: Mutex::new(None),
             });
         }
@@ -644,7 +646,7 @@ impl Client {
         .await
     }
 
-    /// One remote `list` poll. `None` publishes nothing this cycle: the source's one slot was
+    /// One remote `list` poll. `None` publishes nothing this cycle: the source's read slot was
     /// busy with an observation request, which says nothing about the node's executor.
     pub(crate) async fn poll_remote_executor(
         &self,
@@ -716,9 +718,13 @@ impl Client {
         } else {
             path
         };
+        let source_slot = if effect.is_some() {
+            &source.effect_slot
+        } else {
+            &source.slot
+        };
         let leases = Leases {
-            _node: source
-                .slot
+            _node: source_slot
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| Error::Pending)?,

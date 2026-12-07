@@ -321,6 +321,7 @@ async fn node_and_global_reservations_survive_forced_races() {
             peer: source.peer.clone(),
             connector: source.connector.clone(),
             slot: Arc::new(Semaphore::new(1)),
+            effect_slot: Arc::new(Semaphore::new(1)),
             last_start: Mutex::new(None),
         });
     }
@@ -1070,6 +1071,7 @@ async fn mixed_direct_and_relay_share_global_admission() {
             peer: source.peer.clone(),
             connector: source.connector.clone(),
             slot: Arc::new(Semaphore::new(1)),
+            effect_slot: Arc::new(Semaphore::new(1)),
             last_start: Mutex::new(None),
         });
     }
@@ -1452,6 +1454,7 @@ async fn gate431_reply_text_exempt_from_poll_gate() {
             peer: None,
             connector: None,
             slot: Arc::new(Semaphore::new(1)),
+            effect_slot: Arc::new(Semaphore::new(1)),
             last_start: Mutex::new(None),
         }],
         slots: Arc::new(Semaphore::new(8)),
@@ -1578,6 +1581,60 @@ async fn a_busy_source_slot_skips_the_remote_executor_poll() {
         view.available
     );
     assert_eq!(view.sessions.len(), 1);
+}
+
+#[tokio::test]
+async fn executor_stop_reaches_node_while_observation_poll_is_in_flight() {
+    use crate::mission_control::executor_wire::ExchangeError;
+
+    let fixture = Fixture::new().await;
+    let client = Client::new(&fixture.load().unwrap()).unwrap();
+    let node = &client.sources[0].node;
+    let body = json!({
+        "actor": {"iss":"https://issuer.fixture","sub":"subject-1","class":"owner","grant":"execute"},
+        "requested_at": 1,
+        "call": {"request": {
+            "version": 1,
+            "request_id": "vec-stop-ok",
+            "target": {"kind":"execution","session_id":"session-1","generation":1},
+            "verb": "stop",
+            "args": {},
+            "deadline": null
+        }}
+    });
+    let reply = include_str!("../tests/vectors/executor-lifecycle/v1/stop_admitted_reply.json");
+    let answer = format!(r#"{{"forwarded":true,"reply":{reply}}}"#);
+    fixture.set_response("200 OK", "", answer.as_bytes());
+    fixture.hold.store(true, Ordering::SeqCst);
+    let poll = client.snapshot(0);
+    tokio::pin!(poll);
+    tokio::select! {
+        result = &mut poll => panic!("observation poll returned early: {result:?}"),
+        started = tokio::time::timeout(Duration::from_secs(2), fixture.wait_for_requests(1)) => {
+            started.expect("observation poll never reached the node");
+        }
+    }
+
+    let stop = client.executor_effect(node, &body, || true);
+    tokio::pin!(stop);
+    tokio::select! {
+        result = &mut stop => panic!("Stop returned before forwarding: {result:?}"),
+        forwarded = tokio::time::timeout(Duration::from_secs(2), fixture.wait_for_requests(2)) => {
+            forwarded.expect("Stop never reached the node while the poll was held");
+        }
+    }
+    assert!(matches!(
+        client
+            .executor_effect(node, &body, || panic!("second effect attempted a write"))
+            .await,
+        Err(ExchangeError::Unreachable)
+    ));
+    fixture.hold.store(false, Ordering::SeqCst);
+    assert_eq!(stop.await.unwrap(), answer.as_bytes());
+    let ledger = fixture.ledger.lock().unwrap();
+    assert_eq!(ledger.len(), 2);
+    assert!(ledger[0].starts_with("GET /fed/v2/observe/snapshot?v=2&labels=false "));
+    assert!(ledger[1].starts_with("POST /fed/v2/executor/call "));
 }
 
 #[tokio::test]

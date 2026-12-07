@@ -2297,6 +2297,25 @@ pub(super) mod tests {
         request
     }
 
+    fn executor_stop(id: u128, at: i64) -> PreparedRequest {
+        let stop_id = format!("{id:032x}");
+        let stop = json!({
+            "v":1,"type":"prepare","verb":"stop","request_id":stop_id,"requested_at":at,
+            "target":{"node":"fixture.node","selector":{"kind":"execution","session_id":"session-1","generation":2}},
+            "params":{}
+        });
+        let CommandRequest::Prepare { request: stop, .. } = super::super::command_wire::decode(
+            &serde_json::to_vec(&stop).unwrap(),
+            16,
+            4096,
+            super::super::command_wire::Carrier::Http,
+        )
+        .unwrap() else {
+            panic!("expected stop")
+        };
+        stop
+    }
+
     pub(crate) fn attested_view() -> ExecutorView {
         serde_json::from_value(json!({
             "node":"fixture.node","delivery":"delayed","observed_at":now_ms(),
@@ -2307,6 +2326,157 @@ pub(super) mod tests {
                 "template_identity":"b".repeat(64),"policy_revision":"1","profile_id":"safe"
             }]
         })).unwrap()
+    }
+
+    fn attested_executor_session() -> super::super::executor_wire::ExecutorSessionRow {
+        serde_json::from_value(json!({
+            "backend":"tmux","session_id":"session-1","generation":2,"team_id":"team-a",
+            "harness":"codex","repo_identity":"approved-repo","base_revision":"a".repeat(40),
+            "state":"unknown","attention":{"state":"unknown","stop_reason":null,"not_supported":[],"refused_permissions":0},
+            "ready":false,"address":null,"observed_at":now_ms()
+        })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn remote_executor_requires_an_owner_browser_and_an_unmasked_node() {
+        use super::super::authority::{GrantPreset, Permission};
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut issuer, _) = super::super::tests::transport_fixture(&oidc, &dir).await;
+        let (owner, native, delegated) =
+            super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let node_scope = vec![Scope::Node {
+            node: "fixture.node".into(),
+        }];
+        let machine = issuer
+            .authority
+            .mint_machine_with_permissions(
+                &owner.record.principal,
+                "probe",
+                node_scope.clone(),
+                None,
+                3,
+                Some(vec![Permission::Operate, Permission::LaunchUnsafe]),
+            )
+            .unwrap();
+        let remote: RemoteExecutorConfig = serde_json::from_value(json!({
+            "node":"fixture.node","observe":true,"commands":["dispatch","stop"],
+            "actor":{"iss":"https://poll.fixture","sub":"poller"}
+        }))
+        .unwrap();
+        Arc::get_mut(&mut issuer).unwrap().commands =
+            Commands::configured(None).with_remotes(std::slice::from_ref(&remote));
+        let mut view = attested_view();
+        view.sessions.push(attested_executor_session());
+        issuer.observe_executor(&mut view);
+        let project = |record: &Record| {
+            let mut projected = view.clone();
+            super::super::transport::project_executor_view(&issuer, record, &mut projected);
+            (projected.commands, projected.allow_unsafe_launch)
+        };
+        let prepare_both = |record: &Record, carrier: &str, id: u128| {
+            let at = now_ms();
+            [
+                prepare(&issuer, record, carrier, executor_dispatch(id, at)),
+                prepare(&issuer, record, carrier, executor_stop(id + 100, at)),
+            ]
+        };
+        assert_eq!(
+            project(&owner.record),
+            (vec!["dispatch".into(), "stop".into()], true),
+            "owner command projection"
+        );
+        let [dispatch, stop] = prepare_both(&owner.record, "ws", 300);
+        let dispatch = dispatch.unwrap();
+        assert_eq!(dispatch.body["type"], "prepared", "owner dispatch");
+        assert_eq!(stop.unwrap().body["type"], "prepared", "owner stop");
+
+        let request = dispatch.request.unwrap();
+        {
+            let state = issuer.authority.locked().unwrap();
+            assert!(
+                issuer
+                    .remote_actor(&state, &owner.record.record_id, &request)
+                    .is_some(),
+                "unmasked owner actor control"
+            );
+        }
+        issuer
+            .authority
+            .set_node_masked("fixture.node", true)
+            .unwrap();
+        {
+            let state = issuer.authority.locked().unwrap();
+            assert!(
+                issuer
+                    .remote_actor(&state, &owner.record.record_id, &request)
+                    .is_none(),
+                "masked node retained a remote actor"
+            );
+        }
+        issuer
+            .authority
+            .set_node_masked("fixture.node", false)
+            .unwrap();
+
+        let assert_denied = |name: &str, record: &Record, carrier: &str, id: u128| {
+            let refusal = if record.class == super::super::authority::Class::Viewer {
+                Refusal::UNAUTHENTICATED
+            } else {
+                Refusal::NOT_FOUND
+            };
+            let [dispatch, stop] = prepare_both(record, carrier, id);
+            assert_eq!(
+                dispatch.err(),
+                Some(refusal),
+                "{name} was not denied remote dispatch"
+            );
+            assert_eq!(
+                stop.err(),
+                Some(refusal),
+                "{name} was not denied remote stop"
+            );
+            assert_eq!(
+                project(record),
+                (Vec::new(), false),
+                "{name} can see remote commands or launch permissions"
+            );
+        };
+        assert_denied("native", &native.record, "http", 301);
+        assert_denied("machine", &machine.record, "http", 302);
+        assert_denied("delegated", &delegated.record, "http", 303);
+        let mut viewer = owner.record.clone();
+        viewer.class = super::super::authority::Class::Viewer;
+        issuer
+            .authority
+            .edit_fixture_record(&viewer.record_id, |r| *r = viewer.clone());
+        assert_denied("viewer", &viewer, "ws", 304);
+        for (name, preset, permissions, id) in [
+            (
+                "granted-operator",
+                Some(GrantPreset::Operator),
+                GrantPreset::Operator.permissions(),
+                305u128,
+            ),
+            (
+                "granted-explicit",
+                None,
+                vec![Permission::Operate, Permission::LaunchUnsafe],
+                306,
+            ),
+        ] {
+            let mut record = owner.record.clone();
+            record.grants = Grants::Granted {
+                preset,
+                permissions,
+                scope: node_scope.clone(),
+                grant_name: "probe".into(),
+            };
+            issuer
+                .authority
+                .edit_fixture_record(&record.record_id, |r| *r = record.clone());
+            assert_denied(name, &record, "ws", id);
+        }
     }
 
     #[tokio::test]
@@ -2727,28 +2897,9 @@ pub(super) mod tests {
         }));
         let mut view = attested_view();
         view.templates[0].backend = Some(super::super::executor_wire::ExecutorBackend::Tmux);
-        view.sessions.push(serde_json::from_value(json!({
-            "backend":"tmux","session_id":"session-1","generation":2,"team_id":"team-a",
-            "harness":"codex","repo_identity":"approved-repo","base_revision":"a".repeat(40),
-            "state":"unknown","attention":{"state":"unknown","stop_reason":null,"not_supported":[],"refused_permissions":0},
-            "ready":false,"address":null,"observed_at":now_ms()
-        })).unwrap());
+        view.sessions.push(attested_executor_session());
         issuer.observe_executor(&mut view);
-        let stop_id = format!("{:032x}", 2);
-        let stop = json!({
-            "v":1,"type":"prepare","verb":"stop","request_id":stop_id,"requested_at":now_ms(),
-            "target":{"node":"fixture.node","selector":{"kind":"execution","session_id":"session-1","generation":2}},
-            "params":{}
-        });
-        let CommandRequest::Prepare { request: stop, .. } = super::super::command_wire::decode(
-            &serde_json::to_vec(&stop).unwrap(),
-            16,
-            4096,
-            super::super::command_wire::Carrier::Http,
-        )
-        .unwrap() else {
-            panic!("expected stop")
-        };
+        let stop = executor_stop(2, now_ms());
         for (request, vector, outcome) in [
             (
                 executor_dispatch(1, now_ms()),

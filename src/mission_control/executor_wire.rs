@@ -1653,6 +1653,7 @@ mod tests {
         );
         for body in [
             r#"{"forwarded":true,"outcome":"effect_unknown"}"#,
+            r#"{"forwarded":false,"reply":{"status":"error","code":"grant_denied"}}"#,
             r#"{"forwarded":false,"code":"executor_unreachable","reply":null}"#,
             r#"{"forwarded":true,"forwarded":false,"code":"executor_unreachable"}"#,
             r#"{"forwarded":false,"code":"unrecognized"}"#,
