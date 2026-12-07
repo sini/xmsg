@@ -307,6 +307,8 @@ impl Drop for Driver {
 
 struct GuardedWrite {
     effect_slot: bool,
+    phase:
+        Option<tokio::sync::watch::Sender<crate::mission_control::executor_wire::TransportPhase>>,
     pre_write: Box<dyn Fn() -> bool + Send + Sync>,
     written: AtomicBool,
     withdrawn: AtomicBool,
@@ -344,8 +346,10 @@ impl PeerStream {
             return Poll::Ready(Err(io::ErrorKind::PermissionDenied.into()));
         }
         let result = poll(Pin::new(&mut self.tcp));
-        if let Poll::Ready(Ok(1..)) = result {
-            effect.written.store(true, Ordering::Relaxed);
+        if matches!(result, Poll::Ready(Ok(1..))) && !effect.written.swap(true, Ordering::Relaxed) {
+            if let Some(phase) = &effect.phase {
+                phase.send_replace(crate::mission_control::executor_wire::TransportPhase::Sent);
+            }
         }
         result
     }
@@ -620,7 +624,19 @@ impl Client {
         body: &serde_json::Value,
         pre_write: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Vec<u8>, crate::mission_control::executor_wire::ExchangeError> {
-        self.executor_guarded(node, body, true, pre_write).await
+        self.executor_guarded(node, body, true, None, pre_write)
+            .await
+    }
+
+    pub(crate) async fn executor_effect_tracked(
+        &self,
+        node: &str,
+        body: &serde_json::Value,
+        phase: tokio::sync::watch::Sender<crate::mission_control::executor_wire::TransportPhase>,
+        pre_write: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Vec<u8>, crate::mission_control::executor_wire::ExchangeError> {
+        self.executor_guarded(node, body, true, Some(phase), pre_write)
+            .await
     }
 
     pub(crate) async fn executor_guarded_read(
@@ -629,7 +645,8 @@ impl Client {
         body: &serde_json::Value,
         pre_write: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Vec<u8>, crate::mission_control::executor_wire::ExchangeError> {
-        self.executor_guarded(node, body, false, pre_write).await
+        self.executor_guarded(node, body, false, None, pre_write)
+            .await
     }
 
     async fn executor_guarded(
@@ -637,11 +654,15 @@ impl Client {
         node: &str,
         body: &serde_json::Value,
         effect_slot: bool,
+        phase: Option<
+            tokio::sync::watch::Sender<crate::mission_control::executor_wire::TransportPhase>,
+        >,
         pre_write: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Vec<u8>, crate::mission_control::executor_wire::ExchangeError> {
         use crate::mission_control::executor_wire::ExchangeError;
         let effect = Arc::new(GuardedWrite {
             effect_slot,
+            phase,
             pre_write: Box::new(pre_write),
             written: AtomicBool::new(false),
             withdrawn: AtomicBool::new(false),

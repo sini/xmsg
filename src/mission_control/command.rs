@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 
 use super::admission::Refusal;
 use super::authority::{Class, Grants, Record, Scope, State};
@@ -14,7 +15,7 @@ use super::command_wire::{
 use super::executor_wire::{
     self, ApprovalChannelConfig, ApprovalChannelError, ExecutorAction, ExecutorAvailability,
     ExecutorConfig, ExecutorOutcome, ExecutorView, LocalExecutorSubmitter, RemoteActorConfig,
-    RemoteExecutorConfig,
+    RemoteExecutorConfig, TransportPhase,
 };
 use super::Issuer;
 
@@ -27,6 +28,7 @@ pub(super) struct Commands {
     executor_view: Mutex<HashMap<String, ExecutorView>>,
     remotes: Vec<RemoteExecutorConfig>,
     remote_client: std::sync::OnceLock<Arc<crate::observe_collector_net::Client>>,
+    transport_phases: Arc<Mutex<HashMap<String, watch::Sender<TransportPhase>>>>,
     approval_channel: Option<ApprovalChannelConfig>,
     #[cfg(test)]
     before_decide_handoff: Mutex<
@@ -64,6 +66,20 @@ enum Charge {
 struct WorkSlot {
     work: Arc<Mutex<HashMap<String, usize>>>,
     record: String,
+}
+
+struct TrackedRemoteSubmission {
+    receipts: Arc<Mutex<HashMap<String, watch::Sender<TransportPhase>>>>,
+    receipt_id: String,
+    phase: watch::Sender<TransportPhase>,
+}
+
+impl Drop for TrackedRemoteSubmission {
+    fn drop(&mut self) {
+        if let Ok(mut receipts) = self.receipts.lock() {
+            receipts.remove(&self.receipt_id);
+        }
+    }
 }
 
 impl Drop for WorkSlot {
@@ -189,6 +205,7 @@ impl Commands {
             executor_view: Mutex::default(),
             remotes: Vec::new(),
             remote_client: std::sync::OnceLock::new(),
+            transport_phases: Arc::default(),
             approval_channel: None,
             #[cfg(test)]
             before_decide_handoff: Mutex::default(),
@@ -340,6 +357,22 @@ impl Commands {
 
     pub(super) fn remote_client(&self) -> Option<Arc<crate::observe_collector_net::Client>> {
         self.remote_client.get().cloned()
+    }
+
+    fn track_remote_submission(
+        &self,
+        receipt_id: &str,
+    ) -> Result<TrackedRemoteSubmission, Refusal> {
+        let phase = watch::channel(TransportPhase::Connecting).0;
+        self.transport_phases
+            .lock()
+            .map_err(|_| Refusal::UNAVAILABLE)?
+            .insert(receipt_id.to_owned(), phase.clone());
+        Ok(TrackedRemoteSubmission {
+            receipts: self.transport_phases.clone(),
+            receipt_id: receipt_id.to_owned(),
+            phase,
+        })
     }
 
     pub(super) fn is_remote(&self, node: &str) -> bool {
@@ -759,6 +792,7 @@ fn refused(
 }
 
 fn stored(
+    commands: &Commands,
     id: Option<u32>,
     item: &Reservation,
     lookup: bool,
@@ -774,6 +808,16 @@ fn stored(
         "type":"receipt", "request_id":item.request_id, "receipt_id":item.receipt_id,
         "outcome":outcome,"at":item.at
     });
+    if item.state == Phase::Submitting {
+        let phase = commands
+            .transport_phases
+            .lock()
+            .ok()
+            .and_then(|receipts| receipts.get(&item.receipt_id).map(|phase| *phase.borrow()));
+        if let Some(phase) = phase {
+            body["transport_phase"] = json!(phase);
+        }
+    }
     if let Some(code) = &item.code {
         body["code"] = json!(code);
     }
@@ -1016,7 +1060,7 @@ impl Issuer {
                         _ => incumbent.client_digest() == client_digest,
                     };
                     if same_request {
-                        return Ok(stored(id, &row, true, incumbent));
+                        return Ok(stored(&self.commands, id, &row, true, incumbent));
                     }
                     return refused(
                         &self.commands,
@@ -1320,7 +1364,7 @@ impl Issuer {
                     .ok_or(Refusal::NOT_FOUND)?;
                 let request = decode(&row.request_json)?;
                 self.command_entitled_stored(&state, &record.record_id, &request)?;
-                Ok(stored(id, &row, true, request))
+                Ok(stored(&self.commands, id, &row, true, request))
             }
             CommandRequest::Commit {
                 id,
@@ -1379,7 +1423,7 @@ impl Issuer {
                 tx.commit().map_err(store_error)?;
             }
             return if row.digest == digest {
-                Ok(stored(id, &row, true, frozen))
+                Ok(stored(&self.commands, id, &row, true, frozen))
             } else {
                 refused(&self.commands, id, request_id, "conflict", at, Some(frozen))
             };
@@ -1452,7 +1496,7 @@ impl Issuer {
                 use std::sync::atomic::Ordering;
                 fixture.permits.fetch_add(1, Ordering::SeqCst);
                 if fixture.abandon.load(Ordering::SeqCst) {
-                    return Ok(stored(id, &row, false, request));
+                    return Ok(stored(&self.commands, id, &row, false, request));
                 }
             }
         }
@@ -1485,6 +1529,12 @@ impl Issuer {
             Ok(()) if self.commands.double.is_some() => (Phase::Submitting, None),
             Ok(()) => (Phase::Refused, Some(self.commands.local.refusal())),
         };
+        let transport =
+            if to == Phase::Submitting && is_executor && self.commands.is_remote(request.node()) {
+                Some(self.commands.track_remote_submission(&row.receipt_id)?)
+            } else {
+                None
+            };
         Self::move_reserved(&state, &row, to, code, at)?;
         #[cfg(test)]
         self.commands.record_phase(to);
@@ -1493,22 +1543,23 @@ impl Issuer {
             .ok_or(Refusal::UNAVAILABLE)?;
         if to == Phase::Submitting && is_executor {
             drop(state);
-            self.spawn_executor_submission(row.clone(), request.clone(), slot);
-            return Ok(stored(id, &row, false, request));
+            let reply = stored(&self.commands, id, &row, false, request.clone());
+            self.spawn_executor_submission(row, request, slot, transport);
+            return Ok(reply);
         }
         if let StoredCommandRequest::Decide(frozen) = &request {
             if to == Phase::Submitting {
                 self.spawn_decide(row.clone(), frozen.clone(), slot);
-                return Ok(stored(id, &row, false, request));
+                return Ok(stored(&self.commands, id, &row, false, request));
             }
         }
         #[cfg(test)]
         if to == Phase::Submitting {
             self.spawn_command_double(row.clone(), request.clone(), slot);
-            return Ok(stored(id, &row, false, request));
+            return Ok(stored(&self.commands, id, &row, false, request));
         }
         drop(slot);
-        Ok(stored(id, &row, false, request))
+        Ok(stored(&self.commands, id, &row, false, request))
     }
 
     fn spawn_executor_submission(
@@ -1516,6 +1567,7 @@ impl Issuer {
         row: Reservation,
         request: StoredCommandRequest,
         slot: WorkSlot,
+        transport: Option<TrackedRemoteSubmission>,
     ) {
         let issuer = self.clone();
         tokio::spawn(async move {
@@ -1535,10 +1587,49 @@ impl Issuer {
                     code,
                     executor_code: None,
                 },
-                Ok(()) => issuer.submit_executor(&row, &request_id, &request).await,
+                Ok(()) => {
+                    let progress = transport.as_ref().map(|tracking| tracking.phase.clone());
+                    let submit = issuer.submit_executor(&row, &request_id, &request, progress);
+                    tokio::pin!(submit);
+                    if let Some(tracking) = &transport {
+                        let mut phase = tracking.phase.subscribe();
+                        tokio::select! {
+                            result = &mut submit => result,
+                            changed = phase.changed() => {
+                                if changed.is_ok() && *phase.borrow_and_update() == TransportPhase::Sent {
+                                    issuer.publish_transport_phase(&row, &request);
+                                }
+                                submit.await
+                            }
+                        }
+                    } else {
+                        submit.await
+                    }
+                }
             };
             issuer.settle_executor(row, request, request_id, outcome);
         });
+    }
+
+    fn publish_transport_phase(&self, row: &Reservation, request: &StoredCommandRequest) {
+        let Ok(state) = self.authority.locked() else {
+            return;
+        };
+        if self
+            .command_entitled_stored(&state, &row.record_id, request)
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(Some(current)) = store::reservation(&state.conn, &row.principal, &row.request_id)
+        {
+            if current.state == Phase::Submitting {
+                state.publish_command(
+                    &row.record_id,
+                    stored(&self.commands, None, &current, false, request.clone()),
+                );
+            }
+        }
     }
 
     async fn submit_executor(
@@ -1546,6 +1637,7 @@ impl Issuer {
         row: &Reservation,
         request_id: &str,
         request: &StoredCommandRequest,
+        progress: Option<watch::Sender<TransportPhase>>,
     ) -> ExecutorOutcome {
         let denied = ExecutorOutcome::Refused {
             code: "unattested",
@@ -1590,7 +1682,7 @@ impl Issuer {
         let node = &executor.target.node;
         if self.commands.is_remote(node) {
             return self
-                .submit_remote_executor(row, request_id, request, action, node)
+                .submit_remote_executor(row, request_id, request, action, node, progress)
                 .await;
         }
         let Some(config) = self
@@ -1637,6 +1729,7 @@ impl Issuer {
         request: &StoredCommandRequest,
         action: ExecutorAction<'_>,
         node: &str,
+        progress: Option<watch::Sender<TransportPhase>>,
     ) -> ExecutorOutcome {
         let denied = ExecutorOutcome::Refused {
             code: "denied",
@@ -1679,9 +1772,14 @@ impl Issuer {
                 "requested_at":row.requested_at,
                 "call":call,
             });
-            super::executor_wire::remote_effect_reply(
-                client.executor_effect(node, &body, recheck).await,
-            )
+            let reply = if let Some(phase) = progress {
+                client
+                    .executor_effect_tracked(node, &body, phase, recheck)
+                    .await
+            } else {
+                client.executor_effect(node, &body, recheck).await
+            };
+            super::executor_wire::remote_effect_reply(reply)
         })
         .await
     }
@@ -1761,7 +1859,10 @@ impl Issuer {
         }
         if let Ok(Some(settled)) = store::reservation(&state.conn, &row.principal, &row.request_id)
         {
-            state.publish_command(&row.record_id, stored(None, &settled, false, request));
+            state.publish_command(
+                &row.record_id,
+                stored(&self.commands, None, &settled, false, request),
+            );
         }
     }
 
@@ -1790,6 +1891,7 @@ impl Issuer {
                     .ok_or(Refusal::NOT_FOUND)?;
                 if row.state != Phase::Submitting {
                     return Ok(stored(
+                        &self.commands,
                         None,
                         &row,
                         reply.body["lookup"] == true,
@@ -1880,7 +1982,10 @@ impl Issuer {
                 store::reservation(&state.conn, &candidate.principal, &candidate.request_id)
                     .map_err(store_error)?
             {
-                state.publish_command(&row.record_id, stored(None, &row, false, request));
+                state.publish_command(
+                    &row.record_id,
+                    stored(&self.commands, None, &row, false, request),
+                );
             }
         }
         #[cfg(not(test))]
@@ -1982,7 +2087,7 @@ impl Issuer {
                     } else {
                         state.publish_command(
                             &row.record_id,
-                            stored(None, &settled, false, request),
+                            stored(&self.commands, None, &settled, false, request),
                         );
                     }
                 }
@@ -2136,7 +2241,7 @@ impl Issuer {
                 {
                     state.publish_command(
                         &row.record_id,
-                        stored(None, &settled, false, StoredCommandRequest::Decide(frozen)),
+                        stored(&issuer.commands, None, &settled, false, StoredCommandRequest::Decide(frozen)),
                     );
                 }
             }
@@ -2206,7 +2311,10 @@ impl Issuer {
                 if let Ok(Some(settled)) =
                     store::reservation(&state.conn, &row.principal, &row.request_id)
                 {
-                    state.publish_command(&row.record_id, stored(None, &settled, false, request));
+                    state.publish_command(
+                        &row.record_id,
+                        stored(&issuer.commands, None, &settled, false, request),
+                    );
                 }
             }
         });
