@@ -784,6 +784,7 @@ fn safety_2_manual_admission_is_exact_and_refuses_collisions() {
             observe_labels: false,
             observe_transcript: false,
             observe_public: false,
+            observe_public_overrides: false,
             from: None,
             leaf: false,
             principals: Vec::new(),

@@ -1357,6 +1357,23 @@ It is checked when the verdict is computed, so a `cli` row written straight into
 held to it too, and a refused CLI backfill never widens another source's forward share. CLI
 force-private is always honoured.
 
+#### Mission Control override controls
+
+<Status id="public-observer.selection" />
+
+Mission Control's Share, Unshare and Backfill actions (`POST /public-override`, owner-class
+browser sessions only, checked with the synchronizer CSRF token and origin check) send a typed
+`mc`-source override over the direct mTLS peer channel. They are **off by default**:
+
+- On the node, set `observe_public_overrides: true` on the collector peer entry (Home Manager:
+  `observePublicOverrides = true`, requiring `observe` in `allow`). Without it, the node refuses
+  the request and audits the refusal.
+- The collector peer's `targets` list still applies: a collector can only override sessions named
+  in its `targets`.
+- `cli_override_boundary` does not restrict `mc`-source overrides.
+- Outbound-only relayed leaves do not accept MC overrides because the reverse-observe relay is
+  read-only; use `xmsg observe public` on the leaf itself.
+
 The boundary is a **guardrail, not a security boundary**. Any process running as the node's UID
 can act as the owner here: it can publish any generation, including one under a private root,
 choose backfill, and write override rows with any claimed source straight into the node database.

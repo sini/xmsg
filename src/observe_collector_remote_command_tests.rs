@@ -1969,3 +1969,1073 @@ async fn remote_pane_release_rechecks_authority_and_requires_audit() {
     ];
     assert_eq!(cases, expected);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn u2m_mc_public_override_oracle_and_boundaries() {
+    use crate::public_selection as ps;
+    let directory = tempfile::tempdir().unwrap();
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let server = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let client = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let server_pin = crate::fed::spki_sha256_from_der(server.cert.der()).unwrap();
+    let client_pin = crate::fed::spki_sha256_from_der(client.cert.der()).unwrap();
+    let node = crate::node::node_name_from_pin(&server_pin).unwrap();
+    let peer = crate::node::node_name_from_pin(&client_pin).unwrap();
+
+    // Start with observe_public_overrides: false (N-7 default off).
+    let peers_off = Arc::new(
+        crate::fed::PeersMap::load_from_json(
+            &json!({
+                peer.clone(): {"address":"127.0.0.1:1","pin":client_pin,"allow":["observe"]}
+            })
+            .to_string(),
+        )
+        .unwrap(),
+    );
+    let mut fed = crate::executor_forward::tests::state(peers_off.clone());
+    Arc::get_mut(&mut fed).unwrap().node_name = node.clone();
+    let acceptor = crate::fed::make_tls_acceptor(
+        &[server.cert.der().clone()],
+        &server.signing_key.serialize_der(),
+        peers_off,
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task_fed = fed.clone();
+    let server_task = tokio::spawn(async move {
+        crate::fed::run_fed_listener_with_acceptor(listener, task_fed, acceptor)
+            .await
+            .unwrap();
+    });
+
+    let cert = directory.path().join("client.pem");
+    let key = directory.path().join("client.key");
+    std::fs::write(&cert, client.cert.pem()).unwrap();
+    std::fs::write(&key, client.signing_key.serialize_pem()).unwrap();
+    let net_config: Config = serde_json::from_value(json!({
+        "client_cert": cert, "client_key": key,
+        "sources": [
+            {"node": node, "address": address, "pin": server_pin},
+            {"node": "relayed.leaf", "outbound_only": true, "relay": {"hub": format!("sha256:{}", crate::fed::normalize_pin(&server_pin)), "leaf": "spiffe://fleet/ns/fleet/sa/leaf", "address": address}}
+        ]
+    }))
+    .unwrap();
+    let net = Arc::new(Client::new(&net_config).unwrap());
+
+    let oidc =
+        crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs()).await;
+    let settings = crate::mission_control::tests::config(&oidc.issuer());
+    let (issuer, authority, owner) = crate::mission_control::tests::remote_command_fixture(
+        &oidc,
+        &directory,
+        settings,
+        &node,
+        OWNER_SUBJECT,
+    )
+    .await;
+    let collector = Fixture::command_fixture(issuer.clone()).await;
+    collector
+        .command_read_hub()
+        .set_harness_transcript_client(net);
+
+    let owner_csrf = crate::mission_control::csrf(&owner.handle);
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let post =
+        |cookie: Option<&str>, origin: Option<&str>, sec_fetch: Option<&str>, body: Value| {
+            let mut req = http
+                .post(format!("{}/public-override", collector.url))
+                .json(&body);
+            if let Some(c) = cookie {
+                req = req.header("cookie", format!("__Host-mc_session={c}"));
+            }
+            if let Some(o) = origin {
+                req = req.header("origin", o);
+            }
+            if let Some(s) = sec_fetch {
+                req = req.header("sec-fetch-site", s);
+            }
+            req.send()
+        };
+
+    // Record one generation (s-1, g-1) outside cli_override_boundary.
+    let pub_dir = directory.path().join("pub");
+    let pub_clear = pub_dir.join("clear");
+    std::fs::create_dir_all(&pub_clear).unwrap();
+    let pub_dir = pub_dir.canonicalize().unwrap();
+    let pub_clear = pub_clear.canonicalize().unwrap();
+    let ps_cfg: ps::Config = serde_json::from_value(json!({
+        "rules": ["repo"],
+        "public_roots": [pub_dir],
+        "private_roots": ["/priv"],
+        "cli_override_boundary": { "roots": ["/cli-only"], "launch_profiles": [] }
+    }))
+    .unwrap();
+    let key1 = ps::Key::new("s-1", "g-1");
+    {
+        let mut db = fed.db.lock().unwrap();
+        ps::reconcile(
+            &mut db,
+            &ps_cfg,
+            &[ps::Observation {
+                key: key1.clone(),
+                harness: ps::Harness::Claude,
+                tuple: "t1".into(),
+                cwd: std::path::PathBuf::from("/priv/repo"),
+                name: "s-1".into(),
+                ancestors: vec![],
+                position: Some(0),
+            }],
+            100,
+        )
+        .unwrap();
+    }
+
+    let valid_body = json!({
+        "node": node,
+        "session_id": "s-1",
+        "generation": "g-1",
+        "action": "public",
+        "activation": "backfill",
+        "csrf": owner_csrf
+    });
+
+    // N-6: Non-owner Class::Browser operator and Bearer are refused (Community census is in community_tests.rs).
+    authority
+        .apply_login_policy(
+            crate::mission_control::authority::ViewerPolicy::default(),
+            Some(crate::mission_control::authority::GrantPolicy {
+                entries: serde_json::from_value(json!([
+                    {
+                        "name": "owner",
+                        "selector": {"subject": {"iss": oidc.issuer(), "sub": OWNER_SUBJECT}},
+                        "preset": "owner",
+                        "scope": [{"kind": "fleet"}],
+                        "expires_at": crate::storage::now_epoch_secs() + 300,
+                        "legacy_viewer": false
+                    },
+                    {
+                        "name": "operator-narrow",
+                        "selector": {"subject": {"iss": oidc.issuer(), "sub": "operator-sub"}},
+                        "permissions": ["observe", "send"],
+                        "scope": [{"kind": "node", "node": node}],
+                        "expires_at": crate::storage::now_epoch_secs() + 300,
+                        "legacy_viewer": false
+                    }
+                ]))
+                .unwrap(),
+                groups_claim: "groups".into(),
+            }),
+        )
+        .unwrap();
+    let operator = authority
+        .login_with_grants(
+            &crate::enroll_ca::VerifiedClaims {
+                provider: oidc.issuer(),
+                iss: oidc.issuer(),
+                sub: "operator-sub".into(),
+                email: Some("operator@example.org".into()),
+                email_verified: true,
+                hd: None,
+                groups: vec![],
+                preferred_username: None,
+            },
+            &oidc.issuer(),
+            None,
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        operator.record.class,
+        crate::mission_control::authority::Class::Browser
+    );
+    assert_ne!(
+        operator.record.grants,
+        crate::mission_control::authority::Grants::Owner
+    );
+    let operator_resp = post(
+        Some(&operator.handle),
+        Some("https://collector.example"),
+        None,
+        json!({
+            "node": node,
+            "session_id": "s-1",
+            "generation": "g-1",
+            "action": "public",
+            "csrf": crate::mission_control::csrf(&operator.handle)
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        operator_resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "non-owner browser"
+    );
+    assert!(
+        authority
+            .audit_records()
+            .unwrap()
+            .iter()
+            .all(|a| a.action != "public_override"),
+        "refused non-owner browser request must write zero collector override audits"
+    );
+    let bearer_resp = http
+        .post(format!("{}/public-override", collector.url))
+        .header("authorization", format!("Bearer {}", owner.handle))
+        .header("origin", "https://collector.example")
+        .json(&valid_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bearer_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // N-10: Cross-site origin, missing origin, null origin without sec-fetch-site, wrong/missing csrf.
+    for (label, origin, sec_fetch, csrf) in [
+        (
+            "foreign_origin",
+            Some("https://evil.example"),
+            None,
+            owner_csrf.as_str(),
+        ),
+        ("missing_origin", None, None, owner_csrf.as_str()),
+        ("null_without_sfs", Some("null"), None, owner_csrf.as_str()),
+        (
+            "wrong_csrf",
+            Some("https://collector.example"),
+            None,
+            "wrong-csrf",
+        ),
+        ("missing_csrf", Some("https://collector.example"), None, ""),
+    ] {
+        let resp = post(
+            Some(&owner.handle),
+            origin,
+            sec_fetch,
+            json!({
+                "node": node,
+                "session_id": "s-1",
+                "generation": "g-1",
+                "action": "public",
+                "csrf": csrf
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN, "{label}");
+    }
+    assert!(
+        authority
+            .audit_records()
+            .unwrap()
+            .iter()
+            .all(|a| a.action != "public_override"),
+        "refused N-6/N-10 requests must write zero collector override audits"
+    );
+
+    // N-7: Node with observe_public_overrides: false refuses and audits `denied`.
+    let resp = post(
+        Some(&owner.handle),
+        Some("https://collector.example"),
+        None,
+        valid_body.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["status"], "refused");
+    assert_eq!(body["code"], "denied");
+    {
+        let db = fed.db.lock().unwrap();
+        let outcome: String = db
+            .query_row(
+                "SELECT outcome FROM public_override_audit ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(outcome, "denied");
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM public_overrides", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    // N-7: Reload peers with observe_public_overrides: true, targets: ["other-session"] -> denied_target.
+    let peers_narrow = Arc::new(
+        crate::fed::PeersMap::load_from_json(
+            &json!({
+                peer.clone(): {
+                    "address": "127.0.0.1:1",
+                    "pin": client_pin,
+                    "allow": ["observe"],
+                    "observe_public_overrides": true,
+                    "targets": ["other-session"]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap(),
+    );
+    fed.fixture_replace_initial_peers(peers_narrow);
+    let resp = post(
+        Some(&owner.handle),
+        Some("https://collector.example"),
+        None,
+        valid_body.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    {
+        let db = fed.db.lock().unwrap();
+        let outcome: String = db
+            .query_row(
+                "SELECT outcome FROM public_override_audit ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(outcome, "denied_target");
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM public_overrides", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    // Relayed leaf is refused locally without crossing observe_relay.
+    let relayed_resp = post(
+        Some(&owner.handle),
+        Some("https://collector.example"),
+        None,
+        json!({
+            "node": "relayed.leaf",
+            "session_id": "s-1",
+            "generation": "g-1",
+            "action": "public",
+            "csrf": owner_csrf
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(relayed_resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+
+    // Reload peers with observe_public_overrides: true and targets: ["s-1"].
+    let peers_ok = Arc::new(
+        crate::fed::PeersMap::load_from_json(
+            &json!({
+                peer.clone(): {
+                    "address": "127.0.0.1:1",
+                    "pin": client_pin,
+                    "allow": ["observe"],
+                    "observe_public_overrides": true,
+                    "targets": ["s-1", "s-clear"]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap(),
+    );
+    fed.fixture_replace_initial_peers(peers_ok);
+
+    // N-9 / N-3b: Unrecorded (s-1, g-missing) is refused 404 unrecorded.
+    let unrec = post(
+        Some(&owner.handle),
+        Some("https://collector.example"),
+        None,
+        json!({
+            "node": node,
+            "session_id": "s-1",
+            "generation": "g-missing",
+            "action": "public",
+            "csrf": owner_csrf
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unrec.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(unrec.json::<Value>().await.unwrap()["code"], "unrecorded");
+
+    // N-10 Safari path + N-9: Origin: null + Sec-Fetch-Site: same-origin + csrf succeeds;
+    // MC backfill on cli_override_boundary-excluded generation is honoured.
+    let ok_resp = post(
+        Some(&owner.handle),
+        Some("null"),
+        Some("same-origin"),
+        valid_body.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+    let ok_json: Value = ok_resp.json().await.unwrap();
+    assert_eq!(ok_json["status"], "ok");
+    {
+        let db = fed.db.lock().unwrap();
+        let v = ps::verdict(&db, &ps_cfg, &key1).unwrap();
+        assert_eq!(v, ps::Verdict::Public(ps::Activation::Backfill));
+        let (audit_peer, audit_principal, audit_outcome): (String, String, String) = db
+            .query_row(
+                "SELECT peer, principal, outcome FROM public_override_audit ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(audit_peer, peer);
+        assert_eq!(audit_principal, owner.record.principal);
+        assert_eq!(audit_outcome, "ok");
+    }
+    assert!(authority.audit_records().unwrap().iter().any(|a| {
+        a.action == "public_override"
+            && a.node.as_deref() == Some(node.as_str())
+            && a.request_id.as_deref() == Some("s-1:g-1")
+            && a.outcome.as_deref() == Some("requested")
+    }));
+
+    // N-9: On a public-root generation (where clearing all overrides falls back to Public),
+    // MC public -> CLI force-private -> MC clear leaves CLI force-private intact;
+    // then CLI clear restores Public; then MC force-private wins.
+    let key_clear = ps::Key::new("s-clear", "g-clear");
+    {
+        let mut db = fed.db.lock().unwrap();
+        ps::reconcile(
+            &mut db,
+            &ps_cfg,
+            &[ps::Observation {
+                key: key_clear.clone(),
+                harness: ps::Harness::Claude,
+                tuple: "t-clear".into(),
+                cwd: pub_clear,
+                name: "s-clear".into(),
+                ancestors: vec![],
+                position: Some(1),
+            }],
+            100,
+        )
+        .unwrap();
+        assert!(ps::verdict(&db, &ps_cfg, &key_clear).unwrap().is_public());
+    }
+    let mc_pub = post(
+        Some(&owner.handle),
+        Some("https://collector.example"),
+        None,
+        json!({
+            "node": node,
+            "session_id": "s-clear",
+            "generation": "g-clear",
+            "action": "public",
+            "csrf": owner_csrf
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mc_pub.status(), reqwest::StatusCode::OK);
+    {
+        let mut db = fed.db.lock().unwrap();
+        ps::write_override(
+            &mut db,
+            &key_clear,
+            ps::Source::Cli,
+            ps::Action::Private,
+            ps::Activation::Forward,
+            "uid=1000",
+            101,
+        )
+        .unwrap();
+        assert!(!ps::verdict(&db, &ps_cfg, &key_clear).unwrap().is_public());
+    }
+    let mc_clear = post(
+        Some(&owner.handle),
+        Some("https://collector.example"),
+        None,
+        json!({
+            "node": node,
+            "session_id": "s-clear",
+            "generation": "g-clear",
+            "action": "clear",
+            "csrf": owner_csrf
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mc_clear.status(), reqwest::StatusCode::OK);
+    {
+        let mut db = fed.db.lock().unwrap();
+        assert!(
+            !ps::verdict(&db, &ps_cfg, &key_clear).unwrap().is_public(),
+            "MC clear must leave CLI force-private intact"
+        );
+        ps::write_override(
+            &mut db,
+            &key_clear,
+            ps::Source::Cli,
+            ps::Action::Clear,
+            ps::Activation::Forward,
+            "uid=1000",
+            102,
+        )
+        .unwrap();
+        assert!(
+            ps::verdict(&db, &ps_cfg, &key_clear).unwrap().is_public(),
+            "CLI clear after MC clear must fall back to public root"
+        );
+    }
+    let mc_priv = post(
+        Some(&owner.handle),
+        Some("https://collector.example"),
+        None,
+        json!({
+            "node": node,
+            "session_id": "s-clear",
+            "generation": "g-clear",
+            "action": "private",
+            "csrf": owner_csrf
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mc_priv.status(), reqwest::StatusCode::OK);
+    {
+        let db = fed.db.lock().unwrap();
+        assert!(
+            !ps::verdict(&db, &ps_cfg, &key_clear).unwrap().is_public(),
+            "MC force-private must override public root"
+        );
+    }
+
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn u2m_post_write_connection_drop_reports_effect_unknown() {
+    use tokio::io::AsyncReadExt;
+    let directory = tempfile::tempdir().unwrap();
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let server = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let client = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let server_pin = crate::fed::spki_sha256_from_der(server.cert.der()).unwrap();
+    let client_pin = crate::fed::spki_sha256_from_der(client.cert.der()).unwrap();
+    let node = crate::node::node_name_from_pin(&server_pin).unwrap();
+    let peer = crate::node::node_name_from_pin(&client_pin).unwrap();
+
+    let peers = Arc::new(
+        crate::fed::PeersMap::load_from_json(
+            &json!({
+                peer: {"address":"127.0.0.1:1","pin":client_pin,"allow":["observe"],"observe_public_overrides":true}
+            })
+            .to_string(),
+        )
+        .unwrap(),
+    );
+    let acceptor = crate::fed::make_tls_acceptor(
+        &[server.cert.der().clone()],
+        &server.signing_key.serialize_der(),
+        peers,
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accepted_count = accepted.clone();
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            accepted_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(mut tls) = acceptor.accept(tcp).await {
+                    let mut buf = [0u8; 4096];
+                    let _ = tls.read(&mut buf).await;
+                }
+            });
+        }
+    });
+
+    let cert = directory.path().join("client.pem");
+    let key = directory.path().join("client.key");
+    std::fs::write(&cert, client.cert.pem()).unwrap();
+    std::fs::write(&key, client.signing_key.serialize_pem()).unwrap();
+    let net_config: Config = serde_json::from_value(json!({
+        "client_cert": cert, "client_key": key,
+        "sources": [{"node": node, "address": address, "pin": server_pin}]
+    }))
+    .unwrap();
+    let net = Arc::new(Client::new(&net_config).unwrap());
+
+    let oidc =
+        crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs()).await;
+    let settings = crate::mission_control::tests::config(&oidc.issuer());
+    let (issuer, _authority, owner) = crate::mission_control::tests::remote_command_fixture(
+        &oidc,
+        &directory,
+        settings,
+        &node,
+        OWNER_SUBJECT,
+    )
+    .await;
+    let collector = Fixture::command_fixture(issuer.clone()).await;
+    collector
+        .command_read_hub()
+        .set_harness_transcript_client(net);
+
+    let owner_csrf = crate::mission_control::csrf(&owner.handle);
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let resp = http
+        .post(format!("{}/public-override", collector.url))
+        .header("cookie", format!("__Host-mc_session={}", owner.handle))
+        .header("origin", "https://collector.example")
+        .json(&json!({
+            "node": node,
+            "session_id": "s-1",
+            "generation": "g-1",
+            "action": "public",
+            "csrf": owner_csrf
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["outcome"].as_str().or(body["status"].as_str()),
+        Some("effect_unknown")
+    );
+    assert_eq!(body["code"], "effect_unknown");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        accepted.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "post-write drop must never re-drive the override"
+    );
+
+    server_task.abort();
+}
+
+struct U2mProbeFixture {
+    _dir: tempfile::TempDir,
+    collector: Fixture,
+    owner: crate::mission_control::authority::Issued,
+    fed: Arc<crate::fed::FedState>,
+    node: String,
+    peer: String,
+    _server: tokio::task::JoinHandle<()>,
+}
+
+async fn u2m_probe_fixture(
+    peer_entry: impl Fn(&str, &str) -> Value,
+    extra_sources: Vec<Value>,
+) -> U2mProbeFixture {
+    let directory = tempfile::tempdir().unwrap();
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let server = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let client = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let server_pin = crate::fed::spki_sha256_from_der(server.cert.der()).unwrap();
+    let client_pin = crate::fed::spki_sha256_from_der(client.cert.der()).unwrap();
+    let node = crate::node::node_name_from_pin(&server_pin).unwrap();
+    let peer = crate::node::node_name_from_pin(&client_pin).unwrap();
+    let mut peers_json = serde_json::Map::new();
+    peers_json.insert(peer.clone(), peer_entry(&client_pin, &node));
+    let peers = Arc::new(
+        crate::fed::PeersMap::load_from_json(&Value::Object(peers_json).to_string()).unwrap(),
+    );
+    let mut fed = crate::executor_forward::tests::state(peers.clone());
+    Arc::get_mut(&mut fed).unwrap().node_name = node.clone();
+    let acceptor = crate::fed::make_tls_acceptor(
+        &[server.cert.der().clone()],
+        &server.signing_key.serialize_der(),
+        peers,
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task_fed = fed.clone();
+    let server_task = tokio::spawn(async move {
+        crate::fed::run_fed_listener_with_acceptor(listener, task_fed, acceptor)
+            .await
+            .unwrap();
+    });
+    let cert = directory.path().join("client.pem");
+    let key = directory.path().join("client.key");
+    std::fs::write(&cert, client.cert.pem()).unwrap();
+    std::fs::write(&key, client.signing_key.serialize_pem()).unwrap();
+    let mut sources = vec![json!({"node": node, "address": address, "pin": server_pin})];
+    sources.extend(extra_sources);
+    let net_config: Config = serde_json::from_value(json!({
+        "client_cert": cert, "client_key": key, "sources": sources
+    }))
+    .unwrap();
+    let net = Arc::new(Client::new(&net_config).unwrap());
+    let oidc =
+        crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs()).await;
+    let settings = crate::mission_control::tests::config(&oidc.issuer());
+    let (issuer, _authority, owner) = crate::mission_control::tests::remote_command_fixture(
+        &oidc,
+        &directory,
+        settings,
+        &node,
+        OWNER_SUBJECT,
+    )
+    .await;
+    let collector = Fixture::command_fixture(issuer.clone()).await;
+    collector
+        .command_read_hub()
+        .set_harness_transcript_client(net);
+    U2mProbeFixture {
+        _dir: directory,
+        collector,
+        owner,
+        fed,
+        node,
+        peer,
+        _server: server_task,
+    }
+}
+
+async fn u2m_probe_post(g: &U2mProbeFixture, body: Value) -> (reqwest::StatusCode, Value) {
+    let mut body = body;
+    body["csrf"] = json!(crate::mission_control::csrf(&g.owner.handle));
+    let resp = reqwest::Client::new()
+        .post(format!("{}/public-override", g.collector.url))
+        .header("cookie", format!("__Host-mc_session={}", g.owner.handle))
+        .header("origin", "https://collector.example")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let v: Value = resp.json().await.unwrap_or(Value::Null);
+    (status, v)
+}
+
+fn u2m_probe_record(g: &U2mProbeFixture, session: &str, generation: &str) {
+    use crate::public_selection as ps;
+    let cfg: ps::Config =
+        serde_json::from_value(json!({"rules": ["repo"], "public_roots": ["/pub"]})).unwrap();
+    let mut db = g.fed.db.lock().unwrap();
+    ps::reconcile(
+        &mut db,
+        &cfg,
+        &[ps::Observation {
+            key: ps::Key::new(session, generation),
+            harness: ps::Harness::Claude,
+            tuple: "t".into(),
+            cwd: std::path::PathBuf::from("/elsewhere"),
+            name: session.into(),
+            ancestors: vec![],
+            position: Some(0),
+        }],
+        100,
+    )
+    .unwrap();
+}
+
+fn u2m_probe_mc_rows(g: &U2mProbeFixture) -> i64 {
+    let db = g.fed.db.lock().unwrap();
+    db.query_row(
+        "SELECT COUNT(*) FROM public_overrides WHERE source='mc'",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn u2m_targets_grammar_matches_read_scope() {
+    const UUID: &str = "0b3c2f4e-1a2b-4c3d-8e9f-0a1b2c3d4e5f";
+    for (label, canonical) in [("canonical", true), ("bare", false)] {
+        let g = u2m_probe_fixture(
+            |pin, node| {
+                let target = if canonical {
+                    format!("{UUID}@{node}")
+                } else {
+                    UUID.to_string()
+                };
+                json!({
+                    "address": "127.0.0.1:1",
+                    "pin": pin,
+                    "allow": ["observe"],
+                    "observe_public_overrides": true,
+                    "targets": [target]
+                })
+            },
+            vec![],
+        )
+        .await;
+        u2m_probe_record(&g, UUID, "g-1");
+        let target = if canonical {
+            format!("{UUID}@{}", g.node)
+        } else {
+            UUID.to_string()
+        };
+        let scope =
+            crate::observe_export::Scope::new(&g.node, &g.peer, Some(&[target]), false).unwrap();
+        assert!(scope.allows(UUID), "{label}: read scope must allow {UUID}");
+        let (status, body) = u2m_probe_post(
+            &g,
+            json!({"node": g.node, "session_id": UUID, "generation": "g-1", "action": "public"}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::OK,
+            "{label}: canonical target must be accepted: {body}"
+        );
+        assert_eq!(
+            u2m_probe_mc_rows(&g),
+            1,
+            "{label}: override row must be written"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn u2m_relayed_leaf_opens_no_connection() {
+    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_address = relay_listener.local_addr().unwrap();
+    let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = accepts.clone();
+    let relay_task = tokio::spawn(async move {
+        loop {
+            let Ok((_tcp, _)) = relay_listener.accept().await else {
+                break;
+            };
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let hub = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let hub_pin = crate::fed::spki_sha256_from_der(hub.cert.der()).unwrap();
+    let g = u2m_probe_fixture(
+        |pin, _| {
+            json!({"address": "127.0.0.1:1", "pin": pin, "allow": ["observe"], "observe_public_overrides": true})
+        },
+        vec![json!({
+            "node": "relayed.leaf",
+            "outbound_only": true,
+            "relay": {
+                "hub": format!("sha256:{}", crate::fed::normalize_pin(&hub_pin)),
+                "leaf": "spiffe://fleet/ns/fleet/sa/leaf",
+                "address": relay_address
+            }
+        })],
+    )
+    .await;
+    let (status, _body) = u2m_probe_post(
+        &g,
+        json!({"node": "relayed.leaf", "session_id": "s", "generation": "g", "action": "public"}),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::BAD_GATEWAY);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        accepts.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "relayed leaf override must never open a connection to the relay hub"
+    );
+    relay_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn u2m_node_audit_failure_rolls_back_override() {
+    let g = u2m_probe_fixture(
+        |pin, _| {
+            json!({"address": "127.0.0.1:1", "pin": pin, "allow": ["observe"], "observe_public_overrides": true})
+        },
+        vec![],
+    )
+    .await;
+    u2m_probe_record(&g, "s-1", "g-1");
+    {
+        let db = g.fed.db.lock().unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER u2m_fail_audit BEFORE INSERT ON public_override_audit WHEN NEW.outcome='ok'
+             BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END;",
+        )
+        .unwrap();
+    }
+    let (status, body) = u2m_probe_post(
+        &g,
+        json!({"node": g.node, "session_id": "s-1", "generation": "g-1", "action": "public"}),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(
+        u2m_probe_mc_rows(&g),
+        0,
+        "audit failure must roll back the override in the same transaction"
+    );
+    let ok_audits: i64 = g
+        .fed
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM public_override_audit WHERE outcome='ok'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ok_audits, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn u2m_hub_rule_controls_public_override_opt_in() {
+    async fn run_case(opt_in: bool) -> reqwest::StatusCode {
+        let directory = tempfile::tempdir().unwrap();
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.clone().self_signed(&ca_key).unwrap();
+        let ca_issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let ca_file = directory.path().join("ca.pem");
+        std::fs::write(&ca_file, ca_cert.pem()).unwrap();
+
+        let mut srv_params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+        srv_params.subject_alt_names.push(rcgen::SanType::URI(
+            "spiffe://fleet/ns/node/sa/n".try_into().unwrap(),
+        ));
+        let srv_key = rcgen::KeyPair::generate().unwrap();
+        let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+
+        let mut cli_params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+        cli_params.subject_alt_names.push(rcgen::SanType::URI(
+            "spiffe://fleet/ns/mc/sa/collector".try_into().unwrap(),
+        ));
+        let cli_key = rcgen::KeyPair::generate().unwrap();
+        let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).unwrap();
+
+        let server_pin = crate::fed::spki_sha256_from_der(srv_cert.der()).unwrap();
+        let node = crate::node::node_name_from_pin(&server_pin).unwrap();
+
+        let peers = Arc::new(
+            crate::fed::PeersMap::load_from_json(
+                &json!({
+                    "peers": {
+                        "hub.hub": {
+                            "address": "127.0.0.1:1",
+                            "ca": ca_file.display().to_string(),
+                            "identities": ["spiffe://fleet/ns/hub/sa/hub"],
+                            "allow": ["send"]
+                        }
+                    },
+                    "hub": {
+                        "patterns": ["spiffe://fleet/ns/mc/sa/collector"],
+                        "rules": [{
+                            "pattern": "spiffe://fleet/ns/mc/sa/collector",
+                            "allow": ["observe"],
+                            "observe_public_overrides": opt_in
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        );
+        let mut fed = crate::executor_forward::tests::state(peers.clone());
+        Arc::get_mut(&mut fed).unwrap().node_name = node.clone();
+        let acceptor = crate::fed::make_tls_acceptor(
+            &[srv_cert.der().clone()],
+            &srv_key.serialize_der(),
+            peers,
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task_fed = fed.clone();
+        let server_task = tokio::spawn(async move {
+            crate::fed::run_fed_listener_with_acceptor(listener, task_fed, acceptor)
+                .await
+                .unwrap();
+        });
+
+        let cert_path = directory.path().join("client.pem");
+        let key_path = directory.path().join("client.key");
+        std::fs::write(&cert_path, cli_cert.pem()).unwrap();
+        std::fs::write(&key_path, cli_key.serialize_pem()).unwrap();
+        let net_config: Config = serde_json::from_value(json!({
+            "client_cert": cert_path,
+            "client_key": key_path,
+            "sources": [{"node": node, "address": address, "pin": server_pin}]
+        }))
+        .unwrap();
+        let net = Arc::new(Client::new(&net_config).unwrap());
+        let oidc =
+            crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs())
+                .await;
+        let settings = crate::mission_control::tests::config(&oidc.issuer());
+        let (issuer, _authority, owner) = crate::mission_control::tests::remote_command_fixture(
+            &oidc,
+            &directory,
+            settings,
+            &node,
+            OWNER_SUBJECT,
+        )
+        .await;
+        let collector = Fixture::command_fixture(issuer.clone()).await;
+        collector
+            .command_read_hub()
+            .set_harness_transcript_client(net);
+
+        {
+            use crate::public_selection as ps;
+            let cfg: ps::Config =
+                serde_json::from_value(json!({"rules": ["repo"], "public_roots": ["/pub"]}))
+                    .unwrap();
+            let mut db = fed.db.lock().unwrap();
+            ps::reconcile(
+                &mut db,
+                &cfg,
+                &[ps::Observation {
+                    key: ps::Key::new("s-1", "g-1"),
+                    harness: ps::Harness::Claude,
+                    tuple: "t".into(),
+                    cwd: std::path::PathBuf::from("/elsewhere"),
+                    name: "s-1".into(),
+                    ancestors: vec![],
+                    position: Some(0),
+                }],
+                100,
+            )
+            .unwrap();
+        }
+
+        let resp = reqwest::Client::new()
+            .post(format!("{}/public-override", collector.url))
+            .header("cookie", format!("__Host-mc_session={}", owner.handle))
+            .header("origin", "https://collector.example")
+            .json(&json!({
+                "node": node,
+                "session_id": "s-1",
+                "generation": "g-1",
+                "action": "public",
+                "csrf": crate::mission_control::csrf(&owner.handle)
+            }))
+            .send()
+            .await
+            .unwrap();
+        server_task.abort();
+        resp.status()
+    }
+
+    assert_eq!(
+        run_case(false).await,
+        reqwest::StatusCode::FORBIDDEN,
+        "hub rule with observe_public_overrides: false must refuse"
+    );
+    assert_eq!(
+        run_case(true).await,
+        reqwest::StatusCode::OK,
+        "hub rule with observe_public_overrides: true must admit"
+    );
+}

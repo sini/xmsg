@@ -117,7 +117,7 @@ let
     allow = orderAllow p.allow;
     targets = if p.targets == null then null else lib.sort builtins.lessThan (lib.unique p.targets);
     principals = lib.sort builtins.lessThan (lib.unique p.principals);
-    inherit (p) observeLabels observeTranscript;
+    inherit (p) observeLabels observeTranscript observePublicOverrides;
     mailbox = p.mailbox or false;
   };
 
@@ -200,6 +200,10 @@ let
         type = types.bool;
         default = false;
       };
+      observePublicOverrides = mkOption {
+        type = types.bool;
+        default = false;
+      };
     };
   };
 
@@ -222,6 +226,10 @@ let
         default = false;
       };
       observeTranscript = mkOption {
+        type = types.bool;
+        default = false;
+      };
+      observePublicOverrides = mkOption {
         type = types.bool;
         default = false;
       };
@@ -343,6 +351,7 @@ let
               principals
               observeLabels
               observeTranscript
+              observePublicOverrides
               mailbox
               ;
           }
@@ -357,6 +366,7 @@ let
               principals
               observeLabels
               observeTranscript
+              observePublicOverrides
               ;
             mailbox = false;
           }
@@ -723,6 +733,9 @@ let
           p.observeTranscript && !(builtins.elem "observe" p.allow)
         ) "F8: ${label} observeTranscript requires observe in allow"
         ++ lib.optional (
+          p.observePublicOverrides && !(builtins.elem "observe" p.allow)
+        ) "F8: ${label} observePublicOverrides requires observe in allow"
+        ++ lib.optional (
           lib.any (op: builtins.elem op executorRights) p.allow && !(builtins.elem "observe" p.allow)
         ) "F8: ${label} executor rights require observe in allow"
         ++ lib.optional (
@@ -854,6 +867,7 @@ let
                 allow = [ ];
                 observeLabels = false;
                 observeTranscript = false;
+                observePublicOverrides = false;
               }
             )
           ) fleet.routes
@@ -978,6 +992,7 @@ let
             observeTranscript =
               (if gIn != null then gIn.observeTranscript else false)
               || lib.any (g: g.observeTranscript) relayedLeafGrants;
+            observePublicOverrides = gIn != null && gIn.observePublicOverrides;
           in
           {
             address = addressFor viewer nName n;
@@ -989,6 +1004,7 @@ let
               principals
               observeLabels
               observeTranscript
+              observePublicOverrides
               ;
             from = n.from;
             leaf = n.kind == "leaf";
@@ -1232,6 +1248,7 @@ let
         "default_route"
         "observe_labels"
         "observe_transcript"
+        "observe_public_overrides"
         "route"
         "routed"
       ];
@@ -1239,6 +1256,7 @@ let
         "leaf"
         "observe_labels"
         "observe_transcript"
+        "observe_public_overrides"
         "default_route"
         "routed"
       ];
@@ -1303,6 +1321,7 @@ let
         from = stripped.from or null;
         observeLabels = builtins.hasAttr "observe_labels" stripped;
         observeTranscript = builtins.hasAttr "observe_transcript" stripped;
+        observePublicOverrides = builtins.hasAttr "observe_public_overrides" stripped;
         allow = stripped.allow or [ ];
         leaf = stripped.leaf or false;
         dial = stripped.dial or null;

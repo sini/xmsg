@@ -86,6 +86,7 @@
       {"tests": 8, "desc": "Remote pane policy, wire, audit, budget, and mutual TLS tests"},
       {"tests": 3, "desc": "Remote pane release, budget independence, and inert text regression tests"},
       {"tests": 21, "desc": "public observer U4a opt-in, stamping, X7 projection, release recheck, targets, relay validate_dto, and community WS transcript tests"},
+      {"tests": 6, "desc": "public observer U2m Mission Control override tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

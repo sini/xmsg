@@ -2007,6 +2007,65 @@ let
     }
   ];
 
+  publicOverridesFleet = serviceAndLeafObserveFleet // {
+    grants = serviceAndLeafObserveFleet.grants // {
+      "genie-guard.leaves" = serviceAndLeafObserveFleet.grants."genie-guard.leaves" // {
+        "sini.collector" = {
+          allow = [ "observe" ];
+          observePublicOverrides = true;
+        };
+      };
+      "matrix-xmsg.bitstream"."sini.collector" = {
+        allow = [ "observe" ];
+        observePublicOverrides = true;
+      };
+    };
+  };
+  publicOverridesChecks = [
+    {
+      name = "observePublicOverrides grant passes fleet.check";
+      ok = fleet.check publicOverridesFleet == [ ];
+    }
+    {
+      name = "observePublicOverrides renders observe_public_overrides on direct and leaf entries, not hub";
+      ok =
+        map (self: (collectorEntry publicOverridesFleet self).observe_public_overrides or null) [
+          "matrix-xmsg.bitstream"
+          "genie-guard.leaves"
+          "sini.cortex"
+        ] == [
+          true
+          true
+          null
+        ];
+    }
+    {
+      name = "observe_public_overrides is absent without observePublicOverrides";
+      ok =
+        map (self: (collectorEntry serviceAndLeafObserveFleet self) ? observe_public_overrides) [
+          "matrix-xmsg.bitstream"
+          "genie-guard.leaves"
+          "sini.cortex"
+        ] == [
+          false
+          false
+          false
+        ];
+    }
+    {
+      name = "checkFinal accepts the derived observe_public_overrides rendering";
+      ok =
+        fleet.checkFinal {
+          value = publicOverridesFleet;
+          self = "matrix-xmsg.bitstream";
+          file = fleet.peersRenderedFor {
+            fleet = publicOverridesFleet;
+            self = "matrix-xmsg.bitstream";
+          };
+        } == [ ];
+    }
+  ];
+
   allChecks =
     libChecks
     ++ goldenChecks
@@ -2015,7 +2074,8 @@ let
     ++ noBypassChecks
     ++ u2Checks
     ++ serviceAndLeafObserveChecks
-    ++ transcriptChecks;
+    ++ transcriptChecks
+    ++ publicOverridesChecks;
   failures = lib.filter (c: !c.ok) allChecks;
 in
 if failures == [ ] then

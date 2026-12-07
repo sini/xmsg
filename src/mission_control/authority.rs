@@ -1540,6 +1540,40 @@ impl Authority {
         Ok(())
     }
 
+    /// Records an owner public-override act on the collector before it is sent to the node.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn audit_public_override(
+        &self,
+        record: &Record,
+        node: &str,
+        session_id: &str,
+        generation: &str,
+        action: &str,
+        activation: &str,
+        outcome: &str,
+    ) -> Result<()> {
+        let mut state = self.locked()?;
+        let tx = state.conn.transaction()?;
+        let request_id = format!("{session_id}:{generation}");
+        let verb = format!("{action}:{activation}");
+        tx.execute(
+            "INSERT INTO audit(at, action, principal, record_id, on_behalf_of, node, verb, request_id, outcome)
+             VALUES (?1, 'public_override', ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                now(),
+                record.principal,
+                record.record_id,
+                record.on_behalf_of,
+                node,
+                verb,
+                request_id,
+                outcome
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn audit_transcript_fetch(
         &self,
         record: &Record,

@@ -256,6 +256,17 @@ CREATE TABLE IF NOT EXISTS public_stamps (
 CREATE TABLE IF NOT EXISTS public_party_generations (
     record TEXT NOT NULL, session_id TEXT NOT NULL, generation TEXT NOT NULL,
     PRIMARY KEY(record, session_id)
+);
+CREATE TABLE IF NOT EXISTS public_override_audit (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    peer TEXT NOT NULL,
+    principal TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    action TEXT NOT NULL,
+    activation TEXT NOT NULL,
+    outcome TEXT NOT NULL
 );";
 
 #[derive(Debug, thiserror::Error)]
@@ -652,6 +663,47 @@ pub fn write_override(
     actor: &str,
     now: i64,
 ) -> Result<i64, Error> {
+    write_override_inner(conn, key, source, action, activation, actor, now, None)
+}
+
+/// Appends one override record and its node-side audit row in the same transaction, so either
+/// both commit or neither does.
+#[allow(clippy::too_many_arguments)]
+pub fn write_override_audited(
+    conn: &mut Connection,
+    key: &Key,
+    source: Source,
+    action: Action,
+    activation: Activation,
+    actor: &str,
+    now: i64,
+    peer: &str,
+    principal: &str,
+    outcome: &str,
+) -> Result<i64, Error> {
+    write_override_inner(
+        conn,
+        key,
+        source,
+        action,
+        activation,
+        actor,
+        now,
+        Some((peer, principal, outcome)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_override_inner(
+    conn: &mut Connection,
+    key: &Key,
+    source: Source,
+    action: Action,
+    activation: Activation,
+    actor: &str,
+    now: i64,
+    audit: Option<(&str, &str, &str)>,
+) -> Result<i64, Error> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if load_generation(&tx, key)?.is_none() {
         return Err(Error::Unrecorded(
@@ -682,8 +734,54 @@ pub fn write_override(
     if !public {
         close_interval(&tx, key, now)?;
     }
+    if let Some((peer, principal, outcome)) = audit {
+        tx.execute(
+            "INSERT INTO public_override_audit(at, peer, principal, session_id, generation, action, activation, outcome)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                now,
+                peer,
+                principal,
+                key.session_id,
+                key.generation,
+                action_str(action),
+                activation_str(activation),
+                outcome
+            ],
+        )?;
+    }
     tx.commit()?;
     Ok(seq)
+}
+
+/// Records one node-side audit row for an MC override attempt (accepted or refused).
+#[allow(clippy::too_many_arguments)]
+pub fn record_override_audit(
+    conn: &Connection,
+    at: i64,
+    peer: &str,
+    principal: &str,
+    key: &Key,
+    action: Action,
+    activation: Activation,
+    outcome: &str,
+) -> Result<(), Error> {
+    conn.execute_batch(SCHEMA)?;
+    conn.execute(
+        "INSERT INTO public_override_audit(at, peer, principal, session_id, generation, action, activation, outcome)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            at,
+            peer,
+            principal,
+            key.session_id,
+            key.generation,
+            action_str(action),
+            activation_str(activation),
+            outcome
+        ],
+    )?;
+    Ok(())
 }
 
 /// The selection config reconcile last applied, if serve is running with one.

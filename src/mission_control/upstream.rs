@@ -386,6 +386,12 @@ impl ReadHub {
         *self.harness_client.lock().unwrap() = Some(client);
     }
 
+    pub(super) fn peer_client(
+        &self,
+    ) -> Option<std::sync::Arc<crate::observe_collector_net::Client>> {
+        self.harness_client.lock().ok()?.clone()
+    }
+
     pub(super) fn harness_transcript_client(
         &self,
         node: &str,

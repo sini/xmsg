@@ -748,6 +748,49 @@ impl Client {
         .await
     }
 
+    /// Sends one MC-source public selection override to a direct peer (`relay.is_none()`).
+    /// Relayed leaves are refused locally; post-write transport errors map to `Ambiguous`.
+    pub(crate) async fn public_override(
+        &self,
+        node: &str,
+        body: &serde_json::Value,
+    ) -> Result<Vec<u8>, crate::mission_control::executor_wire::ExchangeError> {
+        use crate::mission_control::executor_wire::ExchangeError;
+        let Some(index) = self
+            .sources
+            .iter()
+            .position(|source| source.node == node && source.relay.is_none())
+        else {
+            return Err(ExchangeError::Unreachable);
+        };
+        let Ok(bytes) = serde_json::to_vec(body) else {
+            return Err(ExchangeError::Unreachable);
+        };
+        let effect = Arc::new(GuardedWrite {
+            effect_slot: false,
+            phase: None,
+            pre_write: Box::new(|| true),
+            written: AtomicBool::new(false),
+            withdrawn: AtomicBool::new(false),
+        });
+        self.request_bounded(
+            index,
+            "/fed/v2/observe/public-override".into(),
+            false,
+            Some(bytes),
+            4096,
+            Some(effect.clone()),
+        )
+        .await
+        .map_err(|_| {
+            if effect.written.load(Ordering::Relaxed) {
+                ExchangeError::Ambiguous
+            } else {
+                ExchangeError::Unreachable
+            }
+        })
+    }
+
     /// One remote `list` poll. A sustained local admission stall publishes an unavailable view
     /// on the fifth skipped cycle, without refreshing the last observation timestamp.
     pub(crate) async fn poll_remote_executor(

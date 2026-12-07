@@ -190,6 +190,7 @@ async fn n6_community_record_is_refused_on_every_owner_only_route() {
     for (method, path) in [
         (Method::GET, "/device"),
         (Method::POST, "/device"),
+        (Method::POST, "/public-override"),
         (Method::POST, "/oauth/device_authorization"),
         (Method::POST, "/oauth/token"),
     ] {

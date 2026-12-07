@@ -60,6 +60,11 @@ let
         default = false;
         description = "Allow harness transcript reads (Mission Control reply text); requires `\"observe\"` in `allow` (src/fed.rs).";
       };
+      observePublicOverrides = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Allow Mission Control public-selection overrides (`POST /fed/v2/observe/public-override`); requires `\"observe\"` in `allow` (src/fed.rs).";
+      };
       from = mkOption {
         type = types.nullOr (types.listOf types.str);
         default = null;
@@ -150,6 +155,7 @@ let
     // lib.optionalAttrs p.leaf { leaf = true; }
     // lib.optionalAttrs p.observeLabels { observe_labels = true; }
     // lib.optionalAttrs (p.observeTranscript or false) { observe_transcript = true; }
+    // lib.optionalAttrs (p.observePublicOverrides or false) { observe_public_overrides = true; }
     // lib.optionalAttrs p.defaultRoute { default_route = true; }
     // lib.optionalAttrs (p.route or null != null) {
       route = {
@@ -239,6 +245,10 @@ let
         {
           ok = !(p.observeTranscript or false) || builtins.elem "observe" p.allow;
           msg = "observeTranscript requires \"observe\" in allow.";
+        }
+        {
+          ok = !(p.observePublicOverrides or false) || builtins.elem "observe" p.allow;
+          msg = "observePublicOverrides requires \"observe\" in allow.";
         }
         {
           ok = !(p.leaf && p.dial != null);

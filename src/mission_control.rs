@@ -1230,6 +1230,7 @@ impl Issuer {
                 | "/login/finish"
                 | "/logout"
                 | "/device"
+                | "/public-override"
                 | "/oauth/device_authorization"
                 | "/oauth/token"
         ) {
@@ -1252,6 +1253,7 @@ impl Issuer {
             }
             (Method::GET, "/login/finish") => self.login_finish(request.headers()).await,
             (Method::POST, "/logout") => self.logout(request).await,
+            (Method::POST, "/public-override") => self.public_override(request, hub).await,
             (Method::GET, "/") => match self.browser_reader(request.headers()).await {
                 Some((handle, record)) => {
                     if matches!(
@@ -1365,6 +1367,137 @@ impl Issuer {
         signed_out
     }
 
+    async fn public_override(
+        &self,
+        request: Request<Incoming>,
+        hub: Option<&upstream::ReadHub>,
+    ) -> WebResponse {
+        use crate::mission_control::executor_wire::ExchangeError;
+        use crate::public_selection as ps;
+        use http_body_util::BodyExt;
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct OverridePost {
+            node: String,
+            session_id: String,
+            generation: String,
+            action: ps::Action,
+            #[serde(default = "default_override_activation")]
+            activation: ps::Activation,
+            csrf: String,
+        }
+        fn default_override_activation() -> ps::Activation {
+            ps::Activation::Forward
+        }
+
+        if self.owner_origin(request.headers()).is_err() {
+            return forbidden();
+        }
+        let (handle, record) = match self.browser(request.headers()).await {
+            Ok(session) if session.1.grants == authority::Grants::Owner => session,
+            Ok(_) | Err(StatusCode::FORBIDDEN) => return forbidden(),
+            Err(_) => return denied(),
+        };
+        let is_json = request
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("application/json"));
+        let payload: OverridePost = if is_json {
+            let Ok(limited) =
+                BodyExt::collect(http_body_util::Limited::new(request.into_body(), 4096)).await
+            else {
+                return forbidden();
+            };
+            let Ok(parsed) = serde_json::from_slice(&limited.to_bytes()) else {
+                return forbidden();
+            };
+            parsed
+        } else {
+            let Some(parsed) = form(request).await else {
+                return forbidden();
+            };
+            parsed
+        };
+        if !self.synchronizer(&handle, &payload.csrf) {
+            return forbidden();
+        }
+        if payload.node.trim().is_empty()
+            || payload.session_id.trim().is_empty()
+            || payload.generation.trim().is_empty()
+        {
+            return response(
+                StatusCode::BAD_REQUEST,
+                "application/json",
+                r#"{"status":"refused","code":"invalid"}"#,
+            );
+        }
+        let action_str = match payload.action {
+            ps::Action::Public => "public",
+            ps::Action::Private => "private",
+            ps::Action::Clear => "clear",
+        };
+        let activation_str = match payload.activation {
+            ps::Activation::Forward => "forward",
+            ps::Activation::Backfill => "backfill",
+        };
+        if self
+            .authority
+            .audit_public_override(
+                &record,
+                &payload.node,
+                &payload.session_id,
+                &payload.generation,
+                action_str,
+                activation_str,
+                "requested",
+            )
+            .is_err()
+        {
+            return unavailable();
+        }
+        let Some(client) = hub.and_then(|h| h.peer_client()) else {
+            return unavailable();
+        };
+        let wire_body = serde_json::json!({
+            "v": 1,
+            "session_id": payload.session_id,
+            "generation": payload.generation,
+            "action": payload.action,
+            "activation": payload.activation,
+            "principal": record.principal,
+        });
+        match client.public_override(&payload.node, &wire_body).await {
+            Ok(bytes) => {
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+                let status = match (parsed["status"].as_str(), parsed["code"].as_str()) {
+                    (Some("ok"), _) => StatusCode::OK,
+                    (Some("refused"), Some("denied")) => StatusCode::FORBIDDEN,
+                    (Some("refused"), Some("unrecorded")) => StatusCode::NOT_FOUND,
+                    (Some("refused"), Some("invalid")) => StatusCode::BAD_REQUEST,
+                    _ => StatusCode::SERVICE_UNAVAILABLE,
+                };
+                response(
+                    status,
+                    "application/json",
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                )
+            }
+            Err(ExchangeError::Ambiguous) => response(
+                StatusCode::BAD_GATEWAY,
+                "application/json",
+                r#"{"status":"effect_unknown","code":"effect_unknown"}"#,
+            ),
+            Err(_) => response(
+                StatusCode::BAD_GATEWAY,
+                "application/json",
+                r#"{"status":"error","code":"unavailable"}"#,
+            ),
+        }
+    }
+
     /// Audits and logs a refused sign-out by reason and Origin class; never the token or handle.
     fn logout_refused(
         &self,
@@ -1405,7 +1538,7 @@ impl OriginClass {
     }
 }
 
-fn csrf(handle: &str) -> String {
+pub(crate) fn csrf(handle: &str) -> String {
     let mut hash = Sha256::new();
     hash.update(b"xmsg mission control synchronizer\0");
     hash.update(handle);

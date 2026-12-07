@@ -450,6 +450,7 @@ async fn start_pair() -> Pair {
             observe_labels: false,
             observe_transcript: false,
             observe_public: false,
+            observe_public_overrides: false,
             name: "node_b".to_string(),
             address: format!("127.0.0.1:{port_b}"),
             pin: Some(pin_b),

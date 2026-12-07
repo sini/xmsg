@@ -772,6 +772,18 @@ This capability is available only with the exact owner browser grant.
 The collector returns the projected page directly to the requesting socket
 after auditing. It never sends the source cursor to the browser.
 
+## Planned public-selection override transport
+
+An authenticated collector can post a bounded JSON request to
+`POST /fed/v2/observe/public-override` on a direct peer (outbound-only relayed
+leaves are refused locally without crossing `observe_relay`). The body carries
+`v`, `session_id`, `generation`, `action` (`public`, `private`, or `clear`),
+`activation` (`forward` or `backfill`), and the requesting owner `principal`.
+The node requires `observe`, `observe_public_overrides` (`observePublicOverrides`
+in Nix), and target admission for `session_id`, then commits the override and
+node-side audit row atomically in the same SQLite transaction. Post-write
+transport drops are never re-driven.
+
 ## Mission Control issuer routes
 
 <Status id="mission-control.session" />
@@ -793,6 +805,7 @@ redirects to `/`. `POST /logout` redirects to `/`.
 | `GET /login/callback` | Consumes the matching single-use state and `__Host-mc_flow` cookie; sets the 60-second `__Host-mc_handoff` cookie |
 | `GET /login/finish` | Exchanges `__Host-mc_handoff` for the `__Host-mc_session` cookie and clears the handoff |
 | `POST /logout` | With exact Origin: revokes a live browser session (synchronizer token required) and clears the cookie; clears the cookie of a missing, unknown, revoked or expired session |
+| `POST /public-override` | Owner browser session (`Class::Browser` with `Grants::Owner`), exact Origin (or `null` + `Sec-Fetch-Site: same-origin`), and synchronizer token: records a collector audit row and sends `POST /fed/v2/observe/public-override` to a direct peer (502 `effect_unknown` on post-write drop, never re-driven) |
 | `POST /oauth/device_authorization` | Starts a device grant for the configured native client ID |
 | `GET /device` and `POST /device` | Browser review and approval or denial, with exact Origin and a synchronizer token for POST |
 | `POST /oauth/token` | Polls the device grant with its original client ID |

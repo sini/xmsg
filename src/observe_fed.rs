@@ -143,6 +143,7 @@ pub fn router(fed: Arc<FedState>) -> Router {
             post(harness_transcript),
         )
         .route("/fed/v2/executor/call", post(executor_call))
+        .route("/fed/v2/observe/public-override", post(public_override))
         .with_state(state)
 }
 
@@ -192,6 +193,153 @@ async fn executor_call(State(state): State<Arc<ExportState>>, request: Request) 
     .await
     .unwrap_or(Outcome::EffectUnknown);
     Json(outcome.body()).into_response()
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicOverrideRequest {
+    v: u32,
+    session_id: String,
+    generation: String,
+    action: crate::public_selection::Action,
+    #[serde(default = "default_activation")]
+    activation: crate::public_selection::Activation,
+    principal: String,
+}
+
+fn default_activation() -> crate::public_selection::Activation {
+    crate::public_selection::Activation::Forward
+}
+
+#[derive(serde::Serialize)]
+struct PublicOverrideResponse {
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seq: Option<i64>,
+}
+
+fn override_refused(code: &'static str) -> Response {
+    Json(PublicOverrideResponse {
+        status: "refused",
+        code: Some(code),
+        seq: None,
+    })
+    .into_response()
+}
+
+/// Applies an MC-source per-generation public selection override when the peer has
+/// `observe_public_overrides: true` and the target session is within `targets`.
+async fn public_override(State(state): State<Arc<ExportState>>, request: Request) -> Response {
+    use crate::public_selection as ps;
+    let Ok(admission) = admit(&state, &request) else {
+        return override_refused("denied");
+    };
+    if request.uri().query().is_some() {
+        return override_refused("invalid");
+    }
+    let Ok(body) = axum::body::to_bytes(request.into_body(), 4096).await else {
+        return override_refused("invalid");
+    };
+    let Ok(req) = serde_json::from_slice::<PublicOverrideRequest>(&body) else {
+        return override_refused("invalid");
+    };
+    if req.v != 1
+        || req.session_id.trim().is_empty()
+        || req.generation.trim().is_empty()
+        || req.principal.trim().is_empty()
+    {
+        return override_refused("invalid");
+    }
+    let key = ps::Key::new(&req.session_id, &req.generation);
+    let now = crate::storage::now_epoch_secs();
+    let allowed_peer = admission.config.observe_public_overrides;
+    let Ok(scope) = crate::observe_export::Scope::new(
+        &state.fed.node_name,
+        &admission.peer,
+        admission.config.targets.as_deref(),
+        false,
+    ) else {
+        return override_refused("unavailable");
+    };
+    let allowed_target = !scope.has_targets() || scope.allows(&req.session_id);
+
+    let Ok(mut db) = state.fed.db.lock() else {
+        return override_refused("unavailable");
+    };
+    if !allowed_peer {
+        let _ = ps::record_override_audit(
+            &db,
+            now,
+            &admission.peer,
+            &req.principal,
+            &key,
+            req.action,
+            req.activation,
+            "denied",
+        );
+        return override_refused("denied");
+    }
+    if !allowed_target {
+        let _ = ps::record_override_audit(
+            &db,
+            now,
+            &admission.peer,
+            &req.principal,
+            &key,
+            req.action,
+            req.activation,
+            "denied_target",
+        );
+        return override_refused("denied");
+    }
+    let actor = format!("mc:{}:{}", admission.peer, req.principal);
+    match ps::write_override_audited(
+        &mut db,
+        &key,
+        ps::Source::Mc,
+        req.action,
+        req.activation,
+        &actor,
+        now,
+        &admission.peer,
+        &req.principal,
+        "ok",
+    ) {
+        Ok(seq) => Json(PublicOverrideResponse {
+            status: "ok",
+            code: None,
+            seq: Some(seq),
+        })
+        .into_response(),
+        Err(ps::Error::Unrecorded(..)) => {
+            let _ = ps::record_override_audit(
+                &db,
+                now,
+                &admission.peer,
+                &req.principal,
+                &key,
+                req.action,
+                req.activation,
+                "unrecorded",
+            );
+            override_refused("unrecorded")
+        }
+        Err(_) => {
+            let _ = ps::record_override_audit(
+                &db,
+                now,
+                &admission.peer,
+                &req.principal,
+                &key,
+                req.action,
+                req.activation,
+                "error",
+            );
+            override_refused("unavailable")
+        }
+    }
 }
 
 type Prepared = (

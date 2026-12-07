@@ -61,6 +61,8 @@ pub struct PeerConfig {
     pub observe_transcript: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub observe_public: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observe_public_overrides: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<Vec<String>>,
     #[serde(default)]
@@ -335,6 +337,7 @@ pub struct HubRule {
     pub observe_labels: bool,
     pub observe_transcript: bool,
     pub observe_public: bool,
+    pub observe_public_overrides: bool,
     pub targets: Option<Vec<String>>,
     pub leaf: bool,
 }
@@ -1172,6 +1175,7 @@ impl PeersMap {
         config.observe_labels = rule.is_some_and(|r| r.observe_labels);
         config.observe_transcript = rule.is_some_and(|r| r.observe_transcript);
         config.observe_public = rule.is_some_and(|r| r.observe_public);
+        config.observe_public_overrides = rule.is_some_and(|r| r.observe_public_overrides);
         config.leaf = rule.is_some_and(|r| r.leaf);
         config.targets = rule.and_then(|r| r.targets.clone());
         Some(config)
@@ -1260,6 +1264,7 @@ impl PeersMap {
             observe_labels: false,
             observe_transcript: false,
             observe_public: false,
+            observe_public_overrides: false,
             from: None,
             leaf: false,
             principals: Vec::new(),
@@ -1444,8 +1449,14 @@ fn parse_hub_config(hub_val: &serde_json::Value) -> Result<HubConfig, String> {
                 .ok_or_else(|| "hub rule must be an object".to_string())?;
             for k in r_obj.keys() {
                 match k.as_str() {
-                    "pattern" | "allow" | "leaf" | "targets" | "observe_labels"
-                    | "observe_transcript" | "observe_public" => {}
+                    "pattern"
+                    | "allow"
+                    | "leaf"
+                    | "targets"
+                    | "observe_labels"
+                    | "observe_transcript"
+                    | "observe_public"
+                    | "observe_public_overrides" => {}
                     other => return Err(format!("unknown field '{other}' in hub rule")),
                 }
             }
@@ -1495,6 +1506,9 @@ fn parse_hub_config(hub_val: &serde_json::Value) -> Result<HubConfig, String> {
                 .map_err(|e| format!("hub rule for pattern '{pat}': {e}"))?;
             let observe_public = parse_observe_flag(r_obj, &allow, "observe_public")
                 .map_err(|e| format!("hub rule for pattern '{pat}': {e}"))?;
+            let observe_public_overrides =
+                parse_observe_flag(r_obj, &allow, "observe_public_overrides")
+                    .map_err(|e| format!("hub rule for pattern '{pat}': {e}"))?;
             let targets = if let Some(value) = r_obj.get("targets") {
                 let values = value.as_array().ok_or_else(|| {
                     format!("hub rule for pattern '{pat}': 'targets' must be an array")
@@ -1524,6 +1538,7 @@ fn parse_hub_config(hub_val: &serde_json::Value) -> Result<HubConfig, String> {
                 observe_labels,
                 observe_transcript,
                 observe_public,
+                observe_public_overrides,
                 targets,
                 leaf: r_obj
                     .get("leaf")
@@ -1687,9 +1702,23 @@ impl PeersMap {
             // Check for unknown fields
             for k in obj.keys() {
                 match k.as_str() {
-                    "name" | "address" | "pin" | "ca" | "identities" | "allow" | "from"
-                    | "leaf" | "principals" | "targets" | "dial" | "default_route"
-                    | "observe_labels" | "observe_transcript" | "observe_public" | "route"
+                    "name"
+                    | "address"
+                    | "pin"
+                    | "ca"
+                    | "identities"
+                    | "allow"
+                    | "from"
+                    | "leaf"
+                    | "principals"
+                    | "targets"
+                    | "dial"
+                    | "default_route"
+                    | "observe_labels"
+                    | "observe_transcript"
+                    | "observe_public"
+                    | "observe_public_overrides"
+                    | "route"
                     | "routed" => {}
                     other => {
                         return Err(format!(
@@ -1821,6 +1850,9 @@ impl PeersMap {
                 .map_err(|e| format!("peer '{name}': {e}"))?;
             let observe_public = parse_observe_flag(obj, &allow, "observe_public")
                 .map_err(|e| format!("peer '{name}': {e}"))?;
+            let observe_public_overrides =
+                parse_observe_flag(obj, &allow, "observe_public_overrides")
+                    .map_err(|e| format!("peer '{name}': {e}"))?;
             if !allow.iter().any(|op| op == "observe") {
                 if let Some(right) = allow
                     .iter()
@@ -2002,6 +2034,7 @@ impl PeersMap {
                 observe_labels,
                 observe_transcript,
                 observe_public,
+                observe_public_overrides,
                 name: name.clone(),
                 address,
                 pin,
@@ -2238,6 +2271,8 @@ impl PeersMap {
                             observe_labels: rule.is_some_and(|r| r.observe_labels),
                             observe_transcript: rule.is_some_and(|r| r.observe_transcript),
                             observe_public: rule.is_some_and(|r| r.observe_public),
+                            observe_public_overrides: rule
+                                .is_some_and(|r| r.observe_public_overrides),
                             name: canonical.clone(),
                             address: String::new(),
                             pin: Some(norm_pin.clone()),
