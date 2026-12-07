@@ -31,17 +31,32 @@ impl Scope {
         targets: Option<&[String]>,
         effective_labels: bool,
     ) -> Result<Self, Error> {
+        Self::intersect_targets(node, peer, targets, None, effective_labels)
+    }
+    pub fn intersect_targets(
+        node: &str,
+        peer: &str,
+        node_targets: Option<&[String]>,
+        hub_targets: Option<&[String]>,
+        effective_labels: bool,
+    ) -> Result<Self, Error> {
         if !valid_node(node) || peer.is_empty() || peer.len() > 512 {
             return Err(Error::InvalidSource);
         }
-        let targets = targets
-            .map(|values| {
-                values
-                    .iter()
-                    .map(|value| canonical_endpoint(value, node).ok_or(Error::InvalidSource))
-                    .collect::<Result<BTreeSet<_>, _>>()
-            })
-            .transpose()?;
+        let canonicalize = |values: &[String]| -> Result<BTreeSet<String>, Error> {
+            values
+                .iter()
+                .map(|value| canonical_endpoint(value, node).ok_or(Error::InvalidSource))
+                .collect()
+        };
+        let node_set = node_targets.map(canonicalize).transpose()?;
+        let hub_set = hub_targets.map(canonicalize).transpose()?;
+        let targets = match (node_set, hub_set) {
+            (Some(a), Some(b)) => Some(a.intersection(&b).cloned().collect()),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         let encoded = serde_json::to_vec(&(1, node, peer, &targets, effective_labels))
             .map_err(|_| Error::InvalidSource)?;
         let fingerprint = hex::encode(Sha256::digest(encoded));
@@ -51,6 +66,11 @@ impl Scope {
             effective_labels,
             fingerprint,
         })
+    }
+    pub fn targets_vec(&self) -> Option<Vec<String>> {
+        self.targets
+            .as_ref()
+            .map(|set| set.iter().cloned().collect())
     }
     pub fn node(&self) -> &str {
         &self.node

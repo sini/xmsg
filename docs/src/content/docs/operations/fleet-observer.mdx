@@ -333,6 +333,17 @@ bytes to `/fed/v2/observe/relay/answer/{id}` with `xmsg-observe-kind` and
 `xmsg-observe-status` routing headers. Answers are bound to the expected TLS leaf,
 read kind, and one live request, and are consumed once.
 
+For a non-leaf node (`leaf: false` on the hub's peer entry), the hub instead
+dials the node directly and sends `POST /fed/v2/observe/relay/push` with a JSON
+body (`control`, `hub_targets`, `collector_spki`, `executor`) capped at
+`MAX_CONTROL + 16 KiB`. Over-cap push bodies fail with HTTP 400 (`invalid`)
+before dialing. The node admits the hub over mTLS, enforces the node's own
+collector policy (including `deny` and pending revocation marks) and the
+canonical intersection of node and `hub_targets`, and returns the DTO in the
+push response (`pending` stays 0 on the hub). Both transports share the eight
+hub read slots, per-pair single-flight guard, and `observe:<collector>` rate
+budget.
+
 The hub permits eight waiting reads, one per leaf/collector pair, and at most
 4 MiB of transient buffers. Queries are at most 1024 bytes, control envelopes
 8 KiB, IDs 64 ASCII bytes, routing headers 1 KiB, and DTO bodies 256 KiB. Direct
@@ -342,7 +353,8 @@ message-delivery slots. Request deadlines are five seconds; nothing is spooled
 to disk or retried as a custody message.
 
 Fixed failures distinguish `busy` (429, retry after two seconds), `unsupported`
-(501, explicit leaf refusal), `unreachable` (503, no current capable poll or
+(501, explicit leaf refusal or 404/405/501 from an older pushed node),
+`unreachable` (503, no current capable poll, failed/closed node dial, or
 expired budget), `denied` (403), and `invalid` (400). A completed advertising
 poll does not authorize a later legacy poll. An offline leaf is not evidence
 of unsupported software, empty traffic, or healthy inactivity. Cancellation

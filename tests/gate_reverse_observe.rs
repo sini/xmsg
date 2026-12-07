@@ -5060,3 +5060,421 @@ async fn ualw_control_validate_rejects_non_hex_collector_spki() {
     ctrl.collector_spki = Some("ab".into());
     assert!(!xmsg::observe_relay::test_hooks::validate_control(&ctrl));
 }
+
+async fn push_fixture(transcript: bool) -> (RelayFixture, std::net::SocketAddr, AbortTask) {
+    let f = RelayFixture::with_transcript(
+        Identity::new(),
+        Identity::new(),
+        Identity::new(),
+        transcript,
+    )
+    .await;
+    let (address, listener) = leaf_listener(&f).await;
+    reload(&f.state, |c| {
+        c["peers"][&f.leaf.node]["leaf"] = json!(false);
+        c["peers"][&f.leaf.node]["address"] = json!(address.to_string());
+        c["peers"][&f.collector.node]["observe_labels"] = json!(true);
+        c["peers"][&f.collector.node]["observe_transcript"] = json!(true);
+        c["peers"][&f.collector.node]["observe_public"] = json!(true);
+    });
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]["observe_labels"] = json!(true);
+        c["peers"][&f.collector.node]["observe_transcript"] = json!(true);
+        c["peers"][&f.collector.node]["observe_public"] = json!(true);
+    });
+    (f, address, listener)
+}
+
+async fn send_push_raw(
+    address: std::net::SocketAddr,
+    client: &Identity,
+    server: &Identity,
+    body: &[u8],
+) -> (u16, Vec<u8>) {
+    request_to(
+        address,
+        server,
+        client,
+        "POST",
+        "/fed/v2/observe/relay/push",
+        body.to_vec(),
+        &[("content-type", "application/json")],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn rs1a_non_leaf_push_serves_reads_and_keeps_pending_zero() {
+    let (f, address, _listener) = push_fixture(true).await;
+    {
+        let db = f.leaf_state.db.lock().unwrap();
+        let labeled_from = format!("alice · sender@{}", f.leaf.node);
+        db.execute(
+            "INSERT INTO messages(id,created_at,session_id,from_name,bytes,outcome) VALUES('rs1a-msg',?1,'receiver',?2,1,'queued')",
+            rusqlite::params![xmsg::storage::now_epoch_secs(), labeled_from],
+        )
+        .unwrap();
+        xmsg::storage::insert_reply(
+            &db,
+            "rs1a-msg",
+            "sender",
+            "RS1A_REPLY",
+            Some("stored"),
+            None,
+        )
+        .unwrap();
+    }
+    let gates = xmsg::observe_relay::test_hooks::controls(&f.leaf_state);
+    // No worker is started on f.leaf_state: only push can serve these reads.
+    let (s_snap, b_snap) = f
+        .request(
+            &f.collector,
+            "GET",
+            &format!("{}?v=2", f.uri("snapshot")),
+            vec![],
+            &[],
+        )
+        .await;
+    assert_eq!(s_snap, 200);
+    let direct_snap = request_to(
+        address,
+        &f.leaf,
+        &f.collector,
+        "GET",
+        "/fed/v2/observe/snapshot?v=2",
+        vec![],
+        &[],
+    )
+    .await;
+    assert_eq!(direct_snap.0, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&b_snap).unwrap()["endpoints"],
+        serde_json::from_slice::<Value>(&direct_snap.1).unwrap()["endpoints"]
+    );
+
+    let (s_ev, b_ev) = f
+        .request(
+            &f.collector,
+            "GET",
+            &format!("{}?v=2", f.uri("events")),
+            vec![],
+            &[],
+        )
+        .await;
+    assert_eq!(s_ev, 200);
+    let direct_ev = request_to(
+        address,
+        &f.leaf,
+        &f.collector,
+        "GET",
+        "/fed/v2/observe/events?v=2",
+        vec![],
+        &[],
+    )
+    .await;
+    assert_eq!(direct_ev.0, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&b_ev).unwrap()["events"],
+        serde_json::from_slice::<Value>(&direct_ev.1).unwrap()["events"]
+    );
+
+    let (s_rep, b_rep) = f
+        .request(
+            &f.collector,
+            "GET",
+            &format!("{}?v=2&message_id=rs1a-msg", f.uri("reply")),
+            vec![],
+            &[],
+        )
+        .await;
+    assert_eq!(s_rep, 200);
+    assert!(String::from_utf8_lossy(&b_rep).contains("RS1A_REPLY"));
+
+    let hq = serde_json::to_vec(&json!({
+        "session": harness_transcript_fixture::SESSION,
+        "scope": "1".repeat(32),
+        "page": 1
+    }))
+    .unwrap();
+    let (s_ht, _) = f
+        .request(&f.collector, "POST", &f.uri("harness-transcript"), hq, &[])
+        .await;
+    assert_eq!(s_ht, 200);
+
+    assert_eq!(xmsg::observe_relay::test_hooks::pending(&f.state), 0);
+    assert_eq!(
+        gates
+            .controls_received
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+}
+
+#[tokio::test]
+async fn rs1a_node_admission_and_bounds() {
+    let (f, address, _listener) = push_fixture(false).await;
+    let valid_push = || {
+        let mut ctrl = policy_control(&f);
+        ctrl.id = format!("rs1a-{}", ulid::Ulid::new());
+        ctrl.collector_spki = Some(f.collector.pin.clone());
+        serde_json::to_vec(&json!({
+            "control": ctrl,
+            "hub_targets": null,
+            "collector_spki": f.collector.pin,
+            "executor": null
+        }))
+        .unwrap()
+    };
+
+    // Positive control.
+    assert_eq!(
+        send_push_raw(address, &f.hub, &f.leaf, &valid_push())
+            .await
+            .0,
+        200
+    );
+
+    // executor non-null on non-list kind -> 400 Invalid.
+    let mut ctrl = policy_control(&f);
+    ctrl.id = "rs1a-exec".into();
+    let bad_exec = serde_json::to_vec(&json!({
+        "control": ctrl,
+        "hub_targets": null,
+        "collector_spki": f.collector.pin,
+        "executor": {"actor": {}}
+    }))
+    .unwrap();
+    assert_eq!(
+        send_push_raw(address, &f.hub, &f.leaf, &bad_exec).await.0,
+        400
+    );
+
+    // Body > MAX_CONTROL + 16 KiB -> 400 Invalid.
+    let over = vec![b' '; 4096 + 16 * 1024 + 1];
+    assert_eq!(send_push_raw(address, &f.hub, &f.leaf, &over).await.0, 400);
+
+    // Hub IP outside `from` -> 403.
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.hub.node]["from"] = json!(["10.0.0.0/8"]);
+    });
+    assert_eq!(
+        send_push_raw(address, &f.hub, &f.leaf, &valid_push())
+            .await
+            .0,
+        403
+    );
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.hub.node]
+            .as_object_mut()
+            .unwrap()
+            .remove("from");
+    });
+
+    // Authenticated peer P pushing a control naming hub H != P -> 403.
+    let other_hub = Identity::new();
+    reload(&f.leaf_state, |c| {
+        c["peers"][&other_hub.node] = other_hub.peer("127.0.0.1:1", &["list"], false);
+    });
+    assert_eq!(
+        send_push_raw(address, &other_hub, &f.leaf, &valid_push())
+            .await
+            .0,
+        403
+    );
+
+    // deny.spkis on collector_spki -> 403.
+    let pin = f.collector.pin.clone();
+    reload(&f.leaf_state, |c| c["deny"] = json!({"spkis": [pin]}));
+    assert_eq!(
+        send_push_raw(address, &f.hub, &f.leaf, &valid_push())
+            .await
+            .0,
+        403
+    );
+    reload(&f.leaf_state, |c| {
+        c.as_object_mut().unwrap().remove("deny");
+    });
+
+    // Pending revocation mark on collector -> 403.
+    let dev = xmsg::pairing::auth::device_id_from_pin(&f.collector.pin).unwrap();
+    let revocations = xmsg::pairing::store::revocations_for_db(&f.leaf_state.db);
+    {
+        let db = f.leaf_state.db.lock().unwrap();
+        xmsg::pairing::store::block_device_with_marks(
+            &db,
+            &dev,
+            xmsg::storage::now_epoch_secs(),
+            Some(&revocations),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        send_push_raw(address, &f.hub, &f.leaf, &valid_push())
+            .await
+            .0,
+        403
+    );
+}
+
+#[tokio::test]
+async fn rs1a_targets_on_both_hops_and_validate_dto_transport_arms() {
+    // Queue transport arm: validate_dto keeps fail-closed refusal when scope.has_targets() (OQ-3).
+    let public_dto = serde_json::to_vec(&json!({
+        "v": 2,
+        "node": "leaf",
+        "scope": "00",
+        "observed_at": 1,
+        "replies": [],
+        "has_more": false,
+        "next_after": 0
+    }))
+    .unwrap();
+    assert_eq!(
+        xmsg::observe_relay::test_hooks::validate_public_reply_dto_with_targets(
+            &public_dto,
+            "v=2&audience=public&message_id=m1",
+            true,
+            Some(vec!["s1".to_owned()]),
+        ),
+        Err("denied"),
+        "queue transport must keep fail-closed public refusal under hub targets"
+    );
+
+    // Push transport arm: hub targets ["s1"] and node canonical ["s1@<node>"] serve public reply.
+    let (f, address, _listener) = push_fixture(false).await;
+    {
+        let pub_dir = f._dir.path().join("pub");
+        std::fs::create_dir_all(&pub_dir).unwrap();
+        let cfg = xmsg::public_selection::Config {
+            public_roots: vec![pub_dir.clone()],
+            private_roots: Vec::new(),
+            rules: std::collections::BTreeSet::from([xmsg::public_selection::Rule::Repo]),
+            label_boundary: Default::default(),
+            name_patterns: Vec::new(),
+            cli_override_boundary: None,
+            launch_journal: None,
+        };
+        let mk_obs = |sid: &str, gen: &str| xmsg::public_selection::Observation {
+            harness: xmsg::public_selection::Harness::Codex,
+            key: xmsg::public_selection::Key::new(sid, gen),
+            tuple: format!("[\"{sid}\",\"{gen}\"]"),
+            name: sid.to_owned(),
+            ancestors: Vec::new(),
+            cwd: pub_dir.clone(),
+            position: Some(1),
+        };
+        let mut db = f.leaf_state.db.lock().unwrap();
+        let now = xmsg::storage::now_epoch_secs();
+        xmsg::public_selection::reconcile(
+            &mut db,
+            &cfg,
+            &[mk_obs("s1", "g1"), mk_obs("s2", "g2")],
+            now,
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages(id,created_at,session_id,from_name,bytes,outcome) VALUES('m-pub',?1,'s1','s2',1,'queued')",
+            [now],
+        )
+        .unwrap();
+        drop(db);
+        let db = f.leaf_state.db.lock().unwrap();
+        xmsg::public_selection::stamp_record_for_sessions(&db, "m-pub", &["s1", "s2"]).unwrap();
+        xmsg::storage::insert_reply(&db, "m-pub", "s1", "PUB_IN_TARGET", Some("stored"), None)
+            .unwrap();
+    }
+
+    // Hub ["s1"], node None: s2 is outside ["s1"] -> node refuses 403.
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]["targets"] = json!(["s1"]);
+    });
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]
+            .as_object_mut()
+            .unwrap()
+            .remove("targets");
+    });
+    let pub_uri = format!("{}?v=2&audience=public&message_id=m-pub", f.uri("reply"));
+    let (s_hub_only, _) = f.request(&f.collector, "GET", &pub_uri, vec![], &[]).await;
+    assert_eq!(
+        s_hub_only, 403,
+        "hub-only target must refuse outside counterparty at node"
+    );
+
+    // Hub ["s1"], node ["s1@<node>"]: s2 is outside ["s1"] -> node refuses 403.
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]["targets"] = json!([format!("s1@{}", f.leaf.node)]);
+    });
+    let (s_outside, _) = f.request(&f.collector, "GET", &pub_uri, vec![], &[]).await;
+    assert_eq!(s_outside, 403, "counterparty s2 outside s1 must refuse");
+
+    // Hub ["s1", "s2"], node ["s1@<node>", "s2@<node>"]: both endpoints in canonical intersection -> 200.
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]["targets"] = json!(["s1", "s2"]);
+    });
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]["targets"] =
+            json!([format!("s1@{}", f.leaf.node), format!("s2@{}", f.leaf.node)]);
+    });
+    let (s_ok, b_ok) = f.request(&f.collector, "GET", &pub_uri, vec![], &[]).await;
+    assert_eq!(s_ok, 200);
+    assert!(String::from_utf8_lossy(&b_ok).contains("PUB_IN_TARGET"));
+
+    // Parity with direct read under the same targets.
+    let direct = request_to(
+        address,
+        &f.leaf,
+        &f.collector,
+        "GET",
+        "/fed/v2/observe/reply?v=2&audience=public&message_id=m-pub",
+        vec![],
+        &[],
+    )
+    .await;
+    assert_eq!(direct.0, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&b_ok).unwrap()["replies"],
+        serde_json::from_slice::<Value>(&direct.1).unwrap()["replies"]
+    );
+}
+
+#[tokio::test]
+async fn rs1a_hub_failure_mapping_and_slot_release() {
+    let (f, _address, listener) = push_fixture(false).await;
+    // Drop node listener -> 503 Unreachable, reservations released.
+    drop(listener);
+    let (s_closed, _) = f
+        .request(
+            &f.collector,
+            "GET",
+            &format!("{}?v=2", f.uri("snapshot")),
+            vec![],
+            &[],
+        )
+        .await;
+    assert_eq!(s_closed, 503);
+    assert_eq!(
+        xmsg::observe_relay::test_hooks::reservations(&f.state),
+        (0, 0)
+    );
+
+    // Hub targets over MAX_PUSH_BODY -> 400 Invalid, reservations released.
+    let huge_targets: Vec<String> = (0..500).map(|i| format!("session-{i:040}")).collect();
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]["targets"] = json!(huge_targets);
+    });
+    let (s_huge, _) = f
+        .request(
+            &f.collector,
+            "GET",
+            &format!("{}?v=2", f.uri("snapshot")),
+            vec![],
+            &[],
+        )
+        .await;
+    assert_eq!(s_huge, 400);
+    assert_eq!(
+        xmsg::observe_relay::test_hooks::reservations(&f.state),
+        (0, 0)
+    );
+}
