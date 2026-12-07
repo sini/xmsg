@@ -2330,6 +2330,12 @@ impl CodexRuntime {
     pub fn clear_restart_recovery(&mut self, root_id: &str) {
         self.restart.remove(root_id);
     }
+
+    pub fn update_restart_recovery_generation(&mut self, root_id: &str, generation: u64) {
+        if let Some(entry) = self.restart.get_mut(root_id) {
+            entry.generation = generation;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2387,7 +2393,8 @@ pub fn awaiting_startup_recovery(db: &Arc<Mutex<rusqlite::Connection>>) -> HashS
     rt.restart
         .iter()
         .filter(|(id, candidate)| {
-            !rt.store.is_revoked(id)
+            !rt.store.has_root(id)
+                && !rt.store.is_revoked(id)
                 && crate::storage::codex_startup_pending_generation(
                     &conn,
                     id,

@@ -273,6 +273,10 @@
         "platforms": [
           "linux"
         ]
+      },
+      {
+        "tests": 4,
+        "desc": "Codex root restart continuity gate probes (queue drain, pid reuse, failed key, multi-root)"
       }
     ]
   },
