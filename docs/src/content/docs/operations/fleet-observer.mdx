@@ -938,6 +938,18 @@ From a leaf's `"observe"` grant, `lib.fleet` automatically derives:
 - the collector's `outbound_only = true` `relay` source entry in
   `collectorSourcesFor`.
 
+A non-leaf node the collector cannot dial (for example a tailnet-only host seen
+from a pod) is relayed too, once the collector declares the networks it reaches
+with `nodes.<collector>.networks`. Each node is then direct on a shared
+`addresses.<network>`, or relayed through the first hub in its `acceptRelayed`
+(nix-config's `relayedBy`) that the collector reaches, or through its
+`observeHub` override. The hub and the node both get the route triple, and the
+collector gets one `relay` source (without `outbound_only`) per relayed node.
+Peering does not prove that an `observeHub` can dial the node: if it cannot,
+that node reads `Unavailable`. Relaying a non-leaf needs hub and node binaries
+with the relay push route (planned), so deploy those before setting `networks`.
+See [derived observation routing](/operations/fleet-topology/#derived-observation-routing).
+
 Worked example for a service node (`matrix-xmsg.bitstream`) and a relayed leaf
 (`xmsg-gateway.leaves` behind hub `sini.cortex`):
 

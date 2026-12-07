@@ -1607,6 +1607,8 @@ let
     ))
   ];
 
+  relayDerivedChecks = import ./relay-derived.nix { inherit lib fleet; };
+
   u2Checks = import ./u2.nix {
     inherit
       pkgs
@@ -2175,7 +2177,8 @@ let
     ++ serviceAndLeafObserveChecks
     ++ transcriptChecks
     ++ publicOverridesChecks
-    ++ publicChecks;
+    ++ publicChecks
+    ++ relayDerivedChecks;
   failures = lib.filter (c: !c.ok) allChecks;
 in
 if failures == [ ] then
