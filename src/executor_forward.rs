@@ -5,7 +5,8 @@
 //! After the write the only answers are the executor's reply or `effect_unknown`.
 //!
 //! `list`, `status` and `result` require `executor_observe`. `dispatch` and `stop` require
-//! `execute` and carry the collector's original Unix-millisecond timestamp. Forwarding is off
+//! `execute`; `approve` requires its own peer right and a node-local approval channel.
+//! Effects carry the collector's original Unix-millisecond timestamp. Forwarding is off
 //! unless `xmsg serve --executor-forward-socket` names the executor's lifecycle socket.
 
 use rusqlite::{params, Connection};
@@ -36,8 +37,15 @@ CREATE INDEX IF NOT EXISTS executor_forward_audit_class_at ON executor_forward_a
 #[derive(Clone, Debug)]
 pub struct Config {
     pub socket: PathBuf,
+    pub approval: Option<ApprovalConfig>,
     pub read_retention_secs: u64,
     pub effect_retention_secs: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ApprovalConfig {
+    pub socket: PathBuf,
+    pub credential_file: PathBuf,
 }
 
 type Db = Mutex<Connection>;
@@ -175,6 +183,7 @@ fn right(verb: &str) -> Option<&'static str> {
     match verb {
         "list" | "status" | "result" => Some("executor_observe"),
         "dispatch" | "stop" => Some("execute"),
+        "approve" => Some("approve"),
         _ => None,
     }
 }
@@ -318,40 +327,32 @@ pub(crate) fn forward(
     let Some(target) = configured(db) else {
         return refuse("forwarding_off", Outcome::Refused);
     };
-    let envelope = Envelope {
-        request: &call.request,
-        remote: Remote {
-            principal: &principal,
+    let outcome = if call.verb == "approve" {
+        match forward_approval(
+            &target,
+            call,
             peer,
+            &principal,
             requested_at,
-        },
-    };
-    let Ok(mut payload) = serde_json::to_vec(&envelope) else {
-        return refuse("encode", Outcome::Refused);
-    };
-    payload.push(b'\n');
-    let budget = deadline
-        .checked_duration_since(Instant::now())
-        .unwrap_or(Duration::ZERO);
-    use crate::mission_control::executor_wire::{exchange_line, ExchangeError};
-    let outcome = match exchange_line(
-        &target.socket,
-        &payload,
-        MAX_REPLY_BYTES,
-        budget,
-        recheck,
-        || {},
-    ) {
-        Err(ExchangeError::Withdrawn) => return refuse("peers_changed", Outcome::Refused),
-        Err(ExchangeError::Unreachable | ExchangeError::Unattested) => {
-            return refuse("executor_unreachable", Outcome::Unreachable)
+            deadline,
+            recheck,
+        ) {
+            Ok(outcome) => outcome,
+            Err((reason, outcome)) => return refuse(reason, outcome),
         }
-        Err(ExchangeError::MalformedRequest) => return refuse("encode", Outcome::Refused),
-        Err(ExchangeError::Ambiguous) => Outcome::EffectUnknown,
-        Ok(line) => String::from_utf8(line)
-            .ok()
-            .and_then(|line| RawValue::from_string(line).ok())
-            .map_or(Outcome::EffectUnknown, Outcome::Forwarded),
+    } else {
+        match forward_lifecycle(
+            &target,
+            call,
+            peer,
+            &principal,
+            requested_at,
+            deadline,
+            recheck,
+        ) {
+            Ok(outcome) => outcome,
+            Err((reason, outcome)) => return refuse(reason, outcome),
+        }
     };
     let label = match outcome {
         Outcome::Forwarded(_) => "forwarded",
@@ -365,6 +366,206 @@ pub(crate) fn forward(
         );
     }
     outcome
+}
+
+type ForwardResult = Result<Outcome, (&'static str, Outcome)>;
+
+fn forward_lifecycle(
+    target: &Config,
+    call: &Decoded,
+    peer: &str,
+    principal: &str,
+    requested_at: i64,
+    deadline: Instant,
+    recheck: impl FnOnce() -> bool,
+) -> ForwardResult {
+    let envelope = Envelope {
+        request: &call.request,
+        remote: Remote {
+            principal,
+            peer,
+            requested_at,
+        },
+    };
+    let Ok(mut payload) = serde_json::to_vec(&envelope) else {
+        return Err(("encode", Outcome::Refused));
+    };
+    payload.push(b'\n');
+    let budget = deadline
+        .checked_duration_since(Instant::now())
+        .unwrap_or(Duration::ZERO);
+    use crate::mission_control::executor_wire::{exchange_line, ExchangeError};
+    Ok(
+        match exchange_line(
+            &target.socket,
+            &payload,
+            MAX_REPLY_BYTES,
+            budget,
+            recheck,
+            || {},
+        ) {
+            Err(ExchangeError::Withdrawn) => return Err(("peers_changed", Outcome::Refused)),
+            Err(ExchangeError::Unreachable | ExchangeError::Unattested) => {
+                return Err(("executor_unreachable", Outcome::Unreachable))
+            }
+            Err(ExchangeError::MalformedRequest) => return Err(("encode", Outcome::Refused)),
+            Err(ExchangeError::Ambiguous) => Outcome::EffectUnknown,
+            Ok(line) => String::from_utf8(line)
+                .ok()
+                .and_then(|line| RawValue::from_string(line).ok())
+                .map_or(Outcome::EffectUnknown, Outcome::Forwarded),
+        },
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalArgs {
+    approval_id: String,
+    operation_digest: String,
+    option_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields, rename_all = "snake_case")]
+enum ApprovalTarget {
+    Turn {
+        session_id: String,
+        generation: u64,
+        turn_id: String,
+    },
+}
+
+fn forward_approval(
+    target: &Config,
+    call: &Decoded,
+    peer: &str,
+    principal: &str,
+    requested_at: i64,
+    deadline: Instant,
+    recheck: impl FnOnce() -> bool,
+) -> ForwardResult {
+    use crate::mission_control::executor_wire::{
+        approval_decide_call, approval_pending_call, ApprovalChannelDecideParams,
+        ApprovalChannelDecisionCarrier, ControlReply, ExchangeError, NativePendingView, WireReply,
+    };
+
+    let config = target
+        .approval
+        .as_ref()
+        .ok_or(("approval_off", Outcome::Refused))?;
+    if call.actor.class != "owner" {
+        return Err(("approval_owner_required", Outcome::Refused));
+    }
+    let invalid = || ("approval_shape", Outcome::Refused);
+    let inner: Inner = serde_json::from_str(call.request.get()).map_err(|_| invalid())?;
+    let ApprovalTarget::Turn {
+        session_id,
+        generation,
+        turn_id,
+    } = serde_json::from_value(inner.target.ok_or_else(invalid)?).map_err(|_| invalid())?;
+    let args: ApprovalArgs = serde_json::from_value(inner.args).map_err(|_| invalid())?;
+    if inner.version != 1 || inner.deadline.is_some() {
+        return Err(invalid());
+    }
+    let pending = exchange_node_approval(
+        config,
+        &approval_pending_call(&session_id, generation),
+        deadline,
+        || true,
+    )
+    .map_err(|_| ("approval_pending_unavailable", Outcome::Unreachable))?;
+    let pending = match serde_json::from_slice::<WireReply<Option<NativePendingView>>>(&pending) {
+        Ok(WireReply::Ok {
+            result: Some(pending),
+        }) => pending,
+        Ok(_) => return Err(("approval_stale", Outcome::Refused)),
+        Err(_) => return Err(("approval_pending_unavailable", Outcome::Unreachable)),
+    };
+    if pending.approval_id != args.approval_id
+        || pending.operation_digest != args.operation_digest
+        || pending.binding.identity.session_id != session_id
+        || pending.binding.identity.generation != generation
+        || pending.turn_id != turn_id
+        || pending.expires_at <= chrono::Utc::now().timestamp()
+        || !pending
+            .options
+            .iter()
+            .any(|option| option.option_id == args.option_id && option.kind == "allow_once")
+    {
+        return Err(("approval_stale", Outcome::Refused));
+    }
+    let carrier = ApprovalChannelDecisionCarrier::MissionControl {
+        issuer: peer.to_owned(),
+        subject: format!("{}#{}", call.actor.iss, call.actor.sub),
+        actor: principal.to_owned(),
+    };
+    let decision = approval_decide_call(&ApprovalChannelDecideParams {
+        request_id: &call.request_id,
+        session_id: &session_id,
+        generation,
+        turn_id: &turn_id,
+        approval_id: &args.approval_id,
+        operation_digest: &args.operation_digest,
+        policy_revision: &pending.policy_revision.to_string(),
+        expires_at: pending.expires_at,
+        option_id: &args.option_id,
+        decision: "allow_once",
+        confirmed_at: requested_at.div_euclid(1_000),
+        carrier: Some(&carrier),
+    })
+    .map_err(|_| invalid())?;
+    Ok(
+        match exchange_node_approval(config, &decision, deadline, recheck) {
+            Err(ExchangeError::Withdrawn) => return Err(("peers_changed", Outcome::Refused)),
+            Err(ExchangeError::Unreachable | ExchangeError::Unattested) => {
+                return Err(("approval_unreachable", Outcome::Unreachable))
+            }
+            Err(ExchangeError::MalformedRequest) => return Err(invalid()),
+            Err(ExchangeError::Ambiguous) => Outcome::EffectUnknown,
+            Ok(line) => {
+                let valid = match serde_json::from_slice::<WireReply<ControlReply>>(&line) {
+                    Ok(WireReply::Ok { result }) => result.request_id == call.request_id,
+                    Ok(WireReply::Error { .. }) => true,
+                    Err(_) => false,
+                };
+                if valid {
+                    String::from_utf8(line)
+                        .ok()
+                        .and_then(|line| RawValue::from_string(line).ok())
+                        .map_or(Outcome::EffectUnknown, Outcome::Forwarded)
+                } else {
+                    Outcome::EffectUnknown
+                }
+            }
+        },
+    )
+}
+
+fn exchange_node_approval(
+    config: &ApprovalConfig,
+    body: &impl Serialize,
+    deadline: Instant,
+    recheck: impl FnOnce() -> bool,
+) -> Result<Vec<u8>, crate::mission_control::executor_wire::ExchangeError> {
+    use crate::mission_control::executor_wire::{
+        exchange_line, read_approval_proof, ExchangeError,
+    };
+
+    let mut frame =
+        read_approval_proof(&config.credential_file).map_err(|_| ExchangeError::Unreachable)?;
+    frame.push(b'\n');
+    serde_json::to_writer(&mut frame, body).map_err(|_| ExchangeError::MalformedRequest)?;
+    frame.push(b'\n');
+    let budget = deadline.saturating_duration_since(Instant::now());
+    exchange_line(
+        &config.socket,
+        &frame,
+        MAX_REPLY_BYTES,
+        budget,
+        recheck,
+        || {},
+    )
 }
 
 /// Deletes `read` rows older than `read_secs` and `effect` rows older than `effect_secs`,

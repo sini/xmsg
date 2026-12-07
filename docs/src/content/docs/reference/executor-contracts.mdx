@@ -1114,13 +1114,26 @@ The collector stores that value once and uses the stored value when submitting.
 It does not automatically retry submissions. The executor checks
 replay first, then refuses new
 effect requests older than `remote_request_max_age_secs` (default 86400) or
-more than `remote_clock_skew_secs` into the future (default 30). Remote `approve` and
+more than `remote_clock_skew_secs` into the future (default 30). Remote
 `events` are refused (`not_supported`) for now.
+
+#### Remote approval
+
+<Status id="mission-control.remote-executor-approval" />
+
+Remote `approve` uses the node's approval channel. It requires the peer's
+`approve` right and an explicit executor `approve` grant for the remote
+principal on the session, turn, or `node_sessions`. The node matches the
+approval ID, operation digest, turn, generation and allow-once option against
+the pending approval, including expiry. The executor checks the grant before
+recording the decision. The approval credential stays on the node, and
+remote requests on the executor lifecycle socket still require the approval
+channel. Local Mission Control approvals keep their existing authorization.
 
 A remote principal finds only the grants written for it. Without one it sees
 only the sessions it dispatched. The opt-in grant target
 `{"kind": "node_sessions"}` matches every execution and turn on this executor,
-whoever dispatched it; it loads only with `status`, `result`, or `stop`, so a
+whoever dispatched it; it loads only with `status`, `result`, `stop`, or `approve`, so a
 `node_sessions` grant with any other verb, `dispatch` included, is a
 configuration error. It never makes the caller `owner`.
 

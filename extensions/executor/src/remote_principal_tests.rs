@@ -367,11 +367,11 @@ fn node_sessions_matches_executions_and_turns_never_a_team() {
     assert!(serde_json::from_value::<GrantTarget>(json!({"kind":"node_sessions","x":1})).is_err());
 }
 
-// The remote lifecycle stage adds stop to the read-only node_sessions verbs.
+// Remote approval extends the staged node_sessions verbs.
 #[test]
 fn node_sessions_accepts_stop_but_refuses_dispatch_and_later_verbs() {
     let f = base();
-    for verb in [Verb::Status, Verb::Result, Verb::Stop] {
+    for verb in [Verb::Status, Verb::Result, Verb::Stop, Verb::Approve] {
         let c = configuration(
             &f,
             true,
@@ -379,13 +379,7 @@ fn node_sessions_accepts_stop_but_refuses_dispatch_and_later_verbs() {
         );
         assert_eq!(c.control.validate_config(false), Ok(()), "{verb:?}");
     }
-    for verb in [
-        Verb::Dispatch,
-        Verb::Approve,
-        Verb::Events,
-        Verb::Send,
-        Verb::List,
-    ] {
+    for verb in [Verb::Dispatch, Verb::Events, Verb::Send, Verb::List] {
         let c = configuration(
             &f,
             true,

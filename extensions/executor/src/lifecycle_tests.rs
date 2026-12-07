@@ -6867,3 +6867,70 @@ fn fail_before_launch_settles_reserved_execution_as_failed() {
     assert_eq!(session_state, "failed");
     assert_eq!(exec_state, "failed");
 }
+
+#[test]
+fn remote_approval_needs_an_explicit_grant_before_it_consumes_pending() {
+    let mut f = fixture();
+    let pending = pending_decision(&mut f);
+    let remote = "remote:collector/https://issuer.example.test#subject";
+    let mut wire = serde_json::to_value(&pending).unwrap();
+    wire["carrier"] = serde_json::json!({
+        "kind": "mission_control",
+        "issuer": "collector",
+        "subject": "https://issuer.example.test#subject",
+        "actor": remote,
+    });
+    let call: crate::approval::ApprovalChannelDecisionCall = serde_json::from_value(wire).unwrap();
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_ungranted_decision BEFORE INSERT ON decisions
+         BEGIN SELECT RAISE(ABORT, 'decision insert before grant'); END;",
+        )
+        .unwrap();
+    assert!(matches!(
+        f.service
+            .native_approval(peer(), APPROVAL_PROOF, call.clone()),
+        Err(ErrorCode::GrantDenied)
+    ));
+    assert_eq!(decision_count(&f), 0);
+    assert!(attention_status(&f).attention.pending_approval.is_some());
+
+    {
+        let journal = f.service.journal.lock().unwrap();
+        journal
+            .db
+            .execute_batch("DROP TRIGGER reject_ungranted_decision;")
+            .unwrap();
+        let body: String = journal
+            .db
+            .query_row("SELECT body FROM configuration", [], |row| row.get(0))
+            .unwrap();
+        let mut configuration: OwnerConfig = serde_json::from_str(&body).unwrap();
+        configuration.grants.push(crate::auth::Grant {
+            principal: remote.to_owned(),
+            verb: crate::protocol::Verb::Approve,
+            target: crate::auth::GrantTarget::NodeSessions {},
+        });
+        configuration.validate_with_bridge(true).unwrap();
+        journal
+            .db
+            .execute(
+                "UPDATE configuration SET body=?1",
+                [serde_json::to_string(&configuration).unwrap()],
+            )
+            .unwrap();
+    }
+    f.service
+        .native_approval(peer(), APPROVAL_PROOF, call)
+        .unwrap();
+    assert_eq!(decision_count(&f), 1);
+    let attention = attention_status(&f).attention;
+    assert!(attention.pending_approval.is_none());
+    let decider = serde_json::to_value(attention.last_decision.unwrap().decider).unwrap();
+    assert_eq!(decider["carrier"]["actor"], remote);
+    assert_eq!(decider["carrier"]["issuer"], "collector");
+}

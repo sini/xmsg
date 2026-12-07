@@ -309,6 +309,14 @@ pub struct ServeArgs {
     #[arg(long, env = "XMSG_EXECUTOR_FORWARD_SOCKET")]
     pub executor_forward_socket: Option<PathBuf>,
 
+    /// Node-local approval socket for remote Decide.
+    #[arg(long, requires_all = ["executor_forward_socket", "approval_credential_file"])]
+    pub approval_socket: Option<PathBuf>,
+
+    /// Node-local approval credential file for remote Decide.
+    #[arg(long, requires = "approval_socket")]
+    pub approval_credential_file: Option<PathBuf>,
+
     /// Keep forwarded read rows in the node's executor forward audit this long (seconds).
     #[arg(long, default_value_t = xmsg::executor_forward::DEFAULT_READ_RETENTION_SECS)]
     pub executor_forward_read_retention_secs: u64,
@@ -2175,8 +2183,23 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
                 )
                 .into());
             }
+            let approval = args
+                .approval_socket
+                .as_ref()
+                .zip(args.approval_credential_file.as_ref())
+                .map(|(socket, credential)| {
+                    if !socket.is_absolute() || !credential.is_absolute() {
+                        return Err("approval socket and credential file must be absolute");
+                    }
+                    Ok(xmsg::executor_forward::ApprovalConfig {
+                        socket: socket.clone(),
+                        credential_file: credential.clone(),
+                    })
+                })
+                .transpose()?;
             let config = xmsg::executor_forward::Config {
                 socket: socket.clone(),
+                approval,
                 read_retention_secs: args.executor_forward_read_retention_secs,
                 effect_retention_secs: args.executor_forward_effect_retention_secs,
             };

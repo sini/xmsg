@@ -1111,6 +1111,19 @@ each is off by default.
    can stop sessions launched by other principals (see
    [Executor contracts](/reference/executor-contracts/#remote-principal)).
 
+#### Remote approval forwarding
+
+<Status id="mission-control.remote-executor-approval" />
+
+To enable the node side, add both
+`--approval-socket <absolute path>` and
+`--approval-credential-file <absolute path>` to the node's `xmsg serve`
+arguments, grant the direct collector peer `approve`, and configure an
+executor `approve` grant for its remote principal. Keep the credential file on the
+executor node. The collector sends the turn selector, approval ID, operation
+digest and allow-once option ID with the action's Unix-millisecond
+`requested_at`. Remote Decide from the Mission Control browser is planned.
+
 Then list the node in the collector's `mission_control.remote_executors`:
 
 ```json

@@ -984,7 +984,7 @@ pub(crate) enum ApprovalChannelError {
     EffectUnknown,
 }
 
-fn read_approval_proof(path: &std::path::Path) -> Result<Vec<u8>, ApprovalChannelError> {
+pub(crate) fn read_approval_proof(path: &std::path::Path) -> Result<Vec<u8>, ApprovalChannelError> {
     let raw = std::fs::read(path).map_err(|_| ApprovalChannelError::Unreachable)?;
     let trimmed = raw
         .strip_suffix(b"\n")
@@ -1070,19 +1070,9 @@ pub(crate) fn approval_pending(
     session_id: &str,
     generation: u64,
 ) -> Result<Option<NativePendingView>, ApprovalChannelError> {
-    #[derive(Serialize)]
-    struct Query<'a> {
-        operation: &'static str,
-        session_id: &'a str,
-        generation: u64,
-    }
     exchange_approval(
         door,
-        &Query {
-            operation: "pending",
-            session_id,
-            generation,
-        },
+        &approval_pending_call(session_id, generation),
         |stream, frame| {
             stream
                 .write_all(frame)
@@ -1092,6 +1082,20 @@ pub(crate) fn approval_pending(
                 .map_err(|_| ApprovalChannelError::EffectUnknown)
         },
     )
+}
+
+pub(crate) fn approval_pending_call(session_id: &str, generation: u64) -> impl Serialize + '_ {
+    #[derive(Serialize)]
+    struct Query<'a> {
+        operation: &'static str,
+        session_id: &'a str,
+        generation: u64,
+    }
+    Query {
+        operation: "pending",
+        session_id,
+        generation,
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -1125,6 +1129,14 @@ pub(crate) fn approval_decide(
     params: &ApprovalChannelDecideParams<'_>,
     write: impl FnOnce(&mut UnixStream, &[u8]) -> Result<(), ApprovalChannelError>,
 ) -> Result<(), ApprovalChannelError> {
+    let call = approval_decide_call(params)?;
+    let reply: serde_json::Value = exchange_approval(door, &call, write)?;
+    validate_approval_reply(&reply)
+}
+
+pub(crate) fn approval_decide_call(
+    params: &ApprovalChannelDecideParams<'_>,
+) -> Result<serde_json::Value, ApprovalChannelError> {
     let mut call = serde_json::json!({
         "request": {
             "version": 1,
@@ -1155,7 +1167,10 @@ pub(crate) fn approval_decide(
         call["carrier"] =
             serde_json::to_value(carrier).map_err(|_| ApprovalChannelError::Refused("refused"))?;
     }
-    let reply: serde_json::Value = exchange_approval(door, &call, write)?;
+    Ok(call)
+}
+
+fn validate_approval_reply(reply: &serde_json::Value) -> Result<(), ApprovalChannelError> {
     let auth_state = reply
         .get("receipt")
         .and_then(|r| r.get("authorization"))

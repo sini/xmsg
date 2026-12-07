@@ -144,11 +144,12 @@ impl OwnerConfig {
                     crate::protocol::Verb::Status
                         | crate::protocol::Verb::Result
                         | crate::protocol::Verb::Stop
+                        | crate::protocol::Verb::Approve
                 )
             {
                 let verb = serde_json::to_string(&grant.verb).unwrap_or_default();
                 return Err(format!(
-                    "control.grants[{index}].target: node_sessions does not take verb {verb}; it is valid only with status, result or stop"
+                    "control.grants[{index}].target: node_sessions does not take verb {verb}; it is valid only with status, result, stop or approve"
                 ));
             }
         }

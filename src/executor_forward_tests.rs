@@ -145,6 +145,7 @@ impl Node {
         crate::executor_forward::install(
             &fed.db,
             crate::executor_forward::Config {
+                approval: None,
                 socket: executor.socket.clone(),
                 read_retention_secs: crate::executor_forward::DEFAULT_READ_RETENTION_SECS,
                 effect_retention_secs: crate::executor_forward::DEFAULT_EFFECT_RETENTION_SECS,
@@ -307,15 +308,7 @@ async fn effect_verbs_are_refused_and_audited() {
         json!({"allow":["observe","executor_observe","execute","approve","live_view","pane"]}),
     );
     let execution = json!({"kind":"execution","session_id":"session-1","generation":1});
-    for verb in [
-        "approve",
-        "events",
-        "send",
-        "steer",
-        "interrupt",
-        "resume",
-        "replace",
-    ] {
+    for verb in ["events", "send", "steer", "interrupt", "resume", "replace"] {
         let request = json!({"version":1,"request_id":format!("{verb}-1"),"target":execution,
             "verb":verb,"args":{},"deadline":null});
         assert_eq!(
@@ -699,6 +692,7 @@ async fn collector_sees_remote_sessions_over_mtls_through_the_route() {
         crate::executor_forward::install(
             &fed.db,
             crate::executor_forward::Config {
+                approval: None,
                 socket: executor.socket.clone(),
                 read_retention_secs: crate::executor_forward::DEFAULT_READ_RETENTION_SECS,
                 effect_retention_secs: crate::executor_forward::DEFAULT_EFFECT_RETENTION_SECS,
@@ -891,4 +885,90 @@ fn route_answers_map_onto_the_local_outcomes() {
         remote_reply(Ok(b"not json".to_vec())),
         Err(ExchangeError::Ambiguous)
     ));
+}
+
+#[tokio::test]
+async fn remote_approve_matches_pending_on_node_and_never_forwards_the_proof() {
+    const PROOF: &str = "synthetic-approval-proof-canary";
+    let node = Node::new(json!({"allow":["observe","approve"],"targets":["session-1"]}));
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = root.join("approval.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let credential_file = root.join("proof");
+    std::fs::write(&credential_file, PROOF).unwrap();
+    std::fs::set_permissions(&credential_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    crate::executor_forward::install(
+        &node.fed.db,
+        crate::executor_forward::Config {
+            approval: Some(crate::executor_forward::ApprovalConfig {
+                socket,
+                credential_file,
+            }),
+            socket: node.executor.socket.clone(),
+            read_retention_secs: crate::executor_forward::DEFAULT_READ_RETENTION_SECS,
+            effect_retention_secs: crate::executor_forward::DEFAULT_EFFECT_RETENTION_SECS,
+        },
+    );
+    let now = chrono::Utc::now();
+    let expires = now.timestamp() + 60;
+    let handoffs = std::thread::spawn(move || {
+        let mut observed = Vec::new();
+        for reply in [
+            json!({"status":"ok","result":{
+                "approval_id":"approval-1","binding":{"identity":{"session_id":"session-1","generation":1}},
+                "turn_id":"turn-1","operation_digest":"digest-1","policy_revision":7,
+                "expires_at":expires,"options":[{"option_id":"once","kind":"allow_once"}]
+            }}),
+            json!({"status":"error","code":"grant_denied"}),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut proof = String::new();
+            let mut body = String::new();
+            reader.read_line(&mut proof).unwrap();
+            reader.read_line(&mut body).unwrap();
+            assert_eq!(proof.trim_end(), PROOF);
+            observed.push(serde_json::from_str::<Value>(&body).unwrap());
+            writeln!(&mut stream, "{reply}").unwrap();
+        }
+        observed
+    });
+    let mut body = call(json!({"version":1,"request_id":"mc-approve-1",
+        "target":{"kind":"turn","session_id":"session-1","generation":1,"turn_id":"turn-1"},
+        "verb":"approve","args":{"approval_id":"approval-1","operation_digest":"digest-1","option_id":"once"}}));
+    body["requested_at"] = json!(now.timestamp_millis());
+    let response = post(&node.fed, &node.router, &body).await;
+    assert_eq!(
+        response,
+        json!({"forwarded":true,"reply":{"status":"error","code":"grant_denied"}})
+    );
+    let calls = handoffs.join().unwrap();
+    assert_eq!(
+        calls[0],
+        json!({"operation":"pending","session_id":"session-1","generation":1})
+    );
+    assert_eq!(calls[1]["carrier"]["actor"], PRINCIPAL);
+    assert_eq!(calls[1]["request"]["args"]["policy_revision"], "7");
+    assert_eq!(calls[1]["request"]["args"]["expires_at"], expires);
+    assert_eq!(node.connections(), 0);
+    assert!(format!("{PROOF} {response}").contains(PROOF));
+    assert!(!format!("{body} {response} {:?}", node.audit()).contains(PROOF));
+}
+
+#[tokio::test]
+async fn remote_approve_requires_approve_peer_right() {
+    let node = Node::new(json!({"allow":["observe","execute","executor_observe"]}));
+    let mut body = call(json!({"version":1,"request_id":"mc-approve-without-right",
+        "target":{"kind":"turn","session_id":"session-1","generation":1,"turn_id":"turn-1"},
+        "verb":"approve","args":{"approval_id":"approval-1","operation_digest":"digest-1","option_id":"once"}}));
+    body["requested_at"] = json!(chrono::Utc::now().timestamp_millis());
+    assert_eq!(post(&node.fed, &node.router, &body).await, refused());
+    assert_eq!(node.audit().last().unwrap().2.as_deref(), Some("no_right"));
+    assert_eq!(node.connections(), 0);
 }

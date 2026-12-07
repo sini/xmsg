@@ -275,6 +275,7 @@
   "lifecycle::tests::recorded_approval_decision_cannot_cross_transport_epoch_or_eligibility_loss",
   "lifecycle::tests::recovery_requires_spare_slot_and_attempt",
   "lifecycle::tests::refusals_of_an_earlier_generation_are_not_reported",
+  "lifecycle::tests::remote_approval_needs_an_explicit_grant_before_it_consumes_pending",
   "lifecycle::tests::replaced_caller_record_cannot_silently_requalify_old_admission",
   "lifecycle::tests::requested_budget_cannot_erase_cap",
   "lifecycle::tests::revoking_only_dispatcher_refuses_a_second_current_callers_queued_send",

@@ -80,6 +80,7 @@ async fn r2c_dispatch_and_stop_over_mutual_tls_use_the_current_browser_owner() {
     crate::executor_forward::install(
         &fed.db,
         crate::executor_forward::Config {
+            approval: None,
             socket: socket_path,
             read_retention_secs: crate::executor_forward::DEFAULT_READ_RETENTION_SECS,
             effect_retention_secs: crate::executor_forward::DEFAULT_EFFECT_RETENTION_SECS,

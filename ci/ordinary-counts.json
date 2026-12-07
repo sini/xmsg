@@ -59,6 +59,7 @@
       {"tests": 4, "desc": "Remote executor effect route and post-write outcome tests"},
       {"tests": 5, "desc": "Remote executor collector transport, receipt, and mutual TLS effect tests"},
       {"tests": 2, "desc": "Remote executor owner and source-slot regression tests"},
+      {"tests": 2, "desc": "Remote executor approval route tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

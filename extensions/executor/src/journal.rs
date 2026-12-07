@@ -918,6 +918,18 @@ impl Journal {
             return Err(ErrorCode::StaleTurn);
         }
         profile(&configuration, &current.2)?;
+        if let Some(actor) = asserted_actor.filter(|actor| actor.starts_with("remote:")) {
+            let target = request.target.as_ref().ok_or(ErrorCode::PendingMismatch)?;
+            if !has_current_grant(
+                &tx,
+                &configuration,
+                actor,
+                crate::protocol::Verb::Approve,
+                target,
+            )? {
+                return Err(ErrorCode::GrantDenied);
+            }
+        }
         let (decision, native, at) = record_approval_decision(
             &tx,
             &configuration,
@@ -1489,7 +1501,7 @@ pub(crate) fn has_current_grant(
     verb: crate::protocol::Verb,
     target: &Target,
 ) -> Result<bool, ErrorCode> {
-    if verb == crate::protocol::Verb::Approve {
+    if verb == crate::protocol::Verb::Approve && !principal.starts_with("remote:") {
         return Ok(configuration.approval.as_ref().is_some_and(|p| {
             p.approvers.iter().any(|s| {
                 matches!(
@@ -1505,6 +1517,9 @@ pub(crate) fn has_current_grant(
         .any(|g| g.principal == principal && g.verb == verb && g.target.matches(target))
     {
         return Ok(true);
+    }
+    if verb == crate::protocol::Verb::Approve {
+        return Ok(false);
     }
     let (session_id, generation) = match target {
         Target::Execution {

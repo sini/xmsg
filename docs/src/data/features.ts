@@ -39,6 +39,14 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		evidence: [{ path: 'src/mission_control/command.rs', anchor: 'async fn submit_remote_executor' }],
 		note: 'Off by default. A direct node and explicit command grants are required.',
 	},
+	'mission-control.remote-executor-approval': {
+		id: 'mission-control.remote-executor-approval',
+		title: 'Node-side remote executor approval',
+		owner: 'sini',
+		plannedSince: '2026-12-07',
+		evidence: [{ path: 'src/executor_forward.rs', anchor: 'fn forward_approval' }],
+		note: 'Off by default. The approval socket and credential are configured on the executor node.',
+	},
 	'harness.codex-transcript-reader': {
 		id: 'harness.codex-transcript-reader',
 		title: 'Codex transcript drilldown',
