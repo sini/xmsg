@@ -66,6 +66,13 @@ impl Adapter {
                         && pin.runtime_version == codex::RUNTIME_VERSION
                         && pin.source_revision.as_deref() == Some(codex::REVISION)
                 }
+                Harness::Demo => {
+                    pin.id == "demo-v1"
+                        && pin.adapter == "xmsg-executor-demo"
+                        && pin.adapter_version == "1"
+                        && pin.runtime_version == "1"
+                        && pin.source_revision.is_none()
+                }
                 Harness::Agy => {
                     pin.adapter == "agy acp"
                         && pin.adapter_version == agy::VERSION
@@ -106,6 +113,7 @@ impl Adapter {
             Harness::Claude => claude::approval_mode(mode),
             Harness::Codex => codex::approval_mode(mode),
             Harness::Agy => false,
+            Harness::Demo => mode == "review",
         }
     }
     pub(crate) fn session_params(

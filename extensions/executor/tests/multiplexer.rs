@@ -2618,3 +2618,289 @@ fn pane_view_excludes_scrollback() {
     assert!(!view["result"]["text"].as_str().unwrap().contains(&f.token));
     assert_eq!(view["result"]["truncated"], false);
 }
+
+fn demo_config(config: &mut RuntimeConfig, headless: bool) {
+    let executable = pinned(PathBuf::from(env!("CARGO_BIN_EXE_xmsg-executor-demo")));
+    let model = Model {
+        provider: "xmsg".into(),
+        name: "demo-v1".into(),
+    };
+    let workspace = &mut config.workspaces[0];
+    git(&workspace.repository, &["rm", "-f", "tracked.txt"]);
+    git(
+        &workspace.repository,
+        &[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@invalid",
+            "commit",
+            "-qm",
+            "empty",
+        ],
+    );
+    workspace.base_revision = git(&workspace.repository, &["rev-parse", "HEAD"]);
+    workspace.repo_id = "xmsg-demo".into();
+    let resolved = &mut config.control.defaults[0].resolved;
+    resolved
+        .workspace
+        .base_revision
+        .clone_from(&workspace.base_revision);
+    resolved
+        .workspace
+        .repo_identity
+        .clone_from(&workspace.repo_id);
+    resolved.harness = Harness::Demo;
+    config.control.profiles[0].harness = Harness::Demo;
+    resolved.model = model.clone();
+    resolved.qualification.pin_id = "demo-v1".into();
+    resolved.qualification.native_mode = "review".into();
+    resolved.qualification.adapter_version = "1".into();
+    resolved.qualification.runtime_version = "1".into();
+    resolved.qualification.model = model.clone();
+    resolved.budget.max_wall_ms = 120_000;
+    resolved.budget.max_prompt_turns = Some(1);
+    if headless {
+        resolved.environment.backend = EnvironmentBackend::Headless;
+    } else {
+        config.multiplexers[0].observe_pane = true;
+    }
+    config.launch_environment.pass_env.clear();
+    config.programs = vec![ProgramConfig {
+        modes: Default::default(),
+        pin_id: "demo-v1".into(),
+        adapter: executable.clone(),
+        native: executable,
+        arguments: vec!["acp".into()],
+        native_mode: "review".into(),
+        model,
+        native_model_id: "demo-v1".into(),
+        terminal: Some(TerminalProgram {
+            arguments: vec!["tmux".into()],
+            quit_keys: vec!["C-c".into()],
+            starter: false,
+        }),
+    }];
+}
+
+#[test]
+fn demo_tmux_prints_and_closes_without_inheriting_a_token() {
+    let Some(f) = start_with(&[], |_, _, cfg| {
+        demo_config(cfg, false);
+        let mut ungranted = cfg.control.defaults[0].clone();
+        ungranted.team_id = "ungranted".into();
+        cfg.control.defaults.push(ungranted);
+        cfg.control
+            .grants
+            .extend([Verb::Status, Verb::Stop].map(|verb| Grant {
+                principal: "owner".into(),
+                verb,
+                target: GrantTarget::NodeSessions {},
+            }));
+        cfg.control.grants.push(Grant {
+            principal: REMOTE_PRINCIPAL.into(),
+            verb: Verb::Dispatch,
+            target: GrantTarget::Team {
+                team_id: "team".into(),
+            },
+        });
+    }) else {
+        return;
+    };
+    for (team, authorized) in [("ungranted", false), ("team", true)] {
+        let receipt = remote_call(
+            &f,
+            team,
+            "dispatch",
+            json!({"kind":"team","team_id":team}),
+            json!({"brief":"print demo"}),
+        );
+        if authorized {
+            assert_eq!(receipt["authorization"]["state"], "allowed", "{receipt}");
+        } else {
+            assert_eq!(
+                receipt["authorization"]["code"], "grant_denied",
+                "{receipt}"
+            );
+            assert_eq!(receipt["admission"]["state"], "not_admitted", "{receipt}");
+        }
+    }
+    let status = f.status_until("demo tmux attach point", |s| s["attach"].is_object());
+    let name = status["attach"]["session"].as_str().unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let pane = f.screen(name);
+        if pane.contains("Mission Control demo ready") {
+            assert!(!pane.contains(&f.token));
+            break;
+        }
+        assert!(Instant::now() < until, "{pane}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let pane = read_pane(&f, 1);
+    assert!(
+        pane.to_string().contains("Mission Control demo ready"),
+        "{pane}"
+    );
+    f.stop(json!({"mode":"graceful"}));
+    let closed = f.status_until("demo pane closed", |s| s["state"] == "closed");
+    assert_eq!(closed["exit_code"], 0, "{closed}");
+    assert!(closed["close_fallback"].is_null(), "{closed}");
+}
+
+fn demo_approval(f: &Fixture, payload: Value) -> Value {
+    let mut socket =
+        std::os::unix::net::UnixStream::connect(&f.configuration.paths.approval_socket).unwrap();
+    writeln!(socket, "{}", "h".repeat(40)).unwrap();
+    writeln!(socket, "{payload}").unwrap();
+    let line = read_line_with_poll(socket, Duration::from_secs(5));
+    serde_json::from_str(&line).unwrap()
+}
+
+#[test]
+fn demo_acp_uses_real_approval_socket_for_both_decisions() {
+    for (brief, decision) in [
+        ("demo approval ", None),
+        ("demo approval", Some(("once", "allow_once"))),
+        ("demo approval", Some(("reject", "deny"))),
+    ] {
+        let Some(f) = start_with(&[], |_, _, cfg| demo_config(cfg, true)) else {
+            return;
+        };
+        let reply = f.call(
+            "demo",
+            "dispatch",
+            json!({"kind":"team","team_id":"team"}),
+            json!({"brief":brief}),
+        );
+        assert_eq!(
+            reply["receipt"]["authorization"]["state"], "allowed",
+            "{reply}"
+        );
+        let Some((option, decision)) = decision else {
+            f.status_until("print-only demo turn settled", |s| {
+                s["attention"]["state"] == "turn_ended"
+            });
+            let pending = demo_approval(
+                &f,
+                json!({"operation":"pending","session_id":"session-1","generation":1}),
+            );
+            assert_eq!(pending["status"], "ok", "{pending}");
+            assert!(pending["result"].is_null(), "{pending}");
+            f.stop(json!({"mode":"graceful"}));
+            continue;
+        };
+        f.status_until("demo awaiting approval", |s| {
+            s["attention"]["state"] == "awaiting_approval"
+        });
+        let pending = demo_approval(
+            &f,
+            json!({"operation":"pending","session_id":"session-1","generation":1}),
+        );
+        let record = &pending["result"];
+        assert!(record["approval_id"].is_string(), "{pending}");
+        let response = demo_approval(
+            &f,
+            json!({
+                "request":{"version":1,"request_id":"confirm-demo","verb":"approve",
+                    "target":{"kind":"turn","session_id":"session-1","generation":1,"turn_id":record["turn_id"]},
+                    "args":{"approval_id":record["approval_id"],"operation_digest":record["operation_digest"],
+                            "policy_revision":record["policy_revision"].to_string(),"expires_at":record["expires_at"],
+                            "option_id":option,"decision":decision}},
+                "confirmation":{"approval_id":record["approval_id"],"operation_digest":record["operation_digest"],
+                                "confirmed_at":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()}
+            }),
+        );
+        assert_eq!(response["status"], "ok", "{response}");
+        f.status_until("demo turn settled", |s| {
+            s["attention"]["state"] == "turn_ended"
+        });
+        f.stop(json!({"mode":"graceful"}));
+    }
+}
+
+#[test]
+fn demo_configuration_refuses_custom_launch_inputs() {
+    let Some(tmux) = tmux() else {
+        return;
+    };
+    let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut cfg = configuration(&root, pinned(tmux), vec![]);
+    demo_config(&mut cfg, false);
+    assert!(cfg.validate().is_ok());
+    for (field, value) in [
+        ("/programs/0/arguments", json!(["acp", "extra"])),
+        ("/programs/0/terminal/arguments", json!(["tmux", "extra"])),
+        ("/launch_environment/pass_env", json!(["SSH_AUTH_SOCK"])),
+        (
+            "/control/defaults/0/resolved/workspace/repo_identity",
+            json!("other"),
+        ),
+        ("/control/defaults/0/resolved/profile/mode", json!("unsafe")),
+        (
+            "/control/defaults/0/resolved/budget/max_wall_ms",
+            json!(120_001),
+        ),
+    ] {
+        let mut config = serde_json::to_value(&cfg).unwrap();
+        let (parent, key) = field.rsplit_once('/').unwrap();
+        config.pointer_mut(parent).unwrap()[key] = value;
+        let candidate: RuntimeConfig = serde_json::from_value(config).unwrap();
+        assert!(candidate.validate().is_err(), "{field} accepted");
+    }
+}
+
+#[test]
+fn demo_dispatch_refuses_a_replaced_pin_and_workspace_inputs() {
+    let Some(f) = start_with(&[], |_, _, cfg| {
+        demo_config(cfg, false);
+        let dir = cfg.paths.journal.parent().unwrap();
+        let copy = dir.join("xmsg-executor-demo");
+        std::fs::copy(&cfg.programs[0].native.path, &copy).unwrap();
+        cfg.programs[0].native = pinned(copy);
+        cfg.programs[0].adapter = cfg.programs[0].native.clone();
+    }) else {
+        return;
+    };
+    let target = json!({"kind":"team","team_id":"team"});
+    for (id, requested) in [
+        (
+            "base",
+            json!({"base_revision":f.configuration.workspaces[0].base_revision}),
+        ),
+        (
+            "workspace",
+            json!({"workspace":f.configuration.control.defaults[0].resolved.workspace}),
+        ),
+    ] {
+        let refused = f.call(
+            id,
+            "dispatch",
+            target.clone(),
+            json!({
+                "brief":"demo approval","requested":requested
+            }),
+        );
+        assert_eq!(
+            refused["receipt"]["admission"]["state"], "not_admitted",
+            "{refused}"
+        );
+    }
+    let path = &f.configuration.programs[0].native.path;
+    let replacement = path.with_extension("replacement");
+    std::fs::write(&replacement, b"not the pinned demo").unwrap();
+    std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::rename(replacement, path).unwrap();
+    let refused = f.call(
+        "replaced",
+        "dispatch",
+        target,
+        json!({"brief":"demo approval"}),
+    );
+    assert_eq!(
+        refused["receipt"]["admission"]["state"], "not_admitted",
+        "{refused}"
+    );
+    assert!(!f.tmux(&["has-session", "-t", "=xmsg-team-session-1-g1"]).0);
+}

@@ -65,12 +65,14 @@ fn starter_composer_ready(harness: &Harness, pane: &str) -> bool {
     }
 
     let prompt = match harness {
+        Harness::Demo => return false,
         Harness::Agy => ">",
         Harness::Codex => "› Ask Codex to do anything",
         Harness::Claude => "❯",
     };
     pane.lines().any(|line| line.trim() == prompt)
         && pane.lines().any(|line| match harness {
+            Harness::Demo => false,
             Harness::Agy => line.trim_start().starts_with("? for shortcuts"),
             Harness::Codex | Harness::Claude => line.contains("? for shortcuts"),
         })
@@ -689,10 +691,18 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         identity.generation,
     )?;
     let directory = manifest.socket.parent().ok_or(SupervisorError::Directory)?;
-    let mut environment = configuration.launch_environment.snapshot()?;
+    let mut environment = if harness == Harness::Demo {
+        Vec::new()
+    } else {
+        configuration.launch_environment.snapshot()?
+    };
     // The reserved variable cannot be inherited or overridden through pass_env.
     environment.retain(|(name, _)| name != "XMSG_EXECUTOR_LAUNCH");
-    let terminal_bus = if let Some(bus) = configuration.bus.as_ref() {
+    let terminal_bus = if let Some(bus) = configuration
+        .bus
+        .as_ref()
+        .filter(|_| harness != Harness::Demo)
+    {
         let (_, request, _) = retry_metadata(&mut journal, ready_by, |journal| {
             crate::lifecycle::effect_request(&journal.db, admission)
         })?;

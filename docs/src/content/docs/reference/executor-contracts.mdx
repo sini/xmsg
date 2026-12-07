@@ -192,6 +192,44 @@ revision. The hardened activation profile (per-caller
 attestation with custody, turn budgets and a qualified pilot) is planned as a
 separate opt-in layer.
 
+## Demo programs
+
+The planned `demo-v1` pin uses the compiled `xmsg-executor-demo` installed
+with the executor. Provision it explicitly. Set the program's `adapter` and
+`native` to that same absolute executable path and its SHA-256 digest. The
+driver pin versions are both `"1"` (ACP protocol version 1). Use harness
+`"demo"`, model `{"provider":"xmsg","name":"demo-v1"}`, native model ID
+`"demo-v1"`, native mode `"review"`, and arguments `["acp"]`. For tmux,
+set the terminal arguments to `["tmux"]`, quit keys to `["C-c"]`, and leave
+the starter disabled.
+
+Both templates use the safe profile, one prompt turn, and at most 120
+seconds of wall time. Configure a dedicated local repository binding with
+repository ID `xmsg-demo`, an empty base commit and a private worktree root.
+The executor uses Git to prepare the otherwise empty directory. The demo
+binary does not read the checkout, start subprocesses, or use the network.
+Do not configure `pass_env` for a runtime that includes the demo pin. Demo
+launches accept neither a caller-selected workspace nor a caller-selected
+base revision.
+
+- **demo-acp** uses the headless backend. The exact Launch brief
+  `demo approval` asks for one synthetic approval on the first turn. It
+  goes through the same approval socket, confirmation, and audit as a
+  native request. Allow and Deny both finish the demo without an external
+  effect. Other briefs produce a fixed message.
+- **demo-tmux** uses the tmux backend. It prints a fixed message, waits, and
+  closes on graceful Stop. Enable `observe_pane` on the multiplexer to
+  inspect it. This template has no approval trigger or bus address.
+
+Grant reviewers `dispatch` only on the demo team templates. Limit their
+read, stop, and approval permissions to the demo executor or its demo
+sessions, whichever scope the permission supports. Remote Mission Control
+actions still require an owner-class browser and the node's remote
+principal grant. Keep reviewer principals out of real executor grants.
+The demo's limited behavior comes from its fixed binary. Deployment
+isolation can provide an additional boundary.
+
+
 ## Lifecycle, receipts and recovery
 
 <Status id="teams.control-journal" />

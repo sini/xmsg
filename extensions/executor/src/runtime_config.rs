@@ -316,7 +316,7 @@ impl RuntimeConfig {
                     "--full-auto",
                     "--dangerously-bypass-approvals-and-sandbox",
                 ],
-                Harness::Agy => &[],
+                Harness::Agy | Harness::Demo => &[],
             };
             for (name, mode) in &program.modes {
                 if !session_name_part(name) {
@@ -658,6 +658,82 @@ impl RuntimeConfig {
         .map_err(|_| ErrorCode::InvalidConfiguration)
     }
 
+    fn demo_refusal(&self) -> Option<String> {
+        use crate::protocol::{EnvironmentBackend, Harness, MultiplexerKind};
+        let program = self.programs.iter().find(|p| p.pin_id == "demo-v1")?;
+        let same_binary = program.adapter.path == program.native.path
+            && program.adapter.sha256 == program.native.sha256
+            && program
+                .native
+                .path
+                .file_name()
+                .is_some_and(|n| n == "xmsg-executor-demo");
+        if !same_binary
+            || program.arguments != ["acp"]
+            || !program.modes.is_empty()
+            || program.native_mode != "review"
+            || program.native_model_id != "demo-v1"
+            || program.model.provider != "xmsg"
+            || program.model.name != "demo-v1"
+            || !self.launch_environment.pass_env.is_empty()
+            || program.terminal.as_ref().is_some_and(|terminal| {
+                terminal.starter || terminal.arguments != ["tmux"] || terminal.quit_keys != ["C-c"]
+            })
+        {
+            return Some("demo-v1 requires its pinned binary, fixed ACP/tmux arguments, and no inherited environment".into());
+        }
+        for template in &self.control.defaults {
+            let resolved = &template.resolved;
+            if resolved.qualification.pin_id != "demo-v1" {
+                continue;
+            }
+            if resolved.harness != Harness::Demo
+                || resolved.profile.mode != crate::capability::TrustProfile::Safe
+                || resolved.program_mode.is_some()
+                || !matches!(
+                    resolved.environment.backend,
+                    EnvironmentBackend::Headless
+                        | EnvironmentBackend::Multiplexer {
+                            adapter: MultiplexerKind::Tmux
+                        }
+                )
+                || resolved.workspace.repo_identity != "xmsg-demo"
+                || !resolved.workspace.context_refs.is_empty()
+                || resolved.workspace.patch_ref.is_some()
+                || resolved.budget.max_wall_ms > 120_000
+                || resolved.budget.max_prompt_turns != Some(1)
+            {
+                return Some(format!("team {} requires the safe demo-v1 profile, empty xmsg-demo workspace and a lifetime of at most 120 seconds", template.team_id));
+            }
+            let empty_base = self
+                .workspaces
+                .iter()
+                .find(|workspace| {
+                    workspace.repo_id == resolved.workspace.repo_identity
+                        && workspace.base_revision == resolved.workspace.base_revision
+                        && workspace.destination_selector == resolved.workspace.destination_selector
+                })
+                .is_some_and(|workspace| {
+                    crate::workspace::OwnerWorkspaceBinding::new(
+                        &workspace.repo_id,
+                        &workspace.repository,
+                        &workspace.approved_root,
+                        &workspace.base_revision,
+                        &workspace.destination_selector,
+                    )
+                    .and_then(|binding| binding.require_empty_base())
+                    .is_ok()
+                });
+            if !empty_base {
+                return Some(format!(
+                    "team {} needs an empty base commit in the xmsg-demo repository",
+                    template.team_id
+                ));
+            }
+        }
+        None
+    }
+
     pub fn validate(&self) -> Result<(), ErrorCode> {
         self.validate_detailed().map_err(invalid)
     }
@@ -691,6 +767,9 @@ impl RuntimeConfig {
                 .map_err(|_| "bus: invalid node or socket paths")?;
         }
         self.control.validate_config(!self.owner_trust)?;
+        if let Some(reason) = self.demo_refusal() {
+            return Err(reason);
+        }
         if self.version != 1 {
             return Err("version: expected 1".into());
         }

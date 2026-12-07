@@ -223,6 +223,17 @@ continuation is single-use. The paging window expires within 60 seconds of the
 first read and cannot outlast the browser lease.
 Start over if the session, route or file changes.
 
+### Demo review sessions
+
+When an executor offers a demo template, use **demo-acp** to review a
+synthetic request through the normal approval channel. Launch it with
+the exact brief `demo approval`, then choose Approve or Deny. Both
+decisions complete the turn without changing anything outside the demo.
+Use **demo-tmux** to try Launch, Watch pane, and Stop on a fixed terminal
+display. The executor operator configures these templates and grants
+access to them. See [Demo programs](/reference/executor-contracts/#demo-programs).
+
+
 ## Remote Launch and Stop
 
 <Status id="mission-control.remote-executor-commands" />

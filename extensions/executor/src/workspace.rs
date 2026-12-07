@@ -104,6 +104,16 @@ impl OwnerWorkspaceBinding {
         Ok(binding)
     }
 
+    pub(crate) fn require_empty_base(&self) -> Result<(), WorkspaceError> {
+        if !self
+            .text(&self.repository, &["ls-tree", &self.base_revision])?
+            .is_empty()
+        {
+            return Err(WorkspaceError::OutsideBinding);
+        }
+        Ok(())
+    }
+
     pub fn with_reference(
         mut self,
         name: impl Into<String>,

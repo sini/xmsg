@@ -336,6 +336,27 @@
         "effective reviewer tools/hooks/customizations absent after new and load",
         "real steer/interrupt/resume effects on the exact pin and model"
       ]
+    },
+    {
+      "pin": {
+        "id": "demo-v1",
+        "harness": "demo",
+        "adapter": "xmsg-executor-demo",
+        "adapter_version": "1",
+        "runtime_version": "1",
+        "protocol_version": 1
+      },
+      "capabilities": [
+        {
+          "capability": "pending_approval",
+          "state": {
+            "state": "unproven",
+            "reason": "Owner-trust qualification binds the deployed binary and configuration."
+          }
+        }
+      ],
+      "profiles": [],
+      "qualification_backlog": []
     }
   ]
 }

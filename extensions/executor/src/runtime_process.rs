@@ -245,6 +245,9 @@ fn run_session(
     if prepared.path() != manifest.workspace {
         return Err(SupervisorError::Protocol);
     }
+    if selected.harness == crate::protocol::Harness::Demo {
+        owner.require_empty_base()?;
+    }
     let program = configuration.program_for(&selected)?;
     if let crate::protocol::EnvironmentBackend::Multiplexer { adapter } =
         selected.environment.backend
@@ -270,7 +273,12 @@ fn run_session(
         return result;
     }
     let mut command = ProcessCommand::new(&program.adapter.path);
-    let passed_env_names = configuration.launch_environment.apply(&mut command)?;
+    let passed_env_names = if selected.harness == crate::protocol::Harness::Demo {
+        command.env_clear();
+        Vec::new()
+    } else {
+        configuration.launch_environment.apply(&mut command)?
+    };
     command
         .args(&program.arguments)
         .current_dir(&manifest.workspace)
@@ -284,7 +292,7 @@ fn run_session(
         crate::protocol::Harness::Codex => {
             command.env("CODEX_PATH", &program.native.path);
         }
-        crate::protocol::Harness::Agy => {}
+        crate::protocol::Harness::Agy | crate::protocol::Harness::Demo => {}
     }
     journal.validate_bootstrap(
         admission,

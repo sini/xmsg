@@ -1613,7 +1613,7 @@ export class RosterRenderer {
     placeholder.value = "";
     template.appendChild(placeholder);
     const harnessNames = new Map([
-      ["codex", "Codex"], ["claude", "Claude"], ["agy", "Antigravity"],
+      ["codex", "Codex"], ["claude", "Claude"], ["agy", "Antigravity"], ["demo", "Demo"],
     ]);
     const blocked = (item: ExecutorView["templates"][number]) =>
       item.profile_mode !== "safe" && view.allow_unsafe_launch !== true;
