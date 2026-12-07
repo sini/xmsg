@@ -460,8 +460,9 @@ shows that the verdict is unavailable.
 
 - **Share** requests public access from now on for the reviewed generation.
 - **Unshare** stops public delivery for that generation. Copies already
-  received may remain. A force-private override from either source takes
-  precedence over Share or Backfill.
+  received may remain. Share and Backfill replace Mission Control’s own
+  override. A force-private override from the node CLI keeps the generation
+  private, and a CLI backfill stays in effect when you choose Share.
 - **Backfill** can also make eligible retained messages, replies, and
   transcripts from before sharing public. It requires a second confirmation
   that lists the affected history.

@@ -99,6 +99,7 @@ class FixtureState:
         self.session_panel = False
         self.public_override_owner = False
         self.public_override_requests = []
+        self.public_override_verdict = ("private", "force_private", "cli")
         self.grant_commands = False
         self.prepared_commands = {}
         self.grant_live_view = False
@@ -205,10 +206,11 @@ def make_handler(state: FixtureState):
                 if not self._has_valid_cookie() or not state.public_override_owner or request.get("csrf") != "tok":
                     status, body = 403, {"status": "refused"}
                 elif path == "/public-override-status":
+                    verdict, detail, source = state.public_override_verdict
                     status, body = 200, {
                         "key": {"session_id": "claude-1", "generation": "registration-97"},
-                        "verdict": {"verdict": "private", "detail": "force_private"},
-                        "source": "cli",
+                        "verdict": {"verdict": verdict, "detail": detail},
+                        "source": source,
                     }
                 elif request["activation"] == "backfill":
                     status, body = 502, {"status": "effect_unknown", "code": "effect_unknown"}
@@ -1504,6 +1506,28 @@ def main():
                          "action": action, "activation": activation, "csrf": "tok"}
                         for action, activation in (("public", "forward"), ("private", "forward"), ("public", "backfill"))
                     ]
+
+                    reviews = [
+                        (("public", "backfill", "cli"), "The node CLI’s backfill stays in effect."),
+                        (("public", "backfill", "mc"), "This replaces Mission Control’s backfill with forward sharing."),
+                        (("public", "backfill", "both"), "The node CLI’s backfill stays in effect."),
+                        (("private", "force_private", "cli"), "A force-private override from Node CLI keeps this generation private."),
+                        (("private", "force_private", "both"), "The node CLI’s force-private override keeps this generation private."),
+                        (("private", "force_private", "mc"), "This replaces Mission Control’s force-private override with forward sharing."),
+                    ]
+                    missing = []
+                    for verdict, expected in reviews:
+                        panel.get_by_role("button", name="Close session panel").click()
+                        state.public_override_verdict = verdict
+                        endpoint.click()
+                        public.get_by_role("button", name="Share", exact=True).click()
+                        expect(public.get_by_role("button", name="Confirm share")).to_be_visible()
+                        if expected not in public.inner_text():
+                            missing.append((verdict, public.inner_text()))
+                        public.get_by_role("button", name="Cancel review").click()
+                    assert not missing, f"incorrect Share reviews: {missing}"
+                    assert len([path for path, _ in state.public_override_requests if path == "/public-override"]) == 3
+                    print("U2M_UI Share review explains existing public overrides PASS")
 
                     panel.get_by_role("button", name="Close session panel").click()
                     page.locator("[data-node='laptop-a'] button:has-text('Node detail')").click()

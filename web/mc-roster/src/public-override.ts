@@ -29,6 +29,25 @@ function decodeStatus(value: unknown, session: string): Status | null {
   return status as Status;
 }
 
+function shareReview(status: Status): string {
+  const { verdict, source } = status;
+  if (verdict.verdict === "private" && verdict.detail === "force_private") {
+    if (source === "mc") return "This replaces Mission Control’s force-private override with forward sharing.";
+    if (source === "both") {
+      return "This replaces Mission Control’s override. The node CLI’s force-private override keeps this generation private.";
+    }
+    return `A force-private override from ${SOURCES[source]} keeps this generation private.`;
+  }
+  if (verdict.verdict === "public" && verdict.detail === "backfill") {
+    if (source === "mc") return "This replaces Mission Control’s backfill with forward sharing.";
+    if (source === "both") {
+      return "This replaces Mission Control’s backfill with forward sharing. The node CLI’s backfill stays in effect.";
+    }
+    if (source === "cli") return "The node CLI’s backfill stays in effect.";
+  }
+  return "Share enables forward sharing for this generation. It does not grant access to earlier history.";
+}
+
 export class PublicOverridePanel {
   private target: Target | null = null;
   private lookup: AbortController | null = null;
@@ -175,7 +194,7 @@ export class PublicOverridePanel {
         text("p", "Backfill makes eligible retained messages, replies and transcript history for this generation public, including history from before sharing.")
           .className = "mc-warn";
       } else if (action === "Share") {
-        text("p", "Share applies from now on. Earlier history stays private.");
+        text("p", shareReview(status));
       } else {
         text("p", "Unshare stops public access to this generation. Copies already received may remain.");
       }

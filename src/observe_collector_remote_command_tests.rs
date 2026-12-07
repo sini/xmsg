@@ -1664,6 +1664,17 @@ async fn r5_owner_reads_one_remote_pane_over_mutual_tls_without_retention() {
             None,
         )
         .unwrap();
+    let shell = reqwest::Client::new()
+        .get(format!("{}/", collector.url))
+        .header("cookie", format!("__Host-mc_session={}", viewer.handle))
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shell.status(), reqwest::StatusCode::OK);
+    let shell = shell.text().await.unwrap();
+    assert!(shell.contains("data-viewer=\"true\""));
+    assert!(!shell.contains("data-public-override-owner"));
     let mut ws = browser_socket(&collector, &viewer.handle).await;
     let hello = exchange(&mut ws, 1, greeting.clone()).await;
     assert_eq!(hello["capabilities"], json!([]), "{hello}");
@@ -2120,7 +2131,7 @@ async fn u2m_mc_public_override_oracle_and_boundaries() {
                     {
                         "name": "operator-narrow",
                         "selector": {"subject": {"iss": oidc.issuer(), "sub": "operator-sub"}},
-                        "permissions": ["observe", "send"],
+                        "permissions": ["observe", "observe_full", "send"],
                         "scope": [{"kind": "node", "node": node}],
                         "expires_at": crate::storage::now_epoch_secs() + 300,
                         "legacy_viewer": false
@@ -2158,6 +2169,31 @@ async fn u2m_mc_public_override_oracle_and_boundaries() {
         operator.record.grants,
         crate::mission_control::authority::Grants::Owner
     );
+
+    for (role, record, marker) in [("owner", &owner, true), ("operator", &operator, false)] {
+        let response = http
+            .get(format!("{}/", collector.url))
+            .header("cookie", format!("__Host-mc_session={}", record.handle))
+            .header("sec-fetch-site", "same-origin")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let shell = response.text().await.unwrap();
+        assert!(
+            shell.contains("id=\"mc-live\""),
+            "{role} did not receive the authenticated shell"
+        );
+        assert!(
+            !shell.contains("data-viewer"),
+            "{role} must exercise the full shell"
+        );
+        assert_eq!(
+            shell.contains("data-public-override-owner=\"true\""),
+            marker,
+            "{role} shell owner marker"
+        );
+    }
     let refused_status = http
         .post(format!("{}/public-override-status", collector.url))
         .header("cookie", format!("__Host-mc_session={}", operator.handle))
@@ -3093,6 +3129,143 @@ async fn u2m_status_over_mutual_tls_requires_opt_in_and_target() {
                     "verdict":{"verdict":"private","detail":"no_rule"}, "source":"node_policy"
                 })
             );
+            let exact_origin = "https://collector.example";
+            let csrf = crate::mission_control::csrf(&g.owner.handle);
+            let body = json!({"node":g.node,"session_id":ALLOWED,"csrf":csrf});
+            let mut bad_csrf = body.clone();
+            bad_csrf["csrf"] = json!("wrong");
+            let mut missing_csrf = body.clone();
+            missing_csrf.as_object_mut().unwrap().remove("csrf");
+            let mut unknown_field = body.clone();
+            unknown_field["generation"] = json!("recorded-1");
+            let cases = [
+                (
+                    "exact origin",
+                    Some(exact_origin),
+                    None,
+                    true,
+                    false,
+                    body.clone(),
+                    200,
+                ),
+                (
+                    "null same-origin",
+                    Some("null"),
+                    Some("same-origin"),
+                    true,
+                    false,
+                    body.clone(),
+                    200,
+                ),
+                ("no origin", None, None, true, false, body.clone(), 403),
+                (
+                    "foreign origin",
+                    Some("https://other.example"),
+                    None,
+                    true,
+                    false,
+                    body.clone(),
+                    403,
+                ),
+                (
+                    "null cross-site",
+                    Some("null"),
+                    Some("cross-site"),
+                    true,
+                    false,
+                    body.clone(),
+                    403,
+                ),
+                (
+                    "null without fetch metadata",
+                    Some("null"),
+                    None,
+                    true,
+                    false,
+                    body.clone(),
+                    403,
+                ),
+                (
+                    "bad csrf",
+                    Some(exact_origin),
+                    None,
+                    true,
+                    false,
+                    bad_csrf,
+                    403,
+                ),
+                (
+                    "missing csrf",
+                    Some(exact_origin),
+                    None,
+                    true,
+                    false,
+                    missing_csrf,
+                    403,
+                ),
+                (
+                    "unknown field",
+                    Some(exact_origin),
+                    None,
+                    true,
+                    false,
+                    unknown_field,
+                    403,
+                ),
+                (
+                    "bearer and cookie",
+                    Some(exact_origin),
+                    None,
+                    true,
+                    true,
+                    body.clone(),
+                    403,
+                ),
+                (
+                    "bearer only",
+                    Some(exact_origin),
+                    None,
+                    false,
+                    true,
+                    body.clone(),
+                    403,
+                ),
+                (
+                    "no cookie",
+                    Some(exact_origin),
+                    None,
+                    false,
+                    false,
+                    body,
+                    403,
+                ),
+            ];
+            for (case, origin, fetch_site, cookie, bearer, body, expected) in cases {
+                let mut request = http
+                    .post(format!("{}/public-override-status", g.collector.url))
+                    .json(&body);
+                if let Some(origin) = origin {
+                    request = request.header("origin", origin);
+                }
+                if let Some(site) = fetch_site {
+                    request = request.header("sec-fetch-site", site);
+                }
+                if cookie {
+                    request =
+                        request.header("cookie", format!("__Host-mc_session={}", g.owner.handle));
+                }
+                if bearer {
+                    request = request.bearer_auth(&g.owner.handle);
+                }
+                let response = request.send().await.unwrap();
+                assert_eq!(response.status().as_u16(), expected, "{case}");
+                let text = response.text().await.unwrap();
+                assert_eq!(
+                    text.contains("recorded-1"),
+                    expected == 200,
+                    "{case}: {text}"
+                );
+            }
             assert_eq!(u2m_probe_mc_rows(&g), 0);
         } else {
             assert_eq!(answer.status(), reqwest::StatusCode::NOT_FOUND);
@@ -3118,6 +3291,6 @@ async fn u2m_status_over_mutual_tls_requires_opt_in_and_target() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(lookups, i64::from(enabled));
+        assert_eq!(lookups, if enabled { 3 } else { 0 });
     }
 }
