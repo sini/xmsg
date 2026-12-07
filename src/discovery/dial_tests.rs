@@ -742,6 +742,7 @@ async fn static_address_wins_for_reverse_observe_error_answer() {
         read: crate::observe_relay::Kind::Events,
         query: String::new(),
         remaining_ms: 5000,
+        targets: None,
     };
     assert!(
         crate::observe_relay::post_discovery_error_answer_for_test(&fixture.fs, N, &control).await

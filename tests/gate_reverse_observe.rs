@@ -3469,6 +3469,7 @@ fn policy_control(f: &RelayFixture) -> xmsg::observe_relay::Control {
         read: xmsg::observe_relay::Kind::Snapshot,
         query: "v=2".into(),
         remaining_ms: 5000,
+        targets: None,
     }
 }
 #[tokio::test]

@@ -74,6 +74,25 @@ impl Scope {
     pub fn has_targets(&self) -> bool {
         self.targets.is_some()
     }
+    pub fn intersect_targets(&self, extra: Option<&[String]>) -> Result<Self, Error> {
+        let Some(values) = extra else {
+            return Ok(self.clone());
+        };
+        let extra_set = values
+            .iter()
+            .map(|value| canonical_endpoint(value, &self.node).ok_or(Error::InvalidSource))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        let merged = match &self.targets {
+            Some(existing) => existing.intersection(&extra_set).cloned().collect(),
+            None => extra_set,
+        };
+        Ok(Self {
+            node: self.node.clone(),
+            targets: Some(merged),
+            effective_labels: self.effective_labels,
+            fingerprint: self.fingerprint.clone(),
+        })
+    }
 }
 fn version() -> u8 {
     0
@@ -370,6 +389,32 @@ pub fn project_public_replies(
     PublicRepliesResponse,
     Vec<(PublicReplyItem, crate::public_selection::Held)>,
 )> {
+    let (response, held_items, _) = project_public_replies_with_parties(
+        conn, config, scope, message_id, endpoints, records, mode,
+    )?;
+    let held_items = held_items
+        .into_iter()
+        .map(|(item, held, _)| (item, held))
+        .collect();
+    Some((response, held_items))
+}
+
+/// Projects eligible, release-checked replies along with the normalized endpoints and each
+/// item's raw `replier_session_id` so relay hubs can independently enforce `targets`.
+#[allow(clippy::type_complexity)]
+pub fn project_public_replies_with_parties(
+    conn: &rusqlite::Connection,
+    config: &crate::public_selection::Config,
+    scope: &Scope,
+    message_id: &str,
+    endpoints: Option<&(String, String)>,
+    records: Vec<crate::storage::ReplyRecord>,
+    mode: crate::mission_control::public_projection::PrivateCounterparty,
+) -> Option<(
+    PublicRepliesResponse,
+    Vec<(PublicReplyItem, crate::public_selection::Held, String)>,
+    Option<(String, String)>,
+)> {
     let normalized_endpoints = endpoints.map(|(from, to)| {
         (
             normalize_message_endpoint(from).to_owned(),
@@ -437,7 +482,7 @@ pub fn project_public_replies(
             break;
         }
         total_bytes += item_bytes;
-        held_items.push((item, held));
+        held_items.push((item, held, rec.replier_session_id));
     }
 
     if held_items.is_empty() {
@@ -451,7 +496,7 @@ pub fn project_public_replies(
         replies: Vec::new(),
         has_more,
     };
-    Some((response, held_items))
+    Some((response, held_items, normalized_endpoints))
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

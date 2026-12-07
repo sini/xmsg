@@ -809,6 +809,236 @@ fn u4a_c3_relay_public_dto_enforces_hub_targets() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn u4a_c3_relay_parity_hub_targets() {
+    let dir = TempDir::new().unwrap();
+    let conn_leaf = Connection::open(dir.path().join("xmsg.db")).unwrap();
+    xmsg::storage::init_db(&conn_leaf).unwrap();
+    let kp = rcgen::KeyPair::generate().unwrap();
+    let mut cert_params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+    let hub_uri = "spiffe://test/host/hub/user/owner";
+    let coll_uri = "spiffe://test/ns/observers/sa/collector";
+    let leaf_uri = "spiffe://test/ns/leaves/sa/leaf";
+    cert_params
+        .subject_alt_names
+        .push(rcgen::SanType::URI(leaf_uri.try_into().unwrap()));
+    let cert_der = cert_params.self_signed(&kp).unwrap().der().to_vec();
+    let mut leaf_peers = PeersMap::empty();
+    let mut coll_cfg = collector_peer(true, None);
+    coll_cfg.pin = None;
+    coll_cfg.identities = Some(vec![coll_uri.to_owned()]);
+    leaf_peers.insert(coll_cfg).unwrap();
+    leaf_peers
+        .insert(PeerConfig {
+            name: "hub".to_owned(),
+            address: String::new(),
+            pin: None,
+            ca: None,
+            identities: Some(vec![leaf_uri.to_owned()]),
+            allow: vec!["observe".to_owned()],
+            observe_labels: false,
+            observe_transcript: false,
+            observe_public: false,
+            observe_public_overrides: false,
+            from: None,
+            leaf: false,
+            principals: Vec::new(),
+            targets: None,
+            dial: None,
+        })
+        .unwrap();
+    leaf_peers.reverse_observe.leaf_enabled = true;
+    leaf_peers
+        .reverse_observe
+        .routes
+        .push(xmsg::observe_relay::Route {
+            hub: hub_uri.to_owned(),
+            leaf: leaf_uri.to_owned(),
+            collector: coll_uri.to_owned(),
+        });
+    let leaf_node = xmsg::node::node_name_from_uri(leaf_uri).unwrap();
+    let fed_leaf = Arc::new(FedState {
+        discovery: Default::default(),
+        node_name: leaf_node.clone(),
+        peers: Arc::new(leaf_peers).into(),
+        cert_der,
+        cert_chain_der: vec![],
+        key_der: vec![],
+        rate_limiter: Arc::new(RateLimiter::new(600, 200)),
+        db: Arc::new(Mutex::new(conn_leaf)),
+        sessions_dirs: vec![],
+        agy_config: xmsg::agy::AgyConfig {
+            presence_dir: dir.path().join("presence"),
+            brain_dir: dir.path().join("brain"),
+            ..Default::default()
+        },
+        agy_store: xmsg::agy::new_agy_store(),
+        pi_store: xmsg::pi::new_pi_store(),
+        pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+        svc_store: xmsg::svc::new_svc_store(),
+        svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+        notify_tx: tokio::sync::broadcast::channel(16).0,
+        max_body: 65536,
+        max_attachment_bytes: 1024 * 1024,
+        is_leaf: true,
+        leaf_principal: None,
+        outbound_replies_pushed: Arc::new(AtomicU64::new(0)),
+        dynamic_tls: Default::default(),
+        reply_ttl: Duration::from_secs(60),
+        list_queries: Default::default(),
+    });
+    let cfg = Config {
+        public_roots: vec![dir.path().join("pub")],
+        private_roots: vec![dir.path().join("priv")],
+        rules: std::collections::BTreeSet::from([Rule::Repo]),
+        label_boundary: Default::default(),
+        name_patterns: Vec::new(),
+        cli_override_boundary: None,
+        launch_journal: None,
+    };
+    {
+        let mut db = fed_leaf.db.lock().unwrap();
+        public_selection::reconcile(&mut db, &cfg, &[obs(&dir, "pub-1", "g1", "pub/p")], 100)
+            .unwrap();
+        record_msg(
+            &db,
+            "m-in",
+            &format!("pub-1@{leaf_node}"),
+            &format!("priv-1@{leaf_node}"),
+            "t1",
+        );
+        xmsg::storage::insert_reply(
+            &db,
+            "m-in",
+            &format!("priv-1@{leaf_node}"),
+            "in-target",
+            None,
+            None,
+        )
+        .unwrap();
+        record_msg(
+            &db,
+            "m-out",
+            &format!("pub-1@{leaf_node}"),
+            &format!("other-1@{leaf_node}"),
+            "t2",
+        );
+        xmsg::storage::insert_reply(
+            &db,
+            "m-out",
+            &format!("other-1@{leaf_node}"),
+            "out-of-target",
+            None,
+            None,
+        )
+        .unwrap();
+    }
+    let q_in = "v=2&message_id=m-in&audience=public&private_counterparty=masked";
+    let hub_targets = Some(vec![
+        format!("pub-1@{leaf_node}"),
+        format!("priv-1@{leaf_node}"),
+    ]);
+    let leaf_body = xmsg::observe_relay::test_hooks::leaf_read_public_reply_with_targets(
+        fed_leaf.clone(),
+        "hub",
+        hub_uri,
+        coll_uri,
+        q_in,
+        true,
+        None,
+        hub_targets.clone(),
+    )
+    .await
+    .unwrap();
+    let collector_bytes =
+        xmsg::observe_relay::test_hooks::validate_public_reply_dto_with_targets_for_collector(
+            &leaf_body,
+            q_in,
+            true,
+            hub_targets.clone(),
+        )
+        .expect("in-target relayed public reply must be admitted");
+    let parsed: PublicRepliesResponse = serde_json::from_slice(&collector_bytes).unwrap();
+    assert_eq!(parsed.replies.len(), 1);
+    assert_eq!(parsed.replies[0].text, "in-target");
+
+    // Out-of-target message refused at leaf.
+    let q_out = "v=2&message_id=m-out&audience=public&private_counterparty=masked";
+    assert_eq!(
+        xmsg::observe_relay::test_hooks::leaf_read_public_reply_with_targets(
+            fed_leaf.clone(),
+            "hub",
+            hub_uri,
+            coll_uri,
+            q_out,
+            true,
+            None,
+            hub_targets.clone(),
+        )
+        .await,
+        Err("denied")
+    );
+
+    // Leaf narrower than hub: hub targets cannot widen leaf targets.
+    assert_eq!(
+        xmsg::observe_relay::test_hooks::leaf_read_public_reply_with_targets(
+            fed_leaf.clone(),
+            "hub",
+            hub_uri,
+            coll_uri,
+            q_in,
+            true,
+            Some(vec![format!("pub-1@{leaf_node}")]),
+            hub_targets.clone(),
+        )
+        .await,
+        Err("denied")
+    );
+
+    // Empty hub targets denies everything.
+    assert_eq!(
+        xmsg::observe_relay::test_hooks::leaf_read_public_reply_with_targets(
+            fed_leaf.clone(),
+            "hub",
+            hub_uri,
+            coll_uri,
+            q_in,
+            true,
+            None,
+            Some(vec![]),
+        )
+        .await,
+        Err("denied")
+    );
+
+    // Hub-side check refuses a lying leaf that returns an out-of-target reply.
+    let lying_leaf_body = xmsg::observe_relay::test_hooks::leaf_read_public_reply_with_targets(
+        fed_leaf,
+        "hub",
+        hub_uri,
+        coll_uri,
+        q_out,
+        true,
+        None,
+        Some(vec![
+            format!("pub-1@{leaf_node}"),
+            format!("other-1@{leaf_node}"),
+        ]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        xmsg::observe_relay::test_hooks::validate_public_reply_dto_with_targets_for_collector(
+            &lying_leaf_body,
+            q_out,
+            true,
+            hub_targets,
+        ),
+        Err("denied"),
+        "hub must refuse an out-of-target reply returned by the leaf"
+    );
+}
+
 #[tokio::test]
 async fn u4a_c1_force_private_live_generation_withdraws_its_records() {
     let (dir, fed, cfg) = setup_node("node-a", collector_peer(true, None));

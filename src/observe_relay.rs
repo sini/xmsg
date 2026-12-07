@@ -173,6 +173,16 @@ pub struct Control {
     pub read: Kind,
     pub query: String,
     pub remaining_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RelayedPublicReplies {
+    response: crate::observe_export::PublicRepliesResponse,
+    endpoints: Option<(String, String)>,
+    replier_session_ids: Vec<String>,
 }
 impl Control {
     fn validate(&self) -> Result<(), Failure> {
@@ -541,6 +551,7 @@ async fn relay_inner(
         return Err(Failure::Denied);
     }
     let collector_identity = peer_identity(&collector);
+    let collector_targets = tls.config.targets.clone();
     let route = peers
         .reverse_observe
         .routes
@@ -580,6 +591,7 @@ async fn relay_inner(
         read: kind,
         query,
         remaining_ms: 5000,
+        targets: (kind == Kind::Reply).then_some(collector_targets).flatten(),
     };
     control.validate()?;
     let (tx, rx) = oneshot::channel();
@@ -641,13 +653,13 @@ async fn relay_inner(
         .map_err(|_| Failure::Unreachable)??;
     #[cfg(any(test, feature = "test-hooks"))]
     state.controls.before_forward.pause().await;
-    {
+    let body = {
         if state.now() >= deadline {
             return Err(Failure::Unreachable);
         }
         let config = state.authorize(&binding)?;
-        validate_dto(&body, &control, &config)?;
-    }
+        validate_dto_for_collector(&body, &control, &config)?
+    };
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "application/json")
@@ -919,6 +931,13 @@ async fn read_answer_body(
     Ok(bytes)
 }
 fn validate_dto(body: &[u8], control: &Control, config: &PeerConfig) -> Result<(), Failure> {
+    validate_dto_for_collector(body, control, config).map(|_| ())
+}
+fn validate_dto_for_collector(
+    body: &[u8],
+    control: &Control,
+    config: &PeerConfig,
+) -> Result<Vec<u8>, Failure> {
     if body.len() > MAX_BYTES {
         return Err(Failure::Invalid);
     }
@@ -1012,11 +1031,34 @@ fn validate_dto(body: &[u8], control: &Control, config: &PeerConfig) -> Result<(
                 axum::extract::Query::<crate::observe_export::ReplyQuery>::try_from_uri(&uri)
                     .map_err(|_| Failure::Invalid)?;
             if query.audience == crate::observe_export::Audience::Public {
-                if !config.observe_public || scope.has_targets() {
+                if !config.observe_public {
                     return Err(Failure::Denied);
                 }
-                let resp: crate::observe_export::PublicRepliesResponse =
-                    serde_json::from_slice(body).map_err(|_| Failure::Invalid)?;
+                let resp = if scope.has_targets() {
+                    let relayed: RelayedPublicReplies =
+                        serde_json::from_slice(body).map_err(|_| Failure::Denied)?;
+                    if relayed.response.replies.len() != relayed.replier_session_ids.len() {
+                        return Err(Failure::Invalid);
+                    }
+                    if !relayed
+                        .endpoints
+                        .as_ref()
+                        .is_some_and(|(from, to)| scope.allows(from) && scope.allows(to))
+                    {
+                        return Err(Failure::Denied);
+                    }
+                    if relayed
+                        .replier_session_ids
+                        .iter()
+                        .any(|id| !scope.allows(id))
+                    {
+                        return Err(Failure::Denied);
+                    }
+                    relayed.response
+                } else {
+                    serde_json::from_slice::<crate::observe_export::PublicRepliesResponse>(body)
+                        .map_err(|_| Failure::Invalid)?
+                };
                 if resp.node != node
                     || resp.v != 2
                     || resp.replies.len() > crate::observe_export::MAX_REPLIES_PER_RESPONSE
@@ -1026,6 +1068,9 @@ fn validate_dto(body: &[u8], control: &Control, config: &PeerConfig) -> Result<(
                         .any(|r| r.text.len() > crate::observe_export::MAX_REPLY_TEXT_BYTES)
                 {
                     return Err(Failure::Invalid);
+                }
+                if scope.has_targets() {
+                    return serde_json::to_vec(&resp).map_err(|_| Failure::Invalid);
                 }
             } else {
                 let resp: crate::observe_export::ExportRepliesResponse =
@@ -1083,7 +1128,7 @@ fn validate_dto(body: &[u8], control: &Control, config: &PeerConfig) -> Result<(
             }
         }
     }
-    Ok(())
+    Ok(body.to_vec())
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -1246,6 +1291,98 @@ pub mod test_hooks {
         let held = state.slot_capacity - state.slots.available_permits();
         (held, held * PER_WAITER_BYTES)
     }
+    pub fn validate_public_reply_dto_with_targets_for_collector(
+        body: &[u8],
+        query: &str,
+        observe_public: bool,
+        targets: Option<Vec<String>>,
+    ) -> Result<Vec<u8>, &'static str> {
+        let control = super::Control {
+            id: "ctrl-1".to_owned(),
+            hub: "spiffe://test/host/hub/user/owner".to_owned(),
+            leaf: "spiffe://test/ns/leaves/sa/leaf".to_owned(),
+            collector: "spiffe://test/ns/observers/sa/collector".to_owned(),
+            read: super::Kind::Reply,
+            query: query.to_owned(),
+            remaining_ms: 1000,
+            targets: targets.clone(),
+        };
+        let config = PeerConfig {
+            name: "collector".to_owned(),
+            address: String::new(),
+            pin: Some("pin".to_owned()),
+            ca: None,
+            identities: None,
+            allow: vec!["observe".to_owned()],
+            observe_labels: true,
+            observe_transcript: true,
+            observe_public,
+            observe_public_overrides: false,
+            from: None,
+            leaf: false,
+            principals: Vec::new(),
+            targets,
+            dial: None,
+        };
+        super::validate_dto_for_collector(body, &control, &config).map_err(|f| f.text())
+    }
+    pub async fn leaf_read_public_reply_with_targets(
+        fs: Arc<FedState>,
+        hub_name: &str,
+        hub_uri: &str,
+        collector: &str,
+        query: &str,
+        observe_public: bool,
+        leaf_targets: Option<Vec<String>>,
+        hub_targets: Option<Vec<String>>,
+    ) -> Result<Vec<u8>, &'static str> {
+        let peers = fs.current_peers();
+        let leaf = super::own_identity(&fs).map_err(|f| f.text())?;
+        let control = super::Control {
+            id: "ctrl-1".to_owned(),
+            hub: hub_uri.to_owned(),
+            leaf: leaf.clone(),
+            collector: collector.to_owned(),
+            read: super::Kind::Reply,
+            query: query.to_owned(),
+            remaining_ms: 1000,
+            targets: hub_targets,
+        };
+        let config = PeerConfig {
+            name: collector.to_owned(),
+            address: String::new(),
+            pin: None,
+            ca: None,
+            identities: Some(vec![leaf.clone()]),
+            allow: vec!["observe".to_owned()],
+            observe_labels: true,
+            observe_transcript: true,
+            observe_public,
+            observe_public_overrides: false,
+            from: None,
+            leaf: false,
+            principals: Vec::new(),
+            targets: leaf_targets,
+            dial: None,
+        };
+        let witness = PollWitness::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            Some(&fs.cert_der),
+            &config,
+        )
+        .map_err(|_| "denied")?;
+        let admission = Arc::new(LeafAdmission {
+            peers,
+            config,
+            hub: hub_name.to_owned(),
+            witness,
+        });
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let slot = Arc::new(sem.acquire_owned().await.unwrap());
+        super::leaf_read(fs, admission, &control, slot)
+            .await
+            .map_err(|f| f.text())
+    }
     pub fn validate_public_reply_dto_with_targets(
         body: &[u8],
         query: &str,
@@ -1260,6 +1397,7 @@ pub mod test_hooks {
             read: super::Kind::Reply,
             query: query.to_owned(),
             remaining_ms: 1000,
+            targets: None,
         };
         let config = PeerConfig {
             name: "collector".to_owned(),
@@ -1298,6 +1436,7 @@ pub mod test_hooks {
             read: super::Kind::Reply,
             query: query.to_owned(),
             remaining_ms: 1000,
+            targets: None,
         };
         let config = PeerConfig {
             name: collector.to_owned(),
@@ -1347,6 +1486,7 @@ pub mod test_hooks {
             read: super::Kind::Reply,
             query: query.to_owned(),
             remaining_ms: 1000,
+            targets: None,
         };
         let config = PeerConfig {
             name: "collector".to_owned(),
@@ -1638,6 +1778,13 @@ async fn leaf_read(
         labels,
     )
     .map_err(|_| Failure::Invalid)?;
+    let scope = if let Some(ref hub_targets) = control.targets {
+        scope
+            .intersect_targets(Some(hub_targets))
+            .map_err(|_| Failure::Invalid)?
+    } else {
+        scope
+    };
     if control.read == Kind::HarnessTranscript {
         use crate::transcript::ReadError;
         let query = harness_query(&control.query)?;
@@ -1678,6 +1825,7 @@ async fn leaf_read(
     leaf_current(&fs, &admission, control)?;
     let read = control.read;
     let hub_identity = control.hub.clone();
+    let has_hub_targets = control.targets.is_some();
     let source = fs.clone();
     let leaf_admission = admission.clone();
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1762,23 +1910,26 @@ async fn leaf_read(
                     else {
                         return Err(Failure::Denied);
                     };
-                    let (mut payload, held_items) = crate::observe_export::project_public_replies(
-                        &db,
-                        &config,
-                        &scope,
-                        &query.message_id,
-                        endpoints.as_ref(),
-                        records,
-                        query.private_counterparty,
-                    )
-                    .ok_or(Failure::Denied)?;
+                    let (mut payload, held_items, normalized_endpoints) =
+                        crate::observe_export::project_public_replies_with_parties(
+                            &db,
+                            &config,
+                            &scope,
+                            &query.message_id,
+                            endpoints.as_ref(),
+                            records,
+                            query.private_counterparty,
+                        )
+                        .ok_or(Failure::Denied)?;
                     let mut released = Vec::with_capacity(held_items.len());
-                    for (item, held) in held_items {
+                    let mut replier_session_ids = Vec::with_capacity(held_items.len());
+                    for (item, held, replier_id) in held_items {
                         if held
                             .release(&db, &config)
                             .map_err(|_| Failure::Unreachable)?
                         {
                             released.push(item);
+                            replier_session_ids.push(replier_id);
                         }
                     }
                     if released.is_empty() {
@@ -1793,6 +1944,14 @@ async fn leaf_read(
                         has_more = payload.has_more,
                         "observe public reply read via relay"
                     );
+                    if has_hub_targets {
+                        return serde_json::to_vec(&RelayedPublicReplies {
+                            response: payload,
+                            endpoints: normalized_endpoints,
+                            replier_session_ids,
+                        })
+                        .map_err(|_| Failure::Invalid);
+                    }
                     return serde_json::to_vec(&payload).map_err(|_| Failure::Invalid);
                 }
                 let payload = crate::observe_export::project_replies(
