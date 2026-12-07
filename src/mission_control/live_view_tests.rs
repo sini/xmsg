@@ -549,3 +549,119 @@ async fn withdrawing_live_view_closes_the_open_view() {
         session.seen.last()
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_remote_live_pages_do_not_stall_local_updates() {
+    use crate::observe_collector_net::{tests::Fixture as Source, Client};
+
+    let source = Source::new().await;
+    let client = Arc::new(Client::new(&source.load().unwrap()).unwrap());
+    let node = client.sources[0].node.clone();
+    let fake = FakeExecutor::start();
+    fake.push(1, "message", "local snapshot");
+    let oidc = Oidc::new_at(crate::storage::now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut settings = super::tests::config(&oidc.issuer());
+    settings.live_view = live(&fake);
+    settings
+        .remote_executors
+        .push(super::executor_wire::RemoteExecutorConfig {
+            node: node.clone(),
+            observe: true,
+            commands: vec![],
+            live_view: true,
+            pane: false,
+            actor: super::executor_wire::RemoteActorConfig {
+                iss: "https://poll.fixture".into(),
+                sub: "poller".into(),
+            },
+            poll_ms: 5000,
+        });
+    let (issuer, authority, owner) =
+        super::tests::remote_command_fixture(&oidc, &directory, settings, &node, "fixture-owner")
+            .await;
+    issuer.set_remote_executor_client(client);
+    let collector = Fixture::command_fixture(issuer).await;
+    let page = |cursor, text| {
+        serde_json::to_vec(&json!({"forwarded":true,"reply":{"status":"ok","result":{
+            "events":{"session_id":"remote-session","generation":1,"rows":[
+                {"cursor":cursor,"kind":"message","text":text}
+            ],"next_after":cursor,"more":false}
+        }}}))
+        .unwrap()
+    };
+    let first = page(1, "remote snapshot");
+    let second = page(2, "remote update");
+    source.set_responses(&[("200 OK", "", &first), ("200 OK", "", &second)]);
+    let mut session =
+        Session::open_cookie(&collector, &format!("__Host-mc_session={}", owner.handle)).await;
+    assert_eq!(
+        session.subscribe("local", scope(1)).await["type"],
+        "subscribed"
+    );
+    assert_eq!(session.next().await.unwrap()["cursor"], 1);
+
+    source.hold.store(true, Ordering::SeqCst);
+    let mut subscribe = json!({"v":1,"type":"subscribe","id":3,"sub":"remote","scope":{
+        "kind":"live_view","node":node,"session_id":"remote-session","generation":1
+    }});
+    session.send(subscribe.clone()).await;
+    assert_eq!(session.next().await.unwrap()["type"], "subscribed");
+    for (request, remote_text) in [(1, "remote snapshot"), (2, "remote update")] {
+        timeout(WAIT, source.wait_for_requests(request))
+            .await
+            .unwrap();
+        let local_cursor = request + 1;
+        fake.push(
+            local_cursor as u64,
+            "message",
+            "local update during remote read",
+        );
+        let local = session.next().await.unwrap();
+        source.hold.store(false, Ordering::SeqCst);
+        assert_eq!(
+            local["sub"], "local",
+            "remote page stalled local updates: {local}"
+        );
+        assert_eq!(local["cursor"], local_cursor);
+        let remote = session.next().await.unwrap();
+        source.hold.store(true, Ordering::SeqCst);
+        assert_eq!(remote["sub"], "remote");
+        assert_eq!(remote["cursor"], request);
+        assert_eq!(remote["rows"][0]["text"], remote_text);
+    }
+    timeout(WAIT, source.wait_for_requests(3)).await.unwrap();
+    let intent = authority
+        .audit_records()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.action == "remote_executor_intent" && row.verb.as_deref() == Some("events"))
+        .expect("held Events request has no audit intent");
+    session
+        .send(json!({"v":1,"type":"unsubscribe","id":4,"sub":"remote"}))
+        .await;
+    assert_eq!(session.next().await.unwrap()["type"], "unsubscribed");
+    subscribe["id"] = json!(5);
+    session.send(subscribe).await;
+    assert_eq!(session.next().await.unwrap()["type"], "subscribed");
+    let outcome = timeout(WAIT, async {
+        loop {
+            if let Some(row) = authority.audit_records().unwrap().into_iter().find(|row| {
+                row.action == "remote_executor_outcome" && row.request_id == intent.request_id
+            }) {
+                break row;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cancelled read left an unsettled audit intent");
+    assert_eq!(outcome.outcome.as_deref(), Some("cancelled"));
+    timeout(WAIT, source.wait_for_requests(4)).await.unwrap();
+    source.set_response("200 OK", "", &page(1, "replacement snapshot"));
+    source.hold.store(false, Ordering::SeqCst);
+    let replacement = session.next().await.unwrap();
+    assert_eq!(replacement["sub"], "remote");
+    assert_eq!(replacement["cursor"], 1);
+    assert_eq!(replacement["rows"][0]["text"], "replacement snapshot");
+}

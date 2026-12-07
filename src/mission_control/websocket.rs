@@ -10,6 +10,8 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::{FutureExt, Sink, SinkExt, StreamExt};
 use hyper::{header, Method, Request, StatusCode};
 use serde_json::{json, Value};
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use tokio_tungstenite::{
     tungstenite::{
         handshake::derive_accept_key,
@@ -330,15 +332,24 @@ async fn session(
         Result<super::harness_transcript::Capture, Code>,
     );
     let mut harness_reads = tokio::task::JoinSet::<HarnessRead>::new();
+    let (remote_results, mut remote_pages) =
+        mpsc::channel::<RemotePage>(limits.subscriptions_per_connection.max(1));
+    let mut remote_sequence = 0;
+    let mut remote_nodes = HashSet::new();
     'session: loop {
         let next_remote_page = live
+            .iter()
+            .filter(|(_, state)| !remote_nodes.contains(&state.node))
+            .filter_map(|(sub, state)| state.remote_due().map(|due| (sub, due)))
+            .min_by_key(|(_, due)| *due)
+            .map(|(sub, due)| (sub.clone(), due));
+        let has_local_live_view = live
             .values()
-            .filter_map(|state| state.next_remote_page)
-            .min();
-        let has_local_live_view = live.values().any(|state| state.next_remote_page.is_none());
+            .any(|state| matches!(state.source, LiveSource::Local(_)));
         tokio::select! {
             biased;
             invalidated = writer.live.change() => {
+                live.clear();
                 if let Some(change) = invalidated { finish(&mut socket, change).await; }
                 return;
             }
@@ -612,21 +623,22 @@ async fn session(
                                         .map(|config| LiveSource::Local(config.lifecycle_socket.clone()))
                                         .or_else(|| (remote_live && issuer.config.remote_executors.iter()
                                             .any(|config| config.live_view && config.node == node))
-                                            .then_some(LiveSource::Remote));
+                                            .then(|| LiveSource::Remote { next: Instant::now(), pending: None }));
                                     let Some(source) = source.filter(|_| issuer.authority.masked_nodes()
                                         .is_ok_and(|mask| !mask.contains(&node))) else {
                                         if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() { break; }
                                         continue;
                                     };
                                     if send_value(&mut socket,&writer,json!({"v":1,"type":"subscribed","re":id,"sub":sub,"mode":"snapshot","stream_epoch":"live"})).await.is_err() { break; }
-                                    let next_remote_page = matches!(source, LiveSource::Remote)
-                                        .then(tokio::time::Instant::now);
-                                    let mut state = LiveSubscription { source, node, session_id, generation, after: 0, shown: None, next_remote_page };
-                                    match live_poll(&mut socket, &writer, &issuer, &record, &sub, &mut state).await {
-                                        Ok(true) => { live.insert(sub, state); }
-                                        Ok(false) => {}
-                                        Err(()) => break,
+                                    let mut state = LiveSubscription { source, node, session_id, generation, after: 0, shown: None };
+                                    if matches!(state.source, LiveSource::Local(_)) {
+                                        match poll_local_live(&mut socket, &writer, &sub, &mut state).await {
+                                            Ok(true) => {}
+                                            Ok(false) => continue,
+                                            Err(()) => break,
+                                        }
                                     }
+                                    live.insert(sub, state);
                                     continue;
                                 }
                                 match begin_subscription(&mut socket,&writer,&issuer,&hub,&record,&sub,scope,id,cursor,observe_activity,observe_executor).await {
@@ -687,27 +699,38 @@ async fn session(
                     }
                 }
             }
-            remote_tick = async {
-                tokio::select! {
-                    _ = live_tick.tick(), if has_local_live_view => false,
-                    _ = async {
-                        if let Some(due) = next_remote_page {
-                            tokio::time::sleep_until(due).await;
-                        }
-                    }, if next_remote_page.is_some() => true,
+            Some(RemotePage { sub, node, sequence, page }) = remote_pages.recv() => {
+                remote_nodes.remove(&node);
+                let Some(state) = live.get_mut(&sub) else { continue };
+                let LiveSource::Remote { pending, .. } = &mut state.source else { continue };
+                if pending.as_ref().map(|read| read.sequence) != Some(sequence) {
+                    continue;
                 }
-            }, if !live.is_empty() => {
-                let now = tokio::time::Instant::now();
+                *pending = None;
+                match send_live_page(&mut socket, &writer, &sub, state, page).await {
+                    Ok(LivePage::Ended) => { live.remove(&sub); }
+                    Ok(_) => {}
+                    Err(()) => return,
+                }
+            }
+            _ = async {
+                if let Some((_, due)) = &next_remote_page {
+                    tokio::time::sleep_until(*due).await;
+                }
+            }, if next_remote_page.is_some() => {
+                let (sub, _) = next_remote_page.unwrap();
+                let state = live.get_mut(&sub).unwrap();
+                remote_nodes.insert(state.node.clone());
+                remote_sequence += 1;
+                state.start_remote(&sub, remote_sequence, &issuer, &record, remote_results.clone());
+            }
+            _ = live_tick.tick(), if has_local_live_view => {
                 let mut ended = Vec::new();
                 for (sub, state) in &mut live {
-                    let due = match state.next_remote_page {
-                        None => !remote_tick,
-                        Some(page) => remote_tick && page <= now,
-                    };
-                    if !due {
+                    if !matches!(state.source, LiveSource::Local(_)) {
                         continue;
                     }
-                    match live_poll(&mut socket, &writer, &issuer, &record, sub, state).await {
+                    match poll_local_live(&mut socket, &writer, sub, state).await {
                         Ok(true) => {}
                         Ok(false) => ended.push(sub.clone()),
                         Err(()) => return,
@@ -735,6 +758,7 @@ async fn session(
             }
         }
     }
+    live.clear();
     if viewer {
         finish_pending(&mut socket, &writer).await;
     }
@@ -748,7 +772,23 @@ async fn finish_pending(socket: &mut Socket, writer: &SessionWriter) {
 
 enum LiveSource {
     Local(std::path::PathBuf),
-    Remote,
+    Remote {
+        next: Instant,
+        pending: Option<PendingRemotePage>,
+    },
+}
+
+struct PendingRemotePage {
+    sequence: u64,
+    // Dropping the subscription closes the channel and lets the read settle its audit.
+    _cancel: watch::Sender<()>,
+}
+
+struct RemotePage {
+    sub: String,
+    node: String,
+    sequence: u64,
+    page: super::live_view::Read,
 }
 
 struct LiveSubscription {
@@ -757,126 +797,181 @@ struct LiveSubscription {
     session_id: String,
     generation: u64,
     after: u64,
-    next_remote_page: Option<tokio::time::Instant>,
     /// The availability last sent; an unchanged one with no rows sends nothing.
     shown: Option<String>,
 }
 
-/// Forwards every page after the subscription's cursor, at most a few per call, and stores
-/// none of it. `Ok(false)` ends the subscription: its generation is no longer current.
-async fn live_poll(
+impl LiveSubscription {
+    fn remote_due(&self) -> Option<Instant> {
+        match self.source {
+            LiveSource::Remote {
+                next,
+                pending: None,
+            } => Some(next),
+            _ => None,
+        }
+    }
+
+    fn start_remote(
+        &mut self,
+        sub: &str,
+        sequence: u64,
+        issuer: &Arc<Issuer>,
+        record: &Record,
+        results: mpsc::Sender<RemotePage>,
+    ) {
+        let LiveSource::Remote { next, pending } = &mut self.source else {
+            unreachable!();
+        };
+        *next = Instant::now() + Duration::from_secs(2);
+        let (cancel, cancelled) = watch::channel(());
+        *pending = Some(PendingRemotePage {
+            sequence,
+            _cancel: cancel,
+        });
+        let (sub, issuer, record) = (sub.to_owned(), issuer.clone(), record.clone());
+        let (node, session, generation, after) = (
+            self.node.clone(),
+            self.session_id.clone(),
+            self.generation,
+            self.after,
+        );
+        tokio::spawn(async move {
+            let page = super::live_view::read_remote(
+                &issuer, &record, &node, &session, generation, after, cancelled,
+            )
+            .await;
+            let _ = results
+                .send(RemotePage {
+                    sub,
+                    node,
+                    sequence,
+                    page,
+                })
+                .await;
+        });
+    }
+}
+
+enum LivePage {
+    Current,
+    More,
+    Ended,
+}
+
+async fn poll_local_live(
     socket: &mut Socket,
     writer: &SessionWriter,
-    issuer: &Arc<Issuer>,
-    record: &Record,
     sub: &str,
     state: &mut LiveSubscription,
 ) -> Result<bool, ()> {
-    use super::live_view::{read, Read};
-    let pages_per_poll = if let Some(next) = &mut state.next_remote_page {
-        *next = tokio::time::Instant::now() + Duration::from_secs(2);
-        1
-    } else {
-        4
+    let LiveSource::Local(path) = &state.source else {
+        unreachable!();
     };
-    for _ in 0..pages_per_poll {
-        let page = match &state.source {
-            LiveSource::Local(path) => {
-                let (path, session, generation, after) = (
-                    path.clone(),
-                    state.session_id.clone(),
-                    state.generation,
-                    state.after,
-                );
-                tokio::task::spawn_blocking(move || read(&path, &session, generation, after))
-                    .await
-                    .unwrap_or_else(|_| Read::Failed("internal".into()))
-            }
-            LiveSource::Remote => {
-                super::live_view::read_remote(
-                    issuer,
-                    record,
-                    &state.node,
-                    &state.session_id,
-                    state.generation,
-                    state.after,
-                )
-                .await
-            }
-        };
-        let available = match &page {
-            Read::Rows { .. } => "ok".to_owned(),
-            Read::Failed(code) => code.clone(),
-            Read::Fenced | Read::Withdrawn => String::new(),
-        };
-        let unchanged = state.shown.as_ref() == Some(&available);
-        let (message, more) = match page {
-            Read::Rows {
-                rows,
-                next_after,
-                more,
-            } => {
-                if rows.is_empty() && unchanged {
-                    return Ok(true);
-                }
-                state.after = next_after;
-                (
-                    json!({"v":1,"type":"live_rows","sub":sub,"generation":state.generation,
-                        "cursor":next_after,"available":"ok","rows":rows}),
-                    more,
-                )
-            }
-            Read::Fenced | Read::Withdrawn => {
-                let reason = if page == Read::Fenced {
-                    "generation_changed"
-                } else {
-                    "scope_changed"
-                };
-                send_value(
-                    socket,
-                    writer,
-                    json!({"v":1,"type":"gap","sub":sub,
-                    "reason":reason,"unknown_loss":reason=="scope_changed","reset":true}),
-                )
-                .await?;
-                return Ok(false);
-            }
-            Read::Failed(_) if unchanged => return Ok(true),
-            Read::Failed(code) => (
-                json!({"v":1,"type":"live_rows","sub":sub,"generation":state.generation,
-                    "cursor":state.after,"available":code,"rows":[]}),
-                false,
-            ),
-        };
-        state.shown = Some(available);
-        match send(
-            socket,
-            writer,
-            &[state.node.as_str()],
-            None,
-            message.to_string(),
-        )
+    let path = path.clone();
+    for _ in 0..4 {
+        let (path, session, generation, after) = (
+            path.clone(),
+            state.session_id.clone(),
+            state.generation,
+            state.after,
+        );
+        let page = tokio::task::spawn_blocking(move || {
+            super::live_view::read(&path, &session, generation, after)
+        })
         .await
-        {
-            Ok(()) => {}
-            Err(WriteFailure::ScopeBeforeHandoff) => {
-                // The node was masked or the scope moved: end the view with a content-free gap.
-                send_value(
-                    socket,
-                    writer,
-                    json!({"v":1,"type":"gap","sub":sub,
-                    "reason":"scope_changed","unknown_loss":true,"reset":true}),
-                )
-                .await?;
-                return Ok(false);
-            }
-            Err(WriteFailure::Ended) => return Err(()),
-        }
-        if !more {
-            break;
+        .unwrap_or_else(|_| super::live_view::Read::Failed("internal".into()));
+        match send_live_page(socket, writer, sub, state, page).await? {
+            LivePage::More => {}
+            LivePage::Current => return Ok(true),
+            LivePage::Ended => return Ok(false),
         }
     }
     Ok(true)
+}
+
+async fn send_live_page(
+    socket: &mut Socket,
+    writer: &SessionWriter,
+    sub: &str,
+    state: &mut LiveSubscription,
+    page: super::live_view::Read,
+) -> Result<LivePage, ()> {
+    use super::live_view::Read;
+
+    let available = match &page {
+        Read::Rows { .. } => "ok".to_owned(),
+        Read::Failed(code) => code.clone(),
+        Read::Fenced | Read::Withdrawn => String::new(),
+    };
+    let unchanged = state.shown.as_ref() == Some(&available);
+    let (message, more) = match page {
+        Read::Rows {
+            rows,
+            next_after,
+            more,
+        } => {
+            if rows.is_empty() && unchanged {
+                return Ok(LivePage::Current);
+            }
+            state.after = next_after;
+            (
+                json!({"v":1,"type":"live_rows","sub":sub,"generation":state.generation,
+                    "cursor":next_after,"available":"ok","rows":rows}),
+                more,
+            )
+        }
+        Read::Fenced | Read::Withdrawn => {
+            let reason = if page == Read::Fenced {
+                "generation_changed"
+            } else {
+                "scope_changed"
+            };
+            send_value(
+                socket,
+                writer,
+                json!({"v":1,"type":"gap","sub":sub,
+                "reason":reason,"unknown_loss":reason=="scope_changed","reset":true}),
+            )
+            .await?;
+            return Ok(LivePage::Ended);
+        }
+        Read::Failed(_) if unchanged => return Ok(LivePage::Current),
+        Read::Failed(code) => (
+            json!({"v":1,"type":"live_rows","sub":sub,"generation":state.generation,
+                "cursor":state.after,"available":code,"rows":[]}),
+            false,
+        ),
+    };
+    state.shown = Some(available);
+    match send(
+        socket,
+        writer,
+        &[state.node.as_str()],
+        None,
+        message.to_string(),
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(WriteFailure::ScopeBeforeHandoff) => {
+            // The node was masked or the scope moved: end the view with a content-free gap.
+            send_value(
+                socket,
+                writer,
+                json!({"v":1,"type":"gap","sub":sub,
+                "reason":"scope_changed","unknown_loss":true,"reset":true}),
+            )
+            .await?;
+            return Ok(LivePage::Ended);
+        }
+        Err(WriteFailure::Ended) => return Err(()),
+    }
+    Ok(if more {
+        LivePage::More
+    } else {
+        LivePage::Current
+    })
 }
 
 fn display(record: &Record) -> &str {
