@@ -2571,11 +2571,13 @@ pub fn strict_open_file_vnodes(
             if fields[1] != "FLOCK" || fields[3] != "WRITE" {
                 continue;
             }
-            // The fd's own fdinfo lists only its locks; `MAJ:MIN` differs from `stat` on overlayfs.
-            let Some((holder, ..)) = crate::agy::parse_locks_line(line) else {
+            let Some((holder, _, _, inode)) = crate::agy::parse_locks_line(line) else {
                 return Err(FailureReason::AuthorityUnavailable);
             };
-            holders.insert(holder);
+            // `MAJ:MIN` is not compared: on overlayfs it is the overlay's, `stat`'s the upper layer's.
+            if inode == meta.ino() {
+                holders.insert(holder);
+            }
         }
         if holders.len() > 1 {
             return Err(FailureReason::Ambiguous);
@@ -2636,7 +2638,10 @@ mod strict_vnode_tests {
         // An overlayfs fd: the lock line's device is the overlay's, not `stat`'s.
         std::fs::write(
             root.path().join("100/fdinfo/4"),
-            "lock: 1: FLOCK ADVISORY WRITE 100 ff:fe:1 0 EOF\n",
+            format!(
+                "lock: 1: FLOCK ADVISORY WRITE 100 ff:fe:{} 0 EOF\n",
+                std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&target).unwrap())
+            ),
         )
         .unwrap();
         let rows = super::strict_open_file_vnodes(
