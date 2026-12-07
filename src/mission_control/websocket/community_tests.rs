@@ -126,7 +126,7 @@ async fn u3_community_negotiates_only_the_public_roster() {
     let harness = provider::harness(|_| {}).await;
     let issuer = harness.issuer.clone();
     let (_, member) = provider::sign_in(&issuer, "a", &harness.a, &[]).await;
-    let fixture = Fixture::command_fixture(issuer).await;
+    let fixture = Fixture::command_fixture(issuer.clone()).await;
     let mut socket = connect(&fixture, &format!("{SESSION_COOKIE}={}", member.unwrap()))
         .await
         .unwrap();
@@ -144,6 +144,25 @@ async fn u3_community_negotiates_only_the_public_roster() {
     };
     let reply: Value = serde_json::from_str(&reply).unwrap();
     assert_eq!(reply["capabilities"], json!(["public_roster"]));
+
+    use super::viewer_tests::{receive, send_json};
+    let owner = issuer
+        .authority
+        .login("alice@example.org", &harness.owner.issuer(), "owner", None)
+        .unwrap();
+    let mut owner_socket = connect(&fixture, &format!("{SESSION_COOKIE}={}", owner.handle))
+        .await
+        .unwrap();
+    send_json(
+        &mut owner_socket,
+        json!({"v":1,"type":"hello","id":1,"protocol":1,
+        "capabilities":["public_roster","observe"]}),
+    )
+    .await;
+    assert_eq!(
+        receive(&mut owner_socket).await["capabilities"],
+        json!(["observe"])
+    );
 }
 
 #[tokio::test]
@@ -232,6 +251,24 @@ async fn u3_roster_evicts_a_withdrawn_generation_on_the_next_export_poll() {
         refusals.push(refusal);
     }
     assert!(refusals.windows(2).all(|pair| pair[0] == pair[1]));
+    for node in ["first.fixture", "never.fixture", "private.fixture"] {
+        for scope in [
+            json!({"kind":"live_view","node":node,"session_id":"synthetic-session","generation":1}),
+            json!({"kind":"session","node":node,"endpoint":format!("svc-synthetic@{node}")}),
+            json!({"kind":"node","node":node}),
+        ] {
+            send_json(
+                &mut socket,
+                json!({"v":1,"type":"subscribe","id":3,"sub":"refused","scope":scope}),
+            )
+            .await;
+            assert_eq!(
+                super::viewer_tests::receive_text(&mut socket).await,
+                refusals[0]
+            );
+        }
+    }
+
     for request in [
         json!({"v":1,"type":"history","id":3,"scope":{"kind":"fleet"}}),
         json!({"v":1,"type":"message_body","id":3,"node":"second.fixture","message_id":"synthetic-id"}),
@@ -244,4 +281,48 @@ async fn u3_roster_evicts_a_withdrawn_generation_on_the_next_export_poll() {
             refusals[0]
         );
     }
+}
+
+#[tokio::test]
+async fn u3_rechecks_the_poll_after_projection_before_handoff() {
+    use super::viewer_tests::{receive, send_json};
+    use crate::mission_control::community_provider::tests as provider;
+    use crate::mission_control::public_projection::{tests::source, Poll};
+    let harness = provider::harness(|_| {}).await;
+    let issuer = harness.issuer.clone();
+    let (_, member) = provider::sign_in(&issuer, "a", &harness.a, &[]).await;
+    let fixture = Fixture::command_fixture(issuer.clone()).await;
+    let hub = fixture.command_read_hub();
+    hub.public_poll.send_replace(Arc::new(Poll {
+        nodes: vec![source("stale-canary.fixture")],
+    }));
+    let gate = issuer.authority.arm_projection_gate(true);
+    let mut socket = connect(&fixture, &format!("{SESSION_COOKIE}={}", member.unwrap()))
+        .await
+        .unwrap();
+    send_json(
+        &mut socket,
+        json!({"v":1,"type":"hello","id":1,"protocol":1,
+        "capabilities":["public_roster"]}),
+    )
+    .await;
+    let _ = receive(&mut socket).await;
+    let subscribe =
+        json!({"v":1,"type":"subscribe","id":2,"sub":"public","scope":{"kind":"fleet"}});
+    send_json(&mut socket, subscribe.clone()).await;
+    tokio::time::timeout(Duration::from_secs(5), gate.ready.notified())
+        .await
+        .expect("roster did not reach the projection barrier");
+    hub.public_poll.send_replace(Arc::new(Poll::default()));
+    gate.release.notify_one();
+    let refusal = receive(&mut socket).await;
+    assert_eq!(
+        refusal["code"], "not_found_or_denied",
+        "the stale poll crossed handoff: {refusal}"
+    );
+    send_json(&mut socket, subscribe).await;
+    assert_eq!(
+        receive(&mut socket).await["roster"],
+        json!({"nodes":[],"events":[]})
+    );
 }

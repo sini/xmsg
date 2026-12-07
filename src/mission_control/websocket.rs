@@ -1137,6 +1137,10 @@ async fn send_audited_frame(
     if bytes > limit {
         return Err(WriteFailure::ScopeBeforeHandoff);
     }
+    #[cfg(test)]
+    if public_poll.is_some() {
+        writer.queued_projection_gate(!nodes.is_empty(), true).await;
+    }
     tokio::time::timeout(
         Duration::from_millis(writer.limits.slow_consumer_close_ms),
         async {

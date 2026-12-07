@@ -73,8 +73,28 @@ fn u3_projects_only_closed_fields_and_explicitly_selected_parties() {
         })
     );
     let raw = serde_json::to_string(&poll.nodes[0].endpoints[0].descriptor).unwrap();
+    let mut invalid = source("public.fixture");
+    let context = &mut invalid.endpoints[0]
+        .descriptor
+        .context
+        .as_mut()
+        .unwrap()
+        .fields;
+    context.repo = Some("/private/repo".into());
+    context.branch = Some("../private/branch".into());
+    context.pr = Some("/private/pr".into());
+    let invalid = serde_json::to_value(
+        Poll {
+            nodes: vec![invalid],
+        }
+        .project(PrivateCounterparty::Label, &masked),
+    )
+    .unwrap();
+    assert_eq!(invalid["nodes"][0]["endpoints"][0]["context"], json!({}));
+
     for canary in [
         "raw-id-canary",
+        "private-source-label-canary",
         "worktree-canary",
         "task-canary",
         "activity-epoch-canary",
@@ -107,6 +127,13 @@ fn u3_private_counterparty_modes_apply_to_metadata_and_reply_fields() {
             json!({
                 "seq":1,"created_at":500,"text":"synthetic reply","truncated":false,"replier":expected
             })
+        );
+    }
+    for invalid in ["invalid\nlabel".to_owned(), "x".repeat(129)] {
+        hidden.label = Some(invalid);
+        assert_eq!(
+            party_name(hidden, &roster, PrivateCounterparty::Label),
+            "private-fallback"
         );
     }
     hidden.label = None;
