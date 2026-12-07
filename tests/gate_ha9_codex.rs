@@ -9502,3 +9502,206 @@ async fn codex_restart_continuity_long_poll_errors_on_daemon_restart() {
         "unexpected long-poll error text: {text}"
     );
 }
+
+async fn gate502_mcp_start(env: &CodexTestEnv) -> (Value, tempfile::TempDir) {
+    let sock_dir = tempfile::Builder::new()
+        .prefix("g502-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let agent_sock = sock_dir.path().join("agent.sock");
+    let listener = UnixListener::bind(&agent_sock).unwrap();
+    fs::set_permissions(&agent_sock, fs::Permissions::from_mode(0o600)).unwrap();
+    let srv_state = env.state.clone();
+    let my_uid = env.my_uid;
+    let srv = tokio::spawn(async move {
+        let _ = run_agent_server_with_listener(listener, srv_state, my_uid).await;
+    });
+    let mut stream = UnixStream::connect(&agent_sock).await.unwrap();
+    stream
+        .write_all(b"{\"action\":\"mcp_start\",\"schema_version\":2}\n")
+        .await
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    srv.abort();
+    (serde_json::from_str(&line).unwrap(), sock_dir)
+}
+
+fn gate502_live(env_list: &Value, root: &str) -> bool {
+    env_list["recipients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["address"].as_str().is_some_and(|a| a.starts_with(root)))
+}
+
+/// T1: a message queued before the restart must still be delivered without a turn when the
+/// MCP worker reconnects first (re-admission must not cancel the restart drain).
+#[tokio::test]
+async fn gate502_t1_mcp_reconnect_does_not_strand_restart_queue() {
+    const ROOT: &str = "019a0000-0000-7000-8000-000000000a01";
+    let env = va41_restart_fixture(ROOT).await;
+    let sent = xmsg::surface::send(
+        &env.state,
+        &xmsg::surface::Sender::Anonymous("fixture".into()),
+        ROOT,
+        "G502_STRAND",
+        None,
+    )
+    .await
+    .unwrap();
+    restart_codex_fixture(&env);
+    let (resp, _d) = gate502_mcp_start(&env).await;
+    eprintln!("gate502_t1 mcp_start resp: {resp}");
+    let mut server = tokio::spawn(va41_accept_turn(va41_listener(&env), ROOT));
+    // Give every no-turn path (scheduler tick) its chance.
+    xmsg::codex::recover_restart_roots(&env.state).await;
+    let turn = tokio::time::timeout(Duration::from_secs(3), &mut server).await;
+    if turn.is_err() {
+        server.abort();
+    }
+    let state = storage::get_codex_handoff_state(&env.state.db.lock().unwrap(), &sent.message_id)
+        .unwrap()
+        .map(|r| r.0);
+    eprintln!("gate502_t1 handoff state: {state:?}");
+    turn.expect("queued message must still wake the root after an MCP reconnect re-admission")
+        .unwrap();
+}
+
+/// T2: same pid, different start time (pid reuse) must drop tags.
+#[tokio::test]
+async fn gate502_t2_same_pid_new_starttime_drops_tags() {
+    let env = CodexTestEnv::new();
+    let root = "019a0000-0000-7000-8000-000000000a02";
+
+    let pid: u32 = 7602;
+    env.write_fake_proc(pid, 1, "7602", &env.codex_exe);
+    env.create_writer_lock(&env.codex_home, pid, root, 3);
+    env.write_root_rollout(&env.codex_home, root, "/workspace");
+    let peer = env.peer(pid);
+    handle_codex_hook_frame(
+        &env.state,
+        &peer,
+        "SessionStart",
+        None,
+        &json!({"session_id": root, "source": "startup"}),
+    )
+    .await
+    .unwrap();
+    let gen1 = xmsg::codex::resolve_codex_root(&env.state.db, root)
+        .unwrap()
+        .generation;
+    {
+        let db = env.state.db.lock().unwrap();
+        xmsg::session_context::add_tag_with_check(
+            &db,
+            root,
+            "codex",
+            &format!("codex:{gen1}"),
+            "alpha",
+            xmsg::storage::now_epoch_secs(),
+            || Ok(true),
+        )
+        .unwrap();
+    }
+    {
+        let db = env.state.db.lock().unwrap();
+        xmsg::session_context::sweep_startup_tags(&db, &env.state.agy_config.proc_root).unwrap();
+    }
+    restart_codex_fixture(&env);
+    // pid reused by a new process with a different start time.
+    env.write_fake_proc(pid, 1, "9999", &env.codex_exe);
+    env.create_writer_lock(&env.codex_home, pid, root, 4);
+    handle_codex_hook_frame(
+        &env.state,
+        &peer,
+        "SessionStart",
+        None,
+        &json!({"session_id": root, "source": "resume"}),
+    )
+    .await
+    .unwrap();
+    let snap = xmsg::codex::resolve_codex_root(&env.state.db, root).unwrap();
+    assert_eq!(snap.owner_starttime, "9999");
+    let n: i64 = env
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM session_tag WHERE id=?1 AND reg=?2",
+            rusqlite::params![root, format!("codex:{}", snap.generation)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 0, "pid-reuse rebind must not carry tags");
+}
+
+/// T3: an inflight handoff whose key was settled `failed` must not be taken over (re-sent)
+/// after restart; it reads delivery_unknown.
+#[tokio::test]
+async fn gate502_t3_inflight_failed_key_not_retaken_after_restart() {
+    const ROOT: &str = "019a0000-0000-7000-8000-000000000a03";
+    let env = va41_registered_fixture(ROOT).await;
+    let now = storage::now_epoch_secs();
+    {
+        let db = env.state.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO idempotency_keys (principal,key,body,message_id,session_id,from_name,bytes,outcome,created_at,to_ref) VALUES ('p','k','B','01G502MSG','', 'f', 1, 'failed', ?1, ?2)",
+            rusqlite::params![now, ROOT],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO codex_handoff(message_id,root_id,root_generation,carrier,state,updated_at) VALUES('01G502MSG',?1,1,'push','inflight',1)",
+            [ROOT],
+        )
+        .unwrap();
+    }
+    restart_codex_fixture(&env);
+    let db = env.state.db.lock().unwrap();
+    let res =
+        storage::reserve_idempotency_key(&db, "p", "k", "B", ROOT, "f", "01FRESH", 3600).unwrap();
+    eprintln!("gate502_t3 reservation: {res:?}");
+    match res {
+        storage::Reservation::Held(r) => assert_eq!(r.outcome, "delivery_unknown"),
+        storage::Reservation::Mine(id) => panic!("retry took over key and would re-send {id}"),
+    }
+}
+
+/// T4: two attested roots under one owner; MCP reconnects must re-admit both.
+#[tokio::test]
+async fn gate502_t4_two_roots_one_owner_both_readmitted() {
+    const R1: &str = "019a0000-0000-7000-8000-000000000a41";
+    const R2: &str = "019a0000-0000-7000-8000-000000000a42";
+    let env = va41_registered_fixture(R1).await;
+    let pid = std::process::id();
+    env.create_writer_lock(&env.codex_home, pid, R2, 5);
+    env.write_root_rollout(&env.codex_home, R2, "/workspace2");
+    handle_codex_hook_frame(
+        &env.state,
+        &env.peer(pid),
+        "SessionStart",
+        None,
+        &json!({"session_id":R2,"source":"startup"}),
+    )
+    .await
+    .unwrap();
+    restart_codex_fixture(&env);
+    let (a, _d1) = gate502_mcp_start(&env).await;
+    let (b, _d2) = gate502_mcp_start(&env).await;
+    eprintln!("gate502_t4 resp a={a} b={b}");
+    let live = serde_json::to_value(
+        xmsg::surface::list(&env.state, &Default::default())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let (l1, l2) = (gate502_live(&live, R1), gate502_live(&live, R2));
+    eprintln!("gate502_t4 live r1={l1} r2={l2}");
+    assert!(
+        l1 && l2,
+        "both roots of the owner must be re-admitted: r1={l1} r2={l2}"
+    );
+}
