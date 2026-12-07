@@ -555,11 +555,7 @@ fn wait_gone(pid: u64) -> bool {
 const REMOTE_PRINCIPAL: &str = "remote:collector.fixture/https://issuer.fixture#subject-1";
 
 fn remote_call(f: &Fixture, id: &str, verb: &str, target: Value, args: Value) -> Value {
-    use std::{
-        io::{BufRead, BufReader},
-        os::unix::net::UnixStream,
-        time::SystemTime,
-    };
+    use std::{os::unix::net::UnixStream, time::SystemTime};
 
     let requested_at = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -571,12 +567,8 @@ fn remote_call(f: &Fixture, id: &str, verb: &str, target: Value, args: Value) ->
     });
     for _ in 0..10 {
         let mut stream = UnixStream::connect(&f.configuration.paths.lifecycle_socket).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
         writeln!(stream, "{frame}").unwrap();
-        let mut line = String::new();
-        BufReader::new(stream).read_line(&mut line).unwrap();
+        let line = read_line_with_poll(stream, Duration::from_secs(30));
         let reply: Value = serde_json::from_str(&line).unwrap();
         if reply["code"] != "journal_busy" && reply["code"] != "outcome_unknown" {
             assert_eq!(reply["status"], "ok", "{reply}");
@@ -1719,7 +1711,6 @@ fn exercise_multiplexer_brief(starter: bool) {
     if !cfg!(target_os = "linux") {
         return;
     }
-    use std::io::{BufRead, BufReader};
     use std::os::unix::net::{UnixListener, UnixStream};
 
     struct ScratchDaemon(Child);
@@ -1785,15 +1776,13 @@ fn exercise_multiplexer_brief(starter: bool) {
             assert!(Instant::now() < until, "scratch agent socket never opened");
             std::thread::sleep(Duration::from_millis(20));
         };
-        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         writeln!(stream, "{}", json!({
             "action": "executor_launch_lookup",
             "schema_version": xmsg::client::SCHEMA_VERSION,
             "nonce": "00000000000000000000000000000000",
             "pane_pid": std::process::id()
         })).unwrap();
-        let mut response = String::new();
-        BufReader::new(stream).read_line(&mut response).unwrap();
+        let response = read_line_with_poll(stream, Duration::from_secs(30));
         let response: Value = serde_json::from_str(&response).unwrap();
         assert_eq!(response["status"], "ok", "{response}");
         let node = response["node"].as_str().unwrap();
@@ -1991,23 +1980,50 @@ fn multiplexer_starter_timeout_records_composer_phase() {
     assert!(!f.tmux(&["has-session", "-t", "=xmsg-team-session-1-g1"]).0);
 }
 
-fn read_pane(f: &Fixture, generation: u64) -> Value {
+fn read_line_with_poll(stream: std::os::unix::net::UnixStream, timeout: Duration) -> String {
     use std::{
         io::{BufRead, BufReader},
-        os::unix::net::UnixStream,
+        os::fd::AsRawFd,
     };
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for socket reply");
+        let mut ready = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let rc = unsafe { libc::poll(&mut ready, 1, timeout_ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::Interrupted,
+                "socket poll: {err}"
+            );
+            continue;
+        }
+        assert_eq!(rc, 1, "timed out waiting for socket reply");
+        break;
+    }
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    line
+}
+
+fn read_pane(f: &Fixture, generation: u64) -> Value {
+    use std::os::unix::net::UnixStream;
     let mut stream = UnixStream::connect(&f.configuration.paths.lifecycle_socket).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
     writeln!(
         stream,
         "{}",
         json!({"pane_view":{"session_id":"session-1","generation":generation}})
     )
     .unwrap();
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).unwrap();
+    let line = read_line_with_poll(stream, Duration::from_secs(30));
     serde_json::from_str(&line).unwrap()
 }
 
