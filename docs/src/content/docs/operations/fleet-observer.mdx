@@ -810,6 +810,13 @@ Upgrade to a collector with this compatibility change before relying on the
 fallback. It does not make unpatched older binaries able to read newer events or
 stored rows. See the [wire contract](/reference/http-and-sockets/#node-observation-export).
 
+## Observation polling
+
+Planned: set the top-level `observe_poll_ms` in `collector.json` to set the minimum
+spacing between observation requests to each source. It defaults to `2000` milliseconds.
+The collector refuses to start with a value below `1000`. The 30-second snapshot
+refresh target and upstream rate-limit backoff still apply.
+
 ## Retention and bounds
 
 <Status id="fleet-observer.retention" />

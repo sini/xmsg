@@ -144,6 +144,7 @@ impl Fixture {
         let config = Config {
             client_cert: files.path().join("cert.pem"),
             client_key: files.path().join("key.pem"),
+            observe_poll_ms: 2000,
             auth: Some(AuthConfig {
                 issuer: "https://owner.invalid".into(),
                 introspection_url: format!("https://localhost:{}/introspect", address.port()),
@@ -802,6 +803,44 @@ fn scheduler_state(fixture: &Fixture, node: &str, store: Arc<Store>) -> Arc<Stat
 fn scheduler_page(node: &str) -> crate::observe_export::ExportPage {
     serde_json::from_value(json!({"v":2,"node":node,"epoch":"fixture-epoch","scope":"a".repeat(64),"events":[{"sequence":1,"observed_at":1000,"persisted_at":1000,"kind":"message_recorded","available":"not_recorded"}],"next":1,"has_more":false,"gaps":[],"available":true})).unwrap()
 }
+#[tokio::test]
+async fn observation_poll_interval_defaults_and_can_be_configured() {
+    let fixture = Fixture::new().await;
+    for (override_ms, expected_ms) in [(None, 2000), (Some(4000), 4000)] {
+        let mut exporter = net::tests::Fixture::new().await;
+        if let Some(ms) = override_ms {
+            exporter.config["observe_poll_ms"] = json!(ms);
+        }
+        let config = exporter.load().expect("observation poll interval accepted");
+        let node = config.sources[0].node.clone();
+        let state = scheduler_state(&fixture, &node, fixture.state.store.clone());
+        exporter.set_responses(&[("503 Service Unavailable", "", b"".as_slice()); 2]);
+        let client = Arc::new(Client::new(&config).unwrap());
+        assert_eq!(
+            client.observe_poll_interval,
+            Duration::from_millis(expected_ms)
+        );
+        let task = tokio::spawn(poll_source(client, state, 0));
+        let requests =
+            tokio::time::timeout(Duration::from_secs(30), exporter.wait_for_requests(2)).await;
+        task.abort();
+        let _ = task.await;
+        requests.expect("observation poll did not repeat");
+        let starts = exporter.starts.lock().unwrap();
+        assert!(
+            starts[1].duration_since(starts[0]) >= Duration::from_millis(expected_ms - 100),
+            "observation poll repeated before {expected_ms} ms"
+        );
+    }
+
+    let mut exporter = net::tests::Fixture::new().await;
+    exporter.config["observe_poll_ms"] = json!(999);
+    let error = exporter.load().err().expect("undersized interval accepted");
+    assert!(error.to_string().contains("observe_poll_ms"));
+    exporter.config["observe_poll_ms"] = json!(1000);
+    assert!(exporter.load().is_ok(), "minimum interval refused");
+}
+
 async fn backoff_case(snapshot_limited: bool) {
     let fixture = Fixture::new().await;
     let exporter = net::tests::Fixture::new().await;

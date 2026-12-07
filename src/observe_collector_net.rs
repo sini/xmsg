@@ -19,6 +19,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub const DEFAULT_RETENTION_AFTER_INACTIVE_SECS: u64 = 7 * 86_400;
 pub const MAX_RETENTION_AFTER_INACTIVE_SECS: u64 = 365 * 86_400;
 
+fn default_observe_poll_ms() -> u64 {
+    2000
+}
+
 fn default_retention_after_inactive_secs() -> u64 {
     DEFAULT_RETENTION_AFTER_INACTIVE_SECS
 }
@@ -34,6 +38,8 @@ pub struct Config {
     pub sources: Vec<SourceConfig>,
     #[serde(default)]
     pub web_tls: Option<WebTls>,
+    #[serde(default = "default_observe_poll_ms")]
+    pub observe_poll_ms: u64,
     #[serde(default = "default_retention_after_inactive_secs")]
     pub retention_after_inactive_secs: u64,
 }
@@ -79,6 +85,8 @@ pub struct RelayConfig {
 pub enum Error {
     #[error("invalid collector configuration")]
     Configuration,
+    #[error("observe_poll_ms must be at least 1000 and fit the system clock")]
+    ObservePollInterval,
     #[error("collector configuration: mission_control.executor.{0} was replaced by {1}")]
     ApprovalSettingRenamed(&'static str, &'static str),
     #[error("observation exporter unavailable")]
@@ -154,6 +162,13 @@ impl Config {
             || config.retention_after_inactive_secs > MAX_RETENTION_AFTER_INACTIVE_SECS
         {
             return Err(Error::Configuration);
+        }
+        if config.observe_poll_ms < 1000
+            || Instant::now()
+                .checked_add(Duration::from_millis(config.observe_poll_ms))
+                .is_none()
+        {
+            return Err(Error::ObservePollInterval);
         }
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         relative(base, &mut config.client_cert);
@@ -274,6 +289,7 @@ pub struct Source {
 
 pub struct Client {
     pub sources: Vec<Source>,
+    pub observe_poll_interval: Duration,
     slots: Arc<Semaphore>,
 }
 
@@ -464,6 +480,7 @@ impl Client {
         Ok(Self {
             sources,
             slots: Arc::new(Semaphore::new(8)),
+            observe_poll_interval: Duration::from_millis(config.observe_poll_ms),
         })
     }
 
@@ -758,7 +775,7 @@ impl Client {
         if enforce_poll_gate {
             let mut last = source.last_start.lock().map_err(|_| Error::Unavailable)?;
             let now = Instant::now();
-            if last.is_some_and(|last| now.duration_since(last) < Duration::from_secs(2)) {
+            if last.is_some_and(|last| now.duration_since(last) < self.observe_poll_interval) {
                 return Err(Error::Pending);
             }
             *last = Some(now);

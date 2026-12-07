@@ -916,7 +916,7 @@ async fn poll_source(client: Arc<Client>, state: Arc<State>, index: usize) {
     let mut backfill = false;
     loop {
         let started = tokio::time::Instant::now();
-        let mut next_start = started + Duration::from_secs(2);
+        let mut next_start = started + client.observe_poll_interval;
         let mut failure = None;
         if snapshot_due || (!backfill && started >= snapshot_at) {
             snapshot_due = false;
@@ -1146,7 +1146,7 @@ pub async fn run(args: Args) -> Result<(), Error> {
         .config
         .ok_or_else(|| Error::Configuration("--config is required".into()))?;
     let mut config = Config::load(&config_file).map_err(|error| {
-        Error::Configuration(format!("config '{}': {error:?}", config_file.display()))
+        Error::Configuration(format!("config '{}': {error}", config_file.display()))
     })?;
     let tls = tls_config(&config, args.listen)?;
     let clock: crate::observe_collector_store::EpochClock =
