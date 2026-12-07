@@ -1278,7 +1278,10 @@ From Home Manager, set `programs.xmsg.observePublic` to the same object.
   is inside `label_boundary`: its working directory is under `label_boundary.roots`, or the
   executor launched it under a listed profile `(id, revision)`.
 - `launch_journal` is the executor journal the node reads launch records from, in a
-  `public_launch_records(profile_id, profile_revision, pid, proc_start)` table. A launch matches
+  `public_launch_records(profile_id, profile_revision, pid, proc_start)` table. Restarted
+  executors record new headless and tmux launches with their selected owner profile revision
+  and verified process start token. A launch without a start token has no attribution row.
+  A launch matches
   when its `(pid, proc_start)` is the session's harness process or any ancestor recorded at first
   attestation, so a Claude process started through tmux and `systemd-run` still joins. This is
   same-UID attribution, not proof. A journal the node cannot read is recorded as `unavailable`,

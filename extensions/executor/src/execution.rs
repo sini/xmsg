@@ -820,6 +820,35 @@ pub(crate) fn revalidate_dispatch(
     authorize(tx, &record, now)?;
     Ok(record.resolved)
 }
+fn record_public_launch(
+    tx: &Transaction<'_>,
+    id: &ExecutionIdentity,
+    pid: u32,
+    start: Option<u64>,
+) -> Result<(), ErrorCode> {
+    let Some(start) = start else {
+        return Ok(());
+    };
+    let configuration = journal::config(tx)?;
+    if configuration.revision != id.policy_revision {
+        return Ok(());
+    }
+    let profile_id: String = tx
+        .query_row(
+            "SELECT profile_id FROM sessions WHERE id=?1 AND generation=?2",
+            params![id.session_id, integer(id.generation)?],
+            |row| row.get(0),
+        )
+        .map_err(journal::metadata_error)?;
+    let profile = journal::profile(&configuration, &profile_id)?;
+    tx.execute(
+        "INSERT INTO public_launch_records(session_id,generation,profile_id,profile_revision,pid,proc_start)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        params![id.session_id, integer(id.generation)?, profile.id, profile.revision, i64::from(pid), start.to_string()],
+    ).map_err(journal::metadata_error)?;
+    Ok(())
+}
+
 impl Journal {
     pub(crate) fn spawn_native_backend(
         &mut self,
@@ -864,10 +893,17 @@ impl Journal {
         let mut child =
             xmsg::client::caller_attribution::with_fd_inheritance_gate(|| command.spawn())
                 .map_err(storage)?;
-        if tx.commit().is_err() {
+        let recorded = (|| {
+            if row.resolved.environment.backend == crate::protocol::EnvironmentBackend::Headless {
+                let pid = child.id();
+                record_public_launch(&tx, identity, pid, crate::supervisor::process_start(pid))?;
+            }
+            tx.commit().map_err(storage)
+        })();
+        if let Err(error) = recorded {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(ErrorCode::Storage);
+            return Err(error);
         }
         Ok(child)
     }
@@ -1088,6 +1124,7 @@ impl Journal {
         id: &ExecutionIdentity,
         attach: &crate::protocol::TerminalAttach,
         pane_binding: Option<&crate::pane_view::Binding>,
+        proc_start: Option<u64>,
     ) -> Result<(), ErrorCode> {
         let tx = self
             .db
@@ -1117,6 +1154,7 @@ impl Journal {
             )
             .map_err(journal::metadata_error)?;
         }
+        record_public_launch(&tx, id, attach.pid, proc_start)?;
         tx.commit().map_err(journal::metadata_error)
     }
     pub(crate) fn set_bus_address(

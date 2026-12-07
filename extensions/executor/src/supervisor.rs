@@ -1446,8 +1446,8 @@ fn settle_stopped(
 }
 
 /// When a process started, in the kernel's clock ticks since boot; with the pid it names one
-/// process for good. `None` where it cannot be read (no Linux /proc), which leaves the process
-/// unverifiable, so it is never fenced.
+/// process for good. `None` where it cannot be read.
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn process_start(pid: u32) -> Option<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // Field 22; the command name before it is parenthesised and may hold spaces.
@@ -1457,6 +1457,29 @@ pub(crate) fn process_start(pid: u32) -> Option<u64> {
         .nth(19)?
         .parse()
         .ok()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn process_start(pid: u32) -> Option<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let pid = i32::try_from(pid).ok()?;
+    if unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    } != size
+    {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    info.pbi_start_tvsec
+        .checked_mul(1_000_000)?
+        .checked_add(info.pbi_start_tvusec)
 }
 
 /// This boot's (or pod sandbox's) id; `None` where it cannot be read.

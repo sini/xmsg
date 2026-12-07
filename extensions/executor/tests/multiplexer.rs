@@ -1737,6 +1737,14 @@ fn exercise_multiplexer_brief(starter: bool) {
                 .arg(root.join("register.sock"))
                 .arg("--agent-sock")
                 .arg(root.join("agent.sock"))
+                .arg("--peers-file")
+                .arg(root.join("peers.json"))
+                .arg("--fed-cert")
+                .arg(root.join("fed.crt"))
+                .arg("--fed-key")
+                .arg(root.join("fed.key"))
+                .arg("--public-selection-config")
+                .arg(root.join("public-selection.json"))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .spawn()
@@ -1759,6 +1767,7 @@ fn exercise_multiplexer_brief(starter: bool) {
     let mut inbox = None;
     let mut address = String::new();
     const SESSION: &str = "0199cecf-6000-7000-8000-000000006000";
+    const DESCENDANT: &str = "0199cecf-6000-7000-8000-000000006001";
     let f = start_with(&[], |_, socket, configuration| {
         let root = socket.parent().unwrap();
         let sessions = root.join("sessions");
@@ -1767,6 +1776,19 @@ fn exercise_multiplexer_brief(starter: bool) {
         private_dir(&sessions);
         let inbox_socket = root.join("claude.sock");
         inbox = Some(UnixListener::bind(&inbox_socket).unwrap());
+        let profile = &configuration.control.profiles[0];
+        std::fs::write(root.join("peers.json"), "{}").unwrap();
+        let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        std::fs::write(root.join("fed.crt"), identity.cert.pem()).unwrap();
+        let key = root.join("fed.key");
+        std::fs::write(&key, identity.signing_key.serialize_pem()).unwrap();
+        std::fs::set_permissions(key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(root.join("public-selection.json"), json!({
+            "rules": ["label"],
+            "label_boundary": {"launch_profiles": [{"id": profile.id, "revision": profile.revision}]},
+            "name_patterns": ["public-fixture-*"],
+            "launch_journal": configuration.paths.journal,
+        }).to_string()).unwrap();
         daemon = Some(start_daemon(&daemon_bin, root));
         let until = Instant::now() + Duration::from_secs(10);
         let mut stream = loop {
@@ -1816,11 +1838,16 @@ printf 'registration input received\n'
 IFS= read -r stat < /proc/$$/stat
 set -- ${{stat##*) }}
 printf '{{"pid":%s,"sessionId":"{SESSION}","name":"fake TUI","cwd":"/tmp","kind":"interactive","status":"idle","startedAt":1000,"updatedAt":1000,"procStart":"%s","messagingSocketPath":"{}"}}\n' "$$" "${{20}}" > '{}/'$$.json
+ '{}' 120 &
+descendant=$!
+IFS= read -r descendant_stat < /proc/$descendant/stat
+set -- ${{descendant_stat##*) }}
+printf '{{"pid":%s,"sessionId":"{DESCENDANT}","name":"public-fixture-child","cwd":"%s","kind":"interactive","status":"idle","startedAt":1000,"updatedAt":1000,"procStart":"%s","messagingSocketPath":"{}"}}\n' "$descendant" "$(pwd -P)" "${{20}}" > '{}/'$descendant.json
 '{}' mcp --agent-sock '{}' </dev/null
 while IFS= read -r line; do
   printf 'received: %s\n' "$line"
 done
-"#, inbox_socket.display(), sessions.display(), daemon_bin.display(), agent_socket.display());
+"#, inbox_socket.display(), sessions.display(), find("sleep").unwrap().display(), inbox_socket.display(), sessions.display(), daemon_bin.display(), agent_socket.display());
         let native = &mut configuration.programs[0].native;
         std::fs::write(&native.path, script).unwrap();
         *native = pinned(native.path.clone());
@@ -1880,6 +1907,27 @@ done
     }
     let ready = f.status_until("bus registration", |s| s["ready"] == true);
     assert_eq!(ready["address"], address);
+    let journal = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+    let (profile_id, profile_revision, pid, start): (String, String, u32, String) = journal
+        .query_row(
+            "SELECT profile_id, profile_revision, pid, proc_start FROM public_launch_records",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    let profile = &f.configuration.control.profiles[0];
+    assert_eq!(
+        (&profile_id, &profile_revision),
+        (&profile.id, &profile.revision)
+    );
+    assert_eq!(ready["attach"]["pid"].as_u64(), Some(u64::from(pid)));
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    assert_eq!(
+        stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19),
+        Some(start.as_str())
+    );
+    drop(journal);
+
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let screen = f.screen(session);
@@ -1889,6 +1937,32 @@ done
         }
         assert!(Instant::now() < deadline, "brief missing: {screen}");
         std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let root = f.socket.parent().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let observed = Command::new(&daemon_bin)
+            .env_clear()
+            .args(["observe", "public", "--db-path"])
+            .arg(root.join("bus.db"))
+            .args(["list", "--config"])
+            .arg(root.join("public-selection.json"))
+            .output()
+            .unwrap();
+        assert!(observed.status.success(), "{observed:?}");
+        let rows: Vec<Value> = serde_json::from_slice(&observed.stdout).unwrap();
+        if rows.iter().any(|row| {
+            row["generation"]["key"]["session_id"] == DESCENDANT
+                && row["verdict"]["verdict"] == "public"
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "U2 did not resolve the launched descendant: {rows:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
     }
 
     drop(daemon.take());
