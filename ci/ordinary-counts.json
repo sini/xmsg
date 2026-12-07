@@ -277,6 +277,10 @@
       {
         "tests": 4,
         "desc": "Codex root restart continuity gate probes (queue drain, pid reuse, failed key, multi-root)"
+      },
+      {
+        "tests": 2,
+        "desc": "Codex root MCP reconnect drain-only and unattested no-drain tests"
       }
     ]
   },
