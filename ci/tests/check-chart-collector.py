@@ -155,11 +155,11 @@ def main():
           args[:1] == ["observe-collector"] and arg(args, "--listen") == "0.0.0.0:9428",
           str(args))
 
-    # Probes: GET / over HTTPS on the listener.
+    # Probes: GET /healthz over HTTPS on the listener.
     for kind in ("readinessProbe", "livenessProbe"):
         probe = col.get(kind, {}).get("httpGet", {})
-        check(f"{kind}: GET / over HTTPS on the collector port",
-              probe.get("path") == "/" and probe.get("scheme") == "HTTPS"
+        check(f"{kind}: GET /healthz over HTTPS on the collector port",
+              probe.get("path") == "/healthz" and probe.get("scheme") == "HTTPS"
               and probe.get("port") in ("https", 9428),
               str(col.get(kind)))
 

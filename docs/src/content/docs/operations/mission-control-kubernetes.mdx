@@ -28,7 +28,8 @@ one workstation. With `mode: collector`, the chart in `charts/xmsg` renders:
   modes (below);
 - the collector container, `xmsg observe-collector --config /etc/xmsg-collector/collector.json
   --state-dir /var/lib/xmsg/collector --listen 0.0.0.0:9428`, with readiness and liveness
-  probes on `GET /` over HTTPS;
+  probes on unauthenticated `GET /healthz` over HTTPS. The probe returns an empty HTTP 200
+  after the collector opens its configured stores, including when Mission Control is disabled;
 - a ClusterIP Service on port 9428;
 - a weekly restart CronJob (below).
 
@@ -54,6 +55,10 @@ copies, for example `"client_cert": "/etc/xmsg-collector/tls/tls.crt"` and
 "/etc/xmsg-collector/web-tls/tls.key"}`. A listener on `0.0.0.0` requires `web_tls`.
 
 ## State directory modes
+
+Set `persistence.storageClassName` to a class whose volumes support SQLite file locking.
+Avoid NFS unless you have verified SQLite locking on that exact storage backend and mount
+configuration. The same requirement applies when you use the cluster default class.
 
 The Mission Control authority store accepts its directory only at exactly `0700` and each of
 its files only at exactly `0600`, owned by the collector's user. The volume is mounted with
