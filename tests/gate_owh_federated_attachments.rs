@@ -469,17 +469,60 @@ async fn corrupt_upstream_is_not_cached_and_next_read_retries() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn original_expiry_is_checked_before_destination_ttl() {
-    let (a, b) = pair(&["--reply-ttl", "2"]).await;
+    let (a, b) = pair(&["--reply-ttl", "600"]).await;
     let id = a
         .send("Bob@node-b", a.stage(b"short origin lifetime").await)
         .await;
     b.wait_delivery(&id).await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    let origin = rusqlite::Connection::open(&a.db).unwrap();
+    let origin_expiry = xmsg::attachments::get_row(&origin, &id, 0)
+        .unwrap()
+        .unwrap()
+        .expires_at;
+    origin.busy_timeout(WAIT).unwrap();
+    let receiver = rusqlite::Connection::open(&b.db).unwrap();
+    let delivered = xmsg::attachments::get_row(&receiver, &id, 0)
+        .unwrap()
+        .unwrap();
+    assert!(delivered.expires_at > origin_expiry);
+    let uri = format!("/fed/v2/attachments/{id}/0?offset=0&length=64");
+    let (status, bytes) = b.fed(&a, "GET", &uri, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(bytes, b"short origin lifetime");
+    assert!(!xmsg::attachments::is_verified(&receiver, &delivered).unwrap());
+
+    xmsg::attachments::purge(&origin, origin_expiry, 86_400).unwrap();
+    assert!(xmsg::attachments::get_row(&origin, &id, 0)
+        .unwrap()
+        .is_none());
     let expired = b.read(&id).await;
+    assert_eq!(expired["error"], "not_found", "{expired}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_origin_attachment_that_has_not_been_purged_is_gone() {
+    let (a, b) = pair(&[]).await;
+    let id = a
+        .send("Bob@node-b", a.stage(b"expired at the origin").await)
+        .await;
+    b.wait_delivery(&id).await;
+    let origin = rusqlite::Connection::open(&a.db).unwrap();
+    origin.busy_timeout(WAIT).unwrap();
+    // Move only the origin row into the past before the receiver's first fetch.
     assert_eq!(
-        expired["error"], "gone",
-        "M9: origin expiry was replaced by destination TTL: {expired}"
+        origin
+            .execute(
+                "UPDATE attachments SET expires_at = ?1 WHERE item_id = ?2 AND idx = 0",
+                (xmsg::storage::now_epoch_secs() - 1, &id),
+            )
+            .unwrap(),
+        1
     );
+    let expired = b.read(&id).await;
+    assert_eq!(expired["error"], "gone", "{expired}");
+    assert!(xmsg::attachments::get_row(&origin, &id, 0)
+        .unwrap()
+        .is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
