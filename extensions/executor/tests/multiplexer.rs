@@ -297,6 +297,8 @@ fn configuration(root: &Path, tmux: PinnedExecutable, quit_keys: Vec<String>) ->
         bus: None,
         owner_trust: true,
         startup_timeout_ms: None,
+        remote_request_max_age_secs: None,
+        remote_clock_skew_secs: None,
         multiplexers: vec![MultiplexerConfig {
             observe_pane: false,
             adapter: MultiplexerKind::Tmux,
@@ -548,6 +550,195 @@ fn wait_gone(pid: u64) -> bool {
         std::thread::sleep(Duration::from_millis(20));
     }
     true
+}
+
+const REMOTE_PRINCIPAL: &str = "remote:collector.fixture/https://issuer.fixture#subject-1";
+
+fn remote_call(f: &Fixture, id: &str, verb: &str, target: Value, args: Value) -> Value {
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::net::UnixStream,
+        time::SystemTime,
+    };
+
+    let requested_at = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let frame = json!({
+        "request":{"version":1,"request_id":id,"verb":verb,"target":target,"args":args},
+        "remote":{"principal":REMOTE_PRINCIPAL,"peer":"collector.fixture","requested_at":requested_at},
+    });
+    for _ in 0..10 {
+        let mut stream = UnixStream::connect(&f.configuration.paths.lifecycle_socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        writeln!(stream, "{frame}").unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        if reply["code"] != "journal_busy" && reply["code"] != "outcome_unknown" {
+            assert_eq!(reply["status"], "ok", "{reply}");
+            return reply["result"]["receipt"].clone();
+        }
+    }
+    panic!("{verb}: no reply after 10 attempts");
+}
+
+fn assert_remote_effect_receipt(f: &Fixture, id: &str) {
+    let journal = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+    journal.busy_timeout(Duration::from_secs(5)).unwrap();
+    let (principal, receipt): (String, String) = journal
+        .query_row(
+            "SELECT a.principal, c.receipt FROM admissions a
+             JOIN caller_receipts c ON a.id=c.admission_id WHERE a.request_id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let receipt: Value = serde_json::from_str(&receipt).unwrap();
+    assert_eq!(principal, REMOTE_PRINCIPAL);
+    assert_eq!(
+        receipt["context"]["principal"], REMOTE_PRINCIPAL,
+        "{receipt}"
+    );
+    assert_eq!(receipt["record_id"], "remote", "{receipt}");
+    assert_eq!(
+        receipt["context"]["scope"],
+        json!({"source":"remote","peer":"collector.fixture"}),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn multiplexer_remote_unsafe_dispatch_requires_its_own_grant_and_launches() {
+    for explicit in [false, true] {
+        let Some(f) = start_with(&[], |_, _, c| {
+            let profile = &mut c.control.profiles[0];
+            profile.id = "unsafe".into();
+            profile.mode = TrustProfile::Unsafe;
+            profile.owner_selected = true;
+            let template = &mut c.control.defaults[0];
+            template.profile_id = "unsafe".into();
+            let resolved = &mut template.resolved;
+            resolved.environment.profile = "unsafe".into();
+            resolved.profile.mode = TrustProfile::Unsafe;
+            resolved.profile.owner_selection_required = true;
+            resolved.qualification.profile = TrustProfile::Unsafe;
+            c.programs[0].terminal.as_mut().unwrap().arguments =
+                vec!["--dangerously-skip-permissions".into()];
+            if explicit {
+                c.control.grants.extend([
+                    Grant {
+                        principal: "owner".into(),
+                        verb: Verb::Status,
+                        target: GrantTarget::NodeSessions {},
+                    },
+                    Grant {
+                        principal: REMOTE_PRINCIPAL.into(),
+                        verb: Verb::Dispatch,
+                        target: GrantTarget::Team {
+                            team_id: "team".into(),
+                        },
+                    },
+                ]);
+            }
+        }) else {
+            return;
+        };
+        let receipt = remote_call(
+            &f,
+            "remote-dispatch",
+            "dispatch",
+            json!({"kind":"team","team_id":"team"}),
+            json!({"brief":"remote fixture"}),
+        );
+        if explicit {
+            assert_eq!(receipt["authorization"]["state"], "allowed", "{receipt}");
+            assert_remote_effect_receipt(&f, "remote-dispatch");
+            let status = f.status_until("remote launch with an attach point", |s| {
+                s["attach"].is_object()
+            });
+            let session = status["attach"]["session"].as_str().unwrap();
+            let until = Instant::now() + Duration::from_secs(10);
+            while !f.screen(session).contains(&f.token) {
+                assert!(
+                    Instant::now() < until,
+                    "remote launch never ran the fixture TUI"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        } else {
+            assert_eq!(
+                receipt["authorization"]["code"], "grant_denied",
+                "{receipt}"
+            );
+            assert_eq!(receipt["admission"]["state"], "not_admitted", "{receipt}");
+            assert!(!f.tmux(&["has-session", "-t", "=xmsg-team-session-1-g1"]).0);
+        }
+    }
+}
+
+#[test]
+fn multiplexer_remote_stop_requires_node_sessions_and_the_current_generation() {
+    for explicit in [false, true] {
+        let Some(f) = start_with(&[], |_, _, c| {
+            if explicit {
+                c.control.grants.push(Grant {
+                    principal: REMOTE_PRINCIPAL.into(),
+                    verb: Verb::Stop,
+                    target: GrantTarget::NodeSessions {},
+                });
+            }
+        }) else {
+            return;
+        };
+        let status = f.dispatch();
+        let pid = status["attach"]["pid"].as_u64().unwrap();
+        let session = status["attach"]["session"].as_str().unwrap();
+        if explicit {
+            let stale = remote_call(
+                &f,
+                "remote-stop-stale",
+                "stop",
+                json!({"kind":"execution","session_id":"session-1","generation":2}),
+                json!({}),
+            );
+            assert_eq!(
+                stale["authorization"]["code"], "stale_generation",
+                "{stale}"
+            );
+            assert_eq!(stale["admission"]["state"], "not_admitted", "{stale}");
+            assert!(f.tmux(&["has-session", "-t", &format!("={session}")]).0);
+        }
+        let receipt = remote_call(
+            &f,
+            "remote-stop",
+            "stop",
+            json!({"kind":"execution","session_id":"session-1","generation":1}),
+            json!({}),
+        );
+        if explicit {
+            assert_eq!(receipt["authorization"]["state"], "allowed", "{receipt}");
+            assert_remote_effect_receipt(&f, "remote-stop");
+            f.status_until("stopped by the remote principal", |s| {
+                s["state"] == "stopped"
+            });
+            assert!(
+                wait_gone(pid),
+                "the remote stop left the pane process alive"
+            );
+            assert!(!f.tmux(&["has-session", "-t", &format!("={session}")]).0);
+        } else {
+            assert_eq!(
+                receipt["authorization"]["code"], "grant_denied",
+                "{receipt}"
+            );
+            assert_eq!(receipt["admission"]["state"], "not_admitted", "{receipt}");
+            assert!(f.tmux(&["has-session", "-t", &format!("={session}")]).0);
+        }
+    }
 }
 
 #[test]

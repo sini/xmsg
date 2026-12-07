@@ -4,9 +4,9 @@
 //! the peer right, the peers file rechecked immediately before the first byte, then the write.
 //! After the write the only answers are the executor's reply or `effect_unknown`.
 //!
-//! This version forwards the read-only verbs `list`, `status` and `result`, under the
-//! `executor_observe` right. It is off unless `xmsg serve --executor-forward-socket` names the
-//! executor's lifecycle socket.
+//! `list`, `status` and `result` require `executor_observe`. `dispatch` and `stop` require
+//! `execute` and carry the collector's original Unix-millisecond timestamp. Forwarding is off
+//! unless `xmsg serve --executor-forward-socket` names the executor's lifecycle socket.
 
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -77,6 +77,7 @@ pub struct Actor {
 struct Body {
     actor: Actor,
     call: Call,
+    requested_at: Option<i64>,
 }
 
 /// Only the inner request: a `caller_context`, `remote` or any principal field is refused.
@@ -104,6 +105,7 @@ struct Inner {
 pub(crate) struct Decoded {
     actor: Actor,
     request: Box<RawValue>,
+    requested_at: Option<i64>,
     verb: &'static str,
     request_id: String,
     session: Option<String>,
@@ -162,15 +164,19 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded, &'static str> {
         target_digest: hex::encode(Sha256::digest(target)),
         actor,
         request: body.call.request,
+        requested_at: body.requested_at,
         verb,
         request_id: inner.request_id,
         session,
     })
 }
 
-/// The peer right a verb needs; this version forwards reads only.
 fn right(verb: &str) -> Option<&'static str> {
-    matches!(verb, "list" | "status" | "result").then_some("executor_observe")
+    match verb {
+        "list" | "status" | "result" => Some("executor_observe"),
+        "dispatch" | "stop" => Some("execute"),
+        _ => None,
+    }
 }
 
 fn class(verb: &str) -> &'static str {
@@ -182,7 +188,7 @@ fn class(verb: &str) -> &'static str {
 }
 
 /// The right and the `targets` scope. A peer limited by `targets` names each session it may
-/// read; an untargeted `list` cannot be scoped without rewriting the reply, so it is refused.
+/// access. An untargeted `list` cannot be scoped without rewriting the reply, so it is refused.
 pub(crate) fn permitted(
     config: &crate::fed::PeerConfig,
     call: &Decoded,
@@ -304,6 +310,11 @@ pub(crate) fn forward(
     if let Err(reason) = permitted(config, call) {
         return refuse(reason, Outcome::Refused);
     }
+    let requested_at = match call.requested_at {
+        Some(requested_at) => requested_at,
+        None if class(call.verb) == "read" => chrono::Utc::now().timestamp_millis(),
+        None => return refuse("missing_requested_at", Outcome::Refused),
+    };
     let Some(target) = configured(db) else {
         return refuse("forwarding_off", Outcome::Refused);
     };
@@ -312,7 +323,7 @@ pub(crate) fn forward(
         remote: Remote {
             principal: &principal,
             peer,
-            requested_at: chrono::Utc::now().timestamp_millis(),
+            requested_at,
         },
     };
     let Ok(mut payload) = serde_json::to_vec(&envelope) else {

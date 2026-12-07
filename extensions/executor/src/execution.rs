@@ -1420,6 +1420,21 @@ impl Journal {
         if !journal::has_current_grant(&tx, &cfg, &principal, verb, &target)? {
             return Err(ErrorCode::GrantDenied);
         }
+        if principal.starts_with(crate::control::REMOTE_PRINCIPAL_PREFIX) {
+            let policy = self.runtime_policy.as_ref().ok_or(ErrorCode::GrantDenied)?;
+            policy
+                .callers
+                .require(&tx, id, cfg.revision, now)
+                .map_err(|error| match error {
+                    ErrorCode::CallerScopeUnproven
+                    | ErrorCode::CallerPolicyStoreUnproven
+                    | ErrorCode::CallerArtifactUnproven
+                    | ErrorCode::CallerQualificationUnavailable
+                    | ErrorCode::CallerReferenceUnavailable
+                    | ErrorCode::AttestationBinding => ErrorCode::GrantDenied,
+                    other => other,
+                })?;
+        }
         let identity:String=tx.query_row("SELECT identity FROM executions WHERE session_id=?1 AND generation=?2 AND state IN('running','unknown','spawn_intent')",params![session_id,integer(*generation)?],|r|r.get(0)).optional().map_err(storage)?.ok_or(ErrorCode::UnknownTarget)?;
         if !for_replace {
             let operation = if matches!(request.action, Action::GracefulStop(_)) {

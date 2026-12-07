@@ -5,7 +5,7 @@ use crate::{
     },
     protocol::{
         Action, Admission, Authorization, ControlRequest, ObservedEffect, OperationReceipt,
-        Submission, Target,
+        Submission, Target, Verb,
     },
 };
 use rusqlite::{
@@ -52,6 +52,19 @@ pub(crate) fn input_digest(request: &ControlRequest) -> Result<String, ErrorCode
         serde_json::to_vec(request).map_err(storage)?,
     )))
 }
+pub(crate) fn is_remote_effect(request: &ControlRequest) -> bool {
+    matches!(request.action.verb(), Verb::Dispatch | Verb::Stop)
+}
+
+pub(crate) fn remote_input_digest(
+    request: &ControlRequest,
+    caller: &crate::control::RemoteCaller,
+) -> Result<String, ErrorCode> {
+    let bytes =
+        serde_json::to_vec(&("executor-remote-effect-v1", request, caller)).map_err(storage)?;
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
+
 fn fingerprint(principal: &str, input: &str, resolved: &str) -> String {
     hex::encode(Sha256::digest(format!(
         "executor-admission-v1\0{principal}\0{input}\0{resolved}"
@@ -189,7 +202,14 @@ impl Journal {
         request: &ControlRequest,
         now: i64,
     ) -> Result<ControlReply, ErrorCode> {
-        self.admit_clock(principal, input, request, &|| Ok(now), None, None)
+        self.admit_clock(
+            principal,
+            input,
+            request,
+            &|| Ok((now, now.saturating_mul(1000))),
+            None,
+            None,
+        )
     }
     pub(crate) fn admit_attested(
         &mut self,
@@ -209,7 +229,7 @@ impl Journal {
             principal.id(),
             input,
             request,
-            &|| Ok(now),
+            &|| Ok((now, now.saturating_mul(1000))),
             caller,
             Some(principal),
         )
@@ -219,7 +239,7 @@ impl Journal {
         principal: &crate::auth::TrustedPrincipal,
         input: &str,
         request: &ControlRequest,
-        clock: &dyn Fn() -> i64,
+        clock: &dyn crate::control::WallClock,
         deadline: std::time::Instant,
     ) -> Result<ControlReply, ErrorCode> {
         if let Action::Events(args) = &request.action {
@@ -237,7 +257,7 @@ impl Journal {
                 if std::time::Instant::now() >= deadline {
                     Err(ErrorCode::DeadlineExpired)
                 } else {
-                    Ok(clock())
+                    Ok((clock.now(), clock.now_ms()))
                 }
             },
             caller,
@@ -267,7 +287,7 @@ impl Journal {
         principal: &str,
         input: &str,
         request: &ControlRequest,
-        clock: &dyn Fn() -> Result<i64, ErrorCode>,
+        read_clock: &dyn Fn() -> Result<(i64, i64), ErrorCode>,
         caller: Option<Result<crate::caller_policy::TrustedCallerContext, ErrorCode>>,
         attested_principal: Option<&crate::auth::TrustedPrincipal>,
     ) -> Result<ControlReply, ErrorCode> {
@@ -276,8 +296,19 @@ impl Journal {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(metadata_error)?;
-        let now = clock()?;
+        let (now, now_ms) = read_clock()?;
+        let clock = &|| read_clock().map(|(seconds, _)| seconds);
+        let remote_effect = attested_principal
+            .and_then(|principal| principal.remote_caller())
+            .filter(|_| is_remote_effect(request));
         if let Some(reply) = replay(&tx, principal, &request.request_id, input)? {
+            if remote_effect.is_some() {
+                crate::caller_admission::require_record_not_revoked(
+                    &tx,
+                    crate::caller_policy::REMOTE_RECORD,
+                    1,
+                )?;
+            }
             audit(
                 &tx,
                 principal,
@@ -287,6 +318,20 @@ impl Journal {
             )?;
             tx.commit().map_err(metadata_error)?;
             return Ok(reply);
+        }
+        if let Some(remote) = remote_effect {
+            let config = &runtime_policy
+                .as_ref()
+                .ok_or(ErrorCode::CallerPolicyStoreUnproven)?
+                .configuration;
+            let age =
+                (config.remote_request_max_age_secs.unwrap_or(86_400) as i64).saturating_mul(1000);
+            let skew = (config.remote_clock_skew_secs.unwrap_or(30) as i64).saturating_mul(1000);
+            if remote.requested_at < now_ms.saturating_sub(age)
+                || remote.requested_at > now_ms.saturating_add(skew)
+            {
+                return Err(ErrorCode::DeadlineExpired);
+            }
         }
         if let Some(tp) = attested_principal {
             if let (Some(stamp), Some(epoch)) = (tp.authority_stamp(), tp.attestor_epoch()) {
@@ -337,6 +382,16 @@ impl Journal {
                             policy.configuration.require_base(&selected.workspace)?;
                         }
                     }
+                }
+                if remote_effect.is_some()
+                    || !matches!(
+                        request.action,
+                        Action::Status(_)
+                            | Action::Result(_)
+                            | Action::Stop(_)
+                            | Action::GracefulStop(_)
+                    )
+                {
                     let context = caller
                         .as_ref()
                         .ok_or(ErrorCode::CallerScopeUnproven)?

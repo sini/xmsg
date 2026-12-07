@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 const OWNER_PROOF: &[u8] = b"remote-principal-fixture-owner-proof-0000";
 const APPROVAL_PROOF: &[u8] = b"remote-principal-fixture-approval-proof-00";
+const NOW: i64 = 1_700_000_000;
 const PEER: &str = "collector.fixture";
 const REMOTE: &str = "remote:collector.fixture/https://issuer.fixture#subject-1";
 
@@ -43,6 +44,7 @@ fn service(c: &RuntimeConfig) -> ControlService {
     .unwrap()
     .with_runtime_configuration(c.clone())
     .unwrap()
+    .fixture_time(NOW)
 }
 fn grant(principal: &str, verb: Verb, target: GrantTarget) -> Grant {
     Grant {
@@ -365,11 +367,11 @@ fn node_sessions_matches_executions_and_turns_never_a_team() {
     assert!(serde_json::from_value::<GrantTarget>(json!({"kind":"node_sessions","x":1})).is_err());
 }
 
-// In this version a `node_sessions` grant loads only with `status` or `result`.
+// The remote lifecycle stage adds stop to the read-only node_sessions verbs.
 #[test]
-fn node_sessions_with_any_verb_but_status_or_result_is_a_load_error() {
+fn node_sessions_accepts_stop_but_refuses_dispatch_and_later_verbs() {
     let f = base();
-    for verb in [Verb::Status, Verb::Result] {
+    for verb in [Verb::Status, Verb::Result, Verb::Stop] {
         let c = configuration(
             &f,
             true,
@@ -379,7 +381,6 @@ fn node_sessions_with_any_verb_but_status_or_result_is_a_load_error() {
     }
     for verb in [
         Verb::Dispatch,
-        Verb::Stop,
         Verb::Approve,
         Verb::Events,
         Verb::Send,
@@ -455,4 +456,46 @@ fn the_shared_remote_envelope_runs_as_its_remote_principal() {
         "allowed"
     );
     assert_eq!(listed(&call(&with, envelope)), 1);
+}
+
+#[test]
+fn remote_effect_replay_precedes_freshness_and_binds_original_timestamp() {
+    let f = base();
+    let c = configuration(&f, true, vec![grant(REMOTE, Verb::Dispatch, team())]);
+    let service = service(&c);
+    let frame = |id, at| json!({"request":dispatch_request(id),"remote":{"principal":REMOTE,"peer":PEER,"requested_at":at}});
+    let now = NOW * 1000;
+    let original = frame("incumbent", now);
+    let admitted = call(&service, original.clone());
+    assert_eq!(state(&admitted), "allowed");
+    assert_eq!(call(&service, original.clone())["result"]["replayed"], true);
+    assert_eq!(
+        call(&service, frame("incumbent", now + 1))["code"],
+        "request_conflict"
+    );
+    assert_eq!(
+        call(&service, frame("too-new", now + 30_001))["code"],
+        "deadline_expired"
+    );
+    assert_eq!(
+        call(&service, frame("too-old", now - 86_400_001))["code"],
+        "deadline_expired"
+    );
+    let service = service.fixture_time(NOW + 86_401);
+    let historical = call(&service, original);
+    assert_eq!(historical["result"]["replayed"], true, "{historical}");
+    assert_eq!(
+        historical["result"]["receipt"],
+        admitted["result"]["receipt"]
+    );
+    assert_eq!(
+        call(&service, frame("late-new", now))["code"],
+        "deadline_expired"
+    );
+    let journal = service.journal.lock().unwrap();
+    let rows: i64 = journal
+        .db
+        .query_row("SELECT COUNT(*) FROM admissions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
 }

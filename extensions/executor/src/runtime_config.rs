@@ -159,6 +159,10 @@ pub struct RuntimeConfig {
     /// [`DEFAULT_STARTUP_TIMEOUT_MS`]; a cold native start can take several seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_request_max_age_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_clock_skew_secs: Option<u64>,
     /// Multiplexers a template's `multiplexer` environment launches into.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub multiplexers: Vec<MultiplexerConfig>,
@@ -659,6 +663,16 @@ impl RuntimeConfig {
     }
 
     fn validate_detailed(&self) -> Result<(), String> {
+        if self
+            .remote_request_max_age_secs
+            .is_some_and(|secs| secs == 0 || secs > i64::MAX as u64 / 1000)
+            || self
+                .remote_clock_skew_secs
+                .is_some_and(|secs| secs > i64::MAX as u64 / 1000)
+        {
+            return Err("invalid remote request freshness limits".into());
+        }
+
         self.launch_environment.validate_config()?;
         if let Some(reason) = self.program_mode_refusal() {
             return Err(reason);
@@ -988,6 +1002,8 @@ mod tests {
             launch_environment: Default::default(),
             owner_trust: false,
             startup_timeout_ms: None,
+            remote_request_max_age_secs: None,
+            remote_clock_skew_secs: None,
             multiplexers: vec![],
         }
     }

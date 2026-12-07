@@ -66,7 +66,7 @@ fn state(peers: Arc<PeersMap>) -> Arc<FedState> {
 }
 
 /// A fake executor on a private socket: it counts connections, records each line, runs
-/// `on_line`, then answers with `reply`.
+/// `on_line`, then sends `reply` if present.
 struct FakeExecutor {
     _dir: tempfile::TempDir,
     socket: std::path::PathBuf,
@@ -75,7 +75,7 @@ struct FakeExecutor {
 }
 
 impl FakeExecutor {
-    fn start(reply: Value, on_line: Box<dyn Fn() + Send>) -> Self {
+    fn start(reply: Option<Value>, on_line: Box<dyn Fn() + Send>) -> Self {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let root = dir.path().canonicalize().unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -97,9 +97,11 @@ impl FakeExecutor {
                     .unwrap()
                     .push(serde_json::from_str(&line).unwrap_or(Value::Null));
                 on_line();
-                let mut body = serde_json::to_vec(&reply).unwrap();
-                body.push(b'\n');
-                let _ = stream.write_all(&body);
+                if let Some(reply) = &reply {
+                    let mut body = serde_json::to_vec(reply).unwrap();
+                    body.push(b'\n');
+                    let _ = stream.write_all(&body);
+                }
             }
         });
         Self {
@@ -126,11 +128,20 @@ impl Node {
         entry: Value,
         on_line: impl FnOnce(Arc<FedState>) -> Box<dyn Fn() + Send>,
     ) -> Self {
+        Self::with_reply(
+            entry,
+            Some(json!({"status":"ok","result":{"fixture":"executor reply"}})),
+            on_line,
+        )
+    }
+
+    fn with_reply(
+        entry: Value,
+        reply: Option<Value>,
+        on_line: impl FnOnce(Arc<FedState>) -> Box<dyn Fn() + Send>,
+    ) -> Self {
         let fed = state(peers(entry));
-        let executor = FakeExecutor::start(
-            json!({"status":"ok","result":{"fixture":"executor reply"}}),
-            on_line(fed.clone()),
-        );
+        let executor = FakeExecutor::start(reply, on_line(fed.clone()));
         crate::executor_forward::install(
             &fed.db,
             crate::executor_forward::Config {
@@ -289,7 +300,7 @@ async fn without_the_right_or_outside_targets_nothing_reaches_the_executor() {
     assert_eq!(node.connections(), 1);
 }
 
-// Effect verbs are not forwarded in this version; the refusal is audited.
+// Effects reserved for later units are refused and audited.
 #[tokio::test]
 async fn effect_verbs_are_refused_and_audited() {
     let node = Node::new(
@@ -297,8 +308,6 @@ async fn effect_verbs_are_refused_and_audited() {
     );
     let execution = json!({"kind":"execution","session_id":"session-1","generation":1});
     for verb in [
-        "dispatch",
-        "stop",
         "approve",
         "events",
         "send",
@@ -307,12 +316,7 @@ async fn effect_verbs_are_refused_and_audited() {
         "resume",
         "replace",
     ] {
-        let target = if verb == "dispatch" {
-            json!({"kind":"team","team_id":"team"})
-        } else {
-            execution.clone()
-        };
-        let request = json!({"version":1,"request_id":format!("{verb}-1"),"target":target,
+        let request = json!({"version":1,"request_id":format!("{verb}-1"),"target":execution,
             "verb":verb,"args":{},"deadline":null});
         assert_eq!(
             post(&node.fed, &node.router, &call(request)).await,
@@ -435,11 +439,187 @@ async fn forwarding_is_off_without_an_executor_socket() {
 // node→executor connect refused: `forwarded:false, executor_unreachable`, nothing written.
 #[tokio::test]
 async fn an_unreachable_executor_is_reported_before_any_byte() {
-    let node = Node::new(observer());
-    std::fs::remove_file(&node.executor.socket).unwrap();
+    let node = Node::new(json!({"allow":["observe","executor_observe","execute"]}));
+    let socket = &node.executor.socket;
+    std::fs::remove_file(socket).unwrap();
+    drop(UnixListener::bind(socket).unwrap());
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    for body in [call(list()), effect("dispatch")] {
+        assert_eq!(
+            post(&node.fed, &node.router, &body).await,
+            json!({"forwarded":false,"code":"executor_unreachable"})
+        );
+        let audit = node.audit();
+        let (_, outcome, reason, _) = audit.last().unwrap();
+        assert_eq!(outcome.as_deref(), Some("refused"));
+        assert_eq!(reason.as_deref(), Some("executor_unreachable"));
+    }
+    assert_eq!(node.connections(), 0);
+}
+
+const REQUESTED_AT: i64 = 1_765_000_000_001;
+
+fn executor() -> Value {
+    json!({"allow":["observe","execute"]})
+}
+
+fn effect(verb: &str) -> Value {
+    let target = if verb == "dispatch" {
+        json!({"kind":"team","team_id":"team"})
+    } else {
+        json!({"kind":"execution","session_id":"session-1","generation":7})
+    };
+    let mut body = call(
+        json!({"version":1,"request_id":format!("{verb}-1"),"target":target,
+        "verb":verb,"args":{},"deadline":null}),
+    );
+    body["requested_at"] = json!(REQUESTED_AT);
+    body
+}
+
+#[tokio::test]
+async fn effects_require_execute_and_forward_the_immutable_collector_time() {
+    for verb in ["dispatch", "stop"] {
+        let body = effect(verb);
+        let denied = Node::new(observer());
+        assert_eq!(post(&denied.fed, &denied.router, &body).await, refused());
+        assert_eq!(denied.connections(), 0);
+        assert_eq!(denied.audit()[1].2.as_deref(), Some("no_right"));
+
+        let node = Node::new(executor());
+        let mut missing_time = body.clone();
+        missing_time.as_object_mut().unwrap().remove("requested_at");
+        assert_eq!(
+            post(&node.fed, &node.router, &missing_time).await,
+            refused()
+        );
+        assert_eq!(node.connections(), 0);
+        assert_eq!(node.audit()[1].2.as_deref(), Some("missing_requested_at"));
+        for invalid in [Value::Null, json!("1765000000001"), json!(1.5)] {
+            missing_time["requested_at"] = invalid;
+            assert_eq!(
+                post(&node.fed, &node.router, &missing_time).await,
+                refused()
+            );
+        }
+        assert_eq!(node.connections(), 0);
+
+        for _ in 0..2 {
+            let answer = post(&node.fed, &node.router, &body).await;
+            assert_eq!(answer["forwarded"], true, "{verb}: {answer}");
+        }
+        let expected = json!({"request":body["call"]["request"], "remote": {
+            "principal":PRINCIPAL, "peer":"collector", "requested_at":REQUESTED_AT
+        }});
+        assert_eq!(
+            *node.executor.lines.lock().unwrap(),
+            [expected.clone(), expected]
+        );
+    }
+}
+
+#[tokio::test]
+async fn effect_socket_cut_after_write_reports_and_audits_effect_unknown() {
+    let node = Node::with_reply(executor(), None, |_| Box::new(|| {}));
+    let answer = post(&node.fed, &node.router, &effect("dispatch")).await;
+    assert_effect_unknown(&node, answer);
+}
+
+#[test]
+fn partial_executor_socket_write_is_ambiguous() {
+    use crate::mission_control::executor_wire::{exchange_line, ExchangeError};
+    use std::io::Read;
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = root.join("lifecycle.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut byte = [0];
+        stream.read_exact(&mut byte).unwrap();
+        drop(stream);
+        sent.send(byte).unwrap();
+    });
+
+    let mut payload = vec![b'x'; 16 * 1024 * 1024];
+    payload.push(b'\n');
+    let mut full_write = false;
+    let result = exchange_line(
+        &socket,
+        &payload,
+        crate::executor_forward::MAX_REPLY_BYTES,
+        Duration::from_secs(5),
+        || true,
+        || full_write = true,
+    );
     assert_eq!(
-        post(&node.fed, &node.router, &call(list())).await,
-        json!({"forwarded":false,"code":"executor_unreachable"})
+        received.recv_timeout(Duration::from_secs(5)).unwrap(),
+        [b'x']
+    );
+    assert!(!full_write, "the complete frame fit in the socket buffer");
+    assert!(
+        matches!(result, Err(ExchangeError::Ambiguous)),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn effect_budget_expiry_after_write_reports_and_audits_effect_unknown() {
+    let (received, line) = tokio::sync::oneshot::channel();
+    let received = Mutex::new(Some(received));
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    let node = Node::with_reply(executor(), None, |fed| {
+        Box::new(move || {
+            let _db = fed.db.lock().unwrap();
+            received.lock().unwrap().take().unwrap().send(()).unwrap();
+            let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(12));
+        })
+    });
+    let mut pending = {
+        let (fed, router) = (node.fed.clone(), node.router.clone());
+        tokio::spawn(async move { post(&fed, &router, &effect("stop")).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), line)
+        .await
+        .expect("the executor received no bytes")
+        .unwrap();
+    // Hold the outcome write past the route deadline to detect an outer timeout independently
+    // of which thread is scheduled first at the deadline.
+    let early = tokio::time::timeout(Duration::from_secs(6), &mut pending).await;
+    release.send(()).unwrap();
+    assert!(
+        early.is_err(),
+        "the route returned before the outcome audit: {early:?}"
+    );
+    let answer = tokio::time::timeout(Duration::from_secs(3), pending)
+        .await
+        .expect("the outcome was never returned")
+        .unwrap();
+    assert_effect_unknown(&node, answer);
+}
+
+fn assert_effect_unknown(node: &Node, answer: Value) {
+    assert_eq!(node.executor.lines.lock().unwrap().len(), 1);
+    assert_eq!(answer, json!({"forwarded":true,"outcome":"effect_unknown"}));
+    assert_eq!(
+        node.audit(),
+        vec![
+            ("intent".into(), None, None, PRINCIPAL.into()),
+            (
+                "outcome".into(),
+                Some("effect_unknown".into()),
+                None,
+                PRINCIPAL.into()
+            ),
+        ]
     );
 }
 
@@ -498,7 +678,8 @@ async fn collector_sees_remote_sessions_over_mtls_through_the_route() {
     .unwrap();
     reply["request_id"] = json!("mc-poll-1");
     reply["receipt"]["request_id"] = json!("mc-poll-1");
-    let executor = FakeExecutor::start(json!({"status":"ok","result":reply}), Box::new(|| {}));
+    let executor =
+        FakeExecutor::start(Some(json!({"status":"ok","result":reply})), Box::new(|| {}));
 
     let run = |allow: Value| {
         let peers = Arc::new(

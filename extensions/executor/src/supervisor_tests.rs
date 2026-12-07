@@ -854,6 +854,8 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
     let mut configuration = RuntimeConfig {
         owner_trust: false,
         startup_timeout_ms: None,
+        remote_request_max_age_secs: None,
+        remote_clock_skew_secs: None,
         multiplexers: vec![],
         bus: None,
         version: 1,
@@ -5307,6 +5309,8 @@ fn replace_harness(delegated: bool) -> ReplaceHarness {
         owner_trust: false,
         multiplexers: vec![],
         startup_timeout_ms: None,
+        remote_request_max_age_secs: None,
+        remote_clock_skew_secs: None,
         bus: None,
         version: 1,
         control: config,

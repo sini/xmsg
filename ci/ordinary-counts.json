@@ -56,6 +56,7 @@
       {"tests": 2, "desc": "message body daemon flag wiring and collector client log canary tests"},
       {"tests": 1, "desc": "Mission Control stale-session logout test"},
       {"tests": 19, "desc": "remote executor forwarding route, collector remote executors, peer executor rights and doctor warning tests, and the busy-slot remote poll test"},
+      {"tests": 4, "desc": "Remote executor effect route and post-write outcome tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

@@ -330,10 +330,40 @@ fn admission_receipt(
     id: i64,
 ) -> Result<(String, serde_json::Value, String), ErrorCode> {
     let (principal,payload,receipt):(String,String,String)=db.query_row("SELECT a.principal,a.payload,c.receipt FROM admissions a JOIN caller_receipts c ON c.admission_id=a.id WHERE a.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(storage)?.ok_or(ErrorCode::CallerReferenceUnavailable)?;
-    let receipt: serde_json::Value = serde_json::from_str(&receipt).map_err(storage)?;
+    let receipt: serde_json::Value =
+        serde_json::from_str(&receipt).map_err(|_| ErrorCode::CallerQualificationUnavailable)?;
     let request: crate::protocol::ControlRequest =
         serde_json::from_str(&payload).map_err(storage)?;
-    let digest = crate::journal::input_digest(&request)?;
+    let digest = if principal.starts_with(crate::control::REMOTE_PRINCIPAL_PREFIX)
+        && crate::journal::is_remote_effect(&request)
+    {
+        let context = &receipt["context"];
+        let invalid = ErrorCode::CallerQualificationUnavailable;
+        let remote = crate::control::RemoteCaller {
+            principal: principal.clone(),
+            peer: context["scope"]["peer"].as_str().ok_or(invalid)?.into(),
+            requested_at: context["requested_at"].as_i64().ok_or(invalid)?,
+        };
+        if !remote.valid() {
+            return Err(invalid);
+        }
+        let recomputed = crate::journal::remote_input_digest(&request, &remote)?;
+        let stored: String = db
+            .query_row(
+                "SELECT input_digest FROM requests WHERE principal=?1 AND request_id=?2",
+                rusqlite::params![principal, request.request_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(crate::journal::metadata_error)?
+            .ok_or(invalid)?;
+        if recomputed != stored {
+            return Err(invalid);
+        }
+        recomputed
+    } else {
+        crate::journal::input_digest(&request)?
+    };
     Ok((principal, receipt, digest))
 }
 
@@ -343,7 +373,7 @@ fn require_not_revoked(
 ) -> Result<(), ErrorCode> {
     require_record_not_revoked(db, reference.id(), reference.revision())
 }
-fn require_record_not_revoked(
+pub(crate) fn require_record_not_revoked(
     db: &rusqlite::Connection,
     record_id: &str,
     record_revision: u64,

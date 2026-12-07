@@ -141,12 +141,14 @@ impl OwnerConfig {
             if matches!(grant.target, crate::auth::GrantTarget::NodeSessions {})
                 && !matches!(
                     grant.verb,
-                    crate::protocol::Verb::Status | crate::protocol::Verb::Result
+                    crate::protocol::Verb::Status
+                        | crate::protocol::Verb::Result
+                        | crate::protocol::Verb::Stop
                 )
             {
                 let verb = serde_json::to_string(&grant.verb).unwrap_or_default();
                 return Err(format!(
-                    "control.grants[{index}].target: node_sessions does not take verb {verb}; it is valid only with status or result"
+                    "control.grants[{index}].target: node_sessions does not take verb {verb}; it is valid only with status, result or stop"
                 ));
             }
         }
@@ -337,7 +339,7 @@ pub const REMOTE_PRINCIPAL_PREFIX: &str = "remote:";
 pub struct RemoteCaller {
     pub principal: String,
     pub peer: String,
-    /// Unix milliseconds at the collector; the freshness check is not in this version.
+    /// Immutable Unix milliseconds at the collector for an effect request.
     pub requested_at: i64,
 }
 impl RemoteCaller {
@@ -376,6 +378,9 @@ pub(crate) struct LifecycleFrame {
 }
 pub(crate) trait WallClock: Send + Sync {
     fn now(&self) -> i64;
+    fn now_ms(&self) -> i64 {
+        self.now().saturating_mul(1000)
+    }
 }
 struct SystemClock;
 impl WallClock for SystemClock {
@@ -383,6 +388,12 @@ impl WallClock for SystemClock {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+            .unwrap_or(0)
+    }
+    fn now_ms(&self) -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
             .unwrap_or(0)
     }
 }
@@ -563,10 +574,10 @@ impl ControlService {
             if !self.owner_trust {
                 return Err(ErrorCode::AttestationUnavailable);
             }
-            // Remote decide and live view are later steps; each needs its own grant check first.
-            if matches!(
-                call.request.action,
-                crate::protocol::Action::Approve(_) | crate::protocol::Action::Events(_)
+            use crate::protocol::Verb;
+            if !matches!(
+                call.request.action.verb(),
+                Verb::List | Verb::Status | Verb::Result | Verb::Dispatch | Verb::Stop
             ) {
                 return Err(ErrorCode::NotSupported);
             }
@@ -576,7 +587,13 @@ impl ControlService {
             return Err(ErrorCode::AttestationUnavailable);
         }
         let peer = crate::unix::peer(stream)?;
-        let input = crate::journal::input_digest(&call.request)?;
+        let input = match remote
+            .as_ref()
+            .filter(|_| crate::journal::is_remote_effect(&call.request))
+        {
+            Some(remote) => crate::journal::remote_input_digest(&call.request, remote)?,
+            None => crate::journal::input_digest(&call.request)?,
+        };
         let binding = auth::CallBinding {
             peer,
             call_nonce: self.call_nonce()?,
@@ -655,7 +672,7 @@ impl ControlService {
                 &principal,
                 &input,
                 &call.request,
-                &|| self.clock.now(),
+                self.clock.as_ref(),
                 deadline,
             )
         }));

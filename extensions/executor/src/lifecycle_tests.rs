@@ -244,6 +244,8 @@ pub(crate) fn fixture_with_turn_budget_at(
     let mut configuration = RuntimeConfig {
         owner_trust: false,
         startup_timeout_ms: None,
+        remote_request_max_age_secs: None,
+        remote_clock_skew_secs: None,
         multiplexers: vec![],
         bus: auto_input.then(|| crate::content::BusConfig {
             node: "fixture".into(),

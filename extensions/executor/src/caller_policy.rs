@@ -20,6 +20,7 @@ enum ScopeKind {
     /// A call a node daemon forwarded for an authenticated peer; never `owner`.
     Remote {
         peer: String,
+        requested_at: i64,
     },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +113,7 @@ impl TrustedCallerContext {
             scope: CallerScope {
                 kind: ScopeKind::Remote {
                     peer: remote.peer.clone(),
+                    requested_at: remote.requested_at,
                 },
                 matched_pid: binding.peer.pid.unwrap_or(0),
                 matched_start: String::new(),
@@ -287,13 +289,17 @@ impl CallerRecordReference {
                 child_generation,
             } => ("codex", Some(root_generation), child_generation),
             ScopeKind::Owner => ("owner", None, None),
-            ScopeKind::Remote { ref peer } => {
+            ScopeKind::Remote {
+                ref peer,
+                requested_at,
+            } => {
                 let binding = &self.context.binding;
                 return serde_json::json!({
                     "record_id":self.record.id,"record_revision":self.record.revision,
                     "policy_revision":self.record.policy_revision,"expires_at":self.record.expires_at,
                     "runtime":self.record.runtime,
                     "context":{"principal":self.context.principal,"peer_uid":self.context.peer_uid,
+                        "requested_at":requested_at,
                         "binding":{"peer_uid":binding.peer.uid,"peer_pid":binding.peer.pid,"call_nonce":binding.call_nonce,"input_digest":binding.input_digest},
                         "scope":{"source":"remote","peer":peer}}
                 });
@@ -389,7 +395,7 @@ impl CallerEligibility {
         if self.is_owner_trust() {
             let id = match &context.scope.kind {
                 ScopeKind::Owner => OWNER_RECORD,
-                ScopeKind::Remote { peer }
+                ScopeKind::Remote { peer, .. }
                     if context.principal != crate::auth::OWNER_PRINCIPAL
                         && remote_peer(&context.principal) == Some(peer.as_str()) =>
                 {

@@ -2046,6 +2046,8 @@ fn configured_runtime_with_empty_registry_has_zero_dispatch_effects() {
         bus: None,
         owner_trust: false,
         startup_timeout_ms: None,
+        remote_request_max_age_secs: None,
+        remote_clock_skew_secs: None,
         multiplexers: vec![],
         launch_environment: Default::default(),
         version: 1,
