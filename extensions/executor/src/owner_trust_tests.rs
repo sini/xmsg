@@ -333,7 +333,7 @@ fn silent_lifecycle_client_hits_the_read_deadline() {
 
 #[test]
 fn slow_drip_lifecycle_client_hits_the_total_read_deadline() {
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -391,7 +391,10 @@ fn slow_drip_lifecycle_client_hits_the_total_read_deadline() {
         "slow-drip total read deadline out of expected ~2 s window: {elapsed:?}"
     );
     let mut reply = String::new();
-    client.unwrap().read_to_string(&mut reply).unwrap();
+    BufReader::new(client.unwrap())
+        .read_line(&mut reply)
+        .unwrap();
+    assert!(reply.ends_with('\n'), "incomplete lifecycle reply");
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&reply).unwrap(),
         serde_json::json!({"status": "error", "code": "malformed_frame"})
