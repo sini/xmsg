@@ -270,7 +270,15 @@ impl Issuer {
 
     pub(super) async fn device_page(&self, headers: &header::HeaderMap) -> WebResponse {
         let (handle, record) = match self.browser(headers).await {
-            Ok(session) if session.1.grants.allows_device() => session,
+            Ok(session)
+                if session.1.grants.allows_device()
+                    && self
+                        .authority
+                        .is_reviewer(&session.1)
+                        .is_ok_and(|reviewer| !reviewer) =>
+            {
+                session
+            }
             Ok(_) => return forbidden(),
             Err(StatusCode::FORBIDDEN) => return forbidden(),
             Err(_) => return redirect("/login"),
@@ -296,7 +304,15 @@ impl Issuer {
             return forbidden();
         }
         let (handle, record) = match self.browser(request.headers()).await {
-            Ok(session) if session.1.grants.allows_device() => session,
+            Ok(session)
+                if session.1.grants.allows_device()
+                    && self
+                        .authority
+                        .is_reviewer(&session.1)
+                        .is_ok_and(|reviewer| !reviewer) =>
+            {
+                session
+            }
             Ok(_) => return forbidden(),
             Err(StatusCode::FORBIDDEN) => return forbidden(),
             Err(_) => return denied(),

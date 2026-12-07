@@ -4466,6 +4466,75 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn invited_approver_uses_its_own_command_and_carrier_identity() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_approval_channel("fixture.node");
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = super::super::tests::config(&oidc.issuer());
+        config.executor = Some(executor_wire::ExecutorConfig {
+            lifecycle_socket: fake.door.approval_socket.with_file_name("lifecycle.sock"),
+            node: fake.door.node.clone(),
+            observe: true,
+            commands: vec!["decide".into()],
+            poll_ms: 5_000,
+            approval_socket: Some(fake.door.approval_socket.clone()),
+            approval_credential_file: Some(fake.door.approval_credential_file.clone()),
+        });
+        config.grants = serde_json::from_value(json!([{
+            "name":"invited-approver","match":{"reviewer":"fixture-approver"},
+            "preset":"approver","scope":[{"kind":"node","node":"fixture.node"}],
+            "expires_at":crate::storage::now_epoch_secs()+300
+        }]))
+        .unwrap();
+        let issuer =
+            super::super::tests::issuer_with_config(&oidc, &directory, false, config).await;
+        let owner = issuer
+            .authority
+            .login("alice@example.org", &oidc.issuer(), "fixture-owner", None)
+            .unwrap();
+        let token = issuer
+            .authority
+            .mint_invite(&owner.record.record_id, "invited-approver", 900, 16)
+            .unwrap();
+        let reviewer = issuer.authority.redeem_invite(&token).unwrap().record;
+        let expires = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let id = 7219_u128;
+        let prepared = prepare(
+            &issuer,
+            &reviewer,
+            "ws",
+            decide_req(id, now_ms(), "fixture.node", "approve", expires),
+        )
+        .unwrap();
+        commit(&issuer, &reviewer, "ws", &prepared).unwrap();
+        let request_id = format!("{id:032x}");
+        let result = settle_decide(&issuer, &reviewer, &request_id).await;
+        assert_eq!(result["outcome"], "admitted", "{result}");
+        let calls = fake.received.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0]["carrier"],
+            json!({
+                "kind":"mission_control","issuer":super::super::authority::REVIEWER_ISSUER,
+                "subject":"fixture-approver","actor":reviewer.principal
+            })
+        );
+        let state = issuer.authority.locked().unwrap();
+        let actor: String = state
+            .conn
+            .query_row(
+                "SELECT principal FROM command_reservations WHERE request_id=?1",
+                [&request_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(actor, reviewer.principal);
+        assert_ne!(actor, owner.record.principal);
+    }
+
+    #[tokio::test]
     async fn g3_approval_permission_is_distinct_and_scoped() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
         let fake = spawn_fake_approval_channel("fixture.node");

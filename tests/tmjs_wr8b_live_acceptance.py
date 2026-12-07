@@ -531,6 +531,38 @@ def session_handoff(browser, proxy_origin: str, collector_log: Path) -> None:
     ctx.close()
 
 
+def reviewer_handoff(browser, proxy_origin: str) -> None:
+    ctx = browser.new_context(ignore_https_errors=True)
+    page = ctx.new_page()
+    page.goto(f"{proxy_origin}/", wait_until="domcontentloaded")
+    page.locator("a[href='/login']").click()
+    page.locator("a[href='/invites']").click(timeout=15000)
+    page.locator("input[name='grant']").fill("review-fixture")
+    page.get_by_role("button", name="Create invite").click()
+    invite = page.locator("code").inner_text()
+    assert urllib.parse.urlparse(invite).path == "/invite"
+    before = next(c["value"] for c in ctx.cookies(proxy_origin) if c["name"] == "__Host-mc_session")
+    for _ in range(2):
+        confirm = page.goto(invite, wait_until="domcontentloaded")
+        assert confirm.status == 200
+        assert confirm.header_value("referrer-policy") == "no-referrer"
+        assert "frame-ancestors 'none'" in confirm.header_value("content-security-policy")
+        assert "Sign in as fixture-reviewer" in page.locator("main").inner_text()
+        assert "replaces the current session" in page.locator("main").inner_text()
+    page.get_by_role("button", name="Sign in as reviewer").click()
+    page.locator("form[action='/logout']").wait_for(timeout=15000)
+    jar = {c["name"]: c for c in ctx.cookies(proxy_origin)}
+    assert jar["__Host-mc_session"]["value"] != before
+    assert jar["__Host-mc_session"]["sameSite"] == "Strict"
+    assert "__Host-mc_handoff" not in jar
+    assert page.locator("a[href='/invites']").count() == 0
+    assert page.locator("a[href='/device']").count() == 0
+    replay = page.goto(invite, wait_until="domcontentloaded")
+    assert replay.status == 401
+    ctx.close()
+    print("RV-5 reviewer redeem handoff and Strict session PASS")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--xmsg-bin", required=True)
@@ -595,6 +627,10 @@ def main() -> int:
                 "client_secret_file": str(secret_file),
                 "redirect_uri": f"{proxy_origin}/login/callback",
                 "allowlist": ["owner@example.org"],
+                "grants": [{
+                    "name": "review-fixture", "match": {"reviewer": "fixture-reviewer"},
+                    "preset": "owner", "expires_at": int(time.time()) + 1800,
+                }],
                 "native_client_id": "xmsg-tui",
                 "community": {"enable": True},
                 "community_providers": [{
@@ -655,6 +691,7 @@ def main() -> int:
                     browser = p.webkit.launch(headless=True)
                     try:
                         session_handoff(browser, proxy_origin, collector_log)
+                        reviewer_handoff(browser, proxy_origin)
                     finally:
                         browser.close()
                     print("WR-8b live collector WebKit session handoff PASS")
@@ -662,6 +699,7 @@ def main() -> int:
                 browser = p.chromium.launch(**launch_kw)
                 try:
                     session_handoff(browser, proxy_origin, collector_log)
+                    reviewer_handoff(browser, proxy_origin)
                     # 1. WR-1 + identical CSS hash on unauthenticated GET /
                     ctx = browser.new_context(ignore_https_errors=True)
                     page = ctx.new_page()
@@ -784,6 +822,11 @@ def main() -> int:
                         community_html = r.read().decode("utf-8")
                     assert "data-ssr-node=\"live-j5\"" not in community_html, "community session saw fleet data"
                     assert "/community/mock/login" not in community_html, "community session got the sign-in page"
+                    refused_invite = ctx_c.request.post(
+                        f"{proxy_origin}/invites", headers={"Origin": proxy_origin},
+                        form={"grant": "review-fixture", "csrf": "unused"},
+                    )
+                    assert refused_invite.status == 403
                     ctx_c.close()
 
                     if args.evidence_dir:

@@ -1,6 +1,7 @@
 use super::grant_policy::{GrantDecision, GrantEntry, GrantSelector};
 use super::*;
 use crate::enroll_ca::VerifiedClaims;
+pub(super) mod invites;
 
 #[cfg(test)]
 mod selection_tests;
@@ -147,6 +148,7 @@ impl SelectorProof {
                             && self.emails().any(|candidate| candidate == email)
                     }
                     GrantSelector::Group(group) => viewer_values.contains(group),
+                    GrantSelector::Reviewer(_) => false,
                 }
         }));
         GrantPolicy::resolve(&matches)
@@ -169,6 +171,7 @@ fn audit_decision(
                 GrantSelector::Subject { .. } => "subject",
                 GrantSelector::Email(_) => "email",
                 GrantSelector::Group(_) => "group",
+                GrantSelector::Reviewer(_) => "reviewer",
             }),
             Some(encode(&grant.scope)?),
         ),
@@ -204,7 +207,9 @@ fn bind_principal(
 ) -> Result<String> {
     let email = match &grant.selector {
         GrantSelector::Email(email) => Some(email.as_str()),
-        GrantSelector::Subject { .. } | GrantSelector::Group(_) => None,
+        GrantSelector::Subject { .. } | GrantSelector::Group(_) | GrantSelector::Reviewer(_) => {
+            None
+        }
     };
     let (lookup, insert) = match (grant.preset, email) {
         (Some(GrantPreset::Owner), Some(_)) => (
@@ -287,6 +292,74 @@ fn bind_winning_emails<'a>(
         }
     }
     Ok(())
+}
+
+fn general_grants(chosen: &GrantEntry) -> (Class, Grants) {
+    match chosen.preset {
+        Some(GrantPreset::Owner) if chosen.scope == [Scope::Fleet] => {
+            (Class::Browser, Grants::Owner)
+        }
+        Some(GrantPreset::Viewer) => (
+            Class::Viewer,
+            Grants::Machine {
+                name: "viewer".into(),
+                scope: chosen.scope.clone(),
+                rate: u32::MAX,
+                permissions: Vec::new(),
+            },
+        ),
+        _ => (
+            Class::Browser,
+            Grants::Granted {
+                preset: chosen.preset,
+                permissions: chosen.permissions.clone(),
+                scope: chosen.scope.clone(),
+                grant_name: chosen.name.clone(),
+            },
+        ),
+    }
+}
+
+fn issue_general(
+    tx: &Transaction<'_>,
+    config: &AuthorityConfig,
+    principal: &str,
+    generation: i64,
+    at: i64,
+    chosen: &GrantEntry,
+    proof: SelectorProof,
+) -> Result<(Issued, [u8; 32])> {
+    let (class, grants) = general_grants(chosen);
+    let absolute = at
+        .saturating_add(config.session_absolute_secs as i64)
+        .min(chosen.expiry_limit());
+    let issued = issue(
+        tx,
+        principal,
+        generation,
+        at,
+        NewRecord {
+            class,
+            parent_record: None,
+            grants,
+            idle: at
+                .saturating_add(config.session_idle_secs as i64)
+                .min(absolute),
+            absolute,
+        },
+    )?;
+    tx.execute(
+        "INSERT INTO general_records(record_id, grant_name, decision) VALUES (?1, ?2, ?3)",
+        params![
+            issued.0.record.record_id,
+            chosen.name,
+            encode(&RecordGrant {
+                proof,
+                chosen: chosen.clone()
+            })?
+        ],
+    )?;
+    Ok(issued)
 }
 
 impl Authority {
@@ -467,29 +540,7 @@ impl Authority {
             at,
         )?;
         proof.refresh_email_bindings(&tx)?;
-        let (class, grants) = match chosen.preset {
-            Some(GrantPreset::Owner) if chosen.scope == [Scope::Fleet] => {
-                (Class::Browser, Grants::Owner)
-            }
-            Some(GrantPreset::Viewer) => (
-                Class::Viewer,
-                Grants::Machine {
-                    name: "viewer".into(),
-                    scope: chosen.scope.clone(),
-                    rate: u32::MAX,
-                    permissions: Vec::new(),
-                },
-            ),
-            _ => (
-                Class::Browser,
-                Grants::Granted {
-                    preset: chosen.preset,
-                    permissions: chosen.permissions.clone(),
-                    scope: chosen.scope.clone(),
-                    grant_name: chosen.name.clone(),
-                },
-            ),
-        };
+        let (class, _) = general_grants(chosen);
         if let Some(refresh) = refresh.filter(|_| class != Class::Viewer) {
             if chosen.preset == Some(GrantPreset::Owner)
                 && matches!(chosen.selector, GrantSelector::Email(_))
@@ -499,35 +550,7 @@ impl Authority {
                 save_general_refresh(&tx, &principal, refresh, at)?;
             }
         }
-        let absolute = at
-            .saturating_add(self.config.session_absolute_secs as i64)
-            .min(chosen.expiry_limit());
-        let issued = issue(
-            &tx,
-            &principal,
-            next,
-            at,
-            NewRecord {
-                class,
-                parent_record: None,
-                grants,
-                idle: at
-                    .saturating_add(self.config.session_idle_secs as i64)
-                    .min(absolute),
-                absolute,
-            },
-        )?;
-        tx.execute(
-            "INSERT INTO general_records(record_id, grant_name, decision) VALUES (?1, ?2, ?3)",
-            params![
-                issued.0.record.record_id,
-                chosen.name,
-                encode(&RecordGrant {
-                    proof,
-                    chosen: chosen.clone()
-                })?
-            ],
-        )?;
+        let issued = issue_general(&tx, &self.config, &principal, next, at, chosen, proof)?;
         let detail = serde_json::json!({
             "coalesced": decision.coalesced,
             "shadowed": decision.shadowed
@@ -608,6 +631,9 @@ impl State {
         if let Some((_, saved)) = self.general_grant(&record.record_id)? {
             let saved = decode_record_grant(&saved)?;
             let sql = match (&saved.chosen.preset, &saved.chosen.selector) {
+                (_, GrantSelector::Reviewer(_)) => {
+                    "SELECT EXISTS(SELECT 1 FROM reviewer_principals WHERE principal=?1 AND ?2='urn:xmsg:mission-control:reviewer' AND label=?3)"
+                }
                 (Some(GrantPreset::Viewer), _) => {
                     "SELECT EXISTS(SELECT 1 FROM viewers WHERE principal=?1 AND issuer=?2 AND subject=?3)"
                 }
@@ -817,7 +843,7 @@ fn resolve_email_owner_decision(
                         subjects.contains(&(iss.clone(), sub.clone()))
                     }
                     GrantSelector::Email(value) => emails.contains(value),
-                    GrantSelector::Group(_) => false,
+                    GrantSelector::Group(_) | GrantSelector::Reviewer(_) => false,
                 }
         })
         .collect::<Vec<_>>();
@@ -895,26 +921,34 @@ pub(super) fn persist_general_policy(
             continue;
         };
         let mut saved = decode_record_grant(&saved)?;
-        saved.proof.refresh_email_bindings(tx)?;
-        let matches = saved
-            .proof
-            .resolve(config, viewer, policy, at)
-            .is_ok_and(|decision| {
-                decision.is_some_and(|decision| {
-                    let mut current = decision.chosen;
-                    if current.legacy_viewer
-                        && saved.chosen.legacy_viewer
-                        && current.expiry_limit() >= saved.chosen.expiry_limit()
-                    {
-                        current.expires_at = saved.chosen.expires_at;
-                    }
-                    current == saved.chosen
+        let matches = if matches!(saved.chosen.selector, GrantSelector::Reviewer(_)) {
+            policy
+                .entries
+                .iter()
+                .any(|current| current.is_active(at) && *current == saved.chosen)
+        } else {
+            saved.proof.refresh_email_bindings(tx)?;
+            saved
+                .proof
+                .resolve(config, viewer, policy, at)
+                .is_ok_and(|decision| {
+                    decision.is_some_and(|decision| {
+                        let mut current = decision.chosen;
+                        if current.legacy_viewer
+                            && saved.chosen.legacy_viewer
+                            && current.expiry_limit() >= saved.chosen.expiry_limit()
+                        {
+                            current.expires_at = saved.chosen.expires_at;
+                        }
+                        current == saved.chosen
+                    })
                 })
-            });
+        };
         if !matches {
             revoke.push(entry);
         }
     }
+    invites::revoke_removed_invites(tx, policy, at)?;
     let revoked_parent_ids: HashSet<_> = revoke
         .iter()
         .map(|entry| entry.record.record_id.as_str())

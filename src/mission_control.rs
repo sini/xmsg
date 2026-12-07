@@ -38,6 +38,7 @@ mod harness_transcript;
     reason = "Mission Control read-only hub staged before transport integration"
 )]
 mod hub;
+mod invites;
 pub(crate) mod limits;
 mod live_view;
 #[cfg(test)]
@@ -105,6 +106,8 @@ pub struct Config {
     pub issuer: String,
     #[serde(default)]
     pub accepted_iss: Vec<String>,
+    #[serde(default)]
+    pub(crate) reviewer: invites::ReviewerConfig,
     pub client_id: String,
     pub client_secret_file: Option<PathBuf>,
     pub redirect_uri: String,
@@ -424,6 +427,30 @@ impl Config {
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
+        if !(1..=3600).contains(&self.reviewer.invite_ttl_secs)
+            || self.reviewer.pending_invites == 0
+        {
+            return Err(Error::Configuration(
+                "reviewer: invalid invite TTL or pending cap".into(),
+            ));
+        }
+        if self.issuer == authority::REVIEWER_ISSUER
+            || self
+                .accepted_iss
+                .iter()
+                .any(|issuer| issuer == authority::REVIEWER_ISSUER)
+            || self.community_providers.iter().any(|provider| {
+                provider.issuer.as_deref() == Some(authority::REVIEWER_ISSUER)
+                    || provider
+                        .accepted_iss
+                        .iter()
+                        .any(|issuer| issuer == authority::REVIEWER_ISSUER)
+            })
+        {
+            return Err(Error::Configuration(
+                "the reviewer issuer is reserved".into(),
+            ));
+        }
         let public = url::Url::parse(&self.public_origin).map_err(|error| {
             Error::Configuration(format!("mission_control.public_origin: {error}"))
         })?;
@@ -1232,12 +1259,21 @@ impl Issuer {
                 | "/device"
                 | "/public-override"
                 | "/public-override-status"
+                | "/invites"
+                | "/invite"
+                | "/invite/redeem"
+                | "/invites/revoke"
+                | "/reviewers/revoke"
                 | "/oauth/device_authorization"
                 | "/oauth/token"
         ) {
             return response(StatusCode::NOT_FOUND, "text/plain", "not found\n");
         }
-        if route != "/login/callback" && request.uri().query().is_some() {
+        if !matches!(
+            (route, &method),
+            ("/login/callback", _) | ("/invite", &Method::GET)
+        ) && request.uri().query().is_some()
+        {
             return response(StatusCode::BAD_REQUEST, "text/plain", "unexpected query\n");
         }
         if matches!(route, "/oauth/device_authorization" | "/oauth/token")
@@ -1254,6 +1290,12 @@ impl Issuer {
             }
             (Method::GET, "/login/finish") => self.login_finish(request.headers()).await,
             (Method::POST, "/logout") => self.logout(request).await,
+            (Method::GET, "/invites") => self.invites_page(request.headers()).await,
+            (Method::POST, "/invites") => self.invite_mint(request).await,
+            (Method::GET, "/invite") => self.invite_confirm(request.uri().query()),
+            (Method::POST, "/invite/redeem") => self.invite_redeem(request).await,
+            (Method::POST, "/invites/revoke") => self.invite_revoke(request, false).await,
+            (Method::POST, "/reviewers/revoke") => self.invite_revoke(request, true).await,
             (Method::POST, "/public-override") => self.public_override(request, hub).await,
             (Method::POST, "/public-override-status") => {
                 self.public_override_status(request, hub).await
@@ -1305,6 +1347,8 @@ impl Issuer {
                                     snapshot.as_ref(),
                                     record.class == authority::Class::Browser
                                         && record.grants == authority::Grants::Owner,
+                                    self.authority.can_manage_invites(&record.record_id),
+                                    !self.authority.is_reviewer(&record).unwrap_or(true),
                                 )
                             },
                         )

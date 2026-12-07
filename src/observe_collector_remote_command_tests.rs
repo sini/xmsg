@@ -3294,3 +3294,207 @@ async fn u2m_status_over_mutual_tls_requires_opt_in_and_target() {
         assert_eq!(lookups, if enabled { 3 } else { 0 });
     }
 }
+
+#[tokio::test]
+async fn reviewer_invite_management_requires_an_owner_session() {
+    let directory = private_tempdir();
+    let oidc =
+        crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs()).await;
+    let config = serde_json::from_value(json!({
+        "public_origin":"https://collector.example","issuer":oidc.issuer(),
+        "client_id":"web-client","redirect_uri":"https://collector.example/login/callback",
+        "allowlist":["alice@example.org"],"native_client_id":"tui-client",
+        "grants":[
+        {"name":"invite-owner","match":{"reviewer":"review-owner"},"preset":"owner","expires_at":crate::storage::now_epoch_secs()+900},
+        {"name":"invite-operator","match":{"reviewer":"review-operator"},"preset":"operator","scope":[{"kind":"fleet"}],"expires_at":crate::storage::now_epoch_secs()+900},
+        {"name":"invite-approver","match":{"reviewer":"review-approver"},"preset":"approver","scope":[{"kind":"fleet"}],"expires_at":crate::storage::now_epoch_secs()+900},
+        {"name":"invite-viewer","match":{"reviewer":"review-viewer"},"preset":"viewer","scope":[{"kind":"fleet"}],"expires_at":crate::storage::now_epoch_secs()+900}
+        ]
+    })).unwrap();
+    let (issuer, authority, owner) = crate::mission_control::tests::remote_command_fixture(
+        &oidc,
+        &directory,
+        config,
+        "fixture.node",
+        OWNER_SUBJECT,
+    )
+    .await;
+    let collector = Fixture::command_fixture(issuer).await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let mut status = Vec::new();
+    for (route, cookie, expected) in [
+        ("/invites", Some(owner.handle.as_str()), 200),
+        ("/invites", None, 403),
+        ("/invite?t=unknown", None, 401),
+    ] {
+        let mut req = http.get(format!("{}{route}", collector.url));
+        if let Some(cookie) = cookie {
+            req = req.header("cookie", format!("__Host-mc_session={cookie}"));
+        }
+        status.push((route, req.send().await.unwrap().status().as_u16(), expected));
+    }
+    for route in [
+        "/invites",
+        "/invites/revoke",
+        "/reviewers/revoke",
+        "/invite/redeem",
+    ] {
+        let reply = http
+            .post(format!("{}{route}", collector.url))
+            .header("origin", "https://collector.example")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("token=unknown")
+            .send()
+            .await
+            .unwrap();
+        status.push((
+            route,
+            reply.status().as_u16(),
+            if route == "/invite/redeem" { 401 } else { 403 },
+        ));
+    }
+    assert!(
+        status
+            .iter()
+            .all(|(_, actual, expected)| actual == expected),
+        "{status:?}"
+    );
+    let origin = "https://collector.example";
+    let encode = |fields: &[(&str, &str)]| {
+        let mut form = openidconnect::url::form_urlencoded::Serializer::new(String::new());
+        form.extend_pairs(fields);
+        form.finish()
+    };
+    let owner_csrf = crate::mission_control::csrf(&owner.handle);
+    let mint_body = encode(&[("csrf", &owner_csrf), ("grant", "invite-owner")]);
+    let owner_cookie = format!("__Host-mc_session={}", owner.handle);
+    for (case, supplied_origin, body) in [
+        ("absent origin", None, mint_body.clone()),
+        (
+            "foreign origin",
+            Some("https://untrusted.example"),
+            mint_body.clone(),
+        ),
+        (
+            "bad csrf",
+            Some(origin),
+            encode(&[("csrf", "wrong"), ("grant", "invite-owner")]),
+        ),
+    ] {
+        let mut request = http
+            .post(format!("{}/invites", collector.url))
+            .header("cookie", &owner_cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body);
+        if let Some(origin) = supplied_origin {
+            request = request.header("origin", origin);
+        }
+        assert_eq!(
+            request.send().await.unwrap().status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "{case}"
+        );
+    }
+    for grant in [
+        "invite-owner",
+        "invite-operator",
+        "invite-approver",
+        "invite-viewer",
+    ] {
+        let minted = http
+            .post(format!("{}/invites", collector.url))
+            .header("cookie", &owner_cookie)
+            .header("origin", origin)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(encode(&[("csrf", &owner_csrf), ("grant", grant)]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(minted.status(), reqwest::StatusCode::OK);
+        let html = minted.text().await.unwrap();
+        let token = html
+            .split_once("/invite?t=")
+            .unwrap()
+            .1
+            .split('<')
+            .next()
+            .unwrap();
+        let redeemed = http
+            .post(format!("{}/invite/redeem", collector.url))
+            .header("origin", origin)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(encode(&[("token", token)]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(redeemed.status(), reqwest::StatusCode::OK);
+        let handoff = redeemed
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .find(|value| value.starts_with("__Host-mc_handoff="))
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let finished = http
+            .get(format!("{}/login/finish", collector.url))
+            .header("cookie", handoff)
+            .send()
+            .await
+            .unwrap();
+        let session = finished
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .find(|value| value.starts_with("__Host-mc_session="))
+            .unwrap();
+        assert!(session.contains("SameSite=Strict"));
+        let cookie = session.split(';').next().unwrap();
+        let (_, handle) = cookie.split_once('=').unwrap();
+        let csrf = crate::mission_control::csrf(handle);
+        assert_eq!(
+            http.get(format!("{}/invites", collector.url))
+                .header("cookie", cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        for (route, field, target) in [
+            ("/invites", "grant", "invite-owner"),
+            ("/invites/revoke", "invite_id", "missing"),
+            (
+                "/reviewers/revoke",
+                "record_id",
+                owner.record.record_id.as_str(),
+            ),
+            ("/device", "user_code", "ABCD1234"),
+        ] {
+            let reply = http
+                .post(format!("{}{route}", collector.url))
+                .header("cookie", cookie)
+                .header("origin", origin)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(encode(&[("csrf", &csrf), (field, target)]))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                reply.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "{grant}: {route}"
+            );
+        }
+    }
+    let rows = authority.audit_records().unwrap();
+    assert!(rows
+        .iter()
+        .any(|row| row.action == "invite_mint_refused" && row.outcome.as_deref() == Some("csrf")));
+}

@@ -65,15 +65,24 @@ pub(super) fn authenticated_shell(
     csrf_token: &str,
     snapshot: Option<&Snapshot>,
     owner: bool,
+    invite_manager: bool,
+    show_device_link: bool,
 ) -> String {
-    render_authenticated_shell(csrf_token, snapshot, false, owner)
+    render_authenticated_shell(
+        csrf_token,
+        snapshot,
+        false,
+        owner,
+        invite_manager,
+        show_device_link,
+    )
 }
 
 pub(super) fn authenticated_shell_for_viewer(
     csrf_token: &str,
     snapshot: Option<&Snapshot>,
 ) -> String {
-    render_authenticated_shell(csrf_token, snapshot, true, false)
+    render_authenticated_shell(csrf_token, snapshot, true, false, false, false)
 }
 
 fn viewer_state(endpoint: &Endpoint) -> &'static str {
@@ -98,6 +107,8 @@ fn render_authenticated_shell(
     snapshot: Option<&Snapshot>,
     viewer: bool,
     owner: bool,
+    invite_manager: bool,
+    show_device_link: bool,
 ) -> String {
     let mut ssr = String::new();
     if let Some(snap) = snapshot {
@@ -197,7 +208,11 @@ fn render_authenticated_shell(
         ("", " data-viewer=\"true\"")
     } else {
         (
-            "<a class=\"mc-btn\" href=\"/device\">Connect a device</a>",
+            if show_device_link {
+                "<a class=\"mc-btn\" href=\"/device\">Connect a device</a>"
+            } else {
+                ""
+            },
             if owner {
                 " data-public-override-owner=\"true\""
             } else {
@@ -205,7 +220,12 @@ fn render_authenticated_shell(
             },
         )
     };
+    let invites = if invite_manager {
+        "<a class=\"mc-btn\" href=\"/invites\">Reviewer invites</a>"
+    } else {
+        ""
+    };
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Mission Control</title><link rel=\"stylesheet\" href=\"{CSS_PATH}\"><script defer src=\"{JS_PATH}\"></script></head><body><main><header class=\"mc-shell-bar\"><h1>Mission Control</h1><nav class=\"mc-shell-actions\">{device}<form method=\"post\" action=\"/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf_token}\"><button class=\"mc-btn\" type=\"submit\">Sign out</button></form></nav></header><div id=\"mc-live\"{role}></div><div id=\"mc-ssr\">{ssr}</div></main></body></html>"
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Mission Control</title><link rel=\"stylesheet\" href=\"{CSS_PATH}\"><script defer src=\"{JS_PATH}\"></script></head><body><main><header class=\"mc-shell-bar\"><h1>Mission Control</h1><nav class=\"mc-shell-actions\">{device}{invites}<form method=\"post\" action=\"/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf_token}\"><button class=\"mc-btn\" type=\"submit\">Sign out</button></form></nav></header><div id=\"mc-live\"{role}></div><div id=\"mc-ssr\">{ssr}</div></main></body></html>"
     )
 }

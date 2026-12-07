@@ -405,6 +405,44 @@ Mission Control actor and the selected grant for that effect.
 
 See [grant configuration](/operations/fleet-observer/#mission-control-grants).
 
+### Reviewer invite links
+
+The planned reviewer invite flow lets a signed-in owner offer someone a
+short-lived, one-time sign-in link. First configure a named reviewer grant
+in `mission_control.grants` with a finite expiry. A reviewer selector is
+matched only when someone redeems an invite.
+
+```json
+{
+  "name": "review-approver",
+  "match": {"reviewer": "reviewer-1"},
+  "preset": "approver",
+  "scope": [{"kind": "fleet"}],
+  "expires_at": 1797292800
+}
+```
+
+Open **Reviewer invites** in Mission Control, enter the grant name, and
+copy the link from the confirmation page. Share it privately. The query
+contains a bearer token and may appear in gateway access logs. Use the
+shortest practical lifetime. The default is 900 seconds, configurable
+through `mission_control.reviewer.invite_ttl_secs` up to 3,600 seconds.
+`mission_control.reviewer.pending_invites` caps the number of unexpired
+pending links at 16 by default.
+
+Opening the link previews the reviewer identity. Selecting **Sign in as
+reviewer** spends the link and replaces the current browser session.
+The new session follows the configured grant and expires no later than
+the grant. Reviewer sessions, including those with the owner preset,
+cannot mint invites or approve native devices. An owner can revoke a
+pending link or an active reviewer session from the invite page.
+Removing the grant voids its invites and ends its sessions. Shortening
+its expiry also ends existing sessions.
+
+A remote executor sees the signed-in reviewer as
+`remote:<peer>/urn:xmsg:mission-control:reviewer#<label>`. Grant actions
+on the node to this exact principal.
+
 ### Planned community observers
 
 <Status id="mission-control.community" />

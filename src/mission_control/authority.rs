@@ -19,6 +19,7 @@ use tokio::sync::watch;
 
 mod community;
 mod general;
+pub(super) use general::invites::REVIEWER_ISSUER;
 mod grant_policy;
 mod viewer;
 pub(crate) use community::{valid_provider_id, CommunityCapability, CommunityConfig};
@@ -583,6 +584,17 @@ CREATE TABLE IF NOT EXISTS general_records (
     record_id TEXT PRIMARY KEY REFERENCES records(id), grant_name TEXT NOT NULL,
     decision TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS reviewer_principals (
+    principal TEXT PRIMARY KEY, label TEXT UNIQUE NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reviewer_invites (
+    digest BLOB PRIMARY KEY, invite_id TEXT UNIQUE NOT NULL,
+    grant_name TEXT NOT NULL, label TEXT NOT NULL, minted_by TEXT NOT NULL,
+    minted_record TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('pending','redeemed','revoked')),
+    redeemed_record TEXT
+);
+CREATE INDEX IF NOT EXISTS reviewer_invites_pending ON reviewer_invites(expires_at) WHERE state='pending';
 CREATE TABLE IF NOT EXISTS native_parent_leases (
     record_id TEXT PRIMARY KEY REFERENCES records(id)
 );
@@ -734,9 +746,10 @@ impl State {
         }
         let mut query = self.conn.prepare(
             "SELECT issuer, subject FROM owners WHERE principal=?1
-             UNION ALL SELECT issuer, subject FROM general_principals WHERE principal=?1",
+             UNION ALL SELECT issuer, subject FROM general_principals WHERE principal=?1
+             UNION ALL SELECT ?2, label FROM reviewer_principals WHERE principal=?1",
         )?;
-        let mut rows = query.query([&record.principal])?;
+        let mut rows = query.query(params![record.principal, REVIEWER_ISSUER])?;
         let Some(row) = rows.next()? else {
             #[cfg(test)]
             if record.grants == Grants::Owner {
@@ -1152,7 +1165,10 @@ impl Authority {
         let at = now();
         let mut state = self.locked()?;
         let parent_record = state.native_parent(parent, at)?.clone();
-        if !parent_record.grants.allows_device() || !state.record_entitled(&parent_record, at)? {
+        if !parent_record.grants.allows_device()
+            || !state.record_entitled(&parent_record, at)?
+            || state.reviewer_record(&parent_record)?
+        {
             return Err(AuthorityError::Denied);
         }
         let general_grant = state.general_grant(parent)?;
@@ -1641,8 +1657,22 @@ impl Authority {
     }
 
     pub(crate) fn revoke(&self, id: &str) -> Result<()> {
+        self.revoke_checked(id, None)
+    }
+
+    pub(super) fn revoke_reviewer(&self, manager: &str, id: &str) -> Result<()> {
+        self.revoke_checked(id, Some(manager))
+    }
+
+    fn revoke_checked(&self, id: &str, reviewer_manager: Option<&str>) -> Result<()> {
         let mut state = self.locked()?;
         let entry = state.records.get(id).ok_or(AuthorityError::Denied)?;
+        let manager = reviewer_manager
+            .map(|manager| state.invite_manager(manager, now()))
+            .transpose()?;
+        if manager.is_some() && !state.reviewer_record(&entry.record)? {
+            return Err(AuthorityError::Denied);
+        }
         let mut record = entry.record.clone();
         let digest = entry.digest;
         record.revoked = true;
@@ -1666,7 +1696,12 @@ impl Authority {
         for (digest, child) in &children {
             persist_record(&tx, digest, child)?;
         }
-        audit(&tx, now(), "revoke", Some(owner_for(&record)), Some(id))?;
+        if let Some(manager) = manager {
+            tx.execute("INSERT INTO audit(at,action,principal,record_id,outcome) VALUES(?1,'reviewer_revoke',?2,?3,?4)",
+                params![now(),record.principal,id,manager.principal])?;
+        } else {
+            audit(&tx, now(), "revoke", Some(owner_for(&record)), Some(id))?;
+        }
         tx.commit()?;
         let change = Instant::now();
         #[cfg(test)]

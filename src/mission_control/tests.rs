@@ -4019,3 +4019,20 @@ async fn collector_expires_events_and_pane_audit_only() {
     );
     assert_eq!(counts(), (0, 2, 1));
 }
+
+#[test]
+fn reviewer_config_refuses_unbounded_links_and_reserved_idp_issuers() {
+    let mut settings = config("https://identity.example");
+    assert!(settings.validate().is_ok());
+    settings.reviewer.invite_ttl_secs = 3601;
+    assert!(settings.validate().is_err());
+    settings.reviewer.invite_ttl_secs = 3600;
+    assert!(settings.validate().is_ok());
+    settings
+        .accepted_iss
+        .push(authority::REVIEWER_ISSUER.into());
+    assert!(settings.validate().is_err());
+    settings.accepted_iss.clear();
+    settings.issuer = authority::REVIEWER_ISSUER.into();
+    assert!(settings.validate().is_err());
+}

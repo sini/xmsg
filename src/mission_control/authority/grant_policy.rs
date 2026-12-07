@@ -131,6 +131,7 @@ pub(crate) enum GrantSelector {
     Subject { iss: String, sub: String },
     Email(String),
     Group(String),
+    Reviewer(String),
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -164,6 +165,7 @@ impl GrantEntry {
             GrantSelector::Subject { .. } => 1,
             GrantSelector::Email(_) => 2,
             GrantSelector::Group(_) => 3,
+            GrantSelector::Reviewer(_) => 4,
         }
     }
 
@@ -304,7 +306,19 @@ impl GrantPolicy {
     ) -> Result<(), GrantPolicyError> {
         let mut subjects = BTreeMap::<(&str, &str), &GrantEntry>::new();
         let mut emails = BTreeMap::<&str, &GrantEntry>::new();
+        let mut reviewers = BTreeMap::<&str, &GrantEntry>::new();
+        let mut names = BTreeMap::<&str, &GrantEntry>::new();
         for entry in entries {
+            if let Some(old) = names.insert(&entry.name, entry) {
+                if matches!(&entry.selector, GrantSelector::Reviewer(_))
+                    || matches!(&old.selector, GrantSelector::Reviewer(_))
+                {
+                    return Err(GrantPolicyError::new(format!(
+                        "duplicate reviewer grant name {:?}",
+                        entry.name
+                    )));
+                }
+            }
             match &entry.selector {
                 GrantSelector::Subject { iss, sub } => {
                     if let Some(old) = subjects.insert((iss.as_str(), sub.as_str()), entry) {
@@ -324,6 +338,20 @@ impl GrantPolicy {
                                 old.name, entry.name
                             )));
                         }
+                    }
+                }
+                GrantSelector::Reviewer(label) => {
+                    if entry.expires_at.is_none() {
+                        return Err(GrantPolicyError::new(format!(
+                            "{:?}: reviewer expiry must be finite",
+                            entry.name
+                        )));
+                    }
+                    if let Some(prior) = reviewers.insert(label, entry) {
+                        return Err(GrantPolicyError::new(format!(
+                            "grant entries {:?} and {:?} repeat reviewer label",
+                            prior.name, entry.name
+                        )));
                     }
                 }
                 GrantSelector::Group(_) => {}
@@ -350,6 +378,7 @@ impl GrantPolicy {
                         }
                         GrantSelector::Email(key) => emails.contains(&key.as_str()),
                         GrantSelector::Group(key) => groups.contains(key),
+                        GrantSelector::Reviewer(_) => false,
                     }
             })
             .collect()
@@ -427,51 +456,59 @@ fn parse_entry(
         Some(Value::Object(selector)) => selector,
         _ => {
             return Err(error(
-                "match requires exactly one subject, email or group selector",
+                "match requires exactly one subject, email, group or reviewer selector",
             ))
         }
     };
     for key in selector.keys() {
-        if !matches!(key.as_str(), "subject" | "email" | "group") {
+        if !matches!(key.as_str(), "subject" | "email" | "group" | "reviewer") {
             return Err(unknown_entry_value(&name, key));
         }
     }
-    let selector = match (
-        selector.remove("subject"),
-        selector.remove("email"),
-        selector.remove("group"),
-    ) {
-        (Some(subject_val), None, None) => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct SubjectSelector {
-                iss: String,
-                sub: String,
+    let selector =
+        match (
+            selector.remove("subject"),
+            selector.remove("email"),
+            selector.remove("group"),
+            selector.remove("reviewer"),
+        ) {
+            (Some(subject_val), None, None, None) => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct SubjectSelector {
+                    iss: String,
+                    sub: String,
+                }
+                let parsed: SubjectSelector = serde_json::from_value(subject_val)
+                    .map_err(|_| error("subject selector requires iss and sub"))?;
+                if !bounded(&parsed.iss, 2_048) || !bounded(&parsed.sub, 512) {
+                    return Err(error(
+                        "subject selector requires bounded non-empty iss and sub",
+                    ));
+                }
+                GrantSelector::Subject {
+                    iss: parsed.iss,
+                    sub: parsed.sub,
+                }
             }
-            let parsed: SubjectSelector = serde_json::from_value(subject_val)
-                .map_err(|_| error("subject selector requires iss and sub"))?;
-            if !bounded(&parsed.iss, 2_048) || !bounded(&parsed.sub, 512) {
-                return Err(error(
-                    "subject selector requires bounded non-empty iss and sub",
-                ));
+            (None, Some(Value::String(email)), None, None) if bounded(&email, 320) => {
+                GrantSelector::Email(email)
             }
-            GrantSelector::Subject {
-                iss: parsed.iss,
-                sub: parsed.sub,
+            (None, None, Some(Value::String(group)), None) if bounded(&group, 320) => {
+                GrantSelector::Group(group)
             }
-        }
-        (None, Some(Value::String(email)), None) if bounded(&email, 320) => {
-            GrantSelector::Email(email)
-        }
-        (None, None, Some(Value::String(group))) if bounded(&group, 320) => {
-            GrantSelector::Group(group)
-        }
-        _ => {
-            return Err(error(
-                "match requires exactly one non-empty subject, email or group selector",
-            ))
-        }
-    };
+            (None, None, None, Some(Value::String(label)))
+                if bounded(&label, 128)
+                    && label.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+                    }) =>
+            {
+                GrantSelector::Reviewer(label)
+            }
+            _ => return Err(error(
+                "match requires exactly one non-empty subject, email, group or reviewer selector",
+            )),
+        };
 
     let (preset, permissions) = match (raw.remove("preset"), raw.remove("permissions")) {
         (Some(preset_val), None) => {
