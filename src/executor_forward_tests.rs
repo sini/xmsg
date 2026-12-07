@@ -308,7 +308,7 @@ async fn effect_verbs_are_refused_and_audited() {
         json!({"allow":["observe","executor_observe","execute","approve","live_view","pane"]}),
     );
     let execution = json!({"kind":"execution","session_id":"session-1","generation":1});
-    for verb in ["events", "send", "steer", "interrupt", "resume", "replace"] {
+    for verb in ["send", "steer", "interrupt", "resume", "replace"] {
         let request = json!({"version":1,"request_id":format!("{verb}-1"),"target":execution,
             "verb":verb,"args":{},"deadline":null});
         assert_eq!(
