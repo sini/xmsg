@@ -862,13 +862,25 @@ impl Issuer {
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(1));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut cursor = 0;
+        let mut next_events_prune = tokio::time::Instant::now();
         loop {
-            timer.tick().await;
+            let tick = timer.tick().await;
             let at = command::now_ms();
             let cutoff = at.saturating_sub(self.config.receipt_retention_secs as i64 * 1_000);
             {
                 let state = self.authority.locked().map_err(|_| Error::Unavailable)?;
                 command_store::compact(&state.conn, cutoff, at).map_err(|_| Error::Unavailable)?;
+                if tick >= next_events_prune {
+                    let oldest = (at / 1_000).saturating_sub(7 * 86_400);
+                    state
+                        .conn
+                        .execute(
+                            "DELETE FROM audit WHERE verb = 'events' AND at < ?1",
+                            [oldest],
+                        )
+                        .map_err(|_| Error::Unavailable)?;
+                    next_events_prune = tick + std::time::Duration::from_secs(hour());
+                }
             }
             self.sweep_command_holds(&mut cursor, at)
                 .map_err(|_| Error::Unavailable)?;

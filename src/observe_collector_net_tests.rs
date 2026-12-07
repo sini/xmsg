@@ -13,7 +13,7 @@ pub(crate) struct Fixture {
     pub(crate) requests: Arc<AtomicUsize>,
     reply: Arc<Mutex<VecDeque<Vec<u8>>>>,
     request_started: Arc<Notify>,
-    hold: Arc<AtomicBool>,
+    pub(crate) hold: Arc<AtomicBool>,
     pub(crate) ledger: Arc<Mutex<Vec<String>>>,
     closed: Arc<AtomicUsize>,
     empty_requests: Arc<AtomicUsize>,

@@ -289,7 +289,8 @@ impl Drop for Driver {
     }
 }
 
-struct EffectWrite {
+struct GuardedWrite {
+    effect_slot: bool,
     pre_write: Box<dyn Fn() -> bool + Send + Sync>,
     written: AtomicBool,
     withdrawn: AtomicBool,
@@ -297,7 +298,7 @@ struct EffectWrite {
 
 struct PeerStream {
     tcp: tokio::net::TcpStream,
-    effect: Option<Arc<EffectWrite>>,
+    effect: Option<Arc<GuardedWrite>>,
 }
 
 impl AsyncRead for PeerStream {
@@ -602,8 +603,28 @@ impl Client {
         body: &serde_json::Value,
         pre_write: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Vec<u8>, crate::mission_control::executor_wire::ExchangeError> {
+        self.executor_guarded(node, body, true, pre_write).await
+    }
+
+    pub(crate) async fn executor_guarded_read(
+        &self,
+        node: &str,
+        body: &serde_json::Value,
+        pre_write: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Vec<u8>, crate::mission_control::executor_wire::ExchangeError> {
+        self.executor_guarded(node, body, false, pre_write).await
+    }
+
+    async fn executor_guarded(
+        &self,
+        node: &str,
+        body: &serde_json::Value,
+        effect_slot: bool,
+        pre_write: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Vec<u8>, crate::mission_control::executor_wire::ExchangeError> {
         use crate::mission_control::executor_wire::ExchangeError;
-        let effect = Arc::new(EffectWrite {
+        let effect = Arc::new(GuardedWrite {
+            effect_slot,
             pre_write: Box::new(pre_write),
             written: AtomicBool::new(false),
             withdrawn: AtomicBool::new(false),
@@ -625,7 +646,7 @@ impl Client {
         &self,
         node: &str,
         body: &serde_json::Value,
-        effect: Option<Arc<EffectWrite>>,
+        effect: Option<Arc<GuardedWrite>>,
     ) -> Result<Vec<u8>, Error> {
         let index = self
             .sources
@@ -703,7 +724,7 @@ impl Client {
         enforce_poll_gate: bool,
         body: Option<Vec<u8>>,
         response_limit: usize,
-        effect: Option<Arc<EffectWrite>>,
+        effect: Option<Arc<GuardedWrite>>,
     ) -> Result<Vec<u8>, Error> {
         let source = self.sources.get(index).ok_or(Error::Configuration)?;
         if !source.supported {
@@ -718,7 +739,7 @@ impl Client {
         } else {
             path
         };
-        let source_slot = if effect.is_some() {
+        let source_slot = if effect.as_ref().is_some_and(|write| write.effect_slot) {
             &source.effect_slot
         } else {
             &source.slot

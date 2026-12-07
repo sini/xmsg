@@ -331,6 +331,11 @@ async fn session(
     );
     let mut harness_reads = tokio::task::JoinSet::<HarnessRead>::new();
     'session: loop {
+        let next_remote_page = live
+            .values()
+            .filter_map(|state| state.next_remote_page)
+            .min();
+        let has_local_live_view = live.values().any(|state| state.next_remote_page.is_none());
         tokio::select! {
             biased;
             invalidated = writer.live.change() => {
@@ -614,7 +619,9 @@ async fn session(
                                         continue;
                                     };
                                     if send_value(&mut socket,&writer,json!({"v":1,"type":"subscribed","re":id,"sub":sub,"mode":"snapshot","stream_epoch":"live"})).await.is_err() { break; }
-                                    let mut state = LiveSubscription { source, node, session_id, generation, after: 0, shown: None };
+                                    let next_remote_page = matches!(source, LiveSource::Remote)
+                                        .then(tokio::time::Instant::now);
+                                    let mut state = LiveSubscription { source, node, session_id, generation, after: 0, shown: None, next_remote_page };
                                     match live_poll(&mut socket, &writer, &issuer, &record, &sub, &mut state).await {
                                         Ok(true) => { live.insert(sub, state); }
                                         Ok(false) => {}
@@ -680,9 +687,26 @@ async fn session(
                     }
                 }
             }
-            _ = live_tick.tick(), if !live.is_empty() => {
+            remote_tick = async {
+                tokio::select! {
+                    _ = live_tick.tick(), if has_local_live_view => false,
+                    _ = async {
+                        if let Some(due) = next_remote_page {
+                            tokio::time::sleep_until(due).await;
+                        }
+                    }, if next_remote_page.is_some() => true,
+                }
+            }, if !live.is_empty() => {
+                let now = tokio::time::Instant::now();
                 let mut ended = Vec::new();
                 for (sub, state) in &mut live {
+                    let due = match state.next_remote_page {
+                        None => !remote_tick,
+                        Some(page) => remote_tick && page <= now,
+                    };
+                    if !due {
+                        continue;
+                    }
                     match live_poll(&mut socket, &writer, &issuer, &record, sub, state).await {
                         Ok(true) => {}
                         Ok(false) => ended.push(sub.clone()),
@@ -733,6 +757,7 @@ struct LiveSubscription {
     session_id: String,
     generation: u64,
     after: u64,
+    next_remote_page: Option<tokio::time::Instant>,
     /// The availability last sent; an unchanged one with no rows sends nothing.
     shown: Option<String>,
 }
@@ -748,7 +773,13 @@ async fn live_poll(
     state: &mut LiveSubscription,
 ) -> Result<bool, ()> {
     use super::live_view::{read, Read};
-    for _ in 0..4 {
+    let pages_per_poll = if let Some(next) = &mut state.next_remote_page {
+        *next = tokio::time::Instant::now() + Duration::from_secs(2);
+        1
+    } else {
+        4
+    };
+    for _ in 0..pages_per_poll {
         let page = match &state.source {
             LiveSource::Local(path) => {
                 let (path, session, generation, after) = (

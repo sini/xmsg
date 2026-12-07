@@ -1090,6 +1090,14 @@ async fn r4_events_require_the_live_view_right_and_bound_every_page() {
     assert_eq!(denied.connections(), 0);
 
     let allowed = Node::new(json!({"allow":["observe","live_view"],"targets":["session-1"]}));
+    let mut poll_actor = body.clone();
+    poll_actor["actor"]["class"] = json!("collector");
+    assert_eq!(
+        post(&allowed.fed, &allowed.router, &poll_actor).await["forwarded"],
+        false,
+        "a non-owner actor reached the executor's Events handler"
+    );
+    assert_eq!(allowed.connections(), 0);
     let mut outside = body.clone();
     outside["call"]["request"]["target"]["session_id"] = json!("session-2");
     assert_eq!(

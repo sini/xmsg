@@ -228,7 +228,7 @@ pub(crate) fn permitted(
 ) -> Result<(), &'static str> {
     let has = |op: &str| config.allow.iter().any(|item| item == op);
     let right = right(call.verb).ok_or("verb_not_forwarded")?;
-    if !has("observe") || !has(right) {
+    if !has("observe") || !has(right) || (call.verb == "events" && call.actor.class != "owner") {
         return Err("no_right");
     }
     if let Some(targets) = &config.targets {

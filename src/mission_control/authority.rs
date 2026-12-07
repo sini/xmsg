@@ -828,6 +828,10 @@ impl Authority {
                     tx.execute(&format!("ALTER TABLE audit ADD COLUMN {field} TEXT"), [])?;
                 }
             }
+            tx.execute(
+                "CREATE INDEX IF NOT EXISTS audit_events_at ON audit(at) WHERE verb = 'events'",
+                [],
+            )?;
             tx.commit()?;
         }
         let mut records = HashMap::new();

@@ -203,7 +203,7 @@ pub(super) async fn read_remote(
     let expected = claimed.clone();
     let reply = tokio::time::timeout(
         READ_BOUND,
-        client.executor_effect(node, &body, move || {
+        client.executor_guarded_read(node, &body, move || {
             issuer_guard.authority.locked().is_ok_and(|state| {
                 actor(&state, &record_guard, &node_guard).as_ref() == Some(&expected)
             })
@@ -560,5 +560,48 @@ mod tests {
             absolute_expires_at: 0,
             revoked: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod gate_r4_probe {
+    use super::super::authority::{Class, Grants, Record};
+    use super::remote_entitled;
+
+    fn rec(class: Class, grants: Grants, on_behalf_of: Option<&str>) -> Record {
+        Record {
+            record_id: "r".into(),
+            class,
+            session_id: "s".into(),
+            principal: "p".into(),
+            on_behalf_of: on_behalf_of.map(str::to_owned),
+            parent_record: None,
+            grants,
+            policy_generation: 0,
+            created_at: 0,
+            last_used_at: 0,
+            idle_expires_at: 0,
+            absolute_expires_at: 0,
+            revoked: false,
+        }
+    }
+
+    #[test]
+    fn gate_remote_live_view_is_owner_browser_only() {
+        assert!(remote_entitled(&rec(Class::Browser, Grants::Owner, None)));
+        assert!(!remote_entitled(&rec(Class::Native, Grants::Owner, None)));
+        assert!(!remote_entitled(&rec(Class::Viewer, Grants::Owner, None)));
+        assert!(!remote_entitled(&rec(
+            Class::Browser,
+            Grants::Owner,
+            Some("someone")
+        )));
+        let granted = Grants::Granted {
+            preset: None,
+            permissions: Vec::new(),
+            scope: vec![super::super::authority::Scope::Fleet],
+            grant_name: "g".into(),
+        };
+        assert!(!remote_entitled(&rec(Class::Browser, granted, None)));
     }
 }

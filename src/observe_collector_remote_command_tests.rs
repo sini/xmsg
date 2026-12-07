@@ -555,3 +555,289 @@ async fn r4_remote_live_view_requires_owner_and_ends_on_withdrawal() {
     assert_eq!(gap["reason"], "scope_changed");
     assert_eq!(rows, 1);
 }
+
+struct GateR4 {
+    source: crate::observe_collector_net::tests::Fixture,
+    client: Arc<Client>,
+    authority: Arc<crate::mission_control::authority::Authority>,
+    owner: crate::mission_control::authority::Issued,
+    node: String,
+    _collector: Fixture,
+    _directory: tempfile::TempDir,
+    ws: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+}
+
+fn gate_page(cursor: u64, text: &str, more: bool) -> Vec<u8> {
+    serde_json::to_vec(&json!({"forwarded":true,"reply":{"status":"ok","result":{
+        "events":{"session_id":"session-r4","generation":1,"rows":[{"cursor":cursor,"kind":"message","text":text}],
+            "next_after":cursor,"more":more}
+    }}}))
+    .unwrap()
+}
+
+fn gate_executor_calls(source: &crate::observe_collector_net::tests::Fixture) -> usize {
+    source
+        .ledger
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.contains("/fed/v2/executor/call"))
+        .count()
+}
+
+async fn gate_r4_setup(responses: &[Vec<u8>], hold: bool, live_view: bool) -> GateR4 {
+    let source = crate::observe_collector_net::tests::Fixture::new().await;
+    let client = Arc::new(Client::new(&source.load().unwrap()).unwrap());
+    let node = client.sources[0].node.clone();
+    let directory = private_tempdir();
+    let oidc =
+        crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs()).await;
+    let mut settings = crate::mission_control::tests::config(&oidc.issuer());
+    settings.remote_executors.push(RemoteExecutorConfig {
+        node: node.clone(),
+        observe: true,
+        commands: vec![],
+        live_view,
+        pane: false,
+        actor: crate::mission_control::executor_wire::RemoteActorConfig {
+            iss: POLL_ISSUER.into(),
+            sub: POLL_SUBJECT.into(),
+        },
+        poll_ms: 5000,
+    });
+    if !live_view {
+        let mut enabled = settings.remote_executors[0].clone();
+        enabled.node = "enabled.fixture".into();
+        enabled.live_view = true;
+        settings.remote_executors.push(enabled);
+    }
+    let (issuer, authority, owner) = crate::mission_control::tests::remote_command_fixture(
+        &oidc,
+        &directory,
+        settings,
+        &node,
+        OWNER_SUBJECT,
+    )
+    .await;
+    issuer.set_remote_executor_client(client.clone());
+    let collector = Fixture::command_fixture(issuer).await;
+    let rs: Vec<(&str, &str, &[u8])> = responses
+        .iter()
+        .map(|b| ("200 OK", "", b.as_slice()))
+        .collect();
+    source.set_responses(&rs);
+    source.hold.store(hold, Ordering::SeqCst);
+    let mut req = format!(
+        "{}/v1/mission-control/session",
+        collector.url.replace("http://", "ws://")
+    )
+    .into_client_request()
+    .unwrap();
+    req.headers_mut().insert(
+        "sec-websocket-protocol",
+        "xmsg.mission-control.v1".parse().unwrap(),
+    );
+    req.headers_mut().insert(
+        "cookie",
+        format!("__Host-mc_session={}", owner.handle)
+            .parse()
+            .unwrap(),
+    );
+    req.headers_mut()
+        .insert("origin", "https://collector.example".parse().unwrap());
+    let mut ws = tokio::time::timeout(LIMIT, tokio_tungstenite::connect_async(req))
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
+    let hello = json!({"v":1,"type":"hello","protocol":1,"capabilities":["observe","live_view"]});
+    assert_eq!(
+        exchange(&mut ws, 1, hello).await["capabilities"],
+        json!(["observe", "live_view"])
+    );
+    let subscription = json!({"v":1,"type":"subscribe","sub":"r4","scope":{
+        "kind":"live_view","node":node,"session_id":"session-r4","generation":1
+    }});
+    ws.send(Message::Text(
+        {
+            let mut s = subscription;
+            s["id"] = json!(2);
+            s.to_string()
+        }
+        .into(),
+    ))
+    .await
+    .unwrap();
+    GateR4 {
+        source,
+        client,
+        authority,
+        owner,
+        node,
+        _collector: collector,
+        _directory: directory,
+        ws,
+    }
+}
+
+/// Collects frames for `sub` r4 until a gap, the socket closes, or `window` elapses.
+async fn gate_collect(
+    ws: &mut WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    window: Duration,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(window, async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    let done = text.contains("\"type\":\"gap\"");
+                    out.push(text.to_string());
+                    if done {
+                        break;
+                    }
+                }
+                Some(Ok(_)) => {}
+                _ => {
+                    out.push("<closed>".into());
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+    out
+}
+
+#[tokio::test]
+async fn gate_r4_owner_revoked_while_the_page_is_in_flight_releases_nothing() {
+    const HELD: &str = "gate-r4 held row after owner revocation";
+    let mut g = gate_r4_setup(&[gate_page(1, HELD, false)], true, true).await;
+    tokio::time::timeout(LIMIT, async {
+        while gate_executor_calls(&g.source) < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first events page never reached the node");
+    g.authority.revoke(&g.owner.record.record_id).unwrap();
+    g.source.hold.store(false, Ordering::SeqCst);
+    let frames = gate_collect(&mut g.ws, LIMIT).await;
+    assert!(
+        !frames.iter().any(|f| f.contains(HELD)),
+        "a page read before revocation reached the browser after it: {frames:?}"
+    );
+}
+
+#[tokio::test]
+async fn gate_r4_masked_node_gets_no_further_post() {
+    const FIRST: &str = "gate-r4 first row";
+    let mut g = gate_r4_setup(
+        &[
+            gate_page(1, FIRST, false),
+            gate_page(2, "gate-r4 second row", false),
+        ],
+        false,
+        true,
+    )
+    .await;
+    let first = tokio::time::timeout(LIMIT, async {
+        loop {
+            if let Some(Ok(Message::Text(text))) = g.ws.next().await {
+                if text.contains(FIRST) {
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+    assert!(first.is_ok(), "first page never shown");
+    let before = gate_executor_calls(&g.source);
+    g.authority.set_node_masked(&g.node, true).unwrap();
+    let frames = gate_collect(&mut g.ws, LIMIT).await;
+    let after = gate_executor_calls(&g.source);
+    assert!(
+        !frames.iter().any(|f| f.contains("gate-r4 second row")),
+        "{frames:?}"
+    );
+    assert_eq!(after, before, "a masked node still received an events POST");
+}
+
+#[tokio::test]
+async fn gate_r4_executor_grant_withdrawal_ends_the_view() {
+    const FIRST: &str = "gate-r4 row before grant withdrawal";
+    let denied = br#"{"forwarded":true,"reply":{"status":"error","code":"grant_denied"}}"#.to_vec();
+    let mut g = gate_r4_setup(&[gate_page(1, FIRST, false), denied], false, true).await;
+    let frames = gate_collect(&mut g.ws, LIMIT).await;
+    let gap = frames
+        .iter()
+        .find(|f| f.contains("\"type\":\"gap\""))
+        .expect("view did not end on grant withdrawal");
+    assert!(
+        gap.contains("scope_changed") && !gap.contains(FIRST),
+        "{gap}"
+    );
+}
+
+#[tokio::test]
+async fn gate_r4_disabled_live_view_does_not_post() {
+    let mut g = gate_r4_setup(&[gate_page(1, "disabled node", false)], false, false).await;
+    let refusal = tokio::time::timeout(LIMIT, async {
+        loop {
+            if let Message::Text(text) = g.ws.next().await.unwrap().unwrap() {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if value["re"] == 2 {
+                    return value;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(refusal["code"], "not_found_or_denied");
+    assert_eq!(gate_executor_calls(&g.source), 0);
+}
+
+#[tokio::test]
+async fn gate_r4_remote_paces_even_when_more_pages_are_waiting() {
+    let pages = [
+        gate_page(1, "r4 backlog first page", true),
+        gate_page(2, "r4 backlog second page", false),
+    ];
+    let g = gate_r4_setup(&pages, false, true).await;
+    tokio::time::timeout(LIMIT, g.source.wait_for_requests(2))
+        .await
+        .expect("collector did not fetch the second page");
+    let starts = g.source.starts.lock().unwrap();
+    assert!(
+        starts[1].duration_since(starts[0]) >= Duration::from_millis(1900),
+        "remote catch-up burst exceeded one page per two seconds"
+    );
+}
+
+#[tokio::test]
+async fn gate_r4_stop_reaches_node_while_events_page_is_in_flight() {
+    let g = gate_r4_setup(&[gate_page(1, "held page", false)], true, true).await;
+    tokio::time::timeout(LIMIT, g.source.wait_for_requests(1))
+        .await
+        .expect("remote Events page did not reach the node");
+
+    let stop = json!({
+        "actor": {"iss":"https://issuer.fixture","sub":"subject-1","class":"owner","grant":"execute"},
+        "call": {"request":{
+            "version":1,"request_id":"stop-during-events",
+            "target":{"kind":"execution","session_id":"session-r4","generation":1},
+            "verb":"stop","args":{},"deadline":null
+        }}
+    });
+    let effect = g.client.executor_effect(&g.node, &stop, || true);
+    tokio::pin!(effect);
+    tokio::select! {
+        result = &mut effect => panic!("Stop returned before forwarding: {result:?}"),
+        forwarded = tokio::time::timeout(Duration::from_secs(2), g.source.wait_for_requests(2)) => {
+            forwarded.expect("Stop never reached the node while Events was held");
+        }
+    }
+    g.source.hold.store(false, Ordering::SeqCst);
+    assert!(effect.await.is_ok());
+    assert_eq!(gate_executor_calls(&g.source), 2);
+}

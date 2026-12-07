@@ -3893,3 +3893,49 @@ fn msgbody_ws_message_body_end_to_end_shared_rate_fail_closed_audit_and_canary_s
         });
     });
 }
+
+#[tokio::test]
+async fn gate_r4_collector_expires_only_remote_events_audit() {
+    let oidc =
+        crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (issuer, _) = transport_fixture(&oidc, &directory).await;
+    let at = crate::storage::now_epoch_secs();
+    let old = at - 7 * 86_400 - 60;
+    {
+        let state = issuer.authority.locked().unwrap();
+        for (time, action, verb) in [
+            (old, "remote_executor_intent", "events"),
+            (old, "remote_executor_outcome", "events"),
+            (old, "remote_executor_outcome", "stop"),
+            (at, "remote_executor_outcome", "events"),
+        ] {
+            state
+                .conn
+                .execute(
+                    "INSERT INTO audit(at, action, verb) VALUES (?1, ?2, ?3)",
+                    (time, action, verb),
+                )
+                .unwrap();
+        }
+    }
+    let task = tokio::spawn(issuer.clone().maintain_commands());
+    let counts = || {
+        let state = issuer.authority.locked().unwrap();
+        state.conn.query_row(
+            "SELECT COUNT(*) FILTER (WHERE verb = 'events' AND at = ?1),              COUNT(*) FILTER (WHERE verb = 'events' AND at = ?2),              COUNT(*) FILTER (WHERE verb = 'stop' AND at = ?1) FROM audit",
+            (old, at),
+            |row| Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?, row.get::<_, u32>(2)?)),
+        ).unwrap()
+    };
+    let finished = tokio::time::timeout(Duration::from_secs(3), async {
+        while counts().0 != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    task.abort();
+    let _ = task.await;
+    assert!(finished.is_ok(), "expired Events audit rows remained");
+    assert_eq!(counts(), (0, 1, 1));
+}
