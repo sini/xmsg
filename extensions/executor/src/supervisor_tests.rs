@@ -3184,6 +3184,81 @@ fn broker_at_barrier(f: &Fixture, point: &str) -> (FixtureDaemon, UnixStream, se
     (broker, parent, event)
 }
 #[test]
+fn fixture_inherited_unknown_preserves_failure_without_stderr_panic() {
+    use std::os::unix::process::CommandExt;
+
+    let fixture = replace_harness(false);
+    let dir = fixture._f.dir.path();
+    for (name, max_wall_ms) in [("unknown", 5_000), ("protocol", 0)] {
+        let runtime = dir.join(name);
+        fs::create_dir(&runtime).unwrap();
+        let (_parent, startup) = UnixStream::pair().unwrap();
+        let fd = startup.as_raw_fd();
+        let manifest = ChildManifest {
+            identity: ExecutionIdentity {
+                session_id: "fixture-refusal".into(),
+                generation: 1,
+                launch_nonce: "fixture".into(),
+                policy_revision: 1,
+                protocol_version: crate::execution::SUPERVISOR_PROTOCOL_VERSION,
+                build_version: env!("CARGO_PKG_VERSION").into(),
+            },
+            socket: runtime.join("supervisor.sock"),
+            lock_fd: fd,
+            startup_fd: fd,
+            accept_probe: None,
+            max_wall_ms,
+            max_content_bytes: 2048,
+            workspace: dir.to_path_buf(),
+            backend: crate::runtime_process::Backend::Acp {
+                configuration: Box::new(fixture.configuration.clone()),
+                admission_id: 1,
+                load_native: None,
+                fixture_records: None,
+            },
+        };
+        // Inherit the parent's process group so run_inherited refuses before startup.
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--ignored",
+                "--exact",
+                "supervisor::tests::fixture_process_entrypoint",
+                "--nocapture",
+            ])
+            .env("XMSG_EXECUTOR_FIXTURE_ROLE", "supervisor")
+            .env(
+                "XMSG_EXECUTOR_FIXTURE_MANIFEST",
+                serde_json::to_string(&manifest).unwrap(),
+            );
+        unsafe {
+            command.pre_exec(move || {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(101), "{output:?}");
+        if name == "unknown" {
+            assert!(
+                output.stderr.is_empty(),
+                "Unknown emitted a stderr panic: {:?}",
+                output.stderr
+            );
+            assert_eq!(
+                fs::read_to_string(runtime.join(STDERR_LOG)).unwrap(),
+                "xmsg-executor fixture supervisor: Unknown\n"
+            );
+        } else {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("Protocol"));
+        }
+    }
+}
+
+#[test]
 #[ignore = "test-only subprocess fixture entrypoint; executed and reaped by parent cases"]
 fn fixture_process_entrypoint() {
     let role = std::env::var("XMSG_EXECUTOR_FIXTURE_ROLE").expect("fixture role required");
@@ -3222,7 +3297,17 @@ fn fixture_process_entrypoint() {
             // Only this isolated test child receives the hostile ambient overrides.
             std::env::set_var("CODEX_PATH", "/nonexistent/ambient-codex");
             std::env::set_var("CLAUDE_CODE_EXECUTABLE", "/nonexistent/ambient-claude");
-            run_inherited(manifest.startup_fd, manifest.max_wall_ms).unwrap();
+            match run_inherited(manifest.startup_fd, manifest.max_wall_ms) {
+                Err(SupervisorError::Unknown) => {
+                    open_stderr_log(manifest.socket.parent().unwrap())
+                        .and_then(|mut log| {
+                            log.write_all(b"xmsg-executor fixture supervisor: Unknown\n")
+                        })
+                        .expect("write fixture refusal");
+                    std::process::exit(101);
+                }
+                result => result.unwrap(),
+            }
         } else {
             run_supervisor_process(manifest).unwrap();
         }
