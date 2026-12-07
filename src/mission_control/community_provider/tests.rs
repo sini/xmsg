@@ -1159,7 +1159,10 @@ async fn o4_reverse_mix_up_consumes_the_flow() {
     let (s1, h1, _) = callback(issuer, "a", &query, Some(&a.cookie)).await;
     let (s2, h2, _) = callback(issuer, "a", &query, Some(&b.cookie)).await;
     let (s3, h3, _) = callback(issuer, "b", &query, Some(&b.cookie)).await;
-    assert!(h1.is_none() && h2.is_none() && h3.is_none());
+    assert!(
+        h1.is_none() && h2.is_none() && h3.is_none(),
+        "o4-reverse: no session from a flow tried on another entry's callback ({s1} {s2} {s3})"
+    );
     assert_eq!(
         (s1, s2, s3),
         (
