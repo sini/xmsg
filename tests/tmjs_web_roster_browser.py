@@ -1505,19 +1505,6 @@ def main():
                         for action, activation in (("public", "forward"), ("private", "forward"), ("public", "backfill"))
                     ]
 
-                    state.public_override_owner = False
-                    member_ctx = browser.new_context(storage_state=page.context.storage_state())
-                    member_page = member_ctx.new_page()
-                    requests_before = len(state.public_override_requests)
-                    member_page.goto(f"{origin}/")
-                    member_tree = member_page.get_by_role("tree")
-                    member_tree.locator("[aria-level='2'][aria-label*='laptop-a']").click()
-                    member_tree.locator("[aria-level='3'][aria-label*='</script>agent']").click()
-                    expect(member_page.locator("[data-session-panel='endpoint']")).to_be_visible()
-                    expect(member_page.locator("[data-public-override]")).to_have_count(0)
-                    assert len(state.public_override_requests) == requests_before
-                    member_ctx.close()
-                    print("U2M_UI owner override gestures and non-owner refusal PASS")
                     panel.get_by_role("button", name="Close session panel").click()
                     page.locator("[data-node='laptop-a'] button:has-text('Node detail')").click()
                     page.wait_for_selector("[data-executor-sessions='laptop-a']", timeout=5000)
@@ -1583,7 +1570,22 @@ def main():
                         }),
                     )
                     page.wait_for_selector("text=Executor not in owner-trust or bridge mode.", timeout=5000)
+                    member_storage = ctx.storage_state()
                     ctx.close()
+
+                    state.public_override_owner = False
+                    member_ctx = browser.new_context(storage_state=member_storage)
+                    member_page = member_ctx.new_page()
+                    requests_before = len(state.public_override_requests)
+                    member_page.goto(f"{origin}/")
+                    member_tree = member_page.get_by_role("tree")
+                    member_tree.locator("[aria-level='2'][aria-label*='laptop-a']").click()
+                    member_tree.locator("[aria-level='3'][aria-label*='</script>agent']").click()
+                    expect(member_page.locator("[data-session-panel='endpoint']")).to_be_visible()
+                    expect(member_page.locator("[data-public-override]")).to_have_count(0)
+                    assert len(state.public_override_requests) == requests_before
+                    member_ctx.close()
+                    print("U2M_UI owner override gestures and non-owner refusal PASS")
 
                     state.pane_view_node = "laptop-a"
                     state.executor_view = dict(state.executor_view, sessions=[
