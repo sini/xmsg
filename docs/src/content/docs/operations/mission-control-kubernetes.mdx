@@ -9,10 +9,9 @@ import Status from '../../../components/Status.astro';
 <Status id="xmsg.chart-collector" />
 
 <Aside type="caution" title="Not yet verified">
-Collector mode is in the chart, but no released image or deployment has been verified with
-it yet. In this release the pod observes only: executor controls (launch, stop, decide, live
-view, pane) need the collector to reach the executor's local sockets, so a collector in a pod
-has none until remote executor control over federation ships.
+Collector mode is in the chart. Verify the replacement against the image you plan to deploy.
+The pod reaches remote executor controls over federation. The executor lifecycle and approval
+sockets stay on the node.
 </Aside>
 
 The [fleet observer](/operations/fleet-observer/) collector, which also serves
@@ -98,6 +97,7 @@ collector:
     - mission-control-oidc
 persistence:
   size: 2Gi
+  storageClassName: longhorn
 networkPolicy:
   enabled: true
   allowedPeers:
@@ -109,29 +109,96 @@ networkPolicy:
 `networkPolicy` admits port 9428 from the listed peers only. Put your HTTP gateway in front
 of the Service; Mission Control keeps doing its own OIDC sign-in.
 
-## Shadow collector handoff
+## Replace the workstation collector
 
-- Run the pod on a separate HTTPS hostname with a fresh authority store. Use the federation
-  client certificate and key for `sini.collector` in `tls.existingSecret`. Keep the shadow
-  observation-only by omitting `mission_control.executor`, `mission_control.remote_executors`
-  and `mission_control.live_view`.
-- The shadow and cortex share the same peer read slots. Use a collector image that supports
-  `observe_poll_ms` and set the shadow's `observe_poll_ms` to at least twice cortex's
-  effective observation interval in milliseconds (at least `4000` if cortex uses the
-  default `2000`).
-- Put `collector.json` in `collector.configSecret`. List the web TLS and any OIDC
-  Secrets in `collector.secrets` and reference their copied paths under
-  `/etc/xmsg-collector/<secret-name>/` as shown above.
-- Keep `collector.restartImage` pinned to the chart's
-  `registry.k8s.io/kubectl:v1.36.7@sha256:3f2cf571aa96e47b5df0c4770aef92322e9c6542ca8c3c412a5cb6c108a24ecc`.
-- Use a PVC StorageClass with SQLite file locking. Avoid NFS unless verified on the
-  actual backend and mount configuration. Both probes expect an empty HTTP 200 from
-  unauthenticated `GET /healthz` over HTTPS on port 9428.
+Use the pod as the single collector for the existing Mission Control hostname. Provision
+`sini.collector` as the fleet identity using an axon Secret that contains its federation
+client certificate and private key. Reference that Secret in `tls.existingSecret`. Keep
+the web TLS certificate, OIDC client secret, and any upstream-token encryption key in
+`collector.secrets`. Longhorn ReadWriteOnce storage supports SQLite locking for this
+single-replica deployment.
 
-## What is not covered yet
+### Pod configuration
 
-- **Executor controls.** Planned: each node exposes its executor to the collector over the
-  federation channel, bounded by the node's peer rights and executor grants. Until then the
-  pod has no `executor` section, so Mission Control shows sessions but offers no commands.
-- **Backup.** The volume is the backup unit; snapshot it with your cluster's volume backup.
-  The `xmsg backup` profile excludes `authority.sqlite`.
+Put the configuration in `collector.configSecret`. Keep the existing Mission Control
+`public_origin`, OIDC issuer and client settings, and authority policy. The following
+fragment assumes the federation identity Secret uses `tls.crt` and `tls.key`. Add the
+other source nodes and your existing Mission Control settings as needed.
+
+```json
+{
+  "client_cert": "/etc/xmsg-collector/tls/tls.crt",
+  "client_key": "/etc/xmsg-collector/tls/tls.key",
+  "web_tls": {
+    "cert": "/etc/xmsg-collector/mission-control-web-tls/tls.crt",
+    "key": "/etc/xmsg-collector/mission-control-web-tls/tls.key"
+  },
+  "sources": [
+    {
+      "node": "cortex",
+      "address": "cortex.example:7429",
+      "pin": "<cortex federation SPKI pin>"
+    }
+  ],
+  "mission_control": {
+    "remote_executors": [
+      {
+        "node": "cortex",
+        "observe": true,
+        "poll_ms": 5000,
+        "actor": { "iss": "https://id.example", "sub": "owner-subject" },
+        "commands": ["dispatch", "stop", "decide"],
+        "live_view": true,
+        "pane": true
+      }
+    ]
+  }
+}
+```
+
+Set the source's real federation address and authentication settings. A remote executor
+uses its direct `sources[]` entry. The configured `actor` is used for background polling.
+Interactive actions and remote views use the signed-in owner's verified issuer and subject.
+
+### Requirements on cortex
+
+- In cortex's peers file, give the `sini.collector` entry the rights
+  `["observe", "executor_observe", "execute", "approve", "live_view", "pane"]`.
+  A peer `targets` list prevents fleet-wide executor listing and dispatch.
+- Run the executor with `owner_trust: true`. On cortex, pass its absolute lifecycle
+  socket path to `xmsg serve --executor-forward-socket`. Also pass
+  `--approval-socket` and `--approval-credential-file` with the executor's absolute
+  approval channel paths. The approval credential stays on cortex.
+- Give the poll principal `status` and, where needed, `result` grants on
+  `{"kind": "node_sessions"}` to see sessions launched by other callers. Give the
+  interactive owner principal the `stop`, `approve`, `events`, and `pane` grants
+  it needs on `node_sessions` or narrower compatible targets. Use the exact
+  `remote:sini.collector/<iss>#<sub>` principal. Grant `dispatch` separately on
+  each permitted team template to the poll actor and the interactive owner so the
+  template appears and the launch can be admitted.
+- Set `observe_pane: true` on the executor's tmux multiplexer to enable the pane source.
+  See the [remote executor configuration](/operations/fleet-observer/#observe-remote-executor-sessions)
+  and [executor grant rules](/reference/executor-contracts/#remote-principal).
+
+### Cut over the hostname and state
+
+1. Prepare the pod Secrets, configuration and PVC. Keep the pod from starting against
+   the destination state until the copy is complete.
+2. Stop the collector on cortex and disable its automatic restart for the cut-over.
+   Leave the node's federation listener and executor running. Copy consistent SQLite
+   snapshots of `authority.sqlite` and `collector.sqlite` from the stopped collector
+   to `/var/lib/xmsg/collector` on the PVC. Use the SQLite backup command if committed
+   data remains in a WAL, so the snapshot includes it.
+3. Set both files' owner and group to the pod's `securityContext.runAsUser` and
+   `runAsGroup`, and set their modes to `0600`. Set the state directory's owner and
+   group likewise and its mode to `0700`. The chart defaults both IDs to `10001`.
+   Finish the copy and ownership changes before starting the collector.
+4. Start the pod and wait for HTTPS `GET /healthz` on port 9428 to return an empty 200.
+   Repoint the existing HTTPS hostname to the collector Service through the gateway.
+   The same hostname, authority database, and compatible OIDC configuration preserve
+   existing browser sessions. Keep one collector writing that authority.
+
+## Back up the state volume
+
+The volume is the backup unit. Snapshot it with your cluster’s volume backup.
+The `xmsg backup` profile excludes `authority.sqlite`.
