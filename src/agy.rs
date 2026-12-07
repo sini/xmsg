@@ -771,6 +771,17 @@ pub fn get_presence_lock_holder_in_proc(
     find_lock_holder_fdinfo(proc_root, proc_locks_path, meta.dev(), meta.ino())
 }
 
+/// The holders of the FLOCK write locks in one `/proc/<pid>/fdinfo/<fd>` text. The kernel lists
+/// only the locks taken through that open file, so the caller's `stat` match on the fd already
+/// names the file. The lines' own `MAJ:MIN:INO` is not compared with that `stat`: on overlayfs
+/// it carries the overlay's device while `stat` reports the upper layer's.
+pub fn fdinfo_flock_holders(info: &str) -> impl Iterator<Item = u32> + '_ {
+    info.lines()
+        .filter_map(|l| l.strip_prefix("lock:"))
+        .filter_map(parse_locks_line)
+        .map(|(p, ..)| p)
+}
+
 /// The FLOCK holder of the file `(dev, ino)` as seen from `pid`, which has it open: the
 /// attestation form of [`find_lock_holder`]. Reads the `lock:` lines of
 /// `/proc/<pid>/fdinfo/<fd>` for each of `pid`'s fds on that file, each one seq_file record and
@@ -813,13 +824,7 @@ pub fn attested_lock_holder(
                 else {
                     continue;
                 };
-                holders.extend(
-                    info.lines()
-                        .filter_map(|l| l.strip_prefix("lock:"))
-                        .filter_map(parse_locks_line)
-                        .filter(|&(_, ma, mi, i)| (ma, mi, i) == (maj, min, ino))
-                        .map(|(p, ..)| p),
-                );
+                holders.extend(fdinfo_flock_holders(&info));
             }
         }
         Err(e) if proc_locks_path == Path::new(LIVE_PROC_LOCKS) => return Err(e),
@@ -899,13 +904,7 @@ pub fn find_lock_holder_fdinfo(
                 else {
                     continue;
                 };
-                holders.extend(
-                    info.lines()
-                        .filter_map(|l| l.strip_prefix("lock:"))
-                        .filter_map(parse_locks_line)
-                        .filter(|&(_, ma, mi, i)| (ma, mi, i) == (maj, min, ino))
-                        .map(|(p, ..)| p),
-                );
+                holders.extend(fdinfo_flock_holders(&info));
             }
         }
     }
@@ -3116,6 +3115,41 @@ mod tests {
         assert_eq!(c.delivery_program_with(holder(), true), "agy");
         c.agy_bin = "/explicit/agy".to_string();
         assert_eq!(c.delivery_program_with(holder(), false), "/explicit/agy");
+    }
+
+    /// On overlayfs a lock's fdinfo line carries the overlay's `MAJ:MIN` while `stat` on the
+    /// same fd reports the upper layer's; the holder must still be found.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fdinfo_holder_survives_an_overlayfs_device_mismatch() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let root = tempfile::tempdir().unwrap();
+        let lock = root.path().join("p.lock");
+        fs::write(&lock, b"").unwrap();
+        let meta = fs::metadata(&lock).unwrap();
+        fs::create_dir_all(root.path().join("77/fd")).unwrap();
+        fs::create_dir_all(root.path().join("77/fdinfo")).unwrap();
+        symlink(&lock, root.path().join("77/fd/5")).unwrap();
+        let other_major = dev_major(meta.dev()) + 1;
+        fs::write(
+            root.path().join("77/fdinfo/5"),
+            format!(
+                "pos:\t0\nflags:\t02\nlock:\t1: FLOCK  ADVISORY  WRITE 77 {other_major:02x}:{:02x}:{} 0 EOF\n",
+                dev_minor(meta.dev()),
+                meta.ino()
+            ),
+        )
+        .unwrap();
+        let locks = root.path().join("locks");
+        fs::write(&locks, "").unwrap();
+        assert_eq!(
+            attested_lock_holder(root.path(), &locks, 77, meta.dev(), meta.ino()).unwrap(),
+            Some(77)
+        );
+        assert_eq!(
+            find_lock_holder_fdinfo(root.path(), &locks, meta.dev(), meta.ino()).unwrap(),
+            Some(77)
+        );
     }
 
     #[cfg(target_os = "linux")]

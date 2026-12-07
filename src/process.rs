@@ -2571,18 +2571,11 @@ pub fn strict_open_file_vnodes(
             if fields[1] != "FLOCK" || fields[3] != "WRITE" {
                 continue;
             }
-            let Some((holder, major, minor, inode)) = crate::agy::parse_locks_line(line) else {
+            // The fd's own fdinfo lists only its locks; `MAJ:MIN` differs from `stat` on overlayfs.
+            let Some((holder, ..)) = crate::agy::parse_locks_line(line) else {
                 return Err(FailureReason::AuthorityUnavailable);
             };
-            if (major, minor, inode)
-                == (
-                    crate::agy::dev_major(meta.dev()),
-                    crate::agy::dev_minor(meta.dev()),
-                    meta.ino(),
-                )
-            {
-                holders.insert(holder);
-            }
+            holders.insert(holder);
         }
         if holders.len() > 1 {
             return Err(FailureReason::Ambiguous);
@@ -2640,6 +2633,20 @@ mod strict_vnode_tests {
         .unwrap();
         assert_eq!(rows.len(), 1);
         assert!(!rows[0].has_flock);
+        // An overlayfs fd: the lock line's device is the overlay's, not `stat`'s.
+        std::fs::write(
+            root.path().join("100/fdinfo/4"),
+            "lock: 1: FLOCK ADVISORY WRITE 100 ff:fe:1 0 EOF\n",
+        )
+        .unwrap();
+        let rows = super::strict_open_file_vnodes(
+            root.path(),
+            pid,
+            "42",
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(rows[0].has_flock);
         std::fs::write(
             root.path().join("100/fdinfo/4"),
             "lock: 1: FLOCK ADVISORY WRITE invalid\n",
