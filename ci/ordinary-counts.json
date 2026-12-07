@@ -64,6 +64,7 @@
       {"tests": 4, "desc": "Remote executor live view admission, withdrawal and bounds tests"},
       {"tests": 8, "desc": "Remote executor live view gate regression tests"},
       {"tests": 1, "desc": "collector observation polling configuration"},
+      {"tests": 1, "desc": "retained expired federation attachment returns gone"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
