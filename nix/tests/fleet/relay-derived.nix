@@ -12,6 +12,8 @@ let
     ahub = "spiffe://example.org/host/ahub/user/sini";
     gateway = "spiffe://example.org/ns/leaves/sa/xmsg-gateway";
     collector = "spiffe://example.org/host/collector/user/sini";
+    vic = "spiffe://example.org/host/collector/user/vic";
+    axon = "spiffe://example.org/host/axon/user/sini";
   };
 
   with' = value: patch: lib.recursiveUpdate value patch;
@@ -233,6 +235,48 @@ map (self: {
         inherit ca;
       };
   }
+  {
+    # The collector's declared order picks tailnet; the node's sorted keys would pick lan.
+    name = "RS-9 networks: the collector's declared network order picks the address";
+    ok =
+      (sourceOf (with' fx.base {
+        nodes.${c}.networks = [
+          "tailnet"
+          "lan"
+        ];
+        nodes."sini.axon".addresses.tailnet = "axon.tail.example:7788";
+      }) "sini.axon").address == "axon.tail.example:7788";
+  }
+  {
+    # A second collector relays cortex through axon while cortex stays the hub for the first.
+    name = "RS-9 a node that is both hub and relayed carries both switches and one routes list";
+    ok =
+      reverse (with' lan {
+        nodes."vic.collector" = {
+          kind = "collector";
+          owner = "sini";
+          networks = [ "tailnet" ];
+        };
+        nodes."sini.axon".addresses.tailnet = "axon.tail.example:7788";
+        nodes."sini.patch".addresses.tailnet = "patch.tail.example:7788";
+        nodes."sini.cortex".observeHub = "sini.axon";
+        grants."sini.cortex"."vic.collector".allow = [ "observe" ];
+        grants."sini.axon"."vic.collector".allow = [ "observe" ];
+      }) "sini.cortex" == {
+        hub_enabled = true;
+        leaf_enabled = true;
+        routes = [
+          (triple id.cortex id.blade)
+          {
+            hub = id.axon;
+            leaf = id.cortex;
+            collector = id.vic;
+          }
+          (triple id.cortex id.patch)
+          (triple id.cortex id.gateway)
+        ];
+      };
+  }
 
   # F9a
   (expectF9 "RS-9 F9a networks on a node" "F9a:" [ "'sini.cortex'" ] (
@@ -285,6 +329,17 @@ map (self: {
         grants = lan.grants // {
           "sini.cortex" = builtins.removeAttrs lan.grants."sini.cortex" [ c ];
         };
+      }
+    )
+  )
+  (expectF9 "RS-9 F9c an acceptRelayed hub that is not a node" "F9c:" [ "'sini.blade'" "not a node" ]
+    (
+      with' lan {
+        nodes."xmsg-gateway.leaves".addresses.lan = "10.0.0.50:7788";
+        nodes."sini.blade".acceptRelayed = [
+          "xmsg-gateway.leaves"
+          "sini.cortex"
+        ];
       }
     )
   )
@@ -344,6 +399,10 @@ map (self: {
   (expectF9 "RS-9 F9d relayed node with a collector from" "F9d:" [ "'${c}'" "'sini.blade'" ] (
     with' lan { nodes.${c}.from = [ "10.0.0.0/8" ]; }
   ))
+  (expectF9 "RS-9 F9d relayed leaf with a collector from" "F9d:" [
+    "'${c}'"
+    "'xmsg-gateway.leaves'"
+  ] (with' lan { nodes.${c}.from = [ "10.0.0.0/8" ]; }))
 
   # F9e
   (expectF9 "RS-9 F9e observeHub on a leaf" "F9e:" [ "'xmsg-gateway.leaves'" ] (

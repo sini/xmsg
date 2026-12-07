@@ -108,7 +108,8 @@ The route renders in three places from one plan: the collector's `relay` source,
 triple. A node is never rendered both direct and relayed, and its peer entry keeps `leaf: false`.
 
 `networks = null` (the default) is the rollout switch: every non-leaf source stays direct, nothing new is rendered,
-and no node's `addresses` is read. Moving the collector is one change to its `networks`; hubs and nodes re-render
+and routing reads no node's `addresses` (a viewer that sets `network` still reads `addresses.<network>`, as before).
+Moving the collector is one change to its `networks`; hubs and nodes re-render
 with no node edit, and each affected host still needs a deploy. Set `networks` only after the hubs and nodes run a
 binary with the relay push route (<Status id="fleet-observer.relay-push" />); until then a relayed non-leaf read is
 refused at the hub.
