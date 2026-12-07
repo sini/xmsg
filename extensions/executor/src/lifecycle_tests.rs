@@ -2756,17 +2756,40 @@ fn crash_after_nth_frame_keeps_charge() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // The child prepares its journal before connecting, including on congested builders.
+    let deadline = Instant::now() + Duration::from_secs(30);
     let stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
             Err(err)
-                if err.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
-            {
-                assert!(child.0.try_wait().unwrap().is_none());
-                std::thread::sleep(Duration::from_millis(5));
-            }
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) => {}
             Err(err) => panic!("fake sink accept: {err}"),
+        }
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "fake sink child exited before connecting"
+        );
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "fake sink child did not connect before deadline"
+        );
+        let mut ready = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout_ms = remaining.as_millis().clamp(1, 100) as i32;
+        if unsafe { libc::poll(&mut ready, 1, timeout_ms) } < 0 {
+            let err = std::io::Error::last_os_error();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::Interrupted,
+                "fake sink poll: {err}"
+            );
         }
     };
     stream.set_nonblocking(false).unwrap();
