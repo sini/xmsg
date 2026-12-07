@@ -10,7 +10,6 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::RwLock;
-use tokio::sync::Semaphore;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -109,6 +108,16 @@ pub(super) fn validate(config: &Config) -> Result<(), Error> {
     let owner: Vec<&str> = std::iter::once(config.issuer.as_str())
         .chain(config.accepted_iss.iter().map(String::as_str))
         .collect();
+    if config.community.enable
+        && !config.community_providers.is_empty()
+        && config.pending_handshakes_global < 4
+    {
+        return Err(Error::Configuration(
+            "mission_control.pending_handshakes_global: community sign-in needs at least 4, \
+             a quarter of which go to community handshakes"
+                .into(),
+        ));
+    }
     let mut ids = HashSet::new();
     let mut issuers = HashSet::new();
     let mut redirects = HashSet::new();
@@ -226,21 +235,55 @@ pub(super) fn validate(config: &Config) -> Result<(), Error> {
     Ok(())
 }
 
-/// A validated entry, its configuration digest, and its own verifier.
+/// A validated entry, its configuration digest, and its own verifier once discovered.
 pub(crate) struct Entry {
     config: ProviderConfig,
     digest: String,
-    provider: Provider,
+    public_origin: String,
+    clock_skew_secs: u64,
+    jwks_refresh_secs: u64,
+    http: Option<reqwest::Client>,
+    provider: RwLock<Option<Arc<Provider>>>,
+    discovering: tokio::sync::Mutex<()>,
 }
 
 impl Entry {
-    /// Discovers the entry's issuer and builds its verifier: the full owner verifier with the
-    /// entry's callback path and scopes, and no email-or-groups requirement.
+    /// Builds the entry and tries to discover its issuer. A failed discovery leaves the entry
+    /// disabled, never the collector: a later login retries it.
     pub(super) async fn discover(
         config: &Config,
         entry: &ProviderConfig,
         http: Option<reqwest::Client>,
     ) -> Result<Self, Error> {
+        let this = Self {
+            digest: entry.digest(),
+            config: entry.clone(),
+            public_origin: config.public_origin.clone(),
+            clock_skew_secs: config.clock_skew_secs,
+            jwks_refresh_secs: config.jwks_refresh_secs,
+            http,
+            provider: RwLock::new(None),
+            discovering: tokio::sync::Mutex::new(()),
+        };
+        this.provider().await;
+        Ok(this)
+    }
+
+    fn current(&self) -> Option<Arc<Provider>> {
+        self.provider.read().ok()?.clone()
+    }
+
+    /// The entry's verifier: the full owner verifier with the entry's callback path and scopes,
+    /// and no email-or-groups requirement. Discovered on first need, one attempt at a time.
+    async fn provider(&self) -> Option<Arc<Provider>> {
+        if let Some(provider) = self.current() {
+            return Some(provider);
+        }
+        let _single = self.discovering.lock().await;
+        if let Some(provider) = self.current() {
+            return Some(provider);
+        }
+        let entry = &self.config;
         let oidc = web::Config {
             issuer: entry.issuer.clone().unwrap_or_default(),
             accepted_iss: entry.accepted_iss.clone(),
@@ -250,29 +293,34 @@ impl Entry {
             redirect_uri: entry.redirect_uri.clone(),
             request_offline_access: false,
             provider_auth_params: BTreeMap::new(),
-            clock_skew_secs: config.clock_skew_secs,
-            jwks_refresh_secs: config.jwks_refresh_secs,
+            clock_skew_secs: self.clock_skew_secs,
+            jwks_refresh_secs: self.jwks_refresh_secs,
             community: Some(web::Community {
                 callback_path: format!("/community/{}/callback", entry.id),
                 scopes: entry.scopes(),
             }),
         };
-        let provider = match http {
+        let discovered = match &self.http {
             Some(http) => {
-                Provider::discover_with_client(oidc, &config.public_origin, false, http).await
+                Provider::discover_with_client(oidc, &self.public_origin, false, http.clone()).await
             }
-            None => Provider::discover(oidc, &config.public_origin, false).await,
+            None => Provider::discover(oidc, &self.public_origin, false).await,
+        };
+        match discovered {
+            Ok(provider) => {
+                let provider = Arc::new(provider);
+                *self.provider.write().ok()? = Some(Arc::clone(&provider));
+                Some(provider)
+            }
+            Err(error) => {
+                tracing::warn!(provider = %entry.id, ?error, "community provider discovery failed");
+                None
+            }
         }
-        .map_err(|error| refuse(&entry.id, &format!("OIDC discovery failed: {error:?}")))?;
-        Ok(Self {
-            digest: entry.digest(),
-            config: entry.clone(),
-            provider,
-        })
     }
 }
 
-/// Discovers every entry; nothing is contacted while community sign-in is off.
+/// Builds every entry; nothing is contacted while community sign-in is off.
 pub(super) async fn discover(config: &Config) -> Result<Vec<Entry>, Error> {
     if !config.community.enable {
         return Ok(Vec::new());
@@ -286,6 +334,7 @@ pub(super) async fn discover(config: &Config) -> Result<Vec<Entry>, Error> {
 
 struct Flow {
     entry: Arc<Entry>,
+    provider: Arc<Provider>,
     expires: i64,
     cookie_hash: [u8; 32],
     pending: web::Pending,
@@ -300,15 +349,11 @@ pub(super) struct Community {
 }
 
 impl Community {
-    pub(super) fn new(config: &Config, entries: Vec<Entry>, handshakes: Arc<Semaphore>) -> Self {
+    pub(super) fn new(config: &Config, entries: Vec<Entry>) -> Self {
         Self {
             entries: RwLock::new(entries.into_iter().map(Arc::new).collect()),
             flows: Mutex::new(HashMap::new()),
-            budget: LoginBudget::new(
-                config.community.clone(),
-                handshakes,
-                config.pending_handshakes_global,
-            ),
+            budget: LoginBudget::new(config.community.clone(), config.pending_handshakes_global),
         }
     }
 
@@ -348,12 +393,20 @@ fn admitted(admit: &Admit, claims: &VerifiedClaims) -> bool {
 impl Issuer {
     /// Binds every community provider's current digest into the authority: a record minted
     /// under a digest no longer current, or under a removed entry, ends with 4403.
+    /// Entries whose issuer could not be discovered are audited here and stay disabled.
     pub(crate) fn apply_community_providers(&self) -> Result<(), Error> {
-        let digests = self
+        let entries = self
             .community
             .entries
             .read()
             .map_err(|_| Error::Unavailable)?
+            .clone();
+        for entry in entries.iter().filter(|entry| entry.current().is_none()) {
+            self.authority
+                .community_provider_unavailable(&entry.config.id)
+                .map_err(|_| Error::Unavailable)?;
+        }
+        let digests = entries
             .iter()
             .map(|entry| (entry.config.id.clone(), entry.digest.clone()))
             .collect();
@@ -419,7 +472,7 @@ impl Issuer {
                 .extensions()
                 .get::<SocketAddr>()
                 .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), SocketAddr::ip);
-            return self.community_login(id, peer, request.headers());
+            return self.community_login(id, peer, request.headers()).await;
         }
         let Ok(handshake) = self.community.budget.handshake() else {
             return unavailable();
@@ -432,10 +485,19 @@ impl Issuer {
         response
     }
 
-    fn community_login(&self, id: &str, peer: IpAddr, headers: &header::HeaderMap) -> WebResponse {
+    async fn community_login(
+        &self,
+        id: &str,
+        peer: IpAddr,
+        headers: &header::HeaderMap,
+    ) -> WebResponse {
         let community = &self.community;
         let (Some(entry), Ok(_handshake)) = (community.entry(id), community.budget.handshake())
         else {
+            return unavailable();
+        };
+        let Some(provider) = entry.provider().await else {
+            let _ = self.authority.community_provider_unavailable(id);
             return unavailable();
         };
         let now = now_epoch_secs();
@@ -453,7 +515,7 @@ impl Issuer {
             .claim
             .as_ref()
             .map(|claim| claim.name.clone());
-        let (Ok(pending), Ok(token)) = (entry.provider.begin(claim), opaque()) else {
+        let (Ok(pending), Ok(token)) = (provider.begin(claim), opaque()) else {
             return unavailable();
         };
         let state = digest(pending.state());
@@ -465,6 +527,7 @@ impl Issuer {
             state,
             Flow {
                 entry,
+                provider,
                 expires: now.saturating_add(self.config.login_flow_ttl_secs as i64),
                 cookie_hash: digest(&token),
                 pending,
@@ -534,7 +597,6 @@ impl Issuer {
         };
         // The code goes only to the flow's own provider.
         let Ok(login) = flow
-            .entry
             .provider
             .exchange(flow.pending, code, state, now_epoch_secs())
             .await
@@ -558,21 +620,6 @@ impl Issuer {
         ) else {
             return denied();
         };
-        let mut response = response(
-            StatusCode::OK,
-            "text/html; charset=utf-8",
-            web_shell::callback_bridge(),
-        );
-        set_cookie(
-            &mut response,
-            SESSION_COOKIE,
-            &issued.handle,
-            "Strict",
-            issued
-                .record
-                .absolute_expires_at
-                .saturating_sub(issued.record.created_at) as u64,
-        );
-        response
+        handoff(&issued.handle)
     }
 }

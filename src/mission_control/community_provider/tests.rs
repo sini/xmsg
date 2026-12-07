@@ -131,7 +131,7 @@ pub(crate) async fn begin(issuer: &Arc<Issuer>, id: &str, headers: Vec<(&str, &s
     }
 }
 
-/// The callback's status, session handle (if minted) and body.
+/// The callback's status, the minted session handle (from the handoff cookie) and body.
 pub(crate) async fn callback(
     issuer: &Arc<Issuer>,
     id: &str,
@@ -152,7 +152,8 @@ pub(crate) async fn callback(
         b"",
     )
     .await;
-    (status, cookie_value(&headers, SESSION_COOKIE), body)
+    // The handoff carries the session handle until `/login/finish` (see the P4 cell).
+    (status, cookie_value(&headers, HANDOFF_COOKIE), body)
 }
 
 /// A full sign-in at `id`, with `claims` overriding the mock ID token's.
@@ -1143,4 +1144,260 @@ async fn login_page_has_one_button_per_provider_only_while_enabled() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// O-4 reverse arm: B's code and state on A's callback consume B's flow; nothing reaches either
+/// token endpoint, and B's own callback afterwards is refused.
+#[tokio::test]
+async fn o4_reverse_mix_up_consumes_the_flow() {
+    let harness = harness(|_| {}).await;
+    let issuer = &harness.issuer;
+    let a = begin(issuer, "a", Vec::new()).await;
+    let b = begin(issuer, "b", Vec::new()).await;
+    let (code, state) = harness.b.authorize(&b.location);
+    let query = format!("code={code}&state={state}");
+    let (s1, h1, _) = callback(issuer, "a", &query, Some(&a.cookie)).await;
+    let (s2, h2, _) = callback(issuer, "a", &query, Some(&b.cookie)).await;
+    let (s3, h3, _) = callback(issuer, "b", &query, Some(&b.cookie)).await;
+    assert!(h1.is_none() && h2.is_none() && h3.is_none());
+    assert_eq!(
+        (s1, s2, s3),
+        (
+            StatusCode::UNAUTHORIZED,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::UNAUTHORIZED
+        ),
+        "o4-reverse: a flow tried on another entry's callback must be consumed"
+    );
+    assert_eq!(harness.a.token_forms().len(), 0, "o4-reverse: no exchange");
+    assert_eq!(harness.b.token_forms().len(), 0, "o4-reverse: no exchange");
+}
+
+/// P2: a community handshake holds one pool permit, the request's own; at a pool of 8 the
+/// community holds 2 and the owner keeps 6.
+#[tokio::test]
+async fn p2_a_community_handshake_holds_one_pool_permit() {
+    let harness = harness(|settings| settings.pending_handshakes_global = 8).await;
+    let pool = harness.issuer.request_slots();
+    let mut held = Vec::new();
+    loop {
+        // Each community request already holds its connection's lease from the same pool.
+        let lease = Arc::clone(&pool).try_acquire_owned().unwrap();
+        match harness.issuer.community.budget.handshake() {
+            Ok(permit) => held.push((lease, permit)),
+            Err(_) => break,
+        }
+    }
+    assert_eq!(held.len(), 2, "a quarter of the pool");
+    assert_eq!(
+        pool.available_permits(),
+        6,
+        "p2-one-permit: the owner keeps three quarters"
+    );
+}
+
+/// P3: community sign-in on a pool below four (a zero community share) is refused at startup.
+#[test]
+fn p3_a_pool_below_four_refuses_startup() {
+    let mut settings = settings(
+        "https://kanidm.example",
+        vec![entry_json("a", "https://community-a.example")],
+    );
+    settings.pending_handshakes_global = 4;
+    settings.validate().expect("a pool of four is the control");
+    settings.pending_handshakes_global = 3;
+    let error = match settings.validate() {
+        Ok(()) => panic!("p3-small-pool: startup accepted a zero community share"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("pending_handshakes_global"),
+        "p3-small-pool: {error}"
+    );
+    settings.community.enable = false;
+    settings
+        .validate()
+        .expect("no community share is needed while off");
+}
+
+/// P4: the community callback hands off like the owner's: a Lax handoff cookie, then
+/// `/login/finish` sets the Strict session cookie on a same-site request.
+#[tokio::test]
+async fn p4_community_sign_in_hands_off_through_login_finish() {
+    let harness = harness(|_| {}).await;
+    let issuer = &harness.issuer;
+    let begun = begin(issuer, "a", Vec::new()).await;
+    let (code, state) = harness.a.authorize(&begun.location);
+    let cookie = format!("{COMMUNITY_FLOW_COOKIE}={}", begun.cookie);
+    let (status, headers, _) = send_to_issuer(
+        issuer,
+        None,
+        Method::GET,
+        &format!("/community/a/callback?code={code}&state={state}"),
+        vec![("cookie", &cookie)],
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        cookie_value(&headers, SESSION_COOKIE).is_none(),
+        "p4-handoff: no Strict cookie on the cross-site callback"
+    );
+    let handoff =
+        cookie_value(&headers, HANDOFF_COOKIE).expect("p4-handoff: the callback sets the handoff");
+    let cookie = format!("{HANDOFF_COOKIE}={handoff}");
+    let (status, headers, _) = send_to_issuer(
+        issuer,
+        None,
+        Method::GET,
+        "/login/finish",
+        vec![("cookie", &cookie)],
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let line = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find(|line| line.starts_with(&format!("{SESSION_COOKIE}={handoff};")))
+        .expect("p4-handoff: /login/finish sets the session");
+    assert!(line.contains("SameSite=Strict"), "{line}");
+    let record = admitted_record(issuer, &handoff).unwrap();
+    assert_eq!(record.class, Class::Community);
+}
+
+/// P6: a community issuer that cannot be discovered at start disables only its entry: the
+/// owner signs in, the failure is audited, and a later login retries discovery.
+#[tokio::test]
+async fn p6_a_failed_community_discovery_leaves_the_owner_and_retries() {
+    let now = now_epoch_secs();
+    let (owner, a) = (Oidc::new_at(now).await, Oidc::new_at(now).await);
+    let settings = settings(
+        &owner.issuer(),
+        vec![
+            entry_json("a", &a.issuer()),
+            entry_json("dead", "https://127.0.0.1:9"),
+        ],
+    );
+    settings.validate().unwrap();
+    // `a` answers discovery with the wrong issuer at first, as an outage would.
+    a.set_discovery_claim("issuer", json!("https://wrong.example"));
+    let entries = vec![
+        Entry::discover(
+            &settings,
+            &settings.community_providers[0],
+            Some(a.http_client()),
+        )
+        .await
+        .expect("p6-start: a failed discovery must not stop startup"),
+        Entry::discover(
+            &settings,
+            &settings.community_providers[1],
+            Some(a.http_client()),
+        )
+        .await
+        .expect("p6-start: a dead issuer must not stop startup"),
+    ];
+    let directory = tempfile::tempdir().unwrap();
+    let issuer = issuer_with_config(&owner, &directory, false, settings).await;
+    issuer.replace_community_providers(entries).unwrap();
+    assert!(
+        audits(&issuer, "community_provider_unavailable") >= 2,
+        "p6-audit: each failed discovery is audited"
+    );
+    let owner_login = owner_login(&issuer, &owner).await;
+    assert_eq!(owner_login.status(), StatusCode::OK, "p6-owner");
+    for id in ["a", "dead"] {
+        let (status, _, _) = send_to_issuer(
+            &issuer,
+            None,
+            Method::GET,
+            &format!("/community/{id}/login"),
+            Vec::new(),
+            b"",
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{id} is unavailable"
+        );
+    }
+    a.set_discovery_claim("issuer", json!(a.issuer()));
+    let begun = begin(&issuer, "a", Vec::new()).await;
+    let (code, state) = a.authorize(&begun.location);
+    let (status, handle, _) = callback(
+        &issuer,
+        "a",
+        &format!("code={code}&state={state}"),
+        Some(&begun.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "p6-retry: a later login rediscovers"
+    );
+    assert!(admitted_record(&issuer, &handle.unwrap()).is_some());
+}
+
+/// P1: the routes take the sign-in budget's handshake and exchange permits.
+#[tokio::test]
+async fn p1_routes_take_the_handshake_and_exchange_permits() {
+    let harness = harness(|settings| settings.pending_handshakes_global = 8).await;
+    let issuer = &harness.issuer;
+    let budget = &issuer.community.budget;
+    let held: Vec<_> = std::iter::from_fn(|| budget.handshake().ok()).collect();
+    assert_eq!(held.len(), 2);
+    let login = |issuer: Arc<Issuer>| async move {
+        send_to_issuer(
+            &issuer,
+            None,
+            Method::GET,
+            "/community/a/login",
+            Vec::new(),
+            b"",
+        )
+        .await
+        .0
+    };
+    assert_eq!(
+        login(issuer.clone()).await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "p1-login-handshake: login must take a handshake permit"
+    );
+    let begun = begin_after(issuer, held).await;
+    let (code, state) = harness.a.authorize(&begun.location);
+    let query = format!("code={code}&state={state}");
+    let one = budget.handshake().unwrap();
+    let other = budget.handshake().unwrap();
+    assert_eq!(
+        callback(issuer, "a", &query, Some(&begun.cookie)).await.0,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "p1-callback-handshake: the callback must take a handshake permit"
+    );
+    drop((one, other));
+    let begun = begin(issuer, "a", Vec::new()).await;
+    let (code, state) = harness.a.authorize(&begun.location);
+    let exchanges: Vec<_> = std::iter::from_fn(|| budget.exchange().ok()).collect();
+    assert_eq!(
+        callback(
+            issuer,
+            "a",
+            &format!("code={code}&state={state}"),
+            Some(&begun.cookie)
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "p1-exchange: the callback must take an exchange permit"
+    );
+    assert_eq!(harness.a.token_forms().len(), 0, "p1-exchange: no exchange");
+    drop(exchanges);
+}
+
+async fn begin_after<T>(issuer: &Arc<Issuer>, held: Vec<T>) -> Begun {
+    drop(held);
+    begin(issuer, "a", Vec::new()).await
 }

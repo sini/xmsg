@@ -27,6 +27,9 @@ G1 = T + "g1_flows_are_single_use_and_bound_to_the_browser"
 G2 = T + "g2_every_flow_uses_its_own_s256_verifier"
 G5 = T + "g5_provider_tokens_are_never_persisted_or_logged"
 G6 = T + "g6_a_full_community_flow_map_leaves_the_owner_sign_in"
+O4R = T + "o4_reverse_mix_up_consumes_the_flow"
+P1 = T + "p1_routes_take_the_handshake_and_exchange_permits"
+P3 = T + "p3_a_pool_below_four_refuses_startup"
 
 
 def drop(filename, text):
@@ -181,9 +184,24 @@ CASES = {
     "g5-log-token-response": (G5, "g5-token", ((WEB,
         "        let token = response.id_token.as_deref().ok_or(Error::Token)?;\n",
         "        let token = response.id_token.as_deref().ok_or(Error::Token)?;\n        tracing::info!(id_token = %token, \"token response\");\n"),)),
+    "o4-id-mismatch-keeps-flow": (O4R, "o4-reverse", ((PROVIDER,
+        "            .and_then(|mut flows| flows.remove(&digest(state)))\n",
+        "            .and_then(|mut flows| { let key = digest(state); if flows.get(&key).is_some_and(|f| f.entry.config.id == id) { flows.remove(&key) } else { None } })\n"),)),
+    "p1-login-skips-handshake": (P1, "p1-login-handshake", ((PROVIDER,
+        "let (Some(entry), Ok(_handshake)) = (community.entry(id), community.budget.handshake())",
+        "let (Some(entry), Ok(_handshake)) = (community.entry(id), Ok::<(), ()>(()))"),)),
+    "p1-callback-skips-handshake": (P1, "p1-callback-handshake", ((PROVIDER,
+        "        let Ok(handshake) = self.community.budget.handshake() else {",
+        "        let Ok(handshake) = Ok::<(), ()>(()) else {"),)),
+    "p1-callback-skips-exchange": (P1, "p1-exchange", ((PROVIDER,
+        "        let Ok(_exchange) = community.budget.exchange() else {",
+        "        let Ok(_exchange) = Ok::<(), ()>(()) else {"),)),
+    "p3-drop-small-pool": (P3, "p3-small-pool", ((PROVIDER,
+        "        && config.pending_handshakes_global < 4\n",
+        "        && config.pending_handshakes_global < 4\n        && false\n"),)),
     "g6-community-takes-owner-slots": (G6, "g6-owner", ((PROVIDER,
         "        let mut response = redirect(&pending.authorization_url);\n        flows.insert(",
-        """        if let (Ok(mut owner), Ok(extra)) = (self.flows.lock(), entry.provider.begin(None)) {
+        """        if let (Ok(mut owner), Ok(extra)) = (self.flows.lock(), provider.begin(None)) {
             owner.insert(digest(extra.state()), super::Flow { expires: now + 600, cookie_hash: digest(&token), pending: extra });
         }
         let mut response = redirect(&pending.authorization_url);
