@@ -202,6 +202,11 @@ async fn session(
         return;
     }
     let viewer = record.grants.is_coarse_projection(record.class);
+    let community = record.class == super::authority::Class::Community;
+    let public_roster = issuer
+        .authority
+        .community_capabilities(&record)
+        .contains(&super::authority::CommunityCapability::PublicRoster);
     let commands = issuer.commands.advertises_to(&record);
     let observe_executor = !viewer
         && (issuer
@@ -234,6 +239,7 @@ async fn session(
             .has_permission(super::authority::Permission::Transcript);
     let pane_config = super::pane_view::configured(&issuer, &record);
     let capabilities: Vec<_> = [
+        "public_roster",
         "observe",
         "activity",
         "executor",
@@ -245,6 +251,13 @@ async fn session(
         "message_body",
     ]
     .into_iter()
+    .filter(|name| {
+        if community {
+            *name == "public_roster" && public_roster
+        } else {
+            *name != "public_roster"
+        }
+    })
     .filter(|name| *name != "executor" || observe_executor)
     .filter(|name| *name != "commands" || commands)
     .filter(|name| *name != "live_view" || live_view.is_some() || remote_live)
@@ -318,6 +331,9 @@ async fn session(
     let ping_period = Duration::from_millis(limits.ping_interval_ms);
     let mut ping = tokio::time::interval_at(client_at + ping_period, ping_period);
     let mut pong_deadline = None;
+    let public_roster = capabilities.contains(&"public_roster");
+    let mut public_changes = hub.public_poll.subscribe();
+    let mut public = BTreeMap::<String, super::public_projection::Roster>::new();
     let mut subscriptions = BTreeMap::<String, Subscription>::new();
     let mut live = BTreeMap::<String, LiveSubscription>::new();
     let live_period = Duration::from_millis(live_view.as_ref().map_or(1000, |l| l.poll_ms));
@@ -379,7 +395,7 @@ async fn session(
                             "v": 1, "type": "harness_transcript", "re": id,
                             "node": node, "session": session, "page": capture.page,
                         }).to_string();
-                        match send_audited_frame(&mut socket, &writer, &node, payload, |state, bytes| {
+                        match send_audited_frame(&mut socket, &writer, &[&node], payload, None, |state, bytes| {
                             capture.complete(&hub, state, &record, bytes)
                         }).await {
                             Ok(()) => continue,
@@ -409,7 +425,7 @@ async fn session(
                         }
                         refused = 0;
                         client_tokens -= 1.0;
-                        match request::decode_for_role(text.as_bytes(),limits.max_json_depth,limits.max_string_bytes,viewer) {
+                        match request::decode_for_role(text.as_bytes(),limits.max_json_depth,limits.max_string_bytes,viewer || community) {
                             Ok(ClientMessage::Hello { id, .. }) => {
                                 let _ = send_error(&mut socket,Some(id),Code::BadMessage,true).await;
                                 let _ = close(&mut socket,4400,"bad_message").await;
@@ -417,6 +433,7 @@ async fn session(
                             }
                             Ok(ClientMessage::Unsubscribe { id, sub, .. }) => {
                                 subscriptions.remove(&sub);
+                                public.remove(&sub);
                                 live.remove(&sub);
                                 if send_value(&mut socket,&writer,json!({"v":1,"type":"unsubscribed","re":id,"sub":sub})).await.is_err() { break; }
                             }
@@ -609,13 +626,28 @@ async fn session(
                                 }
                             }
                             Ok(ClientMessage::Subscribe { id, sub, scope, cursor, .. }) => {
-                                let code = if subscriptions.contains_key(&sub) || live.contains_key(&sub) {
+                                let code = if subscriptions.contains_key(&sub) || live.contains_key(&sub) || public.contains_key(&sub) {
                                     Some(Code::DuplicateSub)
-                                } else if subscriptions.len() + live.len() >= limits.subscriptions_per_connection {
+                                } else if subscriptions.len() + live.len() + public.len() >= limits.subscriptions_per_connection {
                                     Some(Code::TooManySubscriptions)
                                 } else { None };
                                 if let Some(code) = code {
                                     if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }
+                                    continue;
+                                }
+                                if community {
+                                    if !public_roster || scope != Scope::Fleet || cursor.is_some() {
+                                        if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() { break; }
+                                        continue;
+                                    }
+                                    match send_public_roster(&mut socket, &writer, &issuer, &hub, &sub, Some(id), None).await {
+                                        Ok(Some(roster)) => { public.insert(sub, roster); }
+                                        Ok(None) => {}
+                                        Err(WriteFailure::ScopeBeforeHandoff) => {
+                                            if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() { break; }
+                                        }
+                                        Err(WriteFailure::Ended) => break,
+                                    }
                                     continue;
                                 }
                                 if let Scope::LiveView { node, session_id, generation } = scope {
@@ -682,7 +714,12 @@ async fn session(
                                 }
                             }
                             Err(error) => {
-                                if send_error(&mut socket,error.reply,error.code,false).await.is_err() { break; }
+                                let code = if community && error.code == Code::Forbidden {
+                                    Code::NotFoundOrDenied
+                                } else {
+                                    error.code
+                                };
+                                if send_error(&mut socket,error.reply,code,false).await.is_err() { break; }
                             }
                         }
                     }
@@ -690,6 +727,11 @@ async fn session(
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(other) => { refuse_frame(&mut socket,other).await; break; }
+                }
+            }
+            _ = public_changes.changed(), if !public.is_empty() => {
+                if !update_public_rosters(&mut socket, &writer, &issuer, &hub, &mut public).await {
+                    break;
                 }
             }
             _ = changes.changed(), if !subscriptions.is_empty() => {
@@ -738,7 +780,7 @@ async fn session(
                 }
                 for sub in ended { live.remove(&sub); }
             }
-            _ = tokio::time::sleep_until(client_at + Duration::from_millis(limits.idle_close_ms)), if subscriptions.is_empty() && live.is_empty() => {
+            _ = tokio::time::sleep_until(client_at + Duration::from_millis(limits.idle_close_ms)), if subscriptions.is_empty() && live.is_empty() && public.is_empty() => {
                 let _ = close(&mut socket, 1000, "idle").await;
                 break;
             }
@@ -754,6 +796,9 @@ async fn session(
                 break;
             }
             _ = tick.tick() => {
+                if !public.is_empty() && !update_public_rosters(&mut socket, &writer, &issuer, &hub, &mut public).await {
+                    break;
+                }
                 if send_value(&mut socket,&writer,json!({"v":1,"type":"tick","server_at":stamp()})).await.is_err() { break; }
             }
         }
@@ -1070,7 +1115,7 @@ async fn send_pane(
     if payload.len() > super::pane_view::MAX_FRAME {
         return Err(WriteFailure::ScopeBeforeHandoff);
     }
-    send_audited_frame(socket, writer, node, payload, |state, _| {
+    send_audited_frame(socket, writer, &[node], payload, None, |state, _| {
         super::pane_view::complete(issuer, state, record, target, bytes)
     })
     .await
@@ -1079,8 +1124,9 @@ async fn send_pane(
 async fn send_audited_frame(
     socket: &mut Socket,
     writer: &SessionWriter,
-    node: &str,
+    nodes: &[&str],
     payload: String,
+    public_poll: Option<(&ReadHub, &Arc<super::public_projection::Poll>)>,
     complete: impl FnOnce(&super::authority::State, usize) -> bool,
 ) -> Result<(), WriteFailure> {
     let bytes = payload.len();
@@ -1095,7 +1141,9 @@ async fn send_audited_frame(
         Duration::from_millis(writer.limits.slow_consumer_close_ms),
         async {
             poll_fn(|cx| {
-                match writer.handoff([node], None, || Pin::new(&mut *socket).poll_ready(cx)) {
+                match writer.handoff(nodes.iter().copied(), None, || {
+                    Pin::new(&mut *socket).poll_ready(cx)
+                }) {
                     Ok(poll) => poll.map_err(|_| WriteFailure::Ended),
                     Err(_) => Poll::Ready(Err(WriteFailure::ScopeBeforeHandoff)),
                 }
@@ -1105,14 +1153,25 @@ async fn send_audited_frame(
             writer
                 .live
                 .authorize_payload_by_state(
-                    [node],
+                    nodes.iter().copied(),
                     |state| complete(state, bytes),
-                    || Pin::new(&mut *socket).start_send(Message::Frame(frame)),
+                    || {
+                        let current = public_poll.map(|(hub, _)| hub.public_poll.borrow());
+                        if let Some((current, (_, expected))) = current.as_ref().zip(public_poll) {
+                            if !Arc::ptr_eq(current, expected) {
+                                return Err(WriteFailure::ScopeBeforeHandoff);
+                            }
+                        }
+                        Pin::new(&mut *socket)
+                            .start_send(Message::Frame(frame))
+                            .map_err(|_| WriteFailure::Ended)
+                    },
                 )
-                .map_err(|_| WriteFailure::ScopeBeforeHandoff)?
-                .map_err(|_| WriteFailure::Ended)?;
+                .map_err(|_| WriteFailure::ScopeBeforeHandoff)??;
             poll_fn(|cx| {
-                match writer.handoff([node], None, || Pin::new(&mut *socket).poll_flush(cx)) {
+                match writer.handoff(nodes.iter().copied(), None, || {
+                    Pin::new(&mut *socket).poll_flush(cx)
+                }) {
                     Ok(poll) => poll.map_err(|_| WriteFailure::Ended),
                     Err(_) => Poll::Ready(Err(WriteFailure::Ended)),
                 }
@@ -1122,6 +1181,60 @@ async fn send_audited_frame(
     )
     .await
     .map_err(|_| WriteFailure::Ended)?
+}
+
+async fn send_public_roster(
+    socket: &mut Socket,
+    writer: &SessionWriter,
+    issuer: &Issuer,
+    hub: &ReadHub,
+    sub: &str,
+    reply: Option<u32>,
+    previous: Option<&super::public_projection::Roster>,
+) -> Result<Option<super::public_projection::Roster>, WriteFailure> {
+    let poll = hub.public_poll.borrow().clone();
+    let masked = issuer
+        .authority
+        .masked_nodes()
+        .map_err(|_| WriteFailure::Ended)?;
+    let roster = poll.project(issuer.config.community.private_counterparty, &masked);
+    if previous == Some(&roster) {
+        return Ok(None);
+    }
+    let frame = if let Some(id) = reply {
+        json!({"v":1,"type":"public_roster","re":id,"sub":sub,"roster":roster})
+    } else {
+        let removed = previous.map_or_else(Vec::new, |old| roster.removed_since(old));
+        json!({"v":1,"type":"public_roster_changed","sub":sub,"removed":removed,"roster":roster})
+    };
+    let nodes: Vec<_> = roster.nodes().collect();
+    send_audited_frame(
+        socket,
+        writer,
+        &nodes,
+        frame.to_string(),
+        Some((hub, &poll)),
+        |_, _| true,
+    )
+    .await?;
+    Ok(Some(roster))
+}
+
+async fn update_public_rosters(
+    socket: &mut Socket,
+    writer: &SessionWriter,
+    issuer: &Issuer,
+    hub: &ReadHub,
+    subscriptions: &mut BTreeMap<String, super::public_projection::Roster>,
+) -> bool {
+    for (sub, previous) in subscriptions {
+        match send_public_roster(socket, writer, issuer, hub, sub, None, Some(previous)).await {
+            Ok(Some(current)) => *previous = current,
+            Ok(None) | Err(WriteFailure::ScopeBeforeHandoff) => {}
+            Err(WriteFailure::Ended) => return false,
+        }
+    }
+    true
 }
 
 async fn send_value(socket: &mut Socket, writer: &SessionWriter, value: Value) -> Result<(), ()> {

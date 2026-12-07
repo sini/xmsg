@@ -119,3 +119,129 @@ async fn o3_removing_a_provider_closes_its_sockets_with_4403() {
     assert!(quiet.is_err(), "the remaining provider's socket stays open");
     assert!(connect(&fixture, &a).await.is_ok());
 }
+
+#[tokio::test]
+async fn u3_community_negotiates_only_the_public_roster() {
+    use crate::mission_control::community_provider::tests as provider;
+    let harness = provider::harness(|_| {}).await;
+    let issuer = harness.issuer.clone();
+    let (_, member) = provider::sign_in(&issuer, "a", &harness.a, &[]).await;
+    let fixture = Fixture::command_fixture(issuer).await;
+    let mut socket = connect(&fixture, &format!("{SESSION_COOKIE}={}", member.unwrap()))
+        .await
+        .unwrap();
+    socket
+        .send(Message::Text(
+            json!({"v":1,"type":"hello","id":1,"protocol":1,
+                "capabilities":["public_roster","observe","commands","live_view"]})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let Message::Text(reply) = socket.next().await.unwrap().unwrap() else {
+        panic!("expected hello");
+    };
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["capabilities"], json!(["public_roster"]));
+}
+
+#[tokio::test]
+async fn u3_roster_evicts_a_withdrawn_generation_on_the_next_export_poll() {
+    use super::viewer_tests::{receive, send_json};
+    use crate::mission_control::community_provider::tests as provider;
+    use crate::mission_control::public_projection::{tests::source, Poll, PrivateCounterparty};
+    let harness = provider::harness(|settings| {
+        settings.community.private_counterparty = PrivateCounterparty::Masked;
+    })
+    .await;
+    let issuer = harness.issuer.clone();
+    let (_, member) = provider::sign_in(&issuer, "a", &harness.a, &[]).await;
+    let cookie = format!("{SESSION_COOKIE}={}", member.unwrap());
+    let fixture = Fixture::command_fixture(issuer.clone()).await;
+    let hub = fixture.command_read_hub();
+    let mut socket = connect(&fixture, &cookie).await.unwrap();
+    send_json(&mut socket, json!({"v":1,"type":"hello","id":1,"protocol":1,
+        "capabilities":["public_roster","history","harness_transcript","message_body","pane_view","live_view"]})).await;
+    assert_eq!(
+        receive(&mut socket).await["capabilities"],
+        json!(["public_roster"])
+    );
+    let request = json!({"v":1,"type":"subscribe","id":2,"sub":"public","scope":{"kind":"fleet"}});
+    send_json(&mut socket, request.clone()).await;
+    assert_eq!(
+        receive(&mut socket).await["roster"],
+        json!({"nodes":[],"events":[]})
+    );
+
+    hub.public_poll.send_replace(Arc::new(Poll {
+        nodes: vec![source("first.fixture"), source("second.fixture")],
+    }));
+    let initial = receive(&mut socket).await;
+    assert_eq!(initial["type"], "public_roster_changed");
+    assert_eq!(initial["roster"]["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(initial["roster"]["events"][0]["to"], "Private");
+    assert!(!initial.to_string().contains("worktree-canary"));
+
+    let mut withdrawn = source("first.fixture");
+    withdrawn.endpoints[0].verdict =
+        crate::public_selection::Verdict::Private(crate::public_selection::Why::ForcePrivate);
+    let mut private = source("private.fixture");
+    private.endpoints[0].verdict =
+        crate::public_selection::Verdict::Private(crate::public_selection::Why::NoRule);
+    hub.public_poll.send_replace(Arc::new(Poll {
+        nodes: vec![withdrawn, source("second.fixture"), private],
+    }));
+    let change = receive(&mut socket).await;
+    assert_eq!(change["type"], "public_roster_changed");
+    assert_eq!(
+        change["removed"],
+        json!([{"node":"first.fixture","name":"public-session"}])
+    );
+    assert_eq!(change["roster"]["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(change["roster"]["nodes"][0]["name"], "second.fixture");
+    assert_eq!(change["roster"]["events"].as_array().unwrap().len(), 1);
+
+    let mut reconnect = connect(&fixture, &cookie).await.unwrap();
+    send_json(
+        &mut reconnect,
+        json!({"v":1,"type":"hello","id":1,"protocol":1,
+        "capabilities":["public_roster"]}),
+    )
+    .await;
+    let _ = receive(&mut reconnect).await;
+    send_json(&mut reconnect, request).await;
+    assert!(!receive(&mut reconnect)
+        .await
+        .to_string()
+        .contains("first.fixture"));
+
+    let mut refusals = Vec::new();
+    for node in ["first.fixture", "never.fixture", "private.fixture"] {
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"transcript","id":3,
+            "node":node,"message_id":"synthetic-id"}),
+        )
+        .await;
+        let refusal = super::viewer_tests::receive_text(&mut socket).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&refusal).unwrap()["code"],
+            "not_found_or_denied"
+        );
+        refusals.push(refusal);
+    }
+    assert!(refusals.windows(2).all(|pair| pair[0] == pair[1]));
+    for request in [
+        json!({"v":1,"type":"history","id":3,"scope":{"kind":"fleet"}}),
+        json!({"v":1,"type":"message_body","id":3,"node":"second.fixture","message_id":"synthetic-id"}),
+        json!({"v":1,"type":"harness_transcript","id":3,"node":"second.fixture",
+            "session":"00000000-0000-0000-0000-000000000001"}),
+    ] {
+        send_json(&mut socket, request).await;
+        assert_eq!(
+            super::viewer_tests::receive_text(&mut socket).await,
+            refusals[0]
+        );
+    }
+}

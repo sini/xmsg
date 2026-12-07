@@ -901,6 +901,20 @@ message, 4 MiB snapshot, and a 15-second heartbeat. The initial upstream
 is polled and reports `delivery: delayed`. The shared conformance
 vectors are in `tests/vectors/mission-control/v1/` in the source tree.
 
+#### Planned community roster
+
+A Community client may negotiate `public_roster` and subscribe to a `fleet`
+scope without a cursor. The initial `public_roster` frame has the request's
+`re`, the subscription's `sub`, and a `roster` with `nodes` and `events`.
+A `public_roster_changed` frame identifies the subscription, lists removed
+public endpoints by their previous node and local name, and replaces the
+roster, including its events. A reconnect starts from a fresh snapshot.
+
+The community roster uses a closed projection. Private, missing and
+withdrawn selections use the same `not_found_or_denied` refusal. This
+protocol stage is exercised with synthetic source data. Public content
+fetches, historical replay and production source exports are deferred.
+
 ### Planned Mission Control command protocol
 
 <Status id="mission-control.executor-commands" />

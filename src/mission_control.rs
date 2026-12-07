@@ -48,6 +48,7 @@ mod pane_view;
     reason = "Mission Control read-only hub staged before transport integration"
 )]
 mod protocol;
+mod public_projection;
 #[allow(dead_code, reason = "Mission Control transport integration")]
 mod request;
 pub(crate) mod stream;

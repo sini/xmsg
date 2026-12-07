@@ -149,7 +149,7 @@ fn unsafe_text(value: &str) -> bool {
     })
 }
 
-fn repo_slug(value: &str) -> bool {
+pub(crate) fn repo_slug(value: &str) -> bool {
     let valid_component = |component: &str| {
         !matches!(component, "" | "." | "..")
             && component

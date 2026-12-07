@@ -26,6 +26,7 @@ pub(crate) struct CommunityConfig {
     pub enable: bool,
     /// The owner may remove any of the closed set; nothing can be added to it.
     pub capabilities: Vec<CommunityCapability>,
+    pub private_counterparty: super::super::public_projection::PrivateCounterparty,
     pub idle_purge_days: u64,
     pub records_per_principal: usize,
     pub pending_flows: usize,
@@ -45,6 +46,7 @@ impl Default for CommunityConfig {
                 CommunityCapability::PublicMessages,
                 CommunityCapability::PublicTranscripts,
             ],
+            private_counterparty: Default::default(),
             idle_purge_days: 30,
             records_per_principal: 4,
             pending_flows: 256,

@@ -413,6 +413,14 @@ names a header your proxy sets, a global sign-in rate, and a token-exchange
 limit. Setting `enable` back to `false` revokes every community session at the
 next start.
 
+The planned `public_roster` WebSocket capability shows selected generations and
+eligible event metadata. It removes a withdrawn generation and its events on the
+next source poll. Set `community.private_counterparty` to `"label"` (the default)
+to show a private party's label, with its canonical local name as a fallback,
+or `"masked"` to show `Private`. Worktree paths, attention details and private
+addresses are omitted. The roster currently has only a synthetic source for
+verification. Production public exports and content serving require later units.
+
 To ban one identity, revoke it by its exact key; its sessions end with close
 code 4403 and it cannot sign in again until restored:
 

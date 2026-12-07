@@ -21,7 +21,7 @@ mod community;
 mod general;
 mod grant_policy;
 mod viewer;
-pub(crate) use community::{valid_provider_id, CommunityConfig};
+pub(crate) use community::{valid_provider_id, CommunityCapability, CommunityConfig};
 pub(crate) use grant_policy::{GrantConfigEntry, GrantPolicy, GrantPreset, Permission};
 pub(crate) use viewer::{AllowlistEntry, GroupEntry, ViewerPolicy};
 

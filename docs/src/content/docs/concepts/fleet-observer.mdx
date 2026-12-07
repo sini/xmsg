@@ -257,6 +257,10 @@ Which sessions it may see is decided at the source node, not by the collector;
 that selection and the public projection are planned separately. See
 [community observers](/mission-control/#planned-community-observers).
 
+The planned public roster uses a field allowlist separate from the owner
+view. A node appears only while it has a visible public endpoint. A source
+withdrawal removes the endpoint and its event metadata on the next poll.
+
 ### Attention and delivery
 
 The initial read-only session uses the collector's polled upstream.

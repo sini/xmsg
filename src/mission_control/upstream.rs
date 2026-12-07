@@ -80,6 +80,8 @@ fn fetch_code(err: crate::observe_collector_net::Error) -> super::request::Code 
 pub(crate) struct ReadHub {
     state: Mutex<ReadState>,
     changed: tokio::sync::watch::Sender<u64>,
+    pub(super) public_poll:
+        tokio::sync::watch::Sender<std::sync::Arc<super::public_projection::Poll>>,
     pub(super) budgets: std::sync::Arc<super::budgets::Budgets>,
     history_store: Mutex<Option<std::sync::Arc<crate::observe_collector_store::Store>>>,
     transcript_fetcher: Mutex<Option<std::sync::Arc<dyn TranscriptFetcher>>>,
@@ -100,6 +102,7 @@ impl ReadHub {
     ) -> Result<Self, ring::error::Unspecified> {
         Ok(Self {
             changed: tokio::sync::watch::channel(0).0,
+            public_poll: tokio::sync::watch::channel(Default::default()).0,
             budgets: std::sync::Arc::default(),
             history_store: Mutex::new(None),
             transcript_fetcher: Mutex::new(None),
