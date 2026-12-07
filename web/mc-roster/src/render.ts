@@ -128,6 +128,7 @@ export interface RenderCallbacks {
   } | null;
   onTogglePane?: () => void;
   harness?: HarnessControls;
+  renderPublicOverride?: () => HTMLElement | undefined;
   onStopLive: () => void;
   onWatchLive: (nodeName: string, sessionId: string, generation: number) => void;
   onDecideExecutor?: (
@@ -1264,6 +1265,8 @@ export class RosterRenderer {
       }
       panel.appendChild(section);
     }
+    const publicOverride = cb.renderPublicOverride?.();
+    if (publicOverride) panel.appendChild(publicOverride);
     if (cb.harness) panel.appendChild(renderHarnessTranscript(cb.harness));
     const context = !this.viewer && descriptor?.context;
     if (context) {

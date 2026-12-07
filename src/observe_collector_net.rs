@@ -748,6 +748,30 @@ impl Client {
         .await
     }
 
+    pub(crate) async fn public_override_status(
+        &self,
+        node: &str,
+        body: serde_json::Value,
+    ) -> Result<crate::public_selection::OverrideStatus, Error> {
+        let index = self
+            .sources
+            .iter()
+            .position(|source| source.node == node && source.relay.is_none())
+            .ok_or(Error::Unsupported)?;
+        let bytes = serde_json::to_vec(&body).map_err(|_| Error::Configuration)?;
+        let response = self
+            .request_bounded(
+                index,
+                "/fed/v2/observe/public-override-status".into(),
+                false,
+                Some(bytes),
+                4096,
+                None,
+            )
+            .await?;
+        serde_json::from_slice(&response).map_err(|_| Error::Malformed)
+    }
+
     /// Sends one MC-source public selection override to a direct peer (`relay.is_none()`).
     /// Relayed leaves are refused locally; post-write transport errors map to `Ambiguous`.
     pub(crate) async fn public_override(

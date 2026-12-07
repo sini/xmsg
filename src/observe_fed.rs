@@ -144,6 +144,10 @@ pub fn router(fed: Arc<FedState>) -> Router {
         )
         .route("/fed/v2/executor/call", post(executor_call))
         .route("/fed/v2/observe/public-override", post(public_override))
+        .route(
+            "/fed/v2/observe/public-override-status",
+            post(public_override_status),
+        )
         .with_state(state)
 }
 
@@ -340,6 +344,100 @@ async fn public_override(State(state): State<Arc<ExportState>>, request: Request
             override_refused("unavailable")
         }
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicOverrideStatusRequest {
+    v: u8,
+    session_id: String,
+    principal: String,
+}
+
+async fn public_override_status(
+    State(state): State<Arc<ExportState>>,
+    request: Request,
+) -> Response {
+    match tokio::time::timeout(REQUEST_BUDGET, public_override_status_inner(state, request)).await {
+        Ok(Ok(status)) => Json(status).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => unavailable().into_response(),
+    }
+}
+
+async fn public_override_status_inner(
+    state: Arc<ExportState>,
+    request: Request,
+) -> Result<crate::public_selection::OverrideStatus, AppError> {
+    use crate::public_selection as ps;
+    let admission = admit(&state, &request)?;
+    if !admission.config.observe_public_overrides {
+        return Err(denied());
+    }
+    let requester = request
+        .extensions()
+        .get::<Arc<AuthenticatedPeer>>()
+        .cloned()
+        .ok_or_else(denied)?;
+    if request.uri().query().is_some() {
+        return Err(bad_query());
+    }
+    let body = axum::body::to_bytes(request.into_body(), 4096)
+        .await
+        .map_err(|_| bad_query())?;
+    let req: PublicOverrideStatusRequest =
+        serde_json::from_slice(&body).map_err(|_| bad_query())?;
+    if req.v != 1 || req.principal.trim().is_empty() {
+        return Err(bad_query());
+    }
+    let scope = Scope::new(
+        &state.fed.node_name,
+        &admission.peer,
+        admission.config.targets.as_deref(),
+        false,
+    )
+    .map_err(|_| unavailable())?;
+    if !scope.allows(&req.session_id) {
+        return Err(denied());
+    }
+    let slot = state
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AppError::RateLimited("observation export busy".into()))?;
+    let worker = state.clone();
+    let peer = admission.peer.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let observations = ps::observe(&worker.fed);
+        let mut matches = observations
+            .iter()
+            .filter(|entry| entry.key.session_id == req.session_id);
+        let observed = matches.next();
+        if matches.next().is_some() {
+            return Ok(None);
+        }
+        let db = worker.fed.db.lock().map_err(|_| unavailable())?;
+        let status = ps::override_status(&db, &req.session_id, observed.map(|entry| &entry.key))
+            .map_err(|_| unavailable())?;
+        if let Some(status) = &status {
+            let _ = ps::audit_override_status(&db, &peer, &req.principal, &status.key);
+        }
+        Ok::<_, AppError>(status)
+    })
+    .await
+    .map_err(|_| unavailable())??;
+    current(&state, &admission)?;
+    state
+        .fed
+        .authorize_peer_op(
+            &admission.peers,
+            &requester,
+            crate::pairing::auth::Operation::Observe,
+            &crate::pairing::auth::Resource::default(),
+        )
+        .map_err(|_| denied())?;
+    status.ok_or_else(|| AppError::NotFound("no recorded public generation".into()))
 }
 
 type Prepared = (

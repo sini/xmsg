@@ -1,3 +1,4 @@
+import { PublicOverridePanel } from "./public-override.ts";
 import { executorSelection, sessionPanel, type TreeSelection } from "./session-panel.ts";
 import { executorCommandEnabled, reviewMatches } from "./commands.ts";
 import type { CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
@@ -21,6 +22,7 @@ class MissionControlClient {
   private readonly store = new RosterStore();
   private readonly renderer: RosterRenderer;
   private readonly viewer: boolean;
+  private readonly publicOverride: PublicOverridePanel | null;
   private ws: WebSocket | null = null;
   private nextId = 1;
   private maxClientMessageBytes = 16_384;
@@ -78,6 +80,10 @@ class MissionControlClient {
   constructor(liveRoot: HTMLElement, ssrRoot: HTMLElement | null) {
     this.viewer = liveRoot.dataset.viewer === "true";
     this.renderer = new RosterRenderer(liveRoot, ssrRoot);
+    const csrf = document.querySelector<HTMLInputElement>('form[action="/logout"] input[name="csrf"]')?.value;
+    this.publicOverride = !this.viewer && liveRoot.dataset.publicOverrideOwner === "true" && csrf
+      ? new PublicOverridePanel(csrf, () => this.renderNow())
+      : null;
   }
 
   start(): void {
@@ -100,6 +106,18 @@ class MissionControlClient {
   }
 
   private renderNow(): void {
+    if (this.publicOverride) {
+      const node = this.store.selectedNode;
+      const selected = this.treeSelection;
+      const endpoint = node && selected && this.view === "roster" && !this.store.stoppedAuth &&
+        this.ws?.readyState === WebSocket.OPEN &&
+        sessionPanel(this.store, node, selected, false)?.endpoint?.descriptor;
+      const suffix = `@${node}`;
+      this.publicOverride.select(node && selected && endpoint && endpoint.kind === "instance" &&
+        endpoint.id.endsWith(suffix) ? {
+          node, session_id: endpoint.id.slice(0, -suffix.length), selection: selected.key,
+        } : null);
+    }
     const paneTarget = this.paneTarget();
     this.refreshPane(paneTarget);
     const target = this.harnessTarget();
@@ -163,6 +181,7 @@ class MissionControlClient {
         next: (cursor) => this.loadHarnessPage(cursor),
       } : undefined,
       pane: this.pane,
+      renderPublicOverride: () => this.publicOverride?.render(),
       onTogglePane: paneTarget ? () => {
         this.pane = this.pane ? null : { key: paneTarget.key, nextAt: 0 };
         this.renderNow();

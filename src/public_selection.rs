@@ -186,7 +186,8 @@ impl Harness {
 }
 
 /// A recorded generation's key: the session ID and the identity tuple's generation component.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Key {
     pub session_id: String,
     pub generation: String,
@@ -320,7 +321,7 @@ fn activation_str(a: Activation) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Why {
     ForcePrivate,
@@ -330,11 +331,28 @@ pub enum Why {
     NoRule,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "verdict", content = "detail")]
 pub enum Verdict {
     Public(Activation),
     Private(Why),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum VerdictSource {
+    Cli,
+    Mc,
+    Both,
+    NodePolicy,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OverrideStatus {
+    pub key: Key,
+    pub verdict: Verdict,
+    pub source: VerdictSource,
 }
 
 impl Verdict {
@@ -405,7 +423,7 @@ fn effective(
     config: &Config,
     key: &Key,
     generation: Option<&Generation>,
-) -> rusqlite::Result<Option<(Action, Activation)>> {
+) -> rusqlite::Result<Option<(Action, Activation, VerdictSource)>> {
     // Ineligible CLI public rows are dropped before combining, so a refused CLI backfill
     // never widens another source's forward share. Enforced here, at verdict time, so a
     // `cli` row written straight into the DB is held to the same rule.
@@ -432,47 +450,62 @@ fn effective(
         }
         latest.insert(source, (action, activation));
     }
-    let current: Vec<_> = latest.values().filter(|(a, _)| a != "clear").collect();
-    if current.iter().any(|(a, _)| a == "private") {
-        return Ok(Some((Action::Private, Activation::Forward)));
-    }
-    let public: Vec<_> = current.iter().filter(|(a, _)| a == "public").collect();
-    if public.is_empty() {
-        return Ok(None);
-    }
-    let activation = if public.iter().any(|(_, act)| act == "backfill") {
-        Activation::Backfill
-    } else {
-        Activation::Forward
+    let source = |action: &str, activation: Option<&str>| {
+        let matches = |key| {
+            latest
+                .get(key)
+                .is_some_and(|(a, v)| a == action && activation.is_none_or(|x| x == v))
+        };
+        match (matches("cli"), matches("mc")) {
+            (true, true) => Some(VerdictSource::Both),
+            (true, false) => Some(VerdictSource::Cli),
+            (false, true) => Some(VerdictSource::Mc),
+            (false, false) => None,
+        }
     };
-    Ok(Some((Action::Public, activation)))
+    if let Some(source) = source("private", None) {
+        return Ok(Some((Action::Private, Activation::Forward, source)));
+    }
+    if let Some(source) = source("public", Some("backfill")) {
+        return Ok(Some((Action::Public, Activation::Backfill, source)));
+    }
+    Ok(source("public", None).map(|source| (Action::Public, Activation::Forward, source)))
 }
 
 /// The verdict for one generation, first match wins (§2.2, R11).
 pub fn verdict(conn: &Connection, config: &Config, key: &Key) -> rusqlite::Result<Verdict> {
+    verdict_with_source(conn, config, key).map(|(verdict, _)| verdict)
+}
+
+fn verdict_with_source(
+    conn: &Connection,
+    config: &Config,
+    key: &Key,
+) -> rusqlite::Result<(Verdict, VerdictSource)> {
     let generation = load_generation(conn, key)?;
     let effective = effective(conn, config, key, generation.as_ref())?;
-    if matches!(effective, Some((Action::Private, _))) {
-        return Ok(Verdict::Private(Why::ForcePrivate));
+    let policy = |verdict| Ok((verdict, VerdictSource::NodePolicy));
+    if let Some((Action::Private, _, source)) = effective {
+        return Ok((Verdict::Private(Why::ForcePrivate), source));
     }
     let Some(generation) = generation else {
-        return Ok(Verdict::Private(Why::Unrecorded));
+        return policy(Verdict::Private(Why::Unrecorded));
     };
-    if let Some((Action::Public, activation)) = effective {
-        return Ok(Verdict::Public(activation));
+    if let Some((Action::Public, activation, source)) = effective {
+        return Ok((Verdict::Public(activation), source));
     }
     let lexical_private = config
         .private_roots
         .iter()
         .any(|root| generation.cwd.starts_with(root));
     if lexical_private || under(&generation.cwd, &config.private_roots) {
-        return Ok(Verdict::Private(Why::PrivateRoot));
+        return policy(Verdict::Private(Why::PrivateRoot));
     }
     if generation.latched {
-        return Ok(Verdict::Private(Why::Latched));
+        return policy(Verdict::Private(Why::Latched));
     }
     if config.rules.contains(&Rule::Repo) && under(&generation.cwd, &config.public_roots) {
-        return Ok(Verdict::Public(Activation::Forward));
+        return policy(Verdict::Public(Activation::Forward));
     }
     if config.rules.contains(&Rule::Label)
         && config
@@ -481,9 +514,9 @@ pub fn verdict(conn: &Connection, config: &Config, key: &Key) -> rusqlite::Resul
             .any(|p| glob(p, &generation.name))
         && in_boundary(&generation, &config.label_boundary)
     {
-        return Ok(Verdict::Public(Activation::Forward));
+        return policy(Verdict::Public(Activation::Forward));
     }
-    Ok(Verdict::Private(Why::NoRule))
+    policy(Verdict::Private(Why::NoRule))
 }
 
 /// Profiles whose launch record names the harness process or any recorded ancestor (D4).
@@ -797,6 +830,55 @@ pub fn stored_config(conn: &Connection) -> rusqlite::Result<Option<Config>> {
     Ok(stored
         .flatten()
         .and_then(|json| serde_json::from_str(&json).ok()))
+}
+
+pub(crate) fn override_status(
+    conn: &Connection,
+    session_id: &str,
+    observed: Option<&Key>,
+) -> rusqlite::Result<Option<OverrideStatus>> {
+    let snapshot = conn.unchecked_transaction()?;
+    let Some(config) = stored_config(&snapshot)? else {
+        return Ok(None);
+    };
+    let key = match observed {
+        Some(key) if key.session_id == session_id && load_generation(&snapshot, key)?.is_some() => {
+            key.clone()
+        }
+        Some(_) => return Ok(None),
+        None => {
+            let mut statement = conn
+                .prepare("SELECT generation FROM public_generations WHERE session_id=?1 LIMIT 2")?;
+            let generations = statement
+                .query_map([session_id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let [generation] = generations.as_slice() else {
+                return Ok(None);
+            };
+            Key::new(session_id, generation)
+        }
+    };
+    let (verdict, source) = verdict_with_source(&snapshot, &config, &key)?;
+    snapshot.commit()?;
+    Ok(Some(OverrideStatus {
+        key,
+        verdict,
+        source,
+    }))
+}
+
+pub(crate) fn audit_override_status(
+    conn: &Connection,
+    peer: &str,
+    principal: &str,
+    key: &Key,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO public_override_audit(at,peer,principal,session_id,generation,action,activation,outcome)
+         VALUES (?1,?2,?3,?4,?5,'lookup','','ok')",
+        params![crate::storage::now_epoch_secs(), peer, principal, key.session_id, key.generation],
+    )?;
+    Ok(())
 }
 
 /// Serve runs without a selection config: nothing is public, so every open interval closes

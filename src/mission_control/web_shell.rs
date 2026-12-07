@@ -61,15 +61,19 @@ pub(super) fn callback_bridge() -> &'static str {
     "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url=/login/finish\"><title>Signing in</title></head><body><main><p>Signed in. <a href=\"/login/finish\">Continue</a></p></main></body></html>"
 }
 
-pub(super) fn authenticated_shell(csrf_token: &str, snapshot: Option<&Snapshot>) -> String {
-    render_authenticated_shell(csrf_token, snapshot, false)
+pub(super) fn authenticated_shell(
+    csrf_token: &str,
+    snapshot: Option<&Snapshot>,
+    owner: bool,
+) -> String {
+    render_authenticated_shell(csrf_token, snapshot, false, owner)
 }
 
 pub(super) fn authenticated_shell_for_viewer(
     csrf_token: &str,
     snapshot: Option<&Snapshot>,
 ) -> String {
-    render_authenticated_shell(csrf_token, snapshot, true)
+    render_authenticated_shell(csrf_token, snapshot, true, false)
 }
 
 fn viewer_state(endpoint: &Endpoint) -> &'static str {
@@ -93,6 +97,7 @@ fn render_authenticated_shell(
     csrf_token: &str,
     snapshot: Option<&Snapshot>,
     viewer: bool,
+    owner: bool,
 ) -> String {
     let mut ssr = String::new();
     if let Some(snap) = snapshot {
@@ -193,7 +198,11 @@ fn render_authenticated_shell(
     } else {
         (
             "<a class=\"mc-btn\" href=\"/device\">Connect a device</a>",
-            "",
+            if owner {
+                " data-public-override-owner=\"true\""
+            } else {
+                ""
+            },
         )
     };
     format!(

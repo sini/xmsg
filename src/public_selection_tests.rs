@@ -1029,3 +1029,36 @@ fn stamp_refuses_a_generation_whose_verdict_is_private() {
         "C1 stamp ignored a private verdict"
     );
 }
+
+#[test]
+fn override_status_preserves_generation_and_decisive_source() {
+    let mut fx = Fx::new();
+    let cfg = fx.config();
+    let first = Key::new("session", "claim-1");
+    let second = Key::new("session", "claim-2");
+    assert!(override_status(&fx.conn, "session", None)
+        .unwrap()
+        .is_none());
+    fx.record(&cfg, &first, "den", "first");
+    assert!(override_status(&fx.conn, "session", Some(&second))
+        .unwrap()
+        .is_none());
+    fx.record(&cfg, &second, "den", "second");
+    assert!(override_status(&fx.conn, "session", None)
+        .unwrap()
+        .is_none());
+    fx.cli(&second, Action::Private, Activation::Forward);
+    fx.mc(&second, Action::Public, Activation::Backfill);
+    let status = override_status(&fx.conn, "session", Some(&second))
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.key, second);
+    assert_eq!(status.verdict, Verdict::Private(Why::ForcePrivate));
+    assert_eq!(status.source, VerdictSource::Cli);
+    fx.cli(&second, Action::Clear, Activation::Forward);
+    let status = override_status(&fx.conn, "session", Some(&second))
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.verdict, Verdict::Public(Activation::Backfill));
+    assert_eq!(status.source, VerdictSource::Mc);
+}

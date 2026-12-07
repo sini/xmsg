@@ -97,6 +97,8 @@ class FixtureState:
         self.grant_executor = False
         self.executor_only_node = None
         self.session_panel = False
+        self.public_override_owner = False
+        self.public_override_requests = []
         self.grant_commands = False
         self.prepared_commands = {}
         self.grant_live_view = False
@@ -134,6 +136,8 @@ class FixtureState:
         viewer = self.scenario == "requests_viewer"
         device = '' if viewer else '<a class="mc-btn" href="/device">Connect a device</a>'
         role = ' data-viewer="true"' if viewer else ''
+        if self.public_override_owner:
+            role += ' data-public-override-owner="true"'
         return (
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
             "<title>Mission Control</title>"
@@ -194,6 +198,27 @@ def make_handler(state: FixtureState):
 
         def do_POST(self):
             path = self.path.split("?")[0]
+            if path in ("/public-override-status", "/public-override"):
+                length = int(self.headers["Content-Length"])
+                request = json.loads(self.rfile.read(length))
+                state.public_override_requests.append((path, request))
+                if not self._has_valid_cookie() or not state.public_override_owner or request.get("csrf") != "tok":
+                    status, body = 403, {"status": "refused"}
+                elif path == "/public-override-status":
+                    status, body = 200, {
+                        "key": {"session_id": "claude-1", "generation": "registration-97"},
+                        "verdict": {"verdict": "private", "detail": "force_private"},
+                        "source": "cli",
+                    }
+                elif request["activation"] == "backfill":
+                    status, body = 502, {"status": "effect_unknown", "code": "effect_unknown"}
+                else:
+                    status, body = 200, {"status": "ok", "seq": 3}
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(body).encode())
+                return
             if path == "/logout":
                 tok = self._has_valid_cookie()
                 if tok:
@@ -1343,6 +1368,7 @@ def main():
 
                     # LC-11: Executor sessions table (6 attention states, ready+address, hostile strings, unreachable stale, refused cleared)
                     state.session_panel = True
+                    state.public_override_owner = True
                     state.idp_auto_approve = True
                     state.grant_executor = True
                     base_sessions = [
@@ -1451,6 +1477,47 @@ def main():
                     expect(panel).to_contain_text("javascript:alert(1)")
                     expect(panel).to_contain_text("Needs approval")
                     assert page.evaluate("() => window.__pwn") is None
+                    public = panel.locator("[data-public-override]")
+                    expect(public).to_contain_text("Private")
+                    expect(public).to_contain_text("Node CLI")
+                    for action in ("Share", "Unshare", "Backfill"):
+                        expect(public.get_by_role("button", name=action, exact=True)).to_be_visible()
+
+                    public.get_by_role("button", name="Share", exact=True).click()
+                    expect(public).to_contain_text("registration-97")
+                    assert not any(path == "/public-override" for path, _ in state.public_override_requests)
+                    public.get_by_role("button", name="Confirm share", exact=True).click()
+                    expect(public).to_contain_text("Share recorded")
+
+                    public.get_by_role("button", name="Unshare", exact=True).click()
+                    public.get_by_role("button", name="Confirm unshare", exact=True).click()
+                    expect(public).to_contain_text("Unshare recorded")
+
+                    public.get_by_role("button", name="Backfill", exact=True).click()
+                    public.get_by_role("button", name="Continue to backfill confirmation").click()
+                    expect(public).to_contain_text("retained messages, replies and transcript history")
+                    assert len([path for path, _ in state.public_override_requests if path == "/public-override"]) == 2
+                    public.get_by_role("button", name="Confirm backfill", exact=True).click()
+                    expect(public).to_contain_text("Backfill may have run")
+                    assert [request for path, request in state.public_override_requests if path == "/public-override"] == [
+                        {"node": "laptop-a", "session_id": "claude-1", "generation": "registration-97",
+                         "action": action, "activation": activation, "csrf": "tok"}
+                        for action, activation in (("public", "forward"), ("private", "forward"), ("public", "backfill"))
+                    ]
+
+                    state.public_override_owner = False
+                    member_ctx = browser.new_context(storage_state=page.context.storage_state())
+                    member_page = member_ctx.new_page()
+                    requests_before = len(state.public_override_requests)
+                    member_page.goto(f"{origin}/")
+                    member_tree = member_page.get_by_role("tree")
+                    member_tree.locator("[aria-level='2'][aria-label*='laptop-a']").click()
+                    member_tree.locator("[aria-level='3'][aria-label*='</script>agent']").click()
+                    expect(member_page.locator("[data-session-panel='endpoint']")).to_be_visible()
+                    expect(member_page.locator("[data-public-override]")).to_have_count(0)
+                    assert len(state.public_override_requests) == requests_before
+                    member_ctx.close()
+                    print("U2M_UI owner override gestures and non-owner refusal PASS")
                     panel.get_by_role("button", name="Close session panel").click()
                     page.locator("[data-node='laptop-a'] button:has-text('Node detail')").click()
                     page.wait_for_selector("[data-executor-sessions='laptop-a']", timeout=5000)

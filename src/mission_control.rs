@@ -1231,6 +1231,7 @@ impl Issuer {
                 | "/logout"
                 | "/device"
                 | "/public-override"
+                | "/public-override-status"
                 | "/oauth/device_authorization"
                 | "/oauth/token"
         ) {
@@ -1254,6 +1255,9 @@ impl Issuer {
             (Method::GET, "/login/finish") => self.login_finish(request.headers()).await,
             (Method::POST, "/logout") => self.logout(request).await,
             (Method::POST, "/public-override") => self.public_override(request, hub).await,
+            (Method::POST, "/public-override-status") => {
+                self.public_override_status(request, hub).await
+            }
             (Method::GET, "/") => match self.browser_reader(request.headers()).await {
                 Some((handle, record)) => {
                     if matches!(
@@ -1296,7 +1300,12 @@ impl Issuer {
                                     snapshot.as_ref(),
                                 )
                             } else {
-                                web_shell::authenticated_shell(&csrf(&handle), snapshot.as_ref())
+                                web_shell::authenticated_shell(
+                                    &csrf(&handle),
+                                    snapshot.as_ref(),
+                                    record.class == authority::Class::Browser
+                                        && record.grants == authority::Grants::Owner,
+                                )
                             },
                         )
                     } else {
@@ -1365,6 +1374,89 @@ impl Issuer {
             return unavailable();
         }
         signed_out
+    }
+
+    async fn public_override_status(
+        &self,
+        request: Request<Incoming>,
+        hub: Option<&upstream::ReadHub>,
+    ) -> WebResponse {
+        use http_body_util::BodyExt;
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Lookup {
+            node: String,
+            session_id: String,
+            csrf: String,
+        }
+
+        if self.owner_origin(request.headers()).is_err() {
+            return forbidden();
+        }
+        let headers = request.headers().clone();
+        let Ok((handle, record)) = self.browser(&headers).await else {
+            return forbidden();
+        };
+        if record.grants != authority::Grants::Owner {
+            return forbidden();
+        }
+        let Ok(bytes) = http_body_util::Limited::new(request.into_body(), 4096)
+            .collect()
+            .await
+        else {
+            return forbidden();
+        };
+        let Ok(payload) = serde_json::from_slice::<Lookup>(&bytes.to_bytes()) else {
+            return forbidden();
+        };
+        if !self.synchronizer(&handle, &payload.csrf)
+            || !self
+                .authority
+                .masked_nodes()
+                .is_ok_and(|nodes| !nodes.contains(&payload.node))
+        {
+            return forbidden();
+        }
+        let Some(client) = hub.and_then(|h| h.peer_client()) else {
+            return unavailable();
+        };
+        let result = client
+            .public_override_status(
+                &payload.node,
+                serde_json::json!({
+                    "v": 1, "session_id": payload.session_id, "principal": record.principal,
+                }),
+            )
+            .await;
+        if !self.browser(&headers).await.is_ok_and(|(_, current)| {
+            current.record_id == record.record_id
+                && current.principal == record.principal
+                && current.grants == authority::Grants::Owner
+        }) || !self
+            .authority
+            .masked_nodes()
+            .is_ok_and(|nodes| !nodes.contains(&payload.node))
+        {
+            return forbidden();
+        }
+        match result {
+            Ok(status)
+                if status.key.session_id == payload.session_id
+                    && !status.key.generation.is_empty() =>
+            {
+                response(
+                    StatusCode::OK,
+                    "application/json",
+                    serde_json::to_string(&status).unwrap_or_default(),
+                )
+            }
+            _ => response(
+                StatusCode::NOT_FOUND,
+                "application/json",
+                r#"{"status":"refused","code":"not_found_or_denied"}"#,
+            ),
+        }
     }
 
     async fn public_override(

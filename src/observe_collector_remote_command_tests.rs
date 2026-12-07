@@ -2158,6 +2158,19 @@ async fn u2m_mc_public_override_oracle_and_boundaries() {
         operator.record.grants,
         crate::mission_control::authority::Grants::Owner
     );
+    let refused_status = http
+        .post(format!("{}/public-override-status", collector.url))
+        .header("cookie", format!("__Host-mc_session={}", operator.handle))
+        .header("origin", "https://collector.example")
+        .json(&json!({
+            "node": node, "session_id": "s-1",
+            "csrf": crate::mission_control::csrf(&operator.handle)
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused_status.status(), reqwest::StatusCode::FORBIDDEN);
+    assert!(!refused_status.text().await.unwrap().contains("g-1"));
     let operator_resp = post(
         Some(&operator.handle),
         Some("https://collector.example"),
@@ -3038,4 +3051,73 @@ async fn u2m_hub_rule_controls_public_override_opt_in() {
         reqwest::StatusCode::OK,
         "hub rule with observe_public_overrides: true must admit"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn u2m_status_over_mutual_tls_requires_opt_in_and_target() {
+    const ALLOWED: &str = "0b3c2f4e-1a2b-4c3d-8e9f-0a1b2c3d4e5f";
+    const OTHER: &str = "0b3c2f4e-1a2b-4c3d-8e9f-0a1b2c3d4e60";
+    const MISSING: &str = "0b3c2f4e-1a2b-4c3d-8e9f-0a1b2c3d4e61";
+    for enabled in [false, true] {
+        let g = u2m_probe_fixture(
+            |pin, node| {
+                json!({
+                    "address": "127.0.0.1:1", "pin":pin, "allow":["observe"],
+                    "observe_public_overrides": enabled,
+                    "targets": [format!("{ALLOWED}@{node}"), format!("{MISSING}@{node}")]
+                })
+            },
+            vec![],
+        )
+        .await;
+        u2m_probe_record(&g, ALLOWED, "recorded-1");
+        u2m_probe_record(&g, OTHER, "ungranted-2");
+        let http = reqwest::Client::new();
+        let lookup = |session: &str| {
+            http.post(format!("{}/public-override-status", g.collector.url))
+                .header("cookie", format!("__Host-mc_session={}", g.owner.handle))
+                .header("origin", "https://collector.example")
+                .json(&json!({
+                    "node":g.node,"session_id":session,
+                    "csrf":crate::mission_control::csrf(&g.owner.handle)
+                }))
+                .send()
+        };
+        let answer = lookup(ALLOWED).await.unwrap();
+        if enabled {
+            assert_eq!(answer.status(), reqwest::StatusCode::OK);
+            assert_eq!(
+                answer.json::<Value>().await.unwrap(),
+                json!({
+                    "key":{"session_id":ALLOWED,"generation":"recorded-1"},
+                    "verdict":{"verdict":"private","detail":"no_rule"}, "source":"node_policy"
+                })
+            );
+            assert_eq!(u2m_probe_mc_rows(&g), 0);
+        } else {
+            assert_eq!(answer.status(), reqwest::StatusCode::NOT_FOUND);
+        }
+        for rejected in [OTHER, MISSING] {
+            let answer = lookup(rejected).await.unwrap();
+            assert_eq!(answer.status(), reqwest::StatusCode::NOT_FOUND);
+            assert_eq!(
+                answer.json::<Value>().await.unwrap(),
+                json!({
+                    "status":"refused","code":"not_found_or_denied"
+                })
+            );
+        }
+        let lookups: i64 = g
+            .fed
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM public_override_audit WHERE action='lookup'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(lookups, i64::from(enabled));
+    }
 }

@@ -448,6 +448,29 @@ xmsg observe-collector admin --state-dir <dir> community restore <provider> <iss
 A revocation outlives the 30-day purge of idle community identities. Restoring
 lets the identity sign in again; it does not revive the sessions it ended.
 
+#### Share a session
+
+When public observation is enabled, an owner can open a session in the
+tree to see its current public verdict and whether it came from node
+policy, the node CLI, or Mission Control. The node must permit
+`observe_public_overrides` for the collector, and the session must
+be in that peer's target scope. An outbound-only relayed node uses the
+node CLI. If the node cannot identify a recorded generation, the panel
+shows that the verdict is unavailable.
+
+- **Share** requests public access from now on for the reviewed generation.
+- **Unshare** stops public delivery for that generation. Copies already
+  received may remain. A force-private override from either source takes
+  precedence over Share or Backfill.
+- **Backfill** can also make eligible retained messages, replies, and
+  transcripts from before sharing public. It requires a second confirmation
+  that lists the affected history.
+
+Review the session and generation, then confirm the action. A receipt
+confirms the override was recorded. If Mission Control says it may have
+run, check the current verdict before trying again. The browser does
+not automatically resubmit a write.
+
 #### Community sign-in providers
 
 <Status id="mission-control.community-providers" />
