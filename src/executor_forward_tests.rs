@@ -1590,3 +1590,107 @@ async fn pane_route_has_two_slots_and_sixty_attempts_per_node() {
         true
     );
 }
+
+#[tokio::test]
+async fn events_and_pane_budgets_are_independent() {
+    let reply = Some(json!({"status":"ok","result":{"text":PANE_CANARY,"truncated":false}}));
+    let not_limited =
+        |answer: &Value| answer.get("code").and_then(Value::as_str) != Some("rate_limited");
+    for pane_first in [false, true] {
+        let node = Node::with_reply(
+            json!({"allow":["observe","live_view","pane"]}),
+            reply.clone(),
+            |_| Box::new(|| {}),
+        );
+        let (held, other): (fn() -> Value, fn() -> Value) = if pane_first {
+            (pane, events_call)
+        } else {
+            (events_call, pane)
+        };
+        let controls = crate::observe_fed::test_hooks::controls(&node.fed);
+        controls.before_forward.arm(3);
+        let start = || {
+            let (fed, router) = (node.fed.clone(), node.router.clone());
+            tokio::spawn(async move { post(&fed, &router, &held()).await })
+        };
+        let pending = [start(), start()];
+        tokio::time::timeout(Duration::from_secs(5), controls.before_forward.wait_for(2))
+            .await
+            .unwrap();
+        let third_held = post(&node.fed, &node.router, &held()).await;
+        let mut cross = {
+            let (fed, router) = (node.fed.clone(), node.router.clone());
+            tokio::spawn(async move { post(&fed, &router, &other()).await })
+        };
+        let reached = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                () = controls.before_forward.wait_for(3) => true,
+                result = &mut cross => {
+                    result.unwrap();
+                    false
+                }
+            }
+        })
+        .await;
+        controls.before_forward.release();
+        if matches!(reached, Ok(true)) {
+            assert!(not_limited(&cross.await.unwrap()));
+        }
+        assert!(
+            matches!(reached, Ok(true)),
+            "cross-verb read did not reach forwarding"
+        );
+        for call in pending {
+            call.await.unwrap();
+        }
+        assert!(
+            !not_limited(&third_held),
+            "control: the held verb's third call refuses"
+        );
+        for _ in 2..60 {
+            // the refused third used no per-minute attempt
+            post(&node.fed, &node.router, &held()).await;
+        }
+        let sixty_first = post(&node.fed, &node.router, &held()).await;
+        let cross = post(&node.fed, &node.router, &other()).await;
+        assert!(
+            !not_limited(&sixty_first),
+            "control: the held verb's 61st call refuses"
+        );
+        assert!(
+            not_limited(&cross),
+            "per-minute allowance shared across verbs"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pane_route_releases_only_inert_text_within_row_cap() {
+    for (text, forwarded) in [
+        ("first\nsecond <literal>".to_owned(), true),
+        ("first\x1b[31msecond".to_owned(), false),
+        ("row\n".repeat(51), false),
+    ] {
+        let reply = json!({"status":"ok","result":{"text":text,"truncated":false}});
+        let node = Node::with_reply(pane_right(), Some(reply.clone()), |_| Box::new(|| {}));
+        let response = post(&node.fed, &node.router, &pane()).await;
+        assert_eq!(node.connections(), 1);
+        if forwarded {
+            assert_eq!(response, json!({"forwarded":true,"reply":reply}));
+        } else {
+            assert_eq!(
+                response,
+                json!({"forwarded":true,"outcome":"effect_unknown"})
+            );
+            let db = node.fed.db.lock().unwrap();
+            let reason: String = db
+                .query_row(
+                    "SELECT reason FROM executor_forward_audit WHERE phase='outcome'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(reason, "pane_reply_invalid");
+        }
+    }
+}

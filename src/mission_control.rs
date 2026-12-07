@@ -910,7 +910,7 @@ impl Issuer {
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(1));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut cursor = 0;
-        let mut next_events_prune = tokio::time::Instant::now();
+        let mut next_read_audit_prune = tokio::time::Instant::now();
         loop {
             let tick = timer.tick().await;
             let at = command::now_ms();
@@ -918,16 +918,16 @@ impl Issuer {
             {
                 let state = self.authority.locked().map_err(|_| Error::Unavailable)?;
                 command_store::compact(&state.conn, cutoff, at).map_err(|_| Error::Unavailable)?;
-                if tick >= next_events_prune {
+                if tick >= next_read_audit_prune {
                     let oldest = (at / 1_000).saturating_sub(7 * 86_400);
                     state
                         .conn
                         .execute(
-                            "DELETE FROM audit WHERE verb = 'events' AND at < ?1",
+                            "DELETE FROM audit WHERE verb IN ('events', 'pane_view') AND at < ?1",
                             [oldest],
                         )
                         .map_err(|_| Error::Unavailable)?;
-                    next_events_prune = tick + std::time::Duration::from_secs(hour());
+                    next_read_audit_prune = tick + std::time::Duration::from_secs(hour());
                 }
             }
             self.sweep_command_holds(&mut cursor, at)

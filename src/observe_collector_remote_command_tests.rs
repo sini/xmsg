@@ -1777,3 +1777,195 @@ async fn r5_owner_reads_one_remote_pane_over_mutual_tls_without_retention() {
         );
     }
 }
+
+#[tokio::test]
+async fn remote_pane_release_rechecks_authority_and_requires_audit() {
+    let canary = format!(
+        "gate-r5-{}",
+        ulid::Ulid::new().to_string().to_ascii_lowercase()
+    );
+    let node_dir = private_tempdir();
+    let database = node_dir.path().join("xmsg.db");
+    let oidc =
+        crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs()).await;
+    let forwarding = ForwardingFixture::start_with_database(
+        &node_dir,
+        &["observe", "pane", "executor_observe"],
+        Some(&database),
+    )
+    .await;
+    let ForwardingFixture { fed, net, node, .. } = &forwarding;
+    let node = node.clone();
+    let socket_path = node_dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("lifecycle.sock");
+    let executor = tokio::net::UnixListener::bind(&socket_path).unwrap();
+    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    crate::executor_forward::install(
+        &fed.db,
+        crate::executor_forward::Config {
+            approval: None,
+            socket: socket_path,
+            read_retention_secs: crate::executor_forward::DEFAULT_READ_RETENTION_SECS,
+            effect_retention_secs: crate::executor_forward::DEFAULT_EFFECT_RETENTION_SECS,
+        },
+    );
+    let settings: crate::mission_control::Config = serde_json::from_value(json!({
+        "public_origin":"https://collector.example",
+        "issuer":oidc.issuer(),
+        "client_id":"web-client",
+        "native_client_id":"tui-client",
+        "redirect_uri":"https://collector.example/login/callback",
+        "allowlist":["alice@example.org"],
+        "remote_executors":[{"node":node,"observe":true,"pane":true,
+            "actor":{"iss":POLL_ISSUER,"sub":POLL_SUBJECT}}]
+    }))
+    .unwrap();
+    let collector_dir = private_tempdir();
+    let (issuer, authority, _owner) = crate::mission_control::tests::remote_command_fixture(
+        &oidc,
+        &collector_dir,
+        settings,
+        &node,
+        OWNER_SUBJECT,
+    )
+    .await;
+    issuer.set_remote_executor_client(net.clone());
+    let collector = Fixture::command_fixture(issuer).await;
+
+    // The fake executor counts connections and, when armed, runs a hook before replying.
+    let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    type BeforeReply = Box<dyn FnOnce() + Send>;
+    let hook: Arc<std::sync::Mutex<Option<BeforeReply>>> = Arc::default();
+    let (served, hooked, text) = (connections.clone(), hook.clone(), canary.clone());
+    let executor_task = tokio::spawn(async move {
+        loop {
+            let (stream, _) = executor.accept().await.unwrap();
+            served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            if let Some(run) = hooked.lock().unwrap().take() {
+                run();
+            }
+            let reply = json!({"status":"ok","result":{"text":text,"truncated":false}});
+            let _ = stream
+                .get_mut()
+                .write_all(format!("{reply}\n").as_bytes())
+                .await;
+        }
+    });
+    let capture =
+        json!({"v":1,"type":"pane_view","node":node,"session_id":"fixture-pane","generation":4});
+    let greeting = json!({"v":1,"type":"hello","protocol":1,"capabilities":["pane_view"]});
+    let count = || connections.load(std::sync::atomic::Ordering::SeqCst);
+    let authority_db = collector_dir.path().join("authority.sqlite");
+    let trigger = |action: &str, raise: &str| {
+        rusqlite::Connection::open(&authority_db)
+            .unwrap()
+            .execute_batch(&format!(
+                "DROP TRIGGER IF EXISTS gate_fault;
+                 CREATE TRIGGER gate_fault BEFORE INSERT ON audit WHEN NEW.action='{action}'
+                 BEGIN SELECT RAISE({raise}); END;"
+            ))
+            .unwrap();
+    };
+    let clear = || {
+        rusqlite::Connection::open(&authority_db)
+            .unwrap()
+            .execute_batch("DROP TRIGGER IF EXISTS gate_fault;")
+            .unwrap();
+    };
+    // A fresh owner record per case: the per-record 5 s budget never refuses a case.
+    let login = |n: usize| {
+        authority
+            .login("alice@example.org", &oidc.issuer(), OWNER_SUBJECT, None)
+            .unwrap_or_else(|e| panic!("login {n}: {e:?}"))
+    };
+    let mut cases = Vec::new();
+    for (n, case) in [
+        "control",
+        "intent_ignore",
+        "intent_abort",
+        "complete_ignore",
+        "complete_abort",
+        "mask_mid_read",
+        "revoke_mid_read",
+        "stale_socket_revoked",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let owner = login(n);
+        let mut ws = browser_socket(&collector, &owner.handle).await;
+        let hello = exchange(&mut ws, 1, greeting.clone()).await;
+        assert_eq!(
+            hello["capabilities"],
+            json!(["pane_view"]),
+            "{case}: {hello}"
+        );
+        let before = count();
+        match case {
+            "intent_ignore" => trigger("pane_view_intent", "IGNORE"),
+            "intent_abort" => trigger("pane_view_intent", "ABORT, 'gate'"),
+            "complete_ignore" => trigger("pane_view_complete", "IGNORE"),
+            "complete_abort" => trigger("pane_view_complete", "ABORT, 'gate'"),
+            "mask_mid_read" => {
+                let (authority, node) = (authority.clone(), node.clone());
+                *hook.lock().unwrap() = Some(Box::new(move || {
+                    authority.set_node_masked(&node, true).unwrap()
+                }));
+            }
+            "revoke_mid_read" => {
+                let (authority, id) = (authority.clone(), owner.record.record_id.clone());
+                *hook.lock().unwrap() = Some(Box::new(move || authority.revoke(&id).unwrap()));
+            }
+            "stale_socket_revoked" => authority.revoke(&owner.record.record_id).unwrap(),
+            _ => {}
+        }
+        let mut body = capture.clone();
+        body["id"] = json!(2);
+        ws.send(Message::Text(body.to_string().into()))
+            .await
+            .unwrap();
+        let mut frames = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(Ok(message)) = ws.next().await {
+                match message {
+                    Message::Text(text) => {
+                        let done = serde_json::from_str::<Value>(&text).is_ok_and(|v| v["re"] == 2);
+                        frames.push(text.to_string());
+                        if done {
+                            break;
+                        }
+                    }
+                    Message::Close(frame) => {
+                        frames.push(format!("<close {frame:?}>"));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        clear();
+        authority.set_node_masked(&node, false).unwrap();
+        let leaked = frames.iter().any(|f| f.contains(&canary));
+        let reached = count() - before;
+        cases.push((case, leaked, reached));
+    }
+    executor_task.abort();
+    let expected = [
+        ("control", true, 1),
+        ("intent_ignore", false, 0),
+        ("intent_abort", false, 0),
+        ("complete_ignore", false, 1),
+        ("complete_abort", false, 1),
+        ("mask_mid_read", false, 1),
+        ("revoke_mid_read", false, 1),
+        ("stale_socket_revoked", false, 0),
+    ];
+    assert_eq!(cases, expected);
+}

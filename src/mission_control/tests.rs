@@ -3969,7 +3969,7 @@ fn x7_audit_after_cursor_migrates_legacy_table() {
 }
 
 #[tokio::test]
-async fn gate_r4_collector_expires_only_remote_events_audit() {
+async fn collector_expires_events_and_pane_audit_only() {
     let oidc =
         crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs()).await;
     let directory = tempfile::tempdir().unwrap();
@@ -3982,6 +3982,9 @@ async fn gate_r4_collector_expires_only_remote_events_audit() {
             (old, "remote_executor_intent", "events"),
             (old, "remote_executor_outcome", "events"),
             (old, "remote_executor_outcome", "stop"),
+            (old, "pane_view_intent", "pane_view"),
+            (old, "pane_view_complete", "pane_view"),
+            (at, "pane_view_complete", "pane_view"),
             (at, "remote_executor_outcome", "events"),
         ] {
             state
@@ -3997,7 +4000,7 @@ async fn gate_r4_collector_expires_only_remote_events_audit() {
     let counts = || {
         let state = issuer.authority.locked().unwrap();
         state.conn.query_row(
-            "SELECT COUNT(*) FILTER (WHERE verb = 'events' AND at = ?1),              COUNT(*) FILTER (WHERE verb = 'events' AND at = ?2),              COUNT(*) FILTER (WHERE verb = 'stop' AND at = ?1) FROM audit",
+            "SELECT COUNT(*) FILTER (WHERE verb IN ('events', 'pane_view') AND at = ?1),              COUNT(*) FILTER (WHERE verb IN ('events', 'pane_view') AND at = ?2),              COUNT(*) FILTER (WHERE verb = 'stop' AND at = ?1) FROM audit",
             (old, at),
             |row| Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?, row.get::<_, u32>(2)?)),
         ).unwrap()
@@ -4010,6 +4013,9 @@ async fn gate_r4_collector_expires_only_remote_events_audit() {
     .await;
     task.abort();
     let _ = task.await;
-    assert!(finished.is_ok(), "expired Events audit rows remained");
-    assert_eq!(counts(), (0, 1, 1));
+    assert!(
+        finished.is_ok(),
+        "expired events or pane audit rows remained"
+    );
+    assert_eq!(counts(), (0, 2, 1));
 }

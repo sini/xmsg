@@ -84,6 +84,7 @@
       {"tests": 6, "desc": "community public roster projection and withdrawal tests"},
       {"tests": 3, "desc": "online backup progress, integrity, held-lock, and collector writer busy_timeout tests"},
       {"tests": 8, "desc": "Remote pane policy, wire, audit, budget, and mutual TLS tests"},
+      {"tests": 3, "desc": "Remote pane release, budget independence, and inert text regression tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

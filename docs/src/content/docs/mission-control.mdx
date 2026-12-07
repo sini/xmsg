@@ -605,8 +605,9 @@ Start a fresh managed session after enabling it so the executor records a
 pane binding.
 
 The screen may show credentials, tool output, and other secrets as printed by
-the TUI. Pane reads are audited with metadata, and the collector retains no pane
-text. This view is local to the collector's configured executor.
+the TUI. Pane reads are audited with metadata. The collector retains no pane
+text and prunes local and remote pane audit rows older than seven days during
+hourly maintenance. This view is local to the collector's configured executor.
 
 ## Views
 
