@@ -1656,7 +1656,12 @@ async fn executor_effect_connect_refused_and_mtls_post_write_cut() {
     ));
 
     *fixture.reply.lock().unwrap() = VecDeque::from([Vec::new()]);
-    let cut = client.executor_effect(&node, &body, || true).await;
+    use crate::mission_control::executor_wire::TransportPhase;
+    let (phase, progress) = tokio::sync::watch::channel(TransportPhase::Connecting);
+    let cut = client
+        .executor_effect_tracked(&node, &body, phase, || true)
+        .await;
+    assert_eq!(*progress.borrow(), TransportPhase::Sent);
     assert!(
         matches!(cut, Err(ExchangeError::Ambiguous)),
         "FS-8: collector-node post-write cut must be ambiguous"
@@ -1674,12 +1679,14 @@ async fn executor_effect_connect_refused_and_mtls_post_write_cut() {
     fixture.config["sources"][0]["address"] = json!(closed.local_addr().unwrap());
     assert_ne!(fixture.config["sources"][0]["address"], address);
     let unreachable = Client::new(&fixture.load().unwrap()).unwrap();
+    let (phase, progress) = tokio::sync::watch::channel(TransportPhase::Connecting);
     assert!(matches!(
         unreachable
-            .executor_effect(&node, &body, || panic!("no write may be attempted"))
+            .executor_effect_tracked(&node, &body, phase, || panic!("no write may be attempted"))
             .await,
         Err(ExchangeError::Unreachable)
     ));
+    assert_eq!(*progress.borrow(), TransportPhase::Connecting);
 }
 
 #[tokio::test]

@@ -59,6 +59,13 @@ pub struct RemoteExecutorConfig {
     pub actor: RemoteActorConfig,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TransportPhase {
+    Connecting,
+    Sent,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemoteActorConfig {

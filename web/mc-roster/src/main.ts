@@ -625,6 +625,10 @@ class MissionControlClient {
     if (msg.type === "receipt" && msg.request_id === pending.requestId &&
         ((pending.stage === "committing" && msg.re === pending.correlation) ||
          (pending.stage === "receipt" && msg.re === undefined && msg.receipt_id === pending.receipt.receipt_id))) {
+      if (pending.stage === "receipt" && msg.transport_phase !== undefined) {
+        const previous = pending.receipt.transport_phase;
+        if (previous === undefined || (previous === "sent" && msg.transport_phase === "connecting")) return false;
+      }
       this.command = { request: pending.request, requestId: pending.requestId, stage: "receipt", receipt: msg };
       const launch = this.pendingLaunch;
       if (launch?.requestId === msg.request_id) {

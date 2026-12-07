@@ -235,8 +235,9 @@ must separately grant the verified owner identity permission to dispatch the
 template or stop the execution. [Configure direct executor access](/operations/fleet-observer/#observe-remote-executor-sessions).
 
 The same review and confirmation flow applies. Every attempt keeps its
-original timestamp and is audited. If the request may have reached the
-executor, the receipt says the action **may have run**. Check the selected
+original timestamp and is audited. During the connection phase, the receipt
+says **Waiting for the executor**. Once the collector writes the request,
+an uncertain receipt says the action **may have run**. Check the selected
 session before taking another action.
 
 ## Planned remote live view

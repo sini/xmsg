@@ -301,6 +301,7 @@ const ERROR_CODE = new Set([
 ]);
 const EXECUTOR_VERBS = new Set(["dispatch", "stop", "decide"]);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
+const COMMAND_TRANSPORT_PHASES = new Set(["connecting", "sent"]);
 const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "live_view", "pane_view", "transcript", "harness_transcript", "message_body"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
@@ -534,6 +535,7 @@ export type CommandReceipt = {
   request_id: string;
   receipt_id: string;
   outcome: "admitted" | "refused" | "effect_unknown" | "held";
+  transport_phase?: "connecting" | "sent";
   code?: string;
   at: number;
   lookup?: boolean;
@@ -1288,7 +1290,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
     }
     case "receipt": {
       if (!commands) throw new DecodeError("unsolicited command receipt");
-      asObject(o, "receipt", new Set(["v", "type", "re", "request_id", "receipt_id", "outcome", "code", "at", "lookup", "executor"]));
+      asObject(o, "receipt", new Set(["v", "type", "re", "request_id", "receipt_id", "outcome", "transport_phase", "code", "at", "lookup", "executor"]));
       return {
         v: 1,
         type: "receipt",
@@ -1296,6 +1298,8 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         request_id: asString(o.request_id, "receipt.request_id"),
         receipt_id: asString(o.receipt_id, "receipt.receipt_id"),
         outcome: asEnum(o.outcome, COMMAND_OUTCOMES, "receipt.outcome"),
+        transport_phase: o.transport_phase === undefined ? undefined
+          : asEnum(o.transport_phase, COMMAND_TRANSPORT_PHASES, "receipt.transport_phase"),
         code: o.code === undefined ? undefined : asString(o.code, "receipt.code"),
         at: asInt(o.at, "receipt.at", 0),
         lookup: o.lookup === undefined ? undefined : asBool(o.lookup, "receipt.lookup"),

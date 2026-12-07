@@ -944,7 +944,10 @@ writing becomes `executor_unreachable`. A broken reply after a possible
 write or an unclassified server error stays `effect_unknown`.
 
 Commit replies at durable handoff on either carrier. When an executor
-outcome is still pending, the current receipt is `effect_unknown`.
+outcome is still pending, the current receipt is `effect_unknown`. An active remote
+submission can include `transport_phase`. `connecting` means the collector
+has written no request bytes. `sent` means the first write succeeded.
+Terminal receipts and recovery after collector restart omit this field.
 WebSocket can deliver a later final receipt, and lookup returns the current
 stored outcome. Receipt recovery requires current entitlement to the
 stored request and works across a target rebind. The receipt excludes command
