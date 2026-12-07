@@ -282,6 +282,50 @@ fn collect_sources(
     Ok(deduped)
 }
 
+fn run_online_backup(src: &Connection, dst: &mut Connection) -> Result<(), BackupError> {
+    const PAGES_PER_STEP: i32 = 256;
+    const STEP_PAUSE: Duration = Duration::from_millis(5);
+    const MAX_RESTARTS: usize = 4;
+
+    let backup = rusqlite::backup::Backup::new(src, dst)?;
+    let mut prev_remaining: Option<i32> = None;
+    let mut restarts: usize = 0;
+
+    loop {
+        match backup.step(PAGES_PER_STEP) {
+            Ok(rusqlite::backup::StepResult::Done) => return Ok(()),
+            Ok(_) => {
+                let remaining = backup.progress().remaining;
+                if prev_remaining.is_some_and(|prev| remaining >= prev) {
+                    restarts += 1;
+                    if restarts >= MAX_RESTARTS {
+                        break;
+                    }
+                }
+                prev_remaining = Some(remaining);
+                std::thread::sleep(STEP_PAUSE);
+            }
+            Err(err)
+                if matches!(
+                    err.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                restarts += 1;
+                if restarts >= MAX_RESTARTS {
+                    break;
+                }
+                std::thread::sleep(STEP_PAUSE);
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    // Finish remaining pages in one atomic step so sustained writes cannot livelock progress.
+    backup.step(-1)?;
+    Ok(())
+}
+
 /// Captures an online, consistent snapshot of the state-only SQLite stores into `dest_dir`.
 pub fn backup_to_dir(
     primary_db: &Path,
@@ -330,9 +374,7 @@ pub fn backup_to_dir(
                         | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                 )?;
                 set_private_file_perms(&dst_path)?;
-                let backup = rusqlite::backup::Backup::new(&src, &mut dst)?;
-                backup.run_to_completion(100, Duration::from_millis(10), None)?;
-                drop(backup);
+                run_online_backup(&src, &mut dst)?;
                 dst.execute_batch("PRAGMA journal_mode = DELETE;")?;
             }
 
