@@ -242,6 +242,14 @@ impl Node {
         assert_eq!(status, 200, "{body}");
         serde_json::from_value(body["recipients"].clone()).unwrap()
     }
+
+    async fn list_inactive(&self) -> Vec<Value> {
+        let (status, body) = self
+            .http("GET", "/v1/recipients?status=inactive", None)
+            .await;
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_value(body["recipients"].clone()).unwrap()
+    }
 }
 
 impl Drop for Node {
@@ -423,6 +431,13 @@ async fn listed(node: &Node, id: &str) -> bool {
         .any(|r| r["address"] == format!("{id}@{}", node_name()) && r["status"] == "live")
 }
 
+async fn parked(node: &Node, id: &str) -> bool {
+    node.list_inactive()
+        .await
+        .iter()
+        .any(|r| r["address"] == format!("{id}@{}", node_name()) && r["status"] == "parked")
+}
+
 // =============================================================================
 // Oracle 1 (A14). Claude fake X exits, and a send returns `queued`. When a new process
 // presents X, the message is delivered once, carrying its send time: the second it was
@@ -508,7 +523,17 @@ async fn test_oracle_2_ttl_and_lifetime() {
     remove_file(&node, "y", py.pid());
     px.end();
     py.end();
-    node.list().await; // both released: their lifetimes start here
+    for _ in 0..100 {
+        if parked(&node, ID_X).await && parked(&node, ID_Y).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        parked(&node, ID_X).await && parked(&node, ID_Y).await,
+        "killed fixtures did not park in time: {:?}",
+        node.list_inactive().await
+    );
 
     // Within the lifetime, X queues.
     let (status, body) = node.send(ID_X, "expiring-body").await;
