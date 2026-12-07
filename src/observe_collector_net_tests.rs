@@ -1530,10 +1530,30 @@ async fn msgbody_collector_client_never_logs_a_fetched_body() {
     assert!(leaked(&logs), "log scanner control did not fire");
 }
 
-// A busy source slot (an observation request in flight) publishes no executor view, never a
-// false `Unreachable`; with the slot free the same poll yields the node's sessions.
 #[tokio::test]
-async fn a_busy_source_slot_skips_the_remote_executor_poll() {
+async fn remote_executor_poll_floor_is_enforced_on_startup() {
+    let mut fixture = Fixture::new().await;
+    let node = fixture.config["sources"][0]["node"].clone();
+    fixture.config["mission_control"] = json!({
+        "public_origin":"https://collector.example",
+        "issuer":"https://owner.invalid",
+        "client_id":"web-client",
+        "redirect_uri":"https://collector.example/login/callback",
+        "native_client_id":"tui-client",
+        "remote_executors":[{"node":node,"observe":true,"poll_ms":999,
+            "actor":{"iss":"https://owner.invalid","sub":"owner"}}],
+    });
+    assert_eq!(
+        fixture.load().err(),
+        Some(Error::Configuration),
+        "startup accepted a 999 ms poll"
+    );
+    fixture.config["mission_control"]["remote_executors"][0]["poll_ms"] = json!(1000);
+    assert!(fixture.load().is_ok(), "startup refused the 1000 ms floor");
+}
+
+#[tokio::test]
+async fn remote_executor_poll_publishes_unreachable_after_five_busy_cycles() {
     use crate::mission_control::executor_wire::{
         ExecutorAvailability, ExecutorPoller, RemoteActorConfig, RemoteExecutorConfig,
     };
@@ -1582,6 +1602,41 @@ async fn a_busy_source_slot_skips_the_remote_executor_poll() {
         view.available
     );
     assert_eq!(view.sessions.len(), 1);
+
+    let last_observed = view.observed_at;
+    let held = client.sources[0].slot.clone().try_acquire_owned().unwrap();
+    for cycle in 1..5 {
+        let skipped = client
+            .poll_remote_executor(&mut poller, &remote, last_observed + cycle * 1000)
+            .await;
+        assert!(skipped.is_none(), "busy cycle {cycle} published too early");
+    }
+    let unavailable = client
+        .poll_remote_executor(&mut poller, &remote, last_observed + 5000)
+        .await
+        .expect("the fifth busy cycle did not publish an executor view");
+    assert_eq!(unavailable.available, ExecutorAvailability::Unreachable);
+    assert_eq!(unavailable.observed_at, last_observed);
+    assert_eq!(unavailable.sessions, view.sessions);
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+    drop(held);
+
+    reply["request_id"] = json!("mc-poll-8");
+    reply["receipt"]["request_id"] = json!("mc-poll-8");
+    reply["list"]["observed_at"] = json!(last_observed / 1000 + 6);
+    let answer = json!({"forwarded":true,"reply":{"status":"ok","result":reply}}).to_string();
+    fixture.set_response("200 OK", "", answer.as_bytes());
+    let recovered = client
+        .poll_remote_executor(&mut poller, &remote, last_observed + 6000)
+        .await
+        .expect("the recovered source did not publish");
+    assert_eq!(recovered.available, ExecutorAvailability::Ok);
+    assert_eq!(recovered.observed_at, last_observed + 6000);
+    let _held = client.sources[0].slot.clone().try_acquire_owned().unwrap();
+    assert!(client
+        .poll_remote_executor(&mut poller, &remote, last_observed + 7000)
+        .await
+        .is_none());
 }
 
 #[tokio::test]

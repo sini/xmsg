@@ -80,6 +80,7 @@
       {"tests": 14, "desc": "public observer gate probes, observe() fixture, interval-close and serve tests"},
       {"tests": 2, "desc": "Mission Control transcript audit cursor migration and relay reply log canary tests"},
       {"tests": 1, "desc": "retained expired federation attachment returns gone"},
+      {"tests": 1, "desc": "remote executor polling interval startup floor"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

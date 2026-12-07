@@ -84,9 +84,9 @@ impl RemoteExecutorConfig {
                 "mission_control.remote_executors node '{node}' must name a direct source"
             ));
         }
-        if self.poll_ms == 0 {
+        if self.poll_ms < 1000 {
             return Err(format!(
-                "mission_control.remote_executors node '{node}': poll_ms must be > 0"
+                "mission_control.remote_executors node '{node}': poll_ms must be at least 1000"
             ));
         }
         if self.pane {
@@ -752,6 +752,7 @@ pub(crate) struct ExecutorPoller {
     last_templates: Vec<TemplateSummary>,
     last_truncated: bool,
     last_observed_at: i64,
+    consecutive_busy: u8,
 }
 
 impl ExecutorPoller {
@@ -764,6 +765,7 @@ impl ExecutorPoller {
             last_templates: Vec::new(),
             last_truncated: false,
             last_observed_at: 0,
+            consecutive_busy: 0,
         }
     }
 
@@ -783,12 +785,19 @@ impl ExecutorPoller {
         serde_json::to_value(list_call(request_id).request).unwrap_or_default()
     }
 
+    pub(crate) fn remote_busy(&mut self, now_ms: i64) -> Option<ExecutorView> {
+        self.consecutive_busy = self.consecutive_busy.saturating_add(1);
+        (self.consecutive_busy == 5)
+            .then(|| self.unavailable(ExecutorAvailability::Unreachable, now_ms))
+    }
+
     pub(crate) fn view(
         &mut self,
         req_id: &str,
         reply: Result<WireReply<ControlReply>, ExchangeError>,
         now_ms: i64,
     ) -> ExecutorView {
+        self.consecutive_busy = 0;
         match reply {
             Ok(WireReply::Ok { result }) => {
                 if result.request_id != req_id
