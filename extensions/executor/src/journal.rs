@@ -302,13 +302,6 @@ impl Journal {
             .and_then(|principal| principal.remote_caller())
             .filter(|_| is_remote_effect(request));
         if let Some(reply) = replay(&tx, principal, &request.request_id, input)? {
-            if remote_effect.is_some() {
-                crate::caller_admission::require_record_not_revoked(
-                    &tx,
-                    crate::caller_policy::REMOTE_RECORD,
-                    1,
-                )?;
-            }
             audit(
                 &tx,
                 principal,

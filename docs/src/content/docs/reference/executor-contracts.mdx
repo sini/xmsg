@@ -1109,8 +1109,9 @@ caller receipt (`record_id: "remote"`, `scope: {"source": "remote", "peer"}`)
 name it, and the effect-time recheck accepts exactly the owner receipt or this
 remote shape. A receipt rewritten to `owner` fails both. Revoking the caller
 record `remote` ends every remote admission. `requested_at` is in Unix
-milliseconds. The collector preserves the original value for each
-`dispatch` or `stop` retry. The executor checks replay first, then refuses new
+milliseconds. The node requires the original value on `dispatch` and `stop`.
+Collector support for sending that value on each retry is planned. The
+executor checks replay first, then refuses new
 effect requests older than `remote_request_max_age_secs` (default 86400) or
 more than `remote_clock_skew_secs` into the future (default 30). Remote `approve` and
 `events` are refused (`not_supported`) for now.

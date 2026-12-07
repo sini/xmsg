@@ -373,7 +373,7 @@ fn require_not_revoked(
 ) -> Result<(), ErrorCode> {
     require_record_not_revoked(db, reference.id(), reference.revision())
 }
-pub(crate) fn require_record_not_revoked(
+fn require_record_not_revoked(
     db: &rusqlite::Connection,
     record_id: &str,
     record_revision: u64,

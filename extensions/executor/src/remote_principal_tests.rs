@@ -400,28 +400,123 @@ fn node_sessions_accepts_stop_but_refuses_dispatch_and_later_verbs() {
     }
 }
 
-// Remote decide and live view are not accepted in this version: refused before admission.
 #[test]
-fn remote_approve_and_events_are_not_supported_yet() {
+fn executor_remote_gate_refuses_every_unstaged_verb_before_admission() {
     let f = base();
     let service = service(&configuration(&f, true, vec![]));
-    let approve = json!({"version":1,"request_id":"ap","target":{"kind":"turn","session_id":"session-1","generation":1,"turn_id":"turn-1"},
-        "verb":"approve","args":{"approval_id":"a","operation_digest":"0".repeat(64),"policy_revision":"r",
-        "expires_at":4_000_000_000_000_i64,"option_id":"o","decision":"allow_once"},"deadline":null});
-    let events = json!({"version":1,"request_id":"ev","target":{"kind":"execution","session_id":"session-1","generation":1},
-        "verb":"events","args":{"after":0,"max_events":8,"max_text_bytes":1024},"deadline":null});
-    for request in [approve, events] {
-        let reply = as_remote(&service, request.clone());
-        assert_eq!(reply["code"], "not_supported", "{request}: {reply}");
+    let execution = json!({"kind":"execution","session_id":"session-1","generation":1});
+    let turn = json!({"kind":"turn","session_id":"session-1","generation":1,"turn_id":"turn-1"});
+    for (verb, target, args) in [
+        ("send", &execution, json!({"text":"fixture"})),
+        ("steer", &turn, json!({"text":"fixture"})),
+        ("interrupt", &turn, json!({})),
+        ("resume", &execution, json!({"kind":"reconnect"})),
+        ("replace", &execution, json!({"reason":"operator"})),
+        (
+            "approve",
+            &turn,
+            json!({"approval_id":"a","operation_digest":"0".repeat(64),
+            "policy_revision":"r","expires_at":4_000_000_000_000_i64,"option_id":"o","decision":"allow_once"}),
+        ),
+        (
+            "events",
+            &execution,
+            json!({"after":0,"max_events":8,"max_text_bytes":1024}),
+        ),
+    ] {
+        let request = json!({"version":1,"request_id":"unstaged","target":target,"verb":verb,"args":args,"deadline":null});
+        let reply = as_remote(&service, request);
+        assert_eq!(reply["code"], "not_supported", "{verb}: {reply}");
         let journal = service.journal.lock().unwrap();
         for table in ["admissions", "audit"] {
             let rows: i64 = journal
                 .db
                 .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(rows, 0, "{table} after {request}");
+            assert_eq!(rows, 0, "{table} after {verb}");
         }
     }
+}
+
+fn revoke_remote(service: &ControlService) {
+    service
+        .admin(
+            peer(),
+            OWNER_PROOF,
+            AdminCommand::RevokeCallerQualification {
+                request_id: "revoke".into(),
+                expected_revision: 1,
+                record_id: REMOTE_RECORD.into(),
+                record_revision: 1,
+            },
+            NOW,
+        )
+        .unwrap();
+}
+
+#[test]
+fn remote_incumbent_replays_its_receipt_after_revocation() {
+    let f = base();
+    let service = service(&configuration(
+        &f,
+        true,
+        vec![grant(REMOTE, Verb::Dispatch, team())],
+    ));
+    let request = dispatch_request("replay-me");
+    let first = as_remote(&service, request.clone());
+    assert_eq!(state(&first), "allowed");
+    revoke_remote(&service);
+    let replay = as_remote(&service, request);
+    assert_eq!(replay["result"]["replayed"], true, "{replay}");
+    assert_eq!(replay["result"]["receipt"], first["result"]["receipt"]);
+    let rows: i64 = service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row("SELECT count(*) FROM admissions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+}
+
+#[test]
+fn remote_stop_checks_the_revoked_record_before_touching_the_execution() {
+    let f = base();
+    let service = service(&configuration(
+        &f,
+        true,
+        vec![grant(REMOTE, Verb::Stop, GrantTarget::NodeSessions {})],
+    ));
+    assert_eq!(
+        state(&as_owner(&service, dispatch_request("owner-d"))),
+        "allowed"
+    );
+    let stop = as_remote(
+        &service,
+        json!({"version":1,"request_id":"stop-1","target":{
+        "kind":"execution","session_id":"session-1","generation":1},"verb":"stop","args":{},"deadline":null}),
+    );
+    assert_eq!(state(&stop), "allowed");
+    let id: i64 = service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT id FROM admissions WHERE request_id='stop-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(matches!(
+        service.journal.lock().unwrap().authorize_stop(id, NOW),
+        Err(ErrorCode::UnknownTarget)
+    ));
+    revoke_remote(&service);
+    assert!(matches!(
+        service.journal.lock().unwrap().authorize_stop(id, NOW),
+        Err(ErrorCode::GrantDenied)
+    ));
 }
 
 // The daemon's executor leg, pinned by the shared vector the daemon's own test produces.
