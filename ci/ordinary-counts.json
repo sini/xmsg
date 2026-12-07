@@ -269,8 +269,8 @@
         "desc": "Mission Control stale-session logout test"
       },
       {
-        "tests": 1,
-        "desc": "online backup progress under sustained writes test"
+        "tests": 2,
+        "desc": "online backup progress, integrity, and held-lock tests"
       }
     ]
   },

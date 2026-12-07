@@ -317,4 +317,46 @@ fn dcnm_online_backup_makes_progress_under_sustained_writes() {
         .expect("online backup livelocked under sustained 1ms writes (timed out at 5s)")
         .unwrap();
     assert_eq!(verify_backup_dir(&backup_dir).unwrap(), manifest);
+
+    let ro = Connection::open_with_flags(
+        backup_dir.join("primary.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let integrity: String = ro
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+    let count: i64 = ro
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert!(count >= 3000, "expected >= 3000 rows, got {count}");
+}
+
+#[test]
+fn dcnm_online_backup_final_step_held_lock_returns_err() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("xmsg.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = DELETE;").unwrap();
+        xmsg::storage::init_db(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO messages(id, created_at, session_id, from_name, bytes, outcome) VALUES('lock-1', 1700000000, 's1', 'a', 10, 'queued')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Hold an exclusive lock on the DELETE-mode source DB so backup_step returns Busy.
+    let holder = Connection::open(&db_path).unwrap();
+    holder.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+    let backup_dir = dir.path().join("backup-locked");
+    let res = backup_to_dir(&db_path, None, &backup_dir);
+    assert!(
+        res.is_err(),
+        "backup must return Err when source remains exclusively locked, not silent Ok: {res:?}"
+    );
+    drop(holder);
 }
