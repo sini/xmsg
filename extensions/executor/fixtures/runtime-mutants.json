@@ -122,8 +122,8 @@
   {
     "id": "runtime-approval-confirmation-freshness",
     "file": "extensions/executor/src/approval.rs",
-    "needle": "            || !now\n                .checked_sub(self.confirmed_at)\n                .is_some_and(|age| (0..=30).contains(&age))",
-    "replacement": "            || false",
+    "needle": "        match now.checked_sub(self.confirmed_at) {\n            Some(0..=30) => Ok(()),\n            Some(31..) => Err(ErrorCode::DeadlineExpired),\n            _ => Err(ErrorCode::ApprovalChannelRequired),\n        }",
+    "replacement": "        Ok(())",
     "test": "approval_confirmation_freshness_is_checked_before_native_consumption",
     "test_module": "lifecycle::tests",
     "test_file": "extensions/executor/src/lifecycle_tests.rs",
