@@ -1122,7 +1122,9 @@ arguments, grant the direct collector peer `approve`, and configure an
 executor `approve` grant for its remote principal. Keep the credential file on the
 executor node. The collector sends the turn selector, approval ID, operation
 digest and allow-once option ID with the action's Unix-millisecond
-`requested_at`. Remote Decide from the Mission Control browser is planned.
+`requested_at`. Approval confirmations are valid for up to 30 seconds.
+The node caps future timestamps at its own current time. Remote Decide
+from the Mission Control browser is planned.
 
 Then list the node in the collector's `mission_control.remote_executors`:
 

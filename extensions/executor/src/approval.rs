@@ -21,15 +21,14 @@ impl ApprovalChannelConfirmation {
         let Action::Approve(args) = &request.action else {
             return Err(ErrorCode::ApprovalChannelRequired);
         };
-        if self.approval_id != args.approval_id
-            || self.operation_digest != args.operation_digest
-            || !now
-                .checked_sub(self.confirmed_at)
-                .is_some_and(|age| (0..=30).contains(&age))
-        {
+        if self.approval_id != args.approval_id || self.operation_digest != args.operation_digest {
             return Err(ErrorCode::ApprovalChannelRequired);
         }
-        Ok(())
+        match now.checked_sub(self.confirmed_at) {
+            Some(0..=30) => Ok(()),
+            Some(31..) => Err(ErrorCode::DeadlineExpired),
+            _ => Err(ErrorCode::ApprovalChannelRequired),
+        }
     }
 }
 
@@ -1173,8 +1172,20 @@ mod tests {
             Err(ErrorCode::ApprovalChannelRequired)
         );
         confirmation.operation_digest = "digest".into();
-        assert!(confirmation.validate(&request, 131).is_err());
-        assert!(confirmation.validate(&request, 99).is_err());
+        assert_eq!(confirmation.validate(&request, 130), Ok(()));
+        assert_eq!(
+            confirmation.validate(&request, 131),
+            Err(ErrorCode::DeadlineExpired)
+        );
+        assert_eq!(
+            confirmation.validate(&request, 99),
+            Err(ErrorCode::ApprovalChannelRequired)
+        );
+        confirmation.operation_digest = "other".into();
+        assert_eq!(
+            confirmation.validate(&request, 131),
+            Err(ErrorCode::ApprovalChannelRequired)
+        );
         assert!(serde_json::from_value::<ApprovalChannelDecisionCall>(
             serde_json::json!({"request":request,"yes":true})
         )

@@ -511,7 +511,9 @@ fn forward_approval(
         expires_at: pending.expires_at,
         option_id: &args.option_id,
         decision: "allow_once",
-        confirmed_at: requested_at.div_euclid(1_000),
+        confirmed_at: requested_at
+            .div_euclid(1_000)
+            .min(chrono::Utc::now().timestamp()),
         carrier: Some(&carrier),
     })
     .map_err(|_| invalid())?;

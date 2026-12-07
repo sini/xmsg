@@ -6934,3 +6934,155 @@ fn remote_approval_needs_an_explicit_grant_before_it_consumes_pending() {
     assert_eq!(decider["carrier"]["actor"], remote);
     assert_eq!(decider["carrier"]["issuer"], "collector");
 }
+
+const REMOTE_APPROVER: &str = "remote:collector/https://issuer.example.test#subject";
+
+fn remote_approval_with_grant(
+    f: &mut Fixture,
+    principal: &str,
+    target: crate::auth::GrantTarget,
+) -> crate::approval::ApprovalChannelDecisionCall {
+    let mut call = pending_decision(f);
+    call.carrier = Some(crate::approval::ApprovalChannelCarrier::MissionControl {
+        issuer: "collector".into(),
+        subject: "https://issuer.example.test#subject".into(),
+        actor: REMOTE_APPROVER.into(),
+    });
+    let journal = f.service.journal.lock().unwrap();
+    let body: String = journal
+        .db
+        .query_row("SELECT body FROM configuration", [], |row| row.get(0))
+        .unwrap();
+    let mut configuration: OwnerConfig = serde_json::from_str(&body).unwrap();
+    configuration.grants.push(crate::auth::Grant {
+        principal: principal.into(),
+        verb: crate::protocol::Verb::Approve,
+        target,
+    });
+    configuration.validate_with_bridge(true).unwrap();
+    journal
+        .db
+        .execute(
+            "UPDATE configuration SET body=?1",
+            [serde_json::to_string(&configuration).unwrap()],
+        )
+        .unwrap();
+    call
+}
+
+#[test]
+fn remote_approval_checks_revocation_before_consuming_pending() {
+    let mut f = fixture();
+    let call = remote_approval_with_grant(
+        &mut f,
+        REMOTE_APPROVER,
+        crate::auth::GrantTarget::NodeSessions {},
+    );
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute("INSERT INTO caller_revocations VALUES('remote',1,0)", [])
+        .unwrap();
+    let result = f.service.native_approval(peer(), APPROVAL_PROOF, call);
+    assert!(
+        matches!(result, Err(ErrorCode::CallerQualificationUnavailable)),
+        "{result:?}"
+    );
+    assert_eq!(decision_count(&f), 0);
+    assert!(attention_status(&f).attention.pending_approval.is_some());
+}
+
+#[test]
+fn remote_approval_grant_must_match_target_and_principal() {
+    use crate::auth::GrantTarget;
+    for (principal, target, allowed) in [
+        (
+            REMOTE_APPROVER,
+            GrantTarget::Session {
+                session_id: "session-other".into(),
+                generation: 1,
+            },
+            false,
+        ),
+        (
+            REMOTE_APPROVER,
+            GrantTarget::Session {
+                session_id: "session-1".into(),
+                generation: 2,
+            },
+            false,
+        ),
+        (
+            REMOTE_APPROVER,
+            GrantTarget::Turn {
+                session_id: "session-1".into(),
+                generation: 1,
+                turn_id: "turn-other".into(),
+            },
+            false,
+        ),
+        (
+            REMOTE_APPROVER,
+            GrantTarget::Turn {
+                session_id: "session-1".into(),
+                generation: 2,
+                turn_id: "turn-2".into(),
+            },
+            false,
+        ),
+        (
+            REMOTE_APPROVER,
+            GrantTarget::Team {
+                team_id: "team".into(),
+            },
+            false,
+        ),
+        (
+            "remote:collector/https://issuer.example.test#other",
+            GrantTarget::NodeSessions {},
+            false,
+        ),
+        (
+            "remote:other-peer/https://issuer.example.test#subject",
+            GrantTarget::NodeSessions {},
+            false,
+        ),
+        (
+            REMOTE_APPROVER,
+            GrantTarget::Session {
+                session_id: "session-1".into(),
+                generation: 1,
+            },
+            true,
+        ),
+        (
+            REMOTE_APPROVER,
+            GrantTarget::Turn {
+                session_id: "session-1".into(),
+                generation: 1,
+                turn_id: "turn-2".into(),
+            },
+            true,
+        ),
+        (REMOTE_APPROVER, GrantTarget::NodeSessions {}, true),
+    ] {
+        let mut f = fixture();
+        let call = remote_approval_with_grant(&mut f, principal, target.clone());
+        let result = f.service.native_approval(peer(), APPROVAL_PROOF, call);
+        if allowed {
+            assert!(result.is_ok(), "{principal} {target:?}: {result:?}");
+        } else {
+            assert!(
+                matches!(result, Err(ErrorCode::GrantDenied)),
+                "{principal} {target:?}: {result:?}"
+            );
+        }
+        assert_eq!(decision_count(&f), i64::from(allowed));
+        assert_eq!(
+            attention_status(&f).attention.pending_approval.is_none(),
+            allowed
+        );
+    }
+}

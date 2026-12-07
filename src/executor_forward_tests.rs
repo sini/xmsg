@@ -5,7 +5,7 @@ use crate::fed::{AuthenticatedPeer, FedState, PeersMap, RateLimiter};
 use axum::body::{to_bytes, Body};
 use axum::http::Request;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -887,9 +887,9 @@ fn route_answers_map_onto_the_local_outcomes() {
     ));
 }
 
-#[tokio::test]
-async fn remote_approve_matches_pending_on_node_and_never_forwards_the_proof() {
-    const PROOF: &str = "synthetic-approval-proof-canary";
+const APPROVAL_PROOF: &str = "synthetic-approval-proof-canary";
+
+fn approval_node() -> (Node, tempfile::TempDir, UnixListener) {
     let node = Node::new(json!({"allow":["observe","approve"],"targets":["session-1"]}));
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -898,7 +898,7 @@ async fn remote_approve_matches_pending_on_node_and_never_forwards_the_proof() {
     let listener = UnixListener::bind(&socket).unwrap();
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
     let credential_file = root.join("proof");
-    std::fs::write(&credential_file, PROOF).unwrap();
+    std::fs::write(&credential_file, APPROVAL_PROOF).unwrap();
     std::fs::set_permissions(&credential_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     crate::executor_forward::install(
         &node.fed.db,
@@ -912,37 +912,60 @@ async fn remote_approve_matches_pending_on_node_and_never_forwards_the_proof() {
             effect_retention_secs: crate::executor_forward::DEFAULT_EFFECT_RETENTION_SECS,
         },
     );
-    let now = chrono::Utc::now();
-    let expires = now.timestamp() + 60;
-    let handoffs = std::thread::spawn(move || {
-        let mut observed = Vec::new();
-        for reply in [
-            json!({"status":"ok","result":{
-                "approval_id":"approval-1","binding":{"identity":{"session_id":"session-1","generation":1}},
-                "turn_id":"turn-1","operation_digest":"digest-1","policy_revision":7,
-                "expires_at":expires,"options":[{"option_id":"once","kind":"allow_once"}]
-            }}),
-            json!({"status":"error","code":"grant_denied"}),
-        ] {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut reader = BufReader::new(&stream);
-            let mut proof = String::new();
-            let mut body = String::new();
-            reader.read_line(&mut proof).unwrap();
-            reader.read_line(&mut body).unwrap();
-            assert_eq!(proof.trim_end(), PROOF);
-            observed.push(serde_json::from_str::<Value>(&body).unwrap());
-            writeln!(&mut stream, "{reply}").unwrap();
-        }
-        observed
-    });
+    (node, dir, listener)
+}
+
+fn approve(requested_at: i64) -> Value {
     let mut body = call(json!({"version":1,"request_id":"mc-approve-1",
         "target":{"kind":"turn","session_id":"session-1","generation":1,"turn_id":"turn-1"},
         "verb":"approve","args":{"approval_id":"approval-1","operation_digest":"digest-1","option_id":"once"}}));
-    body["requested_at"] = json!(now.timestamp_millis());
+    body["requested_at"] = json!(requested_at);
+    body
+}
+
+fn pending_approval(expires_at: i64) -> Value {
+    json!({"status":"ok","result":{
+        "approval_id":"approval-1","binding":{"identity":{"session_id":"session-1","generation":1}},
+        "turn_id":"turn-1","operation_digest":"digest-1","policy_revision":7,
+        "expires_at":expires_at,"options":[{"option_id":"once","kind":"allow_once"}]
+    }})
+}
+
+fn reply_to_approval_call(listener: &UnixListener, reply: &Value) -> Value {
+    let (mut stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut reader = BufReader::new(&stream);
+    let mut proof = String::new();
+    let mut body = String::new();
+    reader.read_line(&mut proof).unwrap();
+    reader.read_line(&mut body).unwrap();
+    assert_eq!(proof.trim_end(), APPROVAL_PROOF);
+    writeln!(&mut stream, "{reply}").unwrap();
+    serde_json::from_str(&body).unwrap()
+}
+
+fn assert_no_approval_connection(listener: &UnixListener) {
+    listener.set_nonblocking(true).unwrap();
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "unexpected approval socket connection"
+    );
+}
+
+#[tokio::test]
+async fn remote_approve_matches_pending_on_node_and_never_forwards_the_proof() {
+    let (node, _dir, listener) = approval_node();
+    let now = chrono::Utc::now();
+    let expires = now.timestamp() + 60;
+    let handoffs = std::thread::spawn(move || {
+        [
+            reply_to_approval_call(&listener, &pending_approval(expires)),
+            reply_to_approval_call(&listener, &json!({"status":"error","code":"grant_denied"})),
+        ]
+    });
+    let body = approve(now.timestamp_millis() + 2_000);
     let response = post(&node.fed, &node.router, &body).await;
     assert_eq!(
         response,
@@ -956,9 +979,78 @@ async fn remote_approve_matches_pending_on_node_and_never_forwards_the_proof() {
     assert_eq!(calls[1]["carrier"]["actor"], PRINCIPAL);
     assert_eq!(calls[1]["request"]["args"]["policy_revision"], "7");
     assert_eq!(calls[1]["request"]["args"]["expires_at"], expires);
+    let confirmed_at = calls[1]["confirmation"]["confirmed_at"].as_i64().unwrap();
+    let node_time = now.timestamp()..=chrono::Utc::now().timestamp();
+    assert!(
+        node_time.contains(&confirmed_at),
+        "confirmed_at {confirmed_at} is outside the node clock interval {node_time:?}"
+    );
     assert_eq!(node.connections(), 0);
-    assert!(format!("{PROOF} {response}").contains(PROOF));
-    assert!(!format!("{body} {response} {:?}", node.audit()).contains(PROOF));
+    assert!(format!("{APPROVAL_PROOF} {response}").contains(APPROVAL_PROOF));
+    assert!(!format!("{body} {response} {:?}", node.audit()).contains(APPROVAL_PROOF));
+}
+
+#[tokio::test]
+async fn remote_approve_refuses_member_before_connecting() {
+    let (node, _dir, listener) = approval_node();
+    let mut body = approve(chrono::Utc::now().timestamp_millis());
+    body["actor"]["class"] = json!("member");
+    let response = post(&node.fed, &node.router, &body).await;
+    assert_no_approval_connection(&listener);
+    assert_eq!(response, refused());
+    assert_eq!(
+        node.audit().last().unwrap().2.as_deref(),
+        Some("approval_owner_required")
+    );
+}
+
+#[tokio::test]
+async fn remote_approve_rechecks_peers_after_pending_before_decide_write() {
+    let (node, _dir, listener) = approval_node();
+    let controls = crate::observe_fed::test_hooks::controls(&node.fed);
+    controls.before_forward.arm(1);
+    let now = chrono::Utc::now();
+    let handoff = std::thread::spawn(move || {
+        let call = reply_to_approval_call(&listener, &pending_approval(now.timestamp() + 60));
+        (listener, call)
+    });
+    let request = {
+        let (fed, router) = (node.fed.clone(), node.router.clone());
+        tokio::spawn(async move { post(&fed, &router, &approve(now.timestamp_millis())).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), controls.before_forward.wait_for(1))
+        .await
+        .expect("the approval never reached the decide recheck");
+    node.fed.fixture_replace_initial_peers(peers(observer()));
+    controls.before_forward.release();
+
+    let response = request.await.unwrap();
+    let (listener, call) = handoff.join().unwrap();
+    assert_eq!(
+        call,
+        json!({"operation":"pending","session_id":"session-1","generation":1})
+    );
+    listener.set_nonblocking(true).unwrap();
+    match listener.accept() {
+        Ok((mut stream, _)) => {
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            assert_eq!(
+                stream.read(&mut [0]).unwrap(),
+                0,
+                "decide wrote to the approval socket"
+            );
+        }
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock),
+    }
+    assert_no_approval_connection(&listener);
+    assert_eq!(response, refused());
+    assert_eq!(
+        node.audit().last().unwrap().2.as_deref(),
+        Some("peers_changed")
+    );
 }
 
 #[tokio::test]
