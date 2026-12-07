@@ -1130,7 +1130,11 @@ remote caller revocation before recording a new decision. The node caps a
 future confirmation timestamp at its current time. The executor accepts a
 confirmation up to 30 seconds old and reports `deadline_expired` after
 that window. The approval credential stays on the node. The executor
-lifecycle socket returns `not_supported` for remote `approve`.
+lifecycle socket returns `not_supported` for remote `approve`. The node's
+`approval_review` read through the federated executor route also requires
+the peer's `approve` right and the exact remote grant. It returns the
+approval binding, safe tool label and allow-once option. Remote Deny uses
+`decision: "deny"` and `option_id: "@cancel"` with the same binding checks.
 
 A remote principal finds only the grants written for it. Without one it sees
 only the sessions it dispatched. The opt-in grant target

@@ -47,6 +47,14 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		evidence: [{ path: 'src/executor_forward.rs', anchor: 'fn forward_approval' }],
 		note: 'Off by default. The approval socket and credential are configured on the executor node.',
 	},
+	'mission-control.remote-executor-decide': {
+		id: 'mission-control.remote-executor-decide',
+		title: 'Mission Control remote Approve and Deny',
+		owner: 'sini',
+		plannedSince: '2026-12-07',
+		evidence: [{ path: 'src/mission_control/command.rs', anchor: 'async fn submit_remote_decide' }],
+		note: 'Off by default. A direct node, its local approval channel, and explicit peer and executor grants are required.',
+	},
 	'harness.codex-transcript-reader': {
 		id: 'harness.codex-transcript-reader',
 		title: 'Codex transcript drilldown',

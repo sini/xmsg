@@ -290,6 +290,7 @@ impl Drop for Driver {
 }
 
 struct EffectWrite {
+    effect_slot: bool,
     pre_write: Box<dyn Fn() -> bool + Send + Sync>,
     written: AtomicBool,
     withdrawn: AtomicBool,
@@ -602,8 +603,30 @@ impl Client {
         body: &serde_json::Value,
         pre_write: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Vec<u8>, crate::mission_control::executor_wire::ExchangeError> {
+        self.executor_guarded_request(node, body, pre_write, true)
+            .await
+    }
+
+    pub(crate) async fn executor_review(
+        &self,
+        node: &str,
+        body: &serde_json::Value,
+        pre_write: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Vec<u8>, crate::mission_control::executor_wire::ExchangeError> {
+        self.executor_guarded_request(node, body, pre_write, false)
+            .await
+    }
+
+    async fn executor_guarded_request(
+        &self,
+        node: &str,
+        body: &serde_json::Value,
+        pre_write: impl Fn() -> bool + Send + Sync + 'static,
+        effect_slot: bool,
+    ) -> Result<Vec<u8>, crate::mission_control::executor_wire::ExchangeError> {
         use crate::mission_control::executor_wire::ExchangeError;
         let effect = Arc::new(EffectWrite {
+            effect_slot,
             pre_write: Box::new(pre_write),
             written: AtomicBool::new(false),
             withdrawn: AtomicBool::new(false),
@@ -718,7 +741,7 @@ impl Client {
         } else {
             path
         };
-        let source_slot = if effect.is_some() {
+        let source_slot = if effect.as_ref().is_some_and(|request| request.effect_slot) {
             &source.effect_slot
         } else {
             &source.slot
