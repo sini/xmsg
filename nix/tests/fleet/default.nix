@@ -1280,6 +1280,23 @@ let
         }
       )
     )
+    (expectFault "F8 observePublic without observe"
+      "F8: grant 'alice.hub' -> 'bob.desk' observePublic requires observe in allow"
+      (
+        baseFleet
+        // {
+          grants = baseFleet.grants // {
+            "alice.hub" = baseFleet.grants."alice.hub" // {
+              "bob.desk" = {
+                replace = true;
+                allow = [ "send" ];
+                observePublic = true;
+              };
+            };
+          };
+        }
+      )
+    )
     (expectFault "F8 executor right without observe"
       "F8: grant 'alice.hub' -> 'alice.collector' executor rights require observe in allow"
       (
@@ -2066,6 +2083,88 @@ let
     }
   ];
 
+  publicFleet = serviceAndLeafObserveFleet // {
+    grants = serviceAndLeafObserveFleet.grants // {
+      "genie-guard.leaves" = serviceAndLeafObserveFleet.grants."genie-guard.leaves" // {
+        "sini.collector" = {
+          allow = [ "observe" ];
+          observePublic = true;
+        };
+      };
+      "matrix-xmsg.bitstream"."sini.collector" = {
+        allow = [ "observe" ];
+        observePublic = true;
+      };
+    };
+  };
+  publicLeafOnlyFleet = serviceAndLeafObserveFleet // {
+    grants = serviceAndLeafObserveFleet.grants // {
+      "genie-guard.leaves" = serviceAndLeafObserveFleet.grants."genie-guard.leaves" // {
+        "sini.collector" = {
+          allow = [ "observe" ];
+          observePublic = true;
+        };
+      };
+    };
+  };
+  publicChecks = [
+    {
+      name = "observePublic grant passes fleet.check";
+      ok = fleet.check publicFleet == [ ] && fleet.check publicLeafOnlyFleet == [ ];
+    }
+    {
+      name = "observePublic renders observe_public on direct, leaf and hub entries";
+      ok =
+        map (self: (collectorEntry publicFleet self).observe_public or null) [
+          "matrix-xmsg.bitstream"
+          "genie-guard.leaves"
+          "sini.cortex"
+        ] == [
+          true
+          true
+          true
+        ];
+    }
+    {
+      name = "observePublic on a relayed leaf reaches the hub without a direct grant";
+      ok =
+        map (self: (collectorEntry publicLeafOnlyFleet self).observe_public or null) [
+          "matrix-xmsg.bitstream"
+          "genie-guard.leaves"
+          "sini.cortex"
+        ] == [
+          null
+          true
+          true
+        ];
+    }
+    {
+      name = "observe_public is absent without observePublic";
+      ok =
+        map (self: (collectorEntry serviceAndLeafObserveFleet self) ? observe_public) [
+          "matrix-xmsg.bitstream"
+          "genie-guard.leaves"
+          "sini.cortex"
+        ] == [
+          false
+          false
+          false
+        ];
+    }
+    {
+      name = "checkFinal accepts the derived observe_public rendering";
+      ok =
+        fleet.checkFinal {
+          value = publicFleet;
+          self = "matrix-xmsg.bitstream";
+          file = fleet.peersRenderedFor {
+            fleet = publicFleet;
+            self = "matrix-xmsg.bitstream";
+          };
+        } == [ ];
+    }
+  ];
+
   allChecks =
     libChecks
     ++ goldenChecks
@@ -2075,7 +2174,8 @@ let
     ++ u2Checks
     ++ serviceAndLeafObserveChecks
     ++ transcriptChecks
-    ++ publicOverridesChecks;
+    ++ publicOverridesChecks
+    ++ publicChecks;
   failures = lib.filter (c: !c.ok) allChecks;
 in
 if failures == [ ] then

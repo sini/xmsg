@@ -215,7 +215,10 @@ Each `peers` entry takes the same field names as an entry in the
 [peers file](/concepts/federation/#entry-fields). `pinFromCert` is extra: it computes `pin` at
 build time, `observeLabels` (boolean, default `false`) emits `observe_labels = true` only
 when enabled and requires `"observe"` in `allow`, `observeTranscript` (boolean, default
-`false`) does the same for `observe_transcript = true`, and `defaultRoute` (boolean, default `false`)
+`false`) does the same for `observe_transcript = true`, `observePublic` (boolean, default
+`false`) does the same for `observe_public = true`, `observePublicOverrides` (boolean,
+default `false`) does the same for `observe_public_overrides = true`, and `defaultRoute`
+(boolean, default `false`)
 emits `default_route = true` only when true. These limits apply:
 
 - **`address` is optional.** Leave it unset on a `leaf = true` entry, which the hub never dials;
