@@ -1602,7 +1602,8 @@ async fn events_and_pane_budgets_are_independent() {
             reply.clone(),
             |_| Box::new(|| {}),
         );
-        let (held, other): (fn() -> Value, fn() -> Value) = if pane_first {
+        type PaneOrEventsCall = fn() -> Value;
+        let (held, other): (PaneOrEventsCall, PaneOrEventsCall) = if pane_first {
             (pane, events_call)
         } else {
             (events_call, pane)
