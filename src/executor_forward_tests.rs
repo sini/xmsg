@@ -308,7 +308,10 @@ async fn peers_swapped_before_the_forward_refuse_with_no_byte_written() {
         let (fed, router) = (node.fed.clone(), node.router.clone());
         tokio::spawn(async move { post(&fed, &router, &call(list())).await })
     };
-    controls.before_forward.wait_for(1).await;
+    // Bounded, so a forward that never reaches its recheck fails here instead of hanging.
+    tokio::time::timeout(Duration::from_secs(10), controls.before_forward.wait_for(1))
+        .await
+        .expect("the forward never reached its pre-write recheck");
     node.fed.fixture_replace_initial_peers(peers(observer()));
     controls.before_forward.release();
     assert_eq!(pending.await.unwrap(), refused());
