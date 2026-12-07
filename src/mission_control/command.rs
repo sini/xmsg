@@ -338,6 +338,10 @@ impl Commands {
         let _ = self.remote_client.set(client);
     }
 
+    pub(super) fn remote_client(&self) -> Option<Arc<crate::observe_collector_net::Client>> {
+        self.remote_client.get().cloned()
+    }
+
     pub(super) fn is_remote(&self, node: &str) -> bool {
         self.remotes.iter().any(|config| config.node == node)
     }

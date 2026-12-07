@@ -1114,8 +1114,8 @@ The collector stores that value once and uses the stored value when submitting.
 It does not automatically retry submissions. The executor checks
 replay first, then refuses new
 effect requests older than `remote_request_max_age_secs` (default 86400) or
-more than `remote_clock_skew_secs` into the future (default 30). Remote
-`events` are refused (`not_supported`) for now.
+more than `remote_clock_skew_secs` into the future (default 30). Planned remote `events` requires
+an explicit `events` grant and a current remote caller record on every read.
 
 #### Remote approval
 
@@ -1135,7 +1135,7 @@ lifecycle socket returns `not_supported` for remote `approve`.
 A remote principal finds only the grants written for it. Without one it sees
 only the sessions it dispatched. The opt-in grant target
 `{"kind": "node_sessions"}` matches every execution and turn on this executor,
-whoever dispatched it; it loads only with `status`, `result`, `stop`, or `approve`, so a
+whoever dispatched it; it loads only with `status`, `result`, `stop`, `approve`, or `events`, so a
 `node_sessions` grant with any other verb, `dispatch` included, is a
 configuration error. It never makes the caller `owner`.
 

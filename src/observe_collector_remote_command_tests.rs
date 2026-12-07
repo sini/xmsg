@@ -426,3 +426,132 @@ async fn r2c_dispatch_and_stop_over_mutual_tls_use_the_current_browser_owner() {
         .collect();
     assert_eq!(node_audit, expected);
 }
+
+#[tokio::test]
+async fn r4_remote_live_view_requires_owner_and_ends_on_withdrawal() {
+    let source = crate::observe_collector_net::tests::Fixture::new().await;
+    let client = Arc::new(Client::new(&source.load().unwrap()).unwrap());
+    let node = client.sources[0].node.clone();
+    let directory = private_tempdir();
+    let oidc =
+        crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs()).await;
+    let mut settings = crate::mission_control::tests::config(&oidc.issuer());
+    settings.remote_executors.push(RemoteExecutorConfig {
+        node: node.clone(),
+        observe: true,
+        commands: vec![],
+        live_view: true,
+        pane: false,
+        actor: crate::mission_control::executor_wire::RemoteActorConfig {
+            iss: POLL_ISSUER.into(),
+            sub: POLL_SUBJECT.into(),
+        },
+        poll_ms: 5000,
+    });
+    let (issuer, authority, owner) = crate::mission_control::tests::remote_command_fixture(
+        &oidc,
+        &directory,
+        settings,
+        &node,
+        OWNER_SUBJECT,
+    )
+    .await;
+    issuer.set_remote_executor_client(client);
+    let collector = Fixture::command_fixture(issuer).await;
+    let machine = authority
+        .mint_machine(
+            &owner.record.principal,
+            "r4-machine",
+            vec![crate::mission_control::authority::Scope::Fleet],
+            None,
+            60,
+        )
+        .unwrap();
+    let dial = |cookie: bool| {
+        let mut req = format!(
+            "{}/v1/mission-control/session",
+            collector.url.replace("http://", "ws://")
+        )
+        .into_client_request()
+        .unwrap();
+        req.headers_mut().insert(
+            "sec-websocket-protocol",
+            "xmsg.mission-control.v1".parse().unwrap(),
+        );
+        if cookie {
+            req.headers_mut().insert(
+                "cookie",
+                format!("__Host-mc_session={}", owner.handle)
+                    .parse()
+                    .unwrap(),
+            );
+            req.headers_mut()
+                .insert("origin", "https://collector.example".parse().unwrap());
+        } else {
+            req.headers_mut().insert(
+                "authorization",
+                format!("Bearer {}", machine.handle).parse().unwrap(),
+            );
+        }
+        async {
+            tokio::time::timeout(LIMIT, tokio_tungstenite::connect_async(req))
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+        }
+    };
+    let hello = json!({"v":1,"type":"hello","protocol":1,"capabilities":["observe","live_view"]});
+    let subscription = json!({"v":1,"type":"subscribe","sub":"r4","scope":{
+        "kind":"live_view","node":node,"session_id":"session-r4","generation":1
+    }});
+    let mut machine_ws = dial(false).await;
+    let machine_hello = exchange(&mut machine_ws, 1, hello.clone()).await;
+    assert_eq!(machine_hello["capabilities"], json!(["observe"]));
+    assert_eq!(
+        exchange(&mut machine_ws, 2, subscription.clone()).await["code"],
+        "not_found_or_denied"
+    );
+    assert!(source.ledger.lock().unwrap().is_empty());
+    drop(machine_ws);
+
+    const FIXTURE_ROW: &str = "synthetic remote-events fixture";
+    let allowed = serde_json::to_vec(&json!({"forwarded":true,"reply":{"status":"ok","result":{
+        "events":{"session_id":"session-r4","generation":1,"rows":[{"cursor":1,"kind":"message","text":FIXTURE_ROW}],
+            "next_after":1,"more":false}
+    }}})).unwrap();
+    source.set_responses(&[
+        ("200 OK", "", &allowed),
+        (
+            "200 OK",
+            "",
+            br#"{"forwarded":false,"code":"not_found_or_denied"}"#,
+        ),
+    ]);
+    let mut ws = dial(true).await;
+    let owner_hello = exchange(&mut ws, 1, hello).await;
+    assert_eq!(owner_hello["capabilities"], json!(["observe", "live_view"]));
+    assert_eq!(
+        exchange(&mut ws, 2, subscription).await["type"],
+        "subscribed"
+    );
+    let mut rows = 0;
+    let gap = tokio::time::timeout(LIMIT, async {
+        loop {
+            if let Message::Text(text) = ws.next().await.unwrap().unwrap() {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if value["type"] == "live_rows" && value["sub"] == "r4" {
+                    assert_eq!(value["rows"][0]["text"], FIXTURE_ROW);
+                    rows += 1;
+                } else if value["type"] == "gap" && value["sub"] == "r4" {
+                    assert!(!text.contains(FIXTURE_ROW));
+                    break value;
+                }
+            }
+        }
+    })
+    .await
+    .expect("withdrawn live view did not end");
+    assert_eq!(gap["reason"], "scope_changed");
+    assert_eq!(rows, 1);
+}

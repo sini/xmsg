@@ -217,6 +217,12 @@ async fn session(
         .live_view
         .clone()
         .filter(|_| super::live_view::entitled(&record));
+    let remote_live = super::live_view::remote_entitled(&record)
+        && issuer
+            .config
+            .remote_executors
+            .iter()
+            .any(|config| config.live_view);
     let transcript = record.class != super::authority::Class::Viewer
         && record
             .grants
@@ -239,7 +245,7 @@ async fn session(
     .into_iter()
     .filter(|name| *name != "executor" || observe_executor)
     .filter(|name| *name != "commands" || commands)
-    .filter(|name| *name != "live_view" || live_view.is_some())
+    .filter(|name| *name != "live_view" || live_view.is_some() || remote_live)
     .filter(|name| *name != "pane_view" || pane_config.is_some())
     .filter(|name| *name != "transcript" || transcript)
     .filter(|name| *name != "message_body" || super::authority::allows_message_body(&record, None))
@@ -261,6 +267,7 @@ async fn session(
     let observe_executor = capabilities.contains(&"executor");
     let commands = capabilities.contains(&"commands");
     let live_view = live_view.filter(|_| capabilities.contains(&"live_view"));
+    let remote_live = remote_live && capabilities.contains(&"live_view");
     if commands {
         let (sender, receiver) = tokio::sync::mpsc::channel(issuer.config.receipt_lane_max);
         let overloaded = Arc::new(tokio::sync::Notify::new());
@@ -596,15 +603,19 @@ async fn session(
                                     continue;
                                 }
                                 if let Scope::LiveView { node, session_id, generation } = scope {
-                                    let allowed = live_view.as_ref().is_some_and(|config| config.node == node)
-                                        && issuer.authority.masked_nodes().is_ok_and(|mask| !mask.contains(&node));
-                                    let Some(config) = live_view.as_ref().filter(|_| allowed) else {
+                                    let source = live_view.as_ref().filter(|config| config.node == node)
+                                        .map(|config| LiveSource::Local(config.lifecycle_socket.clone()))
+                                        .or_else(|| (remote_live && issuer.config.remote_executors.iter()
+                                            .any(|config| config.live_view && config.node == node))
+                                            .then_some(LiveSource::Remote));
+                                    let Some(source) = source.filter(|_| issuer.authority.masked_nodes()
+                                        .is_ok_and(|mask| !mask.contains(&node))) else {
                                         if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() { break; }
                                         continue;
                                     };
                                     if send_value(&mut socket,&writer,json!({"v":1,"type":"subscribed","re":id,"sub":sub,"mode":"snapshot","stream_epoch":"live"})).await.is_err() { break; }
-                                    let mut state = LiveSubscription { node, session_id, generation, after: 0, shown: None };
-                                    match live_poll(&mut socket, &writer, &config.lifecycle_socket, &sub, &mut state).await {
+                                    let mut state = LiveSubscription { source, node, session_id, generation, after: 0, shown: None };
+                                    match live_poll(&mut socket, &writer, &issuer, &record, &sub, &mut state).await {
                                         Ok(true) => { live.insert(sub, state); }
                                         Ok(false) => {}
                                         Err(()) => break,
@@ -670,10 +681,9 @@ async fn session(
                 }
             }
             _ = live_tick.tick(), if !live.is_empty() => {
-                let Some(config) = live_view.as_ref() else { break };
                 let mut ended = Vec::new();
                 for (sub, state) in &mut live {
-                    match live_poll(&mut socket, &writer, &config.lifecycle_socket, sub, state).await {
+                    match live_poll(&mut socket, &writer, &issuer, &record, sub, state).await {
                         Ok(true) => {}
                         Ok(false) => ended.push(sub.clone()),
                         Err(()) => return,
@@ -712,7 +722,13 @@ async fn finish_pending(socket: &mut Socket, writer: &SessionWriter) {
     }
 }
 
+enum LiveSource {
+    Local(std::path::PathBuf),
+    Remote,
+}
+
 struct LiveSubscription {
+    source: LiveSource,
     node: String,
     session_id: String,
     generation: u64,
@@ -726,25 +742,41 @@ struct LiveSubscription {
 async fn live_poll(
     socket: &mut Socket,
     writer: &SessionWriter,
-    lifecycle: &std::path::Path,
+    issuer: &Arc<Issuer>,
+    record: &Record,
     sub: &str,
     state: &mut LiveSubscription,
 ) -> Result<bool, ()> {
     use super::live_view::{read, Read};
     for _ in 0..4 {
-        let (path, session, generation, after) = (
-            lifecycle.to_path_buf(),
-            state.session_id.clone(),
-            state.generation,
-            state.after,
-        );
-        let page = tokio::task::spawn_blocking(move || read(&path, &session, generation, after))
-            .await
-            .unwrap_or_else(|_| Read::Failed("internal".into()));
+        let page = match &state.source {
+            LiveSource::Local(path) => {
+                let (path, session, generation, after) = (
+                    path.clone(),
+                    state.session_id.clone(),
+                    state.generation,
+                    state.after,
+                );
+                tokio::task::spawn_blocking(move || read(&path, &session, generation, after))
+                    .await
+                    .unwrap_or_else(|_| Read::Failed("internal".into()))
+            }
+            LiveSource::Remote => {
+                super::live_view::read_remote(
+                    issuer,
+                    record,
+                    &state.node,
+                    &state.session_id,
+                    state.generation,
+                    state.after,
+                )
+                .await
+            }
+        };
         let available = match &page {
             Read::Rows { .. } => "ok".to_owned(),
             Read::Failed(code) => code.clone(),
-            Read::Fenced => String::new(),
+            Read::Fenced | Read::Withdrawn => String::new(),
         };
         let unchanged = state.shown.as_ref() == Some(&available);
         let (message, more) = match page {
@@ -763,12 +795,17 @@ async fn live_poll(
                     more,
                 )
             }
-            Read::Fenced => {
+            Read::Fenced | Read::Withdrawn => {
+                let reason = if page == Read::Fenced {
+                    "generation_changed"
+                } else {
+                    "scope_changed"
+                };
                 send_value(
                     socket,
                     writer,
                     json!({"v":1,"type":"gap","sub":sub,
-                    "reason":"generation_changed","unknown_loss":false,"reset":true}),
+                    "reason":reason,"unknown_loss":reason=="scope_changed","reset":true}),
                 )
                 .await?;
                 return Ok(false);

@@ -410,6 +410,7 @@
   "remote_principal_tests::remote_effect_replay_precedes_freshness_and_binds_original_timestamp",
   "remote_principal_tests::remote_incumbent_replays_its_receipt_after_revocation",
   "remote_principal_tests::remote_list_with_only_owner_grants_sees_no_session",
+  "remote_principal_tests::r4_remote_events_use_the_events_grant_and_recheck_revocation",
   "remote_principal_tests::remote_stop_checks_the_revoked_record_before_touching_the_execution",
   "remote_principal_tests::remote_with_caller_context_or_without_owner_trust_is_refused",
   "remote_principal_tests::revoking_the_remote_record_refuses_remote_admission_and_recheck_only",

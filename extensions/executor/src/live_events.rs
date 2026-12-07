@@ -156,11 +156,11 @@ pub(crate) fn project(stored: &str) -> (LiveKind, String) {
 }
 
 impl Journal {
-    /// Answers `events` from one read transaction. Authority is the caller's current `status`
-    /// grant on the addressed generation; a generation that is no longer current is refused.
+    /// Answers `events` from one read transaction. Local reads use the current `status` grant.
+    /// Remote reads use the current `events` grant and caller record.
     pub(crate) fn live_events(
         &mut self,
-        principal: &str,
+        principal: &crate::auth::TrustedPrincipal,
         request: &ControlRequest,
         args: &EventsArgs,
     ) -> Result<ControlReply, ErrorCode> {
@@ -183,7 +183,17 @@ impl Journal {
         if current.0 != *generation {
             return Err(ErrorCode::StaleGeneration);
         }
-        if !journal::has_current_grant(&tx, &configuration, principal, Verb::Status, target)? {
+        let verb = if principal.remote_caller().is_some() {
+            crate::caller_admission::require_record_not_revoked(
+                &tx,
+                crate::caller_policy::REMOTE_RECORD,
+                1,
+            )?;
+            Verb::Events
+        } else {
+            Verb::Status
+        };
+        if !journal::has_current_grant(&tx, &configuration, principal.id(), verb, target)? {
             return Err(ErrorCode::GrantDenied);
         }
         let generation_sql = i64::try_from(*generation).map_err(storage)?;

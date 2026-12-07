@@ -219,7 +219,7 @@ impl Journal {
         now: i64,
     ) -> Result<ControlReply, ErrorCode> {
         if let Action::Events(args) = &request.action {
-            return self.live_events(principal.id(), request, args);
+            return self.live_events(principal, request, args);
         }
         let caller = self
             .runtime_policy
@@ -243,7 +243,7 @@ impl Journal {
         deadline: std::time::Instant,
     ) -> Result<ControlReply, ErrorCode> {
         if let Action::Events(args) = &request.action {
-            return self.live_events(principal.id(), request, args);
+            return self.live_events(principal, request, args);
         }
         let caller = self
             .runtime_policy

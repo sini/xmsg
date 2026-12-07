@@ -7,6 +7,7 @@
 
 use std::io::{BufRead, BufReader, Read as _, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -14,8 +15,9 @@ use serde::{Deserialize, Serialize};
 use super::authority::{Class, Grants, Record};
 
 const MAX_REPLY_BYTES: u64 = 512 * 1024;
-const PAGE_ROWS: u16 = 32;
-const PAGE_TEXT_BYTES: u32 = 16 * 1024;
+use super::executor_wire::{LIVE_PAGE_ROWS as PAGE_ROWS, LIVE_PAGE_TEXT_BYTES as PAGE_TEXT_BYTES};
+
+const READ_BOUND: Duration = Duration::from_secs(2);
 const ROW_TEXT_BYTES: usize = 1024;
 
 fn default_poll_ms() -> u64 {
@@ -97,13 +99,194 @@ pub(super) enum Read {
     },
     /// The addressed generation is no longer current.
     Fenced,
+    Withdrawn,
     /// Any other refusal or failure; the code is the executor's or a local one.
     Failed(String),
 }
 
+pub(super) fn remote_entitled(record: &Record) -> bool {
+    record.class == Class::Browser && entitled(record) && record.on_behalf_of.is_none()
+}
+
+fn request(session: &str, generation: u64, after: u64) -> serde_json::Value {
+    serde_json::json!({
+        "version":1,
+        "request_id":format!("live-{}", ulid::Ulid::new().to_string().to_ascii_lowercase()),
+        "verb":"events",
+        "target":{"kind":"execution","session_id":session,"generation":generation},
+        "args":{"after":after,"max_events":PAGE_ROWS,"max_text_bytes":PAGE_TEXT_BYTES},
+        "deadline":null,
+    })
+}
+
+fn actor(
+    state: &super::authority::State,
+    record: &Record,
+    node: &str,
+) -> Option<super::executor_wire::RemoteActorConfig> {
+    let current = state.command_record(&record.record_id).ok()?;
+    if !remote_entitled(&current)
+        || state.node_masked(node)
+        || current.policy_generation != record.policy_generation
+    {
+        return None;
+    }
+    let super::executor_wire::ApprovalChannelDecisionCarrier::MissionControl {
+        issuer,
+        subject,
+        ..
+    } = state.approval_decision_carrier(&record.record_id).ok()??;
+    Some(super::executor_wire::RemoteActorConfig {
+        iss: issuer,
+        sub: subject,
+    })
+}
+
+fn audit(
+    state: &super::authority::State,
+    record: &Record,
+    node: &str,
+    request: &serde_json::Value,
+    action: &str,
+    outcome: &str,
+) -> rusqlite::Result<()> {
+    state.conn.execute(
+        "INSERT INTO audit(at,action,principal,record_id,node,verb,request_id,executor_request_id,outcome)
+         VALUES (?1,?2,?3,?4,?5,'events',?6,?6,?7)",
+        rusqlite::params![crate::storage::now_epoch_secs(), action, record.principal,
+            record.record_id, node, request["request_id"].as_str(), outcome],
+    )?;
+    Ok(())
+}
+
+pub(super) async fn read_remote(
+    issuer: &Arc<super::Issuer>,
+    record: &Record,
+    node: &str,
+    session: &str,
+    generation: u64,
+    after: u64,
+) -> Read {
+    use super::executor_wire::ExchangeError;
+    let Some(client) = issuer.commands.remote_client() else {
+        return Read::Failed("unreachable".into());
+    };
+    let request = request(session, generation, after);
+    let claimed = {
+        let Ok(state) = issuer.authority.locked() else {
+            return Read::Withdrawn;
+        };
+        let Some(claimed) = actor(&state, record, node) else {
+            return Read::Withdrawn;
+        };
+        if audit(
+            &state,
+            record,
+            node,
+            &request,
+            "remote_executor_intent",
+            "started",
+        )
+        .is_err()
+        {
+            return Read::Failed("unavailable".into());
+        }
+        claimed
+    };
+    let body = serde_json::json!({
+        "actor":{"iss":claimed.iss,"sub":claimed.sub,"class":"owner","grant":"live_view"},
+        "call":{"request":request},
+    });
+    let issuer_guard = issuer.clone();
+    let record_guard = record.clone();
+    let node_guard = node.to_owned();
+    let expected = claimed.clone();
+    let reply = tokio::time::timeout(
+        READ_BOUND,
+        client.executor_effect(node, &body, move || {
+            issuer_guard.authority.locked().is_ok_and(|state| {
+                actor(&state, &record_guard, &node_guard).as_ref() == Some(&expected)
+            })
+        }),
+    )
+    .await;
+    let page = match reply {
+        Ok(Ok(bytes)) => decode_remote(&bytes, session, generation, after),
+        Ok(Err(ExchangeError::Withdrawn)) => Read::Withdrawn,
+        _ => Read::Failed("unreachable".into()),
+    };
+    let Ok(state) = issuer.authority.locked() else {
+        return Read::Withdrawn;
+    };
+    let page = if actor(&state, record, node).as_ref() == Some(&claimed) {
+        page
+    } else {
+        Read::Withdrawn
+    };
+    let outcome = match page {
+        Read::Rows { .. } => "ok",
+        Read::Withdrawn => "denied",
+        Read::Fenced => "stale_generation",
+        Read::Failed(_) => "unavailable",
+    };
+    if audit(
+        &state,
+        record,
+        node,
+        &request,
+        "remote_executor_outcome",
+        outcome,
+    )
+    .is_err()
+    {
+        return Read::Withdrawn;
+    }
+    page
+}
+
+fn decode_remote(bytes: &[u8], session: &str, generation: u64, after: u64) -> Read {
+    let Ok(answer) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Read::Failed("malformed_reply".into());
+    };
+    match (answer["forwarded"].as_bool(), answer["code"].as_str()) {
+        (Some(false), Some("not_found_or_denied")) => Read::Withdrawn,
+        (Some(false), Some("rate_limited")) => Read::Failed("rate_limited".into()),
+        (Some(true), None) => {
+            let result =
+                serde_json::from_value(answer["reply"].clone()).map_err(|_| "malformed_reply");
+            match result {
+                Ok(Wire::Error { code })
+                    if matches!(
+                        code.as_str(),
+                        "grant_denied" | "caller_qualification_unavailable"
+                    ) =>
+                {
+                    Read::Withdrawn
+                }
+                _ => check_page(result, session, generation, after),
+            }
+        }
+        _ => Read::Failed("unreachable".into()),
+    }
+}
+
 /// One bounded page after `after`. Blocking; call from a blocking task.
 pub(super) fn read(socket: &Path, session_id: &str, generation: u64, after: u64) -> Read {
-    match exchange(socket, session_id, generation, after) {
+    check_page(
+        exchange(socket, session_id, generation, after),
+        session_id,
+        generation,
+        after,
+    )
+}
+
+fn check_page(
+    reply: Result<Wire, &'static str>,
+    session_id: &str,
+    generation: u64,
+    after: u64,
+) -> Read {
+    match reply {
         Ok(Wire::Error { code }) if code == "stale_generation" => Read::Fenced,
         Ok(Wire::Error { code }) => Read::Failed(bounded_code(&code)),
         Ok(Wire::Ok {
@@ -112,6 +295,8 @@ pub(super) fn read(socket: &Path, session_id: &str, generation: u64, after: u64)
             && page.generation == generation
             && page.rows.len() <= usize::from(PAGE_ROWS)
             && page.rows.iter().all(|row| row.text.len() <= ROW_TEXT_BYTES)
+            && page.rows.iter().map(|row| row.text.len()).sum::<usize>()
+                <= PAGE_TEXT_BYTES as usize
             && page
                 .rows
                 .iter()
@@ -144,7 +329,7 @@ fn exchange(
     after: u64,
 ) -> Result<Wire, &'static str> {
     use crate::client::caller_attribution as wire;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + READ_BOUND;
     wire::private_socket(socket, crate::client::current_uid()).map_err(|_| "unreachable")?;
     let mut stream = wire::connect(socket, deadline).map_err(|_| "unreachable")?;
     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -156,14 +341,7 @@ fn exchange(
         .and_then(|()| stream.set_read_timeout(Some(remaining)))
         .and_then(|()| stream.set_write_timeout(Some(remaining)))
         .map_err(|_| "unreachable")?;
-    let call = serde_json::json!({"request":{
-        "version":1,
-        "request_id":format!("live-{}", ulid::Ulid::new().to_string().to_ascii_lowercase()),
-        "verb":"events",
-        "target":{"kind":"execution","session_id":session_id,"generation":generation},
-        "args":{"after":after,"max_events":PAGE_ROWS,"max_text_bytes":PAGE_TEXT_BYTES},
-        "deadline":null,
-    }});
+    let call = serde_json::json!({"request":request(session_id, generation, after)});
     let mut body = call.to_string().into_bytes();
     body.push(b'\n');
     stream.write_all(&body).map_err(|_| "unreachable")?;

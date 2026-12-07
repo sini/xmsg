@@ -61,6 +61,7 @@
       {"tests": 2, "desc": "Remote executor owner and source-slot regression tests"},
       {"tests": 2, "desc": "Remote executor approval route tests"},
       {"tests": 2, "desc": "Remote approval owner and peer-recheck regression tests"},
+      {"tests": 4, "desc": "Remote executor live view admission, withdrawal and bounds tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

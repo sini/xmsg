@@ -13,7 +13,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -49,7 +49,12 @@ pub struct ApprovalConfig {
 }
 
 type Db = Mutex<Connection>;
-type Registry = Mutex<HashMap<usize, (Weak<Db>, Arc<Config>)>>;
+struct Target {
+    config: Config,
+    events: Mutex<VecDeque<Instant>>,
+    event_slots: tokio::sync::Semaphore,
+}
+type Registry = Mutex<HashMap<usize, (Weak<Db>, Arc<Target>)>>;
 static NODES: OnceLock<Registry> = OnceLock::new();
 
 /// Turns forwarding on for the daemon that owns `db`.
@@ -60,11 +65,18 @@ pub fn install(db: &Arc<Db>, config: Config) {
     nodes.retain(|_, (db, _)| db.strong_count() > 0);
     nodes.insert(
         Arc::as_ptr(db) as usize,
-        (Arc::downgrade(db), Arc::new(config)),
+        (
+            Arc::downgrade(db),
+            Arc::new(Target {
+                config,
+                events: Mutex::default(),
+                event_slots: tokio::sync::Semaphore::new(2),
+            }),
+        ),
     );
 }
 
-pub(crate) fn configured(db: &Arc<Db>) -> Option<Arc<Config>> {
+fn configured(db: &Arc<Db>) -> Option<Arc<Target>> {
     let nodes = NODES.get()?.lock().ok()?;
     let (installed, config) = nodes.get(&(Arc::as_ptr(db) as usize))?;
     Weak::ptr_eq(installed, &Arc::downgrade(db)).then(|| config.clone())
@@ -157,6 +169,17 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded, &'static str> {
     .into_iter()
     .find(|verb| *verb == inner.verb)
     .ok_or("verb_unknown")?;
+    use crate::mission_control::executor_wire::{LIVE_PAGE_ROWS, LIVE_PAGE_TEXT_BYTES};
+    if verb == "events"
+        && (!inner.args["max_events"]
+            .as_u64()
+            .is_some_and(|n| (1..=u64::from(LIVE_PAGE_ROWS)).contains(&n))
+            || !inner.args["max_text_bytes"]
+                .as_u64()
+                .is_some_and(|n| (1..=u64::from(LIVE_PAGE_TEXT_BYTES)).contains(&n)))
+    {
+        return Err("page_bounds");
+    }
     let session = inner
         .target
         .as_ref()
@@ -184,6 +207,7 @@ fn right(verb: &str) -> Option<&'static str> {
         "list" | "status" | "result" => Some("executor_observe"),
         "dispatch" | "stop" => Some("execute"),
         "approve" => Some("approve"),
+        "events" => Some("live_view"),
         _ => None,
     }
 }
@@ -237,6 +261,7 @@ struct Envelope<'a> {
 pub(crate) enum Outcome {
     Refused,
     Unreachable,
+    RateLimited,
     Forwarded(Box<RawValue>),
     EffectUnknown,
 }
@@ -248,6 +273,7 @@ impl Outcome {
             Self::Unreachable => {
                 serde_json::json!({"forwarded":false,"code":"executor_unreachable"})
             }
+            Self::RateLimited => serde_json::json!({"forwarded":false,"code":"rate_limited"}),
             Self::Forwarded(reply) => serde_json::json!({"forwarded":true,"reply":reply}),
             Self::EffectUnknown => {
                 serde_json::json!({"forwarded":true,"outcome":"effect_unknown"})
@@ -299,7 +325,7 @@ pub(crate) fn forward(
     config: &crate::fed::PeerConfig,
     call: &Decoded,
     deadline: Instant,
-    recheck: impl FnOnce() -> bool,
+    recheck: impl Fn() -> bool,
 ) -> Outcome {
     let principal = principal(peer, &call.actor);
     let row = Row {
@@ -327,32 +353,52 @@ pub(crate) fn forward(
     let Some(target) = configured(db) else {
         return refuse("forwarding_off", Outcome::Refused);
     };
-    let outcome = if call.verb == "approve" {
-        match forward_approval(
-            &target,
-            call,
-            peer,
-            &principal,
-            requested_at,
-            deadline,
-            recheck,
-        ) {
-            Ok(outcome) => outcome,
-            Err((reason, outcome)) => return refuse(reason, outcome),
+    let _event_slot = if call.verb == "events" {
+        let Ok(slot) = target.event_slots.try_acquire() else {
+            return refuse("events_in_flight", Outcome::RateLimited);
+        };
+        let Ok(mut used) = target.events.lock() else {
+            return refuse("events_budget", Outcome::RateLimited);
+        };
+        let now = Instant::now();
+        while used
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60))
+        {
+            used.pop_front();
         }
+        if used.len() >= 60 {
+            return refuse("events_budget", Outcome::RateLimited);
+        }
+        used.push_back(now);
+        Some(slot)
     } else {
-        match forward_lifecycle(
-            &target,
+        None
+    };
+    let forwarded = if call.verb == "approve" {
+        forward_approval(
+            &target.config,
             call,
             peer,
             &principal,
             requested_at,
             deadline,
             recheck,
-        ) {
-            Ok(outcome) => outcome,
-            Err((reason, outcome)) => return refuse(reason, outcome),
-        }
+        )
+    } else {
+        forward_lifecycle(
+            &target.config,
+            call,
+            peer,
+            &principal,
+            requested_at,
+            deadline,
+            recheck,
+        )
+    };
+    let outcome = match forwarded {
+        Ok(outcome) => outcome,
+        Err((reason, outcome)) => return refuse(reason, outcome),
     };
     let label = match outcome {
         Outcome::Forwarded(_) => "forwarded",
@@ -377,7 +423,7 @@ fn forward_lifecycle(
     principal: &str,
     requested_at: i64,
     deadline: Instant,
-    recheck: impl FnOnce() -> bool,
+    recheck: impl Fn() -> bool,
 ) -> ForwardResult {
     let envelope = Envelope {
         request: &call.request,
@@ -401,7 +447,7 @@ fn forward_lifecycle(
             &payload,
             MAX_REPLY_BYTES,
             budget,
-            recheck,
+            &recheck,
             || {},
         ) {
             Err(ExchangeError::Withdrawn) => return Err(("peers_changed", Outcome::Refused)),
@@ -410,6 +456,10 @@ fn forward_lifecycle(
             }
             Err(ExchangeError::MalformedRequest) => return Err(("encode", Outcome::Refused)),
             Err(ExchangeError::Ambiguous) => Outcome::EffectUnknown,
+            Ok(_) if call.verb == "events" && !recheck() => Outcome::Forwarded(
+                RawValue::from_string(r#"{"status":"error","code":"grant_denied"}"#.into())
+                    .expect("static reply"),
+            ),
             Ok(line) => String::from_utf8(line)
                 .ok()
                 .and_then(|line| RawValue::from_string(line).ok())

@@ -1064,3 +1064,95 @@ async fn remote_approve_requires_approve_peer_right() {
     assert_eq!(node.audit().last().unwrap().2.as_deref(), Some("no_right"));
     assert_eq!(node.connections(), 0);
 }
+
+fn events_call() -> Value {
+    let mut body: Value = serde_json::from_str(ROUTE_VECTOR).unwrap();
+    body["call"]["request"]["verb"] = json!("events");
+    body["call"]["request"]["target"] =
+        json!({"kind":"execution","session_id":"session-1","generation":1});
+    body["call"]["request"]["args"] = json!({"after":0,"max_events":32,"max_text_bytes":16384});
+    body
+}
+
+#[tokio::test]
+async fn r4_events_require_the_live_view_right_and_bound_every_page() {
+    let denied = Node::new(observer());
+    let body = events_call();
+    assert_eq!(
+        post(&denied.fed, &denied.router, &body).await["forwarded"],
+        false
+    );
+    assert_eq!(denied.connections(), 0);
+
+    let allowed = Node::new(json!({"allow":["observe","live_view"],"targets":["session-1"]}));
+    let mut outside = body.clone();
+    outside["call"]["request"]["target"]["session_id"] = json!("session-2");
+    assert_eq!(
+        post(&allowed.fed, &allowed.router, &outside).await["forwarded"],
+        false
+    );
+    assert_eq!(allowed.connections(), 0);
+    let mut oversized = body.clone();
+    oversized["call"]["request"]["args"]["max_events"] = json!(33);
+    assert_eq!(
+        post(&allowed.fed, &allowed.router, &oversized).await["forwarded"],
+        false
+    );
+    assert_eq!(allowed.connections(), 0);
+
+    for _ in 0..60 {
+        assert_eq!(
+            post(&allowed.fed, &allowed.router, &body).await["forwarded"],
+            true
+        );
+    }
+    assert_eq!(
+        post(&allowed.fed, &allowed.router, &body).await["code"],
+        "rate_limited"
+    );
+    assert_eq!(allowed.connections(), 60);
+    assert_eq!(
+        allowed.executor.lines.lock().unwrap()[0]["remote"]["principal"],
+        PRINCIPAL
+    );
+}
+
+#[tokio::test]
+async fn r4_events_discard_a_page_if_the_peer_is_withdrawn_during_the_read() {
+    let node = Node::with_reply(
+        json!({"allow":["observe","live_view"]}),
+        Some(json!({"status":"ok","result":{"fixture":"synthetic R4 withheld row"}})),
+        |fed| Box::new(move || fed.fixture_replace_initial_peers(peers(observer()))),
+    );
+    let answer = post(&node.fed, &node.router, &events_call()).await;
+    assert_eq!(answer["forwarded"], true);
+    assert_eq!(answer["reply"]["code"], "grant_denied");
+    assert!(!answer.to_string().contains("synthetic R4 withheld row"));
+    assert_eq!(
+        post(&node.fed, &node.router, &events_call()).await,
+        refused()
+    );
+    assert_eq!(node.connections(), 1);
+}
+
+#[tokio::test]
+async fn r4_events_limit_in_flight_reads_at_the_node() {
+    let node = Node::new(json!({"allow":["observe","live_view"]}));
+    let controls = crate::observe_fed::test_hooks::controls(&node.fed);
+    controls.before_forward.arm(2);
+    let request = || {
+        let (fed, router) = (node.fed.clone(), node.router.clone());
+        tokio::spawn(async move { post(&fed, &router, &events_call()).await })
+    };
+    let pending = [request(), request()];
+    tokio::time::timeout(Duration::from_secs(3), controls.before_forward.wait_for(2))
+        .await
+        .expect("two event reads should hold the node slots");
+    let denied = post(&node.fed, &node.router, &events_call()).await;
+    controls.before_forward.release();
+    assert_eq!(denied["code"], "rate_limited");
+    for call in pending {
+        assert_eq!(call.await.unwrap()["forwarded"], true);
+    }
+    assert_eq!(node.connections(), 2);
+}

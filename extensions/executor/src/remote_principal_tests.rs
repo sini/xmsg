@@ -371,7 +371,13 @@ fn node_sessions_matches_executions_and_turns_never_a_team() {
 #[test]
 fn node_sessions_accepts_stop_but_refuses_dispatch_and_later_verbs() {
     let f = base();
-    for verb in [Verb::Status, Verb::Result, Verb::Stop, Verb::Approve] {
+    for verb in [
+        Verb::Status,
+        Verb::Result,
+        Verb::Stop,
+        Verb::Approve,
+        Verb::Events,
+    ] {
         let c = configuration(
             &f,
             true,
@@ -379,7 +385,7 @@ fn node_sessions_accepts_stop_but_refuses_dispatch_and_later_verbs() {
         );
         assert_eq!(c.control.validate_config(false), Ok(()), "{verb:?}");
     }
-    for verb in [Verb::Dispatch, Verb::Events, Verb::Send, Verb::List] {
+    for verb in [Verb::Dispatch, Verb::Send, Verb::List] {
         let c = configuration(
             &f,
             true,
@@ -411,11 +417,6 @@ fn executor_remote_gate_refuses_every_unstaged_verb_before_admission() {
             &turn,
             json!({"approval_id":"a","operation_digest":"0".repeat(64),
             "policy_revision":"r","expires_at":4_000_000_000_000_i64,"option_id":"o","decision":"allow_once"}),
-        ),
-        (
-            "events",
-            &execution,
-            json!({"after":0,"max_events":8,"max_text_bytes":1024}),
         ),
     ] {
         let request = json!({"version":1,"request_id":"unstaged","target":target,"verb":verb,"args":args,"deadline":null});
@@ -587,4 +588,51 @@ fn remote_effect_replay_precedes_freshness_and_binds_original_timestamp() {
         .query_row("SELECT COUNT(*) FROM admissions", [], |r| r.get(0))
         .unwrap();
     assert_eq!(rows, 1);
+}
+
+#[test]
+fn r4_remote_events_use_the_events_grant_and_recheck_revocation() {
+    let f = base();
+    let events = |id: &str| {
+        json!({"version":1,"request_id":id,"target":{
+        "kind":"execution","session_id":"session-1","generation":1},"verb":"events",
+        "args":{"after":0,"max_events":32,"max_text_bytes":16384},"deadline":null})
+    };
+    for allowed in [false, true] {
+        let mut configuration = configuration(
+            &f,
+            true,
+            vec![
+                grant(OWNER_PRINCIPAL, Verb::Status, GrantTarget::NodeSessions {}),
+                grant(
+                    REMOTE,
+                    if allowed { Verb::Events } else { Verb::Status },
+                    GrantTarget::NodeSessions {},
+                ),
+            ],
+        );
+        configuration.paths.journal =
+            configuration
+                .paths
+                .journal
+                .with_extension(if allowed { "allow" } else { "deny" });
+        let service = service(&configuration);
+        assert_eq!(
+            state(&as_owner(&service, dispatch_request("owner-launch"))),
+            "allowed"
+        );
+        let reply = as_remote(&service, events("remote-events"));
+        if allowed {
+            assert_eq!(reply["status"], "ok", "{reply}");
+            assert!(reply["result"]["events"]["rows"].is_array(), "{reply}");
+            revoke_remote(&service);
+            let after = as_remote(&service, events("remote-events-after-revoke"));
+            assert_eq!(after["code"], "caller_qualification_unavailable", "{after}");
+            assert!(after["result"].is_null(), "{after}");
+            assert_eq!(as_owner(&service, events("local-events"))["status"], "ok");
+        } else {
+            assert_eq!(reply["code"], "grant_denied", "{reply}");
+            assert!(reply["result"].is_null(), "{reply}");
+        }
+    }
 }

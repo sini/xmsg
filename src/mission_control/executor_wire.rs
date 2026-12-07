@@ -35,6 +35,9 @@ pub struct ExecutorConfig {
     pub approval_credential_file: Option<PathBuf>,
 }
 
+pub(crate) const LIVE_PAGE_ROWS: u16 = 32;
+pub(crate) const LIVE_PAGE_TEXT_BYTES: u32 = 16 * 1024;
+
 /// An executor on another node, reached over the federation channel
 /// (`POST /fed/v2/executor/call` on that node).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -79,8 +82,10 @@ impl RemoteExecutorConfig {
                 "mission_control.remote_executors node '{node}': poll_ms must be > 0"
             ));
         }
-        if self.live_view || self.pane {
-            return Err(format!("mission_control.remote_executors node '{node}': live_view and pane are not supported yet"));
+        if self.pane {
+            return Err(format!(
+                "mission_control.remote_executors node '{node}': pane is not supported yet"
+            ));
         }
         if self
             .commands
