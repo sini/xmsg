@@ -282,6 +282,8 @@ pub(crate) struct PendingApprovalSummary {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExecutorAttention {
     pub state: AttentionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall: Option<Stall>,
     pub stop_reason: Option<String>,
     pub not_supported: Vec<AttentionSignal>,
     pub refused_permissions: u64,
@@ -716,6 +718,8 @@ pub(crate) enum CloseFallback {
 #[allow(dead_code, reason = "strict mirror fields pinned by shared vectors")]
 pub(crate) struct Attention {
     pub state: AttentionState,
+    #[serde(default)]
+    pub stall: Option<Stall>,
     pub stop_reason: Option<String>,
     pub not_supported: Vec<AttentionSignal>,
     pub refused_permissions: u64,
@@ -724,6 +728,21 @@ pub(crate) struct Attention {
     pub last_decision: Option<serde_json::Value>,
     #[serde(default)]
     pub pending_approval: Option<PendingApprovalSummary>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Stall {
+    pub reason: StallReason,
+    pub last_activity: i64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StallReason {
+    ProviderRefusal,
+    AwaitingApproval,
+    ProcessExit,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -838,6 +857,7 @@ impl ExecutorPoller {
                             state: item.status.state,
                             attention: ExecutorAttention {
                                 state: item.status.attention.state,
+                                stall: item.status.attention.stall,
                                 stop_reason: item
                                     .status
                                     .attention

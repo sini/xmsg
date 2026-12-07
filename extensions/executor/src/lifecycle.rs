@@ -313,7 +313,7 @@ impl Journal {
             crate::acp::Event::PromptFinished {
                 turn_id,
                 quiescence_unproven,
-                ..
+                stop_reason,
             } => {
                 if active.as_deref() != Some(turn_id.as_str()) {
                     return Err(ErrorCode::StaleTurn);
@@ -328,6 +328,15 @@ impl Journal {
                 tx.execute("UPDATE approvals SET consumed=1 WHERE session_id=?1 AND generation=?2 AND turn_id=?3",params![native.identity.session_id,generation,turn_id]).map_err(storage)?;
                 tx.execute("UPDATE native_pending SET state=?1 WHERE session_id=?2 AND generation=?3 AND turn_id=?4 AND state IN('pending','decision_recorded')",params![if qualified && !quiescence_unproven {"turn_ended"} else {"unknown"},native.identity.session_id,generation,turn_id]).map_err(storage)?;
                 if qualified && !quiescence_unproven {
+                    if stop_reason == "refusal" {
+                        crate::teammate_stall::record(
+                            &tx,
+                            &native.identity,
+                            crate::teammate_stall::Reason::ProviderRefusal,
+                            &format!("{cursor}"),
+                            at,
+                        )?;
+                    }
                     tx.execute("UPDATE sessions SET active_turn=NULL,state='background' WHERE id=?1 AND generation=?2 AND active_turn=?3",params![native.identity.session_id,generation,turn_id]).map_err(storage)?;
                 } else {
                     mark_unknown(&tx, native)?;

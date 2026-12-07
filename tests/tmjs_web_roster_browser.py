@@ -763,7 +763,8 @@ def check_control_states(browser, origin, state):
             "session_id": "control-fixture", "generation": 1, "team_id": "fixture", "harness": "codex",
             "repo_identity": "repo", "base_revision": "a" * 40, "state": "awaiting_approval",
             "attention": {"state": "awaiting_approval", "stop_reason": None, "not_supported": [],
-                          "refused_permissions": 0},
+                          "refused_permissions": 0,
+                          "stall": {"reason": "awaiting_approval", "last_activity": 1795000000}},
             "ready": True, "address": "svc:control@laptop-a", "observed_at": 1795000000000,
         }],
         "templates": [{
@@ -771,6 +772,12 @@ def check_control_states(browser, origin, state):
             "repo_identity": "repo", "base_revision": "a" * 40, "profile_mode": "manual",
         }],
     }
+    state.executor_view["sessions"].append({
+        **state.executor_view["sessions"][0], "session_id": "refusal-fixture", "state": "background",
+        "attention": {"state": "turn_ended", "stop_reason": "refusal", "not_supported": [],
+                      "refused_permissions": 0,
+                      "stall": {"reason": "provider_refusal", "last_activity": 1795000000}},
+    })
     failed = []
     for case in ("roster guidance", "reuse Requests subscription", "no executor stays inspectable"):
         ctx = browser.new_context()
@@ -787,6 +794,10 @@ def check_control_states(browser, origin, state):
                 page.get_by_role("button", name="Requests", exact=True).click()
                 request = page.locator("[data-executor-request='laptop-a:control-fixture:1']")
                 request.wait_for(timeout=5000)
+                expect(request).to_contain_text("last activity")
+                stall = page.locator("[data-executor-stall='laptop-a:refusal-fixture:1']")
+                expect(stall).to_contain_text("provider refusal")
+                expect(stall).to_contain_text("last activity")
                 frames = lambda: [f for f in state.client_frames[frame_start:] if
                                   f.get("scope") == {"kind": "executor", "node": "laptop-a"}]
                 original = frames()[0]["sub"]

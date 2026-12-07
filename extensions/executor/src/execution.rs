@@ -611,8 +611,20 @@ fn attention(
     } else {
         None
     };
+    use crate::teammate_stall::Reason;
+    let stall_reason = match (&attention_state, stop_reason.as_deref()) {
+        (AttentionState::AwaitingApproval, _) => Some(Reason::AwaitingApproval),
+        (AttentionState::TurnEnded, Some("refusal")) => Some(Reason::ProviderRefusal),
+        (AttentionState::Ended, _) => Some(Reason::ProcessExit),
+        _ => None,
+    };
+    let stall = stall_reason
+        .map(|reason| crate::teammate_stall::status(db, session, generation, reason))
+        .transpose()?
+        .flatten();
     Ok(Attention {
         state: attention_state,
+        stall,
         stop_reason,
         not_supported: vec![
             AttentionSignal::AwaitingAnswer,
@@ -1628,10 +1640,31 @@ impl Journal {
         id: &ExecutionIdentity,
         cursor: u64,
     ) -> Result<(), ErrorCode> {
+        self.mark_stopped_inner(id, cursor, None)
+    }
+
+    pub(crate) fn mark_exited(
+        &mut self,
+        id: &ExecutionIdentity,
+        cursor: u64,
+        now: i64,
+    ) -> Result<(), ErrorCode> {
+        self.mark_stopped_inner(id, cursor, Some(now))
+    }
+
+    fn mark_stopped_inner(
+        &mut self,
+        id: &ExecutionIdentity,
+        cursor: u64,
+        exit_at: Option<i64>,
+    ) -> Result<(), ErrorCode> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(journal::metadata_error)?;
+        if let Some(now) = exit_at {
+            crate::teammate_stall::record_exit(&tx, id, now)?;
+        }
         let changed=tx.execute("UPDATE executions SET state='stopped',cursor=?1 WHERE session_id=?2 AND generation=?3 AND identity=?4 AND cursor<=?1",params![integer(cursor)?,id.session_id,integer(id.generation)?,serde_json::to_string(id).map_err(storage)?]).map_err(journal::metadata_error)?;
         if changed != 1 {
             return Err(ErrorCode::RequestConflict);

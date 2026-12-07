@@ -910,6 +910,16 @@ export class RosterRenderer {
         if (!node || node.status === "removed_retained" || node.history_hidden) continue;
         if (ev.available.state === "refused") continue;
         for (const sess of ev.sessions) {
+          const stall = sess.attention.stall;
+          const lastActivity = stall
+            ? ` · last activity ${formatAgeMs(serverNowMs - stall.last_activity * 1000)} ago`
+            : "";
+          if (stall && stall.reason !== "awaiting_approval") {
+            const reason = stall.reason === "provider_refusal" ? "provider refusal" : "process exited";
+            const row = el("li", undefined, `${nodeName} · ${sess.session_id}#${sess.generation} · ${reason}${lastActivity}`);
+            row.setAttribute("data-executor-stall", `${nodeName}:${sess.session_id}:${sess.generation}`);
+            requests.appendChild(row);
+          }
           if (sess.attention.state !== "awaiting_approval") continue;
           const pa = sess.attention.pending_approval;
           const toolLabel = pa ? pa.tool_label : "permission";
@@ -921,7 +931,7 @@ export class RosterRenderer {
           const row = el(
             "li",
             undefined,
-            `${nodeName} · ${sess.session_id}#${sess.generation} · needs approval (${toolLabel}) · ${expiryText}`,
+            `${nodeName} · ${sess.session_id}#${sess.generation} · needs approval (${toolLabel}) · ${expiryText}${lastActivity}`,
           );
           row.setAttribute("data-executor-request", `${nodeName}:${sess.session_id}:${sess.generation}`);
           const detail = el("button", "mc-btn mc-btn-small", "Node detail");

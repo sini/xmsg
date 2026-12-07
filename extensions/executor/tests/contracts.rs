@@ -627,6 +627,7 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
         observed_at: 100,
         source: ObservationSource::NativeFrame,
         attention: Attention {
+            stall: None,
             state: AttentionState::TurnEnded,
             stop_reason: Some("end_turn".into()),
             not_supported: vec![

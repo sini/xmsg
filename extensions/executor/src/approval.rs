@@ -1233,6 +1233,13 @@ impl crate::journal::Journal {
         )
         .map_err(|_| ErrorCode::Storage)?;
         tx.execute("INSERT INTO audit(principal,request_id,event,at) VALUES(?1,?2,'native_pending_created',?3)",params![principal,pending.approval_id,now]).map_err(|_|ErrorCode::Storage)?;
+        crate::teammate_stall::record(
+            &tx,
+            &native.identity,
+            crate::teammate_stall::Reason::AwaitingApproval,
+            &pending.approval_id,
+            now,
+        )?;
         tx.commit().map_err(|_| ErrorCode::Storage)?;
         Ok(pending)
     }

@@ -1059,6 +1059,7 @@ mod tests {
             bus: None,
             version: 1,
             control: OwnerConfig {
+                stall_leads: Default::default(),
                 approval: None,
                 revision: 1,
                 local_host: "local".into(),

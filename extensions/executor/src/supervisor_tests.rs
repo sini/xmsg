@@ -311,6 +311,7 @@ fn fixture() -> Fixture {
         },
     };
     let config = OwnerConfig {
+        stall_leads: Default::default(),
         approval: None,
         revision: 1,
         local_host: "host-a".into(),
@@ -7170,6 +7171,10 @@ fn a_readopted_runtime_that_dies_is_settled_stopped_and_not_ready() {
     )
     .unwrap()
     .0;
+    assert_eq!(
+        status.attention.stall.as_ref().unwrap().reason,
+        crate::teammate_stall::Reason::ProcessExit
+    );
     let audited: i64 = service
         .journal
         .lock()
@@ -7970,4 +7975,89 @@ fn opening_a_launch_journal_prunes_legacy_and_other_boot_rows() {
         })
         .unwrap();
     assert_eq!(session, "current");
+}
+
+#[test]
+fn teammate_stall_notice_survives_restart_and_only_uses_the_configured_lead() {
+    use crate::teammate_stall::{notify_one, record, status, Reason};
+    let mut f = fixture();
+    admit(&f);
+    let id = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .reserve_launch(1, 100)
+        .unwrap()
+        .identity;
+    {
+        let j = f.service.journal.lock().unwrap();
+        record(&j.db, &id, Reason::ProviderRefusal, "unmapped", 101).unwrap();
+        assert_eq!(
+            status(&j.db, "session-1", 1, Reason::ProviderRefusal)
+                .unwrap()
+                .unwrap()
+                .last_activity,
+            101
+        );
+    }
+    notify_one(&f.service, &mut |_, _, _| {
+        panic!("unmapped team sent a notice")
+    })
+    .unwrap();
+
+    f.config.revision = 2;
+    f.config
+        .stall_leads
+        .insert("team-a".into(), "fixture-lead@fixture.node".into());
+    f.service
+        .admin(
+            peer(),
+            OWNER,
+            crate::control::AdminCommand::ReplacePolicy {
+                request_id: "set-stall-lead".into(),
+                expected_revision: 1,
+                configuration: f.config.clone(),
+            },
+            102,
+        )
+        .unwrap();
+    {
+        let j = f.service.journal.lock().unwrap();
+        record(&j.db, &id, Reason::AwaitingApproval, "selector-canary", 103).unwrap();
+        record(&j.db, &id, Reason::AwaitingApproval, "selector-canary", 104).unwrap();
+    }
+    let restarted = restarted_serve(&f);
+    let mut sends = Vec::new();
+    notify_one(&restarted, &mut |lead, text, key| {
+        sends.push(key.to_owned());
+        assert_eq!(lead, "fixture-lead@fixture.node");
+        assert_eq!(text, "Executor attention: session-1#1 · awaiting_approval · last activity 103. See Mission Control.");
+        true
+    }).unwrap();
+    assert_eq!(sends.len(), 1);
+    let restarted = restarted_serve(&f);
+    notify_one(&restarted, &mut |_, _, _| {
+        panic!("notice replayed after reopening")
+    })
+    .unwrap();
+    {
+        let journal = restarted.journal.lock().unwrap();
+        record(
+            &journal.db,
+            &id,
+            Reason::ProviderRefusal,
+            "replaced-generation",
+            105,
+        )
+        .unwrap();
+        journal
+            .db
+            .execute("UPDATE sessions SET generation=2 WHERE id='session-1'", [])
+            .unwrap();
+    }
+    notify_one(&restarted, &mut |_, _, _| {
+        panic!("replaced generation sent a notice")
+    })
+    .unwrap();
 }

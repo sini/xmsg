@@ -107,6 +107,8 @@ pub struct DispatchTemplate {
 pub struct OwnerConfig {
     pub revision: u64,
     pub local_host: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub stall_leads: std::collections::BTreeMap<String, String>,
     pub grants: Vec<crate::auth::Grant>,
     pub profiles: Vec<OwnerProfile>,
     pub defaults: Vec<DispatchTemplate>,
@@ -124,6 +126,18 @@ impl OwnerConfig {
     }
 
     pub(crate) fn validate_config(&self, bridge_configured: bool) -> Result<(), String> {
+        for (team, lead) in &self.stall_leads {
+            if !self.defaults.iter().any(|entry| &entry.team_id == team)
+                || lead.is_empty()
+                || lead.len() > 256
+                || lead.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+            {
+                return Err(
+                    "control.stall_leads: expected a configured team and a nonempty lead address"
+                        .into(),
+                );
+            }
+        }
         if self.revision == 0 {
             return Err("control.revision: expected a positive revision".into());
         }

@@ -227,6 +227,7 @@ impl Journal {
         crate::lifecycle::initialize(&db)?;
         crate::content_delivery::initialize(&db)?;
         crate::approval::initialize(&db)?;
+        crate::teammate_stall::initialize(&db)?;
         Ok(Self {
             db,
             runtime_policy: None,

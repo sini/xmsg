@@ -449,6 +449,10 @@ export interface ExecutorAttention {
   not_supported: ("awaiting_answer" | "scheduled_wake")[];
   refused_permissions: number;
   pending_approval?: ExecutorPendingApproval;
+  stall?: {
+    reason: "provider_refusal" | "awaiting_approval" | "process_exit";
+    last_activity: number;
+  };
 }
 
 export type ExecutorBackend = "headless" | "tmux";
@@ -1048,7 +1052,7 @@ function decodeExecutorView(raw: unknown): ExecutorView {
     const att = asObject(
       s.attention,
       "executor.session.attention",
-      new Set(["state", "stop_reason", "not_supported", "refused_permissions", "pending_approval"]),
+      new Set(["state", "stop_reason", "not_supported", "refused_permissions", "pending_approval", "stall"]),
     );
     const attention: ExecutorAttention = {
       state: asEnum(att.state, EXECUTOR_ATTENTION_STATES, "executor.session.attention.state"),
@@ -1058,6 +1062,13 @@ function decodeExecutorView(raw: unknown): ExecutorView {
       ),
       refused_permissions: asInt(att.refused_permissions, "executor.session.attention.refused_permissions", 0),
     };
+    if (att.stall !== undefined) {
+      const stall = asObject(att.stall, "executor.session.attention.stall", new Set(["reason", "last_activity"]));
+      attention.stall = {
+        reason: asEnum(stall.reason, new Set(["provider_refusal", "awaiting_approval", "process_exit"] as const), "executor.session.attention.stall.reason"),
+        last_activity: asInt(stall.last_activity, "executor.session.attention.stall.last_activity", 0),
+      };
+    }
     if (att.pending_approval !== undefined && att.pending_approval !== null) {
       const pa = asObject(
         att.pending_approval,
