@@ -3466,6 +3466,7 @@ fn policy_control(f: &RelayFixture) -> xmsg::observe_relay::Control {
         hub: f.hub.full(),
         leaf: f.leaf.full(),
         collector: f.collector.full(),
+        collector_spki: None,
         read: xmsg::observe_relay::Kind::Snapshot,
         query: "v=2".into(),
         remaining_ms: 5000,
@@ -4745,4 +4746,116 @@ async fn gate431_hub_relay_reply_never_logs_reply_text() {
     );
     tracing::info!("reply relay log control {canary}");
     assert!(String::from_utf8_lossy(&logs.lock().unwrap()).contains(&canary));
+}
+
+#[tokio::test]
+async fn ualw_leaf_relay_enforces_deny_revocation_and_ca_expiry() {
+    let f = RelayFixture::new().await;
+    let worker =
+        xmsg::observe_relay::test_hooks::start_worker(f.leaf_state.clone(), f.hub.node.clone());
+
+    // Control: allowed collector reads through hub.
+    let snap_uri = format!("{}?v=2", f.uri("snapshot"));
+    let (status_ok, _) = f.request(&f.collector, "GET", &snap_uri, vec![], &[]).await;
+    assert_eq!(status_ok, 200, "control: allowed collector must read 200");
+
+    // 1. Denied collector URI on leaf (hub has not denied it) -> refused 403.
+    worker.stop().await;
+    reload(&f.leaf_state, |c| {
+        c["deny"] = json!({"uris": [f.collector.full()]});
+    });
+    let worker =
+        xmsg::observe_relay::test_hooks::start_worker(f.leaf_state.clone(), f.hub.node.clone());
+    let (status_denied, body_denied) = f.request(&f.collector, "GET", &snap_uri, vec![], &[]).await;
+    assert_eq!(
+        status_denied,
+        403,
+        "denied collector reading through hub must be refused (body={})",
+        String::from_utf8_lossy(&body_denied)
+    );
+
+    // Clear deny and verify control recovers before testing pending revocation mark.
+    worker.stop().await;
+    reload(&f.leaf_state, |c| {
+        c.as_object_mut().unwrap().remove("deny");
+    });
+    let worker =
+        xmsg::observe_relay::test_hooks::start_worker(f.leaf_state.clone(), f.hub.node.clone());
+    let (status_recovered, body_recovered) =
+        f.request(&f.collector, "GET", &snap_uri, vec![], &[]).await;
+    assert_eq!(
+        status_recovered,
+        200,
+        "recovered collector must read 200 (denied_body={}, recovered_body={})",
+        String::from_utf8_lossy(&body_denied),
+        String::from_utf8_lossy(&body_recovered)
+    );
+
+    // 2. Pending revocation mark on collector's device_id -> refused 403.
+    let collector_dev = xmsg::pairing::auth::device_id_from_pin(&f.collector.pin).unwrap();
+    let revocations = xmsg::pairing::store::revocations_for_db(&f.leaf_state.db);
+    {
+        let db = f.leaf_state.db.lock().unwrap();
+        xmsg::pairing::store::block_device_with_marks(
+            &db,
+            &collector_dev,
+            xmsg::storage::now_epoch_secs(),
+            Some(&revocations),
+        )
+        .unwrap();
+    }
+    let (status_revoked, _) = f.request(&f.collector, "GET", &snap_uri, vec![], &[]).await;
+    assert_eq!(
+        status_revoked, 403,
+        "revoked collector reading through hub must be refused"
+    );
+    worker.stop().await;
+
+    // 3. Expired CA-admitted hub certificate -> leaf_admit refuses 403.
+    let f_ca = RelayFixture::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let ca_file = dir.path().join("ca.pem");
+    let kp = rcgen::KeyPair::generate().unwrap();
+    let hub_spiffe = format!("spiffe://test/ns/nodes/sa/{}", f_ca.hub.node);
+    let hub_ca_key = format!("{}.nodes", f_ca.hub.node);
+    let mut expired_params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+    expired_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    expired_params
+        .subject_alt_names
+        .push(rcgen::SanType::URI(hub_spiffe.clone().try_into().unwrap()));
+    expired_params.not_before = time::OffsetDateTime::from_unix_timestamp(1_000_000_000).unwrap();
+    expired_params.not_after = time::OffsetDateTime::from_unix_timestamp(1_000_001_000).unwrap();
+    let expired_cert = expired_params.self_signed(&kp).unwrap();
+    std::fs::write(&ca_file, expired_cert.pem()).unwrap();
+    reload(&f_ca.leaf_state, |c| {
+        let mut hub_entry = c["peers"]
+            .as_object_mut()
+            .unwrap()
+            .remove(&f_ca.hub.node)
+            .unwrap();
+        let obj = hub_entry.as_object_mut().unwrap();
+        obj.remove("pin");
+        obj.insert("name".into(), json!(hub_ca_key));
+        obj.insert("ca".into(), json!(ca_file.display().to_string()));
+        obj.insert("identities".into(), json!([hub_spiffe]));
+        c["peers"]
+            .as_object_mut()
+            .unwrap()
+            .insert(hub_ca_key.clone(), hub_entry);
+        c["reverse_observe"]["routes"][0]["hub"] = json!(hub_spiffe);
+    });
+    let mut ctrl = policy_control(&f_ca);
+    ctrl.id = "ualw-expired-ca".into();
+    ctrl.hub = hub_spiffe;
+    let status_expired = xmsg::observe_relay::test_hooks::admit_control(
+        &f_ca.leaf_state,
+        &hub_ca_key,
+        expired_cert.der().as_ref(),
+        "127.0.0.1".parse().unwrap(),
+        &ctrl,
+    );
+    assert_eq!(
+        status_expired, 403,
+        "expired CA certificate on leaf relay must be refused"
+    );
 }

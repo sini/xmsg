@@ -739,6 +739,7 @@ async fn static_address_wins_for_reverse_observe_error_answer() {
         hub: uri(N),
         leaf: uri(M),
         collector: uri(UNRULED),
+        collector_spki: None,
         read: crate::observe_relay::Kind::Events,
         query: String::new(),
         remaining_ms: 5000,
