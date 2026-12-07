@@ -600,7 +600,7 @@ put its client secret in a file readable only by the collector user.
   "client_id": "<OAuth App client id>",
   "client_secret_file": "/run/secrets/mc-github-client",
   "redirect_uri": "https://mc.example.org/community/github/callback",
-  "admit": { "orgs": ["example-org"] }
+  "admit": { "orgs": [123456] }
 }
 ```
 
@@ -610,12 +610,20 @@ by login name changes. Email and other identities do not link the GitHub
 record to a different provider or role.
 
 Without `admit.orgs`, the preset requests no scopes. A nonempty filter requests
-`read:org` and accepts only a listed organization visible in the authenticated
-user's `/user/orgs` response. If the organization's third-party OAuth App
-restrictions hide its membership until it approves the App, sign-in is
-refused. Sign-in also refuses when it cannot verify a match within the bounded
-membership lookup. [GitHub's OAuth App access restrictions](https://docs.github.com/en/organizations/managing-oauth-access-to-your-organizations-data/about-oauth-app-access-restrictions).
+`read:org` and matches positive numeric organization IDs from the authenticated
+user's `/user/orgs` response. Use the `id` from
+`GET https://api.github.com/orgs/<organization>` in the config. The same
+organization can still match after a rename.
+[GitHub's organization lookup](https://docs.github.com/en/rest/orgs/orgs#get-an-organization).
 
+If third-party OAuth App restrictions hide an organization until it approves
+the App, sign-in is refused. Sign-in also refuses when the first 300
+organizations contain no match. [GitHub's OAuth App access restrictions](https://docs.github.com/en/organizations/managing-oauth-access-to-your-organizations-data/about-oauth-app-access-restrictions).
+
+To revoke a GitHub user, look up their numeric `id` with
+`GET https://api.github.com/users/<login>`. Pass that ID as the subject and
+`https://github.com` as the issuer in `community revoke <provider> <issuer> <subject>`.
+[GitHub's user lookup](https://docs.github.com/en/rest/users/users#get-a-user).
 
 The optional `admit` filters narrow who may sign in; they never grant more:
 
