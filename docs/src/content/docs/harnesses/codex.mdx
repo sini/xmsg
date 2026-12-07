@@ -122,9 +122,9 @@ xmsg register codex --unrevoke <session-uuid>
 
 ## Labels with a shared daemon
 
-Use one real, named worktree for each concurrent worker. When no explicit label reaches the
-hook, xmsg uses the basename of the session rollout's cwd as its display label. Start each Codex
-session in a separate terminal:
+Use one real, named worktree for each concurrent worker. The hook's explicit
+`--label` wins, followed by the session rollout cwd basename and then
+`XMSG_CODEX_LABEL`. Start each Codex session in a separate terminal:
 
 ```sh
 git -C /path/to/project worktree add -b worker-a ../worker-a HEAD
@@ -139,11 +139,10 @@ see the environment of each later CLI client. The variable applies to a Codex pr
 embedded execution, or to a daemon that starts new. `xmsg register codex --label <label>` is
 still an explicit hook argument. It does not make a launch variable cross that daemon boundary.
 
-A running daemon can keep an older explicit environment label. That label hides the cwd
-fallback. The owner can start the daemon again when it is idle. Workers must not restart live
-services to change labels. While labels collide, use the full instance address from `list`.
-Labels are descriptions. They are not authorization or identity boundaries. This worktree
-workflow needs no authentication or profile changes.
+An existing daemon may retain an older environment label as the fallback. If a
+new Codex registration would duplicate a live local Codex label, xmsg appends
+the first available numeric suffix, such as `-2`. Existing live labels stay
+as registered. Use instance addresses wherever labels are ambiguous.
 
 This behavior was measured with Codex 0.167.0 and matches its
 [server-side hook environment snapshot](https://github.com/openai/codex/blob/086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a/codex-rs/hooks/src/registry.rs#L83).

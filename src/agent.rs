@@ -3167,6 +3167,9 @@ pub async fn handle_codex_hook_frame(
     let rt_arc = crate::codex::for_state(state);
     let mut cfg = rt_arc.lock().unwrap().config.clone();
     cfg.proc_root = state.agy_config.proc_root.clone();
+    cfg.label_fallback = raw_payload["xmsg_label_fallback"]
+        .as_str()
+        .and_then(crate::inbox::clean_label);
 
     let sync_root_failure_db = |sid: &str| {
         let is_rev = rt_arc.lock().unwrap().store.is_revoked(sid);
@@ -4043,6 +4046,16 @@ pub fn run_codex_hook<W: std::io::Write>(
     });
     if let Some(payload) = frame["payload"].as_object_mut() {
         payload.remove("xmsg_executor_launch");
+        payload.remove("xmsg_label_fallback");
+        if let Some(fallback) = std::env::var("XMSG_CODEX_LABEL")
+            .ok()
+            .and_then(|label| crate::inbox::clean_label(&label))
+        {
+            payload.insert(
+                "xmsg_label_fallback".into(),
+                serde_json::Value::String(fallback),
+            );
+        }
         if let Some(nonce) = own_executor_launch() {
             payload.insert(
                 "xmsg_executor_launch".to_owned(),

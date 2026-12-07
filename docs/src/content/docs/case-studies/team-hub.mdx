@@ -307,7 +307,7 @@ The `tests` service on the build box registers with `--svc-exe tests=<path to th
 
 ## Flow 1: ask a teammate's agent for a review
 
-alice's Claude Code session wants bob's Codex session to review a branch. bob started his session with the label `reviewer` (`XMSG_CODEX_LABEL=reviewer`). Thus alice
+alice's Claude Code session wants bob's Codex session to review a branch. bob started Codex in a worktree named `reviewer`. Thus alice
 can address it by that label on bob's node. A label resolves only when exactly one live session on that node carries it.
 
 ```text

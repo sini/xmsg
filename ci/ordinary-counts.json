@@ -8,6 +8,10 @@
     "additions": [
       {
         "tests": 1,
+        "desc": "Codex registration label precedence and collision test"
+      },
+      {
+        "tests": 1,
         "desc": "Mission Control sign-out origin and refusal audit test"
       },
       {

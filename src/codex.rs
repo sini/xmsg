@@ -90,6 +90,7 @@ pub struct CodexConfig {
     pub codex_exe_strict: bool,
     /// Configured Codex home directories (`--codex-home`).
     pub codex_homes: Vec<PathBuf>,
+    pub label_fallback: Option<String>,
     /// `/proc` root (overridable in unit tests).
     pub proc_root: PathBuf,
     /// Last observed executable path drift for `xmsg doctor`.
@@ -102,6 +103,7 @@ impl Default for CodexConfig {
             trusted_codex_exes: Vec::new(),
             codex_exe_strict: false,
             codex_homes: Vec::new(),
+            label_fallback: None,
             proc_root: PathBuf::from(crate::process::LIVE_PROC_ROOT),
             exe_drift: crate::process::new_exe_drift_slot(),
         }
@@ -154,6 +156,7 @@ impl CodexConfig {
             trusted_codex_exes,
             codex_exe_strict: false,
             codex_homes,
+            label_fallback: None,
             proc_root: PathBuf::from(crate::process::LIVE_PROC_ROOT),
             exe_drift: crate::process::new_exe_drift_slot(),
         })
@@ -1382,7 +1385,8 @@ pub struct CodexRetryCandidate {
     pub codex_home: PathBuf,
     pub owner_pid: u32,
     pub owner_starttime: String,
-    pub label: String,
+    pub label: Option<String>,
+    pub label_fallback: Option<String>,
     pub cwd_hint: Option<String>,
     pub watch: LockLeaseWatch,
 }
@@ -1447,6 +1451,45 @@ pub struct FreshRootRegistration<'a> {
 }
 
 impl CodexStore {
+    fn registration_label(
+        &self,
+        root_id: &str,
+        cwd: Option<&str>,
+        explicit: Option<&str>,
+        fallback: Option<&str>,
+    ) -> String {
+        let base = explicit
+            .and_then(crate::inbox::clean_label)
+            .or_else(|| {
+                cwd.and_then(|p| Path::new(p).file_name())
+                    .and_then(|p| p.to_str())
+                    .and_then(crate::inbox::clean_label)
+            })
+            .or_else(|| fallback.and_then(crate::inbox::clean_label))
+            .unwrap_or_else(|| "codex".into());
+        let taken: HashSet<_> = self
+            .roots
+            .values()
+            .filter(|root| root.root_id != root_id)
+            .map(|root| root.label.as_str())
+            .collect();
+        if !taken.contains(base.as_str()) {
+            return base;
+        }
+        for number in 2.. {
+            let suffix = format!("-{number}");
+            let head: String = base
+                .chars()
+                .take(crate::inbox::LABEL_MAX_CHARS - suffix.len())
+                .collect();
+            let label = format!("{}{suffix}", head.trim_end());
+            if !taken.contains(label.as_str()) {
+                return label;
+            }
+        }
+        unreachable!("the set of live codex labels is finite")
+    }
+
     pub(crate) fn transcript_generation(&self, root_id: &str) -> Option<u64> {
         self.roots.get(root_id).map(|root| root.generation)
     }
@@ -1674,7 +1717,7 @@ impl CodexStore {
             }
         }
 
-        let (canon_home, watch, label, candidate_cwd) =
+        let (canon_home, watch, label, fallback, candidate_cwd) =
             if let Some(cand) = self.candidates.remove(root_id) {
                 if cand.owner_pid != owner_pid || cand.owner_starttime != owner_starttime {
                     return Err(format!(
@@ -1690,17 +1733,16 @@ impl CodexStore {
                 (
                     cand.codex_home,
                     cand.watch,
-                    label_override.map(String::from).unwrap_or(cand.label),
+                    label_override.map(String::from).or(cand.label),
+                    config.label_fallback.clone().or(cand.label_fallback),
                     cwd_hint.map(String::from).or(cand.cwd_hint),
                 )
             } else {
                 let (canon_home, watch) =
                     Self::locate_lock_home_and_watch(config, owner_pid, owner_starttime, root_id)?;
-                let label = label_override
-                    .and_then(crate::inbox::clean_label)
-                    .unwrap_or_else(|| "codex".to_string());
+                let label = label_override.and_then(crate::inbox::clean_label);
                 let cwd = cwd_hint.map(String::from);
-                (canon_home, watch, label, cwd)
+                (canon_home, watch, label, config.label_fallback.clone(), cwd)
             };
 
         match verify_codex_rollout(&canon_home, root_id, root_id, None) {
@@ -1715,16 +1757,12 @@ impl CodexStore {
                 let generation = self.next_generation;
                 self.next_generation = self.next_generation.saturating_add(1);
                 let final_cwd = rollout_meta.cwd.or(candidate_cwd);
-                let final_label = if label == "codex" {
-                    final_cwd
-                        .as_deref()
-                        .and_then(|p| Path::new(p).file_name())
-                        .and_then(|n| n.to_str())
-                        .and_then(crate::inbox::clean_label)
-                        .unwrap_or(label)
-                } else {
-                    label
-                };
+                let final_label = self.registration_label(
+                    root_id,
+                    final_cwd.as_deref(),
+                    label.as_deref(),
+                    fallback.as_deref(),
+                );
                 self.noted_unavailable_roots.remove(root_id);
                 let entry = CodexRootEntry {
                     root_id: root_id.to_string(),
@@ -1757,6 +1795,7 @@ impl CodexStore {
                         owner_pid,
                         owner_starttime: owner_starttime.to_string(),
                         label,
+                        label_fallback: fallback,
                         cwd_hint: candidate_cwd,
                         watch,
                     },
@@ -1869,25 +1908,12 @@ impl CodexStore {
             .cwd
             .or_else(|| cwd_hint.map(String::from))
             .or_else(|| prior.as_ref().and_then(|p| p.cwd.clone()));
-        let base_label = label_override
-            .and_then(crate::inbox::clean_label)
-            .or_else(|| {
-                prior
-                    .as_ref()
-                    .map(|p| p.label.clone())
-                    .filter(|l| !l.is_empty() && l != "codex")
-            })
-            .unwrap_or_else(|| "codex".to_string());
-        let final_label = if base_label == "codex" {
-            final_cwd
-                .as_deref()
-                .and_then(|p| Path::new(p).file_name())
-                .and_then(|n| n.to_str())
-                .and_then(crate::inbox::clean_label)
-                .unwrap_or(base_label)
-        } else {
-            base_label
-        };
+        let fallback = config
+            .label_fallback
+            .as_deref()
+            .or_else(|| prior.as_ref().map(|record| record.label.as_str()));
+        let final_label =
+            self.registration_label(root_id, final_cwd.as_deref(), label_override, fallback);
 
         self.stale_roots.remove(root_id);
         self.candidates.remove(root_id);
@@ -3541,6 +3567,38 @@ mod readonly_attribution_tests {
         );
         f.locks.push(file);
     }
+    #[test]
+    fn codex_registration_uses_session_label_before_daemon_fallback_and_suffixes_collisions() {
+        let mut f = fixture();
+        assert_eq!(
+            f.store
+                .registration_label(A, Some("/work/first"), Some("explicit"), Some("daemon")),
+            "explicit"
+        );
+        assert_eq!(
+            f.store
+                .registration_label(A, Some("/work/first"), None, Some("daemon")),
+            "first"
+        );
+        assert_eq!(
+            f.store
+                .registration_label(A, Some("/"), None, Some("daemon")),
+            "daemon"
+        );
+        root(&mut f, A, 1);
+        assert_eq!(
+            f.store
+                .registration_label(B, Some("/work/fixture"), None, Some("daemon")),
+            "fixture-2"
+        );
+        assert_eq!(
+            f.store
+                .registration_label(A, Some("/work/fixture"), None, Some("daemon")),
+            "fixture"
+        );
+        assert_eq!(f.store.roots.get(A).unwrap().label, "fixture");
+    }
+
     fn deadline() -> std::time::Instant {
         std::time::Instant::now() + std::time::Duration::from_secs(15)
     }

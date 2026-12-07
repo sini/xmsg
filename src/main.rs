@@ -237,7 +237,7 @@ pub struct RegisterCodexArgs {
     pub sock: Option<PathBuf>,
 
     /// Optional label override to assign to the registered Codex session
-    #[arg(long, env = "XMSG_CODEX_LABEL")]
+    #[arg(long)]
     pub label: Option<String>,
 }
 
