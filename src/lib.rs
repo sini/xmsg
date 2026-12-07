@@ -160,6 +160,7 @@ pub mod executor_forward;
 pub mod harness_transcript;
 #[cfg(feature = "daemon")]
 pub mod message_body;
+pub mod process_identity;
 #[cfg(feature = "daemon")]
 pub mod public_selection;
 #[cfg(feature = "daemon")]

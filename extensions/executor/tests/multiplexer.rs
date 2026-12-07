@@ -1752,9 +1752,9 @@ fn exercise_multiplexer_brief(starter: bool) {
         )
     }
 
-    if tmux().is_none() {
+    let Some(_) = tmux() else {
         return;
-    }
+    };
     let daemon_bin = PathBuf::from(
         std::env::var_os("XMSG_EXECUTOR_FIXTURE_DAEMON")
             .expect("run extensions/executor/scripts/check.sh to provide the candidate daemon"),
@@ -1769,6 +1769,7 @@ fn exercise_multiplexer_brief(starter: bool) {
     const SESSION: &str = "0199cecf-6000-7000-8000-000000006000";
     const DESCENDANT: &str = "0199cecf-6000-7000-8000-000000006001";
     let f = start_with(&[], |_, socket, configuration| {
+        configuration.control.profiles[0].revision = "profile-r7".into();
         let root = socket.parent().unwrap();
         let sessions = root.join("sessions");
         let register_socket = root.join("register.sock");

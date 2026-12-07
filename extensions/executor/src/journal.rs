@@ -169,11 +169,11 @@ impl Journal {
             "CREATE TABLE IF NOT EXISTS public_launch_records(
                 session_id TEXT NOT NULL, generation INTEGER NOT NULL,
                 profile_id TEXT NOT NULL, profile_revision TEXT NOT NULL,
-                pid INTEGER NOT NULL, proc_start TEXT NOT NULL,
+                pid INTEGER NOT NULL, proc_start TEXT NOT NULL, boot_id TEXT NOT NULL,
                 PRIMARY KEY(session_id,generation)
-             );
-             CREATE INDEX IF NOT EXISTS public_launch_process ON public_launch_records(pid,proc_start);",
-        ).map_err(storage)?;
+             );",
+        )
+        .map_err(storage)?;
         let mut db = db;
         {
             let migration = db
@@ -191,6 +191,35 @@ impl Journal {
                     )
                     .map_err(storage)?;
             }
+            let boot_column: bool = migration.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('public_launch_records') WHERE name='boot_id')",
+                [],
+                |row| row.get(0),
+            ).map_err(storage)?;
+            if !boot_column {
+                migration.execute(
+                    "ALTER TABLE public_launch_records ADD COLUMN boot_id TEXT NOT NULL DEFAULT ''",
+                    [],
+                ).map_err(storage)?;
+            }
+            migration
+                .execute("DELETE FROM public_launch_records WHERE boot_id=''", [])
+                .map_err(storage)?;
+            if let Some(boot) = crate::supervisor::launch_boot_id() {
+                migration
+                    .execute(
+                        "DELETE FROM public_launch_records WHERE boot_id<>?1",
+                        [boot],
+                    )
+                    .map_err(storage)?;
+            }
+            migration
+                .execute_batch(
+                    "DROP INDEX IF EXISTS public_launch_process;
+                 CREATE INDEX IF NOT EXISTS public_launch_boot_process
+                    ON public_launch_records(boot_id,pid,proc_start);",
+                )
+                .map_err(storage)?;
             migration.commit().map_err(storage)?;
         }
         reconcile_control(&mut db, configuration)?;

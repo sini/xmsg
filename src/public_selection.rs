@@ -525,18 +525,20 @@ pub fn join_launch(
     journal: &Path,
     ancestors: &[(u32, String)],
 ) -> Result<Vec<LaunchProfile>, String> {
+    let boot = crate::process_identity::launch_boot_id()
+        .ok_or_else(|| "launch boot identity unavailable".to_owned())?;
     let conn = Connection::open_with_flags(
         journal,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| e.to_string())?;
     let mut stmt = conn
-        .prepare("SELECT profile_id,profile_revision FROM public_launch_records WHERE pid=?1 AND proc_start=?2")
+        .prepare("SELECT profile_id,profile_revision FROM public_launch_records WHERE pid=?1 AND proc_start=?2 AND boot_id=?3")
         .map_err(|e| e.to_string())?;
     let mut out = BTreeSet::new();
     for (pid, start) in ancestors {
         let rows = stmt
-            .query_map(params![i64::from(*pid), start], |r| {
+            .query_map(params![i64::from(*pid), start, &boot], |r| {
                 Ok(LaunchProfile {
                     id: r.get(0)?,
                     revision: r.get(1)?,

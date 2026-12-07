@@ -826,7 +826,7 @@ fn record_public_launch(
     pid: u32,
     start: Option<u64>,
 ) -> Result<(), ErrorCode> {
-    let Some(start) = start else {
+    let (Some(start), Some(boot)) = (start, crate::supervisor::launch_boot_id()) else {
         return Ok(());
     };
     let configuration = journal::config(tx)?;
@@ -842,9 +842,9 @@ fn record_public_launch(
         .map_err(journal::metadata_error)?;
     let profile = journal::profile(&configuration, &profile_id)?;
     tx.execute(
-        "INSERT INTO public_launch_records(session_id,generation,profile_id,profile_revision,pid,proc_start)
-         VALUES(?1,?2,?3,?4,?5,?6)",
-        params![id.session_id, integer(id.generation)?, profile.id, profile.revision, i64::from(pid), start.to_string()],
+        "INSERT INTO public_launch_records(session_id,generation,profile_id,profile_revision,pid,proc_start,boot_id)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![id.session_id, integer(id.generation)?, profile.id, profile.revision, i64::from(pid), start.to_string(), boot],
     ).map_err(journal::metadata_error)?;
     Ok(())
 }
