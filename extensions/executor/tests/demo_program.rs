@@ -6,9 +6,7 @@ use std::{
 use serde_json::{json, Value};
 
 fn program() -> Command {
-    let mut command = Command::new(
-        option_env!("CARGO_BIN_EXE_xmsg-executor-demo").expect("demo binary is packaged"),
-    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_xmsg-executor-demo"));
     command.env_clear();
     command
 }

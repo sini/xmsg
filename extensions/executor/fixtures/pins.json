@@ -355,7 +355,22 @@
           }
         }
       ],
-      "profiles": [],
+      "profiles": [
+        {
+          "mode": "safe",
+          "owner_selection_required": false,
+          "protections": {
+            "hard_denials": {
+              "state": "unknown",
+              "reason": "The demo pin is not an operating-system sandbox."
+            },
+            "approval_checkpoints": {
+              "state": "unknown",
+              "reason": "The deployed program is qualified by the executor."
+            }
+          }
+        }
+      ],
       "qualification_backlog": []
     }
   ]

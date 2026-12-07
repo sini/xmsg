@@ -309,13 +309,20 @@ fn safe_approval_only_is_the_default_not_an_ambient_overseer() {
 fn every_locked_pin_stays_unproven_and_has_owner_unsafe_unknown_protections() {
     let manifest = builtin_pins().unwrap();
     assert_eq!(manifest.version, 1);
-    assert_eq!(manifest.pins.len(), 3);
+    assert_eq!(manifest.pins.len(), 4);
     for pin in manifest.pins {
         assert_eq!(pin.pin.protocol_version, 1);
         assert!(pin
             .capabilities
             .iter()
             .all(|c| matches!(c.state, CapabilityState::Unproven { .. })));
+        if pin.pin.id == "demo-v1" {
+            assert_eq!(pin.pin.harness, Harness::Demo);
+            assert_eq!(pin.profiles.len(), 1);
+            assert_eq!(pin.profiles[0].mode, TrustProfile::Safe);
+            assert!(!pin.profiles[0].owner_selection_required);
+            continue;
+        }
         let unsafe_profile = pin
             .profiles
             .iter()
@@ -698,9 +705,17 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
 #[test]
 fn pin_versions_are_the_measured_tuple_not_newer_review_versions() {
     let pins = builtin_pins().unwrap();
+    let demo = pins
+        .pins
+        .iter()
+        .find(|entry| entry.pin.id == "demo-v1")
+        .unwrap();
+    assert_eq!(demo.pin.adapter_version, "1");
+    assert_eq!(demo.pin.runtime_version, "1");
     let tuples: Vec<_> = pins
         .pins
         .iter()
+        .filter(|entry| entry.pin.id != "demo-v1")
         .map(|p| {
             (
                 p.pin.adapter_version.as_str(),
