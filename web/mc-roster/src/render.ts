@@ -1710,6 +1710,11 @@ export class RosterRenderer {
       }
     } else if (command.stage === "receipt") {
       box.appendChild(el("h5", undefined, "Command receipt"));
+      if (command.receipt.outcome === "effect_unknown") {
+        const warning = el("p", "mc-warn", `${verb} may have run. The executor did not confirm the outcome.`);
+        warning.setAttribute("role", "alert");
+        box.appendChild(warning);
+      }
       box.appendChild(el("pre", "mc-command-review", reviewText(command.receipt)));
     } else {
       box.appendChild(el("p", undefined, command.message));

@@ -202,11 +202,16 @@ async fn session(
     let viewer = record.grants.is_coarse_projection(record.class);
     let commands = issuer.commands.advertises_to(&record);
     let observe_executor = !viewer
-        && issuer
+        && (issuer
             .config
             .executor
             .as_ref()
-            .is_some_and(|exec| exec.observe);
+            .is_some_and(|exec| exec.observe)
+            || issuer
+                .config
+                .remote_executors
+                .iter()
+                .any(|remote| remote.observe));
     let live_view = issuer
         .config
         .live_view

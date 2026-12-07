@@ -798,7 +798,8 @@ impl Issuer {
     }
 
     pub fn start(prepared: Prepared, authority: Arc<Authority>) -> Arc<Self> {
-        let commands = command::Commands::configured(prepared.config.executor.clone());
+        let commands = command::Commands::configured(prepared.config.executor.clone())
+            .with_remotes(&prepared.config.remote_executors);
         Arc::new(Self {
             devices: device::Devices::default(),
             config: prepared.config,
@@ -837,6 +838,13 @@ impl Issuer {
             .expect("new issuer is unique")
             .commands = command::Commands::with_double(fixture, double);
         issuer
+    }
+
+    pub(crate) fn set_remote_executor_client(
+        &self,
+        client: Arc<crate::observe_collector_net::Client>,
+    ) {
+        self.commands.set_remote_client(client);
     }
 
     pub(crate) fn observe_executor(&self, view: &mut executor_wire::ExecutorView) {

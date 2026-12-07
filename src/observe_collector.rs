@@ -1215,6 +1215,7 @@ pub async fn run(args: Args) -> Result<(), Error> {
             })?;
         let listener = admin::bind(&directory, &authority).map_err(Error::Admin)?;
         let issuer = Issuer::start(prepared, authority.clone());
+        issuer.set_remote_executor_client(client.clone());
         issuer.recover_commands().map_err(|_| Error::Storage)?;
         let command_maintenance = issuer.clone();
         issuer_tasks.spawn(async move {

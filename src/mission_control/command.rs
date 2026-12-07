@@ -13,7 +13,8 @@ use super::command_wire::{
 };
 use super::executor_wire::{
     self, ApprovalChannelConfig, ApprovalChannelError, ExecutorAction, ExecutorAvailability,
-    ExecutorConfig, ExecutorOutcome, ExecutorView, LocalExecutorSubmitter,
+    ExecutorConfig, ExecutorOutcome, ExecutorView, LocalExecutorSubmitter, RemoteActorConfig,
+    RemoteExecutorConfig,
 };
 use super::Issuer;
 
@@ -23,7 +24,9 @@ const _: () = assert!(std::mem::size_of::<UnattestedSubmitter>() == 0);
 pub(super) struct Commands {
     local: UnattestedSubmitter,
     executor: Option<ExecutorConfig>,
-    executor_view: Mutex<Option<ExecutorView>>,
+    executor_view: Mutex<HashMap<String, ExecutorView>>,
+    remotes: Vec<RemoteExecutorConfig>,
+    remote_client: std::sync::OnceLock<Arc<crate::observe_collector_net::Client>>,
     approval_channel: Option<ApprovalChannelConfig>,
     #[cfg(test)]
     before_decide_handoff: Mutex<
@@ -184,6 +187,8 @@ impl Commands {
             local: UnattestedSubmitter,
             executor: None,
             executor_view: Mutex::default(),
+            remotes: Vec::new(),
+            remote_client: std::sync::OnceLock::new(),
             approval_channel: None,
             #[cfg(test)]
             before_decide_handoff: Mutex::default(),
@@ -320,15 +325,40 @@ impl Commands {
         }
     }
 
-    pub(crate) fn observe_executor(&self, view: &mut ExecutorView) {
-        if let Some(config) = self
-            .executor
+    pub(super) fn with_remotes(mut self, configs: &[RemoteExecutorConfig]) -> Self {
+        self.remotes = configs
+            .iter()
+            .filter(|config| config.observe && !config.commands.is_empty())
+            .cloned()
+            .collect();
+        self
+    }
+
+    pub(super) fn set_remote_client(&self, client: Arc<crate::observe_collector_net::Client>) {
+        let _ = self.remote_client.set(client);
+    }
+
+    pub(super) fn is_remote(&self, node: &str) -> bool {
+        self.remotes.iter().any(|config| config.node == node)
+    }
+
+    fn verbs(&self, node: &str) -> Option<(&[String], u64)> {
+        self.executor
             .as_ref()
-            .filter(|config| config.node == view.node)
-        {
+            .filter(|config| config.node == node)
+            .map(|config| (config.commands.as_slice(), config.poll_ms))
+            .or_else(|| {
+                self.remotes
+                    .iter()
+                    .find(|config| config.node == node)
+                    .map(|config| (config.commands.as_slice(), config.poll_ms))
+            })
+    }
+
+    pub(crate) fn observe_executor(&self, view: &mut ExecutorView) {
+        if let Some((commands, _)) = self.verbs(&view.node) {
             view.commands = if view.available == ExecutorAvailability::Ok {
-                config
-                    .commands
+                commands
                     .iter()
                     .filter(|verb| {
                         *verb != "dispatch"
@@ -343,7 +373,7 @@ impl Commands {
                 Vec::new()
             };
             if let Ok(mut current) = self.executor_view.lock() {
-                *current = Some(view.clone());
+                current.insert(view.node.clone(), view.clone());
             }
         }
     }
@@ -353,7 +383,7 @@ impl Commands {
         if self.fixture.is_some() {
             return true;
         }
-        self.executor.is_some() || self.approval_channel.is_some()
+        self.executor.is_some() || self.approval_channel.is_some() || !self.remotes.is_empty()
     }
 
     pub(super) fn advertises_to(&self, record: &Record) -> bool {
@@ -372,6 +402,13 @@ impl Commands {
             .approval_channel
             .as_ref()
             .is_some_and(|door| self.decide_allowed(record, &door.node, None))
+        {
+            return true;
+        }
+        if self
+            .remotes
+            .iter()
+            .any(|remote| Self::remote_owner(record, &remote.node))
         {
             return true;
         }
@@ -402,7 +439,7 @@ impl Commands {
         let Grants::Granted { scope, .. } = &record.grants else {
             return false;
         };
-        self.executor_view.lock().is_ok_and(|view| view.as_ref().is_some_and(|view| {
+        self.executor_view.lock().is_ok_and(|view| view.get(node).is_some_and(|view| {
             view.node == node && self.view_is_fresh(view) && view.available == ExecutorAvailability::Ok
                 && view.sessions.iter().any(|session| {
                     target.is_none_or(|(id, generation)| session.session_id == id && session.generation == generation)
@@ -437,17 +474,29 @@ impl Commands {
                 .has_permission(super::authority::Permission::LaunchUnsafe)
     }
 
+    fn remote_owner(record: &Record, node: &str) -> bool {
+        record.class == Class::Browser
+            && record.grants == Grants::Owner
+            && record.on_behalf_of.is_none()
+            && Self::executor_command_entitled(record, node)
+    }
+
     pub(super) fn executor_command_allowed(&self, record: &Record, verb: &str, node: &str) -> bool {
-        Self::executor_command_entitled(record, node)
-            && self.executor.as_ref().is_some_and(|config| {
-                config.node == node && config.commands.iter().any(|configured| configured == verb)
-            })
+        let entitled = if self.is_remote(node) {
+            Self::remote_owner(record, node)
+        } else {
+            Self::executor_command_entitled(record, node)
+        };
+        entitled
+            && self
+                .verbs(node)
+                .is_some_and(|(commands, _)| commands.iter().any(|configured| configured == verb))
     }
 
     fn view_is_fresh(&self, view: &ExecutorView) -> bool {
-        self.executor.as_ref().is_some_and(|config| {
+        self.verbs(&view.node).is_some_and(|(_, poll_ms)| {
             self.now().saturating_sub(view.observed_at)
-                <= config.poll_ms.saturating_mul(2).min(i64::MAX as u64) as i64
+                <= poll_ms.saturating_mul(2).min(i64::MAX as u64) as i64
         })
     }
 
@@ -462,7 +511,7 @@ impl Commands {
             .lock()
             .map_err(|_| "executor_unreachable")?;
         let view = current
-            .as_ref()
+            .get(&executor.target.node)
             .filter(|view| self.view_is_fresh(view))
             .ok_or("executor_unreachable")?;
         match &view.available {
@@ -1482,23 +1531,21 @@ impl Issuer {
                     code,
                     executor_code: None,
                 },
-                Ok(()) => issuer.submit_executor(&request_id, &request).await,
+                Ok(()) => issuer.submit_executor(&row, &request_id, &request).await,
             };
             issuer.settle_executor(row, request, request_id, outcome);
         });
     }
 
     async fn submit_executor(
-        &self,
+        self: &Arc<Self>,
+        row: &Reservation,
         request_id: &str,
         request: &StoredCommandRequest,
     ) -> ExecutorOutcome {
         let denied = ExecutorOutcome::Refused {
             code: "unattested",
             executor_code: None,
-        };
-        let Some(config) = &self.commands.executor else {
-            return denied;
         };
         let executor = match request {
             StoredCommandRequest::Send(s)
@@ -1536,9 +1583,105 @@ impl Issuer {
             },
             _ => return denied,
         };
+        let node = &executor.target.node;
+        if self.commands.is_remote(node) {
+            return self
+                .submit_remote_executor(row, request_id, request, action, node)
+                .await;
+        }
+        let Some(config) = self
+            .commands
+            .executor
+            .as_ref()
+            .filter(|config| config.node == *node)
+        else {
+            return denied;
+        };
         LocalExecutorSubmitter::new(config.lifecycle_socket.clone())
             .submit(request_id, action)
             .await
+    }
+
+    fn remote_actor(
+        &self,
+        state: &State,
+        record_id: &str,
+        request: &StoredCommandRequest,
+    ) -> Option<RemoteActorConfig> {
+        let record = self
+            .command_entitled_stored(state, record_id, request)
+            .ok()?;
+        if !Commands::remote_owner(&record, request.node()) || state.node_masked(request.node()) {
+            return None;
+        }
+        self.commands.bind(request).ok()?;
+        let super::executor_wire::ApprovalChannelDecisionCarrier::MissionControl {
+            issuer,
+            subject,
+            ..
+        } = state.approval_decision_carrier(record_id).ok()??;
+        Some(RemoteActorConfig {
+            iss: issuer,
+            sub: subject,
+        })
+    }
+
+    async fn submit_remote_executor(
+        self: &Arc<Self>,
+        row: &Reservation,
+        request_id: &str,
+        request: &StoredCommandRequest,
+        action: ExecutorAction<'_>,
+        node: &str,
+    ) -> ExecutorOutcome {
+        let denied = ExecutorOutcome::Refused {
+            code: "denied",
+            executor_code: None,
+        };
+        let Some(client) = self.commands.remote_client.get() else {
+            return ExecutorOutcome::Refused {
+                code: "executor_unreachable",
+                executor_code: None,
+            };
+        };
+        let actor = {
+            let Ok(state) = self.authority.locked() else {
+                return denied;
+            };
+            let Some(actor) = self.remote_actor(&state, &row.record_id, request) else {
+                return denied;
+            };
+            if state.conn.execute(
+                "INSERT INTO audit(at,action,principal,record_id,node,verb,request_id,executor_request_id,outcome)
+                VALUES (?1,'remote_executor_intent',?2,?3,?4,?5,?6,?7,'started')",
+                rusqlite::params![self.commands.now()/1000,row.principal,row.record_id,node,request.verb_str(),row.request_id,request_id],
+            ).is_err() {
+                return denied;
+            }
+            actor
+        };
+        let issuer = self.clone();
+        let record_id = row.record_id.clone();
+        let frozen = request.clone();
+        let guard_actor = actor.clone();
+        let recheck = move || {
+            issuer.authority.locked().is_ok_and(|state| {
+                issuer.remote_actor(&state, &record_id, &frozen).as_ref() == Some(&guard_actor)
+            })
+        };
+        let result =
+            super::executor_wire::submit_executor_action(request_id, action, |call| async move {
+                let body = json!({
+                    "actor":{"iss":actor.iss,"sub":actor.sub,"class":"owner","grant":"execute"},
+                    "requested_at":row.requested_at,
+                    "call":call,
+                });
+                super::executor_wire::remote_effect_reply(
+                    client.executor_effect(node, &body, recheck).await,
+                )
+            })
+            .await;
+        result
     }
 
     fn settle_executor(
@@ -1593,6 +1736,16 @@ impl Issuer {
                 held_at: None,
             },
         );
+        if self.commands.is_remote(request.node()) && tx.execute(
+            "INSERT INTO audit(at,action,principal,record_id,node,verb,request_id,executor_request_id,receipt_id,outcome,code)
+             VALUES (?1,'remote_executor_outcome',?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            rusqlite::params![self.commands.now()/1000,row.principal,row.record_id,request.node(),request.verb_str(),row.request_id,
+                executor["request_id"].as_str(),row.receipt_id,
+                match phase { Phase::Admitted => "admitted", Phase::Refused => "refused", _ => "effect_unknown" },
+                code],
+        ).is_err() {
+            return;
+        }
         if !matches!(transitioned, Ok(true))
             || tx
                 .execute(

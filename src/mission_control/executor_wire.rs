@@ -36,7 +36,7 @@ pub struct ExecutorConfig {
 }
 
 /// An executor on another node, reached over the federation channel
-/// (`POST /fed/v2/executor/call` on that node). This version observes only.
+/// (`POST /fed/v2/executor/call` on that node).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemoteExecutorConfig {
@@ -79,10 +79,16 @@ impl RemoteExecutorConfig {
                 "mission_control.remote_executors node '{node}': poll_ms must be > 0"
             ));
         }
-        if !self.commands.is_empty() || self.live_view || self.pane {
-            return Err(format!(
-                "mission_control.remote_executors node '{node}': commands, live_view and pane are not supported yet"
-            ));
+        if self.live_view || self.pane {
+            return Err(format!("mission_control.remote_executors node '{node}': live_view and pane are not supported yet"));
+        }
+        if self
+            .commands
+            .iter()
+            .any(|verb| !matches!(verb.as_str(), "dispatch" | "stop"))
+            || (!self.observe && !self.commands.is_empty())
+        {
+            return Err(format!("mission_control.remote_executors node '{node}': commands require observe and support only dispatch or stop"));
         }
         let bounded = |v: &str| !v.is_empty() && v.len() <= 512 && !v.chars().any(char::is_control);
         if !bounded(&self.actor.iss) || !bounded(&self.actor.sub) || self.actor.iss.contains('#') {
@@ -1257,72 +1263,89 @@ impl LocalExecutorSubmitter {
         request_id: &str,
         action: ExecutorAction<'_>,
     ) -> ExecutorOutcome {
-        let (target, action) = match action {
-            ExecutorAction::Dispatch {
-                template,
-                brief,
-                base_revision,
-            } => {
-                let Some(identity) = template
-                    .template_identity
-                    .as_deref()
-                    .filter(|_| template.command_identity_present())
-                else {
-                    return refused("target_changed", None);
-                };
-                (
-                    LifecycleTarget::Team {
-                        team_id: template.team_id.clone(),
-                    },
-                    LifecycleVerb::Dispatch {
-                        brief,
-                        requested: RequestedDispatch {
-                            harness: &template.harness,
-                            model: &template.model,
-                            base_revision,
-                            template_identity: identity,
-                        },
-                    },
-                )
-            }
-            ExecutorAction::Stop {
-                session_id,
-                generation,
-                graceful,
-            } => (
-                LifecycleTarget::Execution {
-                    session_id: session_id.into(),
-                    generation,
-                },
-                LifecycleVerb::Stop {
-                    mode: graceful.then_some("graceful"),
-                },
-            ),
-        };
-        let dispatch = matches!(action, LifecycleVerb::Dispatch { .. });
-        let call = LifecycleCommandCall {
-            request: LifecycleCommandRequest {
-                version: 1,
-                request_id,
-                target: &target,
-                action,
-                deadline: None,
-            },
-        };
-        let payload = encode(&call);
         let socket = self.socket.clone();
-        let request_id = request_id.to_owned();
-        tokio::task::spawn_blocking(move || {
-            classify(
-                payload.and_then(|payload| exchange(&socket, &payload)),
-                &request_id,
-                &target,
-                dispatch,
-            )
+        submit_executor_action(request_id, action, |call| async move {
+            let payload = encode(&call);
+            tokio::task::spawn_blocking(move || {
+                payload.and_then(|payload| exchange(&socket, &payload))
+            })
+            .await
+            .unwrap_or(Err(ExchangeError::Ambiguous))
         })
         .await
-        .unwrap_or(ExecutorOutcome::EffectUnknown)
     }
+}
+
+pub(super) async fn submit_executor_action<F>(
+    request_id: &str,
+    action: ExecutorAction<'_>,
+    exchange: impl FnOnce(serde_json::Value) -> F,
+) -> ExecutorOutcome
+where
+    F: std::future::Future<Output = Result<WireReply<ControlReply>, ExchangeError>>,
+{
+    let (target, action) = match action {
+        ExecutorAction::Dispatch {
+            template,
+            brief,
+            base_revision,
+        } => {
+            let Some(identity) = template
+                .template_identity
+                .as_deref()
+                .filter(|_| template.command_identity_present())
+            else {
+                return refused("target_changed", None);
+            };
+            (
+                LifecycleTarget::Team {
+                    team_id: template.team_id.clone(),
+                },
+                LifecycleVerb::Dispatch {
+                    brief,
+                    requested: RequestedDispatch {
+                        harness: &template.harness,
+                        model: &template.model,
+                        base_revision,
+                        template_identity: identity,
+                    },
+                },
+            )
+        }
+        ExecutorAction::Stop {
+            session_id,
+            generation,
+            graceful,
+        } => (
+            LifecycleTarget::Execution {
+                session_id: session_id.into(),
+                generation,
+            },
+            LifecycleVerb::Stop {
+                mode: graceful.then_some("graceful"),
+            },
+        ),
+    };
+    let dispatch = matches!(action, LifecycleVerb::Dispatch { .. });
+    let call = LifecycleCommandCall {
+        request: LifecycleCommandRequest {
+            version: 1,
+            request_id,
+            target: &target,
+            action,
+            deadline: None,
+        },
+    };
+    let Ok(value) = serde_json::to_value(&call) else {
+        return refused("executor_refused", Some("malformed_frame".into()));
+    };
+    classify(exchange(value).await, request_id, &target, dispatch)
+}
+
+pub(super) fn remote_effect_reply(
+    wire: Result<Vec<u8>, ExchangeError>,
+) -> Result<WireReply<ControlReply>, ExchangeError> {
+    remote_reply(Ok(wire?))
 }
 
 fn refused(code: &'static str, executor_code: Option<String>) -> ExecutorOutcome {
@@ -1345,6 +1368,7 @@ fn executor_refusal(code: String, durable_denial: bool) -> ExecutorOutcome {
         "stale_generation" => refused("target_changed", None),
         code if is_attestation_refusal(code) => refused("unattested", None),
         "grant_denied"
+        | "not_found_or_denied"
         | "request_conflict"
         | "profile_denied"
         | "invalid_configuration"

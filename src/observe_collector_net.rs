@@ -5,11 +5,15 @@ use hyper::body::Bytes;
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName};
 use serde::Deserialize;
 use std::collections::BTreeSet;
-use std::io::Read;
+use std::io::{self, IoSlice, Read};
 use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub const DEFAULT_RETENTION_AFTER_INACTIVE_SECS: u64 = 7 * 86_400;
@@ -284,6 +288,85 @@ impl Drop for Driver {
     }
 }
 
+struct EffectWrite {
+    pre_write: Box<dyn Fn() -> bool + Send + Sync>,
+    written: AtomicBool,
+    withdrawn: AtomicBool,
+}
+
+struct PeerStream {
+    tcp: tokio::net::TcpStream,
+    effect: Option<Arc<EffectWrite>>,
+}
+
+impl AsyncRead for PeerStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_read(cx, buf)
+    }
+}
+
+impl PeerStream {
+    fn write(
+        &mut self,
+        nonempty: bool,
+        poll: impl FnOnce(Pin<&mut tokio::net::TcpStream>) -> Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        let Some(effect) = &self.effect else {
+            return poll(Pin::new(&mut self.tcp));
+        };
+        if nonempty
+            && !effect.written.load(Ordering::Relaxed)
+            && (effect.withdrawn.load(Ordering::Relaxed) || !(effect.pre_write)())
+        {
+            effect.withdrawn.store(true, Ordering::Relaxed);
+            return Poll::Ready(Err(io::ErrorKind::PermissionDenied.into()));
+        }
+        let result = poll(Pin::new(&mut self.tcp));
+        if let Poll::Ready(Ok(1..)) = result {
+            effect.written.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+impl AsyncWrite for PeerStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.get_mut()
+            .write(!buf.is_empty(), |tcp| tcp.poll_write(cx, buf))
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.get_mut()
+            .write(bufs.iter().any(|buf| !buf.is_empty()), |tcp| {
+                tcp.poll_write_vectored(cx, bufs)
+            })
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.tcp.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_shutdown(cx)
+    }
+}
+
 async fn resolve_with_leases(
     leases: Leases,
     lookup: impl FnOnce() -> std::io::Result<Vec<std::net::SocketAddr>> + Send + 'static,
@@ -508,6 +591,40 @@ impl Client {
         node: &str,
         body: &serde_json::Value,
     ) -> Result<Vec<u8>, Error> {
+        self.executor_request(node, body, None).await
+    }
+
+    pub(crate) async fn executor_effect(
+        &self,
+        node: &str,
+        body: &serde_json::Value,
+        pre_write: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Vec<u8>, crate::mission_control::executor_wire::ExchangeError> {
+        use crate::mission_control::executor_wire::ExchangeError;
+        let effect = Arc::new(EffectWrite {
+            pre_write: Box::new(pre_write),
+            written: AtomicBool::new(false),
+            withdrawn: AtomicBool::new(false),
+        });
+        self.executor_request(node, body, Some(effect.clone()))
+            .await
+            .map_err(|_| {
+                if effect.written.load(Ordering::Relaxed) {
+                    ExchangeError::Ambiguous
+                } else if effect.withdrawn.load(Ordering::Relaxed) {
+                    ExchangeError::Withdrawn
+                } else {
+                    ExchangeError::Unreachable
+                }
+            })
+    }
+
+    async fn executor_request(
+        &self,
+        node: &str,
+        body: &serde_json::Value,
+        effect: Option<Arc<EffectWrite>>,
+    ) -> Result<Vec<u8>, Error> {
         let index = self
             .sources
             .iter()
@@ -522,6 +639,7 @@ impl Client {
             false,
             Some(body),
             limit,
+            effect,
         )
         .await
     }
@@ -572,7 +690,7 @@ impl Client {
         } else {
             256 * 1024
         };
-        self.request_bounded(index, path, enforce_poll_gate, body, limit)
+        self.request_bounded(index, path, enforce_poll_gate, body, limit, None)
             .await
     }
 
@@ -583,6 +701,7 @@ impl Client {
         enforce_poll_gate: bool,
         body: Option<Vec<u8>>,
         response_limit: usize,
+        effect: Option<Arc<EffectWrite>>,
     ) -> Result<Vec<u8>, Error> {
         let source = self.sources.get(index).ok_or(Error::Configuration)?;
         if !source.supported {
@@ -637,22 +756,21 @@ impl Client {
             let tcp = connected.ok_or(Error::Unavailable)?;
             let name = ServerName::try_from(source.server_name.clone())
                 .map_err(|_| Error::Configuration)?;
-            let tls = source
+            let mut tls = source
                 .connector
                 .as_ref()
                 .ok_or(Error::Configuration)?
-                .connect(name, tcp)
+                .connect(name, PeerStream { tcp, effect: None })
                 .await
                 .map_err(|_| Error::Unavailable)?;
+            // TLS handshakes write to the socket before any request can be sent.
+            tls.get_mut().0.effect = effect.clone();
             let mut builder = hyper::client::conn::http1::Builder::new();
             builder.max_buf_size(16 * 1024);
             let (mut sender, connection) = builder
                 .handshake(hyper_util::rt::TokioIo::new(tls))
                 .await
                 .map_err(|_| Error::Unavailable)?;
-            let _driver = Driver(tokio::spawn(async move {
-                let _ = connection.await;
-            }));
             let request = if body.is_some() {
                 hyper::Request::post(path).header("content-type", "application/json")
             } else {
@@ -661,51 +779,69 @@ impl Client {
             .header("host", &source.server_name)
             .body(Full::new(Bytes::from(body.unwrap_or_default())))
             .map_err(|_| Error::Configuration)?;
-            let response = sender
-                .send_request(request)
-                .await
-                .map_err(|_| Error::Unavailable)?;
-            if response.status() == hyper::StatusCode::CONFLICT {
-                return Err(Error::StaleCursor);
-            }
-            if response.status() == hyper::StatusCode::FORBIDDEN {
-                return Err(Error::Denied);
-            }
-            if response.status() == hyper::StatusCode::TOO_MANY_REQUESTS {
-                let seconds = response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(2)
-                    .clamp(2, 60);
-                return Err(Error::RateLimited(seconds));
-            }
-            if source.relay.is_some() {
-                if response.status() == hyper::StatusCode::NOT_IMPLEMENTED {
-                    return Err(Error::Unsupported);
+            let read_response = async move {
+                let response = sender
+                    .send_request(request)
+                    .await
+                    .map_err(|_| Error::Unavailable)?;
+                if response.status() == hyper::StatusCode::CONFLICT {
+                    return Err(Error::StaleCursor);
                 }
-                if response.status() == hyper::StatusCode::BAD_REQUEST {
+                if response.status() == hyper::StatusCode::FORBIDDEN {
+                    return Err(Error::Denied);
+                }
+                if response.status() == hyper::StatusCode::TOO_MANY_REQUESTS {
+                    let seconds = response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(2)
+                        .clamp(2, 60);
+                    return Err(Error::RateLimited(seconds));
+                }
+                if source.relay.is_some() {
+                    if response.status() == hyper::StatusCode::NOT_IMPLEMENTED {
+                        return Err(Error::Unsupported);
+                    }
+                    if response.status() == hyper::StatusCode::BAD_REQUEST {
+                        return Err(Error::Malformed);
+                    }
+                } else if response.status() == hyper::StatusCode::NOT_FOUND {
+                    return Err(Error::EndpointNotFound);
+                }
+                if response.status() != hyper::StatusCode::OK {
+                    return Err(Error::Unavailable);
+                }
+                if response
+                    .headers()
+                    .get("content-encoding")
+                    .is_some_and(|v| v != "identity")
+                {
                     return Err(Error::Malformed);
                 }
-            } else if response.status() == hyper::StatusCode::NOT_FOUND {
-                return Err(Error::EndpointNotFound);
+                Limited::new(response.into_body(), response_limit)
+                    .collect()
+                    .await
+                    .map(|body| body.to_bytes().to_vec())
+                    .map_err(|_| Error::Malformed)
+            };
+            if effect.is_some() {
+                // Drop the connection inline and keep TLS shutdown writes out of the witness.
+                let drive = async move {
+                    let _ = connection.without_shutdown().await;
+                    std::future::pending::<()>().await;
+                };
+                tokio::select! {
+                    result = read_response => result,
+                    () = drive => unreachable!(),
+                }
+            } else {
+                let _driver = Driver(tokio::spawn(async move {
+                    let _ = connection.await;
+                }));
+                read_response.await
             }
-            if response.status() != hyper::StatusCode::OK {
-                return Err(Error::Unavailable);
-            }
-            if response
-                .headers()
-                .get("content-encoding")
-                .is_some_and(|v| v != "identity")
-            {
-                return Err(Error::Malformed);
-            }
-            Limited::new(response.into_body(), response_limit)
-                .collect()
-                .await
-                .map(|body| body.to_bytes().to_vec())
-                .map_err(|_| Error::Malformed)
         })
         .await
         .map_err(|_| Error::Timeout)?

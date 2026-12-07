@@ -104,6 +104,7 @@ class FixtureState:
         self.harness_transcript = False
         self.next_decide_refusal = None
         self.next_launch_session = None
+        self.next_stop_effect_unknown = False
         self.executor_view = None
 
     def wait_for_ws_conns(self, expected: int, timeout: float = 5.0) -> None:
@@ -414,7 +415,12 @@ def make_handler(state: FixtureState):
                             ws_send_text(conn, json.dumps({
                                 **receipt, "re": msg["id"], "outcome": "effect_unknown",
                             }))
-                            if prepare["verb"] == "decide":
+                            if prepare["verb"] == "stop" and state.next_stop_effect_unknown:
+                                state.next_stop_effect_unknown = False
+                                ws_send_text(conn, json.dumps({
+                                    **receipt, "outcome": "effect_unknown", "at": receipt["at"] + 1,
+                                }))
+                            elif prepare["verb"] == "decide":
                                 refusal = state.next_decide_refusal
                                 state.next_decide_refusal = None
                                 settled = {
@@ -1598,8 +1604,9 @@ def main():
                     page = ctx.new_page()
                     page.goto(f"{origin}/", wait_until="domcontentloaded")
                     page.locator("a[href='/login']").click()
-                    page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
-                    page.locator("[data-node='laptop-a'] button:has-text('Detail')").click()
+                    remote_node = page.locator("[data-node='laptop-a']")
+                    expect(remote_node).to_contain_text("hub-1")
+                    remote_node.get_by_role("button", name="Node detail").click()
                     form = page.get_by_role("form", name="Prepare launch")
                     expect(form).to_be_visible()
                     assert page.get_by_role("button", name="Stop never-launched generation 1").count() == 0
@@ -1682,6 +1689,23 @@ def main():
                     }
                     assert stop_frames[0]["params"] == {}
                     stop_review.get_by_role("button", name="Dismiss command").click()
+
+                    state.next_stop_effect_unknown = True
+                    remote_stop_start = len(state.client_frames)
+                    tmux_stop.click()
+                    stop_review.get_by_role("button", name="Confirm stop").click()
+                    expect(stop_review).to_contain_text("1795000000401")
+                    expect(stop_review.get_by_role("alert")).to_have_text(
+                        "Stop may have run. The executor did not confirm the outcome."
+                    )
+                    expect(stop_review).not_to_contain_text("refused", ignore_case=True)
+                    remote_stop_frames = [f for f in state.client_frames[remote_stop_start:]
+                                          if f["type"] in ("prepare", "commit")]
+                    assert [f["type"] for f in remote_stop_frames] == ["prepare", "commit"]
+                    assert remote_stop_frames[0]["target"] == stop_frames[0]["target"]
+                    assert remote_stop_frames[0]["request_id"] == remote_stop_frames[1]["request_id"]
+                    stop_review.get_by_role("button", name="Dismiss command").click()
+                    print("R2C remote node Launch and Stop with unknown Stop outcome PASS")
                     ws_send_text(
                         state.ws_conns[-1],
                         json.dumps({

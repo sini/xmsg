@@ -16,6 +16,7 @@ pub(crate) struct Fixture {
     hold: Arc<AtomicBool>,
     pub(crate) ledger: Arc<Mutex<Vec<String>>>,
     closed: Arc<AtomicUsize>,
+    empty_requests: Arc<AtomicUsize>,
     pub(crate) starts: Arc<Mutex<Vec<Instant>>>,
 }
 impl Drop for Fixture {
@@ -87,6 +88,8 @@ impl Fixture {
         let hold = Arc::new(AtomicBool::new(false));
         let ledger = Arc::new(Mutex::new(Vec::new()));
         let closed = Arc::new(AtomicUsize::new(0));
+        let empty_requests = Arc::new(AtomicUsize::new(0));
+        let empty = empty_requests.clone();
         let starts = Arc::new(Mutex::new(Vec::new()));
         let request_starts = starts.clone();
         let (responses, held, paths, disconnects) =
@@ -98,6 +101,7 @@ impl Fixture {
                 let observed = observed.clone();
                 let starts = request_starts.clone();
                 let request_notify = request_notify.clone();
+                let empty = empty.clone();
                 let (reply, hold, ledger, closed) = (
                     responses.clone(),
                     held.clone(),
@@ -111,13 +115,15 @@ impl Fixture {
                     let mut request = Vec::new();
                     while !request.windows(4).any(|w| w == b"\r\n\r\n") {
                         let mut buf = [0; 1024];
-                        let Ok(size) = tls.read(&mut buf).await else {
-                            return;
-                        };
-                        if size == 0 {
-                            return;
+                        match tls.read(&mut buf).await {
+                            Ok(size) if size > 0 => request.extend_from_slice(&buf[..size]),
+                            _ => {
+                                if request.is_empty() {
+                                    empty.fetch_add(1, Ordering::SeqCst);
+                                }
+                                return;
+                            }
                         }
-                        request.extend_from_slice(&buf[..size]);
                     }
                     ledger
                         .lock()
@@ -137,6 +143,9 @@ impl Fixture {
                             reply[0].clone()
                         }
                     };
+                    if response.is_empty() {
+                        return;
+                    }
                     let _ = tls.write_all(&response).await;
                     let mut byte = [0];
                     let _ = tls.read(&mut byte).await;
@@ -158,6 +167,7 @@ impl Fixture {
             hold,
             ledger,
             closed,
+            empty_requests,
             starts,
         }
     }
@@ -1568,4 +1578,95 @@ async fn a_busy_source_slot_skips_the_remote_executor_poll() {
         view.available
     );
     assert_eq!(view.sessions.len(), 1);
+}
+
+#[tokio::test]
+async fn executor_effect_connect_refused_and_mtls_post_write_cut() {
+    use crate::mission_control::executor_wire::ExchangeError;
+
+    let mut fixture = Fixture::new().await;
+    let node = fixture.config["sources"][0]["node"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let body = json!({"request": "probe"});
+    let address = fixture.config["sources"][0]["address"].clone();
+    fixture.set_response("200 OK", "", b"completed");
+    let client = Client::new(&fixture.load().unwrap()).unwrap();
+    assert!(matches!(
+        client.executor_effect(&node, &body, || true).await,
+        Ok(answer) if answer == b"completed"
+    ));
+
+    *fixture.reply.lock().unwrap() = VecDeque::from([Vec::new()]);
+    let cut = client.executor_effect(&node, &body, || true).await;
+    assert!(
+        matches!(cut, Err(ExchangeError::Ambiguous)),
+        "FS-8: collector-node post-write cut must be ambiguous"
+    );
+    {
+        let ledger = fixture.ledger.lock().unwrap();
+        assert_eq!(ledger.len(), 2);
+        assert!(ledger
+            .iter()
+            .all(|request| request.starts_with("POST /fed/v2/executor/call ")));
+    }
+
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    fixture.config["sources"][0]["address"] = json!(closed.local_addr().unwrap());
+    assert_ne!(fixture.config["sources"][0]["address"], address);
+    let unreachable = Client::new(&fixture.load().unwrap()).unwrap();
+    assert!(matches!(
+        unreachable
+            .executor_effect(&node, &body, || panic!("no write may be attempted"))
+            .await,
+        Err(ExchangeError::Unreachable)
+    ));
+}
+
+#[tokio::test]
+async fn executor_effect_withdrawal_after_mtls_writes_zero_request_bytes() {
+    use crate::mission_control::executor_wire::ExchangeError;
+
+    let fixture = Fixture::new().await;
+    let node = fixture.config["sources"][0]["node"].as_str().unwrap();
+    let client = Client::new(&fixture.load().unwrap()).unwrap();
+    assert!(
+        matches!(
+            client.executor_effect(node, &json!({}), || false).await,
+            Err(ExchangeError::Withdrawn)
+        ),
+        "withdrawn effect must stop at the first request write"
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fixture.empty_requests.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("mTLS peer did not observe an empty request");
+    assert!(fixture.ledger.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn executor_effect_refuses_relay_before_connect() {
+    use crate::mission_control::executor_wire::ExchangeError;
+
+    let mut fixture = Fixture::new().await;
+    use_relay(&mut fixture);
+    let node = fixture.config["sources"][0]["node"].as_str().unwrap();
+    let client = Client::new(&fixture.load().unwrap()).unwrap();
+    assert!(
+        matches!(
+            client
+                .executor_effect(node, &json!({}), || panic!(
+                    "relay must be rejected before writing"
+                ))
+                .await,
+            Err(ExchangeError::Unreachable)
+        ),
+        "FS-11: an executor effect must never use a relay source"
+    );
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 0);
 }

@@ -69,6 +69,13 @@ pub(super) fn grants(record: &Record) -> &[Scope] {
 }
 
 pub(super) fn project_executor_view(issuer: &Issuer, record: &Record, view: &mut ExecutorView) {
+    if issuer.commands.is_remote(&view.node) {
+        view.commands.retain(|verb| {
+            issuer
+                .commands
+                .executor_command_allowed(record, verb, &view.node)
+        });
+    }
     view.allow_unsafe_launch = issuer
         .commands
         .executor_command_allowed(record, "dispatch", &view.node)
