@@ -31,13 +31,15 @@ leaves—which is `xmsg`'s core responsibility.
 Conversely, `xmsg` is not a terminal multiplexer, PTY pool, or SSH session manager, and each of
 these tools is stronger than `xmsg` in its own domain.
 
-## Run Mission Control in Kubernetes (planned)
+## Run Mission Control in Kubernetes
+
+<Status id="xmsg.chart-collector" />
 
 The Helm chart's `mode: collector` runs the collector that serves Mission Control as a
 one-replica StatefulSet with a retained volume, Secrets copied in owner-private and a weekly
 restart for certificate rotation. Until remote executor control ships, a collector in a pod
 observes only and offers no executor commands. See
-[Mission Control in Kubernetes (planned)](/operations/mission-control-kubernetes/).
+[Mission Control in Kubernetes](/operations/mission-control-kubernetes/).
 
 ## Configure who can sign in
 
