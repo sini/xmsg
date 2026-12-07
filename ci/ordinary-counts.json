@@ -98,6 +98,7 @@
       {"tests": 10, "desc": "Awaited reply assignment, fencing, and Codex error-path tests"},
       {"tests": 7, "desc": "scoped named-human remote approval mTLS, withdrawal, peer-right and scope tests"},
       {"tests": 1, "desc": "Darwin unreaped-zombie liveness regression", "platforms": ["darwin"]},
+      {"tests": 1, "desc": "collector healthz with and without Mission Control"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

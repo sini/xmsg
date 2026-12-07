@@ -766,7 +766,9 @@ header limits compatible with the collector's handshake budget.
 ## Read the view
 
 Only `GET /` returns the owner view. `GET /health` without a query returns fixed
-availability text and no cached node information. The view has numeric `node` and
+availability text and no cached node information. The collector chart uses
+unauthenticated `GET /healthz`, which returns an empty HTTP 200 after the listener starts.
+The view has numeric `node` and
 `page` filters: nodes use their zero-based position in canonical-name sorted
 inventory, pages are 0–49. Unknown, duplicate or out-of-range fields are refused.
 There is no browser-supplied node address, body-detail route or action control.

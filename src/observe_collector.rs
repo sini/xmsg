@@ -538,6 +538,12 @@ async fn serve_stream_with_socket<I>(
         Some(connection_fence),
         pending,
         move |mut request| async move {
+            if request.method() == hyper::Method::GET
+                && request.uri().path() == "/healthz"
+                && request.uri().query().is_none()
+            {
+                return response(StatusCode::OK, Bytes::new(), false).map(BodyExt::boxed_unsync);
+            }
             if let Some(issuer) = &state.issuer {
                 if request.method() != hyper::Method::GET
                     || request.uri().path() != "/health"
