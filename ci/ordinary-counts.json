@@ -202,7 +202,7 @@
         "desc": "Mission Control community principal, sign-in budget, and revocation tests"
       },
       {
-        "tests": 15,
+        "tests": 21,
         "desc": "Mission Control community provider validation, flow, and verifier tests"
       }
     ]
