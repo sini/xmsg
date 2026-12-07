@@ -885,6 +885,7 @@ A `status` reply's `StatusReport` carries `attention`, derived from the journal:
 | `last_refused_permission` | The latest of those: `turn_id`, `tool_call_id`, `reason` (the executor error code, `turn_not_live` or `expired`) and `observed_at`; otherwise `null` |
 | `last_decision` | The newest decision recorded for this generation: `approval_id`, `decision` (`allow_once` or `deny`), `decider` ([who decided](#who-decided)) and `decided_at` (`null` for a decision recorded before that time was kept); otherwise `null` |
 | `pending_approval` | When `state` is `awaiting_approval`, a coarse `{ tool_label, expires_at, approval_ref }` summary of the oldest pending request (omitted otherwise; never carries `operation_digest`, `options`, or tool arguments) |
+| `stall` | Planned. The latest applicable teammate stall reason and last activity time. `notice_registration_refused` is present when the lead notice is pending and the daemon has refused registration. |
 
 `turn_ended` is not a verified completed task, and no attention state is ever
 derived from message text.
@@ -899,7 +900,11 @@ stops and graceful closes leave no process-exit alert.
 Set `control.stall_leads` to an optional map from team IDs to xmsg recipient
 addresses. The owner supplies these addresses. With a bus configured, the
 executor's `executor-stall-notices` service sends each mapped lead an idempotent
-pointer containing the session, generation, reason, and time. Teams without a
+pointer containing the session, generation, reason, and time. Add
+`--svc-exe executor-stall-notices=<xmsg-executor>` to the daemon's executable
+trust configuration, substituting the path to the executor binary. If the
+daemon refuses registration, the executor logs the refusal once, reports it
+in Status attention, and backs off before retrying. Teams without a
 lead still appear in Mission Control Requests. A failed notice attempt leaves
 the journaled status available there.
 

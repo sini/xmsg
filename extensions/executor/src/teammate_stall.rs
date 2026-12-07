@@ -16,6 +16,8 @@ pub enum Reason {
 pub struct Stall {
     pub reason: Reason,
     pub last_activity: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notice_registration_refused: bool,
 }
 
 impl Reason {
@@ -37,7 +39,10 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), ErrorCode> {
          CREATE INDEX IF NOT EXISTS teammate_stalls_session
             ON teammate_stalls(session_id,generation,reason);
          CREATE INDEX IF NOT EXISTS teammate_stalls_pending
-            ON teammate_stalls(last_activity) WHERE lead IS NOT NULL AND attempted IS NULL;",
+            ON teammate_stalls(last_activity) WHERE lead IS NOT NULL AND attempted IS NULL;
+         CREATE TABLE IF NOT EXISTS stall_notice_registration(
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), refused INTEGER NOT NULL);
+         INSERT OR IGNORE INTO stall_notice_registration VALUES(1,0);",
     )
     .map_err(journal::metadata_error)
 }
@@ -88,13 +93,16 @@ pub(crate) fn status(
     reason: Reason,
 ) -> Result<Option<Stall>, ErrorCode> {
     db.query_row(
-        "SELECT last_activity FROM teammate_stalls
+        "SELECT last_activity, lead IS NOT NULL AND attempted IS NULL
+             AND (SELECT refused FROM stall_notice_registration WHERE singleton=1)
+         FROM teammate_stalls
          WHERE session_id=?1 AND generation=?2 AND reason=?3 ORDER BY rowid DESC LIMIT 1",
         params![session, generation, reason.code()],
         |r| {
             Ok(Stall {
                 reason,
                 last_activity: r.get(0)?,
+                notice_registration_refused: r.get(1)?,
             })
         },
     )
@@ -184,7 +192,15 @@ pub(crate) fn run_notices(
     else {
         return;
     };
+    use std::time::{Duration, Instant};
+
+    let mut retry_at = Instant::now();
+    let mut backoff = Duration::from_secs(5);
     while !stop.load(std::sync::atomic::Ordering::Acquire) {
+        if Instant::now() < retry_at {
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
         let pending = service
             .journal
             .lock()
@@ -206,16 +222,40 @@ pub(crate) fn run_notices(
             std::thread::sleep(std::time::Duration::from_secs(1));
             continue;
         }
-        if let Ok(client) =
-            runtime.block_on(xmsg::client::RegisteredService::register(options.clone()))
-        {
-            while !stop.load(std::sync::atomic::Ordering::Acquire) && client.health().is_ok() {
-                let _ = notify_one(&service, &mut |to, text, key| {
-                    runtime.block_on(client.send(to, text, Some(key))).is_ok()
-                });
-                std::thread::sleep(std::time::Duration::from_secs(1));
+        match runtime.block_on(xmsg::client::RegisteredService::register(options.clone())) {
+            Ok(client) => {
+                set_registration_refused(&service, false);
+                backoff = Duration::from_secs(5);
+                while !stop.load(std::sync::atomic::Ordering::Acquire) && client.health().is_ok() {
+                    let _ = notify_one(&service, &mut |to, text, key| {
+                        runtime.block_on(client.send(to, text, Some(key))).is_ok()
+                    });
+                    std::thread::sleep(Duration::from_secs(1));
+                }
             }
+            Err(xmsg::client::ClientError::Refused { .. }) => {
+                if set_registration_refused(&service, true) {
+                    eprintln!("xmsg-executor: stall notice registration refused; check --svc-exe executor-stall-notices");
+                }
+                retry_at = Instant::now() + backoff;
+                backoff = (backoff * 2).min(Duration::from_secs(60));
+            }
+            Err(_) => {}
         }
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        std::thread::sleep(Duration::from_secs(1));
     }
+}
+
+fn set_registration_refused(service: &crate::control::ControlService, refused: bool) -> bool {
+    service
+        .journal
+        .lock()
+        .ok()
+        .and_then(|journal| {
+            journal.db.execute(
+            "UPDATE stall_notice_registration SET refused=?1 WHERE singleton=1 AND refused<>?1",
+            [refused],
+        ).ok()
+        })
+        .is_some_and(|changed| changed != 0)
 }

@@ -452,6 +452,7 @@ export interface ExecutorAttention {
   stall?: {
     reason: "provider_refusal" | "awaiting_approval" | "process_exit";
     last_activity: number;
+    notice_registration_refused?: boolean;
   };
 }
 
@@ -1063,11 +1064,14 @@ function decodeExecutorView(raw: unknown): ExecutorView {
       refused_permissions: asInt(att.refused_permissions, "executor.session.attention.refused_permissions", 0),
     };
     if (att.stall !== undefined) {
-      const stall = asObject(att.stall, "executor.session.attention.stall", new Set(["reason", "last_activity"]));
+      const stall = asObject(att.stall, "executor.session.attention.stall", new Set(["reason", "last_activity", "notice_registration_refused"]));
       attention.stall = {
         reason: asEnum(stall.reason, new Set(["provider_refusal", "awaiting_approval", "process_exit"] as const), "executor.session.attention.stall.reason"),
         last_activity: asInt(stall.last_activity, "executor.session.attention.stall.last_activity", 0),
       };
+      if (stall.notice_registration_refused !== undefined) {
+        attention.stall.notice_registration_refused = asBool(stall.notice_registration_refused, "executor.session.attention.stall.notice_registration_refused");
+      }
     }
     if (att.pending_approval !== undefined && att.pending_approval !== null) {
       const pa = asObject(

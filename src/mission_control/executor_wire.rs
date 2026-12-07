@@ -735,6 +735,8 @@ pub(crate) struct Attention {
 pub(crate) struct Stall {
     pub reason: StallReason,
     pub last_activity: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notice_registration_refused: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
