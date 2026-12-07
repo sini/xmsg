@@ -1515,3 +1515,57 @@ async fn msgbody_collector_client_never_logs_a_fetched_body() {
     tracing::trace!("collector log control {canary}");
     assert!(leaked(&logs), "log scanner control did not fire");
 }
+
+// A busy source slot (an observation request in flight) publishes no executor view, never a
+// false `Unreachable`; with the slot free the same poll yields the node's sessions.
+#[tokio::test]
+async fn a_busy_source_slot_skips_the_remote_executor_poll() {
+    use crate::mission_control::executor_wire::{
+        ExecutorAvailability, ExecutorPoller, RemoteActorConfig, RemoteExecutorConfig,
+    };
+    let fixture = Fixture::new().await;
+    let client = Client::new(&fixture.load().unwrap()).unwrap();
+    let node = client.sources[0].node.clone();
+    let mut reply: serde_json::Value = serde_json::from_str(include_str!(
+        "../tests/vectors/executor-lifecycle/v1/list_reply.json"
+    ))
+    .unwrap();
+    let remote = RemoteExecutorConfig {
+        node: node.clone(),
+        observe: true,
+        commands: vec![],
+        live_view: false,
+        pane: false,
+        poll_ms: 5000,
+        actor: RemoteActorConfig {
+            iss: "https://issuer.fixture".into(),
+            sub: "s".into(),
+        },
+    };
+    let mut poller = ExecutorPoller::new(node, std::path::PathBuf::new());
+    let held = client.sources[0].slot.clone().try_acquire_owned().unwrap();
+    assert!(
+        client
+            .poll_remote_executor(&mut poller, &remote, 1_000)
+            .await
+            .is_none(),
+        "a busy slot published an executor view"
+    );
+    drop(held);
+    // Control: the slot free, the next poll (request mc-poll-2) reaches the node.
+    reply["request_id"] = json!("mc-poll-2");
+    reply["receipt"]["request_id"] = json!("mc-poll-2");
+    let answer = json!({"forwarded":true,"reply":{"status":"ok","result":reply}}).to_string();
+    fixture.set_response("200 OK", "", answer.as_bytes());
+    let view = client
+        .poll_remote_executor(&mut poller, &remote, 1_000)
+        .await
+        .expect("a free slot polls");
+    assert_eq!(
+        view.available,
+        ExecutorAvailability::Ok,
+        "{:?}",
+        view.available
+    );
+    assert_eq!(view.sessions.len(), 1);
+}

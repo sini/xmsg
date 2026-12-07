@@ -260,6 +260,11 @@ async fn without_the_right_or_outside_targets_nothing_reaches_the_executor() {
         ),
         (
             json!({"allow":["executor_observe","observe"], "targets":["session-1"]}),
+            status("session-10"),
+            "outside_targets",
+        ),
+        (
+            json!({"allow":["executor_observe","observe"], "targets":["session-1"]}),
             list(),
             "outside_targets",
         ),
@@ -287,15 +292,41 @@ async fn without_the_right_or_outside_targets_nothing_reaches_the_executor() {
 // Effect verbs are not forwarded in this version; the refusal is audited.
 #[tokio::test]
 async fn effect_verbs_are_refused_and_audited() {
-    let node = Node::new(json!({"allow":["observe","executor_observe","execute","approve"]}));
-    let dispatch = json!({"version":1,"request_id":"d-1","target":{"kind":"team","team_id":"team"},
-        "verb":"dispatch","args":{"brief":"b","requested":{}},"deadline":null});
-    assert_eq!(
-        post(&node.fed, &node.router, &call(dispatch)).await,
-        refused()
+    let node = Node::new(
+        json!({"allow":["observe","executor_observe","execute","approve","live_view","pane"]}),
     );
-    assert_eq!(node.connections(), 0);
-    assert_eq!(node.audit()[1].2.as_deref(), Some("verb_not_forwarded"));
+    let execution = json!({"kind":"execution","session_id":"session-1","generation":1});
+    for verb in [
+        "dispatch",
+        "stop",
+        "approve",
+        "events",
+        "send",
+        "steer",
+        "interrupt",
+        "resume",
+        "replace",
+    ] {
+        let target = if verb == "dispatch" {
+            json!({"kind":"team","team_id":"team"})
+        } else {
+            execution.clone()
+        };
+        let request = json!({"version":1,"request_id":format!("{verb}-1"),"target":target,
+            "verb":verb,"args":{},"deadline":null});
+        assert_eq!(
+            post(&node.fed, &node.router, &call(request)).await,
+            refused(),
+            "{verb}"
+        );
+        assert_eq!(node.connections(), 0, "{verb}");
+        let audit = node.audit();
+        assert_eq!(
+            audit.last().unwrap().2.as_deref(),
+            Some("verb_not_forwarded"),
+            "{verb}"
+        );
+    }
 }
 
 // FS-2: a peers file swapped after admission and before the forward refuses, 0 bytes written.

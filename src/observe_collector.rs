@@ -1103,23 +1103,17 @@ async fn poll_remote_executor(
     store: Arc<crate::observe_collector_store::Store>,
     remote: crate::mission_control::executor_wire::RemoteExecutorConfig,
 ) {
-    use crate::mission_control::executor_wire::{remote_reply, ExecutorPoller};
+    use crate::mission_control::executor_wire::ExecutorPoller;
     let mut poller = ExecutorPoller::new(remote.node.clone(), std::path::PathBuf::new());
     loop {
         let now_secs = store.epoch_now();
-        let request_id = poller.next_request_id();
-        let body = remote.call_body(ExecutorPoller::list_request(&request_id));
-        let answer = client
-            .executor_call(&remote.node, &body)
+        if let Some(mut view) = client
+            .poll_remote_executor(&mut poller, &remote, now_secs.saturating_mul(1000))
             .await
-            .map_err(|_| ());
-        let mut view = poller.view(
-            &request_id,
-            remote_reply(answer),
-            now_secs.saturating_mul(1000),
-        );
-        issuer.observe_executor(&mut view);
-        let _ = hub.accept_executor(view, now_secs);
+        {
+            issuer.observe_executor(&mut view);
+            let _ = hub.accept_executor(view, now_secs);
+        }
         tokio::time::sleep(Duration::from_millis(remote.poll_ms)).await;
     }
 }

@@ -164,6 +164,23 @@ fn run_scripted_bridge_clock(
     clock: Option<std::sync::Arc<std::sync::atomic::AtomicI64>>,
     post_query_wait: bool,
 ) -> (serde_json::Value, i64) {
+    let body = serde_json::to_vec(&LifecycleCall {
+        request: send("real-socket"),
+        caller_context: None,
+    })
+    .unwrap();
+    let (reply, rows, script) = run_scripted_bridge_frame(mutate, clock, post_query_wait, body);
+    assert!(script.is_ok(), "{script:?}; executor response: {reply}");
+    (reply, rows)
+}
+/// One lifecycle frame through a bridge-configured executor whose bridge is scripted; returns the
+/// reply, the admission count and whether the bridge was queried (`Err` if never reached).
+fn run_scripted_bridge_frame(
+    mutate: impl FnOnce(&mut xmsg::client::caller_attribution::Reply) + Send,
+    clock: Option<std::sync::Arc<std::sync::atomic::AtomicI64>>,
+    post_query_wait: bool,
+    body: Vec<u8>,
+) -> (serde_json::Value, i64, Result<(), &'static str>) {
     use std::{
         io::{Read, Write},
         os::fd::AsFd,
@@ -247,11 +264,6 @@ fn run_scripted_bridge_clock(
         let mut client = UnixStream::connect(life_path).unwrap();
         let (server, _) = life.accept().unwrap();
         let handler = scope.spawn(|| f.service.handle_lifecycle_connection(server).unwrap());
-        let body = serde_json::to_vec(&LifecycleCall {
-            request: send("real-socket"),
-            caller_context: None,
-        })
-        .unwrap();
         client.write_all(&body).unwrap();
         client.write_all(b"\n").unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();
@@ -291,10 +303,57 @@ fn run_scripted_bridge_clock(
             reached_barrier,
             "executor missed the admission barrier: {result}"
         );
-        assert!(script.is_ok(), "{script:?}; executor response: {result}");
-        serde_json::from_str(&result).unwrap()
+        (serde_json::from_str(&result).unwrap(), script)
     });
-    (response, count(&f.service, "admissions"))
+    (response.0, count(&f.service, "admissions"), response.1)
+}
+
+// FS-5: `remote` on a bridge-configured executor without owner trust is refused before any
+// bridge query, whatever principal the bridge would name.
+#[test]
+fn remote_on_a_bridge_executor_without_owner_trust_is_refused_unqueried() {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "request": send("real-socket"),
+        "remote": {"principal":"remote:collector.fixture/iss#sub","peer":"collector.fixture","requested_at":1}
+    }))
+    .unwrap();
+    for who in ["owner", "worker"] {
+        let (reply, rows, queried) = run_scripted_bridge_frame(
+            |reply| {
+                if let xmsg::client::caller_attribution::Reply::Ok { principal, .. } = reply {
+                    *principal = who.into();
+                }
+            },
+            None,
+            false,
+            body.clone(),
+        );
+        assert_eq!(reply["code"], "attestation_unavailable", "{who}: {reply}");
+        assert_eq!(rows, 0, "{who}");
+        assert!(queried.is_err(), "{who}: the bridge was queried");
+    }
+}
+
+// A bridge never attests a `remote:` principal: that name belongs to forwarded calls only.
+#[test]
+fn a_bridge_principal_named_remote_is_refused() {
+    let (reply, rows, _) = run_scripted_bridge_frame(
+        |reply| {
+            if let xmsg::client::caller_attribution::Reply::Ok { principal, .. } = reply {
+                *principal = "remote:collector.fixture/iss#sub".into();
+            }
+        },
+        None,
+        false,
+        serde_json::to_vec(&LifecycleCall {
+            request: send("real-socket"),
+            caller_context: None,
+        })
+        .unwrap(),
+    );
+    assert_eq!(reply["status"], "error", "{reply}");
+    assert_eq!(reply["code"], "attestation_binding", "{reply}");
+    assert_eq!(rows, 0);
 }
 
 #[test]

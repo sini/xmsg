@@ -526,6 +526,24 @@ impl Client {
         .await
     }
 
+    /// One remote `list` poll. `None` publishes nothing this cycle: the source's one slot was
+    /// busy with an observation request, which says nothing about the node's executor.
+    pub(crate) async fn poll_remote_executor(
+        &self,
+        poller: &mut crate::mission_control::executor_wire::ExecutorPoller,
+        remote: &crate::mission_control::executor_wire::RemoteExecutorConfig,
+        now_ms: i64,
+    ) -> Option<crate::mission_control::executor_wire::ExecutorView> {
+        use crate::mission_control::executor_wire::{remote_reply, ExecutorPoller};
+        let request_id = poller.next_request_id();
+        let body = remote.call_body(ExecutorPoller::list_request(&request_id));
+        let answer = match self.executor_call(&remote.node, &body).await {
+            Err(Error::Pending) => return None,
+            answer => answer.map_err(|_| ()),
+        };
+        Some(poller.view(&request_id, remote_reply(answer), now_ms))
+    }
+
     pub(crate) fn harness_route(&self, node: &str) -> Option<String> {
         let source = self
             .sources

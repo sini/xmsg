@@ -355,6 +355,9 @@ fn node_sessions_matches_executions_and_turns_never_a_team() {
     assert!(!target.matches(&Target::Team {
         team_id: "team".into()
     }));
+    assert!(!target.matches(&Target::Session {
+        session_id: "s".into()
+    }));
     assert_eq!(
         serde_json::to_value(&target).unwrap(),
         json!({"kind":"node_sessions"})
@@ -396,15 +399,28 @@ fn node_sessions_with_any_verb_but_status_or_result_is_a_load_error() {
     }
 }
 
-// Remote decide and live view are not accepted in this version.
+// Remote decide and live view are not accepted in this version: refused before admission.
 #[test]
 fn remote_approve_and_events_are_not_supported_yet() {
     let f = base();
     let service = service(&configuration(&f, true, vec![]));
+    let approve = json!({"version":1,"request_id":"ap","target":{"kind":"turn","session_id":"session-1","generation":1,"turn_id":"turn-1"},
+        "verb":"approve","args":{"approval_id":"a","operation_digest":"0".repeat(64),"policy_revision":"r",
+        "expires_at":4_000_000_000_000_i64,"option_id":"o","decision":"allow_once"},"deadline":null});
     let events = json!({"version":1,"request_id":"ev","target":{"kind":"execution","session_id":"session-1","generation":1},
         "verb":"events","args":{"after":0,"max_events":8,"max_text_bytes":1024},"deadline":null});
-    let reply = as_remote(&service, events);
-    assert_eq!(reply["code"], "not_supported", "{reply}");
+    for request in [approve, events] {
+        let reply = as_remote(&service, request.clone());
+        assert_eq!(reply["code"], "not_supported", "{request}: {reply}");
+        let journal = service.journal.lock().unwrap();
+        for table in ["admissions", "audit"] {
+            let rows: i64 = journal
+                .db
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rows, 0, "{table} after {request}");
+        }
+    }
 }
 
 // The daemon's executor leg, pinned by the shared vector the daemon's own test produces.
