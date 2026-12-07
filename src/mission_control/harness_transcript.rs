@@ -88,6 +88,30 @@ impl Pages {
         if !entitled(record, node) {
             return Err(Code::Forbidden);
         }
+        self.start_inner(record, node, session, route, cursor, lease)
+    }
+
+    pub(super) fn start_public(
+        &self,
+        record: &Record,
+        node: &str,
+        session: &str,
+        route: &str,
+        cursor: Option<&str>,
+        lease: Duration,
+    ) -> Result<(Continuation, InFlight), Code> {
+        self.start_inner(record, node, session, route, cursor, lease)
+    }
+
+    fn start_inner(
+        &self,
+        record: &Record,
+        node: &str,
+        session: &str,
+        route: &str,
+        cursor: Option<&str>,
+        lease: Duration,
+    ) -> Result<(Continuation, InFlight), Code> {
         let binding = Binding::new(record, node, session, route);
         let now = Instant::now();
         let mut state = self.state.lock().map_err(|_| Code::Internal)?;
@@ -275,6 +299,7 @@ pub(super) async fn capture(
         scope: continuation.scope.clone(),
         cursor: continuation.cursor.clone(),
         page: continuation.page,
+        audience: crate::observe_export::Audience::Owner,
     };
     let result = client.harness_transcript(&node, &query).await;
     let mut page = match result {
@@ -312,7 +337,144 @@ pub(super) async fn capture(
     })
 }
 
+pub(super) async fn capture_public(
+    issuer: &super::Issuer,
+    hub: &super::upstream::ReadHub,
+    record: &Record,
+    lease_at: i64,
+    node: String,
+    session: String,
+    cursor: Option<String>,
+) -> Result<Capture, Code> {
+    use crate::observe_collector_net::Error;
+    if !issuer.authority.community_record_entitled(record)
+        || !issuer
+            .authority
+            .community_capabilities(record)
+            .contains(&super::authority::CommunityCapability::PublicTranscripts)
+    {
+        return Err(Code::NotFoundOrDenied);
+    }
+    let (client, route) = hub
+        .public_harness_transcript_client(&node, &session)
+        .ok_or(Code::NotFoundOrDenied)?;
+    let (continuation, in_flight) = {
+        let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
+        let current = state
+            .community_record(&record.record_id)
+            .map_err(|_| Code::NotFoundOrDenied)?;
+        if state.node_masked(&node)
+            || current.policy_generation != record.policy_generation
+            || !issuer
+                .authority
+                .community_capabilities(&current)
+                .contains(&super::authority::CommunityCapability::PublicTranscripts)
+        {
+            return Err(Code::NotFoundOrDenied);
+        }
+        hub.budgets
+            .take(
+                &current,
+                super::budgets::Mode::Transcript,
+                &issuer.config.session_limits,
+            )
+            .map_err(|_| Code::RateLimited)?;
+        let page = hub.harness_pages.start_public(
+            &current,
+            &node,
+            &session,
+            &route,
+            cursor.as_deref(),
+            remaining(lease_at, &current),
+        )?;
+        audit(
+            &state,
+            &current,
+            &node,
+            &session,
+            "harness_transcript_intent",
+            &format!("started:{}", page.0.page),
+        )?;
+        page
+    };
+    let query = crate::harness_transcript::Query {
+        session: session.clone(),
+        scope: continuation.scope.clone(),
+        cursor: continuation.cursor.clone(),
+        page: continuation.page,
+        audience: crate::observe_export::Audience::Public,
+    };
+    let result = client.harness_transcript(&node, &query).await;
+    let mut page = match result {
+        Ok(page) => page,
+        Err(error) => {
+            let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
+            audit(
+                &state,
+                record,
+                &node,
+                &session,
+                "harness_transcript_complete",
+                &format!("refused:{}", query.page),
+            )?;
+            return Err(match error {
+                Error::EndpointNotFound
+                | Error::Denied
+                | Error::Configuration
+                | Error::StaleCursor => Code::NotFoundOrDenied,
+                Error::Pending | Error::RateLimited(_) => Code::RateLimited,
+                _ => Code::Unavailable,
+            });
+        }
+    };
+    page.next_cursor = page
+        .next_cursor
+        .take()
+        .map(|cursor| in_flight.next(continuation, cursor, remaining(lease_at, record)))
+        .transpose()?;
+    Ok(Capture {
+        page,
+        node,
+        session,
+        route,
+        index: query.page,
+        _in_flight: in_flight,
+    })
+}
+
 impl Capture {
+    pub(super) fn complete_public(
+        &self,
+        issuer: &super::Issuer,
+        hub: &super::upstream::ReadHub,
+        state: &super::authority::State,
+        record: &Record,
+        bytes: usize,
+    ) -> bool {
+        state
+            .community_record(&record.record_id)
+            .is_ok_and(|current| {
+                issuer
+                    .authority
+                    .community_capabilities(&current)
+                    .contains(&super::authority::CommunityCapability::PublicTranscripts)
+                    && !state.node_masked(&self.node)
+                    && current.policy_generation == record.policy_generation
+                    && hub
+                        .public_harness_transcript_client(&self.node, &self.session)
+                        .is_some_and(|(_, route)| route == self.route)
+                    && audit(
+                        state,
+                        &current,
+                        &self.node,
+                        &self.session,
+                        "harness_transcript_complete",
+                        &format!("ok:{}:{bytes}", self.index),
+                    )
+                    .is_ok()
+            })
+    }
+
     pub(super) fn complete(
         &self,
         hub: &super::upstream::ReadHub,

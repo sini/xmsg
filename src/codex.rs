@@ -3282,6 +3282,20 @@ fn readonly_rollout(
     open_readonly_rollout(home, target, session, parent, deadline).map(|(meta, _)| meta)
 }
 
+pub(crate) fn rollout_length_for_root(
+    codex_home: &Path,
+    root_id: &str,
+    rollout_dev: u64,
+    rollout_ino: u64,
+) -> Option<u64> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let (meta, file) = open_readonly_rollout(codex_home, root_id, root_id, None, deadline).ok()?;
+    if (meta.rollout_dev, meta.rollout_ino) != (rollout_dev, rollout_ino) {
+        return None;
+    }
+    file.metadata().ok().map(|m| m.len())
+}
+
 fn open_readonly_rollout(
     home: &Path,
     target: &str,

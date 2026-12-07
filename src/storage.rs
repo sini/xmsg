@@ -560,6 +560,22 @@ pub fn init_db(conn: &Connection) -> Result<()> {
                 ))?;
             }
         }
+        let has_start_pos: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('public_generations') WHERE name = 'start_position'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_start_pos {
+            conn.execute_batch("ALTER TABLE public_generations ADD COLUMN start_position INTEGER")?;
+        }
+        let has_end_pos: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('public_generations') WHERE name = 'end_position'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_end_pos {
+            conn.execute_batch("ALTER TABLE public_generations ADD COLUMN end_position INTEGER")?;
+        }
         for (col, ddl) in [
             ("last_active", "INTEGER NOT NULL DEFAULT 0"),
             ("stopped_at", "INTEGER"),
@@ -3428,6 +3444,27 @@ pub fn codex_startup_has_pending(conn: &Connection, root_id: &str, ttl: u64) -> 
 
 /// Park an admitted Codex root into `StaleAfterResume` (`active = 0, revoked = 0`),
 /// moving any unread child queue messages to the parent root queue and clearing
+/// Returns `(codex_home, rollout_dev, rollout_ino, revoked)` for a recorded Codex root generation.
+pub(crate) fn get_codex_root_for_transcript(
+    conn: &Connection,
+    root_id: &str,
+    generation: i64,
+) -> Result<Option<(std::path::PathBuf, u64, u64, bool)>> {
+    conn.query_row(
+        "SELECT codex_home, rollout_dev, rollout_ino, revoked FROM codex_roots WHERE root_id = ?1 AND generation = ?2",
+        params![root_id, generation],
+        |r| {
+            Ok((
+                std::path::PathBuf::from(r.get::<_, String>(0)?),
+                u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                r.get::<_, i64>(3)? != 0,
+            ))
+        },
+    )
+    .optional()
+}
+
 /// stale `subagents` rows so child bindings must re-attest on resume (§6.2.1).
 pub fn park_codex_root(conn: &Connection, root_id: &str) -> Result<()> {
     park_codex_root_with_restart(conn, root_id, false)

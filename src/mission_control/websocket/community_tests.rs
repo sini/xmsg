@@ -184,7 +184,7 @@ async fn u3_roster_evicts_a_withdrawn_generation_on_the_next_export_poll() {
         "capabilities":["public_roster","history","harness_transcript","message_body","pane_view","live_view"]})).await;
     assert_eq!(
         receive(&mut socket).await["capabilities"],
-        json!(["public_roster"])
+        json!(["public_roster", "harness_transcript"])
     );
     let request = json!({"v":1,"type":"subscribe","id":2,"sub":"public","scope":{"kind":"fleet"}});
     send_json(&mut socket, request.clone()).await;
@@ -405,6 +405,10 @@ async fn u4a_community_ws_transcript_and_message_body_refusal() {
     }
 
     let harness = provider::harness(|settings| {
+        settings.community.capabilities = vec![
+            crate::mission_control::authority::CommunityCapability::PublicRoster,
+            crate::mission_control::authority::CommunityCapability::PublicMessages,
+        ];
         settings.community.private_counterparty =
             crate::mission_control::public_projection::PrivateCounterparty::Masked;
     })
@@ -452,7 +456,7 @@ async fn u4a_community_ws_transcript_and_message_body_refusal() {
     let denied_body = receive(&mut socket).await;
     assert_eq!(denied_body["code"], "not_found_or_denied");
 
-    // 3. HarnessTranscript stays refused for Community in U4a.
+    // 3. HarnessTranscript stays refused for Community when PublicTranscripts is not enabled.
     send_json(
         &mut socket,
         json!({"v":1,"type":"harness_transcript","id":4,"node":"node-a","session":"s1"}),
@@ -460,6 +464,404 @@ async fn u4a_community_ws_transcript_and_message_body_refusal() {
     .await;
     let denied_harness = receive(&mut socket).await;
     assert_eq!(denied_harness["code"], "not_found_or_denied");
+}
+
+#[tokio::test]
+async fn u4b_community_ws_harness_transcript_negotiation_and_refusal() {
+    use super::viewer_tests::{receive, send_json};
+    use crate::mission_control::authority::CommunityCapability;
+    use crate::mission_control::community_provider::tests as provider;
+
+    let harness = provider::harness(|settings| {
+        settings.community.capabilities = vec![
+            CommunityCapability::PublicRoster,
+            CommunityCapability::PublicMessages,
+            CommunityCapability::PublicTranscripts,
+        ];
+    })
+    .await;
+    let issuer = harness.issuer.clone();
+    let (_, member) = provider::sign_in(&issuer, "a", &harness.a, &[]).await;
+    let cookie = format!("{SESSION_COOKIE}={}", member.unwrap());
+    let fixture = Fixture::command_fixture(issuer.clone()).await;
+    let mut socket = connect(&fixture, &cookie).await.unwrap();
+
+    send_json(
+        &mut socket,
+        json!({
+            "v": 1,
+            "type": "hello",
+            "id": 1,
+            "protocol": 1,
+            "capabilities": ["public_roster", "transcript", "harness_transcript"]
+        }),
+    )
+    .await;
+    let hello = receive(&mut socket).await;
+    assert_eq!(hello["type"], "hello");
+    let caps = hello["capabilities"].as_array().unwrap();
+    assert!(caps.iter().any(|c| c == "harness_transcript"), "{hello}");
+
+    // Requesting a non-public / unknown session returns opaque not_found_or_denied.
+    send_json(
+        &mut socket,
+        json!({"v":1,"type":"harness_transcript","id":2,"node":"node-a","session":"11111111-1111-4111-8111-111111111111"}),
+    )
+    .await;
+    let denied = receive(&mut socket).await;
+    assert_eq!(denied["code"], "not_found_or_denied");
+
+    // Without PublicTranscripts capability, harness_transcript is NOT negotiated even when offered.
+    let harness_no_cap = provider::harness(|settings| {
+        settings.community.capabilities = vec![CommunityCapability::PublicRoster];
+    })
+    .await;
+    let (_, member_no_cap) =
+        provider::sign_in(&harness_no_cap.issuer, "a", &harness_no_cap.a, &[]).await;
+    let cookie_no_cap = format!("{SESSION_COOKIE}={}", member_no_cap.unwrap());
+    let fixture_no_cap = Fixture::command_fixture(harness_no_cap.issuer.clone()).await;
+    let mut socket_no_cap = connect(&fixture_no_cap, &cookie_no_cap).await.unwrap();
+    send_json(
+        &mut socket_no_cap,
+        json!({
+            "v": 1,
+            "type": "hello",
+            "id": 1,
+            "protocol": 1,
+            "capabilities": ["public_roster", "harness_transcript"]
+        }),
+    )
+    .await;
+    let hello_no_cap = receive(&mut socket_no_cap).await;
+    let caps_no_cap = hello_no_cap["capabilities"].as_array().unwrap();
+    assert!(
+        !caps_no_cap.iter().any(|c| c == "harness_transcript"),
+        "{hello_no_cap}"
+    );
+}
+
+#[tokio::test]
+async fn u4b_community_ws_e2e_collector_read_and_handoff_refusal() {
+    use super::viewer_tests::{receive, send_json};
+    use crate::mission_control::authority::CommunityCapability;
+    use crate::mission_control::community_provider::tests as provider;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use std::os::unix::fs::MetadataExt;
+    use tower::ServiceExt;
+
+    const CODEX_SESS: &str = "11111111-1111-4111-8111-111111111111";
+
+    // 1. Real node with real-layout Codex rollout (sessions/YYYY/MM/DD/rollout-<ts>-<id>.jsonl)
+    //    and NO hand-injected positions: public_selection::observe(&fed) produces the cut.
+    let dir = tempfile::tempdir().unwrap();
+    let conn = rusqlite::Connection::open(dir.path().join("xmsg.db")).unwrap();
+    crate::storage::init_db(&conn).unwrap();
+    let mut peers = crate::fed::PeersMap::empty();
+    peers
+        .insert(crate::fed::PeerConfig {
+            name: "collector".to_owned(),
+            address: String::new(),
+            pin: Some("pin-collector".to_owned()),
+            ca: None,
+            identities: None,
+            allow: vec!["observe".to_owned()],
+            observe_labels: true,
+            observe_transcript: true,
+            observe_public: true,
+            observe_public_overrides: false,
+            from: None,
+            leaf: false,
+            principals: Vec::new(),
+            targets: None,
+            dial: None,
+        })
+        .unwrap();
+    let fed = Arc::new(crate::fed::FedState {
+        discovery: Default::default(),
+        node_name: "node-a".to_owned(),
+        peers: Arc::new(peers).into(),
+        cert_der: vec![],
+        cert_chain_der: vec![],
+        key_der: vec![],
+        rate_limiter: Arc::new(crate::fed::RateLimiter::new(600, 200)),
+        db: Arc::new(std::sync::Mutex::new(conn)),
+        sessions_dirs: vec![dir.path().join("sessions")],
+        agy_config: crate::agy::AgyConfig {
+            presence_dir: dir.path().join("presence"),
+            brain_dir: dir.path().join("brain"),
+            proc_root: dir.path().join("proc"),
+            ..Default::default()
+        },
+        agy_store: crate::agy::new_agy_store(),
+        pi_store: crate::pi::new_pi_store(),
+        pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+        svc_store: crate::svc::new_svc_store(),
+        svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+        notify_tx: tokio::sync::broadcast::channel(16).0,
+        max_body: 65536,
+        max_attachment_bytes: 1024 * 1024,
+        is_leaf: false,
+        leaf_principal: None,
+        outbound_replies_pushed: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        dynamic_tls: Default::default(),
+        reply_ttl: Duration::from_secs(60),
+        list_queries: Default::default(),
+    });
+    let codex_home = dir.path().join("codex-home");
+    let nested = codex_home.join("sessions/2026/11/04");
+    std::fs::create_dir_all(&nested).unwrap();
+    let codex_home = codex_home.canonicalize().unwrap();
+    let rollout = nested.join(format!("rollout-2026-11-04T17-12-20-{CODEX_SESS}.jsonl"));
+    let codex_cwd = dir.path().join("pub/codex");
+    std::fs::create_dir_all(&codex_cwd).unwrap();
+    let codex_cwd = codex_cwd.canonicalize().unwrap();
+    let header = json!({"type":"session_meta","payload":{"id":CODEX_SESS,"session_id":CODEX_SESS}})
+        .to_string()
+        + "\n";
+    let pre = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"u4b-ws-pre-secret"}]}}).to_string() + "\n";
+    let post = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"u4b-ws-post-public"}]}}).to_string() + "\n";
+    std::fs::write(&rollout, format!("{header}{pre}")).unwrap();
+    let codex_exe = dir.path().join("bin/codex");
+    std::fs::create_dir_all(codex_exe.parent().unwrap()).unwrap();
+    std::fs::write(&codex_exe, b"").unwrap();
+    let codex_exe = codex_exe.canonicalize().unwrap();
+    let lock_dir = codex_home.join("thread-writer-locks");
+    std::fs::create_dir_all(&lock_dir).unwrap();
+    let lock_path = lock_dir.join(format!("{CODEX_SESS}.lock"));
+    std::fs::write(&lock_path, b"").unwrap();
+    let lock_meta = std::fs::metadata(&lock_path).unwrap();
+    let proc_41 = fed.agy_config.proc_root.join("41");
+    std::fs::create_dir_all(&proc_41).unwrap();
+    std::fs::write(
+        proc_41.join("stat"),
+        format!("41 (codex) S {} 111", ["0"; 18].join(" ")),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&codex_cwd, proc_41.join("cwd")).unwrap();
+    std::os::unix::fs::symlink(&codex_exe, proc_41.join("exe")).unwrap();
+    std::fs::create_dir_all(proc_41.join("fd")).unwrap();
+    std::fs::create_dir_all(proc_41.join("fdinfo")).unwrap();
+    std::os::unix::fs::symlink(&lock_path, proc_41.join("fd/3")).unwrap();
+    std::fs::write(
+        proc_41.join("fdinfo/3"),
+        format!(
+            "pos:\t0\nflags:\t02100002\nino:\t{}\nlock:\t1: FLOCK  ADVISORY  WRITE 41 {:02x}:{:02x}:{} 0 EOF\n",
+            lock_meta.ino(),
+            crate::agy::dev_major(lock_meta.dev()),
+            crate::agy::dev_minor(lock_meta.dev()),
+            lock_meta.ino(),
+        ),
+    )
+    .unwrap();
+    let rt = crate::codex::init_for_db(
+        &fed.db,
+        crate::codex::CodexConfig {
+            trusted_codex_exes: vec![codex_exe],
+            codex_homes: vec![codex_home],
+            proc_root: fed.agy_config.proc_root.clone(),
+            ..Default::default()
+        },
+    );
+    {
+        let mut guard = rt.lock().unwrap();
+        let cfg_codex = guard.config.clone();
+        guard
+            .store
+            .register_fresh_root(
+                &cfg_codex,
+                crate::codex::FreshRootRegistration {
+                    owner_pid: 41,
+                    owner_starttime: "111",
+                    root_id: CODEX_SESS,
+                    cwd_hint: Some(codex_cwd.to_str().unwrap()),
+                    label_override: Some("codex-ws"),
+                    allow_candidate: false,
+                },
+            )
+            .unwrap();
+        let db = fed.db.lock().unwrap();
+        let snap = guard
+            .store
+            .live_roots(&cfg_codex)
+            .into_iter()
+            .next()
+            .unwrap();
+        crate::storage::upsert_codex_root(&db, &snap).unwrap();
+    }
+    crate::harness_transcript::install(
+        &fed.db,
+        crate::harness_transcript::Config {
+            codex: true,
+            claude_projects: Default::default(),
+            claude_project_roots: Default::default(),
+            agy_conversations: None,
+        },
+    );
+    let sel_cfg = crate::public_selection::Config {
+        public_roots: vec![dir.path().join("pub")],
+        private_roots: vec![dir.path().join("priv")],
+        rules: std::collections::BTreeSet::from([crate::public_selection::Rule::Repo]),
+        label_boundary: Default::default(),
+        name_patterns: Vec::new(),
+        cli_override_boundary: None,
+        launch_journal: None,
+    };
+    let obs = crate::public_selection::observe(&fed);
+    {
+        let mut db = fed.db.lock().unwrap();
+        crate::public_selection::reconcile(&mut db, &sel_cfg, &obs, 100).unwrap();
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&rollout)
+        .unwrap();
+    std::io::Write::write_all(&mut f, post.as_bytes()).unwrap();
+    let app = crate::fed::build_fed_router(fed.clone());
+    let peers_map = fed.current_peers();
+    let peer_cfg = peers_map.get_peer_config("collector").unwrap();
+    let mut req = HttpRequest::builder()
+        .method("POST")
+        .uri("/fed/v2/observe/harness-transcript")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "session": CODEX_SESS,
+                "scope": "0123456789abcdef0123456789abcdef",
+                "cursor": null,
+                "page": 1,
+                "audience": "public"
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    req.extensions_mut()
+        .insert(Arc::new(crate::fed::AuthenticatedPeer {
+            leaf_authority: crate::fed::LeafAuthority {
+                pin: "pin-collector".to_owned(),
+                uris: Vec::new(),
+                not_after: i64::MAX,
+                mode: crate::fed::AdmissionMode::Pin,
+            },
+            name: "collector".to_owned(),
+            pin: "pin-collector".to_owned(),
+            uri: None,
+            certificate_has_uri: false,
+            user: String::new(),
+            remote_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        }));
+    req.extensions_mut()
+        .insert(crate::observe_fed::TlsAdmission {
+            peers: peers_map,
+            config: peer_cfg,
+        });
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    let node_body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap()
+        .to_vec();
+
+    // 2. Wire real collector net Fixture + Community WS with PublicTranscripts.
+    let net = crate::observe_collector_net::tests::Fixture::new().await;
+    let client = Arc::new(crate::observe_collector_net::Client::new(&net.load().unwrap()).unwrap());
+    let node_name = client.sources[0].node.clone();
+    let held_page = serde_json::to_vec(&json!({
+        "events": [{"kind": "message", "role": "user", "content": {"text": "HELD-U6-PAGE", "truncated": false}}],
+        "ignored_records": 0,
+        "oversized_records": 0,
+        "malformed_records": 0,
+        "earlier_window_omitted": false,
+        "incomplete_tail": false
+    }))
+    .unwrap();
+    net.set_responses(&[
+        ("200 OK", "Content-Type: application/json\r\n", &node_body),
+        ("404 Not Found", "", b""),
+        ("200 OK", "Content-Type: application/json\r\n", &held_page),
+    ]);
+
+    let harness = provider::harness(|settings| {
+        settings.community.capabilities = vec![
+            CommunityCapability::PublicRoster,
+            CommunityCapability::PublicMessages,
+            CommunityCapability::PublicTranscripts,
+        ];
+    })
+    .await;
+    let issuer = harness.issuer.clone();
+    let (_, member) = provider::sign_in(&issuer, "a", &harness.a, &[]).await;
+    let cookie = format!("{SESSION_COOKIE}={}", member.unwrap());
+    let fixture = Fixture::command_fixture(issuer.clone()).await;
+    let hub = fixture.command_read_hub();
+    hub.set_harness_transcript_client(client);
+    let mut src = crate::mission_control::public_projection::tests::source(&node_name);
+    src.endpoints[0].key.session_id = CODEX_SESS.to_owned();
+    hub.public_poll
+        .send_replace(Arc::new(crate::mission_control::public_projection::Poll {
+            nodes: vec![src],
+        }));
+
+    let mut socket = connect(&fixture, &cookie).await.unwrap();
+    send_json(
+        &mut socket,
+        json!({
+            "v": 1,
+            "type": "hello",
+            "id": 1,
+            "protocol": 1,
+            "capabilities": ["public_roster", "transcript", "harness_transcript"]
+        }),
+    )
+    .await;
+    let hello = receive(&mut socket).await;
+    assert_eq!(hello["type"], "hello");
+
+    // End-to-end community read succeeds (C1/C2/C3 fixed) and serves only post-activation text.
+    send_json(
+        &mut socket,
+        json!({"v":1,"type":"harness_transcript","id":2,"node":node_name,"session":CODEX_SESS}),
+    )
+    .await;
+    let ok = receive(&mut socket).await;
+    assert_eq!(ok["type"], "harness_transcript", "{ok}");
+    let ok_str = ok.to_string();
+    assert!(ok_str.contains("u4b-ws-post-public"), "{ok_str}");
+    assert!(!ok_str.contains("u4b-ws-pre-secret"), "{ok_str}");
+
+    // C6: node 404 maps to opaque not_found_or_denied (not unavailable).
+    send_json(
+        &mut socket,
+        json!({"v":1,"type":"harness_transcript","id":3,"node":node_name,"session":CODEX_SESS}),
+    )
+    .await;
+    let node_404 = receive(&mut socket).await;
+    assert_eq!(node_404["code"], "not_found_or_denied", "{node_404}");
+
+    // Mid-flight withdrawal between capture_public precheck and complete_public handoff
+    // must refuse and never release HELD-U6-PAGE (kills M14/M15/M19).
+    net.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    let req_before = net.requests.load(std::sync::atomic::Ordering::SeqCst);
+    send_json(
+        &mut socket,
+        json!({"v":1,"type":"harness_transcript","id":4,"node":node_name,"session":CODEX_SESS}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while net.requests.load(std::sync::atomic::Ordering::SeqCst) == req_before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("collector request reached net fixture");
+    hub.public_poll
+        .send_replace(Arc::new(crate::mission_control::public_projection::Poll {
+            nodes: vec![],
+        }));
+    net.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+    let frame = receive(&mut socket).await;
+    assert_eq!(frame["code"], "not_found_or_denied", "{frame}");
+    assert!(!frame.to_string().contains("HELD-U6-PAGE"), "{frame}");
 }
 
 // ---- community WS handoff and refusal tests ----

@@ -93,6 +93,7 @@
       {"tests": 10, "desc": "Mission Control reviewer invite authority, HTTP controls, and command attribution"},
       {"tests": 2, "desc": "public observer U4a capture liveness tests"},
       {"tests": 4, "desc": "gate531 capture liveness PID reuse, unreadable boot_id, zombie, and observe boot_id/Claude proc_start tests"},
+      {"tests": 12, "desc": "public observer U4b harness transcripts, position producers, ended bounds, backfill, S-8, release recheck, relay leaf/validate_dto, C7 wire compat, and community WS e2e tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
@@ -147,6 +148,7 @@
     "tests/gate_owh_transport_bounds.rs",
     "tests/gate_p1pz_session_tags.rs",
     "tests/gate_po_u4a.rs",
+    "tests/gate_po_u4b.rs",
     "tests/gate_probe_http.rs",
     "tests/gate_probe_pi.rs",
     "tests/gate_r1_agy_autoreg.rs",
@@ -231,12 +233,12 @@
     "linux": {
       "failed": 0,
       "ignored": 14,
-      "summaries": 132
+      "summaries": 133
     },
     "darwin": {
       "failed": 0,
       "ignored": 14,
-      "summaries": 132
+      "summaries": 133
     }
   }
 }

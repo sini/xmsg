@@ -34,15 +34,27 @@ impl Reader {
         session_id: &str,
         cursor: Option<&str>,
     ) -> Result<Page, ReadError> {
+        self.read_from(project_dir, scope, session_id, cursor, 0)
+    }
+
+    pub fn read_from(
+        &mut self,
+        project_dir: &Path,
+        scope: &str,
+        session_id: &str,
+        cursor: Option<&str>,
+        min_byte: u64,
+    ) -> Result<Page, ReadError> {
         if project_dir.as_os_str().as_bytes().len() > PROJECT_PATH_BYTES
             || !crate::claim::is_uuid_shaped(session_id)
         {
             return Err(ReadError::Unavailable);
         }
-        self.pager.read(
+        self.pager.read_from(
             scope,
             (project_dir.to_owned(), session_id.to_owned()),
             cursor,
+            min_byte,
             |_| {
                 open_verified(project_dir, session_id)
                     .map(|(file, binding)| (Source::File(file), binding))
@@ -56,6 +68,16 @@ impl Reader {
             |row| project(row, session_id).map(Record::Events),
         )
     }
+}
+
+pub(crate) fn current_byte_len(project_dir: &Path, session_id: &str) -> Option<u64> {
+    if project_dir.as_os_str().as_bytes().len() > PROJECT_PATH_BYTES
+        || !crate::claim::is_uuid_shaped(session_id)
+    {
+        return None;
+    }
+    let (file, _) = open_verified(project_dir, session_id).ok()?;
+    file.metadata().ok().map(|m| m.len())
 }
 
 fn open_verified(project_dir: &Path, session_id: &str) -> Result<(File, Binding), ReadError> {

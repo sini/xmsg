@@ -12,7 +12,7 @@ use crate::transcript::{self, Page, ReadError};
 
 pub(crate) const REQUEST_BYTES: usize = 1024;
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
@@ -59,7 +59,7 @@ impl Config {
 
     /// The project directory for an attested canonical cwd: its exact entry, else the
     /// Claude-named directory under the one projects directory whose root contains it.
-    fn claude_project(&self, cwd: &Path) -> Option<PathBuf> {
+    pub(crate) fn claude_project(&self, cwd: &Path) -> Option<PathBuf> {
         if let Some(project) = self.claude_projects.get(cwd) {
             return Some(project.clone());
         }
@@ -97,6 +97,11 @@ pub(crate) struct Query {
     pub scope: String,
     pub cursor: Option<String>,
     pub page: u32,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::observe_export::Audience::is_owner"
+    )]
+    pub audience: crate::observe_export::Audience,
 }
 
 impl Query {
@@ -152,6 +157,10 @@ fn service(db: &Arc<Db>) -> Result<Arc<Node>, ReadError> {
     Ok(node.clone())
 }
 
+pub(crate) fn config_for_db(db: &Arc<Db>) -> Option<Config> {
+    service(db).ok().map(|node| node.config.clone())
+}
+
 #[derive(Default)]
 struct Readers {
     peers: Option<Arc<crate::fed::PeersMap>>,
@@ -165,11 +174,21 @@ struct Node {
     readers: Mutex<Readers>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Binding {
     Codex(u64),
+    EndedCodex {
+        generation: u64,
+        codex_home: PathBuf,
+        dev: u64,
+        ino: u64,
+    },
     Claude(crate::claim::InstanceClaim, PathBuf),
     Agy(String),
+    EndedAgy {
+        generation: String,
+        cascade: String,
+    },
 }
 
 impl Node {
@@ -232,6 +251,118 @@ impl Node {
         }
     }
 
+    fn resolve_public(
+        &self,
+        fs: &FedState,
+        session: &str,
+    ) -> Result<(Binding, u64, Option<u64>), ReadError> {
+        use crate::public_selection::{self, Activation, Harness, Key, Verdict};
+        let (binding, key, harness, ended) = match self.resolve(fs, session) {
+            Ok(binding) => {
+                let (key, harness) = match &binding {
+                    Binding::Codex(generation) => {
+                        (Key::new(session, generation.to_string()), Harness::Codex)
+                    }
+                    Binding::Claude(claim, _) => (Key::new(session, claim.reg()), Harness::Claude),
+                    Binding::Agy(reg) => (Key::new(session, reg.clone()), Harness::Agy),
+                    Binding::EndedCodex { .. } | Binding::EndedAgy { .. } => {
+                        return Err(ReadError::Unavailable);
+                    }
+                };
+                (binding, key, harness, false)
+            }
+            Err(ReadError::Busy) => return Err(ReadError::Busy),
+            Err(_) => {
+                let db = fs.db.lock().map_err(|_| ReadError::Unavailable)?;
+                let gens = public_selection::public_generations_for_session(&db, session)
+                    .map_err(|_| ReadError::Unavailable)?;
+                let mut found = None;
+                for (key, harness, tuple) in gens {
+                    match harness {
+                        Harness::Codex if self.config.codex => {
+                            let Ok(gen_i64) = key.generation.parse::<i64>() else {
+                                continue;
+                            };
+                            let Ok(gen_u64) = u64::try_from(gen_i64) else {
+                                continue;
+                            };
+                            if let Ok(Some((codex_home, dev, ino, false))) =
+                                crate::storage::get_codex_root_for_transcript(&db, session, gen_i64)
+                            {
+                                found = Some((
+                                    Binding::EndedCodex {
+                                        generation: gen_u64,
+                                        codex_home,
+                                        dev,
+                                        ino,
+                                    },
+                                    key,
+                                    Harness::Codex,
+                                    true,
+                                ));
+                                break;
+                            }
+                        }
+                        Harness::Agy if self.config.agy_conversations.is_some() => {
+                            let cascade = serde_json::from_str::<(String, String)>(&tuple)
+                                .map(|(c, _)| c)
+                                .unwrap_or_else(|_| session.to_owned());
+                            found = Some((
+                                Binding::EndedAgy {
+                                    generation: key.generation.clone(),
+                                    cascade,
+                                },
+                                key,
+                                Harness::Agy,
+                                true,
+                            ));
+                            break;
+                        }
+                        // Ended Claude sessions wait on U4e.
+                        Harness::Claude => return Err(ReadError::Unavailable),
+                        _ => {}
+                    }
+                }
+                found.ok_or(ReadError::Unavailable)?
+            }
+        };
+        let db = fs.db.lock().map_err(|_| ReadError::Unavailable)?;
+        let Some(config) =
+            public_selection::stored_config(&db).map_err(|_| ReadError::Unavailable)?
+        else {
+            return Err(ReadError::Unavailable);
+        };
+        let verdict =
+            public_selection::verdict(&db, &config, &key).map_err(|_| ReadError::Unavailable)?;
+        let Verdict::Public(activation) = verdict else {
+            return Err(ReadError::Unavailable);
+        };
+        let cut = match activation {
+            Activation::Forward => public_selection::activation_position(&db, &key)
+                .map_err(|_| ReadError::Unavailable)?
+                .ok_or(ReadError::Unavailable)?,
+            Activation::Backfill => {
+                if harness == Harness::Claude {
+                    return Err(ReadError::Unavailable);
+                }
+                public_selection::generation_start_position(&db, &key)
+                    .map_err(|_| ReadError::Unavailable)?
+                    .ok_or(ReadError::Unavailable)?
+            }
+        };
+        let end_cut = if ended {
+            Some(
+                public_selection::generation_end_position(&db, &key)
+                    .map_err(|_| ReadError::Unavailable)?
+                    .ok_or(ReadError::Unavailable)?,
+            )
+        } else {
+            None
+        };
+        Ok((binding, cut, end_cut))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn read(
         &self,
         fs: &FedState,
@@ -239,6 +370,8 @@ impl Node {
         binding: &Binding,
         scope: &str,
         query: &Query,
+        cut: u64,
+        end_cut: Option<u64>,
     ) -> Result<Page, ReadError> {
         let cursor = query.cursor.as_deref();
         match binding {
@@ -248,28 +381,71 @@ impl Node {
                 if runtime.store.transcript_generation(&query.session) != Some(*generation) {
                     return Err(ReadError::Changed);
                 }
-                readers.codex.read(
+                readers.codex.read_from(
                     &runtime.store,
                     &runtime.config,
                     scope,
                     &query.session,
                     cursor,
+                    cut,
+                )
+            }
+            Binding::EndedCodex {
+                generation,
+                codex_home,
+                dev,
+                ino,
+            } => {
+                let max_byte = end_cut.ok_or(ReadError::Unavailable)?;
+                readers.codex.read_ended(
+                    codex_home,
+                    *dev,
+                    *ino,
+                    *generation,
+                    scope,
+                    &query.session,
+                    cursor,
+                    cut,
+                    max_byte,
                 )
             }
             Binding::Claude(_, project) => {
-                readers.claude.read(project, scope, &query.session, cursor)
+                readers
+                    .claude
+                    .read_from(project, scope, &query.session, cursor, cut)
             }
-            Binding::Agy(_) => readers.agy.read(
-                &fs.agy_store,
-                &fs.agy_config,
-                self.config
-                    .agy_conversations
-                    .as_deref()
-                    .ok_or(ReadError::Unavailable)?,
-                scope,
-                &query.session,
-                cursor,
-            ),
+            Binding::Agy(_) => {
+                let min_step = i64::try_from(cut).map_err(|_| ReadError::Unavailable)?;
+                readers.agy.read_from(
+                    &fs.agy_store,
+                    &fs.agy_config,
+                    self.config
+                        .agy_conversations
+                        .as_deref()
+                        .ok_or(ReadError::Unavailable)?,
+                    scope,
+                    &query.session,
+                    cursor,
+                    min_step,
+                )
+            }
+            Binding::EndedAgy { cascade, .. } => {
+                let min_step = i64::try_from(cut).map_err(|_| ReadError::Unavailable)?;
+                let max_step = i64::try_from(end_cut.ok_or(ReadError::Unavailable)?)
+                    .map_err(|_| ReadError::Unavailable)?;
+                readers.agy.read_ended(
+                    self.config
+                        .agy_conversations
+                        .as_deref()
+                        .ok_or(ReadError::Unavailable)?,
+                    cascade,
+                    scope,
+                    &query.session,
+                    cursor,
+                    min_step,
+                    max_step,
+                )
+            }
         }
     }
 }
@@ -322,17 +498,29 @@ pub(crate) fn read_page(
     }
     audit(fs, peer, query, "started", 0)?;
     let result = (|| {
-        let binding = node.resolve(fs, &query.session)?;
+        let is_public = query.audience == crate::observe_export::Audience::Public;
+        let (binding, cut, end_cut) = if is_public {
+            node.resolve_public(fs, &query.session)?
+        } else {
+            (node.resolve(fs, &query.session)?, 0, None)
+        };
         let identity = match &binding {
-            Binding::Codex(generation) => format!("codex:{generation}"),
+            Binding::Codex(generation) | Binding::EndedCodex { generation, .. } => {
+                format!("codex:{generation}")
+            }
             Binding::Claude(claim, _) => claim.reg(),
-            Binding::Agy(reg) => format!("agy:{reg}"),
+            Binding::Agy(reg)
+            | Binding::EndedAgy {
+                generation: reg, ..
+            } => {
+                format!("agy:{reg}")
+            }
         };
         let scope = hex::encode(Sha256::digest(
-            serde_json::to_vec(&(peer, route, &query.scope, identity))
+            serde_json::to_vec(&(peer, route, &query.scope, identity, is_public, cut, end_cut))
                 .map_err(|_| ReadError::Unavailable)?,
         ));
-        let page = node.read(fs, &mut readers, &binding, &scope, query)?;
+        let page = node.read(fs, &mut readers, &binding, &scope, query, cut, end_cut)?;
         let body = serde_json::to_vec(&page).map_err(|_| ReadError::Unavailable)?;
         #[cfg(any(test, feature = "test-hooks"))]
         tokio::runtime::Handle::current().block_on(
@@ -340,10 +528,16 @@ pub(crate) fn read_page(
                 .before_emit
                 .pause(),
         );
-        if body.len() > transcript::WIRE_PAGE_BYTES
-            || binding != node.resolve(fs, &query.session)?
-            || !current()
-        {
+        let recheck_ok = if is_public {
+            node.resolve_public(fs, &query.session)
+                .ok()
+                .is_some_and(|(b, c, ec)| b == binding && c == cut && ec == end_cut)
+        } else {
+            node.resolve(fs, &query.session)
+                .ok()
+                .is_some_and(|b| b == binding)
+        };
+        if body.len() > transcript::WIRE_PAGE_BYTES || !recheck_ok || !current() {
             return Err(ReadError::Changed);
         }
         Ok(body)
@@ -369,6 +563,37 @@ mod tests {
 
     fn config(json: serde_json::Value) -> Config {
         serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn c7_owner_query_omits_audience_for_legacy_decoders() {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct LegacyQuery {
+            session: String,
+            scope: String,
+            cursor: Option<String>,
+            page: u32,
+        }
+        let owner_q = Query {
+            session: "11111111-1111-4111-8111-111111111111".to_owned(),
+            scope: "0123456789abcdef0123456789abcdef".to_owned(),
+            cursor: None,
+            page: 1,
+            audience: crate::observe_export::Audience::Owner,
+        };
+        let wire = serde_json::to_string(&owner_q).unwrap();
+        assert!(!wire.contains("audience"), "{wire}");
+        assert!(serde_json::from_str::<LegacyQuery>(&wire).is_ok(), "{wire}");
+
+        let pub_q = Query {
+            audience: crate::observe_export::Audience::Public,
+            ..owner_q
+        };
+        assert!(serde_json::to_string(&pub_q)
+            .unwrap()
+            .contains("\"audience\":\"public\""));
     }
 
     #[test]

@@ -24,6 +24,18 @@ impl Reader {
         root_id: &str,
         cursor: Option<&str>,
     ) -> Result<Page, ReadError> {
+        self.read_from(store, config, scope, root_id, cursor, 0)
+    }
+
+    pub fn read_from(
+        &mut self,
+        store: &CodexStore,
+        config: &CodexConfig,
+        scope: &str,
+        root_id: &str,
+        cursor: Option<&str>,
+        min_byte: u64,
+    ) -> Result<Page, ReadError> {
         if !crate::claim::is_uuid_shaped(root_id) {
             return Err(ReadError::Unavailable);
         }
@@ -46,10 +58,11 @@ impl Reader {
                 )
                 .map_err(|_| ReadError::Unavailable)
         };
-        self.pager.read(
+        self.pager.read_from(
             scope,
             root_id.to_owned(),
             cursor,
+            min_byte,
             |previous| {
                 let root = root()?;
                 if previous.is_some_and(|previous| *previous != root.generation) {
@@ -65,6 +78,47 @@ impl Reader {
                 Ok((Source::File(file), root.generation))
             },
             |_| verify(),
+            |row| Ok(Record::Events(project_event(row).into_iter().collect())),
+        )
+    }
+
+    /// Reads a recorded (possibly ended) Codex generation rollout without requiring a live process (S-8).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_ended(
+        &mut self,
+        codex_home: &std::path::Path,
+        rollout_dev: u64,
+        rollout_ino: u64,
+        generation: u64,
+        scope: &str,
+        root_id: &str,
+        cursor: Option<&str>,
+        min_byte: u64,
+        max_byte: u64,
+    ) -> Result<Page, ReadError> {
+        if !crate::claim::is_uuid_shaped(root_id) {
+            return Err(ReadError::Unavailable);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        self.pager.read_range(
+            scope,
+            root_id.to_owned(),
+            cursor,
+            min_byte,
+            Some(max_byte),
+            |previous| {
+                if previous.is_some_and(|previous| *previous != generation) {
+                    return Err(ReadError::Changed);
+                }
+                let (meta, file) =
+                    open_readonly_rollout(codex_home, root_id, root_id, None, deadline)
+                        .map_err(|_| ReadError::Unavailable)?;
+                if (meta.rollout_dev, meta.rollout_ino) != (rollout_dev, rollout_ino) {
+                    return Err(ReadError::Changed);
+                }
+                Ok((Source::File(file), generation))
+            },
+            |_| Ok(()),
             |row| Ok(Record::Events(project_event(row).into_iter().collect())),
         )
     }

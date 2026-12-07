@@ -586,6 +586,10 @@ name = "gate_po_u4a"
 path = "tests/gate_po_u4a.rs"
 required-features = ["daemon"]
 [[test]]
+name = "gate_po_u4b"
+path = "tests/gate_po_u4b.rs"
+required-features = ["daemon"]
+[[test]]
 name = "doctor"
 path = "tests/doctor.rs"
 required-features = ["daemon"]

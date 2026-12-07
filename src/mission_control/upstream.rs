@@ -421,6 +421,25 @@ impl ReadHub {
         Some((client, route))
     }
 
+    pub(super) fn public_harness_transcript_client(
+        &self,
+        node: &str,
+        session: &str,
+    ) -> Option<(std::sync::Arc<crate::observe_collector_net::Client>, String)> {
+        let has_public = self.public_poll.borrow().nodes.iter().any(|s| {
+            s.node == node
+                && s.endpoints
+                    .iter()
+                    .any(|e| e.verdict.is_public() && e.key.session_id == session)
+        });
+        if !has_public {
+            return None;
+        }
+        let client = self.harness_client.lock().ok()?.clone()?;
+        let route = client.harness_route(node)?;
+        Some((client, route))
+    }
+
     pub(super) async fn fetch_transcript(
         &self,
         grants: &[super::authority::Scope],

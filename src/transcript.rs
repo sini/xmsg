@@ -162,9 +162,28 @@ fn read_window(file: &File, start: u64, end: u64) -> Result<Vec<u8>, ReadError> 
 }
 
 impl Window {
-    fn open(source: &Source) -> Result<(Self, Vec<u8>), ReadError> {
-        let end = source.end()?;
-        let start = end.saturating_sub(WINDOW_BYTES);
+    fn open_range(
+        source: &Source,
+        min_start: u64,
+        max_end: Option<u64>,
+    ) -> Result<(Self, Vec<u8>), ReadError> {
+        let end = match max_end {
+            Some(cap) => source.end()?.min(cap),
+            None => source.end()?,
+        };
+        if end <= min_start {
+            return Ok((
+                Self {
+                    start: min_start,
+                    end: min_start,
+                    first_record: 0,
+                    earlier: matches!(source, Source::Snapshot { earlier: true, .. }),
+                    digest: Sha256::digest(b"").into(),
+                },
+                Vec::new(),
+            ));
+        }
+        let start = end.saturating_sub(WINDOW_BYTES).max(min_start);
         let bytes = source.read(start, end)?;
         let first_record = if start == 0 {
             0
@@ -184,7 +203,8 @@ impl Window {
                 start,
                 end,
                 first_record,
-                earlier: start != 0 || matches!(source, Source::Snapshot { earlier: true, .. }),
+                earlier: start > min_start
+                    || matches!(source, Source::Snapshot { earlier: true, .. }),
                 digest,
             },
             bytes,
@@ -238,6 +258,35 @@ impl<K: Clone + Eq, B: Clone + Eq> Pager<K, B> {
         verify: impl FnOnce(&B) -> Result<(), ReadError>,
         project: impl Fn(&Value) -> Result<Record, ReadError>,
     ) -> Result<Page, ReadError> {
+        self.read_from(scope, key, cursor, 0, open, verify, project)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_from(
+        &mut self,
+        scope: &str,
+        key: K,
+        cursor: Option<&str>,
+        min_start: u64,
+        open: impl FnOnce(Option<&B>) -> Result<(Source, B), ReadError>,
+        verify: impl FnOnce(&B) -> Result<(), ReadError>,
+        project: impl Fn(&Value) -> Result<Record, ReadError>,
+    ) -> Result<Page, ReadError> {
+        self.read_range(scope, key, cursor, min_start, None, open, verify, project)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_range(
+        &mut self,
+        scope: &str,
+        key: K,
+        cursor: Option<&str>,
+        min_start: u64,
+        max_end: Option<u64>,
+        open: impl FnOnce(Option<&B>) -> Result<(Source, B), ReadError>,
+        verify: impl FnOnce(&B) -> Result<(), ReadError>,
+        project: impl Fn(&Value) -> Result<Record, ReadError>,
+    ) -> Result<Page, ReadError> {
         let now = Instant::now();
         self.cursors.retain(|_, saved| saved.expires > now);
         if scope.is_empty() || scope.len() > 128 {
@@ -263,7 +312,7 @@ impl<K: Clone + Eq, B: Clone + Eq> Pager<K, B> {
             }
             (saved.window, saved.window.read(&source)?, saved.position)
         } else {
-            let (window, bytes) = Window::open(&source)?;
+            let (window, bytes) = Window::open_range(&source, min_start, max_end)?;
             let position = Position {
                 byte: window.first_record,
                 event: 0,

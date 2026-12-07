@@ -66,9 +66,12 @@ struct Binding {
     digest: [u8; 32],
 }
 
+type EndedMeta = (FileIdentity, String, i64, [u8; 32]);
+
 #[derive(Default)]
 pub struct Reader {
     pager: Pager<(PathBuf, String), Binding>,
+    ended_pager: Pager<(PathBuf, String), EndedMeta>,
 }
 
 impl Reader {
@@ -82,6 +85,20 @@ impl Reader {
         scope: &str,
         session_key: &str,
         cursor: Option<&str>,
+    ) -> Result<Page, ReadError> {
+        self.read_from(store, config, conversations, scope, session_key, cursor, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_from(
+        &mut self,
+        store: &AgyStore,
+        config: &AgyConfig,
+        conversations: &Path,
+        scope: &str,
+        session_key: &str,
+        cursor: Option<&str>,
+        min_step: i64,
     ) -> Result<Page, ReadError> {
         if conversations.as_os_str().as_bytes().len() > PROJECT_PATH_BYTES
             || session_key.is_empty()
@@ -108,7 +125,7 @@ impl Reader {
                     .map_err(sqlite_error)?;
                 let trajectory = identity(&tx, &registration.cascade)?;
                 let (source, upper_step, digest) =
-                    snapshot(&tx, prior.map(|prior| prior.upper_step))?;
+                    snapshot(&tx, prior.map(|prior| prior.upper_step), min_step)?;
                 verify_open_db(&tx, conversations, &registration.cascade, db.source)?;
                 tx.commit().map_err(sqlite_error)?;
                 Ok((
@@ -149,11 +166,89 @@ impl Reader {
             |row| serde_json::from_value(row.clone()).map_err(|_| ReadError::Unavailable),
         )
     }
+
+    /// Reads a recorded (possibly ended) Agy conversation without requiring a live `agy_store` entry (S-8).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_ended(
+        &mut self,
+        conversations: &Path,
+        cascade: &str,
+        scope: &str,
+        session_key: &str,
+        cursor: Option<&str>,
+        min_step: i64,
+        max_step_exclusive: i64,
+    ) -> Result<Page, ReadError> {
+        if conversations.as_os_str().as_bytes().len() > PROJECT_PATH_BYTES
+            || !crate::claim::is_uuid_shaped(cascade)
+            || session_key.is_empty()
+            || session_key.len() > 128
+        {
+            return Err(ReadError::Unavailable);
+        }
+        let cap_inclusive = max_step_exclusive.saturating_sub(1);
+        self.ended_pager.read(
+            scope,
+            (conversations.to_owned(), session_key.to_owned()),
+            cursor,
+            |prior| {
+                let db = open_db(conversations, cascade)?;
+                if prior.is_some_and(|prior| prior.0 != db.source) {
+                    return Err(ReadError::Changed);
+                }
+                let tx = db
+                    .connection
+                    .unchecked_transaction()
+                    .map_err(sqlite_error)?;
+                let trajectory = identity(&tx, cascade)?;
+                let upper = prior.map_or(cap_inclusive, |prior| prior.2.min(cap_inclusive));
+                let (source, upper_step, digest) = snapshot(&tx, Some(upper), min_step)?;
+                verify_open_db(&tx, conversations, cascade, db.source)?;
+                tx.commit().map_err(sqlite_error)?;
+                Ok((source, (db.source, trajectory, upper_step, digest)))
+            },
+            |binding| {
+                let db = open_db(conversations, cascade)?;
+                let tx = db
+                    .connection
+                    .unchecked_transaction()
+                    .map_err(sqlite_error)?;
+                if db.source != binding.0 || identity(&tx, cascade)? != binding.1 {
+                    return Err(ReadError::Changed);
+                }
+                verify_open_db(&tx, conversations, cascade, db.source)?;
+                tx.commit().map_err(sqlite_error)?;
+                if file_identity(conversations, cascade)? != db.source {
+                    return Err(ReadError::Changed);
+                }
+                Ok(())
+            },
+            |row| serde_json::from_value(row.clone()).map_err(|_| ReadError::Unavailable),
+        )
+    }
 }
 
 struct Database {
     connection: Connection,
     source: FileIdentity,
+}
+
+pub(crate) fn current_next_step(conversations: &Path, cascade: &str) -> Option<u64> {
+    if conversations.as_os_str().as_bytes().len() > PROJECT_PATH_BYTES
+        || !crate::claim::is_uuid_shaped(cascade)
+    {
+        return None;
+    }
+    let db = open_db(conversations, cascade).ok()?;
+    let tx = db.connection.unchecked_transaction().ok()?;
+    let _ = identity(&tx, cascade).ok()?;
+    let max_idx: Option<i64> = tx
+        .query_row("SELECT MAX(idx) FROM main.steps", [], |r| r.get(0))
+        .ok()?;
+    let next = max_idx.map_or(0, |m| m.saturating_add(1)).max(0);
+    verify_open_db(&tx, conversations, cascade, db.source).ok()?;
+    let _ = tx.commit();
+    u64::try_from(next).ok()
 }
 
 fn sqlite_error(error: rusqlite::Error) -> ReadError {
@@ -292,15 +387,17 @@ fn identity(tx: &Transaction<'_>, cascade: &str) -> Result<String, ReadError> {
 fn snapshot(
     tx: &Transaction<'_>,
     prior_upper: Option<i64>,
+    min_step: i64,
 ) -> Result<(Source, i64, [u8; 32]), ReadError> {
     let mut stmt = tx.prepare(
-        "SELECT idx, step_type, step_format, length(step_payload),          CASE WHEN length(step_payload)<=?1 THEN step_payload END          FROM main.steps WHERE idx<=?2 ORDER BY idx DESC LIMIT ?3",
+        "SELECT idx, step_type, step_format, length(step_payload),          CASE WHEN length(step_payload)<=?1 THEN step_payload END          FROM main.steps WHERE idx>=?4 AND idx<=?2 ORDER BY idx DESC LIMIT ?3",
     ).map_err(sqlite_error)?;
     let mut rows = stmt
         .query((
             RECORD_BYTES as i64,
             prior_upper.unwrap_or(i64::MAX),
             PAGE_RECORDS as i64 + 1,
+            min_step,
         ))
         .map_err(sqlite_error)?;
     let mut encoded_len = 0;
