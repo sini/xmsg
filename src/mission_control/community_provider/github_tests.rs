@@ -328,6 +328,23 @@ async fn measure_numeric_identity() {
         }
     }
     assert!(scanned > 0, "authority storage scan measured nothing");
+
+    // The HTTP fixture handles the callback in another task. Poll the same
+    // exchange directly under this test's tracing subscriber as well.
+    let entry = f.issuer.community.entry("github").unwrap();
+    let github = entry.github.as_ref().unwrap();
+    let pending = github.begin(&entry.config).unwrap();
+    let (code, _) = f
+        .authorized(&Begun {
+            location: pending.authorization_url.clone(),
+            cookie: String::new(),
+        })
+        .await;
+    assert!(github
+        .exchange(&entry.config, pending, &code)
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
