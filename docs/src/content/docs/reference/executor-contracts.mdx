@@ -889,6 +889,20 @@ A `status` reply's `StatusReport` carries `attention`, derived from the journal:
 `turn_ended` is not a verified completed task, and no attention state is ever
 derived from message text.
 
+### Planned teammate stall signals
+
+Managed sessions can report a typed ACP refusal, a parked approval, or an
+unexpected process exit. The executor journals the reason with the last activity
+time. A tool permission denial alone is separate from an ACP refusal. Planned
+stops and graceful closes leave no process-exit alert.
+
+Set `control.stall_leads` to an optional map from team IDs to xmsg recipient
+addresses. The owner supplies these addresses. With a bus configured, the
+executor's `executor-stall-notices` service sends each mapped lead an idempotent
+pointer containing the session, generation, reason, and time. Teams without a
+lead still appear in Mission Control Requests. A failed notice attempt leaves
+the journaled status available there.
+
 ### Status readiness
 
 A `StatusReport` also carries `ready` and `address`. With `bus` configured, the

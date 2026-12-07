@@ -1047,6 +1047,8 @@ pub enum RegistrationState {
 #[serde(deny_unknown_fields)]
 pub struct Attention {
     pub state: AttentionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall: Option<crate::teammate_stall::Stall>,
     /// The ACP `stopReason` of the turn that ended, when the state rests on one.
     pub stop_reason: Option<String>,
     /// Signals the executor's adapters cannot observe, so they are never reported.

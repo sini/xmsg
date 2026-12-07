@@ -1601,7 +1601,14 @@ pub(crate) fn settle_runtime_exit(
             .settle_pending_close(&unknown.identity)?;
         return Ok(Some(unknown));
     }
-    settle_stopped(service, observed, &reason, now).map(Some)
+    let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+    journal.mark_exited(&observed.identity, observed.cursor, now)?;
+    journal.settle_pending_close(&observed.identity)?;
+    reconcile_audit(&journal, &observed.identity, &reason, now)?;
+    Ok(Some(ExecutionObservation {
+        state: ExecutionState::Stopped,
+        ..observed
+    }))
 }
 
 /// Settles running executions this serve did not launch (re-adopted after a restart) whose

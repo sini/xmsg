@@ -1289,10 +1289,12 @@ fn settle(
                 |row| row.get(0),
             )
             .map_err(crate::journal::metadata_error)?;
-        j.mark_stopped(
-            identity,
-            u64::try_from(cursor).map_err(|_| ErrorCode::Storage)?,
-        )?;
+        let cursor = u64::try_from(cursor).map_err(|_| ErrorCode::Storage)?;
+        if close.is_some() {
+            j.mark_stopped(identity, cursor)?;
+        } else {
+            j.mark_exited(identity, cursor, unix_now()?)?;
+        }
         j.db.execute(
             "INSERT INTO audit(principal,request_id,event,at) SELECT a.principal,a.request_id,?3,?4 FROM executions e JOIN admissions a ON a.id=e.admission_id WHERE e.session_id=?1 AND e.generation=?2",
             rusqlite::params![identity.session_id, generation, reason, unix_now()?],

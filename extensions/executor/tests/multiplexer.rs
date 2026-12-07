@@ -222,6 +222,7 @@ fn configuration(root: &Path, tmux: PinnedExecutable, quit_keys: Vec<String>) ->
     RuntimeConfig {
         version: 1,
         control: OwnerConfig {
+            stall_leads: Default::default(),
             approval: None,
             revision: 1,
             local_host: "fixture-host".into(),
@@ -779,6 +780,7 @@ fn multiplexer_launch_reports_attach_and_stop_removes_the_session() {
     assert_eq!(global.matches("PATH=").count(), 0, "{global}");
     f.stop(json!({}));
     let stopped = f.status_until("stopped", |s| s["state"] == "stopped");
+    assert!(stopped["attention"].get("stall").is_none(), "{stopped}");
     assert!(stopped.get("attach").is_none(), "{stopped}");
     assert!(!f.tmux(&["has-session", "-t", &format!("={session}")]).0);
     assert!(wait_gone(pid), "the pane's process outlived the stop");
@@ -803,6 +805,16 @@ fn multiplexer_tui_exit_settles_the_generation() {
     );
     let settled = f.status_until("settled", |s| s["state"] == "stopped");
     assert!(settled.get("attach").is_none(), "{settled}");
+    assert_eq!(
+        settled["attention"]["stall"]["reason"], "process_exit",
+        "{settled}"
+    );
+    assert!(
+        settled["attention"]["stall"]["last_activity"]
+            .as_i64()
+            .unwrap()
+            > 0
+    );
     assert!(settled.get("exit_code").is_none(), "{settled}");
     assert!(!f.tmux(&["has-session", "-t", &format!("={session}")]).0);
     assert!(wait_gone(pid));

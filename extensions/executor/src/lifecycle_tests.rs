@@ -207,6 +207,7 @@ pub(crate) fn fixture_with_turn_budget_at(
         },
     };
     let control = OwnerConfig {
+        stall_leads: Default::default(),
         approval: None,
         revision: 1,
         local_host: "fixture-host".into(),
@@ -4194,6 +4195,13 @@ fn status_attention_follows_the_persisted_stop_reason() {
         assert_eq!(status.attention.state, expected, "{stop}");
         assert_eq!(status.attention.stop_reason.as_deref(), Some(stop));
         assert_eq!(
+            status.attention.stall,
+            (stop == "refusal").then_some(crate::teammate_stall::Stall {
+                reason: crate::teammate_stall::Reason::ProviderRefusal,
+                last_activity: 103,
+            })
+        );
+        assert_eq!(
             status.attention.not_supported,
             vec![
                 crate::protocol::AttentionSignal::AwaitingAnswer,
@@ -4262,6 +4270,7 @@ fn a_refused_permission_is_counted_and_shown_in_status() {
     }
     let attention = attention_status(&f).attention;
     assert_eq!(attention.refused_permissions, 2);
+    assert!(attention.stall.is_none());
     let last = attention.last_refused_permission.unwrap();
     assert_eq!(
         (
@@ -5262,6 +5271,10 @@ fn u2_list_carries_coarse_pending_approval_and_clears_on_expiry_or_decide() {
     let att = &list.sessions[0].status.attention;
     assert_eq!(att.state, crate::protocol::AttentionState::AwaitingApproval);
     assert_eq!(
+        att.stall.as_ref().unwrap().reason,
+        crate::teammate_stall::Reason::AwaitingApproval
+    );
+    assert_eq!(
         att.pending_approval,
         Some(crate::protocol::PendingApprovalSummary {
             tool_label: "permission".into(),
@@ -5382,6 +5395,7 @@ fn u2_list_carries_coarse_pending_approval_and_clears_on_expiry_or_decide() {
         crate::protocol::AttentionState::AwaitingApproval
     );
     assert_eq!(exp_att.pending_approval, None);
+    assert!(exp_att.stall.is_none());
 
     // Decide clears pending_approval.
     f.service

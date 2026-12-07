@@ -308,6 +308,10 @@ pub(crate) fn serve_until(
     )
     .map_err(|_| ErrorCode::Storage)?;
     let service = Arc::new(service);
+    if let Some(bus) = configuration.bus.clone() {
+        let notices = service.clone();
+        std::thread::spawn(move || crate::teammate_stall::run_notices(notices, bus, stop));
+    }
     let workers = Arc::new(AtomicUsize::new(0));
     let dispatch_service = service.clone();
     std::thread::spawn(move || {

@@ -15,6 +15,7 @@ fn external_caller_has_no_fake_attestation_constructor() {
         &dir.path().join("journal.db"),
         unsafe { libc::geteuid() },
         OwnerConfig {
+            stall_leads: Default::default(),
             approval: None,
             revision: 1,
             local_host: "local".into(),
