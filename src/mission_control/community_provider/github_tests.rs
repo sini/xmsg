@@ -6,11 +6,29 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const ACCESS: &str = "test-access-value-0123456789";
-const REFRESH: &str = "test-refresh-value-0123456789";
-const SECRET: &str = "synthetic-app-secret";
+struct Canaries {
+    access: String,
+    refresh: String,
+    secret: String,
+}
+
+impl Canaries {
+    fn random() -> Self {
+        Self {
+            access: opaque().unwrap(),
+            refresh: opaque().unwrap(),
+            secret: opaque().unwrap(),
+        }
+    }
+
+    fn values(&self) -> [&str; 3] {
+        [&self.access, &self.refresh, &self.secret]
+    }
+}
 
 struct Mock {
+    canaries: Canaries,
+    token_reply: Mutex<Option<Value>>,
     codes: Mutex<HashMap<String, String>>,
     user: Mutex<Value>,
     organizations: Mutex<Vec<Value>>,
@@ -54,7 +72,7 @@ async fn token(
         .remove(form.get("code").ok_or(StatusCode::BAD_REQUEST)?)
         .ok_or(StatusCode::BAD_REQUEST)?;
     if form.get("client_id").map(String::as_str) != Some("synthetic-app")
-        || form.get("client_secret").map(String::as_str) != Some(SECRET)
+        || form.get("client_secret").map(String::as_str) != Some(mock.canaries.secret.as_str())
         || form.get("redirect_uri").map(String::as_str)
             != Some("https://collector.example/community/github/callback")
         || form
@@ -65,16 +83,17 @@ async fn token(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    Ok(Json(
-        json!({"access_token":ACCESS,"refresh_token":REFRESH,"token_type":"bearer"}),
-    ))
+    let reply = mock.token_reply.lock().unwrap().clone().unwrap_or_else(|| {
+        json!({"access_token":mock.canaries.access,"refresh_token":mock.canaries.refresh,"token_type":"bearer"})
+    });
+    Ok(Json(reply))
 }
 
-fn bearer(headers: &header::HeaderMap) -> Result<(), StatusCode> {
+fn bearer(mock: &Mock, headers: &header::HeaderMap) -> Result<(), StatusCode> {
     if headers
         .get(header::AUTHORIZATION)
         .and_then(|header| header.to_str().ok())
-        == Some("Bearer test-access-value-0123456789")
+        == Some(format!("Bearer {}", mock.canaries.access).as_str())
     {
         Ok(())
     } else {
@@ -86,7 +105,7 @@ async fn user(
     State(mock): State<Arc<Mock>>,
     headers: header::HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
-    bearer(&headers)?;
+    bearer(&mock, &headers)?;
     Ok(Json(mock.user.lock().unwrap().clone()))
 }
 
@@ -95,7 +114,7 @@ async fn orgs(
     headers: header::HeaderMap,
     Query(page): Query<HashMap<String, usize>>,
 ) -> Result<Json<Vec<Value>>, StatusCode> {
-    bearer(&headers)?;
+    bearer(&mock, &headers)?;
     mock.org_reads.fetch_add(1, Ordering::SeqCst);
     let number = page.get("page").copied().unwrap_or(1);
     let size = page.get("per_page").copied().unwrap_or(30);
@@ -125,10 +144,14 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn new(filter: bool) -> Self {
+        Self::with_canaries(filter, Canaries::random()).await
+    }
+
+    async fn with_canaries(filter: bool, canaries: Canaries) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let owner = Oidc::new_at(now_epoch_secs()).await;
         let secret = directory.path().join("synthetic-secret");
-        std::fs::write(&secret, SECRET).unwrap();
+        std::fs::write(&secret, &canaries.secret).unwrap();
         std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
         let config = settings(
             &owner.issuer(),
@@ -137,14 +160,16 @@ impl Fixture {
                 "mints":["community"],"client_id":"synthetic-app",
                 "client_secret_file":secret,
                 "redirect_uri":"https://collector.example/community/github/callback",
-                "admit":{"orgs":if filter { vec!["fixture-org"] } else { Vec::new() }}
+                "admit":{"orgs":if filter { vec![9001] } else { Vec::new() }}
             })],
         );
         config.validate().unwrap();
         let mock = Arc::new(Mock {
+            canaries,
+            token_reply: Mutex::new(None),
             codes: Mutex::new(HashMap::new()),
             user: Mutex::new(json!({"id":42,"login":"initial-login","email":"alice@example.org"})),
-            organizations: Mutex::new(vec![json!({"login":"fixture-org"})]),
+            organizations: Mutex::new(vec![json!({"id":9001,"login":"fixture-org"})]),
             requests: AtomicUsize::new(0),
             org_reads: AtomicUsize::new(0),
         });
@@ -199,12 +224,16 @@ impl Fixture {
     }
 
     async fn login(&self) -> (StatusCode, Option<String>, String) {
+        self.login_extra("").await
+    }
+
+    async fn login_extra(&self, extra: &str) -> (StatusCode, Option<String>, String) {
         let begun = begin(&self.issuer, "github", vec![]).await;
         let (code, state) = self.authorized(&begun).await;
         callback(
             &self.issuer,
             "github",
-            &format!("code={code}&state={state}"),
+            &format!("code={code}&state={state}{extra}"),
             Some(&begun.cookie),
         )
         .await
@@ -213,32 +242,42 @@ impl Fixture {
 
 #[tokio::test]
 async fn u1o_numeric_identity_is_stable_and_hidden_membership_refuses() {
-    const CHILD: &str = "XMSG_U1O_LOG_FIXTURE_CHILD";
+    const ACCESS: &str = "XMSG_U1O_FIXTURE_ACCESS";
+    const REFRESH: &str = "XMSG_U1O_FIXTURE_REFRESH";
+    const SECRET: &str = "XMSG_U1O_FIXTURE_SECRET";
     const TEST: &str = concat!(
         "mission_control::community_provider::tests::github_tests::",
         "u1o_numeric_identity_is_stable_and_hidden_membership_refuses"
     );
-    if std::env::var_os(CHILD).is_some() {
+    if let Ok(access) = std::env::var(ACCESS) {
         let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::INFO)
+            .with_max_level(tracing::Level::TRACE)
             .with_writer(std::io::stderr)
             .with_ansi(false)
             .without_time()
             .finish();
         tracing::subscriber::set_global_default(subscriber).unwrap();
-        measure_numeric_identity().await;
+        measure_numeric_identity(Canaries {
+            access,
+            refresh: std::env::var(REFRESH).unwrap(),
+            secret: std::env::var(SECRET).unwrap(),
+        })
+        .await;
         tracing::info!("fixture log scanner positive control");
         return;
     }
     // HTTP handlers run in spawned tasks, so give the mock its own process-wide subscriber.
+    let canaries = Canaries::random();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", TEST, "--nocapture"])
-        .env(CHILD, "1")
+        .env(ACCESS, &canaries.access)
+        .env(REFRESH, &canaries.refresh)
+        .env(SECRET, &canaries.secret)
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for canary in [ACCESS, REFRESH, SECRET] {
+    for canary in canaries.values() {
         assert!(
             !stderr.contains(canary) && !stdout.contains(canary),
             "synthetic credential in logs"
@@ -251,14 +290,15 @@ async fn u1o_numeric_identity_is_stable_and_hidden_membership_refuses() {
     assert!(stderr.contains("fixture log scanner positive control"));
 }
 
-async fn measure_numeric_identity() {
-    let f = Fixture::new(true).await;
+async fn measure_numeric_identity(canaries: Canaries) {
+    let f = Fixture::with_canaries(true, canaries).await;
+    let canaries = &f.mock.canaries;
     let (status, _, page) = send_to_issuer(&f.issuer, None, Method::GET, "/", vec![], b"").await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains("/community/github/login") && page.contains("GitHub"));
     let page_two = (0..30)
-        .map(|i| json!({"login":format!("other-{i}")}))
-        .chain([json!({"login":"Fixture-Org"})])
+        .map(|i| json!({"id":10000+i,"login":format!("other-{i}")}))
+        .chain([json!({"id":9001,"login":"Fixture-Org"})])
         .collect();
     *f.mock.organizations.lock().unwrap() = page_two;
 
@@ -271,14 +311,14 @@ async fn measure_numeric_identity() {
     assert_eq!(status, StatusCode::OK);
     let first_handle = handle.unwrap();
     assert_eq!(f.mock.org_reads.load(Ordering::SeqCst), 2);
-    *f.mock.organizations.lock().unwrap() = vec![json!({"login":"fixture-org"})];
+    *f.mock.organizations.lock().unwrap() = vec![json!({"id":9001,"login":"fixture-org"})];
 
     let admit = |handle: &str| f.issuer.authority.admit(handle, Carrier::Cookie).unwrap();
     let first = admit(&first_handle);
     assert_eq!(first.class, Class::Community);
     assert_ne!(first.principal, owner.record.principal);
     assert!(matches!(first.grants, authority::Grants::Community));
-    for canary in [ACCESS, REFRESH, SECRET] {
+    for canary in canaries.values() {
         assert!(!body.contains(canary) && !first_handle.contains(canary));
     }
 
@@ -300,7 +340,7 @@ async fn measure_numeric_identity() {
     let (status, handle, body) = f.login().await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert!(handle.is_none());
-    for canary in [ACCESS, REFRESH, SECRET] {
+    for canary in canaries.values() {
         assert!(!body.contains(canary));
     }
     assert!(f
@@ -310,10 +350,13 @@ async fn measure_numeric_identity() {
         .unwrap()
         .iter()
         .any(|row| row.action == "community_admit_refused"));
-    let token_body = json!({"access_token":ACCESS,"refresh_token":REFRESH});
-    for canary in [ACCESS, REFRESH] {
-        assert!(token_body.to_string().contains(canary));
-    }
+    let synthetic_record = canaries.values().join(" ");
+    assert!(canaries.values().into_iter().all(|canary| {
+        synthetic_record
+            .as_bytes()
+            .windows(canary.len())
+            .any(|window| window == canary.as_bytes())
+    }));
     let mut scanned = 0;
     for entry in std::fs::read_dir(f.directory.path()).unwrap() {
         let entry = entry.unwrap();
@@ -326,7 +369,7 @@ async fn measure_numeric_identity() {
         }
         let bytes = std::fs::read(entry.path()).unwrap();
         scanned += 1;
-        for canary in [ACCESS, REFRESH] {
+        for canary in canaries.values() {
             assert!(!bytes
                 .windows(canary.len())
                 .any(|window| window == canary.as_bytes()));
@@ -360,5 +403,81 @@ async fn u1o_mock_enforces_s256_fresh_flows_and_cookie_binding() {
         .1
         .is_some());
     assert_eq!(f.mock.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(f.mock.org_reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn u1o_org_filter_pins_id_across_rename_and_bounds_pagination() {
+    let f = Fixture::new(true).await;
+    let page = |at| -> Vec<Value> {
+        (0..310)
+            .map(|i| {
+                if i == at {
+                    json!({"id":9001, "login":"fixture-org"})
+                } else {
+                    json!({"id":10000+i, "login":format!("o{i}")})
+                }
+            })
+            .collect()
+    };
+    *f.mock.organizations.lock().unwrap() = page(299);
+    assert_eq!(f.login().await.0, StatusCode::OK);
+    *f.mock.organizations.lock().unwrap() = page(305);
+    let before = f.mock.org_reads.load(Ordering::SeqCst);
+    assert_eq!(f.login().await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(f.mock.org_reads.load(Ordering::SeqCst) - before, 10);
+
+    *f.mock.organizations.lock().unwrap() = vec![json!({"id":9002,"login":"fixture-org"})];
+    assert_eq!(
+        f.login().await.0,
+        StatusCode::UNAUTHORIZED,
+        "old org name was reassigned"
+    );
+    *f.mock.organizations.lock().unwrap() = vec![json!({"id":9001,"login":"renamed-org"})];
+    assert_eq!(
+        f.login().await.0,
+        StatusCode::OK,
+        "same org id after rename"
+    );
+}
+
+#[tokio::test]
+async fn u1o_rejects_invalid_identity_token_type_and_callback_issuer() {
+    let f = Fixture::new(false).await;
+    for id in [
+        json!(-1),
+        json!(4.2),
+        json!(42.0),
+        json!("42"),
+        json!(null),
+        json!(1e20),
+    ] {
+        *f.mock.user.lock().unwrap() = json!({"id":id,"login":"fixture"});
+        assert_eq!(f.login().await.0, StatusCode::UNAUTHORIZED, "id {id}");
+    }
+    *f.mock.user.lock().unwrap() = json!({"login":"fixture"});
+    assert_eq!(f.login().await.0, StatusCode::UNAUTHORIZED, "missing id");
+    *f.mock.user.lock().unwrap() = json!({"id":7,"login":"fixture"});
+
+    for reply in [
+        json!({"error":"bad_verification_code","access_token":f.mock.canaries.access,"token_type":"bearer"}),
+        json!({"access_token":f.mock.canaries.access,"token_type":"mac"}),
+        json!({"error":"bad_verification_code"}),
+    ] {
+        *f.mock.token_reply.lock().unwrap() = Some(reply);
+        assert_eq!(
+            f.login().await.0,
+            StatusCode::UNAUTHORIZED,
+            "invalid token response"
+        );
+    }
+    *f.mock.token_reply.lock().unwrap() = None;
+    let before = f.mock.requests.load(Ordering::SeqCst);
+    assert_eq!(
+        f.login_extra("&iss=https%3A%2F%2Fother.example").await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(f.mock.requests.load(Ordering::SeqCst), before);
+    assert_eq!(f.login().await.0, StatusCode::OK);
     assert_eq!(f.mock.org_reads.load(Ordering::SeqCst), 0);
 }
