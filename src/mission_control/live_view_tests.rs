@@ -665,3 +665,85 @@ async fn slow_remote_live_pages_do_not_stall_local_updates() {
     assert_eq!(replacement["cursor"], 1);
     assert_eq!(replacement["rows"][0]["text"], "replacement snapshot");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_live_views_share_the_node_and_pace_repeated_reads() {
+    use crate::observe_collector_net::{tests::Fixture as Source, Client};
+
+    let source = Source::new().await;
+    let client = Arc::new(Client::new(&source.load().unwrap()).unwrap());
+    let node = client.sources[0].node.clone();
+    let oidc = Oidc::new_at(crate::storage::now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut settings = super::tests::config(&oidc.issuer());
+    settings
+        .remote_executors
+        .push(super::executor_wire::RemoteExecutorConfig {
+            node: node.clone(),
+            observe: true,
+            commands: vec![],
+            live_view: true,
+            pane: false,
+            actor: super::executor_wire::RemoteActorConfig {
+                iss: "https://poll.fixture".into(),
+                sub: "poller".into(),
+            },
+            poll_ms: 5000,
+        });
+    let (issuer, _, owner) =
+        super::tests::remote_command_fixture(&oidc, &directory, settings, &node, "fixture-owner")
+            .await;
+    issuer.set_remote_executor_client(client);
+    let collector = Fixture::command_fixture(issuer).await;
+    let page = serde_json::to_vec(&json!({"forwarded":true,"reply":{"status":"ok","result":{
+        "events":{"session_id":"remote-session","generation":1,"rows":[
+            {"cursor":1,"kind":"message","text":"paced snapshot"}
+        ],"next_after":1,"more":false}
+    }}}))
+    .unwrap();
+    source.set_response("200 OK", "", &page);
+    let mut session =
+        Session::open_cookie(&collector, &format!("__Host-mc_session={}", owner.handle)).await;
+
+    source.hold.store(true, Ordering::SeqCst);
+    let subscriptions = ["a", "b", "c"];
+    for (index, sub) in subscriptions.iter().enumerate() {
+        let id = index + 2;
+        session
+            .send(json!({"v":1,"type":"subscribe","id":id,"sub":sub,"scope":{
+                "kind":"live_view","node":node,"session_id":"remote-session","generation":1
+            }}))
+            .await;
+        let ack = session.next().await.unwrap();
+        assert_eq!(ack["type"], "subscribed");
+        assert_eq!(ack["sub"], *sub);
+    }
+    timeout(WAIT, source.wait_for_requests(1)).await.unwrap();
+    let overlapping = timeout(Duration::from_millis(700), source.wait_for_requests(2)).await;
+    source.hold.store(false, Ordering::SeqCst);
+    assert!(
+        overlapping.is_err(),
+        "two Events requests reached the same node while the first was held"
+    );
+
+    timeout(WAIT, source.wait_for_requests(subscriptions.len() + 1))
+        .await
+        .unwrap();
+    let elapsed = {
+        let starts = source.starts.lock().unwrap();
+        starts[subscriptions.len()].duration_since(starts[0])
+    };
+    assert!(
+        elapsed >= Duration::from_millis(1900),
+        "three subscriptions sent a fourth Events request after {elapsed:?}",
+    );
+
+    let mut snapshots = std::collections::BTreeSet::new();
+    for _ in subscriptions {
+        let snapshot = session.next().await.unwrap();
+        assert_eq!(snapshot["type"], "live_rows");
+        assert_eq!(snapshot["rows"][0]["text"], "paced snapshot");
+        snapshots.insert(snapshot["sub"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(snapshots, subscriptions.map(str::to_owned).into());
+}
