@@ -2099,6 +2099,9 @@ async fn u2m_mc_public_override_oracle_and_boundaries() {
                 name: "s-1".into(),
                 ancestors: vec![],
                 position: Some(0),
+                pid: None,
+                proc_start: None,
+                boot_id: None,
             }],
             100,
         )
@@ -2463,6 +2466,9 @@ async fn u2m_mc_public_override_oracle_and_boundaries() {
                 name: "s-clear".into(),
                 ancestors: vec![],
                 position: Some(1),
+                pid: None,
+                proc_start: None,
+                boot_id: None,
             }],
             100,
         )
@@ -2782,6 +2788,9 @@ fn u2m_probe_record(g: &U2mProbeFixture, session: &str, generation: &str) {
             name: session.into(),
             ancestors: vec![],
             position: Some(0),
+            pid: None,
+            proc_start: None,
+            boot_id: None,
         }],
         100,
     )
@@ -3053,6 +3062,9 @@ async fn u2m_hub_rule_controls_public_override_opt_in() {
                     name: "s-1".into(),
                     ancestors: vec![],
                     position: Some(0),
+                    pid: None,
+                    proc_start: None,
+                    boot_id: None,
                 }],
                 100,
             )

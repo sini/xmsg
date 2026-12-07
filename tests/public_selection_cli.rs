@@ -46,6 +46,9 @@ fn node(dir: &Path) -> (PathBuf, PathBuf, Key) {
         name: "nixos".into(),
         ancestors: vec![(4242, "4242-start".into())],
         position: None,
+        pid: None,
+        proc_start: None,
+        boot_id: None,
     };
     ps::reconcile(&mut db, &config, &[observation], 1).unwrap();
     (db_path, config_path, key)
@@ -180,6 +183,9 @@ fn serve_without_a_selection_config_closes_open_intervals() {
         name: "den-a".into(),
         ancestors: vec![(4242, "4242-start".into())],
         position: None,
+        pid: None,
+        proc_start: None,
+        boot_id: None,
     };
     ps::reconcile(&mut db, &config, &[observation], 1).unwrap();
     drop(db);

@@ -543,15 +543,22 @@ pub fn init_db(conn: &Connection) -> Result<()> {
                 }
             }
         }
-        let has_live: bool = conn.query_row(
-            "SELECT COUNT(*) > 0 FROM pragma_table_info('public_generations') WHERE name = 'live'",
-            [],
-            |r| r.get(0),
-        )?;
-        if !has_live {
-            conn.execute_batch(
-                "ALTER TABLE public_generations ADD COLUMN live INTEGER NOT NULL DEFAULT 0",
+        for (col, ddl) in [
+            ("live", "INTEGER NOT NULL DEFAULT 0"),
+            ("pid", "INTEGER"),
+            ("proc_start", "TEXT"),
+            ("boot_id", "TEXT"),
+        ] {
+            let has_col: bool = conn.query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('public_generations') WHERE name = ?1",
+                [col],
+                |r| r.get(0),
             )?;
+            if !has_col {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE public_generations ADD COLUMN {col} {ddl}"
+                ))?;
+            }
         }
         for (col, ddl) in [
             ("last_active", "INTEGER NOT NULL DEFAULT 0"),
