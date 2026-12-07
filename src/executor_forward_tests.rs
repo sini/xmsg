@@ -792,14 +792,25 @@ fn remote_entry() -> Value {
     json!({"node":"cortex.node","observe":true,"actor":{"iss":"https://issuer.fixture","sub":"s"}})
 }
 
-// The collector's `remote_executors`: strict, a direct source, once, observe only for now.
+// Remote commands are explicit and require an observed direct source.
 #[test]
-fn remote_executor_configuration_is_strict_and_observe_only() {
+fn remote_executor_configuration_allows_only_staged_commands_on_observed_direct_sources() {
     let direct = |node: &str| node == "cortex.node";
     assert_eq!(
         mission_control(json!([remote_entry()]), None).validate_remote_executors(direct),
         Ok(())
     );
+    let mut enabled = remote_entry();
+    enabled["commands"] = json!(["dispatch", "stop"]);
+    assert_eq!(
+        mission_control(json!([enabled.clone()]), None).validate_remote_executors(direct),
+        Ok(())
+    );
+    enabled["observe"] = json!(false);
+    assert!(mission_control(json!([enabled]), None)
+        .validate_remote_executors(direct)
+        .unwrap_err()
+        .contains("commands require observe"));
     for (field, value) in [
         ("approval_socket", json!("/run/a.sock")),
         ("approval_credential_file", json!("/run/a-proof")),
@@ -823,7 +834,7 @@ fn remote_executor_configuration_is_strict_and_observe_only() {
     relayed["node"] = json!("leaf.node");
     assert!(refused(json!([relayed]), None).contains("direct source"));
     for (field, value) in [
-        ("commands", json!(["dispatch"])),
+        ("commands", json!(["replace"])),
         ("live_view", json!(true)),
         ("pane", json!(true)),
         ("poll_ms", json!(0)),
