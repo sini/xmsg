@@ -340,7 +340,7 @@ See [Fleet Observer Operations](/operations/fleet-observer/) for the full collec
 
 The derived `sources` follow the collector's `networks` in the fleet value. With `networks` unset, every node is a
 direct source. With it set, a node the collector cannot reach on those networks becomes a `relay` source through a hub
-(planned on the daemon side; see
+(<Status id="fleet-observer.relay-push" /> on the daemon side; see
 [derived observation routing](/operations/fleet-topology/#derived-observation-routing)), and the hubs' and nodes'
 `federation.fleet` peers files carry the matching `reverse_observe` routes.
 

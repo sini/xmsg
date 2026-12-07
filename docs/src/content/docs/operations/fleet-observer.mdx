@@ -959,7 +959,7 @@ with `nodes.<collector>.networks`. Each node is then direct on a shared
 collector gets one `relay` source (without `outbound_only`) per relayed node.
 Peering does not prove that an `observeHub` can dial the node: if it cannot,
 that node reads `Unavailable`. Relaying a non-leaf needs hub and node binaries
-with the relay push route (planned), so deploy those before setting `networks`.
+with the relay push route (<Status id="fleet-observer.relay-push" />), so deploy those before setting `networks`.
 See [derived observation routing](/operations/fleet-topology/#derived-observation-routing).
 
 Worked example for a service node (`matrix-xmsg.bitstream`) and a relayed leaf
