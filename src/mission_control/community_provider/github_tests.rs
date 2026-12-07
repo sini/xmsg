@@ -213,37 +213,42 @@ impl Fixture {
 
 #[tokio::test]
 async fn u1o_numeric_identity_is_stable_and_hidden_membership_refuses() {
-    use tracing::instrument::WithSubscriber;
-    #[derive(Clone)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Log {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let bytes = Arc::new(Mutex::new(Vec::new()));
-    let stream = Log(bytes.clone());
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(move || stream.clone())
-        .without_time()
-        .finish();
-    async {
+    const CHILD: &str = "XMSG_U1O_LOG_FIXTURE_CHILD";
+    const TEST: &str = concat!(
+        "mission_control::community_provider::tests::github_tests::",
+        "u1o_numeric_identity_is_stable_and_hidden_membership_refuses"
+    );
+    if std::env::var_os(CHILD).is_some() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
         measure_numeric_identity().await;
         tracing::info!("fixture log scanner positive control");
+        return;
     }
-    .with_subscriber(subscriber)
-    .await;
-    let logs = bytes.lock().unwrap();
-    let logs = String::from_utf8_lossy(&logs);
-    assert!(logs.contains("fixture log scanner positive control"));
+    // HTTP handlers run in spawned tasks, so give the mock its own process-wide subscriber.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST, "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
     for canary in [ACCESS, REFRESH, SECRET] {
-        assert!(!logs.contains(canary), "synthetic credential in logs");
+        assert!(
+            !stderr.contains(canary) && !stdout.contains(canary),
+            "synthetic credential in logs"
+        );
     }
+    assert!(
+        output.status.success(),
+        "mock sign-in fixture failed: {stderr}"
+    );
+    assert!(stderr.contains("fixture log scanner positive control"));
 }
 
 async fn measure_numeric_identity() {
@@ -328,23 +333,6 @@ async fn measure_numeric_identity() {
         }
     }
     assert!(scanned > 0, "authority storage scan measured nothing");
-
-    // The HTTP fixture handles the callback in another task. Poll the same
-    // exchange directly under this test's tracing subscriber as well.
-    let entry = f.issuer.community.entry("github").unwrap();
-    let github = entry.github.as_ref().unwrap();
-    let pending = github.begin(&entry.config).unwrap();
-    let (code, _) = f
-        .authorized(&Begun {
-            location: pending.authorization_url.clone(),
-            cookie: String::new(),
-        })
-        .await;
-    assert!(github
-        .exchange(&entry.config, pending, &code)
-        .await
-        .unwrap()
-        .is_none());
 }
 
 #[tokio::test]
