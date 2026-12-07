@@ -229,6 +229,11 @@
         "file": "src/public_selection.rs",
         "needle": "        if let Some(interval) = open_interval(conn, party)? {",
         "replacement": "        if let Some(interval) = open_interval(conn, party)?.or(Some(conn.query_row(\"SELECT COALESCE(MAX(interval_id),0)+1 FROM public_intervals WHERE session_id=?1 AND generation=?2\", params![party.session_id, party.generation], |r| r.get::<_, i64>(0))?)) {"
+      },
+      {
+        "file": "src/public_selection.rs",
+        "needle": "        if !verdict(conn, &config, party)?.is_public() {\n            continue;\n        }\n",
+        "replacement": ""
       }
     ],
     "expected_literal": "S-3c gap record stamped"
