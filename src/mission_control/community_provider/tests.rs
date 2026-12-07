@@ -178,6 +178,27 @@ pub(crate) async fn sign_in(
     (status, handle)
 }
 
+/// The community callback's bridge page carries the authorization code in its URL, so it must keep
+/// `referrer-policy: no-referrer` exactly as the owner callback does.
+#[tokio::test]
+async fn community_callback_bridge_sends_no_referrer() {
+    let harness = harness(|_| {}).await;
+    let begun = begin(&harness.issuer, "a", Vec::new()).await;
+    let (code, state) = harness.a.authorize(&begun.location);
+    let cookie = format!("{COMMUNITY_FLOW_COOKIE}={}", begun.cookie);
+    let (status, headers, _) = send_to_issuer(
+        &harness.issuer,
+        None,
+        Method::GET,
+        &format!("/community/a/callback?code={code}&state={state}"),
+        vec![("cookie", cookie.as_str())],
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["referrer-policy"], "no-referrer");
+}
+
 fn admitted_record(issuer: &Issuer, handle: &str) -> Option<Record> {
     issuer.authority.admit(handle, Carrier::Cookie).ok()
 }
