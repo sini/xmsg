@@ -11,6 +11,8 @@ use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::RwLock;
 
+mod github;
+
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -65,7 +67,26 @@ pub(crate) struct ClaimFilter {
 impl ProviderConfig {
     /// Exactly the scopes sent: the configured set (default `openid`), plus `email` only when
     /// `email_domains` needs it.
+    fn is_github(&self) -> bool {
+        self.preset.as_deref() == Some("github")
+    }
+
+    fn issuer(&self) -> Option<&str> {
+        if self.is_github() {
+            Some(github::ISSUER)
+        } else {
+            self.issuer.as_deref()
+        }
+    }
+
     fn scopes(&self) -> Vec<String> {
+        if self.is_github() {
+            return if self.admit.orgs.is_empty() {
+                Vec::new()
+            } else {
+                vec!["read:org".into()]
+            };
+        }
         let mut scopes = self.scopes.clone().unwrap_or_else(|| vec!["openid".into()]);
         if !self.admit.email_domains.is_empty() && !scopes.iter().any(|scope| scope == "email") {
             scopes.push("email".into());
@@ -76,16 +97,21 @@ impl ProviderConfig {
     /// Over the material fields only: the client secret is excluded, so rotating it signs
     /// nobody out, while any change to who can be admitted ends the entry's flows and records.
     fn digest(&self) -> String {
-        let material = serde_json::json!({
+        let mut material = serde_json::json!({
             "kind": self.kind,
             "preset": self.preset,
-            "issuer": self.issuer,
+            "issuer": self.issuer(),
             "accepted_iss": self.accepted_iss,
             "client_id": self.client_id,
             "redirect_uri": self.redirect_uri,
             "scopes": self.scopes(),
             "admit": self.admit,
         });
+        if self.is_github() {
+            material["endpoints"] = serde_json::json!(github::ENDPOINTS);
+            material["identity"] = serde_json::json!("id");
+            material["pkce"] = serde_json::json!("S256");
+        }
         let mut hash = Sha256::new();
         hash.update(b"xmsg community provider v1\0");
         hash.update(material.to_string());
@@ -158,10 +184,29 @@ pub(super) fn validate(config: &Config) -> Result<(), Error> {
         if entry.kind == "oauth2" && entry.preset.is_none() {
             return fail("generic oauth2 entries are not admitted");
         }
-        if entry.kind == "oauth2" {
-            return fail("kind oauth2 is not available in this build");
+        if entry.is_github() {
+            if entry.issuer.is_some()
+                || !entry.accepted_iss.is_empty()
+                || entry.scopes.is_some()
+                || entry.signing_algorithms != web::default_signing_algorithms()
+            {
+                return fail("github preset fixes issuer, endpoints, scopes and identity");
+            }
+            if entry.client_secret_file.is_none() {
+                return fail("github preset needs client_secret_file");
+            }
+            if entry.admit.orgs.iter().any(|org| {
+                !token_like(org, 39)
+                    || !org
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                    || !org.as_bytes()[0].is_ascii_alphanumeric()
+                    || org.ends_with('-')
+            }) {
+                return fail("admit.orgs must contain GitHub organization names");
+            }
         }
-        let Some(issuer) = entry.issuer.as_deref() else {
+        let Some(issuer) = entry.issuer() else {
             return fail("kind oidc needs issuer");
         };
         if !url::Url::parse(issuer).is_ok_and(|url| url.scheme() == "https") {
@@ -207,11 +252,12 @@ pub(super) fn validate(config: &Config) -> Result<(), Error> {
             return fail("label must be 1..=64 characters without control characters");
         }
         let scopes = entry.scopes();
-        if !scopes.iter().any(|scope| scope == "openid")
-            || scopes
-                .iter()
-                .any(|scope| !token_like(scope, 128) || scope.contains(['"', '\\']))
-            || scopes.iter().any(|scope| scope == "offline_access")
+        if !entry.is_github()
+            && (!scopes.iter().any(|scope| scope == "openid")
+                || scopes
+                    .iter()
+                    .any(|scope| !token_like(scope, 128) || scope.contains(['"', '\\']))
+                || scopes.iter().any(|scope| scope == "offline_access"))
         {
             return fail("scopes must include openid, and never offline_access");
         }
@@ -243,6 +289,7 @@ pub(crate) struct Entry {
     clock_skew_secs: u64,
     jwks_refresh_secs: u64,
     http: Option<reqwest::Client>,
+    github: Option<github::Github>,
     provider: RwLock<Option<Arc<Provider>>>,
     discovering: tokio::sync::Mutex<()>,
 }
@@ -262,10 +309,23 @@ impl Entry {
             clock_skew_secs: config.clock_skew_secs,
             jwks_refresh_secs: config.jwks_refresh_secs,
             http,
+            github: if entry.is_github() {
+                github::validate_secret(entry).map_err(|_| {
+                    refuse(
+                        &entry.id,
+                        "github client_secret_file must be a private readable file",
+                    )
+                })?;
+                Some(github::Github::new()?)
+            } else {
+                None
+            },
             provider: RwLock::new(None),
             discovering: tokio::sync::Mutex::new(()),
         };
-        this.provider().await;
+        if this.github.is_none() {
+            this.provider().await;
+        }
         Ok(this)
     }
 
@@ -334,11 +394,34 @@ pub(super) async fn discover(config: &Config) -> Result<Vec<Entry>, Error> {
 
 struct Flow {
     entry: Arc<Entry>,
-    provider: Arc<Provider>,
     expires: i64,
     cookie_hash: [u8; 32],
-    pending: web::Pending,
+    pending: Pending,
     _permit: FlowPermit,
+}
+
+enum Pending {
+    Oidc {
+        provider: Arc<Provider>,
+        flow: Box<web::Pending>,
+    },
+    Github(github::Pending),
+}
+
+impl Pending {
+    fn state(&self) -> &str {
+        match self {
+            Self::Oidc { flow, .. } => flow.state(),
+            Self::Github(flow) => &flow.state,
+        }
+    }
+
+    fn authorization_url(&self) -> &str {
+        match self {
+            Self::Oidc { flow, .. } => &flow.authorization_url,
+            Self::Github(flow) => &flow.authorization_url,
+        }
+    }
 }
 
 /// Community sign-in state. Its flow map is its own, so it cannot take the owner's 64 slots.
@@ -401,7 +484,10 @@ impl Issuer {
             .read()
             .map_err(|_| Error::Unavailable)?
             .clone();
-        for entry in entries.iter().filter(|entry| entry.current().is_none()) {
+        for entry in entries
+            .iter()
+            .filter(|entry| entry.github.is_none() && entry.current().is_none())
+        {
             self.authority
                 .community_provider_unavailable(&entry.config.id)
                 .map_err(|_| Error::Unavailable)?;
@@ -496,9 +582,26 @@ impl Issuer {
         else {
             return unavailable();
         };
-        let Some(provider) = entry.provider().await else {
-            let _ = self.authority.community_provider_unavailable(id);
-            return unavailable();
+        let pending = if let Some(github) = &entry.github {
+            github.begin(&entry.config).map(Pending::Github)
+        } else {
+            let Some(provider) = entry.provider().await else {
+                let _ = self.authority.community_provider_unavailable(id);
+                return unavailable();
+            };
+            let claim = entry
+                .config
+                .admit
+                .claim
+                .as_ref()
+                .map(|claim| claim.name.clone());
+            provider
+                .begin(claim)
+                .map(|flow| Pending::Oidc {
+                    provider,
+                    flow: Box::new(flow),
+                })
+                .map_err(|_| Error::Unavailable)
         };
         let now = now_epoch_secs();
         let Ok(mut flows) = community.flows.lock() else {
@@ -509,25 +612,18 @@ impl Issuer {
         let Ok(permit) = community.budget.begin(source, std::time::Instant::now()) else {
             return unavailable();
         };
-        let claim = entry
-            .config
-            .admit
-            .claim
-            .as_ref()
-            .map(|claim| claim.name.clone());
-        let (Ok(pending), Ok(token)) = (provider.begin(claim), opaque()) else {
+        let (Ok(pending), Ok(token)) = (pending, opaque()) else {
             return unavailable();
         };
         let state = digest(pending.state());
         if flows.contains_key(&state) {
             return unavailable();
         }
-        let mut response = redirect(&pending.authorization_url);
+        let mut response = redirect(pending.authorization_url());
         flows.insert(
             state,
             Flow {
                 entry,
-                provider,
                 expires: now.saturating_add(self.config.login_flow_ttl_secs as i64),
                 cookie_hash: digest(&token),
                 pending,
@@ -585,25 +681,41 @@ impl Issuer {
             || query
                 .iss
                 .as_deref()
-                .is_some_and(|iss| Some(iss) != flow.entry.config.issuer.as_deref())
+                .is_some_and(|iss| Some(iss) != flow.entry.config.issuer())
         {
             return denied();
         }
-        let Some(code) = query.code.as_deref() else {
+        let Some(code) = query.code.map(zeroize::Zeroizing::new) else {
             return denied();
         };
         let Ok(_exchange) = community.budget.exchange() else {
             return unavailable();
         };
         // The code goes only to the flow's own provider.
-        let Ok(login) = flow
-            .provider
-            .exchange(flow.pending, code, state, now_epoch_secs())
-            .await
-        else {
-            return denied();
+        let claims = match flow.pending {
+            Pending::Oidc {
+                provider,
+                flow: pending,
+            } => {
+                let Ok(login) = provider
+                    .exchange(*pending, &code, state, now_epoch_secs())
+                    .await
+                else {
+                    return denied();
+                };
+                admitted(&flow.entry.config.admit, &login.claims).then_some(login.claims)
+            }
+            Pending::Github(pending) => {
+                let Some(github) = &flow.entry.github else {
+                    return denied();
+                };
+                let Ok(claims) = github.exchange(&flow.entry.config, pending, &code).await else {
+                    return denied();
+                };
+                claims
+            }
         };
-        if !admitted(&flow.entry.config.admit, &login.claims) {
+        let Some(claims) = claims else {
             if self
                 .authority
                 .community_admit_refused(&flow.entry.config.id)
@@ -612,12 +724,11 @@ impl Issuer {
                 return unavailable();
             }
             return denied();
-        }
-        let Ok(issued) = self.authority.login_community(
-            &flow.entry.config.id,
-            &flow.entry.digest,
-            &login.claims,
-        ) else {
+        };
+        let Ok(issued) =
+            self.authority
+                .login_community(&flow.entry.config.id, &flow.entry.digest, &claims)
+        else {
             return denied();
         };
         handoff(&issued.handle)
