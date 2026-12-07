@@ -245,7 +245,8 @@ session before taking another action.
 An owner browser can open live view for a selected generation on a direct
 remote executor. The node and executor authorize each page. A withdrawn
 grant ends the view. Mission Control streams bounded rows to the requesting
-browser and keeps them out of history and replay.
+browser and keeps them out of history and replay. A slow remote page leaves
+other views responsive. Closing the live view cancels its pending remote page.
 
 See [remote executor access](/operations/fleet-observer/#observe-remote-executor-sessions).
 

@@ -166,8 +166,12 @@ pub(super) async fn read_remote(
     session: &str,
     generation: u64,
     after: u64,
+    mut cancelled: tokio::sync::watch::Receiver<()>,
 ) -> Read {
     use super::executor_wire::ExchangeError;
+    if cancelled.has_changed().is_err() {
+        return Read::Withdrawn;
+    }
     let Some(client) = issuer.commands.remote_client() else {
         return Read::Failed("unreachable".into());
     };
@@ -201,30 +205,38 @@ pub(super) async fn read_remote(
     let record_guard = record.clone();
     let node_guard = node.to_owned();
     let expected = claimed.clone();
-    let reply = tokio::time::timeout(
+    let cancel_guard = cancelled.clone();
+    let exchange = tokio::time::timeout(
         READ_BOUND,
         client.executor_guarded_read(node, &body, move || {
-            issuer_guard.authority.locked().is_ok_and(|state| {
-                actor(&state, &record_guard, &node_guard).as_ref() == Some(&expected)
-            })
+            cancel_guard.has_changed().is_ok()
+                && issuer_guard.authority.locked().is_ok_and(|state| {
+                    actor(&state, &record_guard, &node_guard).as_ref() == Some(&expected)
+                })
         }),
-    )
-    .await;
-    let page = match reply {
-        Ok(Ok(bytes)) => decode_remote(&bytes, session, generation, after),
-        Ok(Err(ExchangeError::Withdrawn)) => Read::Withdrawn,
-        _ => Read::Failed("unreachable".into()),
+    );
+    let page = tokio::select! {
+        biased;
+        _ = cancelled.changed() => Read::Withdrawn,
+        reply = exchange => match reply {
+            Ok(Ok(bytes)) => decode_remote(&bytes, session, generation, after),
+            Ok(Err(ExchangeError::Withdrawn)) => Read::Withdrawn,
+            _ => Read::Failed("unreachable".into()),
+        },
     };
     let Ok(state) = issuer.authority.locked() else {
         return Read::Withdrawn;
     };
-    let page = if actor(&state, record, node).as_ref() == Some(&claimed) {
+    let current = actor(&state, record, node).as_ref() == Some(&claimed);
+    let cancelled = cancelled.has_changed().is_err();
+    let page = if current && !cancelled {
         page
     } else {
         Read::Withdrawn
     };
     let outcome = match page {
         Read::Rows { .. } => "ok",
+        Read::Withdrawn if cancelled && current => "cancelled",
         Read::Withdrawn => "denied",
         Read::Fenced => "stale_generation",
         Read::Failed(_) => "unavailable",
