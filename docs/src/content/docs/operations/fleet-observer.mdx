@@ -1152,6 +1152,13 @@ sees for this collector's polls. A node appears in `executor` or in
 `remote_executors`, never both. Remote pane and approval credential options are
 reserved. The approval credential stays on its node.
 
+Planned: remote executor `poll_ms` defaults to `5000`. The collector refuses to start
+with a value below `1000`. These polls share the node's per-peer observe budget and
+the collector's source read slot with observation. Size both poll intervals for their
+combined request rate. Five consecutive cycles skipped for local slot contention
+mark the executor unreachable. The view still shows the age of the last observation
+until a fresh poll succeeds.
+
 Planned: set `live_view: true` for a direct remote node to offer the owner browser's
 live view. The peer needs `observe` and `live_view`. The executor must grant
 `events` to the verified owner as `remote:<peer>/<iss>#<sub>`, where `<peer>`

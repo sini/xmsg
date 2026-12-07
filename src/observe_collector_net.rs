@@ -705,8 +705,8 @@ impl Client {
         .await
     }
 
-    /// One remote `list` poll. `None` publishes nothing this cycle: the source's read slot was
-    /// busy with an observation request, which says nothing about the node's executor.
+    /// One remote `list` poll. A sustained local admission stall publishes an unavailable view
+    /// on the fifth skipped cycle, without refreshing the last observation timestamp.
     pub(crate) async fn poll_remote_executor(
         &self,
         poller: &mut crate::mission_control::executor_wire::ExecutorPoller,
@@ -717,7 +717,7 @@ impl Client {
         let request_id = poller.next_request_id();
         let body = remote.call_body(ExecutorPoller::list_request(&request_id));
         let answer = match self.executor_call(&remote.node, &body).await {
-            Err(Error::Pending) => return None,
+            Err(Error::Pending) => return poller.remote_busy(now_ms),
             answer => answer.map_err(|_| ()),
         };
         Some(poller.view(&request_id, remote_reply(answer), now_ms))
