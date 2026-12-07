@@ -216,6 +216,9 @@ pub struct Observation {
     pub ancestors: Vec<(u32, String)>,
     /// The harness reader's position now (byte offset, or step index for agy), when known.
     pub position: Option<u64>,
+    pub pid: Option<u32>,
+    pub proc_start: Option<String>,
+    pub boot_id: Option<String>,
 }
 
 // shortcut: generations, overrides, intervals and stamps are kept for the node's lifetime (backfill of
@@ -227,6 +230,7 @@ CREATE TABLE IF NOT EXISTS public_generations (
     launch_profiles TEXT NOT NULL DEFAULT '[]', launch_join TEXT NOT NULL,
     latched INTEGER NOT NULL DEFAULT 0, recorded_at INTEGER NOT NULL,
     live INTEGER NOT NULL DEFAULT 0,
+    pid INTEGER, proc_start TEXT, boot_id TEXT,
     PRIMARY KEY(session_id, generation)
 );
 CREATE TABLE IF NOT EXISTS public_overrides (
@@ -917,8 +921,14 @@ pub fn reconcile(
     for observation in observations {
         attest(&tx, config, observation, now)?;
         tx.execute(
-            "UPDATE public_generations SET live=1 WHERE session_id=?1 AND generation=?2",
-            params![observation.key.session_id, observation.key.generation],
+            "UPDATE public_generations SET live=1, pid=?3, proc_start=?4, boot_id=?5 WHERE session_id=?1 AND generation=?2",
+            params![
+                observation.key.session_id,
+                observation.key.generation,
+                observation.pid.map(i64::from),
+                observation.proc_start,
+                observation.boot_id
+            ],
         )?;
     }
     let digest = config.digest();
@@ -995,25 +1005,59 @@ pub fn stamp(conn: &Connection, record: &str, parties: &[Key]) -> rusqlite::Resu
 }
 
 /// Returns the newest recorded generation for `session_id` only if it was observed live by the
-/// latest `reconcile` (F1: never attributes capture records to an ended generation).
+/// latest `reconcile` AND its `(pid, proc_start, boot_id)` still matches the live OS process
+/// (F1 + capture liveness: never attributes capture records to an exited or post-reboot generation).
 fn live_generation_for_session(
     conn: &Connection,
+    proc_root: &Path,
     session_id: &str,
 ) -> rusqlite::Result<Option<String>> {
-    let row: Option<(String, i64)> = conn
+    let row: Option<(String, i64, Option<i64>, Option<String>, Option<String>)> = conn
         .query_row(
-            "SELECT generation, live FROM public_generations WHERE session_id=?1 ORDER BY recorded_at DESC, rowid DESC LIMIT 1",
+            "SELECT generation, live, pid, proc_start, boot_id FROM public_generations WHERE session_id=?1 ORDER BY recorded_at DESC, rowid DESC LIMIT 1",
             params![session_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    Ok(row.and_then(|(gen, live)| (live != 0).then_some(gen)))
+    let Some((gen, live, pid, proc_start, boot_id)) = row else {
+        return Ok(None);
+    };
+    if live == 0 {
+        return Ok(None);
+    }
+    let (Some(pid), Some(expected_start), Some(expected_boot)) =
+        (pid.and_then(|p| u32::try_from(p).ok()), proc_start, boot_id)
+    else {
+        return Ok(None);
+    };
+    let Ok(current_boot) = crate::process::boot_id(proc_root) else {
+        return Ok(None);
+    };
+    if current_boot != expected_boot {
+        return Ok(None);
+    }
+    let Ok(current_start) = crate::process::starttime(proc_root, pid) else {
+        return Ok(None);
+    };
+    Ok((current_start == expected_start).then_some(gen))
 }
 
 /// Returns the `(session_id, generation)` key for each session whose live (newest recorded)
 /// generation currently has an open activation interval (C1: never stamps ended prior generations).
 pub fn active_keys_for_sessions(
     conn: &Connection,
+    sessions: &[&str],
+) -> rusqlite::Result<Vec<Key>> {
+    active_keys_for_sessions_with_proc_root(
+        conn,
+        Path::new(crate::process::LIVE_PROC_ROOT),
+        sessions,
+    )
+}
+
+pub fn active_keys_for_sessions_with_proc_root(
+    conn: &Connection,
+    proc_root: &Path,
     sessions: &[&str],
 ) -> rusqlite::Result<Vec<Key>> {
     let mut keys = Vec::new();
@@ -1024,7 +1068,7 @@ pub fn active_keys_for_sessions(
         if session_id.is_empty() {
             continue;
         }
-        let Some(gen) = live_generation_for_session(conn, session_id)? else {
+        let Some(gen) = live_generation_for_session(conn, proc_root, session_id)? else {
             continue;
         };
         if stmt.exists(params![session_id, &gen])? {
@@ -1044,6 +1088,20 @@ pub fn stamp_record_for_sessions(
     record: &str,
     sessions: &[&str],
 ) -> rusqlite::Result<usize> {
+    stamp_record_for_sessions_with_proc_root(
+        conn,
+        Path::new(crate::process::LIVE_PROC_ROOT),
+        record,
+        sessions,
+    )
+}
+
+pub fn stamp_record_for_sessions_with_proc_root(
+    conn: &Connection,
+    proc_root: &Path,
+    record: &str,
+    sessions: &[&str],
+) -> rusqlite::Result<usize> {
     let mut rec_stmt = conn.prepare_cached(
         "INSERT OR IGNORE INTO public_party_generations(record,session_id,generation) VALUES (?1,?2,?3)",
     )?;
@@ -1051,11 +1109,11 @@ pub fn stamp_record_for_sessions(
         if session_id.is_empty() {
             continue;
         }
-        if let Some(gen) = live_generation_for_session(conn, session_id)? {
+        if let Some(gen) = live_generation_for_session(conn, proc_root, session_id)? {
             rec_stmt.execute(params![record, session_id, gen])?;
         }
     }
-    let keys = active_keys_for_sessions(conn, sessions)?;
+    let keys = active_keys_for_sessions_with_proc_root(conn, proc_root, sessions)?;
     if keys.is_empty() {
         return Ok(0);
     }
@@ -1209,6 +1267,7 @@ pub fn observe(fs: &crate::fed::FedState) -> Vec<Observation> {
     };
     let started =
         |pid: u32, start: &str| crate::process::starttime(proc_root, pid).is_ok_and(|s| s == start);
+    let boot_id = crate::process::boot_id(proc_root).ok();
     let mut out = Vec::new();
 
     // Claude: the claim pid, cross-checked against the sessions file as U6 does.
@@ -1264,6 +1323,9 @@ pub fn observe(fs: &crate::fed::FedState) -> Vec<Observation> {
                 ancestors: ancestors(claim.pid),
                 cwd,
                 position: None,
+                pid: Some(claim.pid),
+                proc_start: Some(claim.proc_start.clone()),
+                boot_id: boot_id.clone(),
             });
         }
     }
@@ -1291,6 +1353,9 @@ pub fn observe(fs: &crate::fed::FedState) -> Vec<Observation> {
                     ancestors: ancestors(root.owner_pid),
                     cwd,
                     position: None,
+                    pid: Some(root.owner_pid),
+                    proc_start: Some(root.owner_starttime.clone()),
+                    boot_id: boot_id.clone(),
                 });
             }
         }
@@ -1313,6 +1378,9 @@ pub fn observe(fs: &crate::fed::FedState) -> Vec<Observation> {
                 ancestors: ancestors(info.pid),
                 cwd,
                 position: None,
+                pid: Some(info.pid),
+                proc_start: Some(info.starttime.clone()),
+                boot_id: boot_id.clone(),
             });
         }
     }
@@ -1335,6 +1403,9 @@ pub fn observe(fs: &crate::fed::FedState) -> Vec<Observation> {
                 ancestors: ancestors(info.pid),
                 cwd,
                 position: None,
+                pid: Some(info.pid),
+                proc_start: Some(info.starttime.clone()),
+                boot_id: boot_id.clone(),
             });
         }
     }

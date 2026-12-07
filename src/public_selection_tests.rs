@@ -42,6 +42,8 @@ impl Fx {
     }
 
     fn obs(&self, key: &Key, cwd: &str, name: &str) -> Observation {
+        let pid = std::process::id();
+        let live = Path::new(crate::process::LIVE_PROC_ROOT);
         Observation {
             harness: Harness::Claude,
             key: key.clone(),
@@ -50,6 +52,9 @@ impl Fx {
             name: name.into(),
             ancestors: vec![(4242, "4242-start".into())],
             position: Some(0),
+            pid: Some(pid),
+            proc_start: crate::process::starttime(live, pid).ok(),
+            boot_id: crate::process::boot_id(live).ok(),
         }
     }
 

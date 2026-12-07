@@ -90,6 +90,7 @@
       {"tests": 2, "desc": "Public override status exact generation, verdict source, and mTLS scope tests"},
       {"tests": 1, "desc": "Codex SessionEnd park stays parked on MCP reconnect test", "platforms": ["linux"]},
       {"tests": 1, "desc": "public launch attribution rejects a previous boot"},
+      {"tests": 2, "desc": "public observer U4a capture liveness tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

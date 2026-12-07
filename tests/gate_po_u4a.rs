@@ -90,6 +90,8 @@ fn collector_peer(observe_public: bool, targets: Option<Vec<String>>) -> PeerCon
 fn obs(dir: &TempDir, session_id: &str, gen: &str, rel_cwd: &str) -> Observation {
     let cwd = dir.path().join(rel_cwd);
     std::fs::create_dir_all(&cwd).unwrap();
+    let pid = std::process::id();
+    let live = std::path::Path::new(xmsg::process::LIVE_PROC_ROOT);
     Observation {
         harness: Harness::Codex,
         key: Key::new(session_id, gen),
@@ -98,6 +100,9 @@ fn obs(dir: &TempDir, session_id: &str, gen: &str, rel_cwd: &str) -> Observation
         ancestors: Vec::new(),
         cwd,
         position: Some(1),
+        pid: Some(pid),
+        proc_start: xmsg::process::starttime(live, pid).ok(),
+        boot_id: xmsg::process::boot_id(live).ok(),
     }
 }
 
@@ -1207,4 +1212,142 @@ async fn u4a_m24_has_more_false_when_release_withdraws_items() {
     let parsed: PublicRepliesResponse = serde_json::from_slice(&body).unwrap();
     assert_eq!(parsed.replies.len(), 63);
     assert!(!parsed.has_more);
+}
+
+#[test]
+fn u4a_b_dead_process_before_reconcile_does_not_stamp() {
+    let dir = TempDir::new().unwrap();
+    let conn = Connection::open(dir.path().join("xmsg.db")).unwrap();
+    xmsg::storage::init_db(&conn).unwrap();
+    let mut conn = conn;
+    let cfg = Config {
+        public_roots: vec![dir.path().join("pub")],
+        private_roots: vec![dir.path().join("priv")],
+        rules: std::collections::BTreeSet::from([Rule::Repo]),
+        label_boundary: Default::default(),
+        name_patterns: Vec::new(),
+        cli_override_boundary: None,
+        launch_journal: None,
+    };
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let mut observation = obs(&dir, "pub-live", "g1", "pub/p");
+    let live = std::path::Path::new(xmsg::process::LIVE_PROC_ROOT);
+    observation.pid = Some(child.id());
+    observation.proc_start = Some(xmsg::process::starttime(live, child.id()).unwrap());
+    observation.boot_id = Some(xmsg::process::boot_id(live).unwrap());
+    public_selection::reconcile(&mut conn, &cfg, &[observation], 100).unwrap();
+
+    let stamped_live =
+        public_selection::stamp_record_for_sessions(&conn, "msg:while-alive", &["pub-live"])
+            .unwrap();
+    assert_eq!(stamped_live, 1);
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // Without running reconcile again, capture must still refuse to stamp the exited generation.
+    let stamped_dead =
+        public_selection::stamp_record_for_sessions(&conn, "msg:after-exit", &["pub-live"])
+            .unwrap();
+    assert_eq!(
+        stamped_dead, 0,
+        "exited process before next reconcile must not stamp"
+    );
+    let party_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM public_party_generations WHERE record='msg:after-exit'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(party_rows, 0);
+
+    // Missing pid/proc_start/boot_id must also fail closed (no production fallback).
+    let mut no_pid_obs = obs(&dir, "pub-no-pid", "g1", "pub/p");
+    no_pid_obs.pid = None;
+    no_pid_obs.proc_start = None;
+    no_pid_obs.boot_id = None;
+    public_selection::reconcile(&mut conn, &cfg, &[no_pid_obs], 101).unwrap();
+    assert_eq!(
+        public_selection::stamp_record_for_sessions(&conn, "msg:no-pid", &["pub-no-pid"]).unwrap(),
+        0,
+        "missing pid/proc_start/boot_id must fail closed"
+    );
+}
+
+#[test]
+fn u4a_b_after_reboot_boot_id_mismatch_does_not_stamp() {
+    let dir = TempDir::new().unwrap();
+    let proc_root = dir.path().join("proc");
+    std::fs::create_dir_all(proc_root.join("sys/kernel/random")).unwrap();
+    std::fs::create_dir_all(proc_root.join("4242")).unwrap();
+    std::fs::write(proc_root.join("sys/kernel/random/boot_id"), "boot-1\n").unwrap();
+    // /proc/<pid>/stat: "(comm) S ..." with field 22 (index 19 after ')') = 12345.
+    let stat_fields = vec!["0"; 20].join(" ");
+    std::fs::write(
+        proc_root.join("4242/stat"),
+        format!("4242 (sleep) S {stat_fields}").replace(" 0 0 0", " 0 0 12345"),
+    )
+    .unwrap();
+    // Put 12345 cleanly at index 19 after ')'.
+    let mut fields = vec!["0"; 22];
+    fields[19] = "12345";
+    std::fs::write(
+        proc_root.join("4242/stat"),
+        format!("4242 (sleep) S {}", fields.join(" ")),
+    )
+    .unwrap();
+
+    let mut conn = Connection::open(dir.path().join("xmsg.db")).unwrap();
+    xmsg::storage::init_db(&conn).unwrap();
+    let cfg = Config {
+        public_roots: vec![dir.path().join("pub")],
+        private_roots: vec![dir.path().join("priv")],
+        rules: std::collections::BTreeSet::from([Rule::Repo]),
+        label_boundary: Default::default(),
+        name_patterns: Vec::new(),
+        cli_override_boundary: None,
+        launch_journal: None,
+    };
+    let mut observation = obs(&dir, "pub-boot", "g1", "pub/p");
+    observation.pid = Some(4242);
+    observation.proc_start = Some(xmsg::process::starttime(&proc_root, 4242).unwrap());
+    observation.boot_id = Some(xmsg::process::boot_id(&proc_root).unwrap());
+    public_selection::reconcile(&mut conn, &cfg, &[observation], 100).unwrap();
+
+    assert_eq!(
+        public_selection::stamp_record_for_sessions_with_proc_root(
+            &conn,
+            &proc_root,
+            "msg:boot1",
+            &["pub-boot"],
+        )
+        .unwrap(),
+        1
+    );
+
+    // Simulate reboot with identical pid (4242) and proc_start (12345), but new boot_id.
+    std::fs::write(proc_root.join("sys/kernel/random/boot_id"), "boot-2\n").unwrap();
+    assert_eq!(
+        public_selection::stamp_record_for_sessions_with_proc_root(
+            &conn,
+            &proc_root,
+            "msg:boot2",
+            &["pub-boot"],
+        )
+        .unwrap(),
+        0,
+        "after-reboot collision on pid and proc_start with different boot_id must not stamp"
+    );
+    let party_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM public_party_generations WHERE record='msg:boot2'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(party_rows, 0);
 }
