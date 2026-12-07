@@ -1109,8 +1109,10 @@ each is off by default.
    `xmsg check-peers` and `xmsg doctor` warn, by name, about any `allow` item
    this version does not know; such an item grants nothing.
 2. **The node's forward socket.** Start the node with
-   `xmsg serve --executor-forward-socket <executor lifecycle socket>`. The
-   executor must run with `owner_trust: true`.
+   `xmsg serve --executor-forward-socket <executor lifecycle socket>` (or set
+   `programs.xmsg.server.executorForward.socket` in Home Manager;
+   `XMSG_EXECUTOR_FORWARD_SOCKET` remains supported as an environment alias).
+   The executor must run with `owner_trust: true`.
 3. **An executor grant for the remote principal.** The node presents each
    forwarded call as `remote:<collector peer>/<iss>#<sub>`, never as `owner`. That
    principal sees only the sessions it dispatched, unless the executor grants it
@@ -1125,7 +1127,10 @@ each is off by default.
 To enable the node side, add both
 `--approval-socket <absolute path>` and
 `--approval-credential-file <absolute path>` to the node's `xmsg serve`
-arguments, grant the direct collector peer `approve`, and configure an
+arguments (or set `programs.xmsg.server.executorForward.approvalSocket` and
+`programs.xmsg.server.executorForward.approvalCredentialFile` together with
+`programs.xmsg.server.executorForward.socket` in Home Manager), grant the direct
+collector peer `approve`, and configure an
 executor `approve` grant for its remote principal. Keep the credential file on the
 executor node. The collector sends the turn selector, approval ID, operation
 digest and allow-once option ID with the action's Unix-millisecond

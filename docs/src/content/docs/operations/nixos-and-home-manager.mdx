@@ -49,6 +49,9 @@ It installs the `xmsg-executor` binary and starts nothing.
 | `programs.xmsg.messageBodies.capture` | `--capture-message-bodies` (see [message body capture](/operations/fleet-observer/#message-body-capture)) | `false`: no flag, and stored bodies are deleted at the next start |
 | `programs.xmsg.messageBodies.retentionSecs` | `--message-body-retention-secs`, passed only with `capture` | `604800` (7 days) |
 | `programs.xmsg.harnessTranscripts` | `--harness-transcript-config` (a rendered JSON file; see [harness transcript sources](/operations/fleet-observer/#planned-harness-transcript-sources)) | every source off: no flag |
+| `programs.xmsg.server.executorForward.socket` | `--executor-forward-socket` (absolute path; `XMSG_EXECUTOR_FORWARD_SOCKET` remains an env alias) | `null`: no flag |
+| `programs.xmsg.server.executorForward.approvalSocket` | `--approval-socket` (absolute path; requires `socket` and `approvalCredentialFile`) | `null`: no flag |
+| `programs.xmsg.server.executorForward.approvalCredentialFile` | `--approval-credential-file` (absolute path; requires `socket` and `approvalSocket`) | `null`: no flag |
 | `programs.xmsg.server.stableExecutable` | — (macOS only) | `"${config.xdg.dataHome}/xmsg/serve/xmsg"` |
 
 ## A stable socket directory

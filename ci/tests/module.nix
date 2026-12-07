@@ -2077,6 +2077,79 @@ in
         };
       };
 
+    test-executor-forward =
+      let
+        execOf =
+          ef:
+          lib.concatStringsSep " "
+            (hmEval "x86_64-linux" {
+              programs.xmsg.server.executorForward = ef;
+            }).systemd.user.services.xmsg.Service.ExecStart;
+        failuresOf =
+          ef:
+          failedAssertions (
+            hmEval "x86_64-linux" {
+              programs.xmsg.server.executorForward = ef;
+            }
+          );
+        allSetExec = execOf {
+          socket = "/run/user/1000/executor.sock";
+          approvalSocket = "/run/user/1000/approval.sock";
+          approvalCredentialFile = "/run/secrets/approval.cred";
+        };
+        unsetExec = execOf { };
+      in
+      {
+        expr = {
+          rendersAll = lib.hasInfix "--executor-forward-socket /run/user/1000/executor.sock --approval-socket /run/user/1000/approval.sock --approval-credential-file /run/secrets/approval.cred" allSetExec;
+          omitsUnset =
+            !(lib.hasInfix "--executor-forward-socket" unsetExec)
+            && !(lib.hasInfix "--approval-socket" unsetExec)
+            && !(lib.hasInfix "--approval-credential-file" unsetExec);
+          allSetOk = failuresOf {
+            socket = "/run/user/1000/executor.sock";
+            approvalSocket = "/run/user/1000/approval.sock";
+            approvalCredentialFile = "/run/secrets/approval.cred";
+          };
+          approvalWithoutCred = failuresOf {
+            socket = "/run/user/1000/executor.sock";
+            approvalSocket = "/run/user/1000/approval.sock";
+          };
+          credWithoutApproval = failuresOf {
+            socket = "/run/user/1000/executor.sock";
+            approvalCredentialFile = "/run/secrets/approval.cred";
+          };
+          approvalWithoutSocket = failuresOf {
+            approvalSocket = "/run/user/1000/approval.sock";
+            approvalCredentialFile = "/run/secrets/approval.cred";
+          };
+          relativePaths = failuresOf {
+            socket = "executor.sock";
+            approvalSocket = "approval.sock";
+            approvalCredentialFile = "approval.cred";
+          };
+        };
+        expected = {
+          rendersAll = true;
+          omitsUnset = true;
+          allSetOk = [ ];
+          approvalWithoutCred = [
+            "programs.xmsg.server.executorForward.approvalSocket and approvalCredentialFile must be set together."
+          ];
+          credWithoutApproval = [
+            "programs.xmsg.server.executorForward.approvalSocket and approvalCredentialFile must be set together."
+          ];
+          approvalWithoutSocket = [
+            "programs.xmsg.server.executorForward.approvalSocket and approvalCredentialFile require programs.xmsg.server.executorForward.socket."
+          ];
+          relativePaths = [
+            "programs.xmsg.server.executorForward.socket: executor.sock is not an absolute path."
+            "programs.xmsg.server.executorForward.approvalSocket: approval.sock is not an absolute path."
+            "programs.xmsg.server.executorForward.approvalCredentialFile: approval.cred is not an absolute path."
+          ];
+        };
+      };
+
     # Oracle 4: the NixOS module opens the port only with federation on.
     test-nixos-port = {
       expr = {

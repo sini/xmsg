@@ -543,7 +543,19 @@ let
         "--fed-reload-interval-secs"
         (toString fed.reloadInterval)
       ]
-    );
+    )
+    ++ lib.optionals (srv.executorForward.socket != null) [
+      "--executor-forward-socket"
+      srv.executorForward.socket
+    ]
+    ++ lib.optionals (srv.executorForward.approvalSocket != null) [
+      "--approval-socket"
+      srv.executorForward.approvalSocket
+    ]
+    ++ lib.optionals (srv.executorForward.approvalCredentialFile != null) [
+      "--approval-credential-file"
+      srv.executorForward.approvalCredentialFile
+    ];
 
   defaultSessionsDirs = [ "${config.home.homeDirectory}/.claude/sessions" ];
   effectiveSessionsDirs = map toString (srv.sessionsDirs ++ srv.extraSessionsDirs);
@@ -797,6 +809,27 @@ in
           must not be the Codex harness's `''${config.xdg.dataHome}/xmsg/bin/xmsg` link.
         '';
       };
+      executorForward = {
+        socket = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = ''
+            `--executor-forward-socket`: absolute path to the executor's lifecycle socket.
+            The existing `XMSG_EXECUTOR_FORWARD_SOCKET` environment variable remains an alias
+            when this option is null.
+          '';
+        };
+        approvalSocket = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "`--approval-socket`: absolute path to the executor's approval socket. Requires `executorForward.socket` and `executorForward.approvalCredentialFile`.";
+        };
+        approvalCredentialFile = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "`--approval-credential-file`: absolute runtime path to the approval credential file. Requires `executorForward.socket` and `executorForward.approvalSocket`.";
+        };
+      };
       federation = {
         enable = mkEnableOption "cross-host federation (`--fed-listen`, `--fed-cert`, `--fed-key`, `--peers-file`)";
         listenAddress = mkOption {
@@ -997,6 +1030,39 @@ in
             {
               assertion = srv.httpSocket == null;
               message = "programs.xmsg.server.sockets.dir pins http.sock; unset programs.xmsg.server.httpSocket.";
+            }
+          ]
+        )
+        ++ (
+          let
+            ef = srv.executorForward;
+          in
+          lib.optionals (ef.socket != null) [
+            {
+              assertion = lib.hasPrefix "/" ef.socket;
+              message = "programs.xmsg.server.executorForward.socket: ${ef.socket} is not an absolute path.";
+            }
+          ]
+          ++ lib.optionals (ef.approvalSocket != null) [
+            {
+              assertion = lib.hasPrefix "/" ef.approvalSocket;
+              message = "programs.xmsg.server.executorForward.approvalSocket: ${ef.approvalSocket} is not an absolute path.";
+            }
+          ]
+          ++ lib.optionals (ef.approvalCredentialFile != null) [
+            {
+              assertion = lib.hasPrefix "/" ef.approvalCredentialFile;
+              message = "programs.xmsg.server.executorForward.approvalCredentialFile: ${ef.approvalCredentialFile} is not an absolute path.";
+            }
+          ]
+          ++ [
+            {
+              assertion = (ef.approvalSocket == null) == (ef.approvalCredentialFile == null);
+              message = "programs.xmsg.server.executorForward.approvalSocket and approvalCredentialFile must be set together.";
+            }
+            {
+              assertion = (ef.approvalSocket == null && ef.approvalCredentialFile == null) || ef.socket != null;
+              message = "programs.xmsg.server.executorForward.approvalSocket and approvalCredentialFile require programs.xmsg.server.executorForward.socket.";
             }
           ]
         )
