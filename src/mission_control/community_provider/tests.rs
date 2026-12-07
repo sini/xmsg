@@ -579,9 +579,9 @@ fn o6_o10_o12_startup_refuses_each_invalid_entry() {
             Box::new(|e| e[0]["kind"] = json!("oauth2")),
         ),
         (
-            "u1p-oauth2-not-built",
+            "u1o-github-endpoint-override",
             "a",
-            "kind oauth2 is not available",
+            "github preset fixes issuer",
             Box::new(move |e| oauth2(&mut e[0])),
         ),
         (
@@ -1425,3 +1425,34 @@ async fn begin_after<T>(issuer: &Arc<Issuer>, held: Vec<T>) -> Begun {
     drop(held);
     begin(issuer, "a", Vec::new()).await
 }
+
+#[test]
+fn u1o_fixed_github_preset_is_admitted_at_startup() {
+    let settings = settings(
+        "https://owner.fixture",
+        vec![json!({
+            "id":"github","kind":"oauth2","preset":"github","label":"GitHub",
+            "mints":["community"],"client_id":"synthetic-app",
+            "client_secret_file":"synthetic-file",
+            "redirect_uri":"https://collector.example/community/github/callback",
+            "admit":{"orgs":["fixture-org"]}
+        })],
+    );
+    settings.validate().unwrap();
+    let entry = &settings.community_providers[0];
+    let mut changed = entry.clone();
+    changed.client_secret_file = Some("rotated-fixture".into());
+    assert_eq!(changed.digest(), entry.digest());
+    changed.admit.orgs = vec!["another-org".into()];
+    assert_ne!(changed.digest(), entry.digest());
+
+    let mut custom_scope = settings;
+    custom_scope.community_providers[0].scopes = Some(vec!["repo".into()]);
+    assert!(
+        custom_scope.validate().is_err(),
+        "preset scope was overridable"
+    );
+}
+
+#[path = "github_tests.rs"]
+mod github_tests;

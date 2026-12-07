@@ -91,6 +91,7 @@
       {"tests": 1, "desc": "Codex SessionEnd park stays parked on MCP reconnect test", "platforms": ["linux"]},
       {"tests": 1, "desc": "public launch attribution rejects a previous boot"},
       {"tests": 10, "desc": "Mission Control reviewer invite authority, HTTP controls, and command attribution"},
+      {"tests": 3, "desc": "community GitHub OAuth App preset tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
