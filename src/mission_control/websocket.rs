@@ -505,7 +505,7 @@ async fn session(
                                     if body_fetch {
                                         issuer.authority.audit_message_body_fetch(&record, &node, &message_id, outcome)
                                     } else {
-                                        issuer.authority.audit_transcript_fetch(&record, &node, &message_id, outcome)
+                                        issuer.authority.audit_transcript_fetch(&record, &node, &message_id, after, outcome)
                                     }
                                 };
                                 let allowed = if body_fetch {
