@@ -824,12 +824,17 @@ fn remote_executor_configuration_allows_only_staged_commands_on_observed_direct_
             .validate_remote_executors(direct)
             .unwrap_err()
     };
-    let mut relayed = remote_entry();
+    let mut live = remote_entry();
+    live["live_view"] = json!(true);
+    assert_eq!(
+        mission_control(json!([live.clone()]), None).validate_remote_executors(direct),
+        Ok(())
+    );
+    let mut relayed = live;
     relayed["node"] = json!("leaf.node");
     assert!(refused(json!([relayed]), None).contains("direct source"));
     for (field, value) in [
         ("commands", json!(["replace"])),
-        ("live_view", json!(true)),
         ("pane", json!(true)),
         ("poll_ms", json!(0)),
     ] {
