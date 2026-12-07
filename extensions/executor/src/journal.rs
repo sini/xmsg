@@ -165,6 +165,15 @@ impl Journal {
         db.execute_batch("CREATE TABLE IF NOT EXISTS caller_receipts(admission_id INTEGER PRIMARY KEY,receipt TEXT NOT NULL); CREATE TABLE IF NOT EXISTS caller_revocations(record_id TEXT NOT NULL,record_revision INTEGER NOT NULL,revoked_at INTEGER NOT NULL,PRIMARY KEY(record_id,record_revision));").map_err(storage)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS owner_record_requests(request_id TEXT PRIMARY KEY,input_digest TEXT NOT NULL,response_revision INTEGER NOT NULL);").map_err(storage)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS session_delegations(principal TEXT NOT NULL,session_id TEXT NOT NULL,generation INTEGER NOT NULL,verb TEXT NOT NULL,team_id TEXT NOT NULL,profile_id TEXT NOT NULL,policy_revision INTEGER NOT NULL,dispatch_admission INTEGER NOT NULL,PRIMARY KEY(principal,session_id,generation,verb));").map_err(storage)?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS public_launch_records(
+                session_id TEXT NOT NULL, generation INTEGER NOT NULL,
+                profile_id TEXT NOT NULL, profile_revision TEXT NOT NULL,
+                pid INTEGER NOT NULL, proc_start TEXT NOT NULL,
+                PRIMARY KEY(session_id,generation)
+             );
+             CREATE INDEX IF NOT EXISTS public_launch_process ON public_launch_records(pid,proc_start);",
+        ).map_err(storage)?;
         let mut db = db;
         {
             let migration = db

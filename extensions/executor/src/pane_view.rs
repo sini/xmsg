@@ -378,27 +378,12 @@ fn process_starts(server: u32, pane: u32) -> Result<ProcessStarts, ErrorCode> {
 
 #[cfg(target_os = "macos")]
 fn process_starts(server: u32, pane: u32) -> Result<ProcessStarts, ErrorCode> {
-    fn start(pid: u32) -> Result<u64, ErrorCode> {
-        let bad = ErrorCode::StaleGeneration;
-        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        let pid = i32::try_from(pid).map_err(|_| bad)?;
-        if unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                info.as_mut_ptr().cast(),
-                size,
-            )
-        } != size
-        {
-            return Err(bad);
-        }
-        let info = unsafe { info.assume_init() };
-        Ok(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
-    }
-    Ok(Some((None, start(server)?, start(pane)?)))
+    let bad = ErrorCode::StaleGeneration;
+    Ok(Some((
+        None,
+        crate::supervisor::process_start(server).ok_or(bad)?,
+        crate::supervisor::process_start(pane).ok_or(bad)?,
+    )))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

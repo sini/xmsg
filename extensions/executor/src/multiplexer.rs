@@ -824,9 +824,10 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
             return Err(error);
         }
     };
+    let proc_start = crate::supervisor::process_start(attach.pid);
     let supervised = (|| {
         retry_metadata(&mut journal, ready_by, |j| {
-            j.record_terminal(identity, &attach, pane_binding.as_ref())
+            j.record_terminal(identity, &attach, pane_binding.as_ref(), proc_start)
         })?;
         if terminal.starter {
             startup_marker.phase = crate::protocol::StartupPhase::TerminalComposer;
