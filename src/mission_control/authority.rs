@@ -405,6 +405,8 @@ pub(crate) struct Audit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receipt_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<AuditIdentity>,
 }
 
@@ -835,6 +837,7 @@ impl Authority {
                 "read_scope",
                 "grant_name",
                 "receipt_id",
+                "after_cursor",
             ] {
                 let present: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('audit') WHERE name = ?)",
@@ -1447,7 +1450,7 @@ impl Authority {
                         a.via, a.node, a.endpoint, a.verb, a.request_id, a.outcome, a.read_scope,
                         a.grant_name, a.receipt_id, COALESCE(g.issuer, o.issuer, v.issuer),
                         COALESCE(g.subject, o.subject, v.subject), COALESCE(g.email, o.email),
-                        a.executor_request_id, a.code
+                        a.executor_request_id, a.code, a.after_cursor
                  FROM audit a
                  LEFT JOIN general_principals g ON g.principal = COALESCE(a.on_behalf_of, a.principal)
                  LEFT JOIN owners o ON o.principal = COALESCE(a.on_behalf_of, a.principal)
@@ -1472,6 +1475,9 @@ impl Authority {
                     code: row.get(19)?,
                     grant_name: row.get(13)?,
                     receipt_id: row.get(14)?,
+                    after: row
+                        .get::<_, Option<String>>(20)?
+                        .and_then(|value| value.parse::<i64>().ok()),
                     identity: match (row.get(15)?, row.get(16)?) {
                         (Some(iss), Some(sub)) => Some(AuditIdentity {
                             iss,
@@ -1539,14 +1545,15 @@ impl Authority {
         record: &Record,
         node: &str,
         message_id: &str,
+        after: Option<i64>,
         outcome: &str,
     ) -> Result<()> {
         self.audit_text_fetch(
-            "transcript_fetch",
-            "transcript",
+            ("transcript_fetch", "transcript"),
             record,
             node,
             message_id,
+            after,
             outcome,
         )
     }
@@ -1559,29 +1566,29 @@ impl Authority {
         outcome: &str,
     ) -> Result<()> {
         self.audit_text_fetch(
-            "message_body_fetch",
-            "message_body",
+            ("message_body_fetch", "message_body"),
             record,
             node,
             message_id,
+            None,
             outcome,
         )
     }
 
     fn audit_text_fetch(
         &self,
-        action: &str,
-        verb: &str,
+        (action, verb): (&str, &str),
         record: &Record,
         node: &str,
         message_id: &str,
+        after: Option<i64>,
         outcome: &str,
     ) -> Result<()> {
         let mut state = self.locked()?;
         let tx = state.conn.transaction()?;
         tx.execute(
-            "INSERT INTO audit(at, action, principal, record_id, on_behalf_of, node, verb, request_id, outcome)
-             VALUES (?1, ?8, ?2, ?3, ?4, ?5, ?9, ?6, ?7)",
+            "INSERT INTO audit(at, action, principal, record_id, on_behalf_of, node, verb, request_id, after_cursor, outcome)
+             VALUES (?1, ?8, ?2, ?3, ?4, ?5, ?9, ?6, ?10, ?7)",
             params![
                 now(),
                 record.principal,
@@ -1592,6 +1599,7 @@ impl Authority {
                 outcome,
                 action,
                 verb,
+                after.map(|cursor| cursor.to_string()),
             ],
         )?;
         tx.commit()?;

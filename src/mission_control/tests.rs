@@ -2566,7 +2566,7 @@ fn x7_transcript_permission_matrix_rate_limit_audit_and_no_collector_storage() {
         principal: "owner@test".into(),
         on_behalf_of: None,
         parent_record: None,
-        grants: Grants::Owner,
+        grants: super::authority::Grants::Owner,
         policy_generation: 1,
         created_at: 100,
         last_used_at: 100,
@@ -2642,7 +2642,7 @@ fn x7_transcript_permission_matrix_rate_limit_audit_and_no_collector_storage() {
         super::authority::Authority::open(&auth_dir, super::authority::AuthorityConfig::default())
             .unwrap();
     authority
-        .audit_transcript_fetch(&rec, "n1", "m-1", "ok")
+        .audit_transcript_fetch(&rec, "n1", "m-1", Some(0), "ok")
         .unwrap();
     let audits = authority.audit_records().unwrap();
     assert!(audits.iter().any(|a| {
@@ -2650,6 +2650,7 @@ fn x7_transcript_permission_matrix_rate_limit_audit_and_no_collector_storage() {
             && a.node.as_deref() == Some("n1")
             && a.request_id.as_deref() == Some("m-1")
             && a.outcome.as_deref() == Some("ok")
+            && a.after == Some(0)
     }));
 
     let count_canary = |root: &std::path::Path| -> usize {
@@ -2948,6 +2949,7 @@ fn gate431_ws_transcript_end_to_end_and_canary_scan() {
                     && a.node.as_deref() == Some("fixture.node")
                     && a.request_id.as_deref() == Some("m-canary")
                     && a.outcome.as_deref() == Some("ok")
+                    && a.after == Some(5)
             }));
 
             // Scan authority DB dir, collector DB dir, and captured tracing logs for canary.
@@ -3097,7 +3099,7 @@ fn u6_transcript_requires_exact_browser_owner() {
         principal: "u6-principal".into(),
         on_behalf_of: None,
         parent_record: None,
-        grants: Grants::Owner,
+        grants: super::authority::Grants::Owner,
         policy_generation: 1,
         created_at: 1,
         last_used_at: 1,
@@ -3893,6 +3895,77 @@ fn msgbody_ws_message_body_end_to_end_shared_rate_fail_closed_audit_and_canary_s
             assert!(!r.to_string().contains(&canary));
         });
     });
+}
+
+#[test]
+fn x7_audit_after_cursor_migrates_legacy_table() {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let db_path = dir.path().join("authority.sqlite");
+    let rec = super::authority::Record {
+        record_id: "rec-mig".into(),
+        class: super::authority::Class::Browser,
+        session_id: "sess-mig".into(),
+        principal: "owner@test".into(),
+        on_behalf_of: None,
+        parent_record: None,
+        grants: super::authority::Grants::Owner,
+        policy_generation: 1,
+        created_at: 100,
+        last_used_at: 100,
+        idle_expires_at: i64::MAX,
+        absolute_expires_at: i64::MAX,
+        revoked: false,
+    };
+    {
+        let authority = super::authority::Authority::open(
+            dir.path(),
+            super::authority::AuthorityConfig::default(),
+        )
+        .unwrap();
+        authority
+            .audit_message_body_fetch(&rec, "n0", "m-legacy", "ok")
+            .unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("ALTER TABLE audit DROP COLUMN after_cursor;")
+            .unwrap();
+    }
+    {
+        let authority = super::authority::Authority::open(
+            dir.path(),
+            super::authority::AuthorityConfig::default(),
+        )
+        .unwrap();
+        let audits = authority.audit_records().unwrap();
+        let legacy = audits
+            .iter()
+            .find(|a| a.request_id.as_deref() == Some("m-legacy"))
+            .unwrap();
+        assert_eq!(legacy.after, None);
+        authority
+            .audit_transcript_fetch(&rec, "n1", "m-new", Some(42), "ok")
+            .unwrap();
+    }
+    let authority =
+        super::authority::Authority::open(dir.path(), super::authority::AuthorityConfig::default())
+            .unwrap();
+    let audits = authority.audit_records().unwrap();
+    let legacy = audits
+        .iter()
+        .find(|a| a.request_id.as_deref() == Some("m-legacy"))
+        .unwrap();
+    assert_eq!(legacy.after, None);
+    let new = audits
+        .iter()
+        .find(|a| a.request_id.as_deref() == Some("m-new"))
+        .unwrap();
+    assert_eq!(new.after, Some(42));
 }
 
 #[tokio::test]

@@ -4689,3 +4689,60 @@ fn assert_audit_holds_no_body(db: &rusqlite::Connection, canary: &str) {
     db.execute("DELETE FROM message_body_audit WHERE peer = 'control'", [])
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gate431_hub_relay_reply_never_logs_reply_text() {
+    let logs = msgbody_logs();
+    let canary = format!(
+        "REPLY_RELAY_CANARY_{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let f = RelayFixture::new().await;
+    {
+        let db = f.leaf_state.db.lock().unwrap();
+        let labeled_from = format!("alice · sender@{}", f.leaf.node);
+        db.execute(
+            "INSERT INTO messages(id,created_at,session_id,from_name,bytes,outcome) VALUES('relay-canary-msg',?1,'receiver',?2,1,'queued')",
+            rusqlite::params![xmsg::storage::now_epoch_secs(), labeled_from],
+        )
+        .unwrap();
+        xmsg::storage::insert_reply(
+            &db,
+            "relay-canary-msg",
+            "sender",
+            &canary,
+            Some("stored"),
+            None,
+        )
+        .unwrap();
+    }
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]["observe_transcript"] = json!(true);
+    });
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]["observe_transcript"] = json!(true);
+    });
+    let worker =
+        xmsg::observe_relay::test_hooks::start_worker(f.leaf_state.clone(), f.hub.node.clone());
+    let uri = format!("{}?v=2&message_id=relay-canary-msg", f.uri("reply"));
+    let (status, body) = f.request(&f.collector, "GET", &uri, vec![], &[]).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let parsed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["replies"][0]["text"], canary.as_str());
+    worker.stop().await;
+
+    let captured = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+    assert!(
+        captured.contains("observe transcript reply read via relay"),
+        "relay reply read log was not captured"
+    );
+    assert!(
+        !captured.contains(&canary),
+        "a relayed reply reached the logs"
+    );
+    tracing::info!("reply relay log control {canary}");
+    assert!(String::from_utf8_lossy(&logs.lock().unwrap()).contains(&canary));
+}

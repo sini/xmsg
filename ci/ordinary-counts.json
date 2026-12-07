@@ -78,6 +78,7 @@
       {"tests": 19, "desc": "public observer node selection and override CLI tests"},
       {"tests": 1, "platforms": ["linux"], "desc": "public observer live ancestry test"},
       {"tests": 14, "desc": "public observer gate probes, observe() fixture, interval-close and serve tests"},
+      {"tests": 2, "desc": "Mission Control transcript audit cursor migration and relay reply log canary tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
