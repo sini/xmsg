@@ -1,5 +1,5 @@
 ---
-title: Mission Control in Kubernetes (planned)
+title: Mission Control in Kubernetes
 description: Run the Mission Control collector as a one-replica StatefulSet with the xmsg Helm chart's collector mode.
 ---
 
@@ -8,7 +8,7 @@ import Status from '../../../components/Status.astro';
 
 <Status id="xmsg.chart-collector" />
 
-<Aside type="caution" title="Planned">
+<Aside type="caution" title="Not yet verified">
 Collector mode is in the chart, but no released image or deployment has been verified with
 it yet. In this release the pod observes only: executor controls (launch, stop, decide, live
 view, pane) need the collector to reach the executor's local sockets, so a collector in a pod
