@@ -50,7 +50,7 @@ pub(super) fn prepare(
             Ok(None)
         }
         Harness::Claude => prepare_claude(trust, workspace, runtime, arguments, environment),
-        Harness::Agy => Ok(None),
+        Harness::Agy | Harness::Demo => Ok(None),
     }
 }
 

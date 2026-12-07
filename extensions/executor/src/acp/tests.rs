@@ -21,6 +21,15 @@ fn pin(harness: Harness) -> HarnessPin {
             protocol_version: 1,
             source_revision: Some(codex::REVISION.into()),
         },
+        Harness::Demo => {
+            crate::capability::builtin_pins()
+                .unwrap()
+                .pins
+                .into_iter()
+                .find(|entry| entry.pin.id == "demo-v1")
+                .unwrap()
+                .pin
+        }
         Harness::Agy => HarnessPin {
             id: "agy-acp-v1".into(),
             harness,

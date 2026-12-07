@@ -1876,6 +1876,11 @@ pub(crate) fn admit_new(
         }) {
             return Err(ErrorCode::ResourceLimit);
         }
+        if d.resolved.harness == crate::protocol::Harness::Demo
+            && (args.requested.workspace.is_some() || args.requested.base_revision.is_some())
+        {
+            return Err(ErrorCode::InvalidConfiguration);
+        }
         let mut resolved = d.resolved.clone();
         for capability in &args.requested.required_capabilities {
             if !resolved.required_capabilities.contains(capability) {

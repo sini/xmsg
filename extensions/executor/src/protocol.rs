@@ -35,6 +35,7 @@ pub enum Harness {
     Claude,
     Codex,
     Agy,
+    Demo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
