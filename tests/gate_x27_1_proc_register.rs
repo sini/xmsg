@@ -805,3 +805,43 @@ async fn oracle_5_hook_stand_down_mechanics() {
     assert_eq!(code_unw, 0);
     assert_hook_injects(&out_unw, "turn 1 unwatched");
 }
+
+// ---------------------------------------------------------------------------
+// Oracle 6: attested holder's own environ is never scanned (outer session
+// launched an inner agy, so holder_pid carries outer-session credentials
+// while the descendant carries the conversation's own).
+// Mutant: scan holder_pid's own environ before/with descendants => RED.
+// ---------------------------------------------------------------------------
+#[tokio::test(flavor = "multi_thread")]
+async fn oracle_6_holder_env_vs_child_env() {
+    let t = Tree::new();
+    let c = "0199cecf-0584-7000-8000-000000000584";
+    t.agy(c, 5840, &t.trusted_exe);
+    t.hold(c, 5840);
+    t.children(5840, 5840, &[5841]);
+    t.process(5841, 5840, None, None, "200");
+    fs::write(t.environ(5840), agy_env("outer-session-token")).unwrap();
+    fs::write(t.environ(5841), agy_env("inner-session-token")).unwrap();
+    let store = new_agy_store();
+    scan(&t, &store, &[c]).await.unwrap();
+    assert_eq!(csrf_of(&store, c).as_deref(), Some("inner-session-token"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oracle_7_holder_env_only_is_not_registered() {
+    let t = Tree::new();
+    let c = "0199cecf-0585-7000-8000-000000000585";
+    t.agy(c, 5850, &t.trusted_exe);
+    t.hold(c, 5850);
+    t.children(5850, 5850, &[5851]);
+    t.process(5851, 5850, None, None, "200");
+    fs::write(t.environ(5850), agy_env("holder-only-token")).unwrap();
+    fs::write(t.environ(5851), b"PATH=/bin\0").unwrap();
+    let store = new_agy_store();
+    scan(&t, &store, &[c]).await.unwrap();
+    assert_eq!(
+        csrf_of(&store, c),
+        None,
+        "holder's own environ must be excluded"
+    );
+}
