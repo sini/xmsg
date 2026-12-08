@@ -622,6 +622,7 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
     let status = StatusReport {
         session_id: "s".into(),
         generation: 1,
+        trust_profile: None,
         turn_id: Some("a".into()),
         state: SessionState::Background,
         observed_at: 100,
@@ -688,6 +689,7 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
     let result = NormalizedResult {
         session_id: "s".into(),
         generation: 1,
+        trust_profile: None,
         turn_id: Some("a".into()),
         outcome: Outcome::Working,
         summary: "fixture summary, not proof of completion".into(),
