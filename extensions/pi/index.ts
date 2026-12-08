@@ -655,6 +655,7 @@ export class XmsgPiBridge {
       parameters: Type.Object({
         to: Type.String({ description: "<id or name>[@<node>]" }),
         text: Type.String({ description: "Message content" }),
+        awaits_reply: Type.Optional(Type.Boolean({ description: "Track a completion from a same-node recipient" })),
       }),
       execute: async (_toolCallId, params: any) => {
         const req = {
@@ -662,6 +663,7 @@ export class XmsgPiBridge {
           schema_version: 2,
           to: params.to,
           text: params.text,
+          awaits_reply: params.awaits_reply,
         };
         const resp = await this.callAgentSock(req);
         if (resp.status === "ok") {
@@ -688,6 +690,7 @@ export class XmsgPiBridge {
       parameters: Type.Object({
         message_id: Type.String({ description: "The ID of the message being replied to" }),
         text: Type.String({ description: "Reply content" }),
+        completes: Type.Optional(Type.Boolean({ description: "Mark the awaited work complete" })),
       }),
       execute: async (_toolCallId, params: any) => {
         const req = {
@@ -695,6 +698,7 @@ export class XmsgPiBridge {
           schema_version: 2,
           message_id: params.message_id,
           text: params.text,
+          completes: params.completes,
         };
         const resp = await this.callAgentSock(req);
         if (resp.status === "ok") {
@@ -713,6 +717,33 @@ export class XmsgPiBridge {
             details: resp,
           };
         }
+      },
+    });
+  }
+
+  public registerReleaseAwaitedTool() {
+    this.pi.registerTool({
+      name: "release_awaited",
+      label: "Release awaited reply",
+      description: "Close an awaited reply assignment you sent",
+      parameters: Type.Object({
+        message_id: Type.String({ description: "ID of the original assignment message" }),
+      }),
+      execute: async (_toolCallId, params: any) => {
+        const resp = await this.callAgentSock({
+          action: "release_awaited",
+          schema_version: 2,
+          message_id: params.message_id,
+        });
+        return {
+          content: [{
+            type: "text",
+            text: resp.status === "ok"
+              ? "Released awaited reply"
+              : `Error releasing awaited reply: ${resp.detail || resp.error || JSON.stringify(resp)}`,
+          }],
+          details: resp,
+        };
       },
     });
   }
@@ -748,6 +779,7 @@ export class XmsgPiBridge {
     this.registerListTool();
     this.registerSendTool();
     this.registerReplyTool();
+    this.registerReleaseAwaitedTool();
     this.registerRepliesTool();
   }
 }

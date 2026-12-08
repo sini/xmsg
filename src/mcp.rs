@@ -649,8 +649,8 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "withdraw",
-            "description": "Withdraw an awaited reply assignment you sent.",
+            "name": "release_awaited",
+            "description": "Release an awaited reply assignment you sent.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1030,12 +1030,12 @@ pub fn execute_tool_with_meta(
             }
             agent_tool(config, &payload, None, Duration::from_secs(20))
         }
-        "withdraw" => {
+        "release_awaited" => {
             let Some(message_id) = str_arg("message_id") else {
                 return tool_err("missing required string argument 'message_id'".into());
             };
             let mut payload = json!({
-                "action": "withdraw",
+                "action": "release_awaited",
                 "schema_version": crate::surface::MCP_SCHEMA_VERSION,
                 "message_id": message_id,
             });

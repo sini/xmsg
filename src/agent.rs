@@ -1925,7 +1925,7 @@ pub async fn handle_agent_frame(
                 Err(e) => Err(e),
             }
         }
-        AgentFrame::Withdraw {
+        AgentFrame::ReleaseAwaited {
             message_id,
             as_agent,
             codex_session,
@@ -1957,7 +1957,7 @@ pub async fn handle_agent_frame(
                 }
                 Err(e) => Err(e),
             };
-            surface::withdraw(state, &effective_res?, &message_id)?;
+            surface::release_awaited(state, &effective_res?, &message_id)?;
             Ok(serde_json::json!({"status": "ok"}))
         }
         AgentFrame::Replies {

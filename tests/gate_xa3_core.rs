@@ -1088,7 +1088,7 @@ async fn test_oracle_10_mcp_four_tools_and_no_idempotency_key() {
             "list",
             "tag",
             "send",
-            "withdraw",
+            "release_awaited",
             "reply",
             "replies",
             "inbox"

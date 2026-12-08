@@ -10063,3 +10063,346 @@ async fn awaited_reply_notifies_after_plan_and_errored_turn() {
         id
     );
 }
+
+const G546_SENDER: &str = "019a0000-0000-7000-8000-000000009201";
+const G546_RECIPIENT: &str = "019a0000-0000-7000-8000-000000009202";
+
+fn g546_frame_send(to: &str, key: &str) -> AgentFrame {
+    AgentFrame::Send {
+        awaits_reply: true,
+        attachments: Vec::new(),
+        schema_version: None,
+        text: "synthetic brief".into(),
+        idempotency_key: Some(key.into()),
+        to: to.into(),
+        as_agent: None,
+        codex_session: Some(G546_SENDER.into()),
+        codex_thread: Some(G546_SENDER.into()),
+        codex_turn: None,
+    }
+}
+
+fn g546_reply(root: &str, parent: &str, text: &str, completes: bool) -> AgentFrame {
+    AgentFrame::Reply {
+        completes,
+        attachments: Vec::new(),
+        schema_version: None,
+        message_id: parent.into(),
+        text: text.into(),
+        idempotency_key: Some(format!("g546-{root}-{text}")),
+        as_agent: None,
+        codex_session: Some(root.into()),
+        codex_thread: Some(root.into()),
+        codex_turn: None,
+    }
+}
+
+async fn g546_setup(env: &CodexTestEnv) -> (PathBuf, String) {
+    let mut rollout = None;
+    for (root, pid) in [(G546_SENDER, 9201), (G546_RECIPIENT, 9202)] {
+        env.write_fake_proc(pid, 1, "9200", &env.codex_exe);
+        env.create_writer_lock(&env.codex_home, pid, root, 3);
+        let path = env.write_root_rollout(&env.codex_home, root, "/workspace");
+        handle_codex_hook_frame(
+            &env.state,
+            &env.peer(pid),
+            "SessionStart",
+            None,
+            &json!({"session_id":root,"source":"startup","cwd":"/workspace"}),
+        )
+        .await
+        .unwrap();
+        if root == G546_RECIPIENT {
+            rollout = Some(path);
+        }
+    }
+    let sent = handle_agent_frame(
+        &env.state,
+        &env.peer(9201),
+        g546_frame_send(&format!("{G546_RECIPIENT}@test.node"), "g546-brief"),
+    )
+    .await
+    .unwrap();
+    let id = sent["message_id"].as_str().unwrap().to_string();
+    {
+        let db = env.state.db.lock().unwrap();
+        storage::complete_codex_handoff_accepted(&db, G546_RECIPIENT, std::slice::from_ref(&id))
+            .unwrap();
+    }
+    handle_agent_frame(
+        &env.state,
+        &env.peer(9202),
+        g546_reply(G546_RECIPIENT, &id, "Plan: synthetic check-in", false),
+    )
+    .await
+    .unwrap();
+    (rollout.unwrap(), id)
+}
+
+fn g546_append(path: &Path, rows: &[Value]) {
+    use std::io::Write as _;
+    let mut f = fs::OpenOptions::new().append(true).open(path).unwrap();
+    for r in rows {
+        writeln!(f, "{r}").unwrap();
+    }
+}
+
+fn g546_ts(offset_ms: i64) -> String {
+    (time::OffsetDateTime::now_utc() + time::Duration::milliseconds(offset_ms))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
+}
+
+fn g546_error_turn(path: &Path, extra: &str) {
+    let ts = g546_ts(500);
+    g546_append(
+        path,
+        &[
+            json!({"type":"event_msg","timestamp":ts,"payload":{"type":"task_started"}}),
+            json!({"type":"response_item","timestamp":ts,"payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":extra}]}}),
+            json!({"type":"event_msg","timestamp":ts,"payload":{"type":"agent_message","message":extra}}),
+            json!({"type":"event_msg","timestamp":ts,"payload":{"type":"task_complete","last_agent_message":extra,"error":{"message":extra}}}),
+        ],
+    );
+}
+
+fn g546_notices(env: &CodexTestEnv) -> i64 {
+    let db = env.state.db.lock().unwrap();
+    db.query_row(
+        "SELECT COUNT(*) FROM pi_pending_messages WHERE session_id = ?1 AND id LIKE 'awaited-reply-%'",
+        [G546_SENDER],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap()
+}
+
+async fn g546_wait(env: &CodexTestEnv, expected: i64, secs: u64) -> i64 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        let n = g546_notices(env);
+        if n >= expected || std::time::Instant::now() > deadline {
+            return n;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn append_awaited_turn_started(rollout: &Path) {
+    g546_append(
+        rollout,
+        &[json!({
+            "type":"event_msg", "timestamp":g546_ts(0), "payload":{"type":"task_started"}
+        })],
+    );
+}
+
+async fn awaited_started_suppresses_notice(during_grace: bool) {
+    let env = CodexTestEnv::new();
+    let (rollout, _) = g546_setup(&env).await;
+    g546_error_turn(&rollout, "synthetic error");
+    if !during_grace {
+        append_awaited_turn_started(&rollout);
+    }
+    let worker = tokio::spawn(xmsg::awaited_reply::run(
+        env.state.clone(),
+        Duration::from_secs(5),
+    ));
+    if during_grace {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        append_awaited_turn_started(&rollout);
+    }
+    let notices = g546_wait(&env, 1, 9).await;
+    worker.abort();
+    assert_eq!(
+        notices, 0,
+        "a later task_started invalidates an error boundary"
+    );
+}
+
+#[tokio::test]
+async fn awaited_later_task_started_suppresses_release() {
+    awaited_started_suppresses_notice(false).await;
+}
+
+#[tokio::test]
+async fn awaited_task_started_during_grace_suppresses_release() {
+    awaited_started_suppresses_notice(true).await;
+}
+
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn awaited_task_started_at_final_recheck_suppresses_release() {
+    let env = CodexTestEnv::new();
+    let (rollout, id) = g546_setup(&env).await;
+    g546_error_turn(&rollout, "synthetic error");
+    let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let witness = reached.clone();
+    let worker = tokio::spawn(xmsg::awaited_reply::run_with_release_hook_for_test(
+        env.state.clone(),
+        Duration::from_millis(1),
+        move |current_id| {
+            assert_eq!(current_id, id);
+            if !witness.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                append_awaited_turn_started(&rollout);
+            }
+        },
+    ));
+    let notices = g546_wait(&env, 1, 8).await;
+    worker.abort();
+    assert!(
+        reached.load(std::sync::atomic::Ordering::SeqCst),
+        "final recheck was reached"
+    );
+    assert_eq!(notices, 0);
+}
+
+#[tokio::test]
+async fn awaited_subagent_stop_does_not_notify() {
+    let env = CodexTestEnv::new();
+    let (rollout, _) = g546_setup(&env).await;
+    let timestamp = g546_ts(500);
+    g546_append(
+        &rollout,
+        &[
+            json!({"type":"event_msg","timestamp":timestamp,"payload":{"type":"task_started","turn_id":"turn-1"}}),
+            json!({"type":"event_msg","timestamp":timestamp,"payload":{"type":"task_complete","turn_id":"turn-1"}}),
+        ],
+    );
+    let hook = |child| {
+        let mut payload = json!({"session_id":G546_RECIPIENT,"turn_id":"turn-1"});
+        if child {
+            payload["agent_id"] = json!("child-1");
+        }
+        payload
+    };
+    handle_codex_hook_frame(&env.state, &env.peer(9202), "Stop", None, &hook(true))
+        .await
+        .unwrap();
+    let worker = tokio::spawn(xmsg::awaited_reply::run(
+        env.state.clone(),
+        Duration::from_millis(1),
+    ));
+    assert_eq!(
+        g546_wait(&env, 1, 7).await,
+        0,
+        "subagent Stop is not root idle"
+    );
+    let before = {
+        let db = env.state.db.lock().unwrap();
+        db.query_row(
+            "SELECT generation, registered_at FROM codex_roots WHERE root_id=?1",
+            [G546_RECIPIENT],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
+    handle_codex_hook_frame(&env.state, &env.peer(9202), "Stop", None, &hook(false))
+        .await
+        .unwrap();
+    let after = {
+        let db = env.state.db.lock().unwrap();
+        db.query_row(
+            "SELECT generation, registered_at FROM codex_roots WHERE root_id=?1",
+            [G546_RECIPIENT],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        before, after,
+        "same-generation Stop must keep registered_at"
+    );
+    assert_eq!(
+        g546_wait(&env, 1, 9).await,
+        1,
+        "matching root Stop is the positive control"
+    );
+    worker.abort();
+}
+
+#[tokio::test]
+async fn awaited_resume_fences_old_rollout_events() {
+    let env = CodexTestEnv::new();
+    let (rollout, _) = g546_setup(&env).await;
+    g546_error_turn(&rollout, "first synthetic error");
+    let worker = tokio::spawn(xmsg::awaited_reply::run(
+        env.state.clone(),
+        Duration::from_millis(1),
+    ));
+    assert_eq!(g546_wait(&env, 1, 10).await, 1, "first-generation notice");
+    let generation = || {
+        env.state
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT generation FROM codex_roots WHERE root_id=?1",
+                [G546_RECIPIENT],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    let before = generation();
+    handle_codex_hook_frame(
+        &env.state,
+        &env.peer(9202),
+        "SessionEnd",
+        None,
+        &json!({"session_id":G546_RECIPIENT}),
+    )
+    .await
+    .unwrap();
+    env.write_fake_proc(9212, 1, "9212", &env.codex_exe);
+    env.create_writer_lock(&env.codex_home, 9212, G546_RECIPIENT, 3);
+    handle_codex_hook_frame(
+        &env.state,
+        &env.peer(9212),
+        "SessionStart",
+        None,
+        &json!({"session_id":G546_RECIPIENT,"source":"resume","cwd":"/workspace"}),
+    )
+    .await
+    .unwrap();
+    assert_ne!(before, generation());
+    assert_eq!(
+        g546_wait(&env, 2, 12).await,
+        1,
+        "old evidence must not notify the new generation"
+    );
+    g546_error_turn(&rollout, "second synthetic error");
+    assert_eq!(
+        g546_wait(&env, 2, 9).await,
+        2,
+        "fresh turn under the new generation notifies"
+    );
+    worker.abort();
+}
+
+#[tokio::test]
+async fn awaited_oversized_non_event_preserves_notice_and_preamble_is_informational() {
+    let env = CodexTestEnv::new();
+    let (rollout, _) = g546_setup(&env).await;
+    g546_append(
+        &rollout,
+        &[json!({
+            "type":"compacted", "timestamp":g546_ts(0), "payload":{"message":"x".repeat(200 * 1024)}
+        })],
+    );
+    g546_error_turn(&rollout, "synthetic error");
+    let worker = tokio::spawn(xmsg::awaited_reply::run(
+        env.state.clone(),
+        Duration::from_millis(1),
+    ));
+    let notices = g546_wait(&env, 1, 9).await;
+    worker.abort();
+    assert_eq!(notices, 1, "oversized compacted record is not a turn event");
+    let envelope: String = env.state.db.lock().unwrap().query_row(
+        "SELECT envelope FROM pi_pending_messages WHERE session_id=?1 AND id LIKE 'awaited-reply-%'",
+        [G546_SENDER], |row| row.get(0),
+    ).unwrap();
+    assert!(
+        envelope.starts_with("[xmsg] notice for message_id="),
+        "{envelope}"
+    );
+    assert!(!envelope.contains("reply with the xmsg reply tool"));
+}

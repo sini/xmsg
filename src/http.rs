@@ -127,7 +127,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(read_attachment_handler),
         )
         .route("/v1/messages/{id}", get(get_message_handler))
-        .route("/v1/messages/{id}/withdraw", post(withdraw_handler))
+        .route(
+            "/v1/messages/{id}/awaited/release",
+            post(release_awaited_handler),
+        )
         .route(
             "/v1/messages/{id}/replies",
             get(get_replies_handler).post(reply_handler),
@@ -1293,7 +1296,7 @@ async fn send_handler(
     Ok((StatusCode::ACCEPTED, Json(res)).into_response())
 }
 
-async fn withdraw_handler(
+async fn release_awaited_handler(
     State(state): State<Arc<AppState>>,
     peer: PeerInfo,
     AxumPath(id): AxumPath<String>,
@@ -1304,7 +1307,7 @@ async fn withdraw_handler(
     let Sender::Session(caller) = http_sender(&state, &peer, None).await else {
         return Err(AppError::NotRecipient(id));
     };
-    surface::withdraw(&state, &caller, &id)?;
+    surface::release_awaited(&state, &caller, &id)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

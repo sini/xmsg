@@ -520,7 +520,7 @@ with `pairing.caller_indeterminate`). **No MCP tool** exposes pairing reads or m
 ## MCP server tools (`xmsg mcp`)
 
 `xmsg mcp` gives eight tools over stdio JSON-RPC (`read_attachment`, `list`, `tag`, `send`,
-`reply`, `withdraw`, `replies`, and `inbox`). With `--reply-only` / `XMSG_REPLY_ONLY=1`, it gives only `reply` and
+`release_awaited`, `reply`, `replies`, and `inbox`). With `--reply-only` / `XMSG_REPLY_ONLY=1`, it gives only `reply` and
 `replies`:
 
 ### `read_attachment(message_id, index, offset?, length?, as_agent?)`
@@ -609,10 +609,10 @@ sender. If you sent it, the reply is a follow-up to the recipient in the same ex
   `pushed` after handoff. A reply that cannot queue for a revoked root reports
   `sender_gone`.
 
-### `withdraw(message_id, as_agent?)`
+### `release_awaited(message_id, as_agent?)`
 
 Closes an awaited assignment you sent. The HTTP equivalent is
-`POST /v1/messages/{id}/withdraw`. It requires the authenticated original sender.
+`POST /v1/messages/{id}/awaited/release`. It requires the authenticated original sender.
 
 ### `replies(message_id, wait?)`
 

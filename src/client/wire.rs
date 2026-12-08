@@ -258,7 +258,7 @@ pub enum AgentFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         codex_turn: Option<String>,
     },
-    Withdraw {
+    ReleaseAwaited {
         schema_version: Option<u32>,
         as_agent: Option<String>,
         codex_session: Option<String>,
