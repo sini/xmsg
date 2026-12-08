@@ -6,7 +6,7 @@ description: Wire reference for http.sock, agent.sock, register.sock, /fed/v2 ro
 import Status from '../../../components/Status.astro';
 
 `xmsg serve` binds local Unix domain sockets (`http.sock`, `agent.sock`, `register.sock`; in leaf
-mode, `agent.sock` and the leaf registration socket only). Planned (<Status id="xmsg.install-contract" />):
+mode, `agent.sock` and the leaf registration socket only). <Status id="xmsg.install-contract" />:
 unpinned endpoints live in a state-derived private namespace `xmsg-<uid>-<12hex>/` under canonical
 `/tmp` on macOS or `$XDG_RUNTIME_DIR` on Linux (falling back to `/tmp` when a valid `XDG_RUNTIME_DIR`
 would exceed `sockaddr_un.sun_path` measured in OS bytes: 103 bytes on macOS, 107 bytes on Linux).
@@ -766,7 +766,7 @@ refuses non-`list` verbs locally). Every answer is HTTP 200 with a JSON body:
 
 Only `list`, `status` and `result` are forwarded for now.
 
-## Planned harness transcript transport
+## Harness transcript transport
 
 An authenticated collector can post a bounded JSON request to
 `/fed/v2/observe/harness-transcript` or to
@@ -840,7 +840,7 @@ returns `access_token`, `token_type`, and `expires_in` with
 `Cache-Control: no-store`. Early polls get `slow_down`. Each early poll
 increases the required interval by five seconds.
 
-### Planned viewer credential
+### Viewer credential
 
 The viewer class uses the browser's `__Host-mc_session` cookie for the
 roster, logout, and WebSocket upgrade. The WebSocket exposes scoped,
@@ -896,7 +896,7 @@ Mission Control checks delegated rates when it mints a grant and when it
 authorizes a command. A stored rate below 1 or above the current
 `delegated_rate_ceiling` denies the command for that grant.
 
-### Planned Mission Control read transports
+### Mission Control read transports
 
 <Status id="mission-control.http" />
 
@@ -964,7 +964,7 @@ withdrawn selections use the same `not_found_or_denied` refusal. This
 protocol stage is exercised with synthetic source data. Public content
 fetches, historical replay and production source exports are deferred.
 
-### Planned Mission Control command protocol
+### Mission Control command protocol
 
 <Status id="mission-control.executor-commands" />
 

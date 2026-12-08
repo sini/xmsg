@@ -193,7 +193,7 @@ export const FEATURES: Record<string, FeatureEntry> = {
 			{ path: 'extensions/executor/src/approval.rs', anchor: 'pub struct ApprovalChannelDecisionCall' },
 		],
 		plannedSince: '2026-11-20',
-		note: 'ApprovalChannel-only mechanism; caller and adapter qualification remain empty/default-deny.',
+		note: 'ApprovalChannel-only mechanism; caller and adapter qualification remain empty/default-deny. Lifecycle admission returns journal_busy after its 500 ms contention budget.',
 	},
 	'teams.approval-carrier': {
 		id: 'teams.approval-carrier',
@@ -363,7 +363,15 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		owner: 'sini',
 		evidence: [{ path: 'extensions/executor/src/runtime_config.rs', anchor: 'pub owner_trust: bool' }],
 		plannedSince: '2026-12-02',
-		note: 'Same-UID owner callers and config-derived adapter records; the hardened activation profile is planned.',
+		note: 'Same-UID owner callers, trust_profile (safe/unsafe) reporting, and owner policy revocation on restart; hardened activation is planned.',
+	},
+	'teams.local-tools': {
+		id: 'teams.local-tools',
+		title: 'Local teams MCP lifecycle tools (spawn, status, stop, result)',
+		owner: 'sini',
+		evidence: [{ path: 'src/mcp/teams.rs', anchor: 'pub(super) const NAMES' }],
+		plannedSince: '2026-12-08',
+		note: 'Opt-in via xmsg mcp --executor-lifecycle-socket under executor owner trust.',
 	},
 	'teams.local-parity': {
 		id: 'teams.local-parity',
@@ -389,7 +397,7 @@ export const FEATURES: Record<string, FeatureEntry> = {
 			{ path: 'src/observe_collector.rs', anchor: 'pub struct Args' },
 			{ path: 'src/observe_collector_web.rs', anchor: 'pub fn render_with_health' },
 		],
-		note: 'Owner collector cache, 15 s freshness window, coverage summary, and read-only browser view.',
+		note: 'Owner collector cache, 15 s freshness window, coverage summary, read-only browser view, and ConflictingAuth refusal when auth is set alongside mission_control.',
 	},
 	'fleet-observer.reverse-relay': {
 		id: 'fleet-observer.reverse-relay',
@@ -406,6 +414,7 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		title: 'Relayed observation of a non-leaf node through its hub',
 		owner: 'sini',
 		evidence: [{ path: 'src/observe_relay.rs', anchor: '"/fed/v2/observe/relay/push"' }],
+		plannedSince: '2026-12-08',
 		note: 'The hub dials the node; lib.fleet derives the routes once a collector sets networks.',
 	},
 	'fleet-observer.unknown-event-kind': {
@@ -761,7 +770,19 @@ export const FEATURES: Record<string, FeatureEntry> = {
 			{ path: 'src/public_selection.rs', anchor: 'pub fn verdict' },
 			{ path: 'src/main.rs', anchor: 'fn observe_public' },
 		],
-		note: 'Selection, overrides and activation intervals only. No public read or community sign-in uses them yet.',
+		plannedSince: '2026-12-08',
+		note: 'Selection, overrides, activation intervals, and captured body consent.',
+	},
+	'xmsg.awaited-reply': {
+		id: 'xmsg.awaited-reply',
+		title: 'Awaited-reply stall and errored-turn notices (Codex and Antigravity)',
+		owner: 'sini',
+		evidence: [
+			{ path: 'src/awaited_reply.rs', anchor: 'pub async fn run' },
+			{ path: 'src/surface.rs', anchor: 'pub(crate) fn release_awaited' },
+		],
+		plannedSince: '2026-12-08',
+		note: 'Opt-in awaits_reply tracking, release_awaited close, and sender-only stall/error notices for unmanaged Codex roots and registered Antigravity sessions.',
 	},
 };
 

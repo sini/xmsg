@@ -371,7 +371,7 @@ Starts the local IPC and optional mTLS federation daemon:
 ```rust file=<rootDir>/src/main.rs#L349-L541
 ```
 
-Planned (<Status id="xmsg.install-contract" />): in `--leaf` mode, `--leaf-register-sock`
+<Status id="xmsg.install-contract" />: in `--leaf` mode, `--leaf-register-sock`
 (`XMSG_LEAF_REGISTER_SOCK`) takes precedence for the leaf registration socket; when unset,
 `--register-sock` (`XMSG_REGISTER_SOCK`) remains an alias. An unpinned leaf `agent.sock` follows
 the managed default runtime namespace rather than deriving beside `--leaf-register-sock`; pass
@@ -521,7 +521,7 @@ with `pairing.caller_indeterminate`). **No MCP tool** exposes pairing reads or m
 
 `xmsg mcp` gives eight tools over stdio JSON-RPC (`read_attachment`, `list`, `tag`, `send`,
 `release_awaited`, `reply`, `replies`, and `inbox`). With `--reply-only` / `XMSG_REPLY_ONLY=1`, it gives only `reply` and
-`replies`.
+`replies`. When configured with `--executor-lifecycle-socket <path>` (`XMSG_MCP_EXECUTOR_LIFECYCLE_SOCKET`), it also exposes the planned local teams tools (`spawn`, `status`, `stop`, and `result`); see [Planned local teams tools](/reference/executor-contracts/#planned-local-teams-tools).
 
 `read_attachment`, `list` and `replies` carry the MCP annotation `readOnlyHint: true`. `inbox` is marked
 non-destructive and closed-world but not read-only, because it marks the messages it returns `delivered`. `send`,
@@ -616,7 +616,9 @@ sender. If you sent it, the reply is a follow-up to the recipient in the same ex
 
 ### `release_awaited(message_id, as_agent?)`
 
-Closes an awaited assignment you sent. The HTTP equivalent is
+<Status id="xmsg.awaited-reply" />
+
+Closes an awaited assignment you sent (for unmanaged Codex or Antigravity recipients). The HTTP equivalent is
 `POST /v1/messages/{id}/awaited/release`. It requires the authenticated original sender.
 
 ### `replies(message_id, wait?)`
@@ -640,7 +642,7 @@ During a bound subagent's active turn, reads the messages in its `<P>/<child>@<n
 
 - **Returns:** `{ address, messages: [{ id, from, body, created_at }] }`.
 
-### Planned: aggregate admitted-leaf mailbox budgets
+### Aggregate admitted-leaf mailbox budgets
 
 `xmsg serve --admitted-mailbox-max-rows 100000 --admitted-mailbox-max-bytes 671088640`
 bounds all pattern-admitted leaf mailboxes together. Zero refuses new admitted
@@ -649,7 +651,7 @@ consume the aggregate admitted budget. Rejection keeps existing messages and
 returns `429 peer_mailbox_full`. See
 [hub admission](/concepts/hubs-and-leaves/#planned-enrolled-nodes-and-bounded-hub-mailboxes).
 
-## Planned: enrollment commands
+## Enrollment commands
 
 [Enrollment](/operations/enrollment-ca/) issues a host certificate after OIDC
 sign-in. It does not distribute the machine's private key.
@@ -926,7 +928,7 @@ See the [socket contract](/reference/http-and-sockets/#session-context-tags) for
   fail-open hook helper (1 MiB bounded stdin, depth-32 JSON parse, 100 ms
   application deadline, allowlisted 1 KiB frame, always exits `0`).
 
-## Planned Mission Control terminal view
+## Mission Control terminal view
 
 <Status id="mission-control.http" />
 

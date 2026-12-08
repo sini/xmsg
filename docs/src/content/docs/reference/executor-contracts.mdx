@@ -62,7 +62,9 @@ journal has the original dispatch selection. Replacement generations keep
 that profile. Older records may omit the field. Update strict lifecycle
 reply readers, including the collector, before using the new executor.
 
-### Local teams tools
+### Planned local teams tools
+
+<Status id="teams.local-tools" />
 
 When configured with `xmsg mcp --executor-lifecycle-socket <path>`, xmsg MCP
 exposes `spawn`, `status`, `stop`, and `result` under executor owner trust.
@@ -1346,4 +1348,4 @@ displayed template, selected owner profile and policy revision. It covers the
 repository, harness, model and configured base. A mismatch is refused before
 admission. An explicitly chosen base is also part of the frozen request.
 The deterministic `mc-` request ID supports attribution and replay recovery.
-See [Mission Control command receipts](/reference/http-and-sockets/#planned-mission-control-command-protocol).
+See [Mission Control command receipts](/reference/http-and-sockets/#mission-control-command-protocol).
