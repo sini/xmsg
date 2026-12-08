@@ -1332,6 +1332,8 @@ From Home Manager, set `programs.xmsg.observePublic` to the same object.
 - `label`: the session's local name matches a `name_patterns` glob (`*` only), **and** the session
   is inside `label_boundary`: its working directory is under `label_boundary.roots`, or the
   executor launched it under a listed profile `(id, revision)`.
+- `public_read_slots` caps concurrent public observation reads on the node (default `8`, valid `1..=8`).
+- `public_reads_per_minute` caps public observation read admissions per minute on the node (default `60`, must be `> 0`).
 - `launch_journal` is the executor journal the node reads launch records from, in a
   `public_launch_records(profile_id, profile_revision, pid, proc_start, boot_id)` table. Restarted
   executors record new headless and tmux launches with their selected owner profile revision

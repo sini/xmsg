@@ -38,6 +38,8 @@ impl Fx {
             name_patterns: vec!["den-*".into(), "genie-support".into()],
             cli_override_boundary: None,
             launch_journal: None,
+            public_read_slots: DEFAULT_PUBLIC_READ_SLOTS,
+            public_reads_per_minute: DEFAULT_PUBLIC_READS_PER_MINUTE,
         }
     }
 

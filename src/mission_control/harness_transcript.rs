@@ -373,11 +373,7 @@ pub(super) async fn capture_public(
             return Err(Code::NotFoundOrDenied);
         }
         hub.budgets
-            .take(
-                &current,
-                super::budgets::Mode::Transcript,
-                &issuer.config.session_limits,
-            )
+            .take_community_read(&current, &issuer.config.community)
             .map_err(|_| Code::RateLimited)?;
         let page = hub.harness_pages.start_public(
             &current,
@@ -450,29 +446,42 @@ impl Capture {
         state: &super::authority::State,
         record: &Record,
         bytes: usize,
-    ) -> bool {
-        state
-            .community_record(&record.record_id)
-            .is_ok_and(|current| {
-                issuer
-                    .authority
-                    .community_capabilities(&current)
-                    .contains(&super::authority::CommunityCapability::PublicTranscripts)
-                    && !state.node_masked(&self.node)
-                    && current.policy_generation == record.policy_generation
-                    && hub
-                        .public_harness_transcript_client(&self.node, &self.session)
-                        .is_some_and(|(_, route)| route == self.route)
-                    && audit(
-                        state,
-                        &current,
-                        &self.node,
-                        &self.session,
-                        "harness_transcript_complete",
-                        &format!("ok:{}:{bytes}", self.index),
-                    )
-                    .is_ok()
-            })
+    ) -> Result<(), super::request::Code> {
+        let Ok(current) = state.community_record(&record.record_id) else {
+            return Err(super::request::Code::NotFoundOrDenied);
+        };
+        if !issuer
+            .authority
+            .community_capabilities(&current)
+            .contains(&super::authority::CommunityCapability::PublicTranscripts)
+            || state.node_masked(&self.node)
+            || current.policy_generation != record.policy_generation
+            || !hub
+                .public_harness_transcript_client(&self.node, &self.session)
+                .is_some_and(|(_, route)| route == self.route)
+        {
+            return Err(super::request::Code::NotFoundOrDenied);
+        }
+        if hub
+            .budgets
+            .charge_community_bytes(&current, bytes, &issuer.config.community)
+            .is_err()
+        {
+            return Err(super::request::Code::RateLimited);
+        }
+        if audit(
+            state,
+            &current,
+            &self.node,
+            &self.session,
+            "harness_transcript_complete",
+            &format!("ok:{}:{bytes}", self.index),
+        )
+        .is_err()
+        {
+            return Err(super::request::Code::NotFoundOrDenied);
+        }
+        Ok(())
     }
 
     pub(super) fn complete(

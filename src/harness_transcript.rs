@@ -137,6 +137,7 @@ pub fn install(db: &Arc<Db>, config: Config) {
             Arc::new(Node {
                 config,
                 readers: Mutex::default(),
+                public_readers: Mutex::default(),
             }),
         ),
     );
@@ -172,6 +173,7 @@ struct Readers {
 struct Node {
     config: Config,
     readers: Mutex<Readers>,
+    public_readers: Mutex<Readers>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -481,7 +483,13 @@ pub(crate) fn read_page(
 ) -> Result<Vec<u8>, ReadError> {
     query.validate()?;
     let node = service(&fs.db)?;
-    let mut readers = node.readers.try_lock().map_err(|_| ReadError::Busy)?;
+    let is_public = query.audience == crate::observe_export::Audience::Public;
+    let mut readers = if is_public {
+        node.public_readers.try_lock()
+    } else {
+        node.readers.try_lock()
+    }
+    .map_err(|_| ReadError::Busy)?;
     if !current() {
         return Err(ReadError::Unavailable);
     }
@@ -644,5 +652,66 @@ mod tests {
             },
         }));
         assert_eq!(config.claude_project(&cwd), None);
+    }
+
+    #[test]
+    fn m10b_public_readers_lock_independent_of_owner_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::storage::init_db(&conn).unwrap();
+        conn.execute_batch(crate::public_selection::SCHEMA).unwrap();
+        let db = Arc::new(Mutex::new(conn));
+        install(
+            &db,
+            Config {
+                codex: true,
+                claude_projects: Default::default(),
+                claude_project_roots: Default::default(),
+                agy_conversations: None,
+            },
+        );
+        let fed = Arc::new(crate::fed::FedState {
+            discovery: Default::default(),
+            node_name: "node-a".into(),
+            peers: Arc::new(crate::fed::PeersMap::empty()).into(),
+            cert_der: vec![],
+            cert_chain_der: vec![],
+            key_der: vec![],
+            rate_limiter: Arc::new(crate::fed::RateLimiter::new(60, 60)),
+            db: db.clone(),
+            sessions_dirs: vec![dir.path().join("sessions")],
+            agy_config: crate::agy::AgyConfig::default(),
+            agy_store: crate::agy::new_agy_store(),
+            pi_store: crate::pi::new_pi_store(),
+            pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+            svc_store: crate::svc::new_svc_store(),
+            svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+            notify_tx: tokio::sync::broadcast::channel(16).0,
+            max_body: 65536,
+            max_attachment_bytes: 1024 * 1024,
+            is_leaf: false,
+            leaf_principal: None,
+            outbound_replies_pushed: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            dynamic_tls: Default::default(),
+            reply_ttl: std::time::Duration::from_secs(60),
+            list_queries: Default::default(),
+        });
+        let node = {
+            let nodes = NODES.get().unwrap().lock().unwrap();
+            nodes.get(&(Arc::as_ptr(&db) as usize)).unwrap().1.clone()
+        };
+        let _owner_lock = node.readers.try_lock().unwrap();
+        let query = Query {
+            session: "11111111-1111-4111-8111-111111111111".into(),
+            scope: "0123456789abcdef0123456789abcdef".into(),
+            cursor: None,
+            page: 1,
+            audience: crate::observe_export::Audience::Public,
+        };
+        let res = read_page(&fed, "collector", "direct", &query, || true);
+        assert!(
+            !matches!(res, Err(ReadError::Busy)),
+            "M10b: public harness read must use public_readers, not saturated owner readers"
+        );
     }
 }

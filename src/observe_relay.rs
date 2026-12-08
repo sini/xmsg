@@ -563,8 +563,15 @@ async fn push_inner(state: Arc<RelayState>, request: Request) -> Result<Response
         &control,
         push.hub_targets,
     )?;
-    let slots = crate::observe_fed::read_slots(&state.fed);
-    let reservation = slots.try_acquire_owned();
+    let reservation = if control_is_public_read(&control) {
+        crate::observe_fed::public_read_slots(&state.fed)
+            .try_acquire_for(&state.fed)
+            .ok_or(())
+    } else {
+        crate::observe_fed::read_slots(&state.fed)
+            .try_acquire_owned()
+            .map_err(|_| ())
+    };
     #[cfg(any(test, feature = "test-hooks"))]
     crate::observe_fed::test_hooks::controls(&state.fed).read_decision(reservation.is_ok());
     let slot = reservation.map_err(|_| Failure::Busy)?;
@@ -827,11 +834,12 @@ async fn relay_inner(
         reservations: None,
     };
     let (_, _transport) = state.authorize(&waiter)?;
-    if !state
-        .fed
-        .rate_limiter
-        .check_and_consume(&format!("observe:{}", waiter.collector.name), None)
-    {
+    let rate_key = if control_is_public_read(&control) {
+        format!("observe-public:{}", waiter.collector.name)
+    } else {
+        format!("observe:{}", waiter.collector.name)
+    };
+    if !state.fed.rate_limiter.check_and_consume(&rate_key, None) {
         return Err(Failure::Busy);
     }
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1766,7 +1774,7 @@ pub mod test_hooks {
             .map_err(|error| error.into_response().status().as_u16())?;
         let reservation = if control_is_public_read(control) {
             crate::observe_fed::public_read_slots(fs)
-                .try_acquire()
+                .try_acquire_for(fs)
                 .ok_or(())
         } else {
             crate::observe_fed::read_slots(fs)
@@ -1953,10 +1961,12 @@ fn leaf_admit(
         return Err(Failure::Denied);
     }
     check_leaf_collector_and_transport(fs, &peers, control, &config, &witness)?;
-    if !fs
-        .rate_limiter
-        .check_and_consume(&format!("observe:{}", config.name), None)
-    {
+    let rate_key = if control_is_public_read(control) {
+        format!("observe-public:{}", config.name)
+    } else {
+        format!("observe:{}", config.name)
+    };
+    if !fs.rate_limiter.check_and_consume(&rate_key, None) {
         return Err(Failure::Busy);
     }
     Ok(LeafAdmission {
@@ -2002,18 +2012,18 @@ fn leaf_current(
 }
 
 fn control_is_public_read(control: &Control) -> bool {
-    if control.read != Kind::Reply {
-        return false;
+    match control.read {
+        Kind::Reply => {
+            let Ok(uri) = format!("/?{}", control.query).parse::<axum::http::Uri>() else {
+                return false;
+            };
+            axum::extract::Query::<crate::observe_export::ReplyQuery>::try_from_uri(&uri)
+                .is_ok_and(|q| q.audience == crate::observe_export::Audience::Public)
+        }
+        Kind::HarnessTranscript => harness_query(&control.query)
+            .is_ok_and(|q| q.audience == crate::observe_export::Audience::Public),
+        _ => false,
     }
-    let Ok(uri) = format!("/?{}", control.query).parse::<axum::http::Uri>() else {
-        return false;
-    };
-    let Ok(axum::extract::Query(query)) =
-        axum::extract::Query::<crate::observe_export::ReplyQuery>::try_from_uri(&uri)
-    else {
-        return false;
-    };
-    query.audience == crate::observe_export::Audience::Public
 }
 
 pub(crate) async fn spawn_answer(
@@ -2038,7 +2048,7 @@ pub(crate) async fn spawn_answer(
     let admission = leaf_admit(fs, peers, hub, witness, &control, None).and_then(|admission| {
         let reservation = if control_is_public_read(&control) {
             crate::observe_fed::public_read_slots(fs)
-                .try_acquire()
+                .try_acquire_for(fs)
                 .ok_or(())
         } else {
             slots.clone().try_acquire_owned().map_err(|_| ())
