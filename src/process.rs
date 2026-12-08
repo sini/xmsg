@@ -43,7 +43,12 @@ fn stat_fields(proc_root: &Path, pid: u32) -> io::Result<Vec<String>> {
 pub fn starttime(proc_root: &Path, pid: u32) -> io::Result<String> {
     if is_live(proc_root) {
         #[cfg(target_os = "macos")]
-        return macos::bsdinfo(pid).map(|i| macos::starttime_token(&i));
+        return macos::bsdinfo(pid).and_then(|info| {
+            if info.pbi_status == libc::SZOMB {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "zombie process"));
+            }
+            Ok(macos::starttime_token(&info))
+        });
     }
     let fields = stat_fields(proc_root, pid)?;
     if fields.first().is_some_and(|state| state == "Z") {
@@ -1607,6 +1612,39 @@ mod macos {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_starttime_refuses_an_unreaped_zombie() {
+        use std::time::{Duration, Instant};
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let zombie = loop {
+            if macos::bsdinfo(pid).is_ok_and(|info| info.pbi_status == libc::SZOMB) {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let captured = starttime(Path::new(LIVE_PROC_ROOT), pid);
+        if !zombie {
+            let _ = child.kill();
+        }
+        let status = child.wait().unwrap();
+        assert!(
+            zombie,
+            "proc_pidinfo did not show an unreaped zombie: {status}"
+        );
+        assert!(status.success(), "{status}");
+        assert_eq!(captured.unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
 
     #[test]
     fn live_self_is_readable() {
