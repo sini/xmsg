@@ -2121,7 +2121,7 @@ async fn agy_awaited_reply_recoverable_step17_and_new_turn_suppress_notice_and_w
         h.state.clone(),
         Duration::from_millis(1),
     ));
-    tokio::time::sleep(Duration::from_millis(2300)).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
     worker.abort();
     let n: i64 = h
         .state
@@ -2143,12 +2143,13 @@ async fn agy_awaited_reply_recoverable_step17_and_new_turn_suppress_notice_and_w
     )
     .unwrap();
     let db_for_hook = Mutex::new(db);
-    let injected = std::sync::atomic::AtomicBool::new(false);
+    let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reached_hook = reached.clone();
     let worker_hook = tokio::spawn(xmsg::awaited_reply::run_with_release_hook_for_test(
         h.state.clone(),
         Duration::from_millis(1),
         move |_| {
-            if !injected.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if !reached_hook.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 db_for_hook
                     .lock()
                     .unwrap()
@@ -2160,7 +2161,14 @@ async fn agy_awaited_reply_recoverable_step17_and_new_turn_suppress_notice_and_w
             }
         },
     ));
-    tokio::time::sleep(Duration::from_millis(2300)).await;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !reached.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("release hook must fire");
+    tokio::time::sleep(Duration::from_millis(500)).await;
     worker_hook.abort();
     let n_after_recheck: i64 = h
         .state
@@ -2216,4 +2224,357 @@ async fn agy_awaited_reply_recoverable_step17_and_new_turn_suppress_notice_and_w
     let captured = fs::read_to_string(&agy_log).unwrap();
     assert!(!captured.contains(planner_canary));
     assert!(!captured.contains(recoverable_canary));
+}
+
+const G_R2: &str = "77777777-7777-4777-8777-777777777777";
+
+fn g_now() -> u64 {
+    storage::now_epoch_secs() as u64
+}
+
+fn g_fatal(ts: u64, text: &str) -> Vec<u8> {
+    let mut inner = Vec::new();
+    pb_bytes(&mut inner, 1, text.as_bytes());
+    let mut e = Vec::new();
+    pb_bytes(&mut e, 3, &inner);
+    pb_num(&mut e, 5, 1);
+    pb_step_with_ts(17, ts, Some((24, &e)))
+}
+
+fn g_recoverable(ts: u64, text: &str) -> Vec<u8> {
+    let mut inner = Vec::new();
+    pb_bytes(&mut inner, 2, text.as_bytes());
+    let mut e = Vec::new();
+    pb_bytes(&mut e, 3, &inner);
+    pb_step_with_ts(17, ts, Some((24, &e)))
+}
+
+fn g_planner(ts: u64, text: &str, tool: bool) -> Vec<u8> {
+    let mut r = Vec::new();
+    pb_bytes(&mut r, 8, text.as_bytes());
+    if tool {
+        let mut call = Vec::new();
+        pb_bytes(&mut call, 2, b"read_file");
+        pb_bytes(&mut call, 3, b"{}");
+        pb_bytes(&mut r, 7, &call);
+    }
+    pb_step_with_ts(15, ts, Some((20, &r)))
+}
+
+fn g_ins(db: &rusqlite::Connection, idx: i64, kind: i64, payload: Vec<u8>) {
+    db.execute(
+        "INSERT INTO steps VALUES (?1, ?2, 0, ?3)",
+        rusqlite::params![idx, kind, payload],
+    )
+    .unwrap();
+}
+
+async fn g_env() -> (AgyTestHarness, PathBuf) {
+    let h = AgyTestHarness::start().await;
+    let convs = h._tmp.path().join("conversations");
+    fs::create_dir_all(&convs).unwrap();
+    fs::set_permissions(&convs, fs::Permissions::from_mode(0o700)).unwrap();
+    xmsg::harness_transcript::install(
+        &h.state.db,
+        xmsg::harness_transcript::Config {
+            codex: false,
+            claude_projects: Default::default(),
+            claude_project_roots: Default::default(),
+            agy_conversations: Some(convs.clone()),
+        },
+    );
+    let _ = install_agy_capture(&h);
+    register_fake_agy(&h, P_UUID, 9301, "1000");
+    register_fake_agy(&h, RECIP_UUID, 9302, "1000");
+    register_fake_agy(&h, G_R2, 9303, "1000");
+    (h, convs)
+}
+
+async fn g_send(h: &AgyTestHarness, to: &str, key: &str) -> String {
+    h.set_caller_parent(9301);
+    let r = h
+        .agent_frame(json!({"action":"send","to":to,"text":"synthetic brief","idempotency_key":key,"awaits_reply":true}))
+        .await;
+    assert_eq!(r["status"], "ok", "{r}");
+    assert_eq!(r["outcome"], "delivered", "{r}");
+    r["message_id"].as_str().unwrap().to_owned()
+}
+
+fn g_count(h: &AgyTestHarness, id: &str) -> i64 {
+    h.state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM awaited_reply_notices WHERE message_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+async fn g_run(h: &AgyTestHarness, ids: &[&str], secs: u64) -> Vec<i64> {
+    let w = tokio::spawn(xmsg::awaited_reply::run(
+        h.state.clone(),
+        Duration::from_millis(1),
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        let c: Vec<i64> = ids.iter().map(|i| g_count(h, i)).collect();
+        if c.iter().all(|n| *n > 0) || std::time::Instant::now() > deadline {
+            w.abort();
+            return c;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn g573_replay_exactly_once() {
+    let (h, convs) = g_env().await;
+    let db = create_fake_agy_db(&convs, RECIP_UUID);
+    let id = g_send(&h, RECIP_UUID, "k1").await;
+    h.set_caller_parent(9302);
+    let p = h
+        .agent_frame(json!({"action":"reply","message_id":id,"text":"Plan","idempotency_key":"p1","completes":false}))
+        .await;
+    assert_eq!(p["status"], "ok");
+    let t = g_now() + 3;
+    g_ins(&db, 1, 14, pb_step_with_ts(14, t, None));
+    g_ins(&db, 2, 15, g_planner(t, "plan text", true));
+    g_ins(&db, 3, 17, g_fatal(t + 1, "provider error"));
+    let w = tokio::spawn(xmsg::awaited_reply::run(
+        h.state.clone(),
+        Duration::from_millis(1),
+    ));
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    w.abort();
+    let rows: Vec<String> = {
+        let d = h.state.db.lock().unwrap();
+        let mut s = d
+            .prepare("SELECT outcome FROM awaited_reply_notices WHERE message_id=?1")
+            .unwrap();
+        s.query_map([&id], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(rows.len(), 1);
+}
+
+async fn g_suppress(kind: &str) -> i64 {
+    let (h, convs) = g_env().await;
+    let db = create_fake_agy_db(&convs, RECIP_UUID);
+    let id = g_send(&h, RECIP_UUID, "k1").await;
+    let t = g_now() + 3;
+    g_ins(&db, 1, 17, g_fatal(t, "e"));
+    match kind {
+        "none" => {}
+        "14" => g_ins(&db, 2, 14, pb_step_with_ts(14, t + 1, None)),
+        "90" => g_ins(&db, 2, 90, pb_step_with_ts(90, t + 1, None)),
+        "101" => g_ins(&db, 2, 101, pb_step_with_ts(101, t + 1, None)),
+        "132" => g_ins(&db, 2, 132, pb_step_with_ts(132, t + 1, None)),
+        "15tool" => g_ins(&db, 2, 15, g_planner(t + 1, "x", true)),
+        "17rec" => g_ins(&db, 2, 17, g_recoverable(t + 1, "x")),
+        "completes" => {
+            h.set_caller_parent(9302);
+            let r = h
+                .agent_frame(json!({"action":"reply","message_id":id,"text":"done","idempotency_key":"d","completes":true}))
+                .await;
+            assert_eq!(r["status"], "ok", "{r}");
+        }
+        "release" => {
+            h.set_caller_parent(9301);
+            let r = h
+                .agent_frame(json!({"action":"release_awaited","message_id":id}))
+                .await;
+            assert_eq!(r["status"], "ok", "{r}");
+        }
+        "malformed-after" => g_ins(&db, 2, 15, vec![0x0a, 0xff, 0xff]),
+        "truncated-after" => {
+            let mut b = g_planner(t + 1, "x", false);
+            b.truncate(b.len() - 3);
+            g_ins(&db, 2, 15, b);
+        }
+        "kind-mismatch-after" => g_ins(&db, 2, 15, pb_step_with_ts(14, t + 1, None)),
+        "malformed-before" => {
+            db.execute("DELETE FROM steps", []).unwrap();
+            g_ins(&db, 1, 15, vec![0xff]);
+            g_ins(&db, 2, 17, g_fatal(t, "e"));
+        }
+        "no-ts" => {
+            db.execute("DELETE FROM steps", []).unwrap();
+            let mut e = Vec::new();
+            pb_num(&mut e, 5, 1);
+            let mut s = Vec::new();
+            pb_num(&mut s, 1, 17);
+            pb_bytes(&mut s, 24, &e);
+            g_ins(&db, 1, 17, s);
+        }
+        "old-ts" => {
+            db.execute("DELETE FROM steps", []).unwrap();
+            g_ins(&db, 1, 17, g_fatal(g_now() - 60, "e"));
+        }
+        "oversized-tool-before" => {
+            db.execute("DELETE FROM steps", []).unwrap();
+            let mut big = pb_step_with_ts(132, t, None);
+            pb_bytes(&mut big, 30, &vec![b'x'; 200 * 1024]);
+            g_ins(&db, 1, 132, big);
+            g_ins(&db, 2, 17, g_fatal(t + 1, "e"));
+        }
+        _ => unreachable!(),
+    }
+    g_run(&h, &[&id], 6).await[0]
+}
+#[tokio::test]
+async fn g573_s_control_fatal_notifies() {
+    assert_eq!(g_suppress("none").await, 1);
+}
+#[tokio::test]
+async fn g573_s_later_14() {
+    assert_eq!(g_suppress("14").await, 0);
+}
+#[tokio::test]
+async fn g573_s_later_90() {
+    assert_eq!(g_suppress("90").await, 0);
+}
+#[tokio::test]
+async fn g573_s_later_101() {
+    assert_eq!(g_suppress("101").await, 0);
+}
+#[tokio::test]
+async fn g573_s_later_132() {
+    assert_eq!(g_suppress("132").await, 0);
+}
+#[tokio::test]
+async fn g573_s_later_15_tool() {
+    assert_eq!(g_suppress("15tool").await, 0);
+}
+#[tokio::test]
+async fn g573_s_later_recoverable_17() {
+    assert_eq!(g_suppress("17rec").await, 0);
+}
+#[tokio::test]
+async fn g573_s_completes() {
+    assert_eq!(g_suppress("completes").await, 0);
+}
+#[tokio::test]
+async fn g573_s_release() {
+    assert_eq!(g_suppress("release").await, 0);
+}
+#[tokio::test]
+async fn g573_s_malformed_after() {
+    assert_eq!(g_suppress("malformed-after").await, 0);
+}
+#[tokio::test]
+async fn g573_s_truncated_after() {
+    assert_eq!(g_suppress("truncated-after").await, 0);
+}
+#[tokio::test]
+async fn g573_s_kind_mismatch_after() {
+    assert_eq!(g_suppress("kind-mismatch-after").await, 0);
+}
+#[tokio::test]
+async fn g573_s_malformed_before_fails_closed() {
+    assert_eq!(g_suppress("malformed-before").await, 0);
+}
+#[tokio::test]
+async fn g573_s_no_timestamp() {
+    assert_eq!(g_suppress("no-ts").await, 0);
+}
+#[tokio::test]
+async fn g573_s_stale_before_delivery() {
+    assert_eq!(g_suppress("old-ts").await, 0);
+}
+#[tokio::test]
+async fn g573_s_oversized_tool_before_fatal() {
+    assert_eq!(g_suppress("oversized-tool-before").await, 1);
+}
+
+#[tokio::test]
+async fn g573_binding_other_conversation() {
+    let (h, convs) = g_env().await;
+    let _mine = create_fake_agy_db(&convs, RECIP_UUID);
+    let other = create_fake_agy_db(&convs, G_R2);
+    let id = g_send(&h, RECIP_UUID, "k1").await;
+    g_ins(&other, 1, 17, g_fatal(g_now() + 3, "e"));
+    assert_eq!(
+        g_run(&h, &[&id], 6).await[0],
+        0,
+        "R2's db must not satisfy R1"
+    );
+}
+
+#[tokio::test]
+async fn g573_binding_foreign_db_renamed() {
+    let (h, convs) = g_env().await;
+    let db = create_fake_agy_db(&convs, RECIP_UUID);
+    db.execute("UPDATE trajectory_meta SET cascade_id=?1", [G_R2])
+        .unwrap();
+    let id = g_send(&h, RECIP_UUID, "k1").await;
+    g_ins(&db, 1, 17, g_fatal(g_now() + 3, "e"));
+    assert_eq!(g_run(&h, &[&id], 6).await[0], 0);
+}
+
+#[tokio::test]
+async fn g573_reregistration_fence() {
+    let (h, convs) = g_env().await;
+    let db = create_fake_agy_db(&convs, RECIP_UUID);
+    let id = g_send(&h, RECIP_UUID, "k1").await;
+    g_ins(&db, 1, 17, g_fatal(g_now() + 1, "e"));
+    assert_eq!(g_run(&h, &[&id], 6).await[0], 1);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    register_fake_agy(&h, RECIP_UUID, 9312, "2000");
+    let w = tokio::spawn(xmsg::awaited_reply::run(
+        h.state.clone(),
+        Duration::from_millis(1),
+    ));
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    w.abort();
+    let n: i64 = h
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM awaited_reply_notices WHERE message_id=?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 1, "stale evidence must not notify the new registration");
+}
+
+async fn g_starve(n_first: usize) -> i64 {
+    let (h, convs) = g_env().await;
+    let db1 = create_fake_agy_db(&convs, RECIP_UUID);
+    let db2 = create_fake_agy_db(&convs, G_R2);
+    let mut first = Vec::new();
+    for i in 0..n_first {
+        first.push(g_send(&h, RECIP_UUID, &format!("a{i}")).await);
+    }
+    if n_first > 0 {
+        g_ins(&db1, 1, 17, g_fatal(g_now() + 1, "e"));
+        let refs: Vec<&str> = first.iter().map(String::as_str).collect();
+        assert!(g_run(&h, &refs, 10).await.iter().all(|n| *n == 1));
+    }
+    let later = g_send(&h, G_R2, "b0").await;
+    g_ins(&db2, 1, 17, g_fatal(g_now() + 1, "e"));
+    g_run(&h, &[&later], 12).await[0]
+}
+#[tokio::test]
+async fn g573_starvation_after_eight_notified() {
+    assert_eq!(
+        g_starve(8).await,
+        1,
+        "later assignment starved behind 8 notified-open rows"
+    );
+}
+#[tokio::test]
+async fn g573_starve_control_0() {
+    assert_eq!(g_starve(0).await, 1);
+}
+#[tokio::test]
+async fn g573_starve_control_7() {
+    assert_eq!(g_starve(7).await, 1);
 }
