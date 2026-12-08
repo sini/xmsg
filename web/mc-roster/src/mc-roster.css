@@ -376,6 +376,15 @@ h1, h2, h3, h4, th {
   color: var(--sl-color-gray-3);
 }
 
+.mc-channel-stages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
 .mc-channel-tag {
   padding: 0.05rem 0.35rem;
   border-radius: 4px;
