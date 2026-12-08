@@ -1275,31 +1275,8 @@ export class RosterRenderer {
         panel.appendChild(this.renderAttachCommand(executor.attach_command));
       }
     }
-    if (executor && cb.onTogglePane) {
-      const section = el("section");
-      section.appendChild(el("h3", undefined, "Pane"));
-      const button = el("button", "mc-btn", cb.pane ? "Close pane" : "Watch pane");
-      button.type = "button";
-      button.setAttribute("data-pane-toggle", "");
-      button.setAttribute("aria-expanded", String(Boolean(cb.pane)));
-      button.addEventListener("click", cb.onTogglePane);
-      section.appendChild(button);
-      if (cb.pane && !cb.pane.unavailable) {
-        section.appendChild(el("p", "mc-muted", "Refreshes about every 5 seconds while open."));
-      }
-      if (cb.pane?.snapshot) {
-        if (cb.pane.snapshot.truncated) section.appendChild(el("p", "mc-warn", "Pane snapshot truncated."));
-        section.appendChild(el("pre", "mc-pane", cb.pane.snapshot.text));
-      } else if (cb.pane) {
-        const status = el("p", "mc-muted", cb.pane.unavailable ? "Pane unavailable." : "Loading pane…");
-        status.setAttribute("role", "status");
-        section.appendChild(status);
-      }
-      panel.appendChild(section);
-    }
     const publicOverride = cb.renderPublicOverride?.();
     if (publicOverride) panel.appendChild(publicOverride);
-    if (cb.harness) panel.appendChild(renderHarnessTranscript(cb.harness));
     const context = !this.viewer && descriptor?.context;
     if (context) {
       const details = el("dl");
@@ -1357,23 +1334,83 @@ export class RosterRenderer {
     }
     panel.appendChild(requests.childElementCount ? requests : el("p", "mc-muted", "No open requests reported."));
 
-    if (!this.viewer && executor && store.capabilities.includes("live_view")) {
-      const live = cb.renderLiveRows?.(node.node, executor.session_id, executor.generation);
-      const watch = cb.onWatchLive;
-      if (watch || live) {
-        const box = el("section");
-        box.appendChild(el("h3", undefined, "Live"));
-        if (watch) {
-          const button = el("button", "mc-btn", "Watch live");
-          button.type = "button";
-          button.addEventListener("click", () => watch(node.node, executor.session_id, executor.generation));
-          box.appendChild(button);
-        }
-        if (live) box.appendChild(live);
-        panel.appendChild(box);
+    panel.appendChild(this.renderSessionSources(store, node, data, cb));
+    return panel;
+  }
+
+  private renderSessionSources(
+    store: RosterStore,
+    node: NodeView,
+    data: NonNullable<ReturnType<typeof sessionPanel>>,
+    cb: RenderCallbacks,
+  ): HTMLElement {
+    const sources = el("section");
+    sources.appendChild(el("h3", undefined, "Session sources"));
+    const { executor } = data;
+    const descriptor = data.endpoint?.descriptor;
+    const executorUnavailable = !executor ? "No executor execution is associated with this session."
+      : ["stopped", "closed", "failed"].includes(executor.state) ? "This execution has ended."
+      : !data.executorLive || node.status !== "healthy" ? "Executor status is stale or unavailable."
+      : executor.state === "unknown" ? "Execution state is unknown."
+      : executor.state === "starting" ? "Waiting for the execution to start."
+      : undefined;
+    const section = (kind: string, heading: string, description: string) => {
+      const output = el("section");
+      output.dataset.sessionSource = kind;
+      output.append(el("h4", undefined, heading), el("p", "mc-muted", description));
+      sources.appendChild(output);
+      return output;
+    };
+
+    const watch = cb.onWatchLive;
+    const liveUnavailable = executorUnavailable ??
+      (!store.capabilities.includes("live_view") || !watch ? "Live rows are not advertised for this connection." : undefined);
+    const live = section("live", "Live executor rows",
+      liveUnavailable ?? "Live activity from this execution. Open to check source access.");
+    if (executor && watch && !liveUnavailable) {
+      const button = el("button", "mc-btn", "Watch live");
+      button.type = "button";
+      button.addEventListener("click", () => watch(node.node, executor.session_id, executor.generation));
+      live.appendChild(button);
+      const rows = cb.renderLiveRows?.(node.node, executor.session_id, executor.generation);
+      if (rows) live.appendChild(rows);
+    }
+
+    const paneUnavailable = executorUnavailable ??
+      (executor?.backend !== "tmux" ? "This execution has no tmux pane."
+        : !cb.onTogglePane ? "Pane access is not advertised for this node." : undefined);
+    const pane = section("pane", paneUnavailable ? "Pane snapshot" : "Pane",
+      paneUnavailable ?? "Read-only view of the selected tmux pane.");
+    if (cb.onTogglePane && !paneUnavailable) {
+      const button = el("button", "mc-btn", cb.pane ? "Close pane" : "Watch pane");
+      button.type = "button";
+      button.setAttribute("data-pane-toggle", "");
+      button.setAttribute("aria-expanded", String(Boolean(cb.pane)));
+      button.addEventListener("click", cb.onTogglePane);
+      pane.appendChild(button);
+      if (cb.pane && !cb.pane.unavailable) {
+        pane.appendChild(el("p", "mc-muted", "Refreshes about every 5 seconds while open."));
+      }
+      if (cb.pane?.snapshot) {
+        if (cb.pane.snapshot.truncated) pane.appendChild(el("p", "mc-warn", "Pane snapshot truncated."));
+        pane.appendChild(el("pre", "mc-pane", cb.pane.snapshot.text));
+      } else if (cb.pane) {
+        const status = el("p", "mc-muted", cb.pane.unavailable ? "Pane unavailable." : "Loading pane…");
+        status.setAttribute("role", "status");
+        pane.appendChild(status);
       }
     }
-    return panel;
+
+    const transcriptUnavailable = !descriptor || descriptor.kind !== "instance" ||
+        !["codex", "claude", "agy"].includes(descriptor.harness)
+      ? "No supported transcript is associated with this session."
+      : descriptor.state !== "registered" ? "Waiting for a registered session."
+      : node.status !== "healthy" ? "Node status is stale or unavailable."
+      : !cb.harness ? "Transcript access is not advertised for this connection." : undefined;
+    const transcript = section("transcript", "Harness history",
+      transcriptUnavailable ?? "Recorded transcript. Each page is requested from its node.");
+    if (cb.harness && !transcriptUnavailable) transcript.appendChild(renderHarnessTranscript(cb.harness));
+    return sources;
   }
 
   private renderAttachCommand(command: string): HTMLElement {

@@ -52,6 +52,7 @@ class MissionControlClient {
   private harnessView: {
     node: string;
     session: string;
+    key: string;
     pending?: number;
     page?: HarnessPage;
     error?: string;
@@ -121,8 +122,8 @@ class MissionControlClient {
     const paneTarget = this.paneTarget();
     this.refreshPane(paneTarget);
     const target = this.harnessTarget();
-    if (this.harnessView && (!target || this.harnessView.node !== target.node ||
-        this.harnessView.session !== target.session)) this.harnessView = null;
+    if (this.harnessView && (!target || this.harnessView.key !== target.key ||
+        this.harnessView.node !== target.node || this.harnessView.session !== target.session)) this.harnessView = null;
     this.renderer.render(this.store, Date.now(), {
       onSelectNode: (nodeName) => {
         this.pendingLaunch = null;
@@ -210,7 +211,7 @@ class MissionControlClient {
     });
   }
 
-  private harnessTarget(): { node: string; session: string } | null {
+  private harnessTarget(): { node: string; session: string; key: string } | null {
     const node = this.store.selectedNode;
     const selection = this.treeSelection;
     if (this.viewer || this.view !== "roster" || this.ws?.readyState !== WebSocket.OPEN ||
@@ -223,13 +224,13 @@ class MissionControlClient {
     const session = descriptor.id.slice(0, -(node.length + 1));
     if (!descriptor.id.endsWith(`@${node}`) ||
         !/^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$/.test(session)) return null;
-    return { node, session };
+    return { node, session, key: selection.key };
   }
 
   private loadHarnessPage(cursor?: string): void {
     const view = this.harnessView;
     const target = this.harnessTarget();
-    if (!view || !target || view.pending !== undefined || view.node !== target.node ||
+    if (!view || !target || view.pending !== undefined || view.key !== target.key || view.node !== target.node ||
         view.session !== target.session || (cursor !== undefined && cursor !== view.page?.next_cursor)) return;
     view.pending = this.nextId++;
     view.page = undefined;
@@ -243,7 +244,7 @@ class MissionControlClient {
     const view = this.harnessView;
     if (msg.type === "harness_transcript") {
       const target = this.harnessTarget();
-      if (view && target && view.pending === msg.re && view.node === msg.node &&
+      if (view && target && view.key === target.key && view.pending === msg.re && view.node === msg.node &&
           view.session === msg.session && target.node === msg.node && target.session === msg.session) {
         view.pending = undefined;
         view.page = msg.page;
@@ -276,7 +277,7 @@ class MissionControlClient {
         document.visibilityState !== "visible" || !this.store.capabilities.includes("pane_view") ||
         !node || !this.paneNodes.has(node) || selection?.kind !== "executor" ||
         !this.store.subs.get("fleet")?.synced || !sub?.active || !sub.synced ||
-        this.store.nodes.get(node)?.status === "denied") return null;
+        this.store.nodes.get(node)?.status !== "healthy") return null;
 
     const panel = sessionPanel(this.store, node, selection, this.viewer);
     const row = panel?.executor;
