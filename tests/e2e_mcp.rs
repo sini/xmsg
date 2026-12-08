@@ -329,6 +329,7 @@ async fn test_mcp_initialize_and_tools_list() {
             "list",
             "tag",
             "send",
+            "withdraw",
             "reply",
             "replies",
             "inbox"
@@ -358,6 +359,12 @@ async fn test_mcp_initialize_and_tools_list() {
         .map(|v| v.as_str().unwrap())
         .collect();
     assert_eq!(required, vec!["to", "text"]);
+    assert_eq!(schema["properties"]["awaits_reply"]["type"], "boolean");
+    let reply = tools.iter().find(|tool| tool["name"] == "reply").unwrap();
+    assert_eq!(
+        reply["inputSchema"]["properties"]["completes"]["type"],
+        "boolean"
+    );
 }
 
 #[tokio::test]
