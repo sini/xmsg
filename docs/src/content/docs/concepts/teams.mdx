@@ -24,7 +24,7 @@ qualification are empty/default-deny unless the owner turns on
 qualified by fake tests. Installing xmsg does not install adapters, start an
 executor or provision credentials.
 
-A parent's [local teams tools](/reference/executor-contracts/#local-teams-tools)
+A parent's [local teams tools](/reference/executor-contracts/#planned-local-teams-tools)
 `status` and `result` are annotated read-only, so a harness may approve them
 automatically. `spawn` and `stop` still need approval unless the operator
 pre-approves the xmsg MCP server.
@@ -286,7 +286,7 @@ team template, monitor readiness and stalls, collect the normalized result,
 and stop the same generation. These tools use executor owner trust. Every
 same-UID agent shares the owner's authority and configured limits. The CLI
 keeps its kernel peer for each call. The executor's content MCP handles
-messaging. See [local teams tools](/reference/executor-contracts/#local-teams-tools)
+messaging. See [planned local teams tools](/reference/executor-contracts/#planned-local-teams-tools)
 for setup and retry behavior.
 
 A real parity pilot needs a reviewed host/runtime envelope and per-capability
