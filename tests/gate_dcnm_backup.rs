@@ -529,3 +529,347 @@ fn dcnm_collector_backup_with_concurrent_writer_never_hits_busy() {
         "published observation missing after busy wait"
     );
 }
+
+mod history_oracles {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::Command;
+
+    use rusqlite::Connection;
+    use sha2::{Digest, Sha256};
+    use xmsg::backup::history::{
+        check_raw_paths_not_sealed, enroll_source_capture_lease, import_backup_to_history,
+        init_history_root, inspect_history,
+    };
+    use xmsg::backup::{
+        backup_to_dir, schema_fingerprint, verify_backup_for_history, BackupError, BackupManifest,
+        CompletionMarker, SchemaCatalog, COMPLETED_FILENAME, MANIFEST_FILENAME,
+    };
+    use xmsg::install_paths::{
+        check_not_sealed_history_path, FixtureHomeLookup, InstallError, Platform, ResolveEnv,
+        SEALED_HISTORY_MARKER,
+    };
+    use xmsg::runtime_lock::{AuthorityLockGuard, StateLock};
+
+    fn test_env<'a>(home: Option<&Path>, lookup: &'a FixtureHomeLookup) -> ResolveEnv<'a> {
+        ResolveEnv {
+            home: home.map(|p| p.as_os_str().to_os_string()),
+            xdg_config_home: None,
+            xdg_state_home: None,
+            xdg_runtime_dir: None,
+            darwin_user_temp_dir: None,
+            system_tmp: std::path::PathBuf::from("/tmp"),
+            platform: Platform::current(),
+            euid: unsafe { libc::geteuid() },
+            home_lookup: lookup,
+        }
+    }
+
+    fn resign_manifest(backup_dir: &Path, manifest: &BackupManifest) {
+        let mpath = backup_dir.join(MANIFEST_FILENAME);
+        fs::set_permissions(&mpath, fs::Permissions::from_mode(0o600)).unwrap();
+        let mbytes = serde_json::to_vec_pretty(manifest).unwrap();
+        fs::write(&mpath, &mbytes).unwrap();
+        let msha = hex::encode(Sha256::digest(&mbytes));
+
+        let cpath = backup_dir.join(COMPLETED_FILENAME);
+        fs::set_permissions(&cpath, fs::Permissions::from_mode(0o600)).unwrap();
+        let marker = CompletionMarker {
+            format_version: manifest.format_version,
+            manifest_sha256: msha,
+            completed_at_epoch: manifest.created_at_epoch,
+        };
+        fs::write(&cpath, serde_json::to_vec_pretty(&marker).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn o1_hot_journal_classification_and_no_spill_negative_control() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // (a) Real hot rollback journal (spill + uncommitted pages -> SQLITE_READONLY_ROLLBACK).
+        let hot_db = state_dir.join("hot.db");
+        {
+            let c = Connection::open(&hot_db).unwrap();
+            c.execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 PRAGMA cache_size = 1;
+                 CREATE TABLE t(id INTEGER PRIMARY KEY, payload TEXT);
+                 INSERT INTO t(payload) VALUES ('initial');",
+            )
+            .unwrap();
+        }
+        let hot_journal = state_dir.join("hot.db-journal");
+        {
+            let c = Connection::open(&hot_db).unwrap();
+            c.execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 PRAGMA cache_size = 1;
+                 BEGIN IMMEDIATE;",
+            )
+            .unwrap();
+            for i in 0..200 {
+                c.execute(
+                    "INSERT INTO t(payload) VALUES (?1)",
+                    [format!("row-{i}-{}", "x".repeat(256))],
+                )
+                .unwrap();
+            }
+            let spilled_bytes = fs::read(&hot_journal).unwrap();
+            assert!(!spilled_bytes.is_empty());
+            c.execute_batch("ROLLBACK;").unwrap();
+            drop(c);
+            fs::write(&hot_journal, spilled_bytes).unwrap();
+        }
+
+        let err = backup_to_dir(&hot_db, None, &dir.path().join("bak-hot")).unwrap_err();
+        assert!(
+            matches!(err, BackupError::HotJournal(_)),
+            "expected HotJournal for spilled uncommitted journal, got {err:?}"
+        );
+
+        // (b) Negative control: committed DB with a non-empty (8720-byte) no-spill journal header
+        // succeeds (length-predicate-hot-journal mutant fails here).
+        let clean_db = state_dir.join("clean.db");
+        {
+            let c = Connection::open(&clean_db).unwrap();
+            xmsg::storage::init_db(&c).unwrap();
+        }
+        let clean_journal = state_dir.join("clean.db-journal");
+        fs::write(&clean_journal, vec![0u8; 8720]).unwrap();
+        let manifest = backup_to_dir(&clean_db, None, &dir.path().join("bak-clean")).unwrap();
+        assert_eq!(manifest.stores.len(), 1);
+    }
+
+    #[test]
+    fn o2_schema_catalog_migrated_variant_and_build_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("xmsg.db");
+        {
+            // Pre-53afbb89 historical peer_mailbox DDL (without `admitted`), migrated forward.
+            let c = Connection::open(&db_path).unwrap();
+            c.execute_batch(
+                "PRAGMA user_version = 3;
+                 CREATE TABLE peer_mailbox (
+                    id TEXT PRIMARY KEY,
+                    peer TEXT NOT NULL,
+                    target_ref TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    from_name TEXT NOT NULL,
+                    bytes INTEGER NOT NULL,
+                    body TEXT NOT NULL,
+                    envelope TEXT NOT NULL,
+                    origin TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            xmsg::storage::init_db(&c).unwrap();
+        }
+
+        let backup_dir = dir.path().join("bak");
+        let mut manifest = backup_to_dir(&db_path, None, &backup_dir).unwrap();
+
+        // (a) `unknown` build_revision must be refused (skip-build-revision mutant fails here).
+        manifest.build_revision = "unknown".to_string();
+        resign_manifest(&backup_dir, &manifest);
+        let catalog = SchemaCatalog::current()
+            .unwrap()
+            .with_compatible_build("rev-compat-o2");
+        assert!(matches!(
+            verify_backup_for_history(&backup_dir, &catalog),
+            Err(BackupError::IncompatibleBuild(_))
+        ));
+
+        // (b) Compatible build + migrated pre-53afbb89 primary passes (omit-migrated-variants fails here).
+        manifest.build_revision = "rev-compat-o2".to_string();
+        resign_manifest(&backup_dir, &manifest);
+        verify_backup_for_history(&backup_dir, &catalog).unwrap();
+
+        // (c) Manifest-consistent unknown table is refused by SchemaCatalog.
+        let store_path = backup_dir.join(&manifest.stores[0].filename);
+        fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600)).unwrap();
+        {
+            let c = Connection::open(&store_path).unwrap();
+            c.execute_batch("CREATE TABLE unexpected_extra(x INTEGER);")
+                .unwrap();
+            manifest.stores[0].schema_fingerprint = schema_fingerprint(&c).unwrap();
+        }
+        let bytes = fs::read(&store_path).unwrap();
+        manifest.stores[0].size_bytes = bytes.len() as u64;
+        manifest.stores[0].sha256 = hex::encode(Sha256::digest(&bytes));
+        resign_manifest(&backup_dir, &manifest);
+        assert!(matches!(
+            verify_backup_for_history(&backup_dir, &catalog),
+            Err(BackupError::SchemaCatalogMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn o3_multi_role_lock_reverse_release_and_custody() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_root = dir.path().join("state");
+        let collector_dir = dir.path().join("collector");
+        fs::create_dir_all(&state_root).unwrap();
+        fs::create_dir_all(&collector_dir).unwrap();
+        fs::set_permissions(&state_root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&collector_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let primary_db = state_root.join("xmsg.db");
+        {
+            let c = Connection::open(&primary_db).unwrap();
+            xmsg::storage::init_db(&c).unwrap();
+        }
+
+        // (a) serve.lock held -> refused.
+        {
+            let _serve = StateLock::try_acquire(&state_root).unwrap();
+            let err =
+                enroll_source_capture_lease(Some(&state_root), Some(&collector_dir), &primary_db)
+                    .unwrap_err();
+            assert!(matches!(err, BackupError::LockHeld(_)));
+        }
+
+        // (b) authority.lock held while serve.lock is free -> refused (lock-serve-only mutant fails),
+        // and serve.lock taken during step 1 is released in reverse order so StateLock::try_acquire succeeds.
+        {
+            let _auth = AuthorityLockGuard::try_acquire(&collector_dir).unwrap();
+            let err =
+                enroll_source_capture_lease(Some(&state_root), Some(&collector_dir), &primary_db)
+                    .unwrap_err();
+            assert!(matches!(err, BackupError::LockHeld(_)));
+            let _serve_after = StateLock::try_acquire(&state_root).unwrap();
+        }
+
+        // (c) Group/world-readable backup directory is refused.
+        let backup_dir = dir.path().join("bak-open");
+        backup_to_dir(&primary_db, None, &backup_dir).unwrap();
+        fs::set_permissions(&backup_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let catalog = SchemaCatalog::current()
+            .unwrap()
+            .with_compatible_build("rev-o3");
+        assert!(matches!(
+            verify_backup_for_history(&backup_dir, &catalog),
+            Err(BackupError::InvalidSet(_, _))
+        ));
+    }
+
+    #[test]
+    fn o4_c3_namespace_and_marker_fence_before_ca_and_openers() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ns = home.join(".local/share/xmsg/sealed-history");
+        let root = ns.join("node-1");
+        fs::create_dir_all(&home).unwrap();
+        let lookup = FixtureHomeLookup(Some(home.clone()));
+        let env = test_env(Some(&home), &lookup);
+
+        init_history_root(&root, &env).unwrap();
+
+        // (a) Reserved namespace check refuses before initialize_ca_dir can create ca.crt/ca.key.
+        let ca_dir = root.join("ca");
+        let err = check_raw_paths_not_sealed(&[Some(&ca_dir)], &env).unwrap_err();
+        assert!(matches!(err, InstallError::ReservedHistoryNamespace { .. }));
+        assert!(!ca_dir.exists());
+
+        // Real binary invocation with --enroll-ca-dir inside a marked .xmsg-history root
+        // must refuse before initialize_ca_dir creates ca.crt/ca.key (check-quarantine-after-ca-init mutant).
+        let bin = env!("CARGO_BIN_EXE_xmsg");
+        let marked_ca_dir = root.join("marked-ca");
+        fs::create_dir_all(&marked_ca_dir).unwrap();
+        fs::set_permissions(&marked_ca_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let out = Command::new(bin)
+            .args([
+                "serve",
+                "--listen",
+                "127.0.0.1:0",
+                "--enroll-ca-dir",
+                marked_ca_dir.to_str().unwrap(),
+                "--enroll-listen",
+                "127.0.0.1:0",
+                "--enroll-policy",
+                root.join("policy.json").to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            !marked_ca_dir.join("root.crt").exists() && !marked_ca_dir.join("root.key").exists(),
+            "initialize_ca_dir ran before reserved/marker fence"
+        );
+
+        // (b) Marked .xmsg-history root refuses even when UID has no passwd home (P1).
+        let no_home_lookup = FixtureHomeLookup(None);
+        let no_home_env = test_env(None, &no_home_lookup);
+        assert!(matches!(
+            init_history_root(&root, &no_home_env),
+            Err(BackupError::HistoryUnavailable(_))
+        ));
+        assert!(matches!(
+            check_not_sealed_history_path(&root.join("xmsg.db"), &no_home_env),
+            Err(InstallError::ReservedHistoryNamespace { .. })
+        ));
+        let plain_db = dir.path().join("plain/xmsg.db");
+        check_not_sealed_history_path(&plain_db, &no_home_env).unwrap();
+
+        assert!(root.join(SEALED_HISTORY_MARKER).is_dir());
+    }
+
+    #[test]
+    fn o5_history_import_isolates_active_paths_and_inspects_immutable() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let active_state = dir.path().join("active-state");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&active_state).unwrap();
+        fs::set_permissions(&active_state, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let active_db = active_state.join("xmsg.db");
+        {
+            let c = Connection::open(&active_db).unwrap();
+            xmsg::storage::init_db(&c).unwrap();
+            c.execute(
+                "INSERT INTO messages (id, created_at, session_id, from_name, bytes, outcome)
+                 VALUES ('m-hist-1', 100, 's1', 'alice', 5, 'delivered')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let backup_dir = dir.path().join("bak");
+        let mut manifest = backup_to_dir(&active_db, None, &backup_dir).unwrap();
+        manifest.build_revision = "rev-compat-o5".to_string();
+        resign_manifest(&backup_dir, &manifest);
+
+        // Delete active_db so we can prove import never recreates or writes active_db.
+        fs::remove_file(&active_db).unwrap();
+
+        let lookup = FixtureHomeLookup(Some(home.clone()));
+        let env = test_env(Some(&home), &lookup);
+        let history_root = home.join(".local/share/xmsg/sealed-history/node-main");
+        init_history_root(&history_root, &env).unwrap();
+
+        let catalog = SchemaCatalog::current()
+            .unwrap()
+            .with_compatible_build("rev-compat-o5");
+        import_backup_to_history(&history_root, &backup_dir, "set-001", &catalog, &env).unwrap();
+
+        // publish-primary-at-active-path mutant would fail here:
+        assert!(
+            !active_db.exists(),
+            "history import must never write active paths"
+        );
+
+        let inspected = inspect_history(&history_root, "set-001", &env).unwrap();
+        assert_eq!(inspected.set_id, "set-001");
+        assert_eq!(inspected.members.len(), 1);
+        assert_eq!(inspected.members[0].basename, "primary.history");
+        let sealed_file = history_root.join("sets/set-001/primary.history");
+        assert_eq!(
+            fs::metadata(&sealed_file).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+    }
+}

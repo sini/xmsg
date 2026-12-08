@@ -523,6 +523,8 @@ fn root_files(
     let issuer = rcgen::Issuer::from_ca_cert_pem(&pem, kp).map_err(|_| Error::InvalidCaKey)?;
     Ok((pem, der, issuer))
 }
+pub const ENROLL_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS enroll_bindings(user TEXT PRIMARY KEY,iss TEXT NOT NULL,sub TEXT NOT NULL,created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS enroll_aliases(iss TEXT NOT NULL,sub TEXT NOT NULL,user TEXT NOT NULL REFERENCES enroll_bindings(user),created_at INTEGER NOT NULL,PRIMARY KEY(iss,sub)); CREATE TABLE IF NOT EXISTS enroll_certs(serial TEXT PRIMARY KEY,user TEXT NOT NULL,host TEXT NOT NULL,spki_sha256 TEXT NOT NULL,iss TEXT NOT NULL,sub TEXT NOT NULL,oidc_at INTEGER NOT NULL,issued_at INTEGER NOT NULL,not_after INTEGER NOT NULL,superseded_at INTEGER); CREATE TABLE IF NOT EXISTS enroll_rates(user TEXT NOT NULL,kind TEXT NOT NULL,at INTEGER NOT NULL);";
+
 impl EnrollCa {
     pub fn open(
         ca_dir: impl AsRef<Path>,
@@ -545,7 +547,10 @@ impl EnrollCa {
             std::str::from_utf8(&bytes).map_err(|_| Error::InvalidPolicy)?,
         )?);
         let (root_pem, root_der, signer) = root_files(ca_dir.as_ref(), now)?;
-        db.lock().map_err(|_|Error::Storage)?.execute_batch("CREATE TABLE IF NOT EXISTS enroll_bindings(user TEXT PRIMARY KEY,iss TEXT NOT NULL,sub TEXT NOT NULL,created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS enroll_aliases(iss TEXT NOT NULL,sub TEXT NOT NULL,user TEXT NOT NULL REFERENCES enroll_bindings(user),created_at INTEGER NOT NULL,PRIMARY KEY(iss,sub)); CREATE TABLE IF NOT EXISTS enroll_certs(serial TEXT PRIMARY KEY,user TEXT NOT NULL,host TEXT NOT NULL,spki_sha256 TEXT NOT NULL,iss TEXT NOT NULL,sub TEXT NOT NULL,oidc_at INTEGER NOT NULL,issued_at INTEGER NOT NULL,not_after INTEGER NOT NULL,superseded_at INTEGER); CREATE TABLE IF NOT EXISTS enroll_rates(user TEXT NOT NULL,kind TEXT NOT NULL,at INTEGER NOT NULL);").map_err(|_|Error::Storage)?;
+        db.lock()
+            .map_err(|_| Error::Storage)?
+            .execute_batch(ENROLL_SCHEMA)
+            .map_err(|_| Error::Storage)?;
         Ok(Self {
             db,
             policy_file,
