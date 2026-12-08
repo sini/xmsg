@@ -116,6 +116,7 @@
       {"tests": 1, "desc": "MCP tools/list annotation test"},
       {"tests": 2, "desc": "public observer U5b community_reads and public_read_audit before-release, coalescing, and pruning tests"},
       {"tests": 12, "desc": "public observer U5b community_reads and public_read_audit before-release, coalescing, and pruning tests"},
+      {"tests": 1, "desc": "executor owner onboarding attention strict decode test"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
