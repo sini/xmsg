@@ -811,7 +811,7 @@ async fn probe_identity_change_at_handoff_delivers_nothing() {
     fixture.assert_no_page().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn remote_live_views_share_the_node_and_pace_repeated_reads() {
     use crate::observe_collector_net::{tests::Fixture as Source, Client};
 

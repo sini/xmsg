@@ -17,7 +17,7 @@ pub(crate) struct Fixture {
     pub(crate) ledger: Arc<Mutex<Vec<String>>>,
     closed: Arc<AtomicUsize>,
     empty_requests: Arc<AtomicUsize>,
-    pub(crate) starts: Arc<Mutex<Vec<Instant>>>,
+    pub(crate) starts: Arc<Mutex<Vec<tokio::time::Instant>>>,
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -129,11 +129,11 @@ impl Fixture {
                         .lock()
                         .unwrap()
                         .push(String::from_utf8(request).unwrap());
-                    starts.lock().unwrap().push(Instant::now());
+                    starts.lock().unwrap().push(tokio::time::Instant::now());
                     observed.fetch_add(1, Ordering::SeqCst);
                     request_notify.notify_one();
                     while hold.load(Ordering::SeqCst) {
-                        tokio::task::yield_now().await;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                     let response = {
                         let mut reply = reply.lock().unwrap();

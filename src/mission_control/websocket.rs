@@ -791,14 +791,15 @@ async fn session(
                     }
                 }
             }
-            Some(RemotePage { sub, node, sequence, page, actor }) = remote_pages.recv() => {
+            Some(RemotePage { sub, node, sequence, started, page, actor }) = remote_pages.recv() => {
                 remote_nodes.remove(&node);
                 let Some(state) = live.get_mut(&sub) else { continue };
-                let LiveSource::Remote { pending, .. } = &mut state.source else { continue };
+                let LiveSource::Remote { next, pending } = &mut state.source else { continue };
                 if pending.as_ref().map(|read| read.sequence) != Some(sequence) {
                     continue;
                 }
                 *pending = None;
+                *next = (started + Duration::from_secs(2)).max(Instant::now());
                 match send_live_page(&mut socket, &writer, &sub, state, page, actor.as_ref().map(|actor| (&record, actor))).await {
                     Ok(LivePage::Ended) => { live.remove(&sub); }
                     Ok(_) => {}
@@ -883,6 +884,7 @@ struct RemotePage {
     sub: String,
     node: String,
     sequence: u64,
+    started: Instant,
     page: super::live_view::Read,
     actor: Option<super::executor_wire::RemoteActorConfig>,
 }
@@ -916,10 +918,9 @@ impl LiveSubscription {
         record: &Record,
         results: mpsc::Sender<RemotePage>,
     ) {
-        let LiveSource::Remote { next, pending } = &mut self.source else {
+        let LiveSource::Remote { pending, .. } = &mut self.source else {
             unreachable!();
         };
-        *next = Instant::now() + Duration::from_secs(2);
         let (cancel, cancelled) = watch::channel(());
         *pending = Some(PendingRemotePage {
             sequence,
@@ -933,6 +934,7 @@ impl LiveSubscription {
             self.after,
         );
         tokio::spawn(async move {
+            let started = Instant::now();
             let (page, actor) = super::live_view::read_remote(
                 &issuer, &record, &node, &session, generation, after, cancelled,
             )
@@ -942,6 +944,7 @@ impl LiveSubscription {
                     sub,
                     node,
                     sequence,
+                    started,
                     page,
                     actor,
                 })
