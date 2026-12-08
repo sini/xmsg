@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from mutant_anchors import check_anchors, rewritten_sources
+
 ROOT = Path(__file__).resolve().parents[1]
 PROVIDER = "src/mission_control/community_provider.rs"
 WEB = "src/enroll_oidc/web.rs"
@@ -55,17 +57,11 @@ def check(condition, message):
 
 CASES = {
     "o1-drop-mints-check": (O1, "o1-mints", (drop(PROVIDER, check('entry.mints != ["community"]', 'mints must be exactly [\\"community\\"]')),)),
-    "o1-login-with-grants": (O1, "o1-community-only", ((PROVIDER, """        let Ok(issued) = self.authority.login_community(
-            &flow.entry.config.id,
-            &flow.entry.digest,
-            &login.claims,
-        ) else {""", """        let Ok(issued) = self.authority.login_with_grants(
-            &login.claims,
-            &login.claims.iss,
-            login.groups_claim.as_deref(),
-            login.grants_groups_claim.as_deref(),
-            &login.grants_groups,
-            None,
+    "o1-login-with-grants": (O1, "o1-community-only", ((PROVIDER, """        let Ok(issued) =
+            self.authority
+                .login_community(&flow.entry.config.id, &flow.entry.digest, &claims)
+        else {""", """        let Ok(issued) = self.authority.login_with_grants(
+            &claims, &claims.iss, None, None, &[], None,
         ) else {"""),)),
     "o2-key-by-email": (O2, "o2-two-principals", (
         (AUTHORITY, "let (issuer, subject) = (claims.iss.as_str(), claims.sub.as_str());",
@@ -91,7 +87,7 @@ CASES = {
     "o4-drop-iss-parameter": (O4, "o4-iss-param", (drop(PROVIDER, """            || query
                 .iss
                 .as_deref()
-                .is_some_and(|iss| Some(iss) != flow.entry.config.issuer.as_deref())
+                .is_some_and(|iss| Some(iss) != flow.entry.config.issuer())
 """),)),
     "o4-skip-token-iss": (O4, "o4-token-iss", ((WEB,
         "if claims.iss != self.config.issuer && !self.config.accepted_iss.contains(&claims.iss) {",
@@ -125,12 +121,12 @@ CASES = {
     "o10-drop-duplicate": disable("o10-duplicate", "!redirects.insert(uri)"),
     "o10-drop-path": rule("o10-path", check('parsed.path() != format!("/community/{id}/callback")', "redirect_uri path is not /community/<id>/callback")),
     "o10-uri-from-host": (O10, "o10-host", ((PROVIDER,
-        "        let mut response = redirect(&pending.authorization_url);\n        flows.insert(",
-        """        let mut pending = pending;
+        "        let mut response = redirect(pending.authorization_url());\n        flows.insert(",
+        """        let mut authorization_url = pending.authorization_url().to_owned();
         if let Some(host) = headers.get(header::HOST).and_then(|value| value.to_str().ok()) {
-            pending.authorization_url = pending.authorization_url.replace("collector.example", host);
+            authorization_url = authorization_url.replace("collector.example", host);
         }
-        let mut response = redirect(&pending.authorization_url);
+        let mut response = redirect(&authorization_url);
         flows.insert("""),)),
     "o12-drop-orgs-kind": rule("o12-orgs-on-oidc", check('!entry.admit.orgs.is_empty() && entry.preset.as_deref() != Some("github")', "admit.orgs needs the github preset")),
     "o12-drop-claim-kind": rule("o12-claim-on-oauth2", check('entry.admit.claim.is_some() && entry.kind != "oidc"', "admit.claim needs kind oidc")),
@@ -139,7 +135,7 @@ CASES = {
     "o12-drop-generic-oauth2": rule("o12-generic-oauth2", check('entry.kind == "oauth2" && entry.preset.is_none()', "generic oauth2 entries are not admitted")),
     "o8-flow-bound-by-id": (O8, "o8-flow", (
         drop(PROVIDER, "            || current.digest != flow.entry.digest\n"),
-        (PROVIDER, "            &flow.entry.digest,\n            &login.claims,", "            &current.digest,\n            &login.claims,"),
+        (PROVIDER, ".login_community(&flow.entry.config.id, &flow.entry.digest, &claims)", ".login_community(&flow.entry.config.id, &current.digest, &claims)"),
     )),
     "o8-record-bound-by-id": (O8, "o8-record", ((AUTHORITY,
         "if self.community_providers.get(&provider) != Some(&digest) {",
@@ -200,26 +196,20 @@ CASES = {
         "        && config.pending_handshakes_global < 4\n",
         "        && config.pending_handshakes_global < 4\n        && false\n"),)),
     "g6-community-takes-owner-slots": (G6, "g6-owner", ((PROVIDER,
-        "        let mut response = redirect(&pending.authorization_url);\n        flows.insert(",
-        """        if let (Ok(mut owner), Ok(extra)) = (self.flows.lock(), provider.begin(None)) {
-            owner.insert(digest(extra.state()), super::Flow { expires: now + 600, cookie_hash: digest(&token), pending: extra });
+        "        let mut response = redirect(pending.authorization_url());\n        flows.insert(",
+        """        if let Pending::Oidc { provider, .. } = &pending {
+            if let (Ok(mut owner), Ok(extra)) = (self.flows.lock(), provider.begin(None)) {
+                owner.insert(digest(extra.state()), super::Flow { expires: now + 600, cookie_hash: digest(&token), pending: extra });
+            }
         }
-        let mut response = redirect(&pending.authorization_url);
+        let mut response = redirect(pending.authorization_url());
         flows.insert("""),)),
 }
 
 
 def apply(tree, edits):
-    originals = {}
-    rewritten = {}
-    for filename, old, new in edits:
-        source = tree / filename
-        if source not in originals:
-            originals[source] = source.read_text()
-            rewritten[source] = originals[source]
-        if rewritten[source].count(old) != 1:
-            raise RuntimeError(f"{filename}: source anchor is not unique: {old!r}")
-        rewritten[source] = rewritten[source].replace(old, new, 1)
+    rewritten = rewritten_sources(tree, edits)
+    originals = {source: source.read_text() for source in rewritten}
     for source, contents in rewritten.items():
         source.write_text(contents)
     return originals
@@ -251,7 +241,11 @@ def run(tree, artifacts, label, selected, reason=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", choices=tuple(CASES), action="append")
+    parser.add_argument("--check-anchors", action="store_true")
     args = parser.parse_args()
+    if args.check_anchors:
+        check_anchors(ROOT, {name: case[2] for name, case in CASES.items()})
+        return
     selected = args.case or tuple(CASES)
     artifacts = ROOT / ".artifacts" / "mission-control-community-provider-mutants"
     artifacts.mkdir(parents=True, exist_ok=True)

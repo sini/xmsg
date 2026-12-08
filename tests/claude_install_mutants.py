@@ -40,9 +40,9 @@ def artifact(output, target, require_fresh=True):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--manifest', type=Path, required=True)
-    parser.add_argument('--evidence', type=Path, required=True)
+    parser.add_argument('--evidence', type=Path)
     parser.add_argument('--case', action='append', default=[])
-    parser.add_argument('--preflight', action='store_true')
+    parser.add_argument('--preflight', '--check-anchors', action='store_true')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     cases = json.loads(args.manifest.read_text())
@@ -65,6 +65,8 @@ def main():
     if args.preflight:
         print(json.dumps({'status':'anchors-only-not-compilation','cases':identifiers,'source_head':subprocess.check_output(['git','rev-parse','HEAD'],cwd=root,text=True).strip()}))
         return
+    if args.evidence is None:
+        parser.error("--evidence is required unless checking anchors")
     if args.case:
         if len(args.case) != len(set(args.case)):
             raise ValueError('duplicate case selection')

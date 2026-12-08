@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 
 
+from mutant_anchors import check_anchors
+
 ROOT = Path(__file__).resolve().parents[1]
 FILES = {
     "table": "src/discovery/mod.rs",
@@ -270,7 +272,11 @@ def main():
     select.add_argument("--verify-shards", type=Path, nargs="+")
     parser.add_argument("--preflight", action="store_true")
     parser.add_argument("--manifest-out", type=Path)
+    parser.add_argument("--check-anchors", action="store_true")
     args = parser.parse_args()
+    if args.check_anchors:
+        check_anchors(ROOT, {name: [(FILES[file], old, new) for file, old, new in case[2]] for name, case in CASES.items()})
+        return
     if args.verify_shards is not None:
         verify_shards(args.verify_shards)
         return

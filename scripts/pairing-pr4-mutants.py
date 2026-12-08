@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from mutant_anchors import check_anchors
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -609,7 +611,11 @@ def main() -> int:
     parser.add_argument("--case", action="append", default=[])
     parser.add_argument("--shard", help="Run shard <index>/<total> (0-indexed)")
     parser.add_argument("--manifest-out", type=Path, help="Write JSON completion manifest")
+    parser.add_argument("--check-anchors", action="store_true")
     args = parser.parse_args()
+    if args.check_anchors:
+        check_anchors(ROOT, {name: ((file, old, new),) for name, file, old, new, _, skip in CASES if not skip})
+        return 0
 
     if args.list:
         for name, *_ in CASES:

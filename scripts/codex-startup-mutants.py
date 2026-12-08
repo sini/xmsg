@@ -1,4 +1,5 @@
 """VA41 source mutants, each built and executed in an isolated artifact directory."""
+import argparse
 import hashlib
 import json
 import os
@@ -8,6 +9,8 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+
+from mutant_anchors import check_anchors
 
 ROOT = Path(__file__).resolve().parents[1]
 TEST_FILE = "tests/gate_ha9_codex.rs"
@@ -218,6 +221,11 @@ def arm(name, mutation, seed):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-anchors", action="store_true")
+    if parser.parse_args().check_anchors:
+        check_anchors(ROOT, {name: ((file, old, new),) for name, (file, old, new, _) in CASES.items()})
+        return
     subprocess.run(
         ["cargo", "test", "--locked", "--test", "gate_ha9_codex", "--no-run"],
         cwd=ROOT,

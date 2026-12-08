@@ -583,6 +583,8 @@ jobs:
       - uses: ./.github/actions/linux-nix
       - run: nix fmt -- --ci
         working-directory: ci
+      - name: Check source mutant anchors
+        run: nix shell --inputs-from ./ci nixpkgs#python3 -c python3 scripts/check-mutant-anchors.py
 
   client-build-probe:
     if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (github.event_name == 'workflow_dispatch' && inputs.client_build_probe) }}
