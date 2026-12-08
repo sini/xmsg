@@ -238,6 +238,10 @@ impl OwnerRuntimeConfig {
                     .acp_configuration
                     .as_ref()
                     .map_or(Duration::from_secs(3), |c| c.startup_timeout()),
+                onboarding_timeout: p
+                    .acp_configuration
+                    .as_ref()
+                    .map_or(Duration::ZERO, |c| c.onboarding_timeout()),
                 #[cfg(test)]
                 accept_probe: p.accept_probe.clone(),
                 environment: p
@@ -296,6 +300,7 @@ impl OwnerRuntimeConfig {
                 fixture_records: Some(policy.fixture_records()),
             },
             startup_timeout: policy.configuration.startup_timeout(),
+            onboarding_timeout: policy.configuration.onboarding_timeout(),
             #[cfg(test)]
             accept_probe: None,
             environment: Some(environment),
@@ -401,6 +406,8 @@ struct TrustedProgram {
     backend: crate::runtime_process::Backend,
     /// How long the launch waits for the runtime's ready report.
     startup_timeout: Duration,
+    /// How much longer it waits once a terminal starter reports an owner onboarding screen.
+    onboarding_timeout: Duration,
     environment: Option<Vec<(std::ffi::OsString, std::ffi::OsString)>>,
     #[cfg(test)]
     accept_probe: Option<PathBuf>,
@@ -782,6 +789,20 @@ pub(crate) fn open_stderr_log(directory: &Path) -> std::io::Result<File> {
 /// How long, in 10 ms polls, a failed launch waits for its runtime to exit before the abort.
 const RUNTIME_EXIT_POLLS: u32 = 300;
 
+/// How much longer serve waits for the ready report: the onboarding cap, once, and only when the
+/// first wait timed out with the runtime's marker reporting an owner onboarding screen.
+fn hello_extension(
+    hello: &Result<SupervisorHello, SupervisorError>,
+    directory: &Path,
+    onboarding_timeout: Duration,
+) -> Option<Duration> {
+    let timed_out =
+        matches!(hello, Err(SupervisorError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut);
+    (timed_out
+        && crate::runtime_process::StartupMarker::read(directory).is_some_and(|m| m.onboarding))
+    .then_some(onboarding_timeout)
+}
+
 fn startup_failure(
     startup: &Result<SupervisorHello, SupervisorError>,
     runtime: &mut Child,
@@ -1034,6 +1055,7 @@ impl SupervisorController {
         self.fixture_pause("before_spawn", 0)?;
         journal.commit_spawn_intent(&lease, clock()?)?;
         let startup_timeout = program.startup_timeout;
+        let onboarding_timeout = program.onboarding_timeout;
         // The one startup deadline runs from the spawn, as the runtime's own does.
         let startup_wait = std::time::Instant::now();
         let mut group = match OwnedProcessGroup::spawn(
@@ -1067,7 +1089,17 @@ impl SupervisorController {
             }
         }
         let startup = bootstrap.and_then(|()| {
-            read_frame_until::<SupervisorHello>(&group.startup, startup_wait + startup_timeout)
+            let hello =
+                read_frame_until::<SupervisorHello>(&group.startup, startup_wait + startup_timeout);
+            match hello_extension(&hello, &lock.directory, onboarding_timeout) {
+                // The runtime enforces its paused deadline itself; this only stops serve giving
+                // up on it first.
+                Some(extra) => read_frame_until::<SupervisorHello>(
+                    &group.startup,
+                    startup_wait + startup_timeout + extra,
+                ),
+                None => hello,
+            }
         });
         let hello: SupervisorHello = match startup {
             Ok(hello)

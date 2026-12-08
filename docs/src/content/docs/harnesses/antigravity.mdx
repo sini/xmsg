@@ -212,8 +212,11 @@ Only the owner can answer them. The executor never types into these screens
 and never accepts anything for you. It holds the starter prompt back and
 reports `blocked: { "reason": "owner_onboarding_required", "screen": … }`
 (`theme`, `terms` or `login`) in that generation's
-[Status attention](/reference/executor-contracts/#status-attention). Attach to
-the pane, complete onboarding, and the starter continues once the composer
-appears and clears the reason. If the startup deadline passes first, the launch
-fails as a startup timeout in the terminal composer phase and the reason stays
-on that generation. Onboard the profile once, then launch again.
+[Status attention](/reference/executor-contracts/#status-attention). The launch
+then waits for you to complete onboarding, for up to `onboarding_timeout_ms`
+(30 minutes by default), with its startup deadline paused. Today you complete it
+by attaching to the pane. Once the terminal product ships, Mission Control input
+to the pane will do it too. When the composer appears, the reason clears and the
+starter continues with the startup time that remained. If the onboarding wait
+runs out first, the launch fails as a startup timeout in the terminal composer
+phase and the reason stays on that generation.

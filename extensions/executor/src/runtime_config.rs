@@ -22,6 +22,9 @@ const MAX_PROGRAM: u64 = 1024 * 1024 * 1024;
 /// The default and the bounds of [`RuntimeConfig::startup_timeout_ms`].
 pub const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 30_000;
 const STARTUP_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 1_000..=600_000;
+/// The default and the bounds of [`RuntimeConfig::onboarding_timeout_ms`].
+pub const DEFAULT_ONBOARDING_TIMEOUT_MS: u64 = 30 * 60 * 1000;
+const ONBOARDING_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 1_000..=86_400_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -159,6 +162,11 @@ pub struct RuntimeConfig {
     /// [`DEFAULT_STARTUP_TIMEOUT_MS`]; a cold native start can take several seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_timeout_ms: Option<u64>,
+    /// How long a terminal starter waits for the owner at a harness's first-run onboarding
+    /// screen. The startup deadline is paused meanwhile. Defaults to
+    /// [`DEFAULT_ONBOARDING_TIMEOUT_MS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onboarding_timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_request_max_age_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -583,6 +591,13 @@ impl RuntimeConfig {
         )
     }
 
+    pub(crate) fn onboarding_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            self.onboarding_timeout_ms
+                .unwrap_or(DEFAULT_ONBOARDING_TIMEOUT_MS),
+        )
+    }
+
     /// Hashes owner launch settings; native effective inventory needs separate evidence.
     pub fn effective_digest(
         &self,
@@ -761,6 +776,12 @@ impl RuntimeConfig {
             .is_some_and(|ms| !STARTUP_TIMEOUT_MS.contains(&ms))
         {
             return Err("startup_timeout_ms: expected 1000 through 600000".into());
+        }
+        if self
+            .onboarding_timeout_ms
+            .is_some_and(|ms| !ONBOARDING_TIMEOUT_MS.contains(&ms))
+        {
+            return Err("onboarding_timeout_ms: expected 1000 through 86400000".into());
         }
         if let Some(bus) = &self.bus {
             bus.validate()
@@ -1083,6 +1104,7 @@ mod tests {
             launch_environment: Default::default(),
             owner_trust: false,
             startup_timeout_ms: None,
+            onboarding_timeout_ms: None,
             remote_request_max_age_secs: None,
             remote_clock_skew_secs: None,
             multiplexers: vec![],
@@ -1152,6 +1174,21 @@ mod tests {
             assert_eq!(config.validate().is_ok(), valid, "startup_timeout_ms {ms}");
         }
         config.startup_timeout_ms = None;
+        assert_eq!(config.onboarding_timeout().as_secs(), 30 * 60);
+        for (ms, valid) in [
+            (999, false),
+            (1_000, true),
+            (86_400_000, true),
+            (86_400_001, false),
+        ] {
+            config.onboarding_timeout_ms = Some(ms);
+            assert_eq!(
+                config.validate().is_ok(),
+                valid,
+                "onboarding_timeout_ms {ms}"
+            );
+        }
+        config.onboarding_timeout_ms = None;
         let mut old = serde_json::to_value(&config).unwrap();
         old.as_object_mut().unwrap().remove("bus");
         assert!(serde_json::from_value::<RuntimeConfig>(old)

@@ -110,39 +110,51 @@ fn starter_composer(harness: &Harness, pane: &str) -> Composer {
 }
 
 /// Waits for the starter composer, recording any onboarding screen in its way and clearing it
-/// once the composer appears. Sends no input. `Ok(false)` is the deadline passing.
+/// once the composer appears. Sends no input. From the first onboarding screen until the composer,
+/// the startup deadline is paused, bounded by `onboarding_cap`; the composer resumes it with the
+/// budget that remained, by moving `ready_by` on. `Ok(false)` is the deadline in force passing.
+#[allow(clippy::too_many_arguments)]
 fn await_starter_composer(
     adapter: &dyn MultiplexerAdapter,
     attach: &TerminalAttach,
     harness: &Harness,
-    ready_by: Instant,
+    ready_by: &mut Instant,
+    onboarding_cap: Duration,
+    expires: Instant,
     alive: impl Fn() -> bool,
     mut record: impl FnMut(Option<OnboardingScreen>) -> Result<(), SupervisorError>,
 ) -> Result<bool, SupervisorError> {
     let mut previous = false;
     let mut blocked = None;
+    let mut paused_at: Option<Instant> = None;
     loop {
-        if Instant::now() >= ready_by {
+        let deadline = match paused_at {
+            Some(at) => (at + onboarding_cap).min(expires),
+            None => *ready_by,
+        };
+        if Instant::now() >= deadline {
             return Ok(false);
         }
         if !alive() {
             return Err(SupervisorError::BackendUnavailable);
         }
-        let composer = adapter.composer(attach, harness, ready_by);
+        let composer = adapter.composer(attach, harness, deadline);
         if let Composer::Onboarding(screen) = composer {
+            paused_at.get_or_insert_with(Instant::now);
             if blocked != Some(screen) {
                 record(Some(screen))?;
                 blocked = Some(screen);
             }
         }
         if confirm_starter_composer(harness, &mut previous, composer == Composer::Ready) {
-            if blocked.is_some() {
+            if let Some(at) = paused_at {
+                *ready_by = (*ready_by + at.elapsed()).min(expires);
                 record(None)?;
             }
             return Ok(true);
         }
         std::thread::sleep(
-            ready_by
+            deadline
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(100)),
         );
@@ -728,7 +740,7 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         admission,
         mut startup,
         expires,
-        ready_by,
+        mut ready_by,
         startup_marker,
     } = launch;
     let identity = &manifest.identity;
@@ -911,10 +923,17 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
                 adapter.as_ref(),
                 &attach,
                 &harness,
-                ready_by,
+                &mut ready_by,
+                configuration.onboarding_timeout(),
+                expires,
                 || alive(attach.pid),
                 |screen| {
-                    retry_metadata(&mut journal, ready_by, |j| {
+                    if screen.is_some() && !startup_marker.onboarding {
+                        // Serve reads this to keep waiting past the paused startup deadline.
+                        startup_marker.onboarding = true;
+                        startup_marker.write(directory)?;
+                    }
+                    retry_metadata(&mut journal, Instant::now() + COMMAND_BOUND, |j| {
                         j.set_terminal_onboarding(identity, screen)
                     })
                 },
@@ -1548,17 +1567,23 @@ mod tests {
         }
     }
 
-    /// Runs the starter wait over `panes` for at most `within`, returning its outcome, the
-    /// onboarding records it made and the input it sent.
+    struct Wait {
+        outcome: Result<bool, SupervisorError>,
+        records: Vec<Option<OnboardingScreen>>,
+        inputs: usize,
+        elapsed: Duration,
+        /// How far the startup deadline moved on.
+        resumed_by: Duration,
+    }
+
+    /// Runs the starter wait over `panes` with a `startup` deadline and an `onboarding` cap,
+    /// returning its outcome, the onboarding records it made and the input it sent.
     fn starter_wait(
         harness: Harness,
         panes: &[&'static str],
-        within: Duration,
-    ) -> (
-        Result<bool, SupervisorError>,
-        Vec<Option<OnboardingScreen>>,
-        usize,
-    ) {
+        startup: Duration,
+        onboarding: Duration,
+    ) -> Wait {
         let adapter = Panes::new(panes);
         let attach = TerminalAttach {
             kind: MultiplexerKind::Tmux,
@@ -1569,18 +1594,29 @@ mod tests {
             command: "tmux -S /fixture attach -t fixture".into(),
         };
         let mut records = Vec::new();
+        let started = Instant::now();
+        let initial = started + startup;
+        let mut ready_by = initial;
         let outcome = await_starter_composer(
             &adapter,
             &attach,
             &harness,
-            Instant::now() + within,
+            &mut ready_by,
+            onboarding,
+            started + Duration::from_secs(3600),
             || true,
             |screen| {
                 records.push(screen);
                 Ok(())
             },
         );
-        (outcome, records, adapter.inputs.get())
+        Wait {
+            outcome,
+            records,
+            inputs: adapter.inputs.get(),
+            elapsed: started.elapsed(),
+            resumed_by: ready_by - initial,
+        }
     }
 
     const AGY_THEME: &str = include_str!("../fixtures/panes/agy-onboarding-theme.txt");
@@ -1602,24 +1638,32 @@ mod tests {
                 starter_composer(&Harness::Agy, pane),
                 Composer::Onboarding(screen)
             );
-            let (outcome, records, inputs) =
-                starter_wait(Harness::Agy, &[pane], Duration::from_millis(300));
-            assert!(matches!(outcome, Ok(false)), "{screen:?} did not time out");
-            assert_eq!(records, [Some(screen)], "{screen:?}");
-            assert_eq!(inputs, 0, "input was sent to the {screen:?} screen");
+            let wait = starter_wait(
+                Harness::Agy,
+                &[pane],
+                Duration::from_millis(300),
+                Duration::from_millis(300),
+            );
+            assert!(
+                matches!(wait.outcome, Ok(false)),
+                "{screen:?} did not time out"
+            );
+            assert_eq!(wait.records, [Some(screen)], "{screen:?}");
+            assert_eq!(wait.inputs, 0, "input was sent to the {screen:?} screen");
         }
     }
 
     #[test]
     fn terminal_starter_clears_onboarding_once_the_agy_composer_appears() {
-        let (outcome, records, inputs) = starter_wait(
+        let wait = starter_wait(
             Harness::Agy,
             &[AGY_THEME, AGY_THEME, AGY_TERMS, AGY_LOGIN, "", AGY_COMPOSER],
             Duration::from_secs(5),
+            Duration::from_secs(5),
         );
-        assert!(matches!(outcome, Ok(true)));
+        assert!(matches!(wait.outcome, Ok(true)));
         assert_eq!(
-            records,
+            wait.records,
             [
                 Some(OnboardingScreen::Theme),
                 Some(OnboardingScreen::Terms),
@@ -1627,7 +1671,7 @@ mod tests {
                 None
             ]
         );
-        assert_eq!(inputs, 0);
+        assert_eq!(wait.inputs, 0);
     }
 
     #[test]
@@ -1639,11 +1683,16 @@ mod tests {
             (Harness::Codex, ["", codex]),
             (Harness::Claude, ["", claude]),
         ] {
-            let (outcome, records, inputs) =
-                starter_wait(harness.clone(), &panes, Duration::from_secs(5));
-            assert!(matches!(outcome, Ok(true)), "{harness:?}");
-            assert!(records.is_empty(), "{harness:?}");
-            assert_eq!(inputs, 0, "{harness:?}");
+            let wait = starter_wait(
+                harness.clone(),
+                &panes,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            );
+            assert!(matches!(wait.outcome, Ok(true)), "{harness:?}");
+            assert!(wait.records.is_empty(), "{harness:?}");
+            assert_eq!(wait.inputs, 0, "{harness:?}");
+            assert_eq!(wait.resumed_by, Duration::ZERO, "{harness:?}");
         }
         // The agy screens' text is no onboarding block for another harness, and the Codex and
         // Claude dialogs stay a plain wait.
@@ -1661,6 +1710,77 @@ mod tests {
             ),
         ] {
             assert_eq!(starter_composer(&harness, &pane), Composer::Loading);
+        }
+    }
+
+    #[test]
+    fn terminal_starter_onboarding_pauses_the_startup_deadline_until_the_composer() {
+        // About 800 ms at the theme screen against a 300 ms startup deadline.
+        let mut panes = vec![AGY_THEME; 8];
+        panes.extend(["", AGY_COMPOSER]);
+        let wait = starter_wait(
+            Harness::Agy,
+            &panes,
+            Duration::from_millis(300),
+            Duration::from_secs(5),
+        );
+        assert!(
+            matches!(wait.outcome, Ok(true)),
+            "the startup deadline ran while the owner was onboarding"
+        );
+        assert!(wait.elapsed > Duration::from_millis(300));
+        assert_eq!(wait.records, [Some(OnboardingScreen::Theme), None]);
+        assert_eq!(wait.inputs, 0, "input was sent before the composer");
+        // The composer resumes the deadline with the budget that remained.
+        assert!(
+            wait.resumed_by >= Duration::from_millis(600),
+            "{:?}",
+            wait.resumed_by
+        );
+    }
+
+    #[test]
+    fn terminal_starter_onboarding_wait_is_capped() {
+        let wait = starter_wait(
+            Harness::Agy,
+            &[AGY_TERMS],
+            Duration::from_millis(200),
+            Duration::from_millis(700),
+        );
+        assert!(matches!(wait.outcome, Ok(false)));
+        assert!(
+            wait.elapsed >= Duration::from_millis(700),
+            "gave up before the onboarding cap: {:?}",
+            wait.elapsed
+        );
+        assert!(
+            wait.elapsed < Duration::from_millis(1_500),
+            "waited past the onboarding cap: {:?}",
+            wait.elapsed
+        );
+        // The reason stays recorded for the generation that timed out.
+        assert_eq!(wait.records, [Some(OnboardingScreen::Terms)]);
+        assert_eq!(wait.inputs, 0);
+    }
+
+    #[test]
+    fn terminal_starter_without_onboarding_keeps_its_startup_deadline() {
+        for harness in [Harness::Agy, Harness::Codex, Harness::Claude] {
+            let wait = starter_wait(
+                harness.clone(),
+                &[""],
+                Duration::from_millis(300),
+                Duration::from_secs(5),
+            );
+            assert!(matches!(wait.outcome, Ok(false)), "{harness:?}");
+            assert!(
+                wait.elapsed >= Duration::from_millis(300)
+                    && wait.elapsed < Duration::from_millis(1_000),
+                "{harness:?} {:?}",
+                wait.elapsed
+            );
+            assert!(wait.records.is_empty(), "{harness:?}");
+            assert_eq!(wait.resumed_by, Duration::ZERO, "{harness:?}");
         }
     }
 

@@ -48,6 +48,9 @@ pub(crate) struct StartupMarker {
     pub(crate) adapter_exited: bool,
     pub(crate) adapter_status: Option<i32>,
     pub(crate) timed_out: bool,
+    /// A terminal starter met an owner onboarding screen, which pauses its startup deadline.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) onboarding: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) scope_failure: Option<crate::supervisor::SystemdScopeFailure>,
 }
@@ -164,6 +167,7 @@ fn run_session(
         adapter_status: None,
         adapter_exited: false,
         timed_out: false,
+        onboarding: false,
         scope_failure: None,
     };
     marker.write(&directory)?;
