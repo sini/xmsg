@@ -90,6 +90,9 @@ fn collector_peer(observe_public: bool, targets: Option<Vec<String>>) -> PeerCon
 fn obs(dir: &TempDir, session_id: &str, gen: &str, rel_cwd: &str) -> Observation {
     let cwd = dir.path().join(rel_cwd);
     std::fs::create_dir_all(&cwd).unwrap();
+    // An observation carries the live process's canonical cwd; Darwin's temp dir is under the
+    // /var -> /private/var symlink.
+    let cwd = std::fs::canonicalize(cwd).unwrap();
     let pid = std::process::id();
     let live = std::path::Path::new(xmsg::process::LIVE_PROC_ROOT);
     Observation {

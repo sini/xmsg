@@ -1335,8 +1335,10 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
     }
     let mut good = ControlRequest::dispatch("real-acp".into(), "only fake brief".into());
     if expired_permission {
-        // Leave bootstrap time independent of the synthetic expiration below.
-        good.deadline = Some(now + if notified { 20 } else { 90 });
+        // Leave bootstrap time independent of the expiration below. The notified request expires
+        // for real at this deadline, after a scratch bus starts and registers; on a loaded hosted
+        // runner that bootstrap took about 19 s, so the deadline leaves a minute.
+        good.deadline = Some(now + if notified { 60 } else { 90 });
     }
     if prelaunch_failure {
         good.target = Some(Target::Team {
@@ -2778,10 +2780,14 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
                 std::thread::sleep(Duration::from_millis(30));
             }
         }
+        // A notified request is answered only at its real deadline, so wait from that deadline.
+        let until_deadline = good.deadline.filter(|_| notified).map_or(0, |deadline| {
+            u64::try_from(deadline - crate::runtime_process::unix_now().unwrap()).unwrap_or(0)
+        });
         let mut denied = accept_fixture_within(
             &buffer_barrier,
             "native permission answer",
-            Duration::from_secs(30),
+            Duration::from_secs(30 + until_deadline),
         )
         .unwrap_or_else(|_| {
             panic!(
