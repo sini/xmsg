@@ -1,0 +1,94 @@
+---
+title: Run a teammate from an agent
+description: Spawn a local Codex teammate, monitor its executor status, and collect its result from xmsg MCP.
+---
+
+Use this workflow from an orchestrator agent's ordinary xmsg MCP connection.
+The owner needs an executor running with [owner trust](/reference/executor-contracts/#owner-trust)
+and a configured Codex team template. The examples use `codex-review`. Use
+the team ID the owner actually configured.
+
+Configure the parent MCP process with
+`xmsg mcp --executor-lifecycle-socket <absolute-private-socket-path>`.
+Check that the MCP tool list includes `spawn`, `status`, `stop`, and `result`
+before starting. The tools apply the owner's configured grants and limits.
+Every same-UID agent that uses this route has the executor's `owner`
+authority. The executor's separate content MCP provides messaging tools.
+
+## Spawn a Codex teammate
+
+Call `spawn` with a new request ID and the task brief:
+
+```json
+{
+  "request_id": "review-spawn-1",
+  "team_id": "codex-review",
+  "brief": "Review the changes in your worktree. Report findings and any checks you ran."
+}
+```
+
+Save the returned `execution` reference. It contains `executor`, `session_id`,
+and `generation`. A receipt can arrive before the teammate starts or
+registers on xmsg. If the tool reports `effect_unknown`, retry with the same
+arguments and request ID from the same xmsg address to recover the original
+receipt.
+
+## Watch status and stalls
+
+Pass the execution fields to `status` with a new request ID for each fresh
+observation. For example, if the returned reference identifies `session-7`
+generation 1:
+
+```json
+{
+  "request_id": "review-status-1",
+  "session_id": "session-7",
+  "generation": 1
+}
+```
+
+Include the returned `executor` when using a named selector. Omitting it
+selects the configured local executor. Check `status_report.ready` and
+`status_report.address` before sending work over the bus. Continue using the
+same execution generation. If it has been replaced, get the new reference
+from the owner before taking further action.
+
+When the executor records a stall, `status_report.attention.stall` carries
+the reason and `last_activity`:
+
+| Reason or field | What to do |
+| --- | --- |
+| `provider_refusal` | Tell the owner the provider refused. Use the recorded reason to decide whether the assignment needs review. |
+| `awaiting_approval` | Surface the pending request to the owner through the configured approval channel. |
+| `process_exit` | Check the final status and result before deciding how to recover. |
+| `notice_exhausted: true` | The lead notice exhausted its delivery attempts. Read the stall from Status or Mission Control Requests and follow up directly. |
+
+Lead notifications depend on the owner's `control.stall_leads` mapping.
+Keep checking Status even if no notice arrives. `notice_registration_refused`
+indicates the daemon refused the notice service's registration. The
+[stall notice reference](/reference/executor-contracts/#planned-teammate-stall-signals)
+describes the team's notice configuration.
+
+## Collect the result
+
+Call `result` with a fresh request ID and the same execution reference. Read
+the normalized outcome and summary. A pending or unavailable result calls for
+another Status check. A turn ending does not prove the work is complete.
+If you need to end the teammate early, call `stop` on that exact generation.
+Use Status to confirm the outcome.
+
+## Track a completion reply
+
+Awaited replies are planned. Once available, a parent using the ordinary
+xmsg MCP can track a same-node follow-up separately from the launch. After Status
+reports a registered address, call `send` with that exact address, the
+follow-up, and `awaits_reply: true`. Save the returned `message_id`.
+
+Using an xmsg MCP connection that exposes the completion flag, the intended
+teammate can call `reply` on that message or a descendant in its reply thread
+with `completes: true` once the work is done. An ordinary progress reply keeps
+the assignment open. A marked completion closes the message assignment.
+Use executor `result` separately to collect the execution outcome.
+
+Managed teammates continue to use executor stall detection. The planned
+unanswered-message idle notice is for unmanaged Codex sessions.
