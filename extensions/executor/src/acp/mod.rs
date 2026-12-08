@@ -112,7 +112,7 @@ impl Adapter {
         match self.harness {
             Harness::Claude => claude::approval_mode(mode),
             Harness::Codex => codex::approval_mode(mode),
-            Harness::Agy => false,
+            Harness::Agy => agy::approval_mode(mode),
             Harness::Demo => mode == "review",
         }
     }

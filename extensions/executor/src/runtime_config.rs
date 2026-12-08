@@ -466,6 +466,19 @@ impl RuntimeConfig {
             }
         }
         for d in &self.control.defaults {
+            if d.resolved.harness == crate::protocol::Harness::Agy
+                && d.resolved.profile.mode != crate::capability::TrustProfile::Unsafe
+                && self.program_for(&d.resolved).ok().is_some_and(|p| {
+                    p.arguments
+                        .iter()
+                        .any(|arg| arg.split('=').next() == Some("--dangerously-skip-permissions"))
+                })
+            {
+                return Some(format!(
+                    "team {} needs an owner-selected unsafe profile to skip agy permissions",
+                    d.team_id
+                ));
+            }
             let EnvironmentBackend::Multiplexer { adapter } = d.resolved.environment.backend else {
                 continue;
             };
@@ -1331,5 +1344,120 @@ mod tests {
                 "{approval}"
             );
         }
+    }
+
+    #[test]
+    fn safe_agy_acp_profile_refuses_dangerously_skip_permissions() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = minimal(root.path());
+        config.programs[0].pin_id = "agy-acp-v1".into();
+        config.programs[0].arguments = vec!["acp".into(), "--dangerously-skip-permissions".into()];
+        config.programs[0].native_mode = "default".into();
+        config.programs[0].model = crate::protocol::Model {
+            provider: "google".into(),
+            name: "gemini-4-neon-high".into(),
+        };
+        config.programs[0].native_model_id = "gemini-4-neon-high".into();
+        let mut default_team: crate::control::DispatchTemplate = serde_json::from_value(serde_json::json!({
+            "team_id": "agy-safe",
+            "profile_id": "agy-safe-profile",
+            "lifecycle_verbs": ["stop", "status", "result"],
+            "resolved": {
+                "harness": "agy",
+                "model": {"provider": "google", "name": "gemini-4-neon-high"},
+                "environment": {
+                    "id": "agy-safe",
+                    "executor": "local",
+                    "host": "local",
+                    "project": "repo",
+                    "profile": "agy-safe-profile",
+                    "backend": "headless"
+                },
+                "profile": {
+                    "mode": "safe",
+                    "owner_selection_required": false,
+                    "protections": {
+                        "hard_denials": {"state": "unknown", "reason": "unproven"},
+                        "approval_checkpoints": {"state": "unknown", "reason": "unproven"}
+                    }
+                },
+                "qualification": {
+                    "pin_id": "agy-acp-v1",
+                    "adapter_version": "1.5.10",
+                    "runtime_version": "1.5.10",
+                    "protocol_version": 1,
+                    "profile": "safe",
+                    "native_mode": "default",
+                    "review_mode": "approval_channel_only",
+                    "protocol_schema": "1",
+                    "model": {"provider": "google", "name": "gemini-4-neon-high"},
+                    "effective_config_digest": "sha256:test"
+                },
+                "workspace": {
+                    "repo_identity": "repo",
+                    "destination_selector": "dest",
+                    "base_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "context_refs": []
+                },
+                "required_capabilities": [],
+                "budget": {"worker_slots": 1, "reviewer_slots": 0, "max_wall_ms": 60000, "max_content_bytes": 65536, "max_prompt_turns": 1}
+            }
+        }))
+        .unwrap();
+        let ws_path = root.path().join("ws");
+        std::fs::create_dir_all(&ws_path).unwrap();
+        config.workspaces.push(WorkspaceConfig {
+            repo_id: "repo".into(),
+            destination_selector: "dest".into(),
+            repository: ws_path.clone(),
+            approved_root: ws_path,
+            base_revision: "a".repeat(40),
+        });
+        config.control.profiles = serde_json::from_value(serde_json::json!([
+            {
+                "id": "agy-safe-profile",
+                "revision": "1",
+                "project": "repo",
+                "harness": "agy",
+                "environment": "agy-safe",
+                "mode": "safe",
+                "enabled": true,
+                "owner_selected": false
+            },
+            {
+                "id": "agy-unsafe-profile",
+                "revision": "1",
+                "project": "repo",
+                "harness": "agy",
+                "environment": "agy-safe",
+                "mode": "unsafe",
+                "enabled": true,
+                "owner_selected": true
+            }
+        ]))
+        .unwrap();
+        config.control.defaults = vec![default_team.clone()];
+        let err = config.validate_detailed().unwrap_err();
+        assert!(
+            err.contains("needs an owner-selected unsafe profile to skip agy permissions"),
+            "got: {err}"
+        );
+        assert_eq!(config.validate(), Err(ErrorCode::InvalidConfiguration));
+
+        // Removing --dangerously-skip-permissions from the SAFE profile validates cleanly.
+        config.programs[0].arguments = vec!["acp".into()];
+        assert_eq!(config.validate_detailed(), Ok(()));
+        assert_eq!(config.validate(), Ok(()));
+
+        // An UNSAFE profile may pass --dangerously-skip-permissions.
+        default_team.profile_id = "agy-unsafe-profile".into();
+        default_team.resolved.environment.profile = "agy-unsafe-profile".into();
+        default_team.resolved.profile.mode = crate::capability::TrustProfile::Unsafe;
+        default_team.resolved.profile.owner_selection_required = true;
+        default_team.resolved.qualification.profile = crate::capability::TrustProfile::Unsafe;
+        config.owner_trust = true;
+        config.programs[0].arguments = vec!["acp".into(), "--dangerously-skip-permissions".into()];
+        config.control.defaults = vec![default_team];
+        assert_eq!(config.validate_detailed(), Ok(()));
     }
 }

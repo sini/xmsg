@@ -371,7 +371,10 @@ fn unsafe_and_unknown_modes_cannot_be_requested_as_approval_modes() {
         (Harness::Claude, "bypassPermissions"),
         (Harness::Codex, "agent"),
         (Harness::Codex, "agent-full-access"),
-        (Harness::Agy, "default"),
+        (Harness::Agy, "accept-edits"),
+        (Harness::Agy, "auto"),
+        (Harness::Agy, "plan"),
+        (Harness::Agy, "unknown"),
     ] {
         let mut driver = session(harness);
         assert_eq!(
@@ -1435,4 +1438,44 @@ fn without_owner_trust_agy_has_no_mode_or_model_and_cannot_prompt() {
             text: "fixture".into(),
         })
         .is_err());
+}
+
+#[test]
+fn agy_safe_mode_accepts_default_and_parks_permission_requests() {
+    let agy = Adapter::for_pin(&pin(Harness::Agy))
+        .unwrap()
+        .owner_trust(None, "gemini-4-neon-high");
+    let (mut driver, _) = owner_session(agy);
+    assert_eq!(set_mode(&mut driver, "auto").unwrap_err(), Error::Mode);
+    set_mode(&mut driver, "default").unwrap();
+    assert!(driver.approval_mode_observed());
+    assert_eq!(
+        driver
+            .begin(Command::SetModel {
+                native_session_id: "native".into(),
+                model_id: "gemini-4-neon-high".into(),
+            })
+            .unwrap_err(),
+        Error::Unsupported
+    );
+    let _prompt_frame = request(
+        driver
+            .begin(Command::Prompt {
+                native_session_id: "native".into(),
+                turn_id: "t-agy-safe".into(),
+                text: "fixture".into(),
+            })
+            .unwrap(),
+    );
+    let events = driver.observe(permission(77)).unwrap();
+    assert!(matches!(
+        &events[..],
+        [Event::PendingPermission { request_id, turn_id, options, .. }]
+            if *request_id == RequestId::Number(77)
+                && turn_id == "t-agy-safe"
+                && options.len() == 3
+    ));
+    assert!(driver
+        .outstanding_permission(&RequestId::Number(77))
+        .is_some());
 }

@@ -334,7 +334,8 @@
         "per-call parent principal binding without ambient authority",
         "native ask/manual mode verified before prompt and after resume",
         "effective reviewer tools/hooks/customizations absent after new and load",
-        "real steer/interrupt/resume effects on the exact pin and model"
+        "real steer/interrupt/resume effects on the exact pin and model",
+        "form elicitation / typed choices unsupported at initialize on agy 1.5.10"
       ]
     },
     {
