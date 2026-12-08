@@ -159,6 +159,10 @@ The journal keeps its own copy of `control`, and admission reads that copy. When
 | higher | the file's `control` replaces the journal's copy at start, audited as `policy_changed` by `owner-config`; admission then reports the new `policy_revision`. It refuses instead if it would re-enable a revoked profile (below) |
 | lower | `serve` refuses to start rather than roll the journal back |
 
+After `ReplacePolicy`, a running owner-trust executor returns
+`not_supported` for new dispatches until it restarts with the updated
+configuration. Startup rebuilds the eligibility cache from the owner file.
+
 A runtime admin command (`ReplacePolicy`, `owner-disable`, a profile revocation)
 raises the journal's revision, so the next `serve` start refuses until the owner's
 configuration file carries the change at a higher revision. Adoption takes the
