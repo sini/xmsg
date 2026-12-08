@@ -2841,26 +2841,12 @@ async fn send_impl(
             ));
         }
     }
-    if matches!(mode, SendMode::Ordinary { awaits_reply: true }) {
-        if matches!(sender, Sender::Anonymous(_)) || state.is_leaf() {
-            return Err(AppError::BadRequest(
-                "awaits_reply requires a local reply-capable sender".into(),
-            ));
-        }
-        let resolved_node = resolve_send_node(state, node)?;
-        let remote = match (resolved_node.as_deref(), state.fed_state.as_ref()) {
-            (Some(node), _) => node != state.node_name,
-            (None, Some(fed)) => !matches!(
-                crate::mesh::resolve(state, fed, target_ref).await?,
-                Dest::Local
-            ),
-            (None, None) => false,
-        };
-        if remote {
-            return Err(AppError::BadRequest(
-                "awaits_reply requires a same-node recipient".into(),
-            ));
-        }
+    if matches!(mode, SendMode::Ordinary { awaits_reply: true })
+        && matches!(sender, Sender::Anonymous(_))
+    {
+        return Err(AppError::BadRequest(
+            "awaits_reply requires a local reply-capable sender".into(),
+        ));
     }
     let from_name = sender.label(&state.node_name)?;
     let principal = sender.idempotency_principal();
@@ -3002,7 +2988,9 @@ async fn deliver_send(
     let expires_at = mode.expires_at();
     validate_service_expiry(expires_at)?;
     let awaits_reply = matches!(mode, SendMode::Ordinary { awaits_reply: true });
-    prepare_attachment_refs(state, sender, refs).await?;
+    if !awaits_reply {
+        prepare_attachment_refs(state, sender, refs).await?;
+    }
     let (target_ref, node) = parse_to(to)?;
     let from_name = from_name.to_string();
     let (ret_harness, ret_session_id) = sender.inbox();
@@ -3010,6 +2998,20 @@ async fn deliver_send(
 
     let resolved_node = resolve_send_node(state, node)?;
     let mut dest = if awaits_reply {
+        let remote = match (resolved_node.as_deref(), state.fed_state.as_ref()) {
+            (Some(node), _) => node != state.node_name,
+            (None, Some(fed)) => !matches!(
+                crate::mesh::resolve(state, fed, target_ref).await?,
+                Dest::Local
+            ),
+            (None, None) => false,
+        };
+        if remote {
+            return Err(AppError::BadRequest(
+                "awaits_reply requires a same-node recipient".into(),
+            ));
+        }
+        prepare_attachment_refs(state, sender, refs).await?;
         Dest::Local
     } else {
         match (resolved_node.as_deref(), state.fed_state.as_ref()) {
