@@ -2869,6 +2869,7 @@ mod u5b_audit {
         let _ = receive(&mut socket).await;
 
         // Two reads in the same minute coalesce into one row in community_reads.
+        avoid_minute_boundary().await;
         for id in [2u32, 3u32] {
             send_json(
                 &mut socket,
@@ -3442,6 +3443,7 @@ mod u5b_audit {
             .record;
 
         // M6 + M14: two `ok` reads in the same minute coalesce and sum bytes; minute = last_at / 60 (not seconds).
+        avoid_minute_boundary().await;
         issuer
             .authority
             .audit_community_read(&record, "transcript", "node-a", "m-coal", 111, "ok")
@@ -3600,6 +3602,7 @@ mod u5b_audit {
         )
         .await;
         let _ = receive(&mut socket).await;
+        avoid_minute_boundary().await;
         for i in 0..30 {
             send_json(
                 &mut socket,
@@ -3745,5 +3748,12 @@ mod u5b_audit {
             inflight_count, 1,
             "D3: in-flight harness_transcript rate_limited refusal must be audited"
         );
+    }
+
+    async fn avoid_minute_boundary() {
+        let rem = crate::storage::now_epoch_secs().rem_euclid(60);
+        if rem >= 54 {
+            tokio::time::sleep(std::time::Duration::from_secs((61 - rem) as u64)).await;
+        }
     }
 }
