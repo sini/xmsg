@@ -1174,17 +1174,100 @@ fn run_register_codex(args: RegisterCodexArgs) {
     }
 }
 
+enum AgyRegisterAttempt {
+    Ok,
+    Refused(String),
+}
+
+fn send_agy_registration(
+    sock_path: &std::path::Path,
+    conv_id: &str,
+    ls_addr: &str,
+    csrf_token: &str,
+    label: &str,
+) -> Result<AgyRegisterAttempt, Box<dyn std::error::Error>> {
+    let my_uid = xmsg::agent::current_uid();
+    if let Some(parent) = sock_path.parent() {
+        xmsg::agent::ensure_secure_socket_dir(parent, my_uid)?;
+    }
+
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(sock_path)?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+
+    let payload = serde_json::json!({
+        "conversation_id": conv_id,
+        "ls_address": ls_addr,
+        "csrf_token": csrf_token,
+        "label": label,
+        "env": xmsg::locator::own_environment(),
+    });
+
+    writeln!(stream, "{payload}")?;
+    stream.flush()?;
+
+    let mut resp = String::new();
+    let n = BufReader::new(stream).read_line(&mut resp)?;
+    if n == 0 {
+        return Err("empty registration response".into());
+    }
+    let val = serde_json::from_str::<serde_json::Value>(&resp)?;
+    match val.get("status").and_then(|s| s.as_str()) {
+        Some("ok") => Ok(AgyRegisterAttempt::Ok),
+        Some("error") => {
+            let detail = val
+                .get("detail")
+                .and_then(|d| d.as_str())
+                .or_else(|| val.get("error").and_then(|e| e.as_str()))
+                .unwrap_or("unknown error");
+            Ok(AgyRegisterAttempt::Refused(detail.to_string()))
+        }
+        _ => Err("unexpected registration response".into()),
+    }
+}
+
+fn agy_registration_ephemeral(args: &RegisterAgyArgs, detail: Option<&str>) -> String {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("xmsg"));
+    let exe_str = exe.to_string_lossy();
+    let sock_arg = match &args.sock {
+        Some(s) => format!(" --sock {}", s.display()),
+        None => String::new(),
+    };
+    let label_arg = if args.label != "agy" {
+        let escaped = if args
+            .label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            args.label.clone()
+        } else {
+            format!("'{}'", args.label.replace('\'', "'\\''"))
+        };
+        format!(" --label {escaped}")
+    } else {
+        String::new()
+    };
+    match detail {
+        Some(detail) => format!(
+            "xmsg registration check failed ({detail}). Please run `{} register agy{}{}` before anything else. This is xmsg's automatic registration request and needs no reply.",
+            exe_str, sock_arg, label_arg
+        ),
+        None => format!(
+            "Please run `{} register agy{}{}` before anything else. This is xmsg's automatic registration request and needs no reply.",
+            exe_str, sock_arg, label_arg
+        ),
+    }
+}
+
 fn run_register_agy(args: RegisterAgyArgs) -> Result<(), Box<dyn std::error::Error>> {
     if args.hook {
         return run_hook_agy(args);
     }
 
-    enum RegisterAttempt {
-        Ok,
-        Refused(String),
-    }
-
-    let result = (|| -> Result<RegisterAttempt, Box<dyn std::error::Error>> {
+    let result = (|| -> Result<AgyRegisterAttempt, Box<dyn std::error::Error>> {
         let conv_id = std::env::var("ANTIGRAVITY_CONVERSATION_ID")
             .map_err(|_| "ANTIGRAVITY_CONVERSATION_ID not set")?;
         let ls_addr = std::env::var("ANTIGRAVITY_LS_ADDRESS")
@@ -1197,53 +1280,16 @@ fn run_register_agy(args: RegisterAgyArgs) -> Result<(), Box<dyn std::error::Err
             None => xmsg::agent::default_register_sock_path()?,
         };
 
-        let my_uid = xmsg::agent::current_uid();
-        if let Some(parent) = sock_path.parent() {
-            xmsg::agent::ensure_secure_socket_dir(parent, my_uid)?;
-        }
-
-        use std::io::{Read, Write};
-        use std::os::unix::net::UnixStream;
-
-        let mut stream = UnixStream::connect(&sock_path)?;
-        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-
-        let payload = serde_json::json!({
-            "conversation_id": conv_id,
-            "ls_address": ls_addr,
-            "csrf_token": csrf_token,
-            "label": args.label,
-            "env": xmsg::locator::own_environment(),
-        });
-
-        writeln!(stream, "{payload}")?;
-        stream.flush()?;
-
-        let mut resp = String::new();
-        let _ = stream.read_to_string(&mut resp);
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&resp) {
-            if val.get("status").and_then(|s| s.as_str()) == Some("error") {
-                let detail = val
-                    .get("detail")
-                    .and_then(|d| d.as_str())
-                    .or_else(|| val.get("error").and_then(|e| e.as_str()))
-                    .unwrap_or("unknown error");
-                return Ok(RegisterAttempt::Refused(format!(
-                    "registration rejected by server: {detail}"
-                )));
-            }
-        }
-        Ok(RegisterAttempt::Ok)
+        send_agy_registration(&sock_path, &conv_id, &ls_addr, &csrf_token, &args.label)
     })();
 
     match result {
-        Ok(RegisterAttempt::Ok) => {
+        Ok(AgyRegisterAttempt::Ok) => {
             println!("{{\"injectSteps\":[]}}");
             Ok(())
         }
-        Ok(RegisterAttempt::Refused(msg)) => {
-            eprintln!("xmsg register agy error: {msg}");
+        Ok(AgyRegisterAttempt::Refused(detail)) => {
+            eprintln!("xmsg register agy error: registration rejected by server: {detail}");
             std::process::exit(1);
         }
         Err(e) => {
@@ -1605,7 +1651,44 @@ fn run_hook_agy(args: RegisterAgyArgs) -> Result<(), Box<dyn std::error::Error>>
         },
     };
 
-    let check = match check_session_has_credentials(&sock_path, &conv_id, &args.url, &args.label) {
+    let check = check_session_has_credentials(&sock_path, &conv_id, &args.url, &args.label);
+    if let Ok(ref res) = check {
+        if res.has_credentials {
+            println!("{{}}");
+            return Ok(());
+        }
+    }
+
+    let ls_addr = std::env::var("ANTIGRAVITY_LS_ADDRESS")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let csrf_token = std::env::var("ANTIGRAVITY_CSRF_TOKEN")
+        .ok()
+        .filter(|v| !v.is_empty());
+    if let (Some(ls_addr), Some(csrf_token)) = (ls_addr, csrf_token) {
+        match send_agy_registration(&sock_path, &conv_id, &ls_addr, &csrf_token, &args.label) {
+            Ok(AgyRegisterAttempt::Ok) => {
+                println!("{{}}");
+                return Ok(());
+            }
+            Ok(AgyRegisterAttempt::Refused(detail)) => {
+                eprintln!("xmsg register agy notice: {detail}");
+                let ephemeral = agy_registration_ephemeral(&args, Some(&detail));
+                let resp = serde_json::json!({
+                    "injectSteps": [
+                        {
+                            "ephemeralMessage": ephemeral
+                        }
+                    ]
+                });
+                println!("{resp}");
+                return Ok(());
+            }
+            Err(_) => {}
+        }
+    }
+
+    let check = match check {
         Ok(res) => res,
         Err(e) => {
             eprintln!("xmsg register agy notice: failed to check credentials: {e}");
@@ -1617,39 +1700,10 @@ fn run_hook_agy(args: RegisterAgyArgs) -> Result<(), Box<dyn std::error::Error>>
     if check.has_credentials || check.stand_down {
         println!("{{}}");
     } else {
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("xmsg"));
-        let exe_str = exe.to_string_lossy();
-        let sock_arg = match &args.sock {
-            Some(s) => format!(" --sock {}", s.display()),
-            None => String::new(),
-        };
-        let label_arg = if args.label != "agy" {
-            let escaped = if args
-                .label
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            {
-                args.label.clone()
-            } else {
-                format!("'{}'", args.label.replace('\'', "'\\''"))
-            };
-            format!(" --label {escaped}")
-        } else {
-            String::new()
-        };
-        let ephemeral = match check.refusal_detail {
-            Some(ref detail) => {
-                eprintln!("xmsg register agy notice: {detail}");
-                format!(
-                    "xmsg registration check failed ({detail}). Please run `{} register agy{}{}` before anything else. This is xmsg's automatic registration request and needs no reply.",
-                    exe_str, sock_arg, label_arg
-                )
-            }
-            None => format!(
-                "Please run `{} register agy{}{}` before anything else. This is xmsg's automatic registration request and needs no reply.",
-                exe_str, sock_arg, label_arg
-            ),
-        };
+        if let Some(ref detail) = check.refusal_detail {
+            eprintln!("xmsg register agy notice: {detail}");
+        }
+        let ephemeral = agy_registration_ephemeral(&args, check.refusal_detail.as_deref());
         let resp = serde_json::json!({
             "injectSteps": [
                 {

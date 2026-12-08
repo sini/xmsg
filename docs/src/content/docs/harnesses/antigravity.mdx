@@ -41,9 +41,10 @@ Mission Control access, node opt-in, audit, and the federated route are planned.
    The session is then immediately addressable by its conversation UUID (`registered: false`).
    Messages to it wait in `agy_pending_messages` (`outcome: "queued"`).
 2. **Stage 2 — Credential capture & FIFO flush:**
-   Then `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are registered. The Linux in-process
-   command watcher can do this automatically. Otherwise the model runs `xmsg register agy`. Then
-   `xmsg` does three things:
+   Then `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are registered. The `PreInvocation`
+   hook registers them automatically when present in its environment, and the Linux in-process
+   command watcher can also capture them from descendant tool commands. Otherwise the model runs
+   `xmsg register agy`. Then `xmsg` does three things:
    - It stores the credentials only in memory.
    - It admits the subagents that the parent's `.system_generated/subagents/*.json` descriptors
      name. A successful registration response means those child bindings are ready, so a caller
@@ -67,10 +68,14 @@ Mission Control access, node opt-in, audit, and the federated route are planned.
   exits; a holderless lock file is a finished conversation. It copies **only** `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`
   into memory. While Arm A watches on the first turn, the `PreInvocation` hook does nothing (it
   prints `{}`).
-- **Sandbox Fallback (Arm B′):** Arm B′ applies in a Linux sandbox where `/proc` is not
-  readable, when a turn ends without a shell command, and on macOS until the watcher above ships. There,
-  `xmsg register agy --hook --event pre-invocation` returns an `ephemeralMessage`. The message
-  tells the model to run `xmsg register agy` first.
+- **PreInvocation hook registration:** On any platform, when `ANTIGRAVITY_LS_ADDRESS` and
+  `ANTIGRAVITY_CSRF_TOKEN` are present in the `PreInvocation` hook environment and the session has
+  no fresh credentials yet, `xmsg register agy --hook --event pre-invocation` registers them
+  automatically through the same presence-lock and ancestry checks and prints `{}`.
+- **Sandbox Fallback (Arm B′):** Arm B′ applies when the hook environment lacks those variables
+  or a registration check is refused (for example in a Linux sandbox where `/proc` is not readable).
+  There, `xmsg register agy --hook --event pre-invocation` returns an `ephemeralMessage` telling
+  the model to run `xmsg register agy` first.
 
 ## Hook configuration (`~/.gemini/config/hooks.json`)
 

@@ -1031,3 +1031,458 @@ fn fixtures_written_by_write_exe_never_hit_etxtbsy_under_concurrent_forks() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     forker.join().unwrap();
 }
+
+fn hook_test_app_state(agy_config: AgyConfig, agy_store: xmsg::agy::AgyStore) -> Arc<AppState> {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    xmsg::storage::init_db(&conn).unwrap();
+    let (notify_tx, _) = broadcast::channel(16);
+    let (pi_notify_tx, _) = broadcast::channel(16);
+    Arc::new(AppState {
+        max_attachment_bytes: 8 * 1024 * 1024,
+        sessions_dirs: vec![],
+        agy_config,
+        agy_store,
+        pi_store: xmsg::pi::new_pi_store(),
+        pi_notify_tx,
+        svc_store: xmsg::svc::new_svc_store(),
+        svc_notify_tx: broadcast::channel(16).0,
+        node_name: "test-host".to_string(),
+        max_body: 65536,
+        request_counter: AtomicU64::new(1),
+        db: Arc::new(Mutex::new(conn)),
+        notify_tx,
+        reply_ttl: Duration::from_secs(3600),
+        idempotency_ttl: Duration::from_secs(86400),
+        long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(128)),
+        fed_state: None,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pre_invocation_hook_registers_delivery_and_flushes_queued_message_without_model_command() {
+    use std::io::Write as _;
+    use std::os::unix::io::AsRawFd as _;
+
+    let tmp = tempdir().unwrap();
+    let presence_dir = tmp.path().join("presence");
+    let bus_dir = tmp.path().join("bus");
+    fs::create_dir_all(&presence_dir).unwrap();
+    fs::create_dir_all(&bus_dir).unwrap();
+    fs::set_permissions(
+        &bus_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+
+    let reg_sock = bus_dir.join("register.sock");
+    let conv_id = "d904fe8e-df56-5cf9-8285-e2d97512d4e8";
+    let canary_csrf = "canary-csrf-46x7-never-leak-token";
+
+    // Hold the presence lock in this process (simulating an attested agy root with NO LS env vars).
+    let lock_path = presence_dir.join(format!("{conv_id}.lock"));
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0,
+        "test process must acquire presence flock"
+    );
+
+    let fake_agy_bin = tmp.path().join("fake_agy.sh");
+    let argv_log = tmp.path().join("captured_argv.txt");
+    let script_content = format!(
+        r#"#!/bin/sh
+echo "$@" > "{}"
+printf '{{"response":{{"sendMessage":{{"recipientId":"%s","content":"ok"}}}}}}\n' "$6"
+exit 0
+"#,
+        argv_log.display()
+    );
+    write_exe(&fake_agy_bin, &script_content);
+
+    let agy_store = new_agy_store();
+    let agy_config = AgyConfig {
+        presence_dir: presence_dir.clone(),
+        agy_bin: fake_agy_bin.to_string_lossy().to_string(),
+        trusted_agy_exes: vec![std::env::current_exe().unwrap()],
+        brain_dir: PathBuf::new(),
+        ..Default::default()
+    };
+    let state = hook_test_app_state(agy_config, agy_store);
+    let my_uid = xmsg::agent::current_uid();
+
+    let server_handle = tokio::spawn(xmsg::agy::run_register_server(
+        reg_sock.clone(),
+        state.clone(),
+        my_uid,
+        Default::default(),
+    ));
+
+    let app = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = listener.local_addr().unwrap();
+    let http_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Wait for register.sock to bind.
+    for _ in 0..50 {
+        if reg_sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(reg_sock.exists(), "register.sock must exist");
+
+    // Queue a message before PreInvocation runs.
+    let client = reqwest::Client::new();
+    let send_resp = client
+        .post(format!("http://{http_addr}/v1/messages"))
+        .json(&serde_json::json!({
+            "to": conv_id,
+            "text": "hello-without-model-register-cmd",
+            "from": "orch"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(send_resp.status(), reqwest::StatusCode::ACCEPTED);
+    let send_json: serde_json::Value = send_resp.json().await.unwrap();
+    assert_eq!(send_json["outcome"], "queued");
+    assert!(!argv_log.exists(), "must not deliver before hook registers");
+
+    // Run PreInvocation hook as a child of the attested agy root, with LS env vars.
+    let xmsg_bin = env!("CARGO_BIN_EXE_xmsg");
+    let mut hook = spawn::command(xmsg_bin)
+        .args([
+            "register",
+            "agy",
+            "--hook",
+            "--event",
+            "pre-invocation",
+            "--sock",
+            reg_sock.to_str().unwrap(),
+        ])
+        .env("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:19999")
+        .env("ANTIGRAVITY_CSRF_TOKEN", canary_csrf)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    hook.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(format!(r#"{{"conversationId":"{conv_id}"}}"#).as_bytes())
+        .unwrap();
+    let out = hook.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stdout.trim(), "{}", "hook must emit {{}} with no prompt");
+    assert!(!stdout.contains(canary_csrf), "canary leaked to stdout");
+    assert!(!stderr.contains(canary_csrf), "canary leaked to stderr");
+
+    // Wait for flush_agy_queue to invoke fake_agy_bin and mark delivered_at.
+    let mut delivered = false;
+    for _ in 0..50 {
+        if argv_log.exists() {
+            let conn = state.db.lock().unwrap();
+            let delivered_at: Option<i64> = conn
+                .query_row(
+                    "SELECT delivered_at FROM agy_pending_messages LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            if delivered_at.is_some() {
+                delivered = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        delivered,
+        "queued message must be delivered without model-run register command"
+    );
+    let captured = fs::read_to_string(&argv_log).unwrap();
+    assert!(captured.contains("hello-without-model-register-cmd"));
+    let loc_env: Option<String> = state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT env FROM locator_metadata WHERE native_id = ?1",
+            [conv_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        loc_env.is_some(),
+        "hook socket registration must record locator_metadata.env (watcher leaves it NULL)"
+    );
+
+    server_handle.abort();
+    http_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pre_invocation_hook_from_non_descendant_is_refused_without_leaking_canary() {
+    use std::io::Write as _;
+    use std::os::unix::io::AsRawFd as _;
+
+    if let Ok(hold_path) = std::env::var("XMSG_TEST_FLOCK_HOLD_PATH") {
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&hold_path)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        std::thread::sleep(Duration::from_secs(30));
+        return;
+    }
+
+    let tmp = tempdir().unwrap();
+    let presence_dir = tmp.path().join("presence");
+    let bus_dir = tmp.path().join("bus");
+    fs::create_dir_all(&presence_dir).unwrap();
+    fs::create_dir_all(&bus_dir).unwrap();
+    fs::set_permissions(
+        &bus_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+
+    let reg_sock = bus_dir.join("register.sock");
+    let conv_id = "e904fe8e-df56-5cf9-8285-e2d97512d4e9";
+    let canary_csrf = "canary-csrf-46x7-non-descendant";
+
+    // Have a live, trusted sibling process acquire and hold the presence lock itself.
+    // The hook child is NOT descended from this sibling.
+    let lock_path = presence_dir.join(format!("{conv_id}.lock"));
+    fs::write(&lock_path, "").unwrap();
+    let holder_exe = std::env::current_exe().unwrap();
+    let mut holder_child = std::process::Command::new(&holder_exe)
+        .args([
+            "--exact",
+            "pre_invocation_hook_from_non_descendant_is_refused_without_leaking_canary",
+        ])
+        .env("XMSG_TEST_FLOCK_HOLD_PATH", &lock_path)
+        .spawn()
+        .unwrap();
+    let mut held = false;
+    for _ in 0..100 {
+        let f = fs::File::open(&lock_path).unwrap();
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            held = true;
+            break;
+        }
+        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(held, "sibling holder process must hold presence lock");
+
+    let agy_store = new_agy_store();
+    let agy_config = AgyConfig {
+        presence_dir: presence_dir.clone(),
+        trusted_agy_exes: vec![holder_exe],
+        brain_dir: PathBuf::new(),
+        ..Default::default()
+    };
+    let state = hook_test_app_state(agy_config, agy_store.clone());
+    let my_uid = xmsg::agent::current_uid();
+
+    let server_handle = tokio::spawn(xmsg::agy::run_register_server(
+        reg_sock.clone(),
+        state,
+        my_uid,
+        Default::default(),
+    ));
+
+    for _ in 0..50 {
+        if reg_sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(reg_sock.exists(), "register.sock must exist");
+
+    let xmsg_bin = env!("CARGO_BIN_EXE_xmsg");
+    let mut hook = spawn::command(xmsg_bin)
+        .args([
+            "register",
+            "agy",
+            "--hook",
+            "--event",
+            "pre-invocation",
+            "--sock",
+            reg_sock.to_str().unwrap(),
+        ])
+        .env("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:19999")
+        .env("ANTIGRAVITY_CSRF_TOKEN", canary_csrf)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    hook.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(format!(r#"{{"conversationId":"{conv_id}"}}"#).as_bytes())
+        .unwrap();
+    let out = hook.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let json: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let eph = json["injectSteps"][0]["ephemeralMessage"]
+        .as_str()
+        .expect("non-descendant registration must be refused via ephemeralMessage");
+    assert!(eph.contains("xmsg registration check failed"), "got: {eph}");
+    assert!(!stdout.contains(canary_csrf), "canary leaked to stdout");
+    assert!(!stderr.contains(canary_csrf), "canary leaked to stderr");
+    assert!(
+        !eph.contains(canary_csrf),
+        "canary leaked to ephemeralMessage"
+    );
+    assert!(
+        agy_store
+            .read()
+            .unwrap()
+            .values()
+            .all(|info| !info.has_credentials()),
+        "non-descendant must not store credentials"
+    );
+
+    let _ = holder_child.kill();
+    let _ = holder_child.wait();
+    server_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pre_invocation_hook_keeps_registration_identity_stable_across_turns() {
+    use std::io::Write as _;
+    use std::os::unix::io::AsRawFd as _;
+
+    let tmp = tempdir().unwrap();
+    let presence_dir = tmp.path().join("presence");
+    let bus_dir = tmp.path().join("bus");
+    fs::create_dir_all(&presence_dir).unwrap();
+    fs::create_dir_all(&bus_dir).unwrap();
+    fs::set_permissions(
+        &bus_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+
+    let reg_sock = bus_dir.join("register.sock");
+    let conv_id = "f904fe8e-df56-5cf9-8285-e2d97512d4ea";
+    let canary_csrf = "canary-csrf-46x7-stable-reg";
+
+    let lock_path = presence_dir.join(format!("{conv_id}.lock"));
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+
+    let agy_store = new_agy_store();
+    let agy_config = AgyConfig {
+        presence_dir: presence_dir.clone(),
+        trusted_agy_exes: vec![std::env::current_exe().unwrap()],
+        brain_dir: PathBuf::new(),
+        ..Default::default()
+    };
+    let state = hook_test_app_state(agy_config, agy_store.clone());
+    let my_uid = xmsg::agent::current_uid();
+
+    let server_handle = tokio::spawn(xmsg::agy::run_register_server(
+        reg_sock.clone(),
+        state,
+        my_uid,
+        Default::default(),
+    ));
+
+    for _ in 0..50 {
+        if reg_sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(reg_sock.exists(), "register.sock must exist");
+
+    let run_turn = || {
+        let mut hook = spawn::command(env!("CARGO_BIN_EXE_xmsg"))
+            .args([
+                "register",
+                "agy",
+                "--hook",
+                "--event",
+                "pre-invocation",
+                "--sock",
+                reg_sock.to_str().unwrap(),
+            ])
+            .env("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:19999")
+            .env("ANTIGRAVITY_CSRF_TOKEN", canary_csrf)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        hook.stdin
+            .as_mut()
+            .unwrap()
+            .write_all(format!(r#"{{"conversationId":"{conv_id}"}}"#).as_bytes())
+            .unwrap();
+        let out = hook.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+    };
+
+    run_turn();
+    let (reg1, ts1) = {
+        let guard = agy_store.read().unwrap();
+        let info = guard
+            .values()
+            .find(|i| i.conversation_id == conv_id)
+            .unwrap();
+        (info.reg.clone(), info.registered_at)
+    };
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    run_turn();
+    let (reg2, ts2) = {
+        let guard = agy_store.read().unwrap();
+        let info = guard
+            .values()
+            .find(|i| i.conversation_id == conv_id)
+            .unwrap();
+        (info.reg.clone(), info.registered_at)
+    };
+
+    assert_eq!(reg2, reg1, "second PreInvocation must not mint a new reg");
+    assert_eq!(
+        ts2, ts1,
+        "second PreInvocation must not re-register or bump registered_at"
+    );
+
+    server_handle.abort();
+}
