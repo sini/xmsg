@@ -894,9 +894,41 @@ pub async fn run_agent_server_with_listener(
                     continue;
                 }
 
-                if let Ok(act_frame) = serde_json::from_str::<crate::activity::ActivityFrame>(trimmed)
+                if let Ok(mut act_frame) =
+                    serde_json::from_str::<crate::activity::ActivityFrame>(trimmed)
                 {
                     if act_frame.action == "activity" {
+                        if act_frame.harness == crate::activity::ActivityHarness::Claude {
+                            let proc_root = &state_clone.agy_config.proc_root;
+                            let sessions = crate::registry::read_session_entries(
+                                &state_clone.sessions_dirs,
+                            );
+                            let attested =
+                                crate::process::Ancestry::from_peer(proc_root, &peer)
+                                    .take(32)
+                                    .find_map(|(pid, st)| {
+                                        sessions.iter().find_map(|entry| {
+                                            (entry.session_id == act_frame.session
+                                                && entry.pid == pid
+                                                && crate::process::claude_start_token_matches(
+                                                    proc_root,
+                                                    &st,
+                                                    &entry.proc_start,
+                                                ))
+                                            .then_some(crate::activity::OwnerProof {
+                                                pid,
+                                                started_at: entry.started_at,
+                                            })
+                                        })
+                                    });
+                            act_frame.owner = attested;
+                            if attested.is_some() && act_frame.event == "user_prompt_submit" {
+                                if let Ok(db) = state_clone.db.lock() {
+                                    let _ =
+                                        crate::awaited_reply::note_prompt(&db, &act_frame.session);
+                                }
+                            }
+                        }
                         if let Some(rt) = crate::activity::runtime_for_db(&state_clone.db) {
                             let _ = rt.tx.try_send(act_frame);
                         }
@@ -3077,6 +3109,27 @@ pub fn run_claude_hook(input: &str, agent_sock: Option<&Path>) -> Result<String,
                 "agent_id": agent_id,
             });
             send_lifecycle_frame(&frame);
+            Ok("{}".to_string())
+        }
+        "Stop" | "StopFailure" | "UserPromptSubmit" => {
+            if event_name == "Stop"
+                && obj
+                    .get("agent_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            {
+                return Ok("{}".to_string());
+            }
+            if let Some(frame) = crate::activity::hook::normalize_hook_payload(
+                crate::activity::ActivityHarness::Claude,
+                input.as_bytes(),
+                false,
+                None,
+            ) {
+                if let Ok(val) = serde_json::to_value(&frame) {
+                    send_lifecycle_frame(&val);
+                }
+            }
             Ok("{}".to_string())
         }
         other => Err(format!("unsupported hook_event_name '{other}'")),

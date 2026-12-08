@@ -61,6 +61,12 @@ pub enum ManagedField {
     SubagentStart,
     #[serde(rename = "hooks.SubagentStop")]
     SubagentStop,
+    #[serde(rename = "hooks.Stop")]
+    Stop,
+    #[serde(rename = "hooks.StopFailure")]
+    StopFailure,
+    #[serde(rename = "hooks.UserPromptSubmit")]
+    UserPromptSubmit,
     #[serde(rename = "skills.xmsg")]
     Skill,
     #[serde(rename = "ownership")]

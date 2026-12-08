@@ -98,6 +98,21 @@ fn desired(request: &Request) -> Result<(Value, DesiredHooks), Error> {
     groups.push((
         ManagedField::SubagentStop,
         String::new(),
+        json!({"hooks":[hook.clone()]}),
+    ));
+    groups.push((
+        ManagedField::Stop,
+        String::new(),
+        json!({"hooks":[hook.clone()]}),
+    ));
+    groups.push((
+        ManagedField::StopFailure,
+        String::new(),
+        json!({"hooks":[hook.clone()]}),
+    ));
+    groups.push((
+        ManagedField::UserPromptSubmit,
+        String::new(),
         json!({"hooks":[hook]}),
     ));
     Ok((mcp, groups))
@@ -108,6 +123,9 @@ fn event(field: ManagedField) -> &'static str {
         ManagedField::PostToolUse => "PostToolUse",
         ManagedField::SubagentStart => "SubagentStart",
         ManagedField::SubagentStop => "SubagentStop",
+        ManagedField::Stop => "Stop",
+        ManagedField::StopFailure => "StopFailure",
+        ManagedField::UserPromptSubmit => "UserPromptSubmit",
         _ => unreachable!(),
     }
 }
@@ -217,6 +235,9 @@ fn groups(
                         | ManagedField::PostToolUse
                         | ManagedField::SubagentStart
                         | ManagedField::SubagentStop
+                        | ManagedField::Stop
+                        | ManagedField::StopFailure
+                        | ManagedField::UserPromptSubmit
                 )
             })
             .map(|e| (e.field, e.selector.clone(), e.value.clone()))
@@ -561,4 +582,83 @@ pub(super) fn plan(request: &Request, action: Action) -> Result<Plan, Error> {
         pending: false,
         metadata_change,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_claude_install_upgrades_cleanly_with_stop_and_prompt_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let claude_dir = home.join(".claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let settings_path = claude_dir.join("settings.json");
+        let lookup = crate::install_paths::FixtureHomeLookup(Some(home.to_path_buf()));
+        let env = crate::install_paths::ResolveEnv {
+            home: Some(home.as_os_str().to_owned()),
+            xdg_config_home: None,
+            xdg_state_home: None,
+            xdg_runtime_dir: None,
+            darwin_user_temp_dir: None,
+            system_tmp: "/tmp".into(),
+            platform: crate::install_paths::Platform::current(),
+            euid: unsafe { libc::geteuid() },
+            home_lookup: &lookup,
+        };
+        let db_path = home.join("state/xmsg.db");
+        let input = crate::install_paths::ResolveRequest {
+            db_path: Some(db_path.clone()),
+            ..Default::default()
+        };
+        let req = Request::resolve(&input, &env, PathBuf::from("/usr/bin/xmsg"), None).unwrap();
+        let (_, desired_hooks) = desired(&req).unwrap();
+        let existing_hook = |f: ManagedField| -> Vec<Value> {
+            desired_hooks
+                .iter()
+                .filter(|(field, _, _)| *field == f)
+                .map(|(_, _, v)| v.clone())
+                .collect()
+        };
+        let initial = serde_json::json!({
+            "hooks": {
+                "PreToolUse": existing_hook(ManagedField::PreToolUse),
+                "PostToolUse": existing_hook(ManagedField::PostToolUse),
+                "SubagentStart": existing_hook(ManagedField::SubagentStart),
+                "SubagentStop": existing_hook(ManagedField::SubagentStop)
+            }
+        });
+        std::fs::write(&settings_path, serde_json::to_vec_pretty(&initial).unwrap()).unwrap();
+        let planned = plan(&req, Action::Install).unwrap();
+        assert_eq!(planned.report.status, "preview");
+        assert!(planned
+            .report
+            .changes
+            .iter()
+            .any(|c| c.field == ManagedField::Stop && c.operation == Operation::Add));
+        assert!(planned
+            .report
+            .changes
+            .iter()
+            .any(|c| c.field == ManagedField::StopFailure && c.operation == Operation::Add));
+        assert!(planned
+            .report
+            .changes
+            .iter()
+            .any(|c| c.field == ManagedField::UserPromptSubmit && c.operation == Operation::Add));
+
+        let settings_target = planned
+            .targets
+            .iter()
+            .find(|t| t.path == settings_path)
+            .unwrap();
+        let updated: Value =
+            serde_json::from_slice(settings_target.after.as_deref().unwrap()).unwrap();
+        assert!(updated["hooks"]["Stop"].is_array());
+        assert!(updated["hooks"]["StopFailure"].is_array());
+        assert!(updated["hooks"]["UserPromptSubmit"].is_array());
+        assert!(updated["hooks"]["PreToolUse"].is_array());
+        assert!(updated["hooks"]["SubagentStop"].is_array());
+    }
 }

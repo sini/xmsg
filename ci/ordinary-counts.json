@@ -120,6 +120,7 @@
       {"tests": 3, "desc": "agy PreInvocation hook delivery registration, stable reg, and non-descendant refusal tests"},
       {"tests": 3, "desc": "activity owner binding against Claude-format session files, the Claude hook ancestor walk, and codex owner frames"},
       {"tests": 2, "desc": "agy proc registration excludes the lock holder's own environ (holder vs child, holder only)"},
+      {"tests": 3, "desc": "awaited-reply Claude root Stop/StopFailure/UserPromptSubmit boundary and install upgrade tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

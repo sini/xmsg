@@ -139,23 +139,46 @@ fn normalize_claude(v: &Value, correlated: bool) -> Option<ActivityFrame> {
     let event = match raw_event {
         "UserPromptSubmit" => "user_prompt_submit",
         "Stop" => {
-            if let Some(tasks) = v.get("background_tasks").and_then(Value::as_array) {
-                let active = tasks.iter().any(|t| {
-                    let st = t.get("status").and_then(Value::as_str).unwrap_or("running");
-                    !matches!(st, "completed" | "failed")
-                });
-                background = if active {
-                    BackgroundPresence::Active
-                } else {
-                    BackgroundPresence::None
-                };
-            }
-            if let Some(crons) = v.get("session_crons").and_then(Value::as_array) {
-                wake = if crons.is_empty() {
-                    WakePresence::None
-                } else {
-                    WakePresence::Pending
-                };
+            let known_stop_fields = v.as_object().is_some_and(|obj| {
+                obj.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "session_id"
+                            | "transcript_path"
+                            | "cwd"
+                            | "permission_mode"
+                            | "hook_event_name"
+                            | "stop_hook_active"
+                            | "last_assistant_message"
+                            | "background_tasks"
+                            | "session_crons"
+                            | "event_id"
+                            | "uuid"
+                            | "agent_id"
+                            | "reason"
+                    )
+                })
+            });
+            let stop_hook_active_ok = v.get("stop_hook_active").is_none_or(Value::is_boolean);
+            if known_stop_fields && stop_hook_active_ok {
+                if let Some(tasks) = v.get("background_tasks").and_then(Value::as_array) {
+                    let active = tasks.iter().any(|t| {
+                        let st = t.get("status").and_then(Value::as_str).unwrap_or("running");
+                        !matches!(st, "completed" | "failed")
+                    });
+                    background = if active {
+                        BackgroundPresence::Active
+                    } else {
+                        BackgroundPresence::None
+                    };
+                }
+                if let Some(crons) = v.get("session_crons").and_then(Value::as_array) {
+                    wake = if crons.is_empty() {
+                        WakePresence::None
+                    } else {
+                        WakePresence::Pending
+                    };
+                }
             }
             "stop"
         }
