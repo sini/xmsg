@@ -1885,10 +1885,11 @@ mod u5a_budgets {
         crate::storage::init_db(&db).unwrap();
         db.execute_batch(crate::public_selection::SCHEMA).unwrap();
         let sel_dir = tempfile::tempdir().unwrap();
-        let pub_cwd = sel_dir.path().join("pub/s");
+        let sel_root = sel_dir.path().canonicalize().unwrap();
+        let pub_cwd = sel_root.join("pub/s");
         std::fs::create_dir_all(&pub_cwd).unwrap();
         let sel_cfg = crate::public_selection::Config {
-            public_roots: vec![sel_dir.path().join("pub")],
+            public_roots: vec![sel_root.join("pub")],
             private_roots: Vec::new(),
             rules: std::collections::BTreeSet::from([crate::public_selection::Rule::Repo]),
             label_boundary: Default::default(),
@@ -2172,10 +2173,11 @@ mod u5a_budgets {
             let dir = tempfile::tempdir().unwrap();
             let (fed, _, _, _, _) = make_fed_node(&dir, 600);
             let sel_dir = tempfile::tempdir().unwrap();
-            let pub_cwd = sel_dir.path().join("pub/s");
+            let sel_root = sel_dir.path().canonicalize().unwrap();
+            let pub_cwd = sel_root.join("pub/s");
             std::fs::create_dir_all(&pub_cwd).unwrap();
             let sel_cfg = crate::public_selection::Config {
-                public_roots: vec![sel_dir.path().join("pub")],
+                public_roots: vec![sel_root.join("pub")],
                 private_roots: Vec::new(),
                 rules: std::collections::BTreeSet::from([crate::public_selection::Rule::Repo]),
                 label_boundary: Default::default(),

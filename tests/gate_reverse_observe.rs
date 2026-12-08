@@ -6738,9 +6738,18 @@ async fn u5a_leaf_and_hub_public_bucket_split() {
     // M19: hub rate_limiter splits observe-public:<peer> from observe:<peer>.
     let (hub_f, _addr, listener) = push_fixture(true).await;
     drop(listener);
+    // Pre-drain 590 of the 600-token bucket so the HTTP loop exhausts it before
+    // token refill (10/s) can outpace sequential TLS requests on slow runners.
+    let hub_pub_key = format!("observe-public:{}", hub_f.collector.node);
+    for _ in 0..590 {
+        assert!(hub_f
+            .state
+            .rate_limiter
+            .check_and_consume(&hub_pub_key, None));
+    }
     let pub_uri = format!("{}?v=2&message_id=m1&audience=public", hub_f.uri("reply"));
     let mut pub_limited = false;
-    for _ in 0..620 {
+    for _ in 0..30 {
         let (st, _) = hub_f
             .request(&hub_f.collector, "GET", &pub_uri, vec![], &[])
             .await;
