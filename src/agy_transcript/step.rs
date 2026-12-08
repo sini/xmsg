@@ -43,11 +43,11 @@ pub(super) fn project_oversized_turn(kind: i64, format: i64) -> Record {
         return Record::Events(Vec::new());
     }
     match kind {
-        USER_INPUT | EPHEMERAL_MESSAGE | SYSTEM_MESSAGE | GENERIC => Record::Events(vec![Event {
+        USER_INPUT | PLANNER_RESPONSE | ERROR_MESSAGE | EPHEMERAL_MESSAGE | SYSTEM_MESSAGE
+        | GENERIC => Record::Events(vec![Event {
             kind: EventKind::TurnStarted,
             timestamp: None,
         }]),
-        PLANNER_RESPONSE | ERROR_MESSAGE => Record::Oversized,
         _ => Record::Events(Vec::new()),
     }
 }

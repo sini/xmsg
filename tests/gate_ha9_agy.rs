@@ -2578,3 +2578,42 @@ async fn g573_starve_control_0() {
 async fn g573_starve_control_7() {
     assert_eq!(g_starve(7).await, 1);
 }
+
+fn d1_big(kind: i64, ts: u64, tool: bool) -> Vec<u8> {
+    let mut b = match kind {
+        15 => g_planner(ts, "x", tool),
+        17 => g_fatal(ts, "e"),
+        k => pb_step_with_ts(k as u64, ts, None),
+    };
+    pb_bytes(&mut b, 30, &vec![b'x'; 200 * 1024]);
+    b
+}
+
+async fn d1_case(case: &str) -> i64 {
+    let (h, convs) = g_env().await;
+    let db = create_fake_agy_db(&convs, RECIP_UUID);
+    let id = g_send(&h, RECIP_UUID, "k1").await;
+    let t = g_now() + 3;
+    match case {
+        "big-15tool-then-final-15" => {
+            g_ins(&db, 1, 15, d1_big(15, t, true));
+            g_ins(&db, 2, 15, g_planner(t + 1, "done", false));
+        }
+        "big-17-then-fatal" => {
+            g_ins(&db, 1, 17, d1_big(17, t, false));
+            g_ins(&db, 2, 17, g_fatal(t + 1, "e"));
+        }
+        _ => unreachable!(),
+    }
+    g_run(&h, &[&id], 7).await[0]
+}
+
+#[tokio::test]
+async fn d1_big_15tool_then_final_15() {
+    assert_eq!(d1_case("big-15tool-then-final-15").await, 1);
+}
+
+#[tokio::test]
+async fn d1_big_17_then_fatal() {
+    assert_eq!(d1_case("big-17-then-fatal").await, 1);
+}
