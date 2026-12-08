@@ -383,6 +383,10 @@ the standalone observer with a fixed introspection provider. Set
 `mission_control` for Mission Control and omit `auth`. The collector rejects
 a config that sets both blocks. Either mode supports up to 64 sources.
 
+**Upgrade note.** Before pinning or restarting a Mission Control collector
+on a version with this validation, remove any legacy `auth` block from its
+deployed config. A collector that still sets both blocks refuses to start.
+
 This example configures the standalone observer.
 
 ```json
