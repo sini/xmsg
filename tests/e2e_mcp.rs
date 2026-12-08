@@ -748,6 +748,8 @@ async fn teams_tools_are_discovered_only_with_the_executor_socket() {
     };
     let mut unconfigured = tools(false);
     let mut configured = tools(true);
+    let mut reply_only = tools(true);
+    reply_only.arg("--reply-only");
     let names = |command: &mut std::process::Command| {
         let mut child = command.spawn().unwrap();
         use std::io::Write;
@@ -769,12 +771,18 @@ async fn teams_tools_are_discovered_only_with_the_executor_socket() {
             .map(|tool| tool["name"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
-    let (off, on) =
-        tokio::task::spawn_blocking(move || (names(&mut unconfigured), names(&mut configured)))
-            .await
-            .unwrap();
+    let (off, on, replies) = tokio::task::spawn_blocking(move || {
+        (
+            names(&mut unconfigured),
+            names(&mut configured),
+            names(&mut reply_only),
+        )
+    })
+    .await
+    .unwrap();
     for name in ["spawn", "status", "stop", "result"] {
         assert!(!off.iter().any(|tool| tool == name));
+        assert!(!replies.iter().any(|tool| tool == name));
         assert!(on.iter().any(|tool| tool == name), "missing {name}");
     }
 }
@@ -824,7 +832,11 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
                 "dispatch":dispatch,"replayed":replayed,"historical":false,
                 "status":{"ready":false,"attention":{"stall":{"reason":"process_exit","last_activity":1}},
                           "attach":{"socket":"/tmp/PRIVATE-CANARY"}},
-                "result":{"outcome":"completed"}
+                "result":{"outcome":"completed","replacement":{
+                    "from_generation":1,"to_generation":2,"reason":"context_exhausted",
+                    "worktree":"/tmp/PRIVATE-CANARY","task":{"brief":"PREVIOUS-BRIEF-CANARY"},
+                    "last_result":{"replacement":{"worktree":"/tmp/PRIVATE-CANARY"}}
+                }}
             }});
             stream
                 .get_mut()
@@ -851,7 +863,9 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
         first["result"]["structuredContent"]["execution"]["session_id"], "session-1",
         "{first}"
     );
-    let replay = call("spawn", spawn.clone()).await.unwrap();
+    let mut retry = spawn.clone();
+    retry["executor"] = json!("test-host");
+    let replay = call("spawn", retry).await.unwrap();
     assert_eq!(replay["result"]["structuredContent"]["replayed"], true);
     write_proc_stat(&f.proc_root, 5001, 1, "101");
     write_session_file(
@@ -863,12 +877,24 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
         &f.agent_sock.with_file_name("target_inbox.sock"),
     );
     identify(5001);
-    let second = call("spawn", spawn.clone()).await.unwrap();
+    let mut explicit = spawn.clone();
+    explicit["executor"] = json!("test-host");
+    let second = call("spawn", explicit).await.unwrap();
     assert_eq!(
         second["result"]["structuredContent"]["execution"]["session_id"],
         "session-2"
     );
     let args = json!({"session_id":"session-1","generation":1,"request_id":"read-key","executor":"test-host"});
+    let missing = call(
+        "status",
+        json!({"session_id":"session-1","request_id":"no-generation"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        missing["result"]["structuredContent"]["code"], "invalid_execution",
+        "{missing}"
+    );
     for verb in ["status", "result", "stop"] {
         let reply = call(verb, args.clone()).await.unwrap();
         assert_eq!(
@@ -876,6 +902,13 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
             "{reply}"
         );
         assert!(!reply.to_string().contains("PRIVATE-CANARY"));
+        assert!(!reply.to_string().contains("PREVIOUS-BRIEF-CANARY"));
+        if verb == "result" {
+            assert_eq!(
+                reply["result"]["structuredContent"]["result"]["replacement"],
+                json!({"from_generation":1,"to_generation":2,"reason":"context_exhausted"})
+            );
+        }
         if verb == "status" {
             assert_eq!(
                 reply["result"]["structuredContent"]["status_report"]["attention"]["stall"]

@@ -273,12 +273,12 @@ record. A task may outlive its parent, but it does not re-query an old PID to
 recover authority. Emergency disable is durable across restart; it has no
 restore/enable command and does not itself confirm native stop.
 
-Planned local teams tools let a parent agent spawn a teammate from a configured
+Local teams tools let a parent agent spawn a teammate from a configured
 team template, monitor readiness and stalls, collect the normalized result,
 and stop the same generation. These tools use executor owner trust. Every
 same-UID agent shares the owner's authority and configured limits. The CLI
 keeps its kernel peer for each call. The executor's content MCP handles
-messaging. See [local teams tools](/reference/executor-contracts/#planned-local-teams-tools)
+messaging. See [local teams tools](/reference/executor-contracts/#local-teams-tools)
 for setup and retry behavior.
 
 A real parity pilot needs a reviewed host/runtime envelope and per-capability

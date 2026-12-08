@@ -36,7 +36,24 @@ and socket arguments below must be absolute paths.
 | `terminal-exec --manifest <file>` | Internal: the first process of a [multiplexer](#multiplexer-environments) pane. It reads and removes the launch's private hand-off file, checks the program against its pin and replaces itself with it. |
 
 The native runtime bootstrap is internal, not an operator activation interface.
-### Planned local teams tools
+
+`call` accepts `{ "request": { ... } }`, with optional `caller_context`. The
+request has `version`, `request_id`, `verb`, `target`, `args` and optional
+`deadline`. Caller context is only an accountable selector for an already
+represented native session/root; it is not identity or qualification. Unknown
+fields, caller-provided principals, role proofs and qualification record IDs are
+refused. See the [non-activating example](/use-cases/#inspect-the-optional-executor-boundary).
+
+`call` waits two seconds for the broker's reply. If the request was sent and no
+reply arrives in time, `call` fails with `outcome_unknown`: the broker may still
+admit the request (a `serve` that is still starting answers late), or may not.
+This is the client's own code; `deadline_expired` from the broker means the
+request was not admitted. Reconcile an `outcome_unknown` by sending the same
+request again with the same `request_id`. The reply is then the original receipt,
+marked `replayed`, if the first was admitted, and the request is never admitted
+twice. `call` says so on stderr.
+
+### Local teams tools
 
 When configured with `xmsg mcp --executor-lifecycle-socket <path>`, xmsg MCP
 exposes `spawn`, `status`, `stop`, and `result` under executor owner trust.
@@ -59,21 +76,8 @@ reply is lost after submission, the tool reports `effect_unknown`. Retry with
 the same arguments and request ID from the same caller address to recover the
 original receipt.
 
-`call` accepts `{ "request": { ... } }`, with optional `caller_context`. The
-request has `version`, `request_id`, `verb`, `target`, `args` and optional
-`deadline`. Caller context is only an accountable selector for an already
-represented native session/root; it is not identity or qualification. Unknown
-fields, caller-provided principals, role proofs and qualification record IDs are
-refused. See the [non-activating example](/use-cases/#inspect-the-optional-executor-boundary).
-
-`call` waits two seconds for the broker's reply. If the request was sent and no
-reply arrives in time, `call` fails with `outcome_unknown`: the broker may still
-admit the request (a `serve` that is still starting answers late), or may not.
-This is the client's own code; `deadline_expired` from the broker means the
-request was not admitted. Reconcile an `outcome_unknown` by sending the same
-request again with the same `request_id`. The reply is then the original receipt,
-marked `replayed`, if the first was admitted, and the request is never admitted
-twice. `call` says so on stderr.
+Replacement results include the generation transition and its reason. The tool
+omits the worktree path and original brief.
 
 ## Owner configuration and qualification
 
