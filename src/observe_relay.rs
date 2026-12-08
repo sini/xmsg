@@ -111,6 +111,7 @@ pub enum Kind {
     Reply,
     HarnessTranscript,
     Message,
+    ExecutorList,
 }
 impl Kind {
     fn parse(value: &str) -> Result<Self, Failure> {
@@ -120,6 +121,7 @@ impl Kind {
             "reply" => Ok(Self::Reply),
             "harness-transcript" => Ok(Self::HarnessTranscript),
             "message" => Ok(Self::Message),
+            "executor-list" => Ok(Self::ExecutorList),
             _ => Err(Failure::Invalid),
         }
     }
@@ -130,6 +132,7 @@ impl Kind {
             Self::Reply => "reply",
             Self::HarnessTranscript => "harness-transcript",
             Self::Message => "message",
+            Self::ExecutorList => "executor-list",
         }
     }
     fn requires_transcript(self) -> bool {
@@ -142,6 +145,13 @@ impl Kind {
         if self == Self::HarnessTranscript {
             harness_query(query)?;
             return Ok(false);
+        }
+        if self == Self::ExecutorList {
+            return if query.is_empty() {
+                Ok(false)
+            } else {
+                Err(Failure::Invalid)
+            };
         }
         let uri: axum::http::Uri = format!("/observe?{query}")
             .parse()
@@ -175,7 +185,7 @@ impl Kind {
                 q.validate().map_err(|_| Failure::Invalid)?;
                 Ok(false)
             }
-            Self::HarnessTranscript => Err(Failure::Invalid),
+            Self::HarnessTranscript | Self::ExecutorList => Err(Failure::Invalid),
         }
     }
 }
@@ -475,6 +485,9 @@ impl RelayState {
             c.read.labels(&c.query)?,
             c.read.requires_transcript(),
         )?;
+        if c.read == Kind::ExecutorList && !config.allow.iter().any(|v| v == "executor_observe") {
+            return Err(Failure::Denied);
+        }
         if c.read == Kind::HarnessTranscript {
             let scope = Scope::new(
                 &identity_node(&c.leaf).ok_or(Failure::Invalid)?,
@@ -492,6 +505,9 @@ impl RelayState {
         let leaf = config_for_identity(&peers, &c.leaf).ok_or(Failure::Denied)?;
         if leaf.name != waiter.expected_leaf {
             return Err(Failure::Denied);
+        }
+        if c.read == Kind::ExecutorList && leaf.leaf {
+            return Err(Failure::Unsupported);
         }
         let transport = if leaf.leaf {
             Transport::Queue
@@ -542,9 +558,6 @@ async fn push_inner(state: Arc<RelayState>, request: Request) -> Result<Response
         .await
         .map_err(|_| Failure::Invalid)?;
     let push: PushRequest = serde_json::from_slice(&body).map_err(|_| Failure::Invalid)?;
-    if push.executor.is_some() {
-        return Err(Failure::Invalid);
-    }
     let mut control = push.control;
     if let Some(spki) = push.collector_spki {
         if let Some(existing) = &control.collector_spki {
@@ -555,6 +568,9 @@ async fn push_inner(state: Arc<RelayState>, request: Request) -> Result<Response
         control.collector_spki = Some(spki);
     }
     control.validate()?;
+    if (control.read == Kind::ExecutorList) != push.executor.is_some() {
+        return Err(Failure::Invalid);
+    }
     let admission = leaf_admit(
         &state.fed,
         peers,
@@ -569,17 +585,29 @@ async fn push_inner(state: Arc<RelayState>, request: Request) -> Result<Response
     crate::observe_fed::test_hooks::controls(&state.fed).read_decision(reservation.is_ok());
     let slot = reservation.map_err(|_| Failure::Busy)?;
     let deadline = Instant::now() + Duration::from_millis(control.remaining_ms.min(5000));
-    let result = tokio::time::timeout_at(
-        deadline,
-        leaf_read(
+    let result = if let Some(executor) = push.executor {
+        leaf_executor_list(
             state.fed.clone(),
             Arc::new(admission),
             &control,
+            executor,
             Arc::new(slot),
-        ),
-    )
-    .await
-    .map_err(|_| Failure::Unreachable)??;
+            deadline,
+        )
+        .await?
+    } else {
+        tokio::time::timeout_at(
+            deadline,
+            leaf_read(
+                state.fed.clone(),
+                Arc::new(admission),
+                &control,
+                Arc::new(slot),
+            ),
+        )
+        .await
+        .map_err(|_| Failure::Unreachable)??
+    };
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "application/json")
@@ -588,10 +616,61 @@ async fn push_inner(state: Arc<RelayState>, request: Request) -> Result<Response
         .map_err(|_| Failure::Invalid)
 }
 
+async fn leaf_executor_list(
+    fs: Arc<FedState>,
+    admission: Arc<LeafAdmission>,
+    control: &Control,
+    executor: serde_json::Value,
+    slot: Arc<OwnedSemaphorePermit>,
+    deadline: Instant,
+) -> Result<Vec<u8>, Failure> {
+    if !crate::executor_forward::is_configured(&fs.db) {
+        return Err(Failure::Unsupported);
+    }
+    let exec_bytes = serde_json::to_vec(&executor).map_err(|_| Failure::Invalid)?;
+    let decoded = crate::executor_forward::decode(&exec_bytes).map_err(|_| Failure::Invalid)?;
+    if decoded.verb != "list" {
+        return Err(Failure::Invalid);
+    }
+    let scope = Scope::intersect_targets(
+        &fs.node_name,
+        &admission.config.name,
+        admission.config.targets.as_deref(),
+        admission.hub_targets.as_deref(),
+        false,
+    )
+    .map_err(|_| Failure::Invalid)?;
+    let mut forward_config = admission.config.clone();
+    forward_config.targets = scope.targets_vec();
+    let reason = format!("via:{}", control.hub);
+    let fs_recheck = fs.clone();
+    let admission_recheck = admission.clone();
+    let control_recheck = control.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        crate::executor_forward::forward_with_reason(
+            &fs.db,
+            &admission.config.name,
+            &forward_config,
+            &decoded,
+            deadline.into_std(),
+            Some(&reason),
+            || {
+                Instant::now() < deadline
+                    && leaf_current(&fs_recheck, &admission_recheck, &control_recheck).is_ok()
+            },
+        )
+    })
+    .await
+    .map_err(|_| Failure::Unreachable)?;
+    serde_json::to_vec(&outcome.body()).map_err(|_| Failure::Invalid)
+}
+
 async fn push_dispatch(
     state: &Arc<RelayState>,
     binding: &Binding,
     collector_config: &PeerConfig,
+    executor: Option<serde_json::Value>,
     deadline: Instant,
 ) -> Result<Vec<u8>, Failure> {
     use http_body_util::BodyExt;
@@ -609,7 +688,7 @@ async fn push_dispatch(
         control,
         hub_targets: collector_config.targets.clone(),
         collector_spki: binding.control.collector_spki.clone(),
-        executor: None,
+        executor,
     };
     let req_body = serde_json::to_vec(&push).map_err(|_| Failure::Invalid)?;
     if req_body.len() > MAX_PUSH_BODY {
@@ -668,10 +747,10 @@ async fn push_dispatch(
             .await
             .map_err(|_| Failure::Unreachable)?;
         let status = response.status();
-        let max_bytes = if binding.control.read == Kind::HarnessTranscript {
-            crate::transcript::WIRE_PAGE_BYTES
-        } else {
-            MAX_BYTES
+        let max_bytes = match binding.control.read {
+            Kind::HarnessTranscript => crate::transcript::WIRE_PAGE_BYTES,
+            Kind::ExecutorList => crate::executor_forward::MAX_REPLY_BYTES + 1024,
+            _ => MAX_BYTES,
         };
         if response
             .headers()
@@ -747,7 +826,8 @@ async fn relay_inner(
     let deadline = state.now() + BUDGET;
     let kind = Kind::parse(&kind)?;
     let posted = request.method() == axum::http::Method::POST;
-    if posted != (kind == Kind::HarnessTranscript) || (posted && request.uri().query().is_some()) {
+    let expects_post = matches!(kind, Kind::HarnessTranscript | Kind::ExecutorList);
+    if posted != expects_post || (posted && request.uri().query().is_some()) {
         return Err(Failure::Invalid);
     }
     if !posted {
@@ -779,24 +859,48 @@ async fn relay_inner(
         .ok_or(Failure::Denied)?
         .clone();
     let leaf_config = config_for_identity(&peers, &route.leaf).ok_or(Failure::Denied)?;
-    let query = if posted {
-        grant(&tls.config, false, true)?;
-        let body = tokio::time::timeout_at(
-            deadline,
-            axum::body::to_bytes(
-                request.into_body(),
-                crate::harness_transcript::REQUEST_BYTES,
-            ),
-        )
-        .await
-        .map_err(|_| Failure::Unreachable)?
-        .map_err(|_| Failure::Invalid)?;
-        let input = std::str::from_utf8(&body).map_err(|_| Failure::Invalid)?;
-        let mut query = harness_query(input)?;
-        state.bind_harness_scope(&peers, &mut query)?;
-        serde_json::to_string(&query).map_err(|_| Failure::Invalid)?
+    let (query, executor) = if posted {
+        if kind == Kind::ExecutorList {
+            grant(&tls.config, false, false)?;
+            if !tls.config.allow.iter().any(|v| v == "executor_observe") {
+                return Err(Failure::Denied);
+            }
+            let body = tokio::time::timeout_at(
+                deadline,
+                axum::body::to_bytes(request.into_body(), 8 * 1024),
+            )
+            .await
+            .map_err(|_| Failure::Unreachable)?
+            .map_err(|_| Failure::Invalid)?;
+            let decoded = crate::executor_forward::decode(&body).map_err(|_| Failure::Invalid)?;
+            if decoded.verb != "list" {
+                return Err(Failure::Invalid);
+            }
+            let val: serde_json::Value =
+                serde_json::from_slice(&body).map_err(|_| Failure::Invalid)?;
+            (String::new(), Some(val))
+        } else {
+            grant(&tls.config, false, true)?;
+            let body = tokio::time::timeout_at(
+                deadline,
+                axum::body::to_bytes(
+                    request.into_body(),
+                    crate::harness_transcript::REQUEST_BYTES,
+                ),
+            )
+            .await
+            .map_err(|_| Failure::Unreachable)?
+            .map_err(|_| Failure::Invalid)?;
+            let input = std::str::from_utf8(&body).map_err(|_| Failure::Invalid)?;
+            let mut query = harness_query(input)?;
+            state.bind_harness_scope(&peers, &mut query)?;
+            (
+                serde_json::to_string(&query).map_err(|_| Failure::Invalid)?,
+                None,
+            )
+        }
     } else {
-        request.uri().query().unwrap_or_default().to_owned()
+        (request.uri().query().unwrap_or_default().to_owned(), None)
     };
     let collector_spki = Some(crate::fed::normalize_pin(&collector.pin))
         .filter(|pin| pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()));
@@ -875,7 +979,7 @@ async fn relay_inner(
             .map_err(|_| Failure::Unreachable)?
             .map_err(|_| Failure::Unreachable)??
     } else {
-        push_dispatch(&state, &binding, &config, deadline).await?
+        push_dispatch(&state, &binding, &config, executor, deadline).await?
     };
     #[cfg(any(test, feature = "test-hooks"))]
     state.controls.before_forward.pause().await;
@@ -1346,6 +1450,9 @@ fn validate_dto(
             {
                 return Err(Failure::Denied);
             }
+        }
+        Kind::ExecutorList => {
+            crate::executor_forward::validate_outcome_body(body).map_err(|_| Failure::Invalid)?;
         }
     }
     Ok(())
@@ -2078,6 +2185,9 @@ async fn leaf_read(
     control: &Control,
     slot: Arc<OwnedSemaphorePermit>,
 ) -> Result<Vec<u8>, Failure> {
+    if control.read == Kind::ExecutorList {
+        return Err(Failure::Unsupported);
+    }
     let labels = control.read.labels(&control.query)? && admission.config.observe_labels;
     let scope = Scope::intersect_targets(
         &fs.node_name,
@@ -2304,6 +2414,7 @@ async fn leaf_read(
                 );
                 serde_json::to_vec(&payload).map_err(|_| Failure::Invalid)
             }
+            Kind::ExecutorList => Err(Failure::Unsupported),
         }
     })
     .await

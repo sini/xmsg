@@ -750,7 +750,11 @@ A `caller_context`, `remote` or principal field anywhere in it is refused.
 The node admits the peer over mTLS, checks its `observe` and `executor_observe`
 rights and `targets`, writes an intent row to `executor_forward_audit`, rechecks
 the peers file immediately before the first byte, and forwards the request as
-`remote:<peer>/<iss>#<sub>`. Every answer is HTTP 200 with a JSON body:
+`remote:<peer>/<iss>#<sub>`. A collector with a `relay` source may also POST
+an 8 KiB `list` call to `POST /fed/v2/observe/relay/{node}/executor-list` for
+a non-leaf (`leaf: false`) node, requiring `executor_observe` on both hub and
+node (returns `501 Unsupported` for `leaf: true` or when forwarding is off, and
+refuses non-`list` verbs locally). Every answer is HTTP 200 with a JSON body:
 
 | Answer | Meaning |
 | --- | --- |

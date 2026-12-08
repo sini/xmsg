@@ -1739,3 +1739,37 @@ fn s9_scoped_human_actor_can_only_forward_approval_with_the_peer_right() {
         );
     }
 }
+
+#[test]
+fn rs1b_validate_remote_executors_relay_rules() {
+    let relay_only = |_node: &str| (false, true);
+    let mut valid = remote_entry();
+    valid["observe"] = json!(true);
+    valid["commands"] = json!([]);
+    valid["live_view"] = json!(false);
+    valid["pane"] = json!(false);
+    assert!(mission_control(json!([valid.clone()]), None)
+        .validate_remote_executors_sources(relay_only)
+        .is_ok());
+    let mut with_cmd = valid.clone();
+    with_cmd["commands"] = json!(["dispatch"]);
+    let err_cmd = mission_control(json!([with_cmd]), None)
+        .validate_remote_executors_sources(relay_only)
+        .unwrap_err();
+    assert!(err_cmd.contains("cortex.node"), "{err_cmd}");
+    let mut with_live = valid.clone();
+    with_live["live_view"] = json!(true);
+    assert!(mission_control(json!([with_live]), None)
+        .validate_remote_executors_sources(relay_only)
+        .is_err());
+    let mut with_pane = valid.clone();
+    with_pane["pane"] = json!(true);
+    assert!(mission_control(json!([with_pane]), None)
+        .validate_remote_executors_sources(relay_only)
+        .is_err());
+    let mut no_obs = valid;
+    no_obs["observe"] = json!(false);
+    assert!(mission_control(json!([no_obs]), None)
+        .validate_remote_executors_sources(relay_only)
+        .is_err());
+}

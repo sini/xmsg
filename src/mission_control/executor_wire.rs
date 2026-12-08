@@ -103,11 +103,21 @@ impl DecideActor {
 
 impl RemoteExecutorConfig {
     pub fn validate(&self, direct_source: bool) -> Result<(), String> {
+        self.validate_source(direct_source, false)
+    }
+
+    pub fn validate_source(&self, direct_source: bool, relay_source: bool) -> Result<(), String> {
         let node = &self.node;
         if node.trim().is_empty() {
             return Err("mission_control.remote_executors[].node must be non-empty".into());
         }
-        if !direct_source {
+        if relay_source {
+            if !self.observe || !self.commands.is_empty() || self.live_view || self.pane {
+                return Err(format!(
+                    "mission_control.remote_executors node '{node}': relay source allows only observe = true with commands = [], live_view = false, pane = false"
+                ));
+            }
+        } else if !direct_source {
             return Err(format!(
                 "mission_control.remote_executors node '{node}' must name a direct source"
             ));

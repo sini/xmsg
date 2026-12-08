@@ -6695,3 +6695,249 @@ async fn g538_canaries_transcript_roster_denied_session() {
         0
     );
 }
+
+#[tokio::test]
+async fn rs1b_relayed_executor_list_parity_audit_targets_and_d2_d7() {
+    let (f, address, _listener) = push_fixture(false).await;
+    let exec_sock = f._dir.path().canonicalize().unwrap().join("exec.sock");
+    let exec_listener = std::os::unix::net::UnixListener::bind(&exec_sock).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exec_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let seen_lines: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_bg = seen_lines.clone();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader, Write};
+        for stream in exec_listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            if reader.read_line(&mut line).is_ok() && !line.is_empty() {
+                if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                    seen_bg.lock().unwrap().push(val);
+                }
+                let _ = stream.write_all(br#"{"status":"ok","result":{"sessions":[]}}"#);
+                let _ = stream.write_all(b"\n");
+            }
+        }
+    });
+
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]["allow"] = json!(["observe", "executor_observe"]);
+    });
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]["allow"] = json!(["observe", "executor_observe"]);
+    });
+    let list_body = serde_json::to_vec(&json!({
+        "actor": {"iss": "https://mc", "sub": "alice", "class": "collector", "grant": "executor_observe"},
+        "call": {"request": {"version": 1, "verb": "list", "request_id": "rs1b-1", "args": {}}}
+    }))
+    .unwrap();
+
+    // Forwarding off -> 501 Unsupported.
+    let (s_off, _) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("executor-list"),
+            list_body.clone(),
+            &[],
+        )
+        .await;
+    assert_eq!(s_off, 501);
+
+    xmsg::executor_forward::install(
+        &f.leaf_state.db,
+        xmsg::executor_forward::Config {
+            approval: None,
+            socket: exec_sock.clone(),
+            read_retention_secs: xmsg::executor_forward::DEFAULT_READ_RETENTION_SECS,
+            effect_retention_secs: xmsg::executor_forward::DEFAULT_EFFECT_RETENTION_SECS,
+        },
+    );
+
+    // Control: relayed list equals direct list, uses collector principal + via:<hub> audit reason.
+    let (s_relayed, b_relayed) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("executor-list"),
+            list_body.clone(),
+            &[],
+        )
+        .await;
+    assert_eq!(s_relayed, 200);
+    let direct = request_to(
+        address,
+        &f.leaf,
+        &f.collector,
+        "POST",
+        "/fed/v2/executor/call",
+        list_body.clone(),
+        &[("content-type", "application/json")],
+    )
+    .await;
+    assert_eq!(direct.0, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&b_relayed).unwrap(),
+        serde_json::from_slice::<Value>(&direct.1).unwrap()
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&b_relayed).unwrap()["forwarded"],
+        true,
+        "b_relayed={}",
+        String::from_utf8_lossy(&b_relayed)
+    );
+    let expected_principal = format!("remote:{}/https://mc#alice", f.collector.node);
+    {
+        let lines = seen_lines.lock().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["remote"]["principal"], expected_principal);
+        let db = f.leaf_state.db.lock().unwrap();
+        let (actor, reason): (String, Option<String>) = db
+            .query_row(
+                "SELECT actor, reason FROM executor_forward_audit WHERE phase='intent' ORDER BY seq ASC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(actor, expected_principal);
+        assert_eq!(
+            reason.as_deref(),
+            Some(format!("via:{}", f.hub.full()).as_str())
+        );
+    }
+
+    // Node targets Some -> outside_targets.
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]["targets"] = json!(["s1"]);
+    });
+    let (s_ntgt, b_ntgt) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("executor-list"),
+            list_body.clone(),
+            &[],
+        )
+        .await;
+    assert_eq!(s_ntgt, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&b_ntgt).unwrap(),
+        json!({"forwarded": false, "code": "not_found_or_denied"})
+    );
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]
+            .as_object_mut()
+            .unwrap()
+            .remove("targets");
+    });
+
+    // Hub targets Some -> outside_targets.
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]["targets"] = json!(["s1"]);
+    });
+    let (s_htgt, b_htgt) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("executor-list"),
+            list_body.clone(),
+            &[],
+        )
+        .await;
+    assert_eq!(s_htgt, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&b_htgt).unwrap(),
+        json!({"forwarded": false, "code": "not_found_or_denied"})
+    );
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]
+            .as_object_mut()
+            .unwrap()
+            .remove("targets");
+    });
+
+    // Delta v1 D7: push with executor-list and executor: null -> 400.
+    let mut ctrl = policy_control(&f);
+    ctrl.id = "rs1b-no-exec".into();
+    ctrl.read = xmsg::observe_relay::Kind::ExecutorList;
+    ctrl.query = String::new();
+    ctrl.collector_spki = Some(f.collector.pin.clone());
+    let no_exec = serde_json::to_vec(&json!({
+        "control": ctrl,
+        "hub_targets": null,
+        "collector_spki": f.collector.pin,
+        "executor": null
+    }))
+    .unwrap();
+    assert_eq!(
+        send_push_raw(address, &f.hub, &f.leaf, &no_exec).await.0,
+        400
+    );
+
+    // Non-list verb (dispatch) in push body -> 400 before audit, 0 executor socket writes.
+    let exec_count_before = seen_lines.lock().unwrap().len();
+    ctrl.id = "rs1b-dispatch".into();
+    let bad_verb = serde_json::to_vec(&json!({
+        "control": ctrl,
+        "hub_targets": null,
+        "collector_spki": f.collector.pin,
+        "executor": {
+            "actor": {"iss": "https://mc", "sub": "alice", "class": "collector", "grant": "executor_observe"},
+            "call": {"request": {"version": 1, "verb": "dispatch", "request_id": "bad-1", "args": {}}}
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        send_push_raw(address, &f.hub, &f.leaf, &bad_verb).await.0,
+        400
+    );
+    assert_eq!(seen_lines.lock().unwrap().len(), exec_count_before);
+
+    // Missing executor_observe on hub -> 403.
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]["allow"] = json!(["observe"]);
+    });
+    let (s_no_hub_right, _) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("executor-list"),
+            list_body.clone(),
+            &[],
+        )
+        .await;
+    assert_eq!(s_no_hub_right, 403);
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]["allow"] = json!(["observe", "executor_observe"]);
+    });
+
+    // Delta v1 D2: leaf target (leaf: true) refuses executor-list with 501 Unsupported,
+    // pending == 0 throughout, and leaf controls_received == 0.
+    reload(&f.state, |c| {
+        c["peers"][&f.leaf.node]["leaf"] = json!(true);
+    });
+    let gates = xmsg::observe_relay::test_hooks::controls(&f.leaf_state);
+    let before_ctrl = gates
+        .controls_received
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let (s_leaf, _) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("executor-list"),
+            list_body,
+            &[],
+        )
+        .await;
+    assert_eq!(s_leaf, 501);
+    assert_eq!(xmsg::observe_relay::test_hooks::pending(&f.state), 0);
+    assert_eq!(
+        gates
+            .controls_received
+            .load(std::sync::atomic::Ordering::Relaxed),
+        before_ctrl
+    );
+}

@@ -106,6 +106,8 @@
       {"tests": 3, "desc": "community GitHub OAuth App preset tests"},
       {"tests": 2, "desc": "GitHub organization ID pinning and OAuth response edge cases"},
       {"tests": 2, "desc": "GitHub OAuth exchange deadline and response byte cap"},
+      {"tests": 4, "desc": "RS1a non-leaf push transport, node admission/bounds, canonical targets intersection, and hub failure mapping tests"},
+      {"tests": 3, "desc": "RS1b relayed executor-list parity, audit, targets, D2/D7, collector routing, and validate_remote_executors relay rules tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
