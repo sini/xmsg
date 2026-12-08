@@ -1215,22 +1215,10 @@ fn stored_control(c: &RuntimeConfig) -> (i64, String, i64) {
 
 /// Sends one dispatch to a running serve's lifecycle socket and returns its authorization.
 fn dispatch_through_socket(c: &RuntimeConfig, id: &str) -> serde_json::Value {
-    dispatch_team_through_socket(c, id, None)
-}
-
-fn dispatch_team_through_socket(
-    c: &RuntimeConfig,
-    id: &str,
-    team: Option<&str>,
-) -> serde_json::Value {
     use std::io::{BufRead, Write};
     let mut stream = std::os::unix::net::UnixStream::connect(&c.paths.lifecycle_socket).unwrap();
-    let mut request = ControlRequest::dispatch(id.into(), "brief".into());
-    request.target = team.map(|team| crate::protocol::Target::Team {
-        team_id: team.into(),
-    });
     let mut body = serde_json::to_vec(&LifecycleCall {
-        request,
+        request: ControlRequest::dispatch(id.into(), "brief".into()),
         caller_context: None,
     })
     .unwrap();
@@ -1301,7 +1289,7 @@ fn revoke_safe_profile(service: &ControlService, expected_revision: u64) {
 }
 
 #[test]
-fn revoking_one_profile_keeps_another_eligible_in_the_same_serve() {
+fn only_profile_revocation_advances_the_owner_eligibility_cache() {
     use crate::auth::GrantTarget;
     use crate::protocol::Verb;
 
@@ -1323,56 +1311,68 @@ fn revoking_one_profile_keeps_another_eligible_in_the_same_serve() {
         },
     });
 
-    let (stop, serve) = spawn_serve(&c);
-    await_serving(&c, &serve);
-    let command = AdminCommand::RevokeProfile {
-        request_id: "revoke-first".into(),
-        expected_revision: 1,
-        profile_id: "safe".into(),
+    let service = service(&c);
+    let call = |request_id: &str, team: &str| {
+        let mut request = ControlRequest::dispatch(request_id.into(), "brief".into());
+        request.target = Some(crate::protocol::Target::Team {
+            team_id: team.into(),
+        });
+        service
+            .lifecycle(peer(), request, NOW)
+            .unwrap()
+            .receipt
+            .authorization
     };
-    let revision: u64 =
-        crate::approval_operator::request(&c.paths.owner_socket, OWNER_PROOF, &command).unwrap();
-    let revoked = dispatch_team_through_socket(&c, "revoked", Some("team"));
-    let untouched = dispatch_team_through_socket(&c, "untouched", Some("other"));
+    let revision = service
+        .admin(
+            peer(),
+            OWNER_PROOF,
+            AdminCommand::RevokeProfile {
+                request_id: "revoke-first".into(),
+                expected_revision: 1,
+                profile_id: "safe".into(),
+            },
+            NOW,
+        )
+        .unwrap();
+    let revoked = call("revoked", "team");
+    let untouched = call("untouched", "other");
     let mut replacement = c.control.clone();
     replacement.revision = 3;
     replacement.profiles[0].enabled = false;
-    let replaced_revision: u64 = crate::approval_operator::request(
-        &c.paths.owner_socket,
-        OWNER_PROOF,
-        &AdminCommand::ReplacePolicy {
-            request_id: "replace-policy".into(),
-            expected_revision: 2,
-            configuration: replacement,
-        },
-    )
-    .unwrap();
-    let final_revision: u64 = crate::approval_operator::request(
-        &c.paths.owner_socket,
-        OWNER_PROOF,
-        &AdminCommand::RevokeProfile {
-            request_id: "revoke-again".into(),
-            expected_revision: 3,
-            profile_id: "safe".into(),
-        },
-    )
-    .unwrap();
-    let stale = dispatch_team_through_socket(&c, "stale-cache", Some("other"));
-    stop.store(true, std::sync::atomic::Ordering::Release);
-    assert_eq!(serve.join().unwrap(), Ok(()));
-
+    let replaced_revision = service
+        .admin(
+            peer(),
+            OWNER_PROOF,
+            AdminCommand::ReplacePolicy {
+                request_id: "replace-policy".into(),
+                expected_revision: 2,
+                configuration: replacement,
+            },
+            NOW,
+        )
+        .unwrap();
+    let final_revision = service
+        .admin(
+            peer(),
+            OWNER_PROOF,
+            AdminCommand::RevokeProfile {
+                request_id: "revoke-again".into(),
+                expected_revision: 3,
+                profile_id: "safe".into(),
+            },
+            NOW,
+        )
+        .unwrap();
+    let stale = call("stale-cache", "other");
     assert_eq!((revision, replaced_revision, final_revision), (2, 3, 4));
-    assert_eq!(
-        stale,
-        serde_json::json!({"state":"denied","code":"not_supported"})
-    );
-    assert_eq!(
-        revoked,
-        serde_json::json!({"state":"denied","code":"profile_denied"})
-    );
+    assert_eq!(stale, denied("not_supported"));
+    assert_eq!(revoked, denied("profile_denied"));
     assert_eq!(
         untouched,
-        serde_json::json!({"state":"allowed","policy_revision":"2"})
+        Authorization::Allowed {
+            policy_revision: "2".into()
+        }
     );
 }
 
