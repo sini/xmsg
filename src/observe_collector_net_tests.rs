@@ -18,6 +18,7 @@ pub(crate) struct Fixture {
     closed: Arc<AtomicUsize>,
     empty_requests: Arc<AtomicUsize>,
     pub(crate) starts: Arc<Mutex<Vec<tokio::time::Instant>>>,
+    pub(crate) pre_start_delay_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -92,6 +93,8 @@ impl Fixture {
         let empty = empty_requests.clone();
         let starts = Arc::new(Mutex::new(Vec::new()));
         let request_starts = starts.clone();
+        let pre_start_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let delay_ms = pre_start_delay_ms.clone();
         let (responses, held, paths, disconnects) =
             (reply.clone(), hold.clone(), ledger.clone(), closed.clone());
         let task = tokio::spawn(async move {
@@ -100,6 +103,7 @@ impl Fixture {
                 let acceptor = acceptor.clone();
                 let observed = observed.clone();
                 let starts = request_starts.clone();
+                let delay_ms = delay_ms.clone();
                 let request_notify = request_notify.clone();
                 let empty = empty.clone();
                 let (reply, hold, ledger, closed) = (
@@ -129,6 +133,10 @@ impl Fixture {
                         .lock()
                         .unwrap()
                         .push(String::from_utf8(request).unwrap());
+                    let delay = delay_ms.swap(0, Ordering::SeqCst);
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
                     starts.lock().unwrap().push(tokio::time::Instant::now());
                     observed.fetch_add(1, Ordering::SeqCst);
                     request_notify.notify_one();
@@ -169,6 +177,7 @@ impl Fixture {
             closed,
             empty_requests,
             starts,
+            pre_start_delay_ms,
         }
     }
     pub(crate) fn set_response(&self, status: &str, headers: &str, body: &[u8]) {
