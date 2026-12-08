@@ -23,6 +23,7 @@ Call `spawn` with a new request ID and the task brief:
 {
   "request_id": "review-spawn-1",
   "team_id": "codex-review",
+  "lead": "self",
   "brief": "Review the changes in your worktree. Report findings and any checks you ran."
 }
 ```
@@ -63,8 +64,10 @@ the reason and `last_activity`:
 | `process_exit` | Check the final status and result before deciding how to recover. |
 | `notice_exhausted: true` | The lead notice exhausted its delivery attempts. Read the stall from Status or Mission Control Requests and follow up directly. |
 
-Lead notifications depend on the owner's `control.stall_leads` mapping.
-Keep checking Status even if no notice arrives. `notice_registration_refused`
+With `lead: "self"`, the executor sends a stall notice to the calling xmsg
+address. Omit it to use the owner's `control.stall_leads` mapping. If the
+explicit address is no longer live, the notice is suppressed and the stall
+still appears in Status. Keep checking Status even if no notice arrives. `notice_registration_refused`
 indicates the daemon refused the notice service's registration. The
 [stall notice reference](/reference/executor-contracts/#planned-teammate-stall-signals)
 describes the team's notice configuration.

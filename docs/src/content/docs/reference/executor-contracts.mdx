@@ -69,6 +69,9 @@ A parent agent can call `spawn` with a configured `team_id`, a `brief`, and a
 to check `status`, read `result`, or `stop` that generation. A returned spawn
 receipt can precede readiness. Status includes the journaled stall
 attention. The optional `executor` selector accepts the local node name.
+Set `lead: "self"` to receive stall notices for the admitted generation at
+your verified xmsg address. The spawn reply includes `lead.address` and
+`lead.state` (`live` or `stale`) for a bound execution.
 Executor-launched teammates cannot use `spawn` through this MCP surface.
 
 A configured but unreachable socket returns `unavailable`. If a spawn or stop
@@ -958,6 +961,10 @@ notice. Removing a team's default leaves explicit bindings eligible,
 subject to the same notice and attempt caps. The binding confers no
 executor permission. Replaying the spawn keeps the original binding
 and marks its lead stale if the address cannot be verified as live.
+
+Only MCP enforces `lead: "self"`. Under owner trust, a same-UID lifecycle
+socket client acts as owner and can bind any local address. A shared Codex
+owner can bind any root it holds. See [Identity and availability limits](#identity-and-availability-limits).
 
 The executor prunes settled or ended stall rows after
 `control.stall_notice_limits.retention_days` (default 7, range 1–365).

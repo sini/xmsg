@@ -884,6 +884,15 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
         "invalid_lead"
     );
 
+    let mut asserted = spawn.clone();
+    asserted["lead_address"] = json!("asserted@test-host");
+    let rejected = call("spawn", asserted).await.unwrap();
+    assert_eq!(rejected["result"]["isError"], true);
+    assert!(rejected
+        .to_string()
+        .contains("unknown argument 'lead_address'"));
+    assert!(seen.try_recv().is_err());
+
     let first = call("spawn", spawn.clone()).await.unwrap();
     assert_eq!(
         first["result"]["structuredContent"]["execution"]["session_id"], "session-1",
