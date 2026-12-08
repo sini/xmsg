@@ -470,30 +470,28 @@ pub(crate) fn journal_reports(
             })
             .transpose()?
     };
-    let base = if let Some(rec) = &incoming_record {
-        Some(rec.result_revision.clone())
-    } else {
-        let resolved: Option<String> = db
-            .query_row(
-                "SELECT resolved FROM admissions WHERE session_id=?1 AND verb='\"dispatch\"'",
-                [session],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(storage)?;
-        resolved
-            .map(|raw| {
-                serde_json::from_str::<ResolvedDispatch>(&raw)
-                    .map(|r| r.workspace.base_revision)
-                    .map_err(storage)
-            })
-            .transpose()?
-    };
+    let dispatch: Option<String> = db
+        .query_row(
+            "SELECT resolved FROM admissions WHERE session_id=?1 AND verb='\"dispatch\"'",
+            [session],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage)?;
+    let dispatch = dispatch
+        .map(|raw| serde_json::from_str::<ResolvedDispatch>(&raw).map_err(storage))
+        .transpose()?;
+    let trust_profile = dispatch.as_ref().map(|resolved| resolved.profile.mode);
+    let base = incoming_record
+        .as_ref()
+        .map(|record| record.result_revision.clone())
+        .or_else(|| dispatch.map(|resolved| resolved.workspace.base_revision));
     let result_revision = outgoing_record.map(|r| r.result_revision);
     Ok((
         StatusReport {
             session_id: session.clone(),
             generation,
+            trust_profile,
             turn_id: turn.clone(),
             state: status,
             observed_at: now,
@@ -513,6 +511,7 @@ pub(crate) fn journal_reports(
         NormalizedResult {
             session_id: session.clone(),
             generation,
+            trust_profile,
             turn_id: turn,
             outcome,
             summary: summary.into(),
