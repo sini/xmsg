@@ -864,7 +864,7 @@ mod tests {
             )],
         );
         let mut fatal_24 = message(&[(3, &message(&[(1, error_canary.as_bytes())]))]);
-        varint(&mut fatal_24, (5 << 3) | 0);
+        varint(&mut fatal_24, 5 << 3);
         varint(&mut fatal_24, 1);
         let fatal_err = step(17, &[(24, &fatal_24)]);
         let sys_msg = step(101, &[]);
