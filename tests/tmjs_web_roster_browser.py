@@ -2309,11 +2309,14 @@ def main():
                     expect(page.locator("[data-channel-message='msg-x4-1']")).to_have_count(1, timeout=5000)
                     expect(page.locator("[data-channel-message='msg-x4-1']")).to_contain_text("laptop-a:message_recorded")
                     expect(page.locator("[data-channel-message='msg-x4-1']")).to_contain_text("desktop-b:arrival")
+                    row = page.locator("[data-channel-message='msg-x4-1']")
+                    expect(row.locator("[data-channel-stage]")).to_have_count(2)
                     expect(page.locator("[data-channel-thread='t-alpha'] [data-channel-message]")).to_have_count(2, timeout=5000)
                     expect(page.locator("[data-channel-gap='laptop-a']")).to_contain_text("traffic not reported from laptop-a (sequence_gap)")
                     page.locator("[data-channel-filter='agent']").fill("b@laptop-a")
                     expect(page.locator("[data-channel-message]")).to_have_count(1, timeout=5000)
                     expect(page.locator("[data-channel-message='msg-x4-2']")).to_have_count(1, timeout=5000)
+                    expect(page.locator("[data-channel-gap='laptop-a']")).to_be_visible()
 
                     page.emulate_media(reduced_motion="reduce")
                     ws_send_text(ws, json.dumps({"v": 1, "type": "tick", "server_at": 1795000030000}))
@@ -2493,8 +2496,46 @@ def main():
                     page.locator("[data-transcript-load='true']").click()
                     expect(page.locator("[data-transcript-body='true']")).to_contain_text("reply-ok <script>window.__pwn=1</script>", timeout=5000)
                     assert page.evaluate("() => window.__pwn === undefined")
-                    page.locator("[data-history-load='true']").click()
+                    anchor = page.locator("[data-channel-message='msg-hist-1']")
+                    page.evaluate("""() => {
+                        document.documentElement.style.overflowAnchor = "none";
+                        document.body.style.paddingBottom = "100vh";
+                    }""")
+                    anchor.evaluate("(row) => window.scrollBy(0, row.getBoundingClientRect().top - 150)")
+                    top_before = anchor.evaluate("(row) => row.getBoundingClientRect().top")
+                    thread_button = anchor.get_by_role("button", name="#t-hist")
+                    thread_button.focus()
+                    page.locator("[data-history-load='true']").evaluate("(button) => button.click()")
                     expect(page.locator("[data-channel-message='msg-hist-0']")).to_have_count(1, timeout=5000)
+                    expect(thread_button).to_be_focused()
+                    top_after = anchor.evaluate("(row) => row.getBoundingClientRect().top")
+                    assert abs(top_after - top_before) <= 2, (top_before, top_after)
+                    masked = page.locator("[data-channel-message='msg-hist-0']")
+                    expect(masked).to_contain_text("other node")
+                    expect(masked).to_contain_text("body: not_recorded")
+                    expect(masked.locator("[data-message-body]")).to_have_count(0)
+                    assert not any(m.get("type") == "message_body" for m in state.client_frames)
+                    ws = state.ws_conns[-1]
+                    cross_node_report = {
+                        "kind": "exchange", "node": "desktop-b",
+                        "event": {
+                            "sequence": 3, "source_at": 1794990001, "observed_at": 1794990001,
+                            "persisted_at": 1794990001, "kind": "arrival", "from": "a@laptop-a",
+                            "to": "other node", "message_id": "msg-hist-0", "thread_id": "t-hist",
+                            "available": "not_recorded",
+                        },
+                    }
+                    for seq, replayed in ((80, False), (81, True)):
+                        ws_send_text(ws, json.dumps({
+                            "v": 1, "type": "event", "sub": "fleet", "seq": seq, "replayed": replayed,
+                            "cursor": f"c-x6-{seq}", "at": 1795000800000, "delta": cross_node_report,
+                        }))
+                    expect(masked).to_have_count(1)
+                    expect(masked.locator("[data-channel-stage]")).to_have_count(2)
+                    expect(masked).to_contain_text("other node")
+                    expect(masked.get_by_role("button", name="other node")).to_have_count(0)
+                    expect(masked.locator("[data-message-body]")).to_have_count(0)
+                    assert not any(m.get("type") == "message_body" for m in state.client_frames)
                     # Show message: only on message rows (msg-hist-1 is a reply row), fetched from the
                     # sender's node, rendered as text with its disclosure and truncation mark.
                     expect(page.locator("[data-channel-message='msg-hist-1'] [data-message-body-load='true']")).to_have_count(0)
