@@ -3235,3 +3235,235 @@ fn teams_mcp_drives_the_owner_lifecycle_socket() {
     mcp.0.wait().unwrap();
     reads.join().unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn teams_mcp_qualifies_a_codex_parent() {
+    qualify_teams_parent("codex");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn teams_mcp_qualifies_an_agy_parent() {
+    qualify_teams_parent("agy");
+}
+
+#[cfg(target_os = "linux")]
+fn qualify_teams_parent(harness: &str) {
+    use std::io::{BufRead, BufReader};
+
+    struct Process(Child);
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    struct Parent {
+        process: Process,
+        replies: std::sync::mpsc::Receiver<String>,
+    }
+    impl Parent {
+        fn ask(&mut self, request: Value) -> Value {
+            writeln!(self.process.0.stdin.as_mut().unwrap(), "{request}").unwrap();
+            let reply = self.replies.recv_timeout(Duration::from_secs(20)).unwrap();
+            serde_json::from_str(&reply).unwrap()
+        }
+        fn call(&mut self, tool: &str, args: Value) -> Value {
+            self.ask(json!({"action":"call","tool":tool,"args":args}))
+        }
+    }
+
+    let Some(f) = start_with(&[], |_, _, config| {
+        let policy = &mut config.control.defaults[0];
+        policy.lifecycle_verbs.push(Verb::Result);
+        policy.resolved.budget.worker_slots = 2;
+    }) else {
+        return;
+    };
+    let root = f.socket.parent().unwrap();
+    let binary = PathBuf::from(std::env::var_os("XMSG_EXECUTOR_FIXTURE_DAEMON").unwrap());
+    assert_eq!(
+        hex(&std::fs::read(&binary).unwrap()),
+        std::env::var("XMSG_EXECUTOR_FIXTURE_DAEMON_SHA256").unwrap()
+    );
+    let python = PathBuf::from(std::env::var_os("XMSG_EXECUTOR_FIXTURE_PYTHON").unwrap())
+        .canonicalize()
+        .unwrap();
+    let agent = root.join("pr-parent.sock");
+    let bus_db = root.join("pr-bus.db");
+    let mut daemon = Command::new(&binary);
+    daemon
+        .env_clear()
+        .env("HOME", root)
+        .env("XDG_RUNTIME_DIR", root)
+        .env("XMSG_AGY_PRESENCE_DIR", root.join("presence"))
+        .args(["serve", "--db-path"])
+        .arg(&bus_db)
+        .arg("--sessions-dir")
+        .arg(root.join("pr-sessions"))
+        .arg("--agent-sock")
+        .arg(&agent)
+        .arg("--register-sock")
+        .arg(root.join("pr-reg.sock"))
+        .arg("--http-sock")
+        .arg(root.join("pr-http.sock"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    private_dir(&root.join("pr-sessions"));
+    daemon
+        .arg(format!("--{harness}-exe"))
+        .arg(&python)
+        .arg(format!("--{harness}-exe-strict"));
+    if harness == "codex" {
+        daemon.arg("--codex-home").arg(root.join(".codex"));
+    }
+    let mut daemon = Process(daemon.spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while std::os::unix::net::UnixStream::connect(&agent).is_err() {
+        assert!(daemon.0.try_wait().unwrap().is_none() && Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let parent_script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/teams_parent.py");
+    let spawn_parent = |session| {
+        let mut process = Process(
+            Command::new(&python)
+                .env_clear()
+                .env("HOME", root)
+                .env("XDG_RUNTIME_DIR", root)
+                .arg(&parent_script)
+                .arg(harness)
+                .arg(session)
+                .arg(root)
+                .arg(&binary)
+                .arg(&agent)
+                .arg(&f.configuration.paths.lifecycle_socket)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = BufReader::new(process.0.stdout.take().unwrap());
+        let (send, replies) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Parent { process, replies }
+    };
+    const FIRST: &str = "0199cecf-6000-7000-8000-000000006101";
+    const SECOND: &str = "0199cecf-6000-7000-8000-000000006102";
+    let mut first = spawn_parent(FIRST);
+    let mut second = spawn_parent(SECOND);
+    let launch = json!({"request_id":"spawn","team_id":"team","brief":"qualification fixture"});
+    let refused = first.call("spawn", launch.clone());
+    assert_eq!(refused["code"], "caller_unresolved", "{harness}: {refused}");
+    for (parent, expected) in [(&mut first, FIRST), (&mut second, SECOND)] {
+        let registered = parent.ask(json!({"action":"register"}));
+        assert_eq!(registered["status"], "ok", "{harness}: {registered}");
+        let caller = parent.ask(json!({"action":"identity"}));
+        let node = caller["node"].as_str().unwrap();
+        assert_eq!(caller["address"], format!("{expected}@{node}"));
+        assert_eq!(caller["executor_launched"], false);
+    }
+    if harness == "codex" {
+        for invalid in [
+            json!({"action":"call","tool":"spawn","args":launch,"metadata":"missing"}),
+            json!({"action":"call","tool":"spawn","args":launch,"thread":SECOND}),
+        ] {
+            let denied = first.ask(invalid);
+            assert_eq!(denied["code"], "caller_unresolved", "{denied}");
+        }
+    }
+
+    let admitted = first.call("spawn", launch.clone());
+    assert_eq!(admitted["status"], "ok", "{harness}: {admitted}");
+    f.status_until("running with an attach point", |status| {
+        status["attach"].is_object()
+    });
+    let execution = admitted["execution"].as_object().unwrap();
+    assert_eq!(execution["generation"], 1);
+    let replay = first.call("spawn", launch.clone());
+    assert_eq!(replay["replayed"], true, "{replay}");
+    assert_eq!(replay["receipt"], admitted["receipt"]);
+    let distinct = second.call("spawn", launch);
+    assert_eq!(distinct["status"], "ok", "{distinct}");
+    assert_ne!(distinct["execution"]["session_id"], execution["session_id"]);
+    assert_ne!(
+        distinct["receipt"]["request_id"],
+        admitted["receipt"]["request_id"]
+    );
+
+    let mut args = execution.clone();
+    args.insert("request_id".into(), json!("stale"));
+    args.insert("generation".into(), json!(2));
+    let stale = first.call("stop", Value::Object(args));
+    assert_eq!(stale["code"], "stale_generation", "{stale}");
+    for tool in ["status", "result", "stop"] {
+        let mut args = execution.clone();
+        args.insert("request_id".into(), json!(tool));
+        let reply = first.call(tool, Value::Object(args));
+        assert_eq!(
+            reply["receipt"]["authorization"]["state"], "allowed",
+            "{reply}"
+        );
+        if tool == "status" {
+            assert_eq!(reply["status_report"]["generation"], 1);
+            assert_eq!(reply["status_report"]["state"], "working");
+        }
+        if tool == "result" {
+            assert_eq!(reply["result"]["generation"], 1);
+            assert_eq!(reply["result"]["outcome"], "working");
+        }
+    }
+    f.status_until("first execution stopped", |status| {
+        status["state"] == "stopped"
+    });
+    let mut cleanup = distinct["execution"].as_object().unwrap().clone();
+    cleanup.insert("request_id".into(), json!("stop-second"));
+    let stopped = second.call("stop", Value::Object(cleanup));
+    assert_eq!(stopped["status"], "ok", "{stopped}");
+
+    let tagged = first.ask(json!({"action":"tag"}));
+    assert_eq!(tagged["status"], "ok", "{tagged}");
+    assert_eq!(
+        first.ask(json!({"action":"identity"}))["executor_launched"],
+        true
+    );
+    let refusal = first.call(
+        "spawn",
+        json!({
+            "request_id":"managed","team_id":"team","brief":"managed caller control",
+        }),
+    );
+    assert_eq!(refusal["code"], "managed_spawn", "{refusal}");
+    if harness == "agy" {
+        drop(first);
+        let mut unregistered = spawn_parent(FIRST);
+        let denied = unregistered.call(
+            "spawn",
+            json!({
+                "request_id":"lost-lock","team_id":"team","brief":"unregistered incarnation",
+            }),
+        );
+        assert_eq!(denied["code"], "caller_unresolved", "{denied}");
+    }
+    let journal = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+    let counts: (u32, u32) = journal
+        .query_row(
+            "SELECT COUNT(*),SUM(principal='owner') FROM admissions WHERE verb='\"dispatch\"'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        counts,
+        (2, 2),
+        "{harness}: refused or replayed requests changed owner admissions"
+    );
+}

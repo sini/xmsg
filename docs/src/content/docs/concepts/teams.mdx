@@ -10,7 +10,10 @@ import Status from '../../../components/Status.astro';
 Teams is an optional, default-off executor extension where the parent may be any
 harness or model qualified as a caller (with its executor adapter). The first
 pilot qualifies a Claude parent with independent Codex and Antigravity teammates
-on one host; other parent harnesses are planned until qualified. Ordinary xmsg
+on one host. Synthetic tests also exercise Codex and Antigravity parent
+registrations through the local owner-trust MCP tools. Those tests cover
+caller resolution and the lifecycle contract with a fixture teammate. Native
+Codex and Antigravity parent pilots are planned separately. Ordinary xmsg
 recipients work without an executor or a prescribed workflow.
 
 The [executor mechanism](/reference/executor-contracts/) now includes an optional
