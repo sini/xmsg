@@ -850,6 +850,7 @@ async fn remote_live_views_share_the_node_and_pace_repeated_reads() {
     let mut session =
         Session::open_cookie(&collector, &format!("__Host-mc_session={}", owner.handle)).await;
 
+    source.pre_start_delay_ms.store(300, Ordering::SeqCst);
     source.hold.store(true, Ordering::SeqCst);
     let subscriptions = ["a", "b", "c"];
     for (index, sub) in subscriptions.iter().enumerate() {
