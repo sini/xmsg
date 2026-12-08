@@ -473,8 +473,8 @@ CASES = [
     (
         "n11-observe-fed-ignores-authorize-err",
         "src/observe_fed.rs",
-        "            crate::pairing::auth::Operation::Observe,\n            &crate::pairing::auth::Resource::default(),\n        )\n        .map_err(|_| denied())?;",
-        "            crate::pairing::auth::Operation::Observe,\n            &crate::pairing::auth::Resource::default(),\n        )\n        .ok();",
+        "            &peers,\n            peer,\n            crate::pairing::auth::Operation::Observe,\n            &crate::pairing::auth::Resource::default(),\n        )\n        .map_err(|_| denied())?;",
+        "            &peers,\n            peer,\n            crate::pairing::auth::Operation::Observe,\n            &crate::pairing::auth::Resource::default(),\n        )\n        .ok();",
         int_test("n30_and_n11_pending_block_mark_denies_legacy_peer_send_and_observe"),
         False,
     ),
