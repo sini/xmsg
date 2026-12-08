@@ -24,6 +24,11 @@ qualification are empty/default-deny unless the owner turns on
 qualified by fake tests. Installing xmsg does not install adapters, start an
 executor or provision credentials.
 
+A parent's [local teams tools](/reference/executor-contracts/#local-teams-tools)
+`status` and `result` are annotated read-only, so a harness may approve them
+automatically. `spawn` and `stop` still need approval unless the operator
+pre-approves the xmsg MCP server.
+
 ## Launch and stop from Mission Control
 
 <Status id="mission-control.executor-commands" />
