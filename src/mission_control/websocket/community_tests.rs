@@ -3487,7 +3487,7 @@ mod u5b_audit {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(refusal_rows, 9, "C4: 8 distinct targets + 1 folded '*' row");
+            assert_eq!(refusal_rows, 7, "C4: 6 distinct targets + 1 folded '*' row");
             let folded_count: i64 = state
                 .conn
                 .query_row(
@@ -3496,7 +3496,7 @@ mod u5b_audit {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(folded_count, 12);
+            assert_eq!(folded_count, 14);
 
             // M10: insert an expired row (>30d old) with audit_max_rows=100 (total rows << 100 so cap does not fire).
             let expired_at = crate::storage::now_epoch_secs() - 31 * 86_400;
@@ -3568,6 +3568,182 @@ mod u5b_audit {
         assert_eq!(
             evicted, 1,
             "C6: update_public_poll eviction must audit public_withdrawn"
+        );
+    }
+
+    #[tokio::test]
+    async fn u5b_burst_distinct_nodes_bounded() {
+        use super::viewer_tests::{connect, receive, send_json};
+        use crate::mission_control::authority::CommunityCapability;
+
+        let cfg = crate::mission_control::authority::CommunityConfig {
+            enable: true,
+            capabilities: vec![
+                CommunityCapability::PublicRoster,
+                CommunityCapability::PublicMessages,
+            ],
+            ..Default::default()
+        };
+        let (_oidc, _dir, issuer, fixture, cookies, _owner) =
+            super::u5a_budgets::setup_ws_fixture(8, cfg).await;
+        let hub = fixture.command_read_hub();
+        hub.public_poll
+            .send_replace(Arc::new(crate::mission_control::public_projection::Poll {
+                nodes: vec![crate::mission_control::public_projection::tests::source(
+                    "node-a",
+                )],
+            }));
+        let mut socket = connect(&fixture, &cookies[0]).await.unwrap();
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":["public_roster"]}),
+        )
+        .await;
+        let _ = receive(&mut socket).await;
+        for i in 0..30 {
+            send_json(
+                &mut socket,
+                json!({"v":1,"type":"transcript","id":10+i as u32,"node":format!("node-{i}"),"message_id":format!("burst-{i}")}),
+            )
+            .await;
+            let _ = receive(&mut socket).await;
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        }
+        let state = issuer.authority.locked().unwrap();
+        let refusal_rows: i64 = state
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM community_reads WHERE outcome != 'ok'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            refusal_rows <= 9,
+            "D1: fold must bound refusal rows when node varies (got {refusal_rows})"
+        );
+        let folded: i64 = state
+            .conn
+            .query_row(
+                "SELECT SUM(count) FROM community_reads WHERE node='*' AND target='*' AND outcome != 'ok'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(folded, 24);
+    }
+
+    #[tokio::test]
+    async fn u5b_harness_pre_spawn_refusals_audited() {
+        use super::viewer_tests::{connect, receive, send_json};
+        use crate::mission_control::authority::CommunityCapability;
+
+        const SESS_NOCAP: &str = "33333333-3333-4333-8333-333333333333";
+        const SESS_INFLIGHT: &str = "44444444-4444-4444-8444-444444444444";
+
+        // 1. Capability not negotiated (`harness_transcript` omitted from hello capabilities)
+        let cfg = crate::mission_control::authority::CommunityConfig {
+            enable: true,
+            capabilities: vec![
+                CommunityCapability::PublicRoster,
+                CommunityCapability::PublicTranscripts,
+            ],
+            ..Default::default()
+        };
+        let (_oidc, _dir, issuer, fixture, cookies, _owner) =
+            super::u5a_budgets::setup_ws_fixture(8, cfg).await;
+        let mut socket = connect(&fixture, &cookies[0]).await.unwrap();
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":["public_roster"]}),
+        )
+        .await;
+        let _ = receive(&mut socket).await;
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"harness_transcript","id":2,"node":"node-nocap","session":SESS_NOCAP}),
+        )
+        .await;
+        let err1 = receive(&mut socket).await;
+        assert_eq!(err1["code"], "not_found_or_denied");
+        let nocap_count: i64 = issuer
+            .authority
+            .locked()
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT count FROM community_reads WHERE path='harness_transcript' AND node='node-nocap' AND target=?1 AND outcome='not_found_or_denied'",
+                [SESS_NOCAP],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            nocap_count, 1,
+            "D3: unnegotiated harness_transcript refusal must be audited"
+        );
+
+        // 2. Read already in flight (`!harness_reads.is_empty()` -> rate_limited)
+        let page = serde_json::to_vec(&json!({
+            "events": [],
+            "ignored_records": 0, "oversized_records": 0, "malformed_records": 0,
+            "earlier_window_omitted": false, "incomplete_tail": false
+        }))
+        .unwrap();
+        let net = crate::observe_collector_net::tests::Fixture::new().await;
+        net.set_responses(&[("200 OK", "Content-Type: application/json\r\n", &page)]);
+        let client =
+            Arc::new(crate::observe_collector_net::Client::new(&net.load().unwrap()).unwrap());
+        let node_name = client.sources[0].node.clone();
+        let hub = fixture.command_read_hub();
+        hub.set_harness_transcript_client(client);
+        let mut src = crate::mission_control::public_projection::tests::source(&node_name);
+        src.endpoints[0].key.session_id = SESS_INFLIGHT.to_owned();
+        hub.public_poll
+            .send_replace(Arc::new(crate::mission_control::public_projection::Poll {
+                nodes: vec![src],
+            }));
+        let mut socket2 = connect(&fixture, &cookies[0]).await.unwrap();
+        send_json(
+            &mut socket2,
+            json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":["public_roster","harness_transcript"]}),
+        )
+        .await;
+        let _ = receive(&mut socket2).await;
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        socket2
+            .feed(Message::Text(
+                json!({"v":1,"type":"harness_transcript","id":2,"node":node_name,"session":SESS_INFLIGHT}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        socket2
+            .feed(Message::Text(
+                json!({"v":1,"type":"harness_transcript","id":3,"node":node_name,"session":SESS_INFLIGHT}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        socket2.flush().await.unwrap();
+        let f1 = receive(&mut socket2).await;
+        let f2 = receive(&mut socket2).await;
+        assert!(
+            f1["code"] == "rate_limited" || f2["code"] == "rate_limited",
+            "expected in-flight rate_limited refusal: f1={f1}, f2={f2}"
+        );
+        let inflight_count: i64 = issuer
+            .authority
+            .locked()
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT count FROM community_reads WHERE path='harness_transcript' AND target=?1 AND outcome='rate_limited'",
+                [SESS_INFLIGHT],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            inflight_count, 1,
+            "D3: in-flight harness_transcript rate_limited refusal must be audited"
         );
     }
 }

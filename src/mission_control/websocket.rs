@@ -550,6 +550,21 @@ async fn session(
                                     None
                                 };
                                 if let Some(code) = refused {
+                                    if community {
+                                        let outcome = match code {
+                                            Code::RateLimited => "rate_limited",
+                                            Code::Forbidden => "forbidden",
+                                            _ => "not_found_or_denied",
+                                        };
+                                        let _ = issuer.authority.audit_community_read(
+                                            &record,
+                                            "harness_transcript",
+                                            &node,
+                                            &session,
+                                            0,
+                                            outcome,
+                                        );
+                                    }
                                     if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }
                                     continue;
                                 }

@@ -180,15 +180,16 @@ pub(super) struct CommunityRead<'a> {
     pub(super) at: i64,
 }
 
-const REFUSAL_TARGET_CAP: i64 = 8;
+const REFUSAL_TARGET_CAP: i64 = 6;
 
 pub(super) fn record_read(conn: &Connection, read: &CommunityRead<'_>) -> Result<()> {
     let minute = read.at.div_euclid(60);
     let byte_count = i64::try_from(read.bytes).unwrap_or(i64::MAX);
-    // C4: keep exact targets for `ok` rows, and fold refusal rows beyond REFUSAL_TARGET_CAP
-    // distinct targets per (principal, path, minute) into `*` to bound audit growth under bursts.
-    let target = if read.outcome == "ok" || read.target == "*" {
-        read.target
+    // D1/C4: keep exact (node, target) for `ok` rows, and fold refusal rows beyond
+    // REFUSAL_TARGET_CAP distinct (node, target) pairs per (principal, path, minute) into
+    // node="*", target="*" so varying node names cannot unbind audit volume.
+    let (node, target) = if read.outcome == "ok" || (read.node == "*" && read.target == "*") {
+        (read.node, read.target)
     } else {
         let already_present: bool = conn.query_row(
             "SELECT EXISTS(
@@ -199,18 +200,19 @@ pub(super) fn record_read(conn: &Connection, read: &CommunityRead<'_>) -> Result
             |r| r.get(0),
         )?;
         if already_present {
-            read.target
+            (read.node, read.target)
         } else {
             let distinct: i64 = conn.query_row(
-                "SELECT COUNT(DISTINCT target) FROM community_reads
-                 WHERE principal=?1 AND path=?2 AND minute=?3 AND outcome != 'ok' AND target != '*'",
+                "SELECT COUNT(DISTINCT node || char(0) || target) FROM community_reads
+                 WHERE principal=?1 AND path=?2 AND minute=?3 AND outcome != 'ok'
+                   AND NOT (node = '*' AND target = '*')",
                 params![read.principal, read.path, minute],
                 |r| r.get(0),
             )?;
             if distinct >= REFUSAL_TARGET_CAP {
-                "*"
+                ("*", "*")
             } else {
-                read.target
+                (read.node, read.target)
             }
         }
     };
@@ -224,7 +226,7 @@ pub(super) fn record_read(conn: &Connection, read: &CommunityRead<'_>) -> Result
         params![
             read.principal,
             read.path,
-            read.node,
+            node,
             target,
             minute,
             read.outcome,
