@@ -3043,6 +3043,13 @@ fn teams_mcp_drives_the_owner_lifecycle_socket() {
         configuration.control.defaults[0]
             .lifecycle_verbs
             .push(Verb::Result);
+        configuration.control.defaults[0]
+            .resolved
+            .budget
+            .worker_slots = 2;
+        let mut other_team = configuration.control.defaults[0].clone();
+        other_team.team_id = "foreign".into();
+        configuration.control.defaults.push(other_team);
     }) else {
         return;
     };
@@ -3154,10 +3161,7 @@ fn teams_mcp_drives_the_owner_lifecycle_socket() {
         "spawn",
         json!({"request_id":"other","team_id":"foreign","brief":"fixture"}),
     );
-    assert!(
-        denied["status"] == "refused" || denied["receipt"]["authorization"]["state"] == "denied",
-        "{denied}"
-    );
+    assert_eq!(denied["code"], "grant_denied", "{denied}");
     let mut stale = exec.clone();
     stale.insert("request_id".into(), json!("stale-stop"));
     stale.insert("generation".into(), json!(2));
