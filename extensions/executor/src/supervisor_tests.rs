@@ -7316,6 +7316,83 @@ fn a_readopted_runtime_that_dies_is_settled_stopped_and_not_ready() {
         "a re-adopted runtime that died stayed journaled as running"
     );
 }
+#[test]
+fn a_readopted_dead_leader_with_a_live_group_settles_unknown() {
+    use std::os::unix::process::CommandExt;
+
+    let f = fixture();
+    admit(&f);
+    let mut leader = FixtureDaemon::new(
+        Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+    );
+    let pid = leader.id();
+    let leader_id = i32::try_from(pid).unwrap();
+    let mut member = FixtureDaemon::new(
+        Command::new("sleep")
+            .arg("60")
+            .process_group(leader_id)
+            .spawn()
+            .unwrap(),
+    );
+    let service = restarted_serve(&f);
+    {
+        let mut journal = service.journal.lock().unwrap();
+        let lease = journal.reserve_launch(1, 100).unwrap();
+        journal.commit_spawn_intent(&lease, 100).unwrap();
+        journal
+            .readopt_running(&lease.identity, pid, 0, 101)
+            .unwrap();
+        journal
+            .set_bus_address(&lease.identity, Some("team_a@node"))
+            .unwrap();
+    }
+    assert!(session_status(&service, 102).ready);
+    service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: 1,
+                request_id: "close-before-adopted-leader-exit".into(),
+                target: Some(Target::Execution {
+                    session_id: "session-1".into(),
+                    generation: 1,
+                }),
+                action: Action::GracefulStop(crate::protocol::GracefulStopArgs::default()),
+                deadline: None,
+            },
+            103,
+        )
+        .unwrap();
+    leader.kill().unwrap();
+    leader.wait().unwrap();
+    assert_eq!(
+        unsafe { libc::getpgid(i32::try_from(member.id()).unwrap()) },
+        leader_id
+    );
+    assert!(!session_status(&service, 104).ready);
+    crate::supervisor::settle_adopted_exits(&service, &[], 1888).unwrap();
+
+    assert_eq!(execution_state(&service).state, ExecutionState::Unknown);
+    assert_eq!(
+        audited(
+            &service,
+            "reconciled_unknown: runtime_exited; process group still present"
+        ),
+        1
+    );
+    assert_eq!(
+        session_status(&service, 1889).close_fallback,
+        Some(crate::protocol::CloseFallback::Stop)
+    );
+    assert!(
+        member.try_wait().unwrap().is_none(),
+        "settlement signalled the live member"
+    );
+}
 fn session_status(service: &ControlService, now: i64) -> crate::protocol::StatusReport {
     crate::execution::journal_reports(
         &service.journal.lock().unwrap().db,

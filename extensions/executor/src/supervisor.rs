@@ -1618,8 +1618,8 @@ pub(crate) fn settle_runtime_exit(
     }))
 }
 
-/// Settles running executions this serve did not launch (re-adopted after a restart) whose
-/// supervisor process group is gone. Runs at most once a second per process.
+/// Settles re-adopted executions whose supervisor has exited. Runs at most once a second
+/// per process.
 pub(crate) fn settle_adopted_exits(
     service: &ControlService,
     launched: &[u32],
@@ -1646,7 +1646,8 @@ pub(crate) fn settle_adopted_exits(
             .collect()
     };
     for pid in adopted {
-        if owned_group_gone(pid, Duration::ZERO)? {
+        let leader = i32::try_from(pid).map_err(|_| SupervisorError::Unknown)?;
+        if owned_group_gone(pid, Duration::ZERO)? || signal_target_absent(leader) {
             settle_runtime_exit(service, pid, None, now)?;
         }
     }
@@ -1931,6 +1932,11 @@ fn stop_admitted_inner(
     })
 }
 
+fn signal_target_absent(target: i32) -> bool {
+    (unsafe { libc::kill(target, 0) }) != 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
 /// The supervisor leads its own process group; reap it when this process spawned it, then wait
 /// for the group to have no member left.
 fn owned_group_gone(pid: u32, wait: Duration) -> Result<bool, SupervisorError> {
@@ -1939,9 +1945,7 @@ fn owned_group_gone(pid: u32, wait: Duration) -> Result<bool, SupervisorError> {
     let expires = std::time::Instant::now() + wait;
     loop {
         unsafe { libc::waitpid(leader, std::ptr::null_mut(), libc::WNOHANG) };
-        if unsafe { libc::kill(group, 0) } != 0
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        {
+        if signal_target_absent(group) {
             return Ok(true);
         }
         if std::time::Instant::now() >= expires {
