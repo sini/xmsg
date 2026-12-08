@@ -480,6 +480,7 @@
   "supervisor::tests::a_workspace_refused_after_its_reservation_reads_failed_in_status",
   "supervisor::tests::admitted_stop_is_executed_by_the_serve_pass_and_reports_stopped",
   "supervisor::tests::amendment_10_retry_after_record_failed_and_launch_failed",
+  "supervisor::tests::amendment_12_redoes_stop_after_serve_crashes_with_running_generation",
   "supervisor::tests::amendment_12_replace_stop_effect_row_and_redo_on_restart",
   "supervisor::tests::amendment_15_stop_and_replace_serialization",
   "supervisor::tests::amendment_16_refuse_replace_of_never_launched_generation",

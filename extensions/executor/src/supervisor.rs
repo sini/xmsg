@@ -1854,6 +1854,10 @@ fn stop_owned_at_inner(
             journal.authorize_stop(admission_id, now)?
         }
     };
+    #[cfg(test)]
+    if for_replace {
+        tests::replace_stop_effect_barrier();
+    }
     let socket = supervisor_socket(root, &identity.session_id, identity.generation);
     match call(&socket, &identity, true) {
         Ok(hello) => {
