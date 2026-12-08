@@ -3433,7 +3433,8 @@ fn fixture_process_entrypoint() {
                     agent_socket: std::env::var_os("XMSG_STALL_FIXTURE_AGENT").unwrap().into(),
                     max_frame_bytes: 1024 * 1024,
                     operation_timeout: Duration::from_secs(5),
-                    service: "stall-fixture-lead".into(),
+                    service: std::env::var("XMSG_STALL_FIXTURE_NAME")
+                        .unwrap_or_else(|_| "stall-fixture-lead".into()),
                     expected_node: None,
                     daemon_uid: xmsg::client::current_uid(),
                 },
@@ -3444,8 +3445,12 @@ fn fixture_process_entrypoint() {
         let until = Instant::now() + Duration::from_secs(10);
         while Instant::now() < until {
             if let Ok(Some(delivery)) = rt.block_on(client.poll(1)) {
-                fs::write(&output, format!("{delivery:?}")).unwrap();
-                break;
+                let mut out = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&output)
+                    .unwrap();
+                writeln!(out, "{delivery:?}").unwrap();
             }
         }
     } else {
@@ -8892,4 +8897,187 @@ fn spawned_lead_replays_and_notices_prefer_the_live_bound_address() {
         })
         .unwrap();
     }
+}
+
+#[test]
+fn asserted_spawn_lead_has_no_binding_or_inbox_delivery() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut f = fixture();
+    for grant in &mut f.config.grants {
+        grant.principal = crate::auth::OWNER_PRINCIPAL.into();
+    }
+    let root = f.dir.path().canonicalize().unwrap();
+    let bus = crate::content::BusConfig {
+        node: local_node_name(),
+        register_socket: root.join("register.sock"),
+        agent_socket: root.join("agent.sock"),
+        auto_input: false,
+    };
+    let executable = std::env::current_exe().unwrap();
+    let caller = "stall-fixture-lead";
+    let asserted = "stall-fixture-asserted";
+    let trust = [caller, asserted, "executor-stall-notices"]
+        .map(|name| (name.to_owned(), executable.clone()));
+    let daemon_binary = fixture_daemon_binary();
+    let _daemon = start_readiness_daemon(&root, &bus, &trust);
+    let start_inbox = |name: &str| {
+        let inbox = root.join(name);
+        let child = FixtureDaemon::new(
+            Command::new(&executable)
+                .args([
+                    "--exact",
+                    "supervisor::tests::fixture_process_entrypoint",
+                    "--include-ignored",
+                ])
+                .env("XMSG_EXECUTOR_FIXTURE_ROLE", "stall-lead")
+                .env("XMSG_STALL_FIXTURE_NAME", name)
+                .env("XMSG_STALL_FIXTURE_REGISTER", &bus.register_socket)
+                .env("XMSG_STALL_FIXTURE_AGENT", &bus.agent_socket)
+                .env("XMSG_STALL_FIXTURE_OUT", &inbox)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !inbox.with_extension("ready").is_file() {
+            assert!(Instant::now() < deadline, "inbox did not register: {name}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        (inbox, child)
+    };
+    let (caller_inbox, _caller) = start_inbox(caller);
+    let (asserted_inbox, _asserted) = start_inbox(asserted);
+    let caller = format!("{caller}@{}", bus.node);
+    let asserted = format!("{asserted}@{}", bus.node);
+
+    let service = Arc::new(
+        ControlService::open_owner_trust(
+            &root.join("asserted-lead.db"),
+            xmsg::client::current_uid(),
+            f.config.clone(),
+            ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
+        )
+        .unwrap(),
+    );
+    let identity_path = root.join("caller-fixture.sock");
+    let lifecycle_path = root.join("lifecycle.sock");
+    let bind = |path: &Path| {
+        let listener = UnixListener::bind(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        listener
+    };
+    let identity = bind(&identity_path);
+    let lifecycle = bind(&lifecycle_path);
+    let stop = AtomicBool::new(false);
+    let refused = std::thread::scope(|scope| {
+        let servers = scope.spawn(|| {
+            while !stop.load(Ordering::Acquire) {
+                if let Ok((mut stream, _)) = identity.accept() {
+                    use std::io::{BufRead, BufReader};
+                    let mut request = String::new();
+                    BufReader::new(&stream).read_line(&mut request).unwrap();
+                    let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+                    if request["action"] != "executor_mcp_caller" {
+                        writeln!(stream, r#"{{"status":"error"}}"#).unwrap();
+                        continue;
+                    }
+                    writeln!(
+                        stream,
+                        "{}",
+                        serde_json::json!({
+                            "status":"ok", "address":caller, "node":bus.node,
+                            "executor_launched":false,
+                        })
+                    )
+                    .unwrap();
+                }
+                if let Ok((stream, _)) = lifecycle.accept() {
+                    service.handle_lifecycle_connection(stream).unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let spawn = |request_id, lead| {
+            let mut child = Command::new(&daemon_binary)
+                .env_clear()
+                .env("HOME", &root)
+                .arg("mcp")
+                .arg("--agent-sock")
+                .arg(&identity_path)
+                .arg("--executor-lifecycle-socket")
+                .arg(&lifecycle_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let request = serde_json::json!({
+                "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{
+                    "name":"spawn", "arguments":{
+                        "team_id":"team-a", "brief":"fixture", "request_id":request_id, "lead":lead,
+                    }
+                }
+            });
+            writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["result"].clone()
+        };
+        let refused = spawn("asserted", asserted.as_str());
+        let control = spawn("control", "self");
+        stop.store(true, Ordering::Release);
+        servers.join().unwrap();
+        assert_eq!(
+            control["structuredContent"]["lead"]["address"], caller,
+            "{control}"
+        );
+        refused
+    });
+
+    let now = crate::runtime_process::unix_now().unwrap();
+    let bindings: Vec<String> = {
+        let mut journal = service.journal.lock().unwrap();
+        let bindings: Vec<String> = journal
+            .db
+            .prepare("SELECT address FROM stall_lead_bindings ORDER BY session_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for admission in 1..=bindings.len() as i64 {
+            let id = journal.reserve_launch(admission, now).unwrap().identity;
+            journal.mark_exited(&id, 0, now).unwrap();
+        }
+        bindings
+    };
+    let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    let worker = std::thread::spawn(move || crate::teammate_stall::run_notices(service, bus, stop));
+    let deadline = Instant::now() + Duration::from_secs(7);
+    let asserted_admitted = bindings.contains(&asserted);
+    while (!caller_inbox.is_file() || (asserted_admitted && !asserted_inbox.is_file()))
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    stop.store(true, Ordering::Release);
+    worker.join().unwrap();
+
+    let received = fs::read_to_string(&caller_inbox).expect("positive control must deliver");
+    assert_eq!(
+        received
+            .lines()
+            .filter(|line| line.contains("Executor attention:"))
+            .count(),
+        1
+    );
+    let asserted_deliveries = fs::read_to_string(&asserted_inbox)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains("Executor attention:"))
+        .count();
+    assert_eq!(asserted_deliveries, 0, "asserted address received a notice");
+    assert_eq!(bindings, vec![caller]);
+    assert_eq!(refused["structuredContent"]["code"], "invalid_lead");
 }
