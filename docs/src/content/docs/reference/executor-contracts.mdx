@@ -236,7 +236,9 @@ unchanged. With it on:
   `allowDangerouslySkipPermissions: true`. A SAFE profile keeps the approval-channel-only
   modes (`default` for Claude and agy, `read-only` or `workspace-write` for Codex), never
   passes `--dangerously-skip-permissions` for agy, and leaves agy's live `default` mode
-  `unproven` until runtime conformance is executed. agy `1.5.10` does not advertise form
+  `unproven` until runtime conformance is executed (an earlier `session/new` probe on
+  agy `1.5.10` advertised a `default` mode even though `agy --help` only lists
+  `accept-edits`, `auto`, and `plan`). agy `1.5.10` does not advertise form
   elicitation at `initialize`, so typed choices are `not_supported` at this pin. agy's
   configured `native_model_id` is declared, not observed: no `SetModel` request is sent.
 
