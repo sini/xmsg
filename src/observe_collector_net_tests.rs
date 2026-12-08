@@ -1843,3 +1843,48 @@ async fn executor_effect_refuses_relay_before_connect() {
     );
     assert_eq!(fixture.requests.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn rs1b_collector_relay_source_routes_list_only_and_refuses_effects() {
+    let mut fixture = Fixture::new().await;
+    use_relay(&mut fixture);
+    let node = fixture.config["sources"][0]["node"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let client = Client::new(&fixture.load().unwrap()).unwrap();
+
+    // Non-list verb is refused locally with 0 requests sent.
+    let dispatch_body = json!({
+        "actor": {"iss": "https://mc", "sub": "alice", "class": "collector", "grant": "executor_observe"},
+        "call": {"request": {"verb": "dispatch", "request_id": "r1"}}
+    });
+    assert!(matches!(
+        client.executor_call(&node, &dispatch_body).await,
+        Err(Error::Configuration)
+    ));
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 0);
+
+    // list verb routes to /fed/v2/observe/relay/{node}/executor-list.
+    fixture.set_response(
+        "200 OK",
+        "Content-Type: application/json\r\n",
+        br#"{"forwarded":true,"reply":{"status":"ok","sessions":[]}}"#,
+    );
+    let list_body = json!({
+        "actor": {"iss": "https://mc", "sub": "alice", "class": "collector", "grant": "executor_observe"},
+        "call": {"request": {"verb": "list", "request_id": "r2"}}
+    });
+    let resp = client.executor_call(&node, &list_body).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&resp).unwrap(),
+        json!({"forwarded": true, "reply": {"status": "ok", "sessions": []}})
+    );
+    let reqs = fixture.ledger.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert!(
+        reqs[0].starts_with(&format!("POST /fed/v2/observe/relay/{node}/executor-list ")),
+        "{}",
+        reqs[0]
+    );
+}

@@ -536,11 +536,19 @@ impl Config {
         community_provider::validate(self)
     }
 
-    /// Each remote executor names a direct source, once, and never the local executor's node.
+    /// Each remote executor names a direct or relay source, once, and never the local executor's node.
     pub fn validate_remote_executors(&self, direct: impl Fn(&str) -> bool) -> Result<(), String> {
+        self.validate_remote_executors_sources(|node| (direct(node), false))
+    }
+
+    pub fn validate_remote_executors_sources(
+        &self,
+        source_kind: impl Fn(&str) -> (bool, bool),
+    ) -> Result<(), String> {
         let mut seen = std::collections::BTreeSet::new();
         for remote in &self.remote_executors {
-            remote.validate(direct(&remote.node))?;
+            let (direct, relay) = source_kind(&remote.node);
+            remote.validate_source(direct, relay)?;
             if !seen.insert(remote.node.as_str())
                 || self
                     .executor

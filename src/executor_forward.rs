@@ -189,7 +189,7 @@ pub(crate) struct Decoded {
     actor: Actor,
     request: Box<RawValue>,
     requested_at: Option<i64>,
-    verb: &'static str,
+    pub(crate) verb: &'static str,
     request_id: String,
     session: Option<String>,
     pane: Option<PaneView>,
@@ -379,6 +379,50 @@ impl Outcome {
     }
 }
 
+pub(crate) fn is_configured(db: &Arc<Db>) -> bool {
+    configured(db).is_some()
+}
+
+pub(crate) fn validate_outcome_body(bytes: &[u8]) -> Result<(), &'static str> {
+    if bytes.len() > MAX_REPLY_BYTES + 1024 {
+        return Err("too_large");
+    }
+    let val: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| "malformed")?;
+    let obj = val.as_object().ok_or("malformed")?;
+    let forwarded = obj
+        .get("forwarded")
+        .and_then(|v| v.as_bool())
+        .ok_or("malformed")?;
+    if forwarded {
+        if obj.len() != 2 {
+            return Err("malformed");
+        }
+        if obj.contains_key("reply") {
+            Ok(())
+        } else if obj.get("outcome").and_then(|v| v.as_str()) == Some("effect_unknown") {
+            Ok(())
+        } else {
+            Err("malformed")
+        }
+    } else {
+        if obj.len() != 2 {
+            return Err("malformed");
+        }
+        let code = obj
+            .get("code")
+            .and_then(|v| v.as_str())
+            .ok_or("malformed")?;
+        if matches!(
+            code,
+            "not_found_or_denied" | "executor_unreachable" | "rate_limited"
+        ) {
+            Ok(())
+        } else {
+            Err("malformed")
+        }
+    }
+}
+
 struct Row<'a> {
     peer: &'a str,
     actor: &'a str,
@@ -424,6 +468,18 @@ pub(crate) fn forward(
     deadline: Instant,
     recheck: impl Fn() -> bool,
 ) -> Outcome {
+    forward_with_reason(db, peer, config, call, deadline, None, recheck)
+}
+
+pub(crate) fn forward_with_reason(
+    db: &Arc<Db>,
+    peer: &str,
+    config: &crate::fed::PeerConfig,
+    call: &Decoded,
+    deadline: Instant,
+    intent_reason: Option<&str>,
+    recheck: impl Fn() -> bool,
+) -> Outcome {
     let principal = principal(peer, &call.actor);
     let row = Row {
         peer,
@@ -439,7 +495,8 @@ pub(crate) fn forward(
         .pane
         .as_ref()
         .map(|pane| format!("generation={}", pane.generation));
-    if write_row(db, &row, "intent", None, pane_intent.as_deref()).is_err() {
+    let reason_str = pane_intent.as_deref().or(intent_reason);
+    if write_row(db, &row, "intent", None, reason_str).is_err() {
         tracing::warn!(peer, verb = call.verb, "executor forward audit unavailable");
         return Outcome::Refused;
     }

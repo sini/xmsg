@@ -246,10 +246,12 @@ impl Config {
         if let Some(issuer) = &config.mission_control {
             let sources = &config.sources;
             issuer
-                .validate_remote_executors(|node| {
-                    sources
+                .validate_remote_executors_sources(|node| {
+                    let direct = sources
                         .iter()
-                        .any(|s| s.node == node && s.relay.is_none() && !s.outbound_only)
+                        .any(|s| s.node == node && s.relay.is_none() && !s.outbound_only);
+                    let relay = sources.iter().any(|s| s.node == node && s.relay.is_some());
+                    (direct, relay)
                 })
                 .map_err(|message| {
                     tracing::error!("{message}");
@@ -734,23 +736,24 @@ impl Client {
         let index = self
             .sources
             .iter()
-            .position(|source| source.node == node && source.relay.is_none())
+            .position(|source| source.node == node)
             .ok_or(Error::Configuration)?;
+        let path = if self.sources[index].relay.is_some() {
+            if effect.is_some() || body["call"]["request"]["verb"] != "list" {
+                return Err(Error::Configuration);
+            }
+            "/fed/v2/observe/executor-list".into()
+        } else {
+            "/fed/v2/executor/call".into()
+        };
         let limit = if body["call"]["request"]["verb"] == "pane" {
             crate::executor_forward::MAX_PANE_REPLY_BYTES
         } else {
             crate::executor_forward::MAX_REPLY_BYTES + 1024
         };
         let body = serde_json::to_vec(body).map_err(|_| Error::Configuration)?;
-        self.request_bounded(
-            index,
-            "/fed/v2/executor/call".into(),
-            false,
-            Some(body),
-            limit,
-            effect,
-        )
-        .await
+        self.request_bounded(index, path, false, Some(body), limit, effect)
+            .await
     }
 
     pub(crate) async fn public_override_status(
