@@ -1890,3 +1890,62 @@ fn typed_choice_cancelled_stop_stays_unproven_and_blocks_the_next_prompt() {
         Err(Error::Turn)
     ));
 }
+
+#[test]
+fn typed_choice_withdrawal_and_cancel_answer_each_request_once_in_either_order() {
+    let withdraw = |id: i64| {
+        Frame::Notification(Notification {
+            jsonrpc: "2.0".into(),
+            method: "$/cancel_request".into(),
+            params: Some(json!({ "requestId": id })),
+        })
+    };
+    let cancel = || Command::Cancel {
+        native_session_id: "native".into(),
+        turn_id: "a".into(),
+    };
+    // Our cancel answer first, then the adapter withdraws both requests: nothing is answered twice.
+    let mut driver = ready_with(Harness::Claude, true);
+    prompt(&mut driver, "a");
+    driver.observe(permission(88)).unwrap();
+    driver
+        .observe(elicit(89, choice_case(Harness::Claude, "one_question")))
+        .unwrap();
+    let answered_ids: Vec<Value> = driver
+        .begin_frames(cancel())
+        .unwrap()
+        .into_iter()
+        .map(|frame| serde_json::to_value(frame).unwrap()["id"].clone())
+        .collect();
+    assert_eq!(answered_ids, [json!(88), json!(89), Value::Null]);
+    for id in [88, 89] {
+        let events = driver.observe(withdraw(id)).unwrap();
+        assert!(
+            matches!(&events[..], [Event::UnknownNotification { .. }]),
+            "a late withdrawal of answered request {id} produced {events:?}"
+        );
+    }
+    // The adapter withdraws the choice first, then we cancel: the choice is answered once.
+    let mut driver = ready_with(Harness::Claude, true);
+    prompt(&mut driver, "a");
+    driver.observe(permission(88)).unwrap();
+    driver
+        .observe(elicit(89, choice_case(Harness::Claude, "one_question")))
+        .unwrap();
+    let (reason, response) = answered(&driver.observe(withdraw(89)).unwrap());
+    assert_eq!(
+        (reason.as_str(), &response["id"]),
+        ("withdrawn", &json!(89))
+    );
+    let answered_ids: Vec<Value> = driver
+        .begin_frames(cancel())
+        .unwrap()
+        .into_iter()
+        .map(|frame| serde_json::to_value(frame).unwrap()["id"].clone())
+        .collect();
+    assert_eq!(
+        answered_ids,
+        [json!(88), Value::Null],
+        "the withdrawn choice was answered again"
+    );
+}
