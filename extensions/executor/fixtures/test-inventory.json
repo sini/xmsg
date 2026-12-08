@@ -644,5 +644,6 @@
   "choice::tests::typed_choice_replayed_choose_after_restart_writes_no_second_frame",
   "choice::tests::typed_choice_withdrawn_choice_refuses_choose_with_no_frame",
   "supervisor::tests::interrupted_replacement_from_post_cancel_state_restarts_without_the_brief",
-  "supervisor::tests::interrupted_replacement_with_an_unproved_stop_launches_nothing"
+  "supervisor::tests::interrupted_replacement_with_an_unproved_stop_launches_nothing",
+  "acp::tests::typed_choice_withdrawal_and_cancel_answer_each_request_once_in_either_order"
 ]
