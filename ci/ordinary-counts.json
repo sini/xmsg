@@ -108,6 +108,7 @@
       {"tests": 2, "desc": "GitHub OAuth exchange deadline and response byte cap"},
       {"tests": 7, "desc": "RS1b relayed executor-list parity, audit, targets, D2/D7, g543 probes, forging-node/recheck, collector routing, and validate_remote_executors relay rules tests"},
       {"tests": 9, "desc": "public observer U5a community budget, owner reserve, and synthetic load tests"},
+      {"tests": 1, "desc": "relay public read clears has_more when release withdraws items test"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
