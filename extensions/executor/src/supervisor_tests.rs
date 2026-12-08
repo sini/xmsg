@@ -6916,7 +6916,8 @@ fn amendment_12_redoes_stop_after_serve_crashes_with_running_generation() {
             serde_json::to_string(&h.configuration).unwrap(),
         )
         .env("XMSG_REPLACE_CRASH_MARKER", &marker)
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
     crate::proof_processes::configure(&mut command);
     let mut serve = FixtureDaemon::new(command.spawn().unwrap());
     let deadline = Instant::now() + Duration::from_secs(10);
