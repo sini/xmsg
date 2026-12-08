@@ -36,6 +36,12 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # Pushes share one group per branch so a newer push replaces an older queued run;
+  # a running main run is never cancelled. Manual dispatches keep their own group.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'workflow_dispatch' && github.run_id) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build-and-stage:
     if: ${{ github.event_name != 'pull_request' || vars.PR_CI == 'on' }}
