@@ -113,7 +113,7 @@
       {"tests": 1, "desc": "relay public read clears has_more when release withdraws items test"},
       {"tests": 1, "desc": "MCP tools/list annotation test"},
       {"tests": 2, "desc": "public observer U5b community_reads and public_read_audit before-release, coalescing, and pruning tests"},
-      {"tests": 14, "desc": "public observer U5b community_reads and public_read_audit before-release, coalescing, and pruning tests"},
+      {"tests": 12, "desc": "public observer U5b community_reads and public_read_audit before-release, coalescing, and pruning tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
