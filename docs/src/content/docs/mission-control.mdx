@@ -573,6 +573,13 @@ confirms the override was recorded. If Mission Control says it may have
 run, check the current verdict before trying again. The browser does
 not automatically resubmit a write.
 
+**Planned community message bodies.** The sending node must enable body
+capture. Eligibility is recorded for that body's sender and any locally
+resolved addressee when capture happens. Forward sharing uses the interval
+recorded at capture. Explicit backfill can cover earlier bodies belonging to
+that exact generation. A private sender's body with only a public recipient
+on another node stays unavailable for community reads.
+
 #### Community sign-in providers
 
 <Status id="mission-control.community-providers" />

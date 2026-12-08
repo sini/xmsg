@@ -1314,6 +1314,13 @@ exposed to the CLI, and nothing is served publicly.
 Selection is off by default. With no selection config every session is private, and owner and
 granted paths are unchanged.
 
+**Planned community message bodies.** The sending node must enable body
+capture. Eligibility is recorded for that body's sender and any locally
+resolved addressee when capture happens. Forward sharing uses the interval
+recorded at capture. Explicit backfill can cover earlier bodies belonging to
+that exact generation. A private sender's body with only a public recipient
+on another node stays unavailable for community reads.
+
 ### Selection config
 
 `xmsg serve --public-selection-config PATH` (or `XMSG_PUBLIC_SELECTION_CONFIG`) loads a bounded
