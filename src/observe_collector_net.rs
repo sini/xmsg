@@ -85,6 +85,8 @@ pub struct RelayConfig {
 pub enum Error {
     #[error("invalid collector configuration")]
     Configuration,
+    #[error("auth must be omitted when mission_control is configured")]
+    ConflictingAuth,
     #[error("observe_poll_ms must be at least 1000 and fit the system clock")]
     ObservePollInterval,
     #[error("collector configuration: mission_control.executor.{0} was replaced by {1}")]
@@ -157,6 +159,9 @@ impl Config {
             }
         }
         let mut config: Self = serde_json::from_slice(&bytes).map_err(|_| Error::Configuration)?;
+        if config.auth.is_some() && config.mission_control.is_some() {
+            return Err(Error::ConflictingAuth);
+        }
         if (config.auth.is_none() && config.mission_control.is_none())
             || config.sources.len() > 64
             || config.retention_after_inactive_secs > MAX_RETENTION_AFTER_INACTIVE_SECS

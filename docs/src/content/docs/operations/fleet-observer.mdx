@@ -378,7 +378,12 @@ database and does not initialize bus storage, enrollment or harness registries.
 Provide the client certificate/key and each exporter's existing trust inputs;
 it does not enroll nodes or create credentials.
 
-A JSON configuration has one fixed introspection provider and at most 64 sources:
+Use exactly one authentication block in `collector.json`. Set `auth` for
+the standalone observer with a fixed introspection provider. Set
+`mission_control` for Mission Control and omit `auth`. The collector rejects
+a config that sets both blocks. Either mode supports up to 64 sources.
+
+This example configures the standalone observer.
 
 ```json
 {

@@ -215,6 +215,48 @@ fn response_bytes(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn collector_config_rejects_auth_with_mission_control() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("collector.json");
+    let mut config = json!({
+        "client_cert": "client.pem",
+        "client_key": "client.key",
+        "auth": {
+            "issuer": "https://idp.example.test",
+            "introspection_url": "https://idp.example.test/introspect",
+            "subjects": ["owner"],
+            "audience": "observer",
+            "hosted_client": "observer"
+        }
+    });
+    std::fs::write(&file, config.to_string()).unwrap();
+    assert!(Config::load(&file).is_ok(), "standalone auth refused");
+
+    config["mission_control"] = json!({
+        "public_origin": "https://observer.example.test",
+        "issuer": "https://idp.example.test",
+        "client_id": "observer",
+        "redirect_uri": "https://observer.example.test/auth/callback",
+        "native_client_id": "observer-cli",
+        "allowlist": ["owner@example.test"]
+    });
+    std::fs::write(&file, config.to_string()).unwrap();
+    let error = Config::load(&file)
+        .err()
+        .expect("auth was accepted with mission_control");
+    assert_eq!(error, Error::ConflictingAuth);
+    assert!(error.to_string().contains("auth"));
+    assert!(error.to_string().contains("mission_control"));
+
+    config.as_object_mut().unwrap().remove("auth");
+    std::fs::write(&file, config.to_string()).unwrap();
+    assert!(
+        Config::load(&file).is_ok(),
+        "standalone mission_control refused"
+    );
+}
+
+#[test]
 fn collector_config_names_replacements_for_retired_approval_settings() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("collector.json");
