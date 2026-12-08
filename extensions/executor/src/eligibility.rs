@@ -2,6 +2,7 @@ use crate::{
     capability::{Capability, QualificationKey},
     control::ErrorCode,
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone)]
 #[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
@@ -23,6 +24,7 @@ pub(crate) struct AdapterQualification {
 
 pub(crate) struct Eligibility {
     records: Vec<AdapterQualification>,
+    owner_revision: Option<AtomicU64>,
 }
 
 pub(crate) struct EffectFacts<'a> {
@@ -45,11 +47,22 @@ impl Eligibility {
     pub(crate) fn reviewed() -> Self {
         Self {
             records: Vec::new(),
+            owner_revision: None,
         }
     }
 
-    pub(crate) fn owner_trust(records: Vec<AdapterQualification>) -> Self {
-        Self { records }
+    pub(crate) fn owner_trust(records: Vec<AdapterQualification>, revision: u64) -> Self {
+        Self {
+            records,
+            owner_revision: Some(AtomicU64::new(revision)),
+        }
+    }
+
+    pub(crate) fn advance_owner_revision(&self, previous: u64, next: u64) {
+        if let Some(revision) = &self.owner_revision {
+            // A profile revocation can advance current records, but cannot revive a stale cache.
+            let _ = revision.compare_exchange(previous, next, Ordering::AcqRel, Ordering::Acquire);
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -60,6 +73,10 @@ impl Eligibility {
         if facts.emergency_disabled {
             return Err(ErrorCode::ProfileDenied);
         }
+        let owner_revision = self
+            .owner_revision
+            .as_ref()
+            .map(|revision| revision.load(Ordering::Acquire));
         if self.records.iter().any(|r| {
             !r.revoked
                 && r.expires_at > facts.now
@@ -76,7 +93,7 @@ impl Eligibility {
                 && r.operating_system == facts.operating_system
                 && r.architecture == facts.architecture
                 && r.kernel == facts.kernel
-                && r.policy_revision == facts.policy_revision
+                && owner_revision.unwrap_or(r.policy_revision) == facts.policy_revision
         }) {
             Ok(())
         } else {
@@ -90,7 +107,10 @@ impl Eligibility {
     }
     #[cfg(test)]
     pub(crate) fn fixture(records: Vec<AdapterQualification>) -> Self {
-        Self { records }
+        Self {
+            records,
+            owner_revision: None,
+        }
     }
 }
 
