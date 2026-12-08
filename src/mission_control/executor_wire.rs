@@ -711,6 +711,12 @@ pub(crate) struct StatusReport {
     pub exit_cause: Option<String>,
     #[serde(default)]
     pub attach: Option<TerminalAttach>,
+    /// An executor's interrupt record; accepted so it cannot make the node unreadable, not shown.
+    #[serde(default)]
+    pub interrupt: Option<serde_json::Value>,
+    /// Readiness for new work, distinct from bus `ready`; accepted, not shown in the row yet.
+    #[serde(default)]
+    pub ready_for_work: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2146,6 +2152,14 @@ mod tests {
                 .map(|reply| reply.list.unwrap().sessions[0].status.observe_drops),
             Ok(Some(3)),
             "a session's dropped-observation count made the list unreadable or was lost"
+        );
+        let mut interrupted: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let status = &mut interrupted["list"]["sessions"][0]["status"];
+        status["interrupt"] = serde_json::json!({"turn_id":"turn-2","state":"protocol_cancelled"});
+        status["ready_for_work"] = serde_json::json!(false);
+        assert!(
+            serde_json::from_value::<ControlReply>(interrupted).is_ok(),
+            "an executor's interrupt record or ready_for_work made the list unreadable"
         );
 
         let dir = tempfile::tempdir().unwrap();
