@@ -3553,3 +3553,95 @@ fn exercise_teams_parent(harness: &str) {
         assert_eq!(bound, address);
     }
 }
+
+#[test]
+fn profile_revocation_leaves_another_template_launchable() {
+    use std::io::{BufRead, BufReader};
+
+    let Some(f) = start_with(&[], |_, _, c| {
+        let mut profile = c.control.profiles[0].clone();
+        profile.id = "other".into();
+        let mut template = c.control.defaults[0].clone();
+        template.team_id = "other".into();
+        template.profile_id = profile.id.clone();
+        template.resolved.environment.profile = profile.id.clone();
+        c.control.profiles.push(profile);
+        c.control.defaults.push(template);
+        c.control.grants.push(Grant {
+            principal: "owner".into(),
+            verb: Verb::Dispatch,
+            target: GrantTarget::Team {
+                team_id: "other".into(),
+            },
+        });
+    }) else {
+        return;
+    };
+
+    f.dispatch();
+    let mut owner =
+        std::os::unix::net::UnixStream::connect(&f.configuration.paths.owner_socket).unwrap();
+    owner
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    owner.write_all(&[b'o'; 40]).unwrap();
+    writeln!(
+        owner,
+        "\n{}",
+        json!({"command":"revoke_profile","request_id":"revoke","expected_revision":1,"profile_id":"safe"})
+    )
+    .unwrap();
+    let mut reply = String::new();
+    BufReader::new(owner).read_line(&mut reply).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply).unwrap(),
+        json!({"status":"ok","result":2})
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while f.tmux(&["has-session", "-t", "=xmsg-team-session-1-g1"]).0 {
+        assert!(Instant::now() < deadline, "revoked pane stayed live");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let refused = f.call(
+        "revoked",
+        "dispatch",
+        json!({"kind":"team","team_id":"team"}),
+        json!({"brief":"revoked fixture"}),
+    );
+    assert_eq!(
+        refused["receipt"]["authorization"]["code"],
+        "profile_denied"
+    );
+    let admitted = f.call(
+        "untouched",
+        "dispatch",
+        json!({"kind":"team","team_id":"other"}),
+        json!({"brief":"untouched fixture"}),
+    );
+    assert_eq!(
+        admitted["receipt"]["authorization"]["state"], "allowed",
+        "{admitted}"
+    );
+    let session = &admitted["dispatch"]["session_id"];
+    assert!(session.is_string());
+    let until = Instant::now() + Duration::from_secs(20);
+    for read in 0.. {
+        let report = f.call(
+            &format!("untouched-status-{read}"),
+            "status",
+            json!({"kind":"execution","session_id":session,"generation":1}),
+            json!({"max_events":1,"max_text_bytes":1024}),
+        );
+        if report["status"]["state"] == "working" && report["status"]["attach"].is_object() {
+            break;
+        }
+        assert!(
+            report["pre_launch_failure"].is_null()
+                && report["status"]["startup_failure"].is_null()
+                && Instant::now() < until,
+            "untouched template failed to launch: {report}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

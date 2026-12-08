@@ -191,6 +191,11 @@ fn run_session(
     };
     #[cfg(not(test))]
     let policy = crate::runtime_policy::RuntimePolicy::reviewed(configuration.as_ref().clone())?;
+    // The supervisor checked this revision when it reserved the launch.
+    policy.advance_owner_eligibility_revision(
+        configuration.control.revision,
+        manifest.identity.policy_revision,
+    );
     let mut journal = open_startup_journal(&configuration.paths.journal, ready_by)?;
     #[cfg(test)]
     if fixture_records.is_some() {

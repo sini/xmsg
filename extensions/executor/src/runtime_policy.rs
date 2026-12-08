@@ -60,7 +60,7 @@ impl RuntimePolicy {
         })
     }
 
-    pub(crate) fn after_profile_revocation(&self, previous: u64, next: u64) {
+    pub(crate) fn advance_owner_eligibility_revision(&self, previous: u64, next: u64) {
         self.eligibility.advance_owner_revision(previous, next);
     }
 
