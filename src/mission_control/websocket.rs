@@ -1332,6 +1332,7 @@ async fn send_audited_frame(
     .map_err(|_| WriteFailure::Ended)?
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_public_roster(
     socket: &mut Socket,
     writer: &SessionWriter,
