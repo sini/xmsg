@@ -255,7 +255,12 @@ impl ControlService {
                     request: frame.request,
                     caller_context: frame.caller_context,
                 };
-                return self.lifecycle_from_frame(&stream, call, frame.remote);
+                return self.lifecycle_from_frame(
+                    &stream,
+                    call,
+                    frame.remote,
+                    frame.lead_address.as_deref(),
+                );
             }
             let request: ControlRequest =
                 serde_json::from_slice(&body).map_err(|_| ErrorCode::MalformedFrame)?;

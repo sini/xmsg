@@ -52,6 +52,10 @@ pub(crate) fn input_digest(request: &ControlRequest) -> Result<String, ErrorCode
         serde_json::to_vec(request).map_err(storage)?,
     )))
 }
+pub(crate) fn lead_input_digest(request: &ControlRequest) -> Result<String, ErrorCode> {
+    let bytes = serde_json::to_vec(&("executor-lead-self-v1", request)).map_err(storage)?;
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
 pub(crate) fn is_remote_effect(request: &ControlRequest) -> bool {
     matches!(request.action.verb(), Verb::Dispatch | Verb::Stop)
 }
@@ -248,6 +252,7 @@ impl Journal {
             &|| Ok((now, now.saturating_mul(1000))),
             None,
             None,
+            None,
         )
     }
     pub(crate) fn admit_attested(
@@ -271,6 +276,7 @@ impl Journal {
             &|| Ok((now, now.saturating_mul(1000))),
             caller,
             Some(principal),
+            None,
         )
     }
     pub(crate) fn admit_attested_bound(
@@ -280,6 +286,7 @@ impl Journal {
         request: &ControlRequest,
         clock: &dyn crate::control::WallClock,
         deadline: std::time::Instant,
+        lead_address: Option<&str>,
     ) -> Result<ControlReply, ErrorCode> {
         if let Action::Events(args) = &request.action {
             return self.live_events(principal, request, args);
@@ -301,6 +308,7 @@ impl Journal {
             },
             caller,
             Some(principal),
+            lead_address,
         )
     }
     fn caller_context(
@@ -321,6 +329,7 @@ impl Journal {
         }
         .map_err(|_| ErrorCode::CallerScopeUnproven)
     }
+    #[allow(clippy::too_many_arguments)]
     fn admit_clock(
         &mut self,
         principal: &str,
@@ -329,6 +338,7 @@ impl Journal {
         read_clock: &dyn Fn() -> Result<(i64, i64), ErrorCode>,
         caller: Option<Result<crate::caller_policy::TrustedCallerContext, ErrorCode>>,
         attested_principal: Option<&crate::auth::TrustedPrincipal>,
+        lead_address: Option<&str>,
     ) -> Result<ControlReply, ErrorCode> {
         let runtime_policy = self.runtime_policy.clone();
         let tx = self
@@ -562,6 +572,13 @@ impl Journal {
                     )
                     .map_err(storage)?;
                 }
+                if let Some(address) = lead_address {
+                    tx.execute(
+                        "INSERT INTO stall_lead_bindings(session_id,generation,address) VALUES (?1,1,?2)",
+                        params![session_id, address],
+                    )
+                    .map_err(metadata_error)?;
+                }
                 dispatch = Some(AdmittedDispatch {
                     session_id,
                     resolved: serde_json::from_str(&resolved).map_err(storage)?,
@@ -694,6 +711,7 @@ impl Journal {
             turn_budget_refusal,
             events: None,
             receipt,
+            lead_address: dispatch.as_ref().and(lead_address).map(str::to_owned),
             dispatch,
             decision: recorded_decision,
             pre_launch_failure,
@@ -989,6 +1007,7 @@ impl Journal {
             replayed: false,
             historical: false,
             dispatch: None,
+            lead_address: None,
             decision: Some(decision),
             pre_launch_failure: None,
             status: None,
@@ -1152,6 +1171,7 @@ impl Journal {
                 observed_effect: ObservedEffect::NotObserved,
             },
             dispatch: None,
+            lead_address: None,
             decision: None,
             pre_launch_failure: None,
             status: None,

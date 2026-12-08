@@ -564,6 +564,7 @@
   "supervisor::tests::serve_restart_records_launch_interrupted_at_reserved_unknown_without_relaunch",
   "supervisor::tests::serve_restart_records_supervisor_gone_while_down_stopped",
   "supervisor::tests::short_journal_writer_preserves_owned_runtime_and_reconnect",
+  "supervisor::tests::spawned_lead_replays_and_notices_prefer_the_live_bound_address",
   "supervisor::tests::stalled_accepted_client_cannot_postpone_execution_wall_budget",
   "supervisor::tests::teammate_exit_while_serve_is_down_is_reported_at_reconciliation",
   "supervisor::tests::stall_notice_does_not_retry_a_settled_approval",

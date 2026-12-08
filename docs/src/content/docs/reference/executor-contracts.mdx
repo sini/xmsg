@@ -940,13 +940,24 @@ daemon refuses registration, the executor logs the refusal once, reports it
 in Status attention, and backs off before retrying. Teams without a
 lead still appear in Mission Control Requests. Each session can start at most `control.stall_notice_limits.per_session`
 distinct notices (default 3, range 1–256), across generations. A failed send
-retries only while its stall is current. Each attempt uses the lead
-currently configured for the team. A retry to the same lead reuses its
+retries only while its stall is current. Each attempt uses the execution's
+bound lead when present, and the team's current `stall_leads` entry for an
+unbound execution. A retry to the same lead reuses its
 idempotency key. Attempts back off from five seconds, doubling up to 160
 seconds. `control.stall_notice_limits.attempts` defaults to 3 (range 1–16)
 and includes the first attempt. After exhaustion, Status sets
 `notice_exhausted` in attention and Mission Control reports it in Requests.
 A distinct stall can still send if the session has budget.
+
+A local MCP `spawn` can opt in with `lead: "self"`. xmsg binds the
+daemon-resolved caller address to the admitted generation. If the
+address is no longer live at submission, the worker suppresses the
+notice and keeps attention visible. A session that resumes with the
+same address between the liveness check and delivery can receive the
+notice. Removing a team's default leaves explicit bindings eligible,
+subject to the same notice and attempt caps. The binding confers no
+executor permission. Replaying the spawn keeps the original binding
+and marks its lead stale if the address cannot be verified as live.
 
 The executor prunes settled or ended stall rows after
 `control.stall_notice_limits.retention_days` (default 7, range 1–365).

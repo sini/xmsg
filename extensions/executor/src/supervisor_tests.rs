@@ -8750,3 +8750,146 @@ fn stall_notice_does_not_retry_a_settled_approval() {
     })
     .unwrap();
 }
+
+#[test]
+fn spawned_lead_replays_and_notices_prefer_the_live_bound_address() {
+    use crate::teammate_stall::{notify_one_at_with_liveness, record, Reason};
+    for default in [None, Some("default@fixture.node")] {
+        let mut f = fixture();
+        for grant in &mut f.config.grants {
+            grant.principal = crate::auth::OWNER_PRINCIPAL.into();
+        }
+        if let Some(default) = default {
+            f.config.stall_leads.insert("team-a".into(), default.into());
+        }
+        let service = ControlService::open_owner_trust(
+            &f.dir.path().join("bound.db"),
+            xmsg::client::current_uid(),
+            f.config.clone(),
+            ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
+        )
+        .unwrap();
+        let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let dispatch = |lead| {
+            service.lifecycle_from_frame(
+                &stream,
+                crate::control::LifecycleCall {
+                    request: ControlRequest::dispatch("lead-test".into(), "fixture".into()),
+                    caller_context: None,
+                },
+                None,
+                lead,
+            )
+        };
+        let lead = "lead@fixture.node";
+        let first = dispatch(Some(lead)).unwrap();
+        assert_eq!(first.lead_address.as_deref(), Some(lead));
+        let replay = dispatch(Some("different@fixture.node")).unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.lead_address, first.lead_address);
+        assert!(matches!(
+            dispatch(None),
+            Err(crate::control::ErrorCode::RequestConflict)
+        ));
+        let id = service
+            .journal
+            .lock()
+            .unwrap()
+            .reserve_launch(1, 100)
+            .unwrap()
+            .identity;
+        let record_exit = |id: &ExecutionIdentity, key, at| {
+            let journal = service.journal.lock().unwrap();
+            journal
+                .db
+                .execute(
+                    "UPDATE sessions SET state='ended' WHERE id=?1",
+                    [&id.session_id],
+                )
+                .unwrap();
+            record(&journal.db, id, Reason::ProcessExit, key, at).unwrap();
+        };
+        record_exit(&id, "first", 101);
+        let mut keys = Vec::new();
+        for (at, succeeds) in [(102, false), (107, true)] {
+            if at == 107 && default.is_some() {
+                f.config.stall_leads.clear();
+                f.config.revision += 1;
+                service
+                    .admin(
+                        peer(),
+                        OWNER,
+                        crate::control::AdminCommand::ReplacePolicy {
+                            request_id: "remove-team-default".into(),
+                            expected_revision: 1,
+                            configuration: f.config.clone(),
+                        },
+                        100,
+                    )
+                    .unwrap();
+            }
+            notify_one_at_with_liveness(
+                &service,
+                at,
+                &mut |address| {
+                    assert_eq!(address, lead);
+                    Some(true)
+                },
+                &mut |address, _, key| {
+                    assert_eq!(address, lead);
+                    keys.push(key.to_owned());
+                    succeeds
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], keys[1]);
+        record_exit(&id, "lost", 108);
+        let mut checked = false;
+        notify_one_at_with_liveness(
+            &service,
+            109,
+            &mut |address| {
+                assert_eq!(address, lead);
+                checked = true;
+                Some(false)
+            },
+            &mut |_, _, _| panic!("stale explicit binding sent a notice"),
+        )
+        .unwrap();
+        assert!(checked);
+        notify_one_at_with_liveness(&service, 120, &mut |_| Some(true), &mut |_, _, _| {
+            panic!("suppressed notice was retried")
+        })
+        .unwrap();
+        let mut replacement = id.clone();
+        replacement.generation += 1;
+        {
+            let journal = service.journal.lock().unwrap();
+            journal
+                .db
+                .execute(
+                    "UPDATE sessions SET generation=2 WHERE id=?1",
+                    [&id.session_id],
+                )
+                .unwrap();
+            assert_eq!(
+                journal
+                    .db
+                    .query_row(
+                        "SELECT count(*) FROM stall_lead_bindings WHERE generation=2",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap(),
+                0
+            );
+        }
+        record_exit(&replacement, "replacement", 121);
+        notify_one_at_with_liveness(&service, 122, &mut |_| Some(true), &mut |_, _, _| {
+            panic!("replacement inherited the earlier binding")
+        })
+        .unwrap();
+    }
+}

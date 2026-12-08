@@ -21,6 +21,7 @@ pub(super) fn definitions() -> impl Iterator<Item = Value> {
         let required = if name == "spawn" {
             properties["team_id"] = json!({"type":"string"});
             properties["brief"] = json!({"type":"string"});
+            properties["lead"] = json!({"type":"string","enum":["self"]});
             vec!["request_id", "team_id", "brief"]
         } else {
             properties["session_id"] = json!({"type":"string"});
@@ -82,6 +83,11 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
     if args.get("executor").is_some() && string("executor").is_none() {
         return response("refused", "invalid_executor");
     }
+    let bind_lead = match args.get("lead") {
+        None => false,
+        Some(value) if name == "spawn" && value.as_str() == Some("self") => true,
+        Some(_) => return response("refused", "invalid_lead"),
+    };
     let (verb, target, parameters) = if name == "spawn" {
         let Some(team) = string("team_id") else {
             return response("refused", "invalid_team");
@@ -120,10 +126,13 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
     let mut identity =
         json!({"action":"executor_mcp_caller","schema_version":crate::surface::MCP_SCHEMA_VERSION});
     attach_codex_meta(&mut identity, meta);
-    let caller = exchange(&config.agent_sock, identity, 4096)
-        .ok()
-        .and_then(|line| serde_json::from_slice::<Caller>(&line).ok())
-        .filter(|caller| caller.status == "ok");
+    let resolve = || {
+        exchange(&config.agent_sock, identity.clone(), 4096)
+            .ok()
+            .and_then(|line| serde_json::from_slice::<Caller>(&line).ok())
+            .filter(|caller| caller.status == "ok")
+    };
+    let caller = resolve();
     let Some(caller) = caller else {
         return response("unavailable", "caller_unresolved");
     };
@@ -139,9 +148,12 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
     let namespace = serde_json::to_vec(&("xmsg-teams-mcp-v1", &caller.address, key))
         .expect("string tuple serializes");
     let request_id = format!("mcp:{}", hex::encode(Sha256::digest(namespace)));
-    let command = json!({"request":{
+    let mut command = json!({"request":{
         "version":1,"request_id":request_id,"verb":verb,"target":target,"args":parameters
     }});
+    if bind_lead {
+        command["lead_address"] = json!(caller.address);
+    }
     let effect = matches!(name, "spawn" | "stop");
     let uncertain = || {
         if effect {
@@ -194,6 +206,14 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
         output["execution"] = json!({
             "executor":caller.node,"session_id":session,"generation":generation
         });
+    }
+    if let Some(address) = result["lead_address"].as_str() {
+        let live = if result["replayed"] == true {
+            resolve().is_some_and(|current| current.address == address)
+        } else {
+            caller.address == address
+        };
+        output["lead"] = json!({"address":address,"state":if live {"live"} else {"stale"}});
     }
     if let Some(status) = result["status"].as_object() {
         let mut status = status.clone();

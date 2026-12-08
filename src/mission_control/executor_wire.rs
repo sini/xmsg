@@ -454,6 +454,8 @@ pub(crate) struct ControlReply {
     pub historical: bool,
     pub receipt: OperationReceipt,
     pub dispatch: Option<AdmittedDispatch>,
+    #[serde(default)]
+    pub lead_address: Option<String>,
     pub decision: Option<serde_json::Value>,
     #[serde(default)]
     pub pre_launch_failure: Option<PreLaunchFailure>,
