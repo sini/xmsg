@@ -380,6 +380,7 @@
   "owner_trust_tests::owner_trust_scopes_an_owner_principal_without_a_daemon_stamp",
   "owner_trust_tests::owner_trust_still_refuses_a_different_uid",
   "owner_trust_tests::owner_trust_unsafe_profile_selects_the_configured_native_posture_at_launch",
+  "owner_trust_tests::revoking_one_profile_keeps_another_eligible_in_the_same_serve",
   "owner_trust_tests::revoking_the_owner_record_refuses_owner_trust_admission_and_recheck",
   "owner_trust_tests::serve_opens_owner_trust_only_when_the_configuration_sets_it",
   "owner_trust_tests::serve_refuses_a_regular_file_at_a_socket_path_and_keeps_it",

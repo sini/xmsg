@@ -218,7 +218,8 @@ unchanged. With it on:
 
 Grants must name the principal `owner`. `owner-disable` refuses every derived
 record, and a policy revision change refuses work admitted under the previous
-revision. The hardened activation profile (per-caller
+revision. Revoking a profile still allows new admissions under other enabled
+profiles in the same executor. The hardened activation profile (per-caller
 attestation with custody, turn budgets and a qualified pilot) is planned as a
 separate opt-in layer.
 

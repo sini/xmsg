@@ -770,6 +770,7 @@ impl Journal {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
         let mut configuration = config(&tx)?;
+        let profile_revocation = matches!(command, AdminCommand::RevokeProfile { .. });
         let record_command = matches!(command, AdminCommand::RevokeCallerQualification { .. });
         let command_digest = hex::encode(Sha256::digest(
             serde_json::to_vec(&command).map_err(storage)?,
@@ -889,6 +890,11 @@ impl Journal {
             now,
         )?;
         tx.commit().map_err(storage)?;
+        if profile_revocation {
+            if let Some(policy) = &self.runtime_policy {
+                policy.after_profile_revocation(expected, configuration.revision);
+            }
+        }
         Ok(configuration.revision)
     }
     pub(crate) fn approval(

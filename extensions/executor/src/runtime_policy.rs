@@ -60,6 +60,10 @@ impl RuntimePolicy {
         })
     }
 
+    pub(crate) fn after_profile_revocation(&self, previous: u64, next: u64) {
+        self.eligibility.advance_owner_revision(previous, next);
+    }
+
     pub(crate) fn require(
         &self,
         resolved: &ResolvedDispatch,
@@ -218,7 +222,7 @@ fn owner_trust(
     let control =
         serde_json::to_vec(&configuration.control).map_err(|_| ErrorCode::InvalidConfiguration)?;
     Ok((
-        Eligibility::owner_trust(records),
+        Eligibility::owner_trust(records, configuration.control.revision),
         crate::caller_admission::CallerAuthority::owner_trust(
             &executor.sha256,
             &hex::encode(Sha256::digest(control)),
