@@ -96,14 +96,19 @@ pub(crate) fn capture_send(
     text: &str,
     created_at: i64,
     sender: Option<&crate::registry::Session>,
-    local_addressee: Option<&crate::registry::Session>,
+    local_addressee: Option<&crate::http::ResolvedTarget>,
 ) -> rusqlite::Result<()> {
     if store(conn, message_id, text, created_at)? {
         crate::public_selection::stamp_record_for_attested_parties(
             conn,
             state,
             &format!("body:{message_id}"),
-            [sender, local_addressee],
+            [
+                sender,
+                local_addressee
+                    .filter(|target| !target.is_parked())
+                    .map(crate::http::ResolvedTarget::session),
+            ],
         )?;
     }
     Ok(())
@@ -443,10 +448,9 @@ mod tests {
         const PUBLIC: &str = "11111111-1111-4111-8111-111111111111";
         const PRIVATE: &str = "22222222-2222-4222-8222-222222222222";
         const OTHER: &str = "33333333-3333-4333-8333-333333333333";
-        const SERVICE: &str = "public-fixture-service";
 
         for capture_on in [true, false] {
-            let (dir, state) = body_bus(capture_on);
+            let (dir, mut state) = body_bus(capture_on);
             let shared = dir.path().join("shared");
             let private = dir.path().join("private");
             for root_dir in [&shared, &private] {
@@ -462,7 +466,7 @@ mod tests {
                 "public_roots":[shared],
             }))
             .unwrap();
-            let mut observations: Vec<_> = [PUBLIC, PRIVATE, OTHER]
+            let observations: Vec<_> = [PUBLIC, PRIVATE, OTHER]
                 .into_iter()
                 .map(|id| {
                     let session =
@@ -488,32 +492,6 @@ mod tests {
                 })
                 .collect();
             let now = crate::storage::now_epoch_secs();
-            state.svc_store.write().unwrap().insert(
-                SERVICE.into(),
-                crate::svc::SvcSessionInfo {
-                    session_id: SERVICE.into(),
-                    name: SERVICE.into(),
-                    pid,
-                    starttime: start.clone(),
-                    cwd: shared.to_string_lossy().into_owned(),
-                    registered_at: now,
-                    token: 1,
-                    liveness: None,
-                },
-            );
-            let registration = format!("{pid}:{start}:{now}");
-            observations.push(Observation {
-                harness: Harness::Svc,
-                key: Key::new(SERVICE, &registration),
-                tuple: registration,
-                cwd: shared.clone(),
-                name: SERVICE.into(),
-                ancestors: vec![],
-                position: None,
-                pid: Some(pid),
-                proc_start: Some(start.clone()),
-                boot_id: Some(boot.clone()),
-            });
             public_selection::reconcile(&mut state.db.lock().unwrap(), &config, &observations, now)
                 .unwrap();
             let sessions = crate::agy::list_agy_sessions(
@@ -593,16 +571,6 @@ mod tests {
                 .unwrap()
                 .reg = registration;
 
-            let to_service = send(
-                &state,
-                &Sender::Session(caller(PRIVATE)),
-                SERVICE,
-                "local service",
-                None,
-            )
-            .await
-            .unwrap();
-
             let mut db = state.db.lock().unwrap();
             db.execute(
                 "UPDATE messages SET thread_id=?1 WHERE id=?2",
@@ -629,10 +597,6 @@ mod tests {
             for message in [&same_thread, &stale, &unresolved_generation] {
                 assert!(stamped(&db, &message.message_id).is_empty());
             }
-            assert_eq!(
-                stamped(&db, &to_service.message_id),
-                if capture_on { vec![SERVICE] } else { vec![] }
-            );
             let parties = public_selection::candidate_keys_for_parties(
                 &db,
                 &record(&inbound.message_id),
@@ -660,6 +624,29 @@ mod tests {
             )
             .unwrap()
             .is_empty());
+            // Plant a matching process witness to isolate the parked-route check.
+            let parked = crate::http::ResolvedTarget::Parked {
+                session: caller(PUBLIC),
+                expires_at: now + 60,
+            };
+            capture_send(
+                &db,
+                &state,
+                "parked-fixture",
+                "parked body",
+                now,
+                None,
+                Some(&parked),
+            )
+            .unwrap();
+            assert!(stamped(&db, "parked-fixture").is_empty());
+            assert!(public_selection::candidate_keys_for_parties(
+                &db,
+                &record("parked-fixture"),
+                &[PUBLIC]
+            )
+            .unwrap()
+            .is_empty());
             assert_eq!(count(&db), if capture_on { 7 } else { 0 });
 
             // Deletion or replacement invalidates the old capture's proof.
@@ -679,7 +666,7 @@ mod tests {
                 "replacement bytes",
                 now + 1,
                 Some(&caller(PUBLIC)),
-                Some(&caller(PRIVATE)),
+                Some(&crate::http::ResolvedTarget::Agy(caller(PRIVATE))),
             )
             .unwrap();
             assert!(stamped(&db, &outbound.message_id).is_empty());
@@ -690,7 +677,196 @@ mod tests {
             )
             .unwrap()
             .is_empty());
+            drop(db);
+
+            if capture_on {
+                let id = send_after_cached_route_fails(
+                    &mut state,
+                    &Sender::Session(caller(PUBLIC)),
+                    PRIVATE,
+                )
+                .await;
+                let db = state.db.lock().unwrap();
+                assert_eq!(stamped(&db, &id), vec![PUBLIC]);
+                assert_eq!(
+                    public_selection::candidate_keys_for_parties(
+                        &db,
+                        &record(&id),
+                        &[PUBLIC, PRIVATE],
+                    )
+                    .unwrap(),
+                    vec![observations[0].key.clone()]
+                );
+            }
         }
+    }
+
+    async fn send_after_cached_route_fails(
+        app: &mut std::sync::Arc<crate::http::AppState>,
+        sender: &crate::surface::Sender,
+        recipient: &str,
+    ) -> String {
+        use crate::fed::{FedState, PeersMap, RateLimiter};
+        use std::sync::{atomic::AtomicU64, Arc};
+
+        let mut peers = PeersMap::empty();
+        peers
+            .insert(
+                serde_json::from_value(serde_json::json!({
+                    "name":"unreachable.fixture", "address":"127.0.0.1:0",
+                    "pin":"a".repeat(64), "allow":["send","list"],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let fed = Arc::new(FedState {
+            discovery: Default::default(),
+            node_name: app.node_name.clone(),
+            peers: Arc::new(peers).into(),
+            cert_der: vec![],
+            cert_chain_der: vec![],
+            key_der: vec![],
+            rate_limiter: Arc::new(RateLimiter::new(600, 200)),
+            db: app.db.clone(),
+            sessions_dirs: app.sessions_dirs.clone(),
+            agy_config: app.agy_config.clone(),
+            agy_store: app.agy_store.clone(),
+            pi_store: app.pi_store.clone(),
+            pi_notify_tx: app.pi_notify_tx.clone(),
+            svc_store: app.svc_store.clone(),
+            svc_notify_tx: app.svc_notify_tx.clone(),
+            notify_tx: app.notify_tx.clone(),
+            max_body: app.max_body,
+            max_attachment_bytes: app.max_attachment_bytes,
+            is_leaf: false,
+            leaf_principal: None,
+            outbound_replies_pushed: Arc::new(AtomicU64::new(0)),
+            dynamic_tls: Default::default(),
+            reply_ttl: app.reply_ttl,
+            list_queries: Default::default(),
+        });
+        Arc::get_mut(app).unwrap().fed_state = Some(fed.clone());
+        crate::mesh::remember(app, recipient, "unreachable.fixture");
+        assert!(matches!(
+            crate::mesh::resolve(app, &fed, recipient).await.unwrap(),
+            crate::mesh::Dest::Peer { cached: true, .. }
+        ));
+        let result = crate::surface::send(app, sender, recipient, "cached route fallback", None)
+            .await
+            .unwrap();
+        assert_eq!(result.address, format!("{recipient}@{}", app.node_name));
+        assert!(crate::storage::cached_location(
+            &app.db.lock().unwrap(),
+            recipient,
+            crate::storage::now_epoch_secs(),
+            crate::mesh::CACHE_TTL_SECS,
+        )
+        .unwrap()
+        .is_none());
+        result.message_id
+    }
+
+    /// A service addressee must match the exact live registration.
+    #[tokio::test]
+    async fn public_body_service_stamp_binds_exact_registration() {
+        use crate::{
+            public_selection::{self, Config, Harness, Key, Observation},
+            surface::{send, Sender},
+        };
+        const SERVICE: &str = "gate574-service";
+        let (dir, state) = body_bus(true);
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let shared = shared.canonicalize().unwrap();
+        let proc_root = state.agy_config.proc_root.clone();
+        let pid = std::process::id();
+        let start = crate::process::starttime(&proc_root, pid).unwrap();
+        let ppid = std::os::unix::process::parent_id();
+        let pstart = crate::process::starttime(&proc_root, ppid).unwrap();
+        let boot = crate::process_identity::launch_boot_id().unwrap();
+        let config: Config =
+            serde_json::from_value(serde_json::json!({"public_roots":[shared]})).unwrap();
+        let now = crate::storage::now_epoch_secs();
+        let entry = |p: u32, s: &str, at: i64| crate::svc::SvcSessionInfo {
+            session_id: SERVICE.into(),
+            name: SERVICE.into(),
+            pid: p,
+            starttime: s.into(),
+            cwd: shared.to_string_lossy().into_owned(),
+            registered_at: at,
+            token: 1,
+            liveness: None,
+        };
+        state
+            .svc_store
+            .write()
+            .unwrap()
+            .insert(SERVICE.into(), entry(pid, &start, now));
+        let registration = format!("{pid}:{start}:{now}");
+        let obs = vec![Observation {
+            harness: Harness::Svc,
+            key: Key::new(SERVICE, &registration),
+            tuple: registration.clone(),
+            cwd: shared.clone(),
+            name: SERVICE.into(),
+            ancestors: vec![],
+            position: None,
+            pid: Some(pid),
+            proc_start: Some(start.clone()),
+            boot_id: Some(boot),
+        }];
+        public_selection::reconcile(&mut state.db.lock().unwrap(), &config, &obs, now).unwrap();
+        let stamped = |id: &str| -> Vec<String> {
+            let db = state.db.lock().unwrap();
+            let mut st = db
+                .prepare("SELECT session_id||'|'||generation FROM public_stamps WHERE record=?1")
+                .unwrap();
+            let rows = st
+                .query_map([format!("body:{id}")], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<String>>>()
+                .unwrap();
+            rows
+        };
+        let anon = Sender::Anonymous("gate574".into());
+        // A: control, consistent registration.
+        let a = send(&state, &anon, SERVICE, "control", None).await.unwrap();
+        // B: same process re-registers (registered_at moves) before the public poll.
+        state
+            .svc_store
+            .write()
+            .unwrap()
+            .insert(SERVICE.into(), entry(pid, &start, now + 7));
+        let b = send(&state, &anon, SERVICE, "re-registered", None)
+            .await
+            .unwrap();
+        // C: the name is now held by another live process (stale public row).
+        state
+            .svc_store
+            .write()
+            .unwrap()
+            .insert(SERVICE.into(), entry(ppid, &pstart, now));
+        let c = send(&state, &anon, SERVICE, "replaced", None)
+            .await
+            .unwrap();
+        let (sa, sb, sc) = (
+            stamped(&a.message_id),
+            stamped(&b.message_id),
+            stamped(&c.message_id),
+        );
+        assert_eq!(
+            sa,
+            vec![format!("{SERVICE}|{registration}")],
+            "control arm did not stamp"
+        );
+        assert!(
+            sb.is_empty(),
+            "re-registered service stamped the old generation"
+        );
+        assert!(
+            sc.is_empty(),
+            "replaced service stamped the stale generation"
+        );
     }
 
     #[test]

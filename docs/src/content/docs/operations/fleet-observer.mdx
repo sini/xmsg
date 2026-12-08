@@ -1315,11 +1315,14 @@ Selection is off by default. With no selection config every session is private, 
 granted paths are unchanged.
 
 **Planned community message bodies.** The sending node must enable body
-capture. Eligibility is recorded for that body's sender and any locally
-resolved addressee when capture happens. Forward sharing uses the interval
-recorded at capture. Explicit backfill can cover earlier bodies belonging to
-that exact generation. A private sender's body with only a public recipient
-on another node stays unavailable for community reads.
+capture. A body can record consent from a live Codex or Antigravity
+generation, a live Claude generation on Linux, or a local service with a
+verified process and registration. `register.sock` and leaf service
+senders, Pi and plugin sessions, and Claude on macOS contribute no body
+consent. Forward sharing uses the interval recorded at capture. Explicit
+backfill can cover earlier bodies belonging to that exact generation.
+A private sender's body with only a public recipient on another node
+stays unavailable for community reads.
 
 ### Selection config
 
