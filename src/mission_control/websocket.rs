@@ -584,11 +584,15 @@ async fn session(
                                     }
                                     continue;
                                 }
-                                if hub
-                                    .budgets
-                                    .take(&record, super::budgets::Mode::Transcript, &limits)
-                                    .is_err()
-                                {
+                                let budget_ok = if community {
+                                    hub.budgets
+                                        .take_community_read(&record, &issuer.config.community)
+                                } else {
+                                    hub.budgets
+                                        .take(&record, super::budgets::Mode::Transcript, &limits)
+                                        .map(|_| ())
+                                };
+                                if budget_ok.is_err() {
                                     let _ = audit("rate_limited");
                                     if send_error(&mut socket, Some(id), Code::RateLimited, false).await.is_err() {
                                         break;
@@ -671,6 +675,32 @@ async fn session(
                                 };
                                 match fetched {
                                     Ok(payload) => {
+                                        if community {
+                                            let wire_bytes = payload.to_string().len();
+                                            if hub
+                                                .budgets
+                                                .charge_community_bytes(
+                                                    &record,
+                                                    wire_bytes,
+                                                    &issuer.config.community,
+                                                )
+                                                .is_err()
+                                            {
+                                                let _ = audit("rate_limited");
+                                                if send_error(
+                                                    &mut socket,
+                                                    Some(id),
+                                                    Code::RateLimited,
+                                                    false,
+                                                )
+                                                .await
+                                                .is_err()
+                                                {
+                                                    break;
+                                                }
+                                                continue;
+                                            }
+                                        }
                                         if audit("ok").is_err() {
                                             if send_error(&mut socket, Some(id), Code::Internal, false)
                                                 .await

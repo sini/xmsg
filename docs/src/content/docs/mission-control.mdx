@@ -480,7 +480,12 @@ Community observation is off by default. Turn it on in the collector's
   "enable": true,
   "capabilities": ["public_roster", "public_messages", "public_transcripts"],
   "idle_purge_days": 30,
-  "records_per_principal": 4
+  "records_per_principal": 4,
+  "content_reads_per_principal_per_min": 10,
+  "content_reads_per_minute": 120,
+  "content_page_max_bytes": 65536,
+  "content_bytes_per_principal_per_min": 524288,
+  "content_bytes_per_minute": 4194304
 }
 ```
 
@@ -492,7 +497,12 @@ four live sessions; a fifth sign-in ends the oldest. Sign-in has its own flow
 limits, separate from the owner's: a quarter of `pending_handshakes_global`,
 a per-source cap keyed on the TCP peer address unless `trusted_proxy_header`
 names a header your proxy sets, a global sign-in rate, and a token-exchange
-limit. Setting `enable` back to `false` revokes every community session at the
+limit. Community WebSocket connections take at most a quarter of
+`connections_global`, reserving the rest for the owner. Content reads are
+keyed by principal (default 10 reads and 512 KiB per minute per person, 120
+reads and 4 MiB per minute globally, and 64 KiB per page), and each node serves
+public reads from a dedicated `public_read_slots` pool capped at 60 reads per
+minute so owner exports never wait on community traffic. Setting `enable` back to `false` revokes every community session at the
 next start.
 
 The planned `public_roster` WebSocket capability shows selected generations and

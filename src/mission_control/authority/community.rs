@@ -35,6 +35,11 @@ pub(crate) struct CommunityConfig {
     pub token_exchanges: usize,
     /// A header carrying the client address, set by a trusted proxy. Unset: the TCP peer.
     pub trusted_proxy_header: Option<String>,
+    pub content_reads_per_principal_per_min: usize,
+    pub content_reads_per_minute: usize,
+    pub content_page_max_bytes: usize,
+    pub content_bytes_per_principal_per_min: usize,
+    pub content_bytes_per_minute: usize,
 }
 
 impl Default for CommunityConfig {
@@ -54,6 +59,12 @@ impl Default for CommunityConfig {
             flows_per_ip: 8,
             token_exchanges: 4,
             trusted_proxy_header: None,
+            content_reads_per_principal_per_min: 10,
+            content_reads_per_minute: 120,
+            // 64 KiB >= transcript::WIRE_PAGE_BYTES (32 KiB) so ordinary public pages fit.
+            content_page_max_bytes: 64 * 1024,
+            content_bytes_per_principal_per_min: 512 * 1024,
+            content_bytes_per_minute: 4 * 1024 * 1024,
         }
     }
 }
@@ -70,6 +81,11 @@ impl CommunityConfig {
                 .trusted_proxy_header
                 .as_deref()
                 .is_none_or(|name| hyper::header::HeaderName::from_bytes(name.as_bytes()).is_ok())
+            && self.content_reads_per_principal_per_min > 0
+            && self.content_reads_per_minute >= self.content_reads_per_principal_per_min
+            && self.content_page_max_bytes > 0
+            && self.content_bytes_per_principal_per_min >= self.content_page_max_bytes
+            && self.content_bytes_per_minute >= self.content_bytes_per_principal_per_min
     }
 }
 

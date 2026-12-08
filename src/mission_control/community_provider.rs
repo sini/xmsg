@@ -144,6 +144,16 @@ pub(super) fn validate(config: &Config) -> Result<(), Error> {
                 .into(),
         ));
     }
+    if config.community.enable
+        && !config.community_providers.is_empty()
+        && config.session_limits.connections_global < 4
+    {
+        return Err(Error::Configuration(
+            "mission_control.session_limits.connections_global: community connections need at \
+             least 4, a quarter of which go to community sessions"
+                .into(),
+        ));
+    }
     let mut ids = HashSet::new();
     let mut issuers = HashSet::new();
     let mut redirects = HashSet::new();
