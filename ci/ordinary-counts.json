@@ -118,6 +118,7 @@
       {"tests": 12, "desc": "public observer U5b community_reads and public_read_audit before-release, coalescing, and pruning tests"},
       {"tests": 1, "desc": "executor owner onboarding attention strict decode test"},
       {"tests": 3, "desc": "agy PreInvocation hook delivery registration, stable reg, and non-descendant refusal tests"},
+      {"tests": 3, "desc": "activity owner binding against Claude-format session files, the Claude hook ancestor walk, and codex owner frames"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
@@ -150,6 +151,7 @@
     "tests/gate2_agent.rs",
     "tests/gate2_comm.rs",
     "tests/gate2_http.rs",
+    "tests/gate_activity_binding.rs",
     "tests/gate_activity_export.rs",
     "tests/gate_dcnm_backup.rs",
     "tests/gate_delivered_acked.rs",
@@ -257,12 +259,12 @@
     "linux": {
       "failed": 0,
       "ignored": 14,
-      "summaries": 133
+      "summaries": 134
     },
     "darwin": {
       "failed": 0,
       "ignored": 14,
-      "summaries": 133
+      "summaries": 134
     }
   }
 }
