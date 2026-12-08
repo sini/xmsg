@@ -397,7 +397,7 @@ h1, h2, h3, h4, th {
 .mc-traffic-host { fill: var(--sl-color-gray-6); stroke: var(--sl-color-gray-4); }
 .mc-traffic-node { fill: var(--sl-color-gray-7); stroke: var(--sl-color-gray-4); }
 .mc-traffic-endpoint, .mc-traffic-arrow { fill: var(--sl-color-accent); }
-.mc-traffic-edge { fill: none; stroke: var(--sl-color-accent); }
+.mc-traffic-edge { fill: none; stroke: var(--sl-color-accent); cursor: pointer; }
 .mc-traffic-hub { stroke: currentColor; stroke-dasharray: 5 4; }
 .mc-traffic-pulse { display: none; }
 @media (prefers-reduced-motion: no-preference) {

@@ -105,6 +105,7 @@ class FixtureState:
         self.grant_live_view = False
         self.pane_view_node = None
         self.pane_view_nodes = []
+        self.graph_extended = False
         self.harness_transcript = False
         self.transcript_harness = "claude"
         self.grant_harness_transcript = True
@@ -499,7 +500,24 @@ def make_handler(state: FixtureState):
                                 }))
                         elif msg.get("type") == "history":
                             before = msg.get("before")
-                            if before is None:
+                            if state.scenario == "graph-big":
+                                start = int(before) if before is not None else 0
+                                end = min(start + 200, 2001)
+                                ws_send_text(conn, json.dumps({
+                                    "v": 1, "type": "history_page", "re": msg["id"],
+                                    **({"before": str(end)} if end < 2001 else {}),
+                                    "truncated": end < 2001,
+                                    "items": [{
+                                        "kind": "exchange", "node": "laptop-a",
+                                        "event": {
+                                            "sequence": i, "observed_at": 1795000000, "persisted_at": 1795000000,
+                                            "kind": "message_recorded", "from": "agent-0@laptop-a",
+                                            "to": "agent-1@laptop-a", "message_id": f"big-{i}",
+                                            "available": "not_recorded",
+                                        },
+                                    } for i in range(start, end)],
+                                }))
+                            elif before is None:
                                 ws_send_text(conn, json.dumps({
                                     "v": 1, "type": "history_page", "re": msg["id"],
                                     "before": "hist-cur-1", "retained_from": 1794990000000, "truncated": True,
@@ -711,6 +729,18 @@ def make_handler(state: FixtureState):
                         "history_hidden": False, "endpoints": [], "endpoints_truncated": False, "exchanges": [], "source_gaps": [],
                     },
                 ]
+            if state.graph_extended:
+                nodes.append({
+                    "node": "desktop-b", "status": "healthy", "delivery": "live",
+                    "history_hidden": False, "endpoints": [], "endpoints_truncated": False,
+                    "exchanges": [], "source_gaps": [],
+                })
+            if state.scenario == "graph-big":
+                nodes = nodes[:1]
+                nodes[0]["endpoints"] = [{"descriptor": {
+                    "id": f"agent-{i}@laptop-a", "node": "laptop-a",
+                    "kind": "instance", "harness": "codex", "state": "registered",
+                }} for i in range(500)]
             if state.harness_transcript:
                 nodes[0]["endpoints"].append(transcript_endpoint)
             if state.scenario == "multipart":
@@ -2199,6 +2229,7 @@ def main():
                     page.goto(f"{origin}/", wait_until="domcontentloaded")
                     page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
                     assert page.locator("button[data-mc-view='channel']").count() == 0
+                    expect(page.locator("button[data-mc-view='graph']")).to_have_count(0)
                     assert page.locator("button[data-mc-view='graph']").count() == 0
                     page.locator("button[data-mc-view='requests']").click()
                     page.wait_for_selector(".mc-requests", timeout=5000)
@@ -2269,6 +2300,7 @@ def main():
 
                     # X4: Owner Channel tab merges both ends by message_id, groups by thread_id,
                     # marks cross-node gap, and filters by agent/node.
+                    state.graph_extended = True
                     state.scenario = "auth_ssr_fixture"
                     ctx = browser.new_context()
                     page = ctx.new_page()
@@ -2362,6 +2394,31 @@ def main():
                     }))
                     expect(edges.get_by_role("row", name="a@laptop-a c@desktop-b 3")).to_have_count(1)
                     expect(page.locator("body")).to_have_attribute("data-graph-pulse-seen", "true")
+                    cross_node = edges.get_by_role("row", name="a@laptop-a c@desktop-b 3")
+                    cross_node.get_by_role("button", name="Open in Channel").click(timeout=5000)
+                    channel = page.locator("[data-mc-channel]")
+                    expect(channel.locator("[data-channel-message]")).to_have_count(3)
+                    expect(channel.locator("[data-channel-message='msg-hist-1']")).to_have_count(0)
+                    page.locator("[data-mc-view='graph']").click()
+                    page.locator("[data-graph-window='6h']").click()
+                    pair = graph.get_by_role("table", name="Reported node pairs").get_by_role(
+                        "row", name="laptop-a desktop-b 4")
+                    pair.get_by_role("button", name="Open in Channel").click()
+                    expect(channel.locator("[data-channel-message]")).to_have_count(4)
+                    expect(channel.locator("[data-channel-message='msg-hist-1']")).to_have_count(1)
+                    page.locator("[data-mc-view='graph']").click()
+                    graph.locator("svg .mc-traffic-edge").filter(has_text="a@laptop-a → c@desktop-b:").dispatch_event("click")
+                    expect(channel.locator("[data-channel-message]")).to_have_count(4)
+                    ws_send_text(ws, json.dumps({
+                        "v": 1, "type": "event", "sub": "fleet", "seq": 16, "cursor": "x5-mask",
+                        "at": 1795000032000,
+                        "delta": {"kind": "node_status", "node": "desktop-b", "status": "healthy",
+                                  "delivery": "live", "history_hidden": True},
+                    }))
+                    expect(channel.locator("[data-channel-message]")).to_have_count(0)
+                    expect(channel).not_to_contain_text("c@desktop-b")
+                    page.locator("[data-mc-view='graph']").click()
+                    expect(graph).not_to_contain_text("c@desktop-b")
                     assert page.evaluate("() => window.__pwn === undefined")
                     page.locator("[data-mc-view='roster']").click()
                     node_item = page.get_by_role("tree", name="Fleet").locator("[aria-level='2'][aria-label^='laptop-a,']")
@@ -2369,6 +2426,27 @@ def main():
                     expect(page.locator("[data-detail-node='laptop-a']")).to_be_visible()
                     print("X5 deterministic traffic graph and reduced-motion browser gate PASS")
                     ctx.close()
+
+                    state.graph_extended = False
+                    state.scenario = "graph-big"
+                    ctx = browser.new_context(reduced_motion="reduce")
+                    page = ctx.new_page()
+                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.locator("[data-mc-view='graph']").click()
+                    graph = page.locator("[data-mc-graph]")
+                    edge = graph.get_by_role("table", name="Reported traffic edges").get_by_role(
+                        "row", name="agent-0@laptop-a agent-1@laptop-a")
+                    for page_index in range(1, 11):
+                        expect(edge.locator("td").nth(2)).to_have_text(str(page_index * 200))
+                        graph.get_by_role("button", name="Load older").click()
+                    expect(edge.locator("td").nth(2)).to_have_text("2000")
+                    expect(graph.locator("[data-history-load]")).to_have_count(0)
+                    expect(graph.locator(".mc-traffic-endpoint")).to_have_count(24)
+                    expect(graph.locator(".mc-traffic-edge")).to_have_count(1)
+                    expect(graph).to_contain_text("Diagram limited for readability")
+                    expect(graph).to_contain_text("Traffic coverage is incomplete")
+                    ctx.close()
+                    state.scenario = "auth_ssr_fixture"
 
                     # U5 / R3c: a routed approval uses the existing Decide gesture and receipt UI.
                     state.scenario = "auth_ssr_fixture"
@@ -2555,7 +2633,7 @@ def main():
                     page.locator("button[data-mc-view='graph']").click()
                     page.wait_for_selector("[data-mc-graph='true']", timeout=5000)
                     page.locator("[data-graph-window='24h']").click()
-                    expect(page.locator("[data-mc-graph='true'] table").get_by_role("row", name="a@laptop-a c@desktop-b 1")).to_have_count(1, timeout=5000)
+                    expect(page.get_by_role("table", name="Reported traffic edges").get_by_role("row", name="a@laptop-a c@desktop-b 1")).to_have_count(1, timeout=5000)
                     ctx.close()
 
                     print("WR-1..WR-8a + LC-11 + U2 + NV + X4 + X5 + X6 browser gate PASS")

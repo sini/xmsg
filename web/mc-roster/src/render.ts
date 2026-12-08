@@ -1,4 +1,4 @@
-import { TrafficGraphRenderer, TRAFFIC_WINDOW_MS } from "./traffic-graph.ts";
+import { TrafficGraphRenderer, TRAFFIC_WINDOW_MS, trafficRows, trafficWindowLabel, type TrafficSelection } from "./traffic-graph.ts";
 import { executorCommandEnabled, reviewText } from "./commands.ts";
 import type { CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import {
@@ -161,6 +161,7 @@ export class RosterRenderer {
   private channelFilterThread = "";
   private channelGroupByThread = true;
   private graphWindowMs = TRAFFIC_WINDOW_MS;
+  private trafficSelection: TrafficSelection | null = null;
 
   constructor(liveRoot: HTMLElement, ssrRoot: HTMLElement | null) {
     this.liveRoot = liveRoot;
@@ -253,7 +254,7 @@ export class RosterRenderer {
       } else if (this.view === "graph" && !this.viewer) {
         main.appendChild(this.renderGraphWithControls(store, serverNow, cb));
       } else if (this.view === "channel" && !this.viewer) {
-        main.appendChild(this.renderChannel(store, cb));
+        main.appendChild(this.renderChannel(store, serverNow, cb));
       } else if (allNodes.length === 0) {
         main.appendChild(el("p", "mc-empty", "No nodes configured in scope."));
       } else {
@@ -688,7 +689,16 @@ export class RosterRenderer {
   }
 
   private renderGraphWithControls(store: RosterStore, serverNow: number, cb: RenderCallbacks): HTMLElement {
-    const panel = this.trafficGraph.render(store, serverNow, this.graphWindowMs);
+    const panel = this.trafficGraph.render(store, serverNow, this.graphWindowMs, (selection) => {
+      this.trafficSelection = selection;
+      this.channelFilterAgent = "";
+      this.channelFilterNode = "";
+      this.channelFilterThread = "";
+      this.view = "channel";
+      cb.onSelectView("channel");
+      this.render(store, Date.now(), cb);
+      this.liveRoot.querySelector<HTMLElement>("[data-channel-heading]")?.focus();
+    });
     const controls = el("div", "mc-channel-filters");
     const windows: readonly (readonly [number, string])[] = [
       [15 * 60 * 1000, "15m"],
@@ -713,10 +723,18 @@ export class RosterRenderer {
     return panel;
   }
 
-  private renderChannel(store: RosterStore, cb: RenderCallbacks): HTMLElement {
+  private renderChannel(store: RosterStore, serverNow: number, cb: RenderCallbacks): HTMLElement {
     const panel = el("section", "mc-node");
     panel.setAttribute("data-mc-channel", "true");
-    panel.appendChild(el("h2", "mc-node-name", "Channel"));
+    const heading = el("h2", "mc-node-name", "Channel");
+    heading.dataset.channelHeading = "";
+    heading.tabIndex = -1;
+    panel.appendChild(heading);
+    const selection = this.trafficSelection;
+    if (selection) {
+      panel.appendChild(el("p", "mc-muted",
+        `Graph selection · last ${trafficWindowLabel(this.graphWindowMs)}`));
+    }
     const notice = el(
       "p",
       "mc-muted",
@@ -794,13 +812,14 @@ export class RosterRenderer {
     groupLabel.appendChild(document.createTextNode(" Group by thread"));
     filters.appendChild(groupLabel);
 
-    if (this.channelFilterAgent || this.channelFilterNode || this.channelFilterThread) {
+    if (selection || this.channelFilterAgent || this.channelFilterNode || this.channelFilterThread) {
       const clearBtn = el("button", "mc-btn mc-btn-small", "Clear filters");
       clearBtn.type = "button";
       clearBtn.addEventListener("click", () => {
         this.channelFilterAgent = "";
         this.channelFilterNode = "";
         this.channelFilterThread = "";
+        this.trafficSelection = null;
         this.render(store, Date.now(), cb);
       });
       filters.appendChild(clearBtn);
@@ -809,11 +828,15 @@ export class RosterRenderer {
 
     const agentQ = this.channelFilterAgent.trim().toLowerCase();
     const threadQ = this.channelFilterThread.trim().toLowerCase();
+    const matchingTraffic = selection
+      ? new Set(trafficRows(store, serverNow, this.graphWindowMs, selection)) : null;
     const filtered: ChannelRow[] = store.channelRows.filter((row) => {
       if (row.rowKind === "gap") {
+        if (selection && (row.at < serverNow - this.graphWindowMs || row.at > serverNow)) return false;
         if (this.channelFilterNode && row.node !== this.channelFilterNode) return false;
         return true;
       }
+      if (matchingTraffic && !matchingTraffic.has(row)) return false;
       if (this.channelFilterNode && !row.stages.some((s) => s.node === this.channelFilterNode)) {
         return false;
       }

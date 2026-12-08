@@ -1,7 +1,14 @@
-import type { ChannelRow, RosterStore } from "./projection.ts";
+import type { ChannelMessageRow, ChannelRow, RosterStore } from "./projection.ts";
 import { hostGroup } from "./tree.ts";
 
 export const TRAFFIC_WINDOW_MS = 15 * 60 * 1000;
+export function trafficWindowLabel(windowMs: number): string {
+  const minutes = Math.round(windowMs / 60_000);
+  if (minutes >= 1440) return `${Math.round(minutes / 1440)} days`;
+  if (minutes >= 60) return `${Math.round(minutes / 60)} hours`;
+  return `${minutes} minutes`;
+}
+
 const SVG_NS = "http://www.w3.org/2000/svg";
 const NODE_LIMIT = 64;
 const ENDPOINT_LIMIT = 24;
@@ -27,16 +34,45 @@ function addressNode(address: string): string | undefined {
   return split > 0 && split < address.length - 1 ? address.slice(split + 1) : undefined;
 }
 
+export interface TrafficSelection {
+  kind: "endpoint" | "node";
+  from: string;
+  to: string;
+}
+
+function matchesTraffic(row: ChannelRow, now: number, windowMs: number): row is ChannelMessageRow & {
+  from: string; to: string;
+} {
+  if (row.rowKind !== "message" || !row.from || !row.to ||
+      !addressNode(row.from) || !addressNode(row.to)) return false;
+  const at = row.first_at * 1000;
+  return Number.isFinite(at) && at >= now - windowMs && at <= now;
+}
+
+function hiddenNode(store: RosterStore, name: string): boolean {
+  const node = store.nodes.get(name);
+  return Boolean(node?.history_hidden || node?.status === "removed_retained" || node?.status === "denied");
+}
+
+export function trafficRows(store: RosterStore, now: number, windowMs: number, selection?: TrafficSelection) {
+  return store.channelRows.filter((row) => {
+    if (!matchesTraffic(row, now, windowMs)) return false;
+    const fromNode = addressNode(row.from)!;
+    const toNode = addressNode(row.to)!;
+    if (hiddenNode(store, fromNode) || hiddenNode(store, toNode)) return false;
+    if (!selection) return true;
+    return selection.kind === "endpoint"
+      ? row.from === selection.from && row.to === selection.to
+      : fromNode === selection.from && toNode === selection.to;
+  });
+}
+
 export function trafficEdges(
   rows: readonly ChannelRow[], now: number, windowMs = TRAFFIC_WINDOW_MS,
 ): Edge[] {
   const edges = new Map<string, Edge>();
   for (const row of rows) {
-    if (row.rowKind !== "message" || !row.from || !row.to ||
-        !addressNode(row.from) || !addressNode(row.to)) continue;
-    // ExportEvent carries Unix seconds; the browser's server clock is milliseconds.
-    const at = row.first_at * 1000;
-    if (!Number.isFinite(at) || at < now - windowMs || at > now) continue;
+    if (!matchesTraffic(row, now, windowMs)) continue;
     const key = JSON.stringify([row.from, row.to]);
     let edge = edges.get(key);
     if (!edge) {
@@ -56,7 +92,7 @@ function layout(store: RosterStore, edges: Edge[]) {
   const nodes = new Map<string, { endpoints: Set<string>; reported: boolean; hub?: string }>();
   const hidden = new Set<string>();
   for (const node of store.nodes.values()) {
-    if (node.history_hidden || node.status === "removed_retained" || node.status === "denied") {
+    if (hiddenNode(store, node.node)) {
       hidden.add(node.node);
       continue;
     }
@@ -70,9 +106,8 @@ function layout(store: RosterStore, edges: Edge[]) {
   const addReported = (node: string) => {
     if (!hidden.has(node) && !nodes.has(node)) nodes.set(node, { endpoints: new Set(), reported: true });
   };
-  const visibleEdges = edges.filter((edge) => !hidden.has(addressNode(edge.from)!) && !hidden.has(addressNode(edge.to)!));
   const active = new Set<string>();
-  for (const edge of visibleEdges) {
+  for (const edge of edges) {
     for (const address of [edge.from, edge.to]) {
       const node = addressNode(address)!;
       addReported(node);
@@ -122,11 +157,11 @@ function layout(store: RosterStore, edges: Edge[]) {
     });
     y += Math.max(...line.map((host) => host.height)) + 12;
   }
-  const drawn = visibleEdges.filter((edge) => positions.has(edge.from) && positions.has(edge.to));
+  const drawn = edges.filter((edge) => positions.has(edge.from) && positions.has(edge.to));
   return {
     hosts, positions, centers, width: columns * (HOST_WIDTH + 12) + 4, height: Math.max(40, y),
-    edges: visibleEdges, drawn: drawn.slice(0, EDGE_LIMIT),
-    limited: limited || drawn.length !== visibleEdges.length || drawn.length > EDGE_LIMIT,
+    edges, drawn: drawn.slice(0, EDGE_LIMIT),
+    limited: limited || drawn.length !== edges.length || drawn.length > EDGE_LIMIT,
   };
 }
 
@@ -166,17 +201,17 @@ export class TrafficGraphRenderer {
     this.previous = null;
   }
 
-  render(store: RosterStore, now: number, windowMs = TRAFFIC_WINDOW_MS): HTMLElement {
-    const model = layout(store, trafficEdges(store.channelRows, now, windowMs));
+  render(
+    store: RosterStore, now: number, windowMs: number, onSelect: (selection: TrafficSelection) => void,
+  ): HTMLElement {
+    const model = layout(store, trafficEdges(trafficRows(store, now, windowMs), now, windowMs));
     const reduced = !window.matchMedia("(prefers-reduced-motion: no-preference)").matches;
     const panel = html("section");
     panel.className = "mc-node mc-traffic";
     panel.dataset.mcGraph = "true";
     panel.appendChild(html("h2", "Traffic graph"));
     const gap = store.channelRows.some((row) => row.rowKind === "gap" && row.at >= now - windowMs);
-    const windowMins = Math.round(windowMs / 60_000);
-    const windowLabel = windowMins >= 1440 ? `${Math.round(windowMins / 1440)} days` : windowMins >= 60 ? `${Math.round(windowMins / 60)} hours` : `${windowMins} minutes`;
-    panel.appendChild(html("p", `Reports from the last ${windowLabel}. Cross-node coverage depends on the server projection.`));
+    panel.appendChild(html("p", `Reports from the last ${trafficWindowLabel(windowMs)}. Cross-node coverage depends on the server projection.`));
     if (gap || store.channelTruncated) panel.appendChild(html("p", "Traffic coverage is incomplete."));
     if (model.limited) panel.appendChild(html("p", "Diagram limited for readability. The table lists all reported edges in the window."));
 
@@ -222,6 +257,7 @@ export class TrafficGraphRenderer {
       const path = svg("path", { d, class: "mc-traffic-edge", "stroke-width": Math.min(edge.count, 10), "marker-end": "url(#mc-traffic-arrow)" });
       const counts = [...edge.kinds].sort(([a], [b]) => a.localeCompare(b)).map(([kind, count]) => `${kind}: ${count}`);
       name(path, `${edge.from} → ${edge.to}: ${edge.count} (${counts.join(", ")})`);
+      path.addEventListener("click", () => onSelect({ kind: "endpoint", from: edge.from, to: edge.to }));
       drawing.appendChild(path);
       if (!reduced && previous && edge.rows.some((key) => !previous.has(key))) {
         drawing.appendChild(svg("path", { d, pathLength: 1, class: "mc-traffic-pulse", "aria-hidden": "true" }));
@@ -239,21 +275,49 @@ export class TrafficGraphRenderer {
     scroll.appendChild(drawing);
     panel.appendChild(scroll);
 
+    if (model.edges.length) {
+      panel.appendChild(this.renderTable("Reported traffic edges", "endpoint", model.edges, onSelect));
+      const pairs = new Map<string, { from: string; to: string; count: number }>();
+      for (const edge of model.edges) {
+        const from = addressNode(edge.from)!;
+        const to = addressNode(edge.to)!;
+        const key = JSON.stringify([from, to]);
+        const pair = pairs.get(key) ?? { from, to, count: 0 };
+        pair.count += edge.count;
+        pairs.set(key, pair);
+      }
+      panel.appendChild(this.renderTable("Reported node pairs", "node", pairs.values(), onSelect));
+    } else {
+      panel.appendChild(html("p", "No matching traffic was reported in this window."));
+    }
+    return panel;
+  }
+
+  private renderTable(
+    caption: string,
+    kind: TrafficSelection["kind"],
+    rows: Iterable<{ from: string; to: string; count: number }>,
+    onSelect: (selection: TrafficSelection) => void,
+  ): HTMLTableElement {
     const table = html("table");
     table.className = "mc-table";
-    table.appendChild(html("caption", "Reported traffic edges"));
+    table.appendChild(html("caption", caption));
     const head = table.createTHead().insertRow();
-    for (const label of ["From", "To", "Count"]) {
+    for (const label of ["From", "To", "Count", "Messages"]) {
       const cell = html("th", label);
       cell.scope = "col";
       head.appendChild(cell);
     }
     const body = table.createTBody();
-    for (const edge of model.edges) {
+    for (const { from, to, count } of rows) {
       const row = body.insertRow();
-      for (const text of [edge.from, edge.to, String(edge.count)]) row.appendChild(html("td", text));
+      for (const text of [from, to, String(count)]) row.appendChild(html("td", text));
+      const button = html("button", "Open in Channel");
+      button.type = "button";
+      button.className = "mc-btn mc-btn-small";
+      button.addEventListener("click", () => onSelect({ kind, from, to }));
+      row.insertCell().appendChild(button);
     }
-    panel.appendChild(model.edges.length ? table : html("p", "No matching traffic was reported in this window."));
-    return panel;
+    return table;
   }
 }

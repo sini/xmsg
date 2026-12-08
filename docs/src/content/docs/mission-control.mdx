@@ -153,14 +153,17 @@ another session or lose access.
 The panel shows Decide for an eligible pending approval when the connection
 has permission.
 
-### Planned traffic graph
+### Traffic graph
 
 The owner-only **Graph** tab shows reported exchanges from the last 15
 minutes as directed edges between endpoints. Each merged channel row
 counts once, even if both nodes report it. Edge titles show counts by
-stage, and the table lists the sender, recipient, and count for each edge.
+stage. Choose a diagram edge or use **Open in Channel** in either table
+to inspect a directed pair of endpoints or nodes. Channel shows the
+matching messages within the graph's selected time window. Clear its
+filters to return to all reported exchanges.
 
-Dashed links show reported hub routes. The graph uses exchange
+Dashed links show reported hub routes and carry no message count. The graph uses exchange
 metadata (backfilled from collector history on load, with window selectors from
 `15m` to `7d`) and respects reduced-motion preferences. Missing reports and
 coverage gaps can leave an edge absent from the current view.
