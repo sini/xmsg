@@ -53,7 +53,7 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		owner: 'sini',
 		plannedSince: '2026-12-07',
 		evidence: [{ path: 'src/mission_control/command.rs', anchor: 'async fn submit_remote_decide' }],
-		note: 'Off by default. A direct node, its local approval channel, and explicit peer and executor grants are required.',
+		note: 'Off by default. A direct node, its local approval channel, and explicit peer and executor grants are required. A non-owner human also needs a scoped browser Approve grant and an exact OIDC entry in approve_identities.',
 	},
 	'mission-control.remote-executor-pane': {
 		id: 'mission-control.remote-executor-pane',

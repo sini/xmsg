@@ -1281,6 +1281,8 @@ struct HumanFixture {
     subject: &'static str,
     opted_in: bool,
     in_scope: bool,
+    preset: &'static str,
+    session_endpoint: Option<&'static str>,
 }
 
 impl RemoteApprovalFixture {
@@ -1326,14 +1328,16 @@ impl RemoteApprovalFixture {
             "approve_identities":approve_identities
         }]);
         if let Some(fixture) = &named {
-            let scope = if fixture.in_scope {
+            let scope = if let Some(prefix) = fixture.session_endpoint {
+                json!({"kind":"session","node":node,"endpoint":format!("{prefix}@{node}")})
+            } else if fixture.in_scope {
                 json!({"kind":"node","node":node})
             } else {
                 json!({"kind":"session","node":node,"endpoint":format!("outside@{node}")})
             };
             settings["grants"] = json!([{
                 "name":"named-approver", "match":{"subject":identity(fixture.subject)},
-                "preset":"approver", "expires_at":"never",
+                "preset":fixture.preset, "expires_at":"never",
                 "scope":[scope]
             }]);
         }
@@ -1427,12 +1431,22 @@ impl RemoteApprovalFixture {
                 }
             }
         });
+        if named
+            .as_ref()
+            .is_some_and(|fixture| fixture.session_endpoint.is_some())
+        {
+            let mut view = gate548_view(node);
+            issuer.observe_executor(&mut view);
+        }
         let browser = browser(
             &collector,
             &chosen.handle,
-            named
-                .as_ref()
-                .is_none_or(|fixture| fixture.opted_in && fixture.in_scope),
+            named.as_ref().is_none_or(|fixture| {
+                fixture.opted_in
+                    && fixture.in_scope
+                    && fixture.preset == "approver"
+                    && fixture.session_endpoint.is_none()
+            }),
         )
         .await;
         Self {
@@ -3684,6 +3698,8 @@ async fn s9_named_humans_review_and_decide_over_mtls_only_when_opted_in_and_scop
                 subject,
                 opted_in: true,
                 in_scope: true,
+                preset: "approver",
+                session_endpoint: None,
             }),
         )
         .await;
@@ -3709,6 +3725,8 @@ async fn s9_named_humans_review_and_decide_over_mtls_only_when_opted_in_and_scop
                 subject: "synthetic-reviewer-two",
                 opted_in,
                 in_scope,
+                preset: "approver",
+                session_endpoint: (!in_scope).then_some("s2"),
             }),
         )
         .await;
@@ -3732,6 +3750,8 @@ async fn s9_named_human_revoked_before_first_write_never_reaches_node() {
             subject: "synthetic-reviewer-two",
             opted_in: true,
             in_scope: true,
+            preset: "approver",
+            session_endpoint: None,
         }),
     )
     .await;
@@ -3750,4 +3770,128 @@ async fn s9_named_human_revoked_before_first_write_never_reaches_node() {
     assert_eq!(audit.outcome.as_deref(), Some("refused"));
     assert!(fixture.node_decisions().is_empty());
     fixture.assert_no_more_native_decisions().await;
+}
+
+// Gate #548 probes (opus). P1: the Approve permission is load-bearing for a named human.
+// P2: a session-scoped grant pins the target session; the s1 arm is the positive control.
+#[tokio::test]
+async fn gate548_probe_named_human_without_approve_permission_is_refused() {
+    let mut fixture = RemoteApprovalFixture::start_with_human(
+        true,
+        false,
+        Some(HumanFixture {
+            subject: "synthetic-reviewer-two",
+            opted_in: true,
+            in_scope: true,
+            preset: "operator",
+            session_endpoint: None,
+        }),
+    )
+    .await;
+    let result = fixture
+        .prepare_reply("00000000000000000000000000000061", "approve")
+        .await;
+    assert_ne!(result["type"], "prepared", "{result}");
+    assert!(fixture.forwarding.fed.db.lock().unwrap().query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM executor_forward_audit WHERE verb IN ('approve','approval_review'))",
+        [], |row| row.get::<_, bool>(0),
+    ).unwrap());
+    fixture.assert_no_more_native_decisions().await;
+}
+
+fn gate548_view(node: &str) -> crate::mission_control::executor_wire::ExecutorView {
+    let now = chrono::Utc::now().timestamp_millis();
+    let session = |id: &str, address: String| {
+        json!({
+            "backend":"tmux","session_id":id,"generation":1,"team_id":"team-a",
+            "harness":"codex","repo_identity":"approved-repo","base_revision":"a".repeat(40),
+            "state":"unknown","attention":{"state":"unknown","stop_reason":null,"not_supported":[],"refused_permissions":0},
+            "ready":false,"address":address,"observed_at":now
+        })
+    };
+    serde_json::from_value(json!({
+        "node":node,"delivery":"delayed","observed_at":now,
+        "available":{"state":"ok"},"truncated":false,
+        "sessions":[session("session-1", format!("s1@{node}")), session("session-2", format!("s2@{node}"))],
+        "templates":[]
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn gate548_probe_session_scope_pins_the_target_session() {
+    for (prefix, expect_prepared) in [("s1", true), ("s2", false)] {
+        let mut fixture = RemoteApprovalFixture::start_with_human(
+            true,
+            false,
+            Some(HumanFixture {
+                subject: "synthetic-reviewer-two",
+                opted_in: true,
+                in_scope: true,
+                preset: "approver",
+                session_endpoint: Some(prefix),
+            }),
+        )
+        .await;
+        let result = fixture
+            .prepare_reply("00000000000000000000000000000062", "approve")
+            .await;
+        if expect_prepared {
+            assert_eq!(
+                result["type"], "prepared",
+                "positive control {prefix}: {result}"
+            );
+        } else {
+            assert_ne!(result["type"], "prepared", "{prefix}: {result}");
+            assert!(fixture.forwarding.fed.db.lock().unwrap().query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM executor_forward_audit WHERE verb IN ('approve','approval_review'))",
+                [], |row| row.get::<_, bool>(0),
+            ).unwrap());
+            fixture.assert_no_more_native_decisions().await;
+        }
+    }
+}
+
+// P3: approve_identities load-time refusals; the exact-identity row is the positive control.
+#[test]
+fn gate548_probe_approve_identities_refuses_reviewer_wildcard_and_decide_less() {
+    let entry = |commands: Value, identities: Value| -> RemoteExecutorConfig {
+        serde_json::from_value(json!({
+            "node":"probe.node","observe":true,"commands":commands,
+            "actor":{"iss":"https://id.example","sub":"poller"},
+            "approve_identities":identities
+        }))
+        .unwrap()
+    };
+    let exact = json!([{"iss":"https://id.example","sub":"human-two"}]);
+    assert!(entry(json!(["decide"]), exact.clone())
+        .validate(true)
+        .is_ok());
+    for (commands, identities) in [
+        (json!(["stop"]), exact.clone()),
+        (
+            json!(["decide"]),
+            json!([{"iss":"urn:xmsg:mission-control:reviewer","sub":"reviewer-probe"}]),
+        ),
+        (json!(["decide"]), json!([{"iss":"*","sub":"human-two"}])),
+        (
+            json!(["decide"]),
+            json!([{"iss":"https://id.example","sub":"*"}]),
+        ),
+        (
+            json!(["decide"]),
+            json!([{"iss":"https://id.example#x","sub":"human-two"}]),
+        ),
+        (
+            json!(["decide"]),
+            json!([{"iss":"https://id.example","sub":"human-two"},{"iss":"https://id.example","sub":"human-two"}]),
+        ),
+    ] {
+        assert!(
+            entry(commands.clone(), identities.clone())
+                .validate(true)
+                .is_err(),
+            "{commands} {identities}"
+        );
+    }
 }
