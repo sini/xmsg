@@ -5715,7 +5715,8 @@ async fn g538_node_admission_each_arm() {
     };
     let other = Identity::new();
     let mut table = Vec::new();
-    let arms: Vec<(&str, Box<dyn Fn(&RelayFixture, &mut Value)>)> = vec![
+    type Arm = (&'static str, Box<dyn Fn(&RelayFixture, &mut Value)>);
+    let arms: Vec<Arm> = vec![
         (
             "leaf_enabled off",
             Box::new(|_, c| c["reverse_observe"]["leaf_enabled"] = json!(false)),
