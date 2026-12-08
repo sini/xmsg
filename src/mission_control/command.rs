@@ -5659,4 +5659,90 @@ pub(super) mod tests {
         assert_eq!(reply.body["code"], "denied");
         assert!(fake.received.lock().unwrap().is_empty());
     }
+
+    // Gate #548 probe P4: a reviewer-invite record with an approver grant over the node never
+    // reaches remote Decide, while a listed OIDC human on the same node does (positive control).
+    #[tokio::test]
+    async fn gate548_probe_reviewer_invite_never_reaches_remote_decide() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let now = crate::storage::now_epoch_secs();
+        let mut config = super::super::tests::config(&oidc.issuer());
+        config.remote_executors = vec![serde_json::from_value(json!({
+            "node":"fixture.node","observe":true,"commands":["decide"],
+            "actor":{"iss":"https://poll.fixture","sub":"poller"},
+            "approve_identities":[{"iss":oidc.issuer(),"sub":"human-two"}]
+        }))
+        .unwrap()];
+        config.grants = serde_json::from_value(json!([
+            {"name":"invited-approver","match":{"reviewer":"reviewer-probe"},"preset":"approver",
+             "scope":[{"kind":"node","node":"fixture.node"}],"expires_at":now+300},
+            {"name":"named-approver","match":{"subject":{"iss":oidc.issuer(),"sub":"human-two"}},
+             "preset":"approver","scope":[{"kind":"node","node":"fixture.node"}],"expires_at":"never"}
+        ]))
+        .unwrap();
+        let (issuer, authority, owner) = super::super::tests::remote_command_fixture(
+            &oidc,
+            &directory,
+            config,
+            "fixture.node",
+            "fixture-owner",
+        )
+        .await;
+        let human = authority
+            .login_with_grants(
+                &crate::enroll_ca::VerifiedClaims {
+                    provider: oidc.issuer(),
+                    iss: oidc.issuer(),
+                    sub: "human-two".into(),
+                    email: None,
+                    email_verified: false,
+                    hd: None,
+                    groups: vec![],
+                    preferred_username: None,
+                },
+                &oidc.issuer(),
+                None,
+                None,
+                &[],
+                None,
+            )
+            .unwrap();
+        let token = authority
+            .mint_invite(&owner.record.record_id, "invited-approver", 900, 16)
+            .unwrap();
+        let reviewer = authority.redeem_invite(&token).unwrap().record;
+        assert_eq!(reviewer.class, Class::Browser);
+        assert!(
+            issuer.decide_allowed(&human.record, "fixture.node", None),
+            "positive control"
+        );
+        assert!(
+            issuer.advertises_commands(&human.record),
+            "positive control"
+        );
+        let actor = issuer
+            .remote_decide_actor(
+                &authority.locked().unwrap(),
+                &human.record.record_id,
+                "fixture.node",
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            actor.wire(),
+            json!({"iss":oidc.issuer(),"sub":"human-two","class":"scoped_human","grant":"approve"})
+        );
+        assert!(!issuer.decide_allowed(&reviewer, "fixture.node", None));
+        assert!(!issuer.advertises_commands(&reviewer));
+        let refused = prepare(
+            &issuer,
+            &reviewer,
+            "ws",
+            decide_req(7548, now_ms(), "fixture.node", "approve", now + 60),
+        );
+        if let Ok(reply) = refused {
+            assert!(reply.body.get("intent").is_none(), "{}", reply.body);
+        }
+    }
 }

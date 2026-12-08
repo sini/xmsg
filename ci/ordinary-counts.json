@@ -94,7 +94,7 @@
       {"tests": 2, "desc": "public observer U4a capture liveness tests"},
       {"tests": 4, "desc": "gate531 capture liveness PID reuse, unreadable boot_id, zombie, and observe boot_id/Claude proc_start tests"},
       {"tests": 12, "desc": "public observer U4b harness transcripts, position producers, ended bounds, backfill, S-8, release recheck, relay leaf/validate_dto, C7 wire compat, and community WS e2e tests"},
-      {"tests": 3, "desc": "scoped named-human remote approval mTLS, withdrawal and peer-right tests"},
+      {"tests": 7, "desc": "scoped named-human remote approval mTLS, withdrawal, peer-right and scope tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
