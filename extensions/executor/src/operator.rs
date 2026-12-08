@@ -316,8 +316,18 @@ pub(crate) fn serve_until(
     let dispatch_service = service.clone();
     std::thread::spawn(move || {
         let mut launched = Vec::new();
+        let mut prune_at = std::time::Instant::now();
         while !stop.load(Ordering::Acquire) {
             serve_pass(&dispatch_service, &configuration, &mut launched);
+            if std::time::Instant::now() >= prune_at {
+                if let (Ok(journal), Ok(now)) = (
+                    dispatch_service.journal.lock(),
+                    crate::runtime_process::unix_now(),
+                ) {
+                    let _ = crate::teammate_stall::prune(&journal.db, now, None);
+                }
+                prune_at = std::time::Instant::now() + Duration::from_secs(3600);
+            }
             std::thread::sleep(Duration::from_millis(25));
         }
     });

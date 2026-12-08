@@ -619,7 +619,7 @@ fn attention(
         _ => None,
     };
     let stall = stall_reason
-        .map(|reason| crate::teammate_stall::status(db, session, generation, reason))
+        .map(|reason| crate::teammate_stall::status(db, session, generation, reason, now))
         .transpose()?
         .flatten();
     Ok(Attention {
