@@ -405,7 +405,6 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		id: 'fleet-observer.relay-push',
 		title: 'Relayed observation of a non-leaf node through its hub',
 		owner: 'sini',
-		plannedSince: '2026-12-07',
 		evidence: [{ path: 'src/observe_relay.rs', anchor: '"/fed/v2/observe/relay/push"' }],
 		note: 'The hub dials the node; lib.fleet derives the routes once a collector sets networks.',
 	},

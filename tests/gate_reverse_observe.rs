@@ -5249,10 +5249,6 @@ async fn rs1a_node_admission_and_bounds() {
         400
     );
 
-    // Body > MAX_CONTROL + 16 KiB -> 400 Invalid.
-    let over = vec![b' '; 4096 + 16 * 1024 + 1];
-    assert_eq!(send_push_raw(address, &f.hub, &f.leaf, &over).await.0, 400);
-
     // Hub IP outside `from` -> 403.
     reload(&f.leaf_state, |c| {
         c["peers"][&f.hub.node]["from"] = json!(["10.0.0.0/8"]);
@@ -5294,6 +5290,13 @@ async fn rs1a_node_admission_and_bounds() {
     reload(&f.leaf_state, |c| {
         c.as_object_mut().unwrap().remove("deny");
     });
+    assert_eq!(
+        send_push_raw(address, &f.hub, &f.leaf, &valid_push())
+            .await
+            .0,
+        200,
+        "P3: positive control between deny and revocation"
+    );
 
     // Pending revocation mark on collector -> 403.
     let dev = xmsg::pairing::auth::device_id_from_pin(&f.collector.pin).unwrap();
@@ -5354,6 +5357,8 @@ async fn rs1a_targets_on_both_hops_and_validate_dto_transport_arms() {
             cli_override_boundary: None,
             launch_journal: None,
         };
+        let pid = std::process::id();
+        let live = std::path::Path::new(xmsg::process::LIVE_PROC_ROOT);
         let mk_obs = |sid: &str, gen: &str| xmsg::public_selection::Observation {
             harness: xmsg::public_selection::Harness::Codex,
             key: xmsg::public_selection::Key::new(sid, gen),
@@ -5362,6 +5367,9 @@ async fn rs1a_targets_on_both_hops_and_validate_dto_transport_arms() {
             ancestors: Vec::new(),
             cwd: pub_dir.clone(),
             position: Some(1),
+            pid: Some(pid),
+            proc_start: xmsg::process::starttime(live, pid).ok(),
+            boot_id: xmsg::process_identity::launch_boot_id(),
         };
         let mut db = f.leaf_state.db.lock().unwrap();
         let now = xmsg::storage::now_epoch_secs();
@@ -5476,5 +5484,1211 @@ async fn rs1a_hub_failure_mapping_and_slot_release() {
     assert_eq!(
         xmsg::observe_relay::test_hooks::reservations(&f.state),
         (0, 0)
+    );
+}
+
+async fn rs1a_push_ca_hub(expired: bool) -> u16 {
+    let (f_ca, _address, _listener) = push_fixture(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ca_file = dir.path().join("ca.pem");
+    let kp = rcgen::KeyPair::generate().unwrap();
+    let hub_spiffe = format!("spiffe://test/ns/nodes/sa/{}", f_ca.hub.node);
+    let hub_ca_key = format!("{}.nodes", f_ca.hub.node);
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params
+        .subject_alt_names
+        .push(rcgen::SanType::URI(hub_spiffe.clone().try_into().unwrap()));
+    if expired {
+        params.not_before = time::OffsetDateTime::from_unix_timestamp(1_000_000_000).unwrap();
+        params.not_after = time::OffsetDateTime::from_unix_timestamp(1_000_001_000).unwrap();
+    } else {
+        params.not_before = time::OffsetDateTime::from_unix_timestamp(1_000_000_000).unwrap();
+        params.not_after = time::OffsetDateTime::from_unix_timestamp(4_000_000_000).unwrap();
+    }
+    let cert = params.self_signed(&kp).unwrap();
+    std::fs::write(&ca_file, cert.pem()).unwrap();
+    reload(&f_ca.leaf_state, |c| {
+        let mut hub_entry = c["peers"]
+            .as_object_mut()
+            .unwrap()
+            .remove(&f_ca.hub.node)
+            .unwrap();
+        let obj = hub_entry.as_object_mut().unwrap();
+        obj.remove("pin");
+        obj.insert("name".into(), json!(hub_ca_key));
+        obj.insert("ca".into(), json!(ca_file.display().to_string()));
+        obj.insert("identities".into(), json!([hub_spiffe]));
+        c["peers"]
+            .as_object_mut()
+            .unwrap()
+            .insert(hub_ca_key.clone(), hub_entry);
+        c["reverse_observe"]["routes"][0]["hub"] = json!(hub_spiffe);
+    });
+    let mut ctrl = policy_control(&f_ca);
+    ctrl.id = "rs1a-ca-hub".into();
+    ctrl.hub = hub_spiffe;
+    xmsg::observe_relay::test_hooks::admit_control(
+        &f_ca.leaf_state,
+        &hub_ca_key,
+        cert.der().as_ref(),
+        "127.0.0.1".parse().unwrap(),
+        &ctrl,
+    )
+}
+
+#[tokio::test]
+async fn rs1a_hub_admission_parity_and_expired_ca_hub_on_push() {
+    let (f, _address, _listener) = push_fixture(false).await;
+    let original = current_config(&f.state);
+    let restore = |f: &RelayFixture| {
+        let o = original.clone();
+        reload(&f.state, move |c| *c = o);
+    };
+    let read_snap = || async {
+        f.request(
+            &f.collector,
+            "GET",
+            &format!("{}?v=2", f.uri("snapshot")),
+            vec![],
+            &[],
+        )
+        .await
+        .0
+    };
+
+    let reads_before = g538_reads(&f);
+    assert_eq!(read_snap().await, 200);
+    let reads_after_pos = g538_reads(&f);
+    assert_eq!(reads_after_pos, reads_before + 1);
+
+    // 1) hub_enabled off -> 403, 0 dials to leaf
+    reload(&f.state, |c| {
+        c["reverse_observe"]["hub_enabled"] = json!(false)
+    });
+    assert_eq!(read_snap().await, 403);
+    restore(&f);
+
+    // 2) routes empty (route absent) -> 403, 0 dials to leaf
+    reload(&f.state, |c| c["reverse_observe"]["routes"] = json!([]));
+    assert_eq!(read_snap().await, 403);
+    restore(&f);
+
+    // 3) collector missing observe -> 403, 0 dials to leaf
+    reload(&f.state, |c| {
+        let obj = c["peers"][&f.collector.node].as_object_mut().unwrap();
+        obj.insert("allow".into(), json!(["list"]));
+        obj.remove("observe_labels");
+        obj.remove("observe_transcript");
+        obj.remove("observe_public");
+    });
+    assert_eq!(read_snap().await, 403);
+    restore(&f);
+
+    // 4) collector from mismatch -> 403, 0 dials to leaf
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]["from"] = json!(["192.0.2.1/32"]);
+    });
+    assert_eq!(read_snap().await, 403);
+    restore(&f);
+
+    let reads_after_refusals = g538_reads(&f);
+    assert_eq!(
+        reads_after_refusals, reads_after_pos,
+        "hub refusals must not dial the non-leaf node"
+    );
+    assert_eq!(read_snap().await, 200);
+
+    // Expired CA hub vs valid CA hub on push route.
+    let live = rs1a_push_ca_hub(false).await;
+    let dead = rs1a_push_ca_hub(true).await;
+    assert_eq!((live, dead), (200, 403));
+}
+
+fn g538_token() -> String {
+    format!("CANARY{}", ulid::Ulid::new())
+}
+
+fn g538_reads(f: &RelayFixture) -> usize {
+    xmsg::observe_fed::test_hooks::controls(&f.leaf_state)
+        .read_decisions
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn g538_body(
+    f: &RelayFixture,
+    hub: &Identity,
+    read: xmsg::observe_relay::Kind,
+    query: &str,
+    hub_targets: Value,
+) -> Vec<u8> {
+    let mut ctrl = policy_control(f);
+    ctrl.hub = hub.full();
+    ctrl.id = format!("g538{}", ulid::Ulid::new());
+    ctrl.read = read;
+    ctrl.query = query.into();
+    serde_json::to_vec(&json!({
+        "control": ctrl,
+        "hub_targets": hub_targets,
+        "collector_spki": f.collector.pin,
+        "executor": null
+    }))
+    .unwrap()
+}
+
+fn g538_snap(f: &RelayFixture, hub: &Identity) -> Vec<u8> {
+    g538_body(
+        f,
+        hub,
+        xmsg::observe_relay::Kind::Snapshot,
+        "v=2",
+        Value::Null,
+    )
+}
+
+/// Seeds the public-reply fixture used by the PR's own test: sessions s1 and s2 are public,
+/// message m-pub runs s1 -> s2, and s1 replies with `token`.
+fn g538_seed_public(f: &RelayFixture, token: &str) -> xmsg::public_selection::Config {
+    let pub_dir = f._dir.path().join("pub");
+    std::fs::create_dir_all(&pub_dir).unwrap();
+    let cfg = xmsg::public_selection::Config {
+        public_roots: vec![pub_dir.clone()],
+        private_roots: Vec::new(),
+        rules: std::collections::BTreeSet::from([xmsg::public_selection::Rule::Repo]),
+        label_boundary: Default::default(),
+        name_patterns: Vec::new(),
+        cli_override_boundary: None,
+        launch_journal: None,
+    };
+    let mut db = f.leaf_state.db.lock().unwrap();
+    let now = xmsg::storage::now_epoch_secs();
+    xmsg::public_selection::reconcile(
+        &mut db,
+        &cfg,
+        &[
+            g538_obs(&pub_dir, "s1", "g1"),
+            g538_obs(&pub_dir, "s2", "g2"),
+        ],
+        now,
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO messages(id,created_at,session_id,from_name,bytes,outcome) VALUES('m-pub',?1,'s1','s2',1,'queued')",
+        [now],
+    )
+    .unwrap();
+    xmsg::public_selection::stamp_record_for_sessions(&db, "m-pub", &["s1", "s2"]).unwrap();
+    xmsg::storage::insert_reply(&db, "m-pub", "s1", token, Some("stored"), None).unwrap();
+    cfg
+}
+
+fn g538_obs(dir: &std::path::Path, sid: &str, gen: &str) -> xmsg::public_selection::Observation {
+    let pid = std::process::id();
+    let live = std::path::Path::new(xmsg::process::LIVE_PROC_ROOT);
+    xmsg::public_selection::Observation {
+        harness: xmsg::public_selection::Harness::Codex,
+        key: xmsg::public_selection::Key::new(sid, gen),
+        tuple: format!("[\"{sid}\",\"{gen}\"]"),
+        name: sid.to_owned(),
+        ancestors: Vec::new(),
+        cwd: dir.to_path_buf(),
+        position: Some(1),
+        pid: Some(pid),
+        proc_start: xmsg::process::starttime(live, pid).ok(),
+        boot_id: xmsg::process_identity::launch_boot_id(),
+    }
+}
+
+fn g538_count(hay: &[u8], needle: &str) -> usize {
+    String::from_utf8_lossy(hay).matches(needle).count()
+}
+
+/// Q1: node admission on the push route, every arm alone, each with a positive control
+/// before and after, and the node's read-decision counter unchanged on every refusal.
+#[tokio::test]
+async fn g538_node_admission_each_arm() {
+    let (f, address, _listener) = push_fixture(false).await;
+    let original = current_config(&f.leaf_state);
+    let restore = |f: &RelayFixture| {
+        let o = original.clone();
+        reload(&f.leaf_state, move |c| *c = o);
+    };
+    let other = Identity::new();
+    let mut table = Vec::new();
+    let arms: Vec<(&str, Box<dyn Fn(&RelayFixture, &mut Value)>)> = vec![
+        (
+            "leaf_enabled off",
+            Box::new(|_, c| c["reverse_observe"]["leaf_enabled"] = json!(false)),
+        ),
+        (
+            "route triple absent",
+            Box::new(|_, c| c["reverse_observe"]["routes"] = json!([])),
+        ),
+        (
+            "triple names another collector",
+            Box::new(|_, c| {
+                c["reverse_observe"]["routes"][0]["collector"] = json!(Identity::new().full())
+            }),
+        ),
+        (
+            "triple names another hub",
+            Box::new(|_, c| {
+                c["reverse_observe"]["routes"][0]["hub"] = json!(Identity::new().full())
+            }),
+        ),
+        (
+            "collector entry without observe",
+            Box::new(|f, c| {
+                let e = c["peers"][&f.collector.node].as_object_mut().unwrap();
+                e.insert("allow".into(), json!(["list"]));
+                for k in ["observe_labels", "observe_transcript", "observe_public"] {
+                    e.remove(k);
+                }
+            }),
+        ),
+        (
+            "collector entry with from",
+            Box::new(|f, c| c["peers"][&f.collector.node]["from"] = json!(["127.0.0.1/32"])),
+        ),
+        (
+            "collector entry absent",
+            Box::new(|f, c| {
+                c["peers"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(&f.collector.node);
+            }),
+        ),
+        (
+            "hub entry absent on node",
+            Box::new(|f, c| {
+                c["peers"].as_object_mut().unwrap().remove(&f.hub.node);
+                // keep the TLS layer from refusing first: a different peer takes the address
+            }),
+        ),
+        (
+            "deny.spkis holds the pin collector",
+            Box::new(|f, c| c["deny"] = json!({"spkis": [f.collector.pin.clone()]})),
+        ),
+    ];
+    for (name, edit) in arms {
+        let before = send_push_raw(address, &f.hub, &f.leaf, &g538_snap(&f, &f.hub))
+            .await
+            .0;
+        let reads0 = g538_reads(&f);
+        reload(&f.leaf_state, |c| edit(&f, c));
+        let refused = tokio::spawn({
+            let body = g538_snap(&f, &f.hub);
+            let (hub, leaf) = (f.hub.clone(), f.leaf.clone());
+            async move { send_push_raw(address, &hub, &leaf, &body).await.0 }
+        })
+        .await
+        .map_err(|_| "handshake refused (panic in request_to)");
+        let reads1 = g538_reads(&f);
+        restore(&f);
+        let after = send_push_raw(address, &f.hub, &f.leaf, &g538_snap(&f, &f.hub))
+            .await
+            .0;
+        table.push(format!(
+            "{name}: before={before} refused={refused:?} reads_delta={} after={after}",
+            reads1 - reads0
+        ));
+        assert_eq!(before, 200, "{name}: positive control before");
+        assert!(
+            matches!(refused, Ok(403) | Err(_)),
+            "{name}: expected 403 or handshake refusal, got {refused:?}"
+        );
+        assert_eq!(
+            reads1, reads0,
+            "{name}: a refused push reached the read decision"
+        );
+        assert_eq!(after, 200, "{name}: positive control after");
+    }
+
+    // An authenticated peer P with a valid node entry, pushing a control that names hub H != P.
+    reload(&f.leaf_state, |c| {
+        c["peers"][&other.node] = other.peer("127.0.0.1:1", &["list"], false);
+    });
+    let reads0 = g538_reads(&f);
+    let p_names_h = send_push_raw(address, &other, &f.leaf, &g538_snap(&f, &f.hub))
+        .await
+        .0;
+    let p_names_p_no_route = send_push_raw(address, &other, &f.leaf, &g538_snap(&f, &other))
+        .await
+        .0;
+    assert_eq!(g538_reads(&f), reads0);
+    // Positive control for the P arm: give P its own triple; P naming P is now served, and P
+    // naming H is still refused.
+    let route_p =
+        json!({"hub": other.full(), "leaf": f.leaf.full(), "collector": f.collector.full()});
+    reload(&f.leaf_state, |c| {
+        c["reverse_observe"]["routes"]
+            .as_array_mut()
+            .unwrap()
+            .push(route_p.clone())
+    });
+    let p_names_p_routed = send_push_raw(address, &other, &f.leaf, &g538_snap(&f, &other))
+        .await
+        .0;
+    let p_names_h_routed = send_push_raw(address, &other, &f.leaf, &g538_snap(&f, &f.hub))
+        .await
+        .0;
+    table.push(format!(
+        "P!=H: p_names_h={p_names_h} p_names_p_no_route={p_names_p_no_route} p_names_p_routed={p_names_p_routed} p_names_h_routed={p_names_h_routed}"
+    ));
+    assert_eq!((p_names_h, p_names_p_no_route), (403, 403));
+    assert_eq!((p_names_p_routed, p_names_h_routed), (200, 403));
+    restore(&f);
+
+    // collector_spki in the body disagrees with control.collector_spki -> 403.
+    let mut ctrl = policy_control(&f);
+    ctrl.id = "g538-spki".into();
+    ctrl.collector_spki = Some("ab".repeat(32));
+    let body = serde_json::to_vec(&json!({
+        "control": ctrl, "hub_targets": null, "collector_spki": f.collector.pin, "executor": null
+    }))
+    .unwrap();
+    let spki_mismatch = send_push_raw(address, &f.hub, &f.leaf, &body).await.0;
+    table.push(format!("spki body/control mismatch: {spki_mismatch}"));
+    assert_eq!(spki_mismatch, 403);
+
+    // Pending revocation mark on the collector, last because it is not reverted.
+    let dev = xmsg::pairing::auth::device_id_from_pin(&f.collector.pin).unwrap();
+    let revocations = xmsg::pairing::store::revocations_for_db(&f.leaf_state.db);
+    {
+        let db = f.leaf_state.db.lock().unwrap();
+        xmsg::pairing::store::block_device_with_marks(
+            &db,
+            &dev,
+            xmsg::storage::now_epoch_secs(),
+            Some(&revocations),
+        )
+        .unwrap();
+    }
+    let reads0 = g538_reads(&f);
+    let revoked = send_push_raw(address, &f.hub, &f.leaf, &g538_snap(&f, &f.hub))
+        .await
+        .0;
+    table.push(format!(
+        "revocation mark: {revoked} reads_delta={}",
+        g538_reads(&f) - reads0
+    ));
+    assert_eq!(revoked, 403);
+    assert_eq!(g538_reads(&f), reads0);
+    eprintln!("G538-ADMISSION\n{}", table.join("\n"));
+}
+
+/// Q4: the body cap is exact and admission precedes the body.
+#[tokio::test]
+async fn g538_body_cap_exact_and_admission_first() {
+    let (f, address, _listener) = push_fixture(false).await;
+    let cap = 8192 + 16 * 1024;
+    let mut at_cap = g538_snap(&f, &f.hub);
+    at_cap.resize(cap, b' ');
+    let mut over = at_cap.clone();
+    over.push(b' ');
+    let s_at = send_push_raw(address, &f.hub, &f.leaf, &at_cap).await.0;
+    let s_over = send_push_raw(address, &f.hub, &f.leaf, &over).await.0;
+    // Huge body from an authenticated peer that is no hub of any route on this node.
+    let huge = vec![b' '; 4 * 1024 * 1024];
+    let s_collector_huge = send_push_raw(address, &f.collector, &f.leaf, &huge).await.0;
+    // Unknown client certificate.
+    let stranger = Identity::new();
+    let s_stranger = tokio::spawn({
+        let leaf = f.leaf.clone();
+        let huge = huge.clone();
+        async move { send_push_raw(address, &stranger, &leaf, &huge).await.0 }
+    })
+    .await
+    .map_err(|_| "handshake refused");
+    eprintln!(
+        "G538-CAP at_cap={s_at} over={s_over} collector_huge={s_collector_huge} stranger_huge={s_stranger:?}"
+    );
+    assert_eq!(s_at, 200, "a body of exactly the cap must be served");
+    assert_eq!(s_over, 400, "one byte over the cap must be refused");
+    assert!(matches!(s_stranger, Ok(403) | Err(_)));
+}
+
+/// Q2 and Q3: targets narrow on both hops, every canonical form, a non-canonical form, the
+/// deviation (a) parity, and the liveness release parity.
+#[tokio::test]
+async fn g538_targets_canonical_forms_and_public_parity() {
+    let (f, address, _listener) = push_fixture(false).await;
+    let token = g538_token();
+    let cfg = g538_seed_public(&f, &token);
+    let node = f.leaf.node.clone();
+    let q = "v=2&audience=public&message_id=m-pub";
+    let kind = xmsg::observe_relay::Kind::Reply;
+    let mut table = Vec::new();
+    let mut leaked = 0;
+    let node_targets = |f: &RelayFixture, t: Value| {
+        reload(&f.leaf_state, |c| {
+            if t.is_null() {
+                c["peers"][&f.collector.node]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("targets");
+            } else {
+                c["peers"][&f.collector.node]["targets"] = t;
+            }
+        })
+    };
+    // (hub_targets in the push body, node targets, expected status)
+    let cases: Vec<(Value, Value, u16)> = vec![
+        (Value::Null, Value::Null, 200),
+        (json!(["s1", "s2"]), Value::Null, 200),
+        (
+            json!([format!("s1@{node}"), format!("svc:s2@{node}")]),
+            Value::Null,
+            200,
+        ),
+        (
+            json!([format!("svc:s1@{node}"), "s2"]),
+            json!([format!("s1@{node}"), "s2"]),
+            200,
+        ),
+        (json!(["s1"]), Value::Null, 403),
+        (
+            json!(["s1"]),
+            json!([format!("s1@{node}"), format!("s2@{node}")]),
+            403,
+        ),
+        (json!(["s2"]), json!(["s1", "s2"]), 403),
+        (json!([]), Value::Null, 403),
+        (json!(["s1", "s2"]), json!([]), 403),
+        (json!(["s1@other-node", "s2@other-node"]), Value::Null, 403),
+        (json!(["bad target/with space"]), Value::Null, 400),
+        (json!(["s1", "x@"]), Value::Null, 400),
+        (json!(["s1", ""]), Value::Null, 400),
+    ];
+    for (hub_targets, nt, want) in cases {
+        node_targets(&f, nt.clone());
+        let (status, body) = send_push_raw(
+            address,
+            &f.hub,
+            &f.leaf,
+            &g538_body(&f, &f.hub, kind, q, hub_targets.clone()),
+        )
+        .await;
+        let hits = g538_count(&body, &token);
+        table.push(format!(
+            "hub={hub_targets} node={nt}: {status} token={hits}"
+        ));
+        assert_eq!(status, want, "hub={hub_targets} node={nt}");
+        if want != 200 {
+            leaked += hits;
+        } else {
+            assert_eq!(hits, 1, "positive arm must carry the token");
+        }
+    }
+    assert_eq!(leaked, 0);
+
+    // End to end through the hub: hub targets ["s1","s2"], node none. On the queue transport
+    // this refused (deviation a); on push it must equal the direct read under the same targets.
+    node_targets(&f, Value::Null);
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]["targets"] = json!(["s1", "s2"])
+    });
+    let pub_uri = format!("{}?{q}", f.uri("reply"));
+    let (relayed, relayed_body) = f.request(&f.collector, "GET", &pub_uri, vec![], &[]).await;
+    node_targets(&f, json!(["s1", "s2"]));
+    let direct = request_to(
+        address,
+        &f.leaf,
+        &f.collector,
+        "GET",
+        &format!("/fed/v2/observe/reply?{q}"),
+        vec![],
+        &[],
+    )
+    .await;
+    table.push(format!(
+        "e2e hub[s1,s2] node-none: relayed={relayed} direct(node[s1,s2])={}",
+        direct.0
+    ));
+    assert_eq!((relayed, direct.0), (200, 200));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&relayed_body).unwrap()["replies"],
+        serde_json::from_slice::<Value>(&direct.1).unwrap()["replies"]
+    );
+    // e2e, hub ["s1"]: refused at the node (the node's read decision runs, the hub forwards nothing)
+    node_targets(&f, Value::Null);
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]["targets"] = json!(["s1"])
+    });
+    let reads0 = g538_reads(&f);
+    let (s_e2e, b_e2e) = f.request(&f.collector, "GET", &pub_uri, vec![], &[]).await;
+    table.push(format!(
+        "e2e hub[s1]: {s_e2e} node_reads_delta={} token={}",
+        g538_reads(&f) - reads0,
+        g538_count(&b_e2e, &token)
+    ));
+    assert_eq!(s_e2e, 403);
+    assert_eq!(
+        g538_reads(&f) - reads0,
+        1,
+        "the refusal must come from the node's read"
+    );
+    assert_eq!(g538_count(&b_e2e, &token), 0);
+
+    // Q3 liveness/release parity: s1's generation ends (reconcile without s1). Direct and
+    // relayed both refuse, neither carries the token.
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]
+            .as_object_mut()
+            .unwrap()
+            .remove("targets");
+    });
+    {
+        let mut db = f.leaf_state.db.lock().unwrap();
+        let pub_dir = f._dir.path().join("pub");
+        xmsg::public_selection::reconcile(
+            &mut db,
+            &cfg,
+            &[g538_obs(&pub_dir, "s2", "g2")],
+            xmsg::storage::now_epoch_secs(),
+        )
+        .unwrap();
+    }
+    let (s_rel_end, b_rel_end) = f.request(&f.collector, "GET", &pub_uri, vec![], &[]).await;
+    let direct_end = request_to(
+        address,
+        &f.leaf,
+        &f.collector,
+        "GET",
+        &format!("/fed/v2/observe/reply?{q}"),
+        vec![],
+        &[],
+    )
+    .await;
+    table.push(format!(
+        "after s1 generation ends: relayed={s_rel_end} token={} direct={} token={}",
+        g538_count(&b_rel_end, &token),
+        direct_end.0,
+        g538_count(&direct_end.1, &token)
+    ));
+    eprintln!("G538-TARGETS\n{}", table.join("\n"));
+    assert_eq!(
+        s_rel_end == 200,
+        direct_end.0 == 200,
+        "relayed and direct disagree after the generation ends"
+    );
+    assert_eq!(
+        g538_count(&b_rel_end, &token),
+        g538_count(&direct_end.1, &token)
+    );
+    // Both generations end: nothing is releasable. Direct and relayed both refuse.
+    {
+        let mut db = f.leaf_state.db.lock().unwrap();
+        xmsg::public_selection::reconcile(&mut db, &cfg, &[], xmsg::storage::now_epoch_secs())
+            .unwrap();
+    }
+    let (s_rel_none, b_rel_none) = f.request(&f.collector, "GET", &pub_uri, vec![], &[]).await;
+    let direct_none = request_to(
+        address,
+        &f.leaf,
+        &f.collector,
+        "GET",
+        &format!("/fed/v2/observe/reply?{q}"),
+        vec![],
+        &[],
+    )
+    .await;
+    eprintln!(
+        "G538-RELEASE both ended: relayed={s_rel_none} token={} direct={} token={}",
+        g538_count(&b_rel_none, &token),
+        direct_none.0,
+        g538_count(&direct_none.1, &token)
+    );
+    assert_eq!(s_rel_none == 200, direct_none.0 == 200);
+    assert_eq!(
+        g538_count(&b_rel_none, &token),
+        g538_count(&direct_none.1, &token)
+    );
+    // An unstamped record (capture refused, e.g. #531's dead-process check): both refuse.
+    let t_unstamped = g538_token();
+    {
+        let db = f.leaf_state.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO messages(id,created_at,session_id,from_name,bytes,outcome) VALUES('m-unstamped',?1,'s1','s2',1,'queued')",
+            [xmsg::storage::now_epoch_secs()],
+        )
+        .unwrap();
+        xmsg::storage::insert_reply(&db, "m-unstamped", "s1", &t_unstamped, Some("stored"), None)
+            .unwrap();
+    }
+    let uq = "v=2&audience=public&message_id=m-unstamped";
+    let (s_rel_un, b_rel_un) = f
+        .request(
+            &f.collector,
+            "GET",
+            &format!("{}?{uq}", f.uri("reply")),
+            vec![],
+            &[],
+        )
+        .await;
+    let direct_un = request_to(
+        address,
+        &f.leaf,
+        &f.collector,
+        "GET",
+        &format!("/fed/v2/observe/reply?{uq}"),
+        vec![],
+        &[],
+    )
+    .await;
+    eprintln!(
+        "G538-UNSTAMPED relayed={s_rel_un} token={} direct={} token={}",
+        g538_count(&b_rel_un, &t_unstamped),
+        direct_un.0,
+        g538_count(&direct_un.1, &t_unstamped)
+    );
+    assert_ne!(s_rel_un, 200);
+    assert_ne!(direct_un.0, 200);
+    assert_eq!(
+        g538_count(&b_rel_un, &t_unstamped) + g538_count(&direct_un.1, &t_unstamped),
+        0
+    );
+}
+
+async fn g538_fake_node(
+    tls_identity: &Identity,
+    peers: Arc<PeersMap>,
+    status: u16,
+    body: Vec<u8>,
+    stall: bool,
+) -> (
+    std::net::SocketAddr,
+    AbortTask,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let acceptor = xmsg::fed::make_tls_acceptor(
+        &[rustls::pki_types::CertificateDer::from(
+            tls_identity.cert.clone(),
+        )],
+        &tls_identity.key,
+        peers,
+    )
+    .unwrap();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = hits.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let acceptor = acceptor.clone();
+            let body = body.clone();
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let service = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| {
+                        let body = body.clone();
+                        let counter = counter.clone();
+                        async move {
+                            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let _ = req.into_body().collect().await;
+                            if stall {
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                            }
+                            Ok::<_, std::convert::Infallible>(
+                                hyper::Response::builder()
+                                    .status(status)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(tls), service)
+                    .await;
+            });
+        }
+    });
+    (address, AbortTask(task), hits)
+}
+
+/// Q4/Q5/RS-4/RS-6: the hub's status mapping, the forging node, an oversize answer, a stalled
+/// node, and a node answering with the wrong certificate. Hub reservations and pending stay 0.
+#[tokio::test]
+async fn g538_hub_mapping_forging_stall_and_identity() {
+    let (f, address, _listener) = push_fixture(false).await;
+    let set_node = |f: &RelayFixture, a: std::net::SocketAddr| {
+        reload(&f.state, |c| {
+            c["peers"][&f.leaf.node]["address"] = json!(a.to_string())
+        })
+    };
+    let snap_uri = format!("{}?v=2", f.uri("snapshot"));
+    let events_uri = format!("{}?v=2", f.uri("events"));
+    let mut table = Vec::new();
+    for (status, want) in [
+        (404u16, 501u16),
+        (405, 501),
+        (501, 501),
+        (403, 403),
+        (429, 429),
+        (409, 409),
+        (400, 400),
+        (503, 503),
+        (500, 503),
+        (418, 503),
+    ] {
+        let (a, _task, hits) = g538_fake_node(
+            &f.leaf,
+            f.leaf_state.current_peers(),
+            status,
+            b"{}".to_vec(),
+            false,
+        )
+        .await;
+        set_node(&f, a);
+        let (got, _) = f.request(&f.collector, "GET", &snap_uri, vec![], &[]).await;
+        table.push(format!(
+            "node {status} -> hub {got} (dials={})",
+            hits.load(std::sync::atomic::Ordering::SeqCst)
+        ));
+        assert_eq!(got, want, "node status {status}");
+        assert_eq!(
+            xmsg::observe_relay::test_hooks::reservations(&f.state),
+            (0, 0)
+        );
+        assert_eq!(xmsg::observe_relay::test_hooks::pending(&f.state), 0);
+    }
+    // Hub-side check_peer_source on the dial: the hub's entry for the node restricts `from`.
+    set_node(&f, address);
+    let (src_ok, _) = f.request(&f.collector, "GET", &snap_uri, vec![], &[]).await;
+    reload(&f.state, |c| {
+        c["peers"][&f.leaf.node]["from"] = json!(["10.0.0.0/8"])
+    });
+    let reads0 = g538_reads(&f);
+    let (src_refused, _) = f.request(&f.collector, "GET", &snap_uri, vec![], &[]).await;
+    let src_reads = g538_reads(&f) - reads0;
+    reload(&f.state, |c| {
+        c["peers"][&f.leaf.node]
+            .as_object_mut()
+            .unwrap()
+            .remove("from");
+    });
+    table.push(format!(
+        "hub dial source check: ok={src_ok} refused={src_refused} node_reads={src_reads}"
+    ));
+    assert_eq!((src_ok, src_refused, src_reads), (200, 403, 0));
+    // Forging node: the real node's unfiltered events page, replayed while the hub targets s1.
+    let direct_events = request_to(
+        address,
+        &f.leaf,
+        &f.collector,
+        "GET",
+        "/fed/v2/observe/events?v=2",
+        vec![],
+        &[],
+    )
+    .await;
+    assert_eq!(direct_events.0, 200);
+    assert!(
+        g538_count(&direct_events.1, "receiver@") > 0,
+        "fixture event must name receiver"
+    );
+    let (a, _forger, _) = g538_fake_node(
+        &f.leaf,
+        f.leaf_state.current_peers(),
+        200,
+        direct_events.1.clone(),
+        false,
+    )
+    .await;
+    set_node(&f, a);
+    let (forged_open, _) = f
+        .request(&f.collector, "GET", &events_uri, vec![], &[])
+        .await;
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]["targets"] = json!(["s1"])
+    });
+    let (forged_scoped, forged_body) = f
+        .request(&f.collector, "GET", &events_uri, vec![], &[])
+        .await;
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]
+            .as_object_mut()
+            .unwrap()
+            .remove("targets");
+    });
+    // Node mismatch: the page claims another node.
+    let mut other_node: Value = serde_json::from_slice(&direct_events.1).unwrap();
+    other_node["node"] = json!("forged-node");
+    let (a2, _forger2, _) = g538_fake_node(
+        &f.leaf,
+        f.leaf_state.current_peers(),
+        200,
+        serde_json::to_vec(&other_node).unwrap(),
+        false,
+    )
+    .await;
+    set_node(&f, a2);
+    let (forged_node, forged_node_body) = f
+        .request(&f.collector, "GET", &events_uri, vec![], &[])
+        .await;
+    table.push(format!(
+        "forging: open={forged_open} scoped={forged_scoped} (receiver bytes={}) node_mismatch={forged_node} (forged-node bytes={})",
+        g538_count(&forged_body, "receiver@"), g538_count(&forged_node_body, "forged-node")
+    ));
+    assert_eq!(
+        forged_open, 200,
+        "positive control: the replayed page is otherwise valid"
+    );
+    assert_eq!(forged_scoped, 403);
+    assert_eq!(g538_count(&forged_body, "receiver@"), 0);
+    assert_eq!(forged_node, 400);
+    assert_eq!(g538_count(&forged_node_body, "forged-node"), 0);
+    // Oversize answer.
+    let (a3, _big, _) = g538_fake_node(
+        &f.leaf,
+        f.leaf_state.current_peers(),
+        200,
+        vec![b' '; 256 * 1024 + 1],
+        false,
+    )
+    .await;
+    set_node(&f, a3);
+    let (big, _) = f.request(&f.collector, "GET", &snap_uri, vec![], &[]).await;
+    table.push(format!("oversize answer -> {big}"));
+    assert_eq!(big, 400);
+    // Wrong certificate at the node's address: refused, and no request is written.
+    let impostor = Identity::new();
+    let (a4, _imp, imp_hits) = g538_fake_node(
+        &impostor,
+        f.leaf_state.current_peers(),
+        200,
+        b"{}".to_vec(),
+        false,
+    )
+    .await;
+    set_node(&f, a4);
+    let (imp, _) = f.request(&f.collector, "GET", &snap_uri, vec![], &[]).await;
+    table.push(format!(
+        "impostor -> {imp} requests_written={}",
+        imp_hits.load(std::sync::atomic::Ordering::SeqCst)
+    ));
+    assert_ne!(imp, 200);
+    assert_eq!(imp_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    // Stalled node: 503 within the budget, slot and pair released (a repeat is 503, not 429).
+    let (a5, _stall, stall_hits) = g538_fake_node(
+        &f.leaf,
+        f.leaf_state.current_peers(),
+        200,
+        b"{}".to_vec(),
+        true,
+    )
+    .await;
+    set_node(&f, a5);
+    let started = std::time::Instant::now();
+    let (stalled, _) = f.request(&f.collector, "GET", &snap_uri, vec![], &[]).await;
+    let elapsed = started.elapsed();
+    let res = xmsg::observe_relay::test_hooks::reservations(&f.state);
+    let (again, _) = f.request(&f.collector, "GET", &snap_uri, vec![], &[]).await;
+    table.push(format!(
+        "stall -> {stalled} in {elapsed:?}, reservations={res:?}, repeat={again}, dials={}",
+        stall_hits.load(std::sync::atomic::Ordering::SeqCst)
+    ));
+    assert_eq!(stalled, 503);
+    assert!(elapsed < Duration::from_millis(6500), "{elapsed:?}");
+    assert_eq!(res, (0, 0));
+    assert_eq!(again, 503);
+    assert_eq!(xmsg::observe_relay::test_hooks::pending(&f.state), 0);
+    eprintln!("G538-MAPPING\n{}", table.join("\n"));
+}
+
+/// Q4: the push shares the node's eight read slots with direct reads; the hub's pair guard
+/// is single-flight on push; a node stalled inside the read gives 503 and frees its slot.
+#[tokio::test]
+async fn g538_slots_pair_and_node_stall() {
+    let (f, address, _listener) = push_fixture(false).await;
+    let snap_uri = format!("{}?v=2", f.uri("snapshot"));
+    let occupied = xmsg::observe_relay::test_hooks::occupy_reads(&f.leaf_state, 8);
+    let (busy, _) = f.request(&f.collector, "GET", &snap_uri, vec![], &[]).await;
+    let direct_busy = request_to(
+        address,
+        &f.leaf,
+        &f.collector,
+        "GET",
+        "/fed/v2/observe/snapshot?v=2",
+        vec![],
+        &[],
+    )
+    .await
+    .0;
+    drop(occupied);
+    let (free, _) = f.request(&f.collector, "GET", &snap_uri, vec![], &[]).await;
+    eprintln!(
+        "G538-SLOTS node slots full: relayed={busy} direct={direct_busy}; freed: relayed={free}"
+    );
+    assert_eq!((busy, direct_busy, free), (429, 429, 200));
+
+    // Pair single-flight: hold the first push inside the node's read.
+    let reads = xmsg::observe_fed::test_hooks::controls(&f.leaf_state);
+    reads.before_read.arm(1);
+    let first = tokio::spawn({
+        let (hub, collector, uri, a) = (
+            f.hub.clone(),
+            f.collector.clone(),
+            snap_uri.clone(),
+            f.address,
+        );
+        async move {
+            request_to(a, &hub, &collector, "GET", &uri, vec![], &[])
+                .await
+                .0
+        }
+    });
+    reads.before_read.wait_for(1).await;
+    let (second, _) = f.request(&f.collector, "GET", &snap_uri, vec![], &[]).await;
+    let held = xmsg::observe_relay::test_hooks::reservations(&f.state);
+    reads.before_read.release();
+    let first = first.await.unwrap();
+    eprintln!("G538-PAIR second={second} held={held:?} first={first}");
+    assert_eq!(second, 429);
+    assert_eq!(held.0, 1);
+    assert_eq!(first, 200);
+
+    // Node stalled inside the read past the budget: hub 503, everything released.
+    reads.before_read.arm(1);
+    let started = std::time::Instant::now();
+    let (stalled, _) = f.request(&f.collector, "GET", &snap_uri, vec![], &[]).await;
+    let elapsed = started.elapsed();
+    reads.before_read.release();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let hub_res = xmsg::observe_relay::test_hooks::reservations(&f.state);
+    let node_free = xmsg::observe_relay::test_hooks::occupy_reads(&f.leaf_state, 8).len();
+    eprintln!(
+        "G538-NODESTALL {stalled} in {elapsed:?} hub_res={hub_res:?} node_slots_free={node_free}"
+    );
+    assert_eq!(stalled, 503);
+    assert!(elapsed < Duration::from_millis(6500));
+    assert_eq!(hub_res, (0, 0));
+    assert_eq!(node_free, 8);
+}
+
+/// Q6 canaries: transcript content, roster labels and a denied session. A per-run token is
+/// planted in each; it must appear only on the arm that is entitled to it.
+#[tokio::test]
+async fn g538_canaries_transcript_roster_denied_session() {
+    let (f, _address, _listener) = push_fixture(true).await;
+    let t_transcript = g538_token();
+    let t_label = g538_token();
+    let t_denied = g538_token();
+    // Transcript: rewrite the fixture's transcript text with the token.
+    let project = f._dir.path().canonicalize().unwrap().join("project");
+    let file = project.join(format!("{}.jsonl", harness_transcript_fixture::SESSION));
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains(harness_transcript_fixture::TEXT));
+    std::fs::write(
+        &file,
+        text.replace(harness_transcript_fixture::TEXT, &t_transcript),
+    )
+    .unwrap();
+    // Roster: a codex root labelled with the token.
+    f.leaf_state.db.lock().unwrap().execute(
+        "INSERT INTO codex_roots(root_id,codex_home,owner_pid,owner_starttime,generation,label,cwd,registered_at) VALUES('44444444-4444-4444-8444-444444444444','/synthetic/other',0,'synthetic',1,?1,'/synthetic/other',?2)",
+        rusqlite::params![t_label, xmsg::storage::now_epoch_secs()],
+    ).unwrap();
+    // Denied session: a message in s9 with a reply carrying the token.
+    {
+        let db = f.leaf_state.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO messages(id,created_at,session_id,from_name,bytes,outcome) VALUES('m-s9',?1,'s9','s9',1,'queued')",
+            [xmsg::storage::now_epoch_secs()],
+        )
+        .unwrap();
+        xmsg::storage::insert_reply(&db, "m-s9", "s9", &t_denied, Some("stored"), None).unwrap();
+    }
+    let hq = serde_json::to_vec(&json!({
+        "session": harness_transcript_fixture::SESSION, "scope": "1".repeat(32), "page": 1
+    }))
+    .unwrap();
+    let mut all = Vec::<u8>::new();
+    let mut table = Vec::new();
+    let mut go = |name: &str, r: (u16, Vec<u8>), tokens: &[&str]| {
+        let counts: Vec<usize> = tokens.iter().map(|t| g538_count(&r.1, t)).collect();
+        table.push(format!("{name}: {} counts={counts:?}", r.0));
+        (r.0, counts)
+    };
+    // Positive arms (entitled).
+    let p_tr = go(
+        "transcript open",
+        f.request(
+            &f.collector,
+            "POST",
+            &f.uri("harness-transcript"),
+            hq.clone(),
+            &[],
+        )
+        .await,
+        &[&t_transcript],
+    );
+    let p_lab = go(
+        "snapshot labels=true open",
+        f.request(
+            &f.collector,
+            "GET",
+            &format!("{}?v=2&labels=true", f.uri("snapshot")),
+            vec![],
+            &[],
+        )
+        .await,
+        &[&t_label],
+    );
+    let p_den = go(
+        "reply s9 open",
+        f.request(
+            &f.collector,
+            "GET",
+            &format!("{}?v=2&message_id=m-s9", f.uri("reply")),
+            vec![],
+            &[],
+        )
+        .await,
+        &[&t_denied],
+    );
+    // Negative arms.
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]["observe_labels"] = json!(false)
+    });
+    let mut negatives = Vec::new();
+    let r = f
+        .request(
+            &f.collector,
+            "GET",
+            &format!("{}?v=2&labels=true", f.uri("snapshot")),
+            vec![],
+            &[],
+        )
+        .await;
+    all.extend_from_slice(&r.1);
+    negatives.push(go("snapshot labels=true, node labels off", r, &[&t_label]));
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]["observe_labels"] = json!(true)
+    });
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]["targets"] = json!(["s1"])
+    });
+    for (name, method, uri, body) in [
+        (
+            "transcript, hub targets s1",
+            "POST",
+            f.uri("harness-transcript"),
+            hq.clone(),
+        ),
+        (
+            "reply s9, hub targets s1",
+            "GET",
+            format!("{}?v=2&message_id=m-s9", f.uri("reply")),
+            vec![],
+        ),
+        (
+            "snapshot, hub targets s1",
+            "GET",
+            format!("{}?v=2&labels=true", f.uri("snapshot")),
+            vec![],
+        ),
+        (
+            "events, hub targets s1",
+            "GET",
+            format!("{}?v=2", f.uri("events")),
+            vec![],
+        ),
+    ] {
+        let r = f.request(&f.collector, method, &uri, body, &[]).await;
+        all.extend_from_slice(&r.1);
+        negatives.push(go(name, r, &[&t_transcript, &t_denied]));
+    }
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]
+            .as_object_mut()
+            .unwrap()
+            .remove("targets");
+    });
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]["targets"] = json!(["s1"])
+    });
+    for (name, method, uri, body) in [
+        (
+            "transcript, node targets s1",
+            "POST",
+            f.uri("harness-transcript"),
+            hq.clone(),
+        ),
+        (
+            "reply s9, node targets s1",
+            "GET",
+            format!("{}?v=2&message_id=m-s9", f.uri("reply")),
+            vec![],
+        ),
+    ] {
+        let r = f.request(&f.collector, method, &uri, body, &[]).await;
+        all.extend_from_slice(&r.1);
+        negatives.push(go(name, r, &[&t_transcript, &t_denied]));
+    }
+    // Denied collector (deny list) on the node: every kind refused, nothing leaks.
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]
+            .as_object_mut()
+            .unwrap()
+            .remove("targets");
+        c["deny"] = json!({"spkis": [f.collector.pin.clone()]});
+    });
+    for (name, method, uri, body) in [
+        (
+            "transcript, collector denied",
+            "POST",
+            f.uri("harness-transcript"),
+            hq.clone(),
+        ),
+        (
+            "reply s9, collector denied",
+            "GET",
+            format!("{}?v=2&message_id=m-s9", f.uri("reply")),
+            vec![],
+        ),
+        (
+            "snapshot, collector denied",
+            "GET",
+            format!("{}?v=2&labels=true", f.uri("snapshot")),
+            vec![],
+        ),
+    ] {
+        let r = f.request(&f.collector, method, &uri, body, &[]).await;
+        all.extend_from_slice(&r.1);
+        negatives.push(go(name, r, &[&t_transcript, &t_denied, &t_label]));
+    }
+    let excluded = g538_count(&all, "u6-excluded-field-canary");
+    eprintln!(
+        "G538-CANARY\n{}\nexcluded-field canary in negatives: {excluded}",
+        table.join("\n")
+    );
+    assert!(
+        p_tr.0 == 200 && p_tr.1[0] >= 1,
+        "transcript positive control"
+    );
+    assert!(p_lab.0 == 200 && p_lab.1[0] >= 1, "label positive control");
+    assert!(
+        p_den.0 == 200 && p_den.1[0] >= 1,
+        "denied-session positive control"
+    );
+    for (status, counts) in negatives {
+        assert!(
+            counts.iter().all(|c| *c == 0),
+            "leak: {counts:?} at {status}"
+        );
+    }
+    assert_eq!(
+        g538_count(&all, &t_transcript) + g538_count(&all, &t_denied) + g538_count(&all, &t_label),
+        0
     );
 }
