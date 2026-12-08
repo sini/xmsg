@@ -1270,12 +1270,28 @@ pub(crate) fn stamp_record_for_attested_parties<'a>(
         let Ok(start) = crate::process::starttime(proc_root, session.pid) else {
             continue;
         };
-        let Ok(Some(registration)) = crate::agent::lookup_current_reg(
-            state,
-            conn,
-            session,
-            Some((i64::from(session.pid), &start)),
-        ) else {
+        let registration = if session.harness == "svc" {
+            state.svc_store.read().ok().and_then(|store| {
+                store
+                    .get(&session.session_id)
+                    .filter(|info| {
+                        info.pid == session.pid
+                            && info.starttime == start
+                            && crate::svc::is_svc_session_alive(proc_root, info)
+                    })
+                    .map(service_generation)
+            })
+        } else {
+            crate::agent::lookup_current_reg(
+                state,
+                conn,
+                session,
+                Some((i64::from(session.pid), &start)),
+            )
+            .ok()
+            .flatten()
+        };
+        let Some(registration) = registration else {
             continue;
         };
         let Some(generation) = live_generation_for_session(
@@ -1436,6 +1452,10 @@ pub fn open_node_db(db_path: &Path) -> Result<Connection, Error> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     crate::storage::init_db(&conn)?;
     Ok(conn)
+}
+
+fn service_generation(info: &crate::svc::SvcSessionInfo) -> String {
+    format!("{}:{}:{}", info.pid, info.starttime, info.registered_at)
 }
 
 /// Live observations from this node's harness registries, for [`reconcile`].
@@ -1600,7 +1620,7 @@ pub fn observe(fs: &crate::fed::FedState) -> Vec<Observation> {
             let Some(cwd) = canonical(info.pid) else {
                 continue;
             };
-            let registration = format!("{}:{}:{}", info.pid, info.starttime, info.registered_at);
+            let registration = service_generation(info);
             out.push(Observation {
                 harness: Harness::Svc,
                 key: Key::new(&info.session_id, &registration),

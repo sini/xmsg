@@ -443,6 +443,7 @@ mod tests {
         const PUBLIC: &str = "11111111-1111-4111-8111-111111111111";
         const PRIVATE: &str = "22222222-2222-4222-8222-222222222222";
         const OTHER: &str = "33333333-3333-4333-8333-333333333333";
+        const SERVICE: &str = "public-fixture-service";
 
         for capture_on in [true, false] {
             let (dir, state) = body_bus(capture_on);
@@ -461,7 +462,7 @@ mod tests {
                 "public_roots":[shared],
             }))
             .unwrap();
-            let observations: Vec<_> = [PUBLIC, PRIVATE, OTHER]
+            let mut observations: Vec<_> = [PUBLIC, PRIVATE, OTHER]
                 .into_iter()
                 .map(|id| {
                     let session =
@@ -487,6 +488,32 @@ mod tests {
                 })
                 .collect();
             let now = crate::storage::now_epoch_secs();
+            state.svc_store.write().unwrap().insert(
+                SERVICE.into(),
+                crate::svc::SvcSessionInfo {
+                    session_id: SERVICE.into(),
+                    name: SERVICE.into(),
+                    pid,
+                    starttime: start.clone(),
+                    cwd: shared.to_string_lossy().into_owned(),
+                    registered_at: now,
+                    token: 1,
+                    liveness: None,
+                },
+            );
+            let registration = format!("{pid}:{start}:{now}");
+            observations.push(Observation {
+                harness: Harness::Svc,
+                key: Key::new(SERVICE, &registration),
+                tuple: registration,
+                cwd: shared.clone(),
+                name: SERVICE.into(),
+                ancestors: vec![],
+                position: None,
+                pid: Some(pid),
+                proc_start: Some(start.clone()),
+                boot_id: Some(boot.clone()),
+            });
             public_selection::reconcile(&mut state.db.lock().unwrap(), &config, &observations, now)
                 .unwrap();
             let sessions = crate::agy::list_agy_sessions(
@@ -566,6 +593,16 @@ mod tests {
                 .unwrap()
                 .reg = registration;
 
+            let to_service = send(
+                &state,
+                &Sender::Session(caller(PRIVATE)),
+                SERVICE,
+                "local service",
+                None,
+            )
+            .await
+            .unwrap();
+
             let mut db = state.db.lock().unwrap();
             db.execute(
                 "UPDATE messages SET thread_id=?1 WHERE id=?2",
@@ -592,6 +629,10 @@ mod tests {
             for message in [&same_thread, &stale, &unresolved_generation] {
                 assert!(stamped(&db, &message.message_id).is_empty());
             }
+            assert_eq!(
+                stamped(&db, &to_service.message_id),
+                if capture_on { vec![SERVICE] } else { vec![] }
+            );
             let parties = public_selection::candidate_keys_for_parties(
                 &db,
                 &record(&inbound.message_id),
@@ -619,7 +660,7 @@ mod tests {
             )
             .unwrap()
             .is_empty());
-            assert_eq!(count(&db), if capture_on { 6 } else { 0 });
+            assert_eq!(count(&db), if capture_on { 7 } else { 0 });
 
             // Deletion or replacement invalidates the old capture's proof.
             forget(&db, &inbound.message_id).unwrap();
