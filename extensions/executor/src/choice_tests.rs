@@ -362,6 +362,31 @@ fn typed_choice_choose_refusals_each_have_a_code_and_one_frame_total() {
             request.request_id
         );
     }
+    // A choice whose own expiry is earlier than its prompt's deadline: only the choice's expiry
+    // refuses it.
+    let mut early = choice_fixture(true, true);
+    let mut short = park(&mut early, 72, case(CODEX, "four_questions"));
+    short.expires_at = 150;
+    early
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE native_choices SET record=?1 WHERE choice_id=?2",
+            rusqlite::params![serde_json::to_string(&short).unwrap(), short.choice_id],
+        )
+        .unwrap();
+    assert_eq!(
+        choose(
+            &early,
+            choose_request("own-expiry", &short, ok.clone()),
+            160
+        )
+        .as_deref(),
+        Some("deadline_expired")
+    );
     // No grant.
     let mut ungranted = choice_fixture(true, false);
     let other = park(&mut ungranted, 72, case(CODEX, "four_questions"));
