@@ -2331,7 +2331,18 @@ async fn g2_delegated_wildcards_and_rate_ceiling() {
         read_scope: None,
         confirm_verbs: Vec::new(),
     };
+    let mut independent_target = target_a.clone();
+    independent_target["endpoint"] = json!("claude-2@fixture.node");
+    independent_target["selector"]["session_id"] = json!("exec-beta");
+    let independent = delegated(
+        &issuer,
+        &owner,
+        grant("independent", &[&independent_target]),
+    );
+    commands.grant(&independent.record.principal, independent_target.clone());
+    let independent = Carrier::with_issued(issuer.clone(), independent).await;
     let issued = delegated(&issuer, &owner, wild);
+    let record_id = issued.record.record_id.clone();
     commands.grant(&issued.record.principal, target_a.clone());
     commands.grant(&issued.record.principal, target_b.clone());
     let carrier = Carrier::with_issued(issuer.clone(), issued).await;
@@ -2344,6 +2355,47 @@ async fn g2_delegated_wildcards_and_rate_ceiling() {
         .post("prepare", prepare(STALE_ID, at, &target_b))
         .await;
     assert_eq!(status_b, StatusCode::NOT_FOUND, "{denied_b}");
+
+    for rate in [9, 0] {
+        {
+            let state = issuer.authority.locked().unwrap();
+            assert_eq!(
+                state.conn.execute(
+                    "UPDATE records SET record=json_set(record, '$.grants.grant.rate', ?1) WHERE id=?2",
+                    rusqlite::params![rate, record_id],
+                ).unwrap(),
+                1
+            );
+        }
+        issuer.authority.edit_fixture_record(&record_id, |record| {
+            let Grants::Delegated { grant } = &mut record.grants else {
+                panic!("expected delegated record");
+            };
+            grant.rate = rate;
+        });
+        let (status, denied) = carrier
+            .post("prepare", prepare(STALE_ID, at, &target_a))
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "persisted rate {rate}: {denied}"
+        );
+        no_receipt(&denied, "not_found_or_denied");
+        let (status, denied) = carrier.post("commit", commit(&ok_a)).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "persisted rate {rate}: {denied}"
+        );
+        no_receipt(&denied, "not_found_or_denied");
+    }
+    assert_eq!(counters(&issuer), (1, 0, 0));
+    let (status, unaffected) = independent
+        .post("prepare", prepare(REQUEST_ID, at, &independent_target))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{unaffected}");
+    assert_eq!(unaffected["type"], "prepared");
 }
 
 #[tokio::test]
