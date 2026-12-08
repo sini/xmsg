@@ -566,6 +566,7 @@ async fn slow_remote_live_pages_do_not_stall_local_updates() {
     settings
         .remote_executors
         .push(super::executor_wire::RemoteExecutorConfig {
+            approve_identities: Vec::new(),
             node: node.clone(),
             observe: true,
             commands: vec![],
@@ -689,6 +690,7 @@ async fn identity_probe(hold_handoff: bool) -> IdentityProbe {
     settings
         .remote_executors
         .push(super::executor_wire::RemoteExecutorConfig {
+            approve_identities: Vec::new(),
             node: node.clone(),
             observe: true,
             commands: Vec::new(),
@@ -824,6 +826,7 @@ async fn remote_live_views_share_the_node_and_pace_repeated_reads() {
     settings
         .remote_executors
         .push(super::executor_wire::RemoteExecutorConfig {
+            approve_identities: Vec::new(),
             node: node.clone(),
             observe: true,
             commands: vec![],

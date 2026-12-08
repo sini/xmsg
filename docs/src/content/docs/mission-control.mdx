@@ -266,8 +266,9 @@ See [remote executor access](/operations/fleet-observer/#observe-remote-executor
 
 <Status id="mission-control.remote-executor-decide" />
 
-An owner browser can use **Approve** or **Deny** on a pending request in
-**Requests** or in the executor session detail. Approve allows the displayed
+The owner browser and explicitly named human approvers can use **Approve**
+or **Deny** on a pending request in **Requests** or in the executor session
+detail. Approve allows the displayed
 request once. Deny uses the offered reject-once option and cancels the
 request when no reject-once option is available. Both use the existing
 review and confirmation gesture.
@@ -275,8 +276,10 @@ review and confirmation gesture.
 Remote Decide is off by default. Add `"decide"` to `commands` on the observed
 direct node in `mission_control.remote_executors`. The node needs an approval
 channel and must grant the direct collector peer `approve`. The executor
-must also grant `approve` to the signed-in owner's remote identity on the
-session or turn. A `node_sessions` approve grant covers every session and
+must also grant `approve` to the signed-in human's remote identity on the
+session or turn. To authorize a non-owner human, list their verified OIDC
+issuer and subject in that remote executor's `approve_identities` on the
+collector and give their browser a scoped `approve` grant there. A `node_sessions` approve grant covers every session and
 turn on that executor. The approval credential stays on the executor node.
 [Configure remote approval forwarding](/operations/fleet-observer/#remote-approval-forwarding).
 

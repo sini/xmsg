@@ -748,6 +748,25 @@ impl State {
         Ok(record.clone())
     }
 
+    pub(super) fn oidc_approver_identity(
+        &self,
+        principal: &str,
+    ) -> Result<Option<super::executor_wire::RemoteActorConfig>> {
+        self.conn
+            .query_row(
+                "SELECT issuer, subject FROM general_principals WHERE principal=?1",
+                [principal],
+                |row| {
+                    Ok(super::executor_wire::RemoteActorConfig {
+                        iss: row.get(0)?,
+                        sub: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub(super) fn approval_decision_carrier(
         &self,
         record_id: &str,

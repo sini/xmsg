@@ -708,6 +708,7 @@ async fn collector_sees_remote_sessions_over_mtls_through_the_route() {
     )
     .unwrap();
     let remote = RemoteExecutorConfig {
+        approve_identities: Vec::new(),
         node: node.clone(),
         observe: true,
         commands: vec![],
@@ -1697,5 +1698,44 @@ async fn pane_route_releases_only_inert_text_within_row_cap() {
                 .unwrap();
             assert_eq!(reason, "pane_reply_invalid");
         }
+    }
+}
+
+#[test]
+fn s9_scoped_human_actor_can_only_forward_approval_with_the_peer_right() {
+    let peers = |rights: &[&str]| -> crate::fed::PeerConfig {
+        serde_json::from_value(json!({"allow":rights})).unwrap()
+    };
+    let allowed = peers(&["observe", "executor_observe", "execute", "approve"]);
+    let lacking_approve = peers(&["observe", "executor_observe", "execute"]);
+    let decode = |mut body: Value, asserted_grant: &str| {
+        body["actor"]["class"] = json!("scoped_human");
+        body["actor"]["grant"] = json!(asserted_grant);
+        crate::executor_forward::decode(&serde_json::to_vec(&body).unwrap()).unwrap()
+    };
+    for body in [call(list()), call(status("session-1"))] {
+        assert_eq!(
+            crate::executor_forward::permitted(&allowed, &decode(body, "approve")),
+            Err("no_right")
+        );
+    }
+    let review = call(json!({
+        "version":1, "request_id":"s9-review",
+        "target":{"kind":"execution","session_id":"session-1","generation":1},
+        "verb":"approval_review", "args":{"approval_id":"approval-1"}
+    }));
+    for body in [review, approve(1)] {
+        assert_eq!(
+            crate::executor_forward::permitted(&allowed, &decode(body.clone(), "approve")),
+            Ok(())
+        );
+        assert_eq!(
+            crate::executor_forward::permitted(&lacking_approve, &decode(body.clone(), "approve")),
+            Err("no_right")
+        );
+        assert_eq!(
+            crate::executor_forward::permitted(&allowed, &decode(body, "execute")),
+            Err("no_right")
+        );
     }
 }

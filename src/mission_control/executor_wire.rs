@@ -57,6 +57,9 @@ pub struct RemoteExecutorConfig {
     /// The Mission Control identity the node sees for this collector's polls: the node's
     /// executor grants name `remote:<collector peer>/<iss>#<sub>`.
     pub actor: RemoteActorConfig,
+    /// Exact verified OIDC identities eligible for scoped browser Decide on this node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approve_identities: Vec<RemoteActorConfig>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -71,6 +74,31 @@ pub(crate) enum TransportPhase {
 pub struct RemoteActorConfig {
     pub iss: String,
     pub sub: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum DecideActorClass {
+    Owner,
+    ScopedHuman,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DecideActor {
+    pub identity: RemoteActorConfig,
+    pub class: DecideActorClass,
+}
+
+impl DecideActor {
+    pub fn wire(&self) -> serde_json::Value {
+        serde_json::json!({
+            "iss": self.identity.iss,
+            "sub": self.identity.sub,
+            "class": self.class,
+            "grant": "approve",
+        })
+    }
 }
 
 impl RemoteExecutorConfig {
@@ -106,6 +134,27 @@ impl RemoteExecutorConfig {
         if !bounded(&self.actor.iss) || !bounded(&self.actor.sub) || self.actor.iss.contains('#') {
             return Err(format!(
                 "mission_control.remote_executors node '{node}': actor.iss and actor.sub must be bounded text, iss without '#'"
+            ));
+        }
+        if !self.approve_identities.is_empty()
+            && (!self.commands.iter().any(|verb| verb == "decide")
+                || self.approve_identities.len() > 32
+                || self
+                    .approve_identities
+                    .iter()
+                    .enumerate()
+                    .any(|(index, identity)| {
+                        !bounded(&identity.iss)
+                            || !bounded(&identity.sub)
+                            || identity.iss.contains('#')
+                            || identity.iss == "*"
+                            || identity.sub == "*"
+                            || identity.iss == super::authority::REVIEWER_ISSUER
+                            || self.approve_identities[..index].contains(identity)
+                    }))
+        {
+            return Err(format!(
+                "mission_control.remote_executors node '{node}': approve_identities requires decide and at most 32 distinct exact OIDC identities"
             ));
         }
         Ok(())

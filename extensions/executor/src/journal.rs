@@ -958,21 +958,8 @@ impl Journal {
         }
         profile(&configuration, &current.2)?;
         if let Some(actor) = asserted_actor.filter(|actor| actor.starts_with("remote:")) {
-            crate::caller_admission::require_record_not_revoked(
-                &tx,
-                crate::caller_policy::REMOTE_RECORD,
-                1,
-            )?;
             let target = request.target.as_ref().ok_or(ErrorCode::PendingMismatch)?;
-            if !has_current_grant(
-                &tx,
-                &configuration,
-                actor,
-                crate::protocol::Verb::Approve,
-                target,
-            )? {
-                return Err(ErrorCode::GrantDenied);
-            }
+            crate::approval::require_remote_approve(&tx, actor, target)?;
         }
         let (decision, native, at) = record_approval_decision(
             &tx,

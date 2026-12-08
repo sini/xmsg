@@ -769,7 +769,8 @@ its own approval prompts.
 ### The approval policy
 
 `control.approval` decides who may answer a parked native permission request.
-Absent, it is the default:
+The default is human-only approval through the operator channel, with no notifications.
+Omitting the policy gives these settings:
 
 ```json
 "approval": {
@@ -802,17 +803,25 @@ Absent, it is the default:
   revocations by the admitting caller-qualification record id and revision,
   `attestor_epoch`, and `registration_digest`, recording the refused decision
   and resetting the ask to `pending` if the caller is no longer valid.
-- `{ "kind": "user", ... }`, another user's decision, is reserved and refused:
-  there is no verified remote decision path.
+- The executor's `{ "kind": "user", ... }` policy selector remains reserved.
+  Mission Control carries verified browser identities through the operator
+  channel.
 - `check-config` and `serve` also refuse an empty list, a duplicate selector,
   `*`, an unknown kind or field, and more than eight `notify` addresses.
-- The policy is the only approval authority. `approve` is never a grant or a
-  template `lifecycle_verbs` entry, so dispatching a teammate gives the
-  dispatcher no say over its requests. The policy lives in the owner
-  configuration, so editing it moves the policy revision and makes requests
-  already parked stale rather than re-authorizing them.
+- The executor policy selects the approval channel or an expressly named agent.
+  Mission Control separately checks the browser's scoped `approve` permission.
+  Remote approval also requires an executor `approve` grant for the exact remote
+  principal and target. Templates cannot grant approval through `lifecycle_verbs`.
+  Editing the executor policy changes its revision and makes parked requests stale.
 - Nothing approves automatically. A decision is recorded only for an admitted
   `approve` request; a request nobody answers expires and is cancelled.
+
+The contract checks cover each path.
+
+- `c1_named_dispatcher_approves_teammate_request_and_records_agent_decider` checks the exact agent opt-in through verified attribution.
+- `native_approval_requires_current_explicit_confirmation_and_one_use_option` checks the operator channel's request binding and fresh confirmation.
+- `g3_only_a_scoped_browser_approver_receives_a_decision_reference` checks that local Mission Control requires browser approval permission scoped to the target.
+- The remote mTLS checks cover the owner default, an explicitly named scoped human, the node-local credential, and the native allow-once, reject-once and Cancel outcomes.
 
 ### Renamed configuration
 
@@ -1215,12 +1224,25 @@ an explicit `events` grant and a current remote caller record on every read.
 
 <Status id="mission-control.remote-executor-approval" />
 
-Remote `approve` uses the node's approval channel. It requires the peer's
+Remote Decide is off by default. Enable `decide` in the remote executor's
+`commands` to offer review and decisions to the owner browser. To opt in a
+second human, add their exact verified OIDC `iss` and `sub` to that remote
+executor's `approve_identities` on the collector. The list defaults to empty.
+The person's browser grant also needs `approve` scoped to the target. For
+example, a remote executor may add
+`approve_identities: [{ iss: "https://id.example", sub: "human-reviewer" }]`.
+This only authorizes approval review and Decide. Named agents use the
+separate lifecycle bridge opt-in described above.
+
+AllowOnce and Deny travel over mutual TLS and use the node's approval
+channel. The collector binds the actor and target to the preparation and
+rechecks them at commit and before writing to the node. Remote `approve` requires the peer's
 `approve` right and an explicit executor `approve` grant for the remote
 principal on the session, turn, or `node_sessions`. The node matches the
 approval ID, operation digest, turn, generation and allow-once option against
 the pending approval, including expiry. The executor checks the grant and
-remote caller revocation before recording a new decision. The node caps a
+remote caller revocation before recording a new decision and before
+sending the native response. The node caps a
 future confirmation timestamp at its current time. The executor accepts a
 confirmation up to 30 seconds old and reports `deadline_expired` after
 that window. The approval credential stays on the node. The executor
