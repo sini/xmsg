@@ -16,6 +16,35 @@ const OWNER: &[u8] = b"synthetic-owner-only-proof-0000000000";
 const APPROVAL_PROOF: &[u8] = b"synthetic-approval-channel-only-proof-0000000000";
 
 #[test]
+fn serve_waits_past_the_startup_deadline_only_for_a_reported_onboarding_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    let cap = Duration::from_secs(1800);
+    let timed_out = || -> Result<SupervisorHello, SupervisorError> {
+        Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
+    };
+    // No marker, or a marker without onboarding: the startup deadline stands.
+    assert_eq!(hello_extension(&timed_out(), dir.path(), cap), None);
+    let mut marker = crate::runtime_process::StartupMarker {
+        phase: crate::protocol::StartupPhase::TerminalComposer,
+        adapter_exited: false,
+        adapter_status: None,
+        timed_out: false,
+        onboarding: false,
+        scope_failure: None,
+    };
+    marker.write(dir.path()).unwrap();
+    assert_eq!(hello_extension(&timed_out(), dir.path(), cap), None);
+    marker.onboarding = true;
+    marker.write(dir.path()).unwrap();
+    assert_eq!(hello_extension(&timed_out(), dir.path(), cap), Some(cap));
+    // Any other outcome of the first wait is final.
+    assert_eq!(
+        hello_extension(&Err(SupervisorError::Protocol), dir.path(), cap),
+        None
+    );
+}
+
+#[test]
 fn owned_group_signal_refuses_all_processes_and_reserved_targets() {
     for value in [i32::MIN, -1, 0, 1] {
         assert!(
@@ -856,6 +885,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
     let mut configuration = RuntimeConfig {
         owner_trust: false,
         startup_timeout_ms: None,
+        onboarding_timeout_ms: None,
         remote_request_max_age_secs: None,
         remote_clock_skew_secs: None,
         multiplexers: vec![],
@@ -5498,6 +5528,7 @@ fn replace_harness(delegated: bool) -> ReplaceHarness {
         owner_trust: false,
         multiplexers: vec![],
         startup_timeout_ms: None,
+        onboarding_timeout_ms: None,
         remote_request_max_age_secs: None,
         remote_clock_skew_secs: None,
         bus: None,

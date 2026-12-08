@@ -300,6 +300,7 @@ fn configuration(root: &Path, tmux: PinnedExecutable, quit_keys: Vec<String>) ->
         bus: None,
         owner_trust: true,
         startup_timeout_ms: None,
+        onboarding_timeout_ms: None,
         remote_request_max_age_secs: None,
         remote_clock_skew_secs: None,
         multiplexers: vec![MultiplexerConfig {

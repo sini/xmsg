@@ -129,6 +129,10 @@ harness configuration.
 - `startup_timeout_ms`: optional, 30000 by default, from 1000 to 600000. How long
   a launch waits, from the spawn, for its runtime to report ready. See
   [runtime startup](#runtime-startup).
+- `onboarding_timeout_ms`: optional, 1800000 (30 minutes) by default, from 1000
+  to 86400000. How long a terminal starter waits for the owner at a harness's
+  first-run onboarding screen, with the startup deadline paused. See
+  [multiplexer environments](#multiplexer-environments).
 - `multiplexers` and `programs[].terminal`: optional; the terminal multiplexers a
   template's `multiplexer` environment launches into, and each program's
   interactive command line. See [multiplexer environments](#multiplexer-environments).
@@ -664,8 +668,11 @@ one fixed starter prompt. It requires a configured bus and uses a
 harness-specific composer check. The starter does not answer folder-trust or
 other startup dialogs. At Antigravity's first-run color scheme, Terms of
 Service & Data Use or login screen it sends no input and records
-[`blocked`](#status-attention) `owner_onboarding_required` for that generation
-until the owner finishes onboarding and the composer appears. For Antigravity the
+[`blocked`](#status-attention) `owner_onboarding_required` for that generation.
+From that screen until the composer appears the startup deadline is paused, for
+at most `onboarding_timeout_ms`. The composer clears `blocked` and resumes the
+deadline with the time that remained. If the onboarding wait runs out first, the
+launch fails as `startup_timeout` and `blocked` stays. For Antigravity the
 executor supplies the exact owned worktree in per-launch `--settings`.
 A missing composer is recorded as a startup timeout in the terminal composer
 phase. The dispatch brief still waits for the pane's verified registration.
