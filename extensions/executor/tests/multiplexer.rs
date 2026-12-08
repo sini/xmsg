@@ -3558,11 +3558,12 @@ fn exercise_teams_parent(harness: &str) {
 fn profile_revocation_leaves_another_template_launchable() {
     use std::io::{BufRead, BufReader};
 
-    let Some(f) = start_with(&[], |_, _, c| {
+    let Some(mut f) = start_with(&[], |_, _, c| {
         let mut profile = c.control.profiles[0].clone();
         profile.id = "other".into();
         let mut template = c.control.defaults[0].clone();
         template.team_id = "other".into();
+        template.resolved.budget.worker_slots = 2;
         template.profile_id = profile.id.clone();
         template.resolved.environment.profile = profile.id.clone();
         c.control.profiles.push(profile);
@@ -3603,16 +3604,6 @@ fn profile_revocation_leaves_another_template_launchable() {
         assert!(Instant::now() < deadline, "revoked pane stayed live");
         std::thread::sleep(Duration::from_millis(50));
     }
-    let refused = f.call(
-        "revoked",
-        "dispatch",
-        json!({"kind":"team","team_id":"team"}),
-        json!({"brief":"revoked fixture"}),
-    );
-    assert_eq!(
-        refused["receipt"]["authorization"]["code"],
-        "profile_denied"
-    );
     let admitted = f.call(
         "untouched",
         "dispatch",
@@ -3644,4 +3635,22 @@ fn profile_revocation_leaves_another_template_launchable() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    let assert_revoked = |f: &Fixture, request_id| {
+        let reply = f.call(
+            request_id,
+            "dispatch",
+            json!({"kind":"team","team_id":"team"}),
+            json!({"brief":"revoked fixture"}),
+        );
+        assert_eq!(
+            reply["receipt"]["authorization"]["code"], "profile_denied",
+            "{reply}"
+        );
+    };
+    assert_revoked(&f, "revoked-after-untouched");
+    f.configuration.control.revision = 2;
+    f.configuration.control.profiles[0].enabled = false;
+    write_config(f.socket.parent().unwrap(), &f.configuration);
+    f.restart_serve();
+    assert_revoked(&f, "revoked-after-restart");
 }
