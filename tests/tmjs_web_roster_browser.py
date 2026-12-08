@@ -2222,6 +2222,57 @@ def main():
                     expect(req_row).to_have_count(0, timeout=5000)
                     ctx.close()
 
+                    # Owner onboarding blocker renders in roster, session detail, and node detail row, and clears on delta.
+                    onb_session = {
+                        "session_id": "s-onb", "generation": 1, "team_id": "team-a",
+                        "harness": "agy", "repo_identity": "repo-a", "base_revision": "a" * 40,
+                        "state": "starting",
+                        "attention": {
+                            "state": "unknown", "stop_reason": None,
+                            "not_supported": [], "refused_permissions": 0,
+                            "blocked": {"reason": "owner_onboarding_required", "screen": "terms"},
+                        },
+                        "ready": False, "address": None, "observed_at": 1795000000000,
+                    }
+                    state.executor_view = {
+                        "node": "laptop-a", "delivery": "delayed", "observed_at": 1795000000000,
+                        "available": {"state": "ok"}, "truncated": False, "sessions": [onb_session], "templates": [],
+                    }
+                    ctx = browser.new_context()
+                    page = ctx.new_page()
+                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
+                    node_tree_row = page.locator("[data-tree-key='[\"node\",\"laptop-a\"]']")
+                    if node_tree_row.get_attribute("aria-expanded") != "true":
+                        node_tree_row.locator(".mc-tree-toggle").click()
+                    sess_tree_row = page.locator("[data-tree-key='[\"executor\",\"laptop-a\",\"s-onb\",1]']")
+                    expect(sess_tree_row).to_contain_text("Needs owner: agy terms screen", timeout=5000)
+                    sess_tree_row.click()
+                    expect(page.get_by_role("complementary")).to_contain_text("Needs owner: agy terms screen", timeout=5000)
+                    page.get_by_role("button", name="Close session panel").click()
+                    page.locator("[data-node='laptop-a'] button:has-text('Node detail')").click()
+                    page.wait_for_selector("[data-executor-sessions='laptop-a']", timeout=5000)
+                    expect(page.locator("[data-executor-sessions='laptop-a']")).to_contain_text("Needs owner: agy terms screen", timeout=5000)
+                    cleared_onb = dict(onb_session)
+                    cleared_onb["state"] = "working"
+                    cleared_onb["attention"] = {
+                        "state": "working", "stop_reason": None, "not_supported": [], "refused_permissions": 0,
+                    }
+                    ws_send_text(
+                        state.ws_conns[-1],
+                        json.dumps({
+                            "v": 1, "type": "event", "sub": "n2", "seq": 1, "cursor": "ex_onb_2", "at": 1795000005000,
+                            "delta": {
+                                "kind": "executor_changed", "node": "laptop-a", "delivery": "delayed",
+                                "observed_at": 1795000005000, "available": {"state": "ok"},
+                                "truncated": False, "sessions": [cleared_onb], "templates": [],
+                            },
+                        }),
+                    )
+                    expect(page.locator("[data-executor-sessions='laptop-a']")).not_to_contain_text("Needs owner: agy terms screen", timeout=5000)
+                    expect(sess_tree_row).not_to_contain_text("Needs owner: agy terms screen", timeout=5000)
+                    ctx.close()
+
                     # Viewer never sees executor approvals in Requests or the Channel tab (OQ-2).
                     state.scenario = "requests_viewer"
                     ctx = browser.new_context()

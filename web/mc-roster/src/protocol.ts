@@ -443,12 +443,18 @@ export interface ExecutorPendingApproval {
   approval_ref?: string;
 }
 
+export interface ExecutorAttentionBlock {
+  reason: "owner_onboarding_required";
+  screen: "theme" | "terms" | "login";
+}
+
 export interface ExecutorAttention {
   state: "working" | "awaiting_approval" | "turn_ended" | "context_exhausted" | "ended" | "unknown";
   stop_reason: string | null;
   not_supported: ("awaiting_answer" | "scheduled_wake")[];
   refused_permissions: number;
   pending_approval?: ExecutorPendingApproval;
+  blocked?: ExecutorAttentionBlock | null;
   stall?: {
     reason: "provider_refusal" | "awaiting_approval" | "process_exit";
     last_activity: number;
@@ -1054,7 +1060,7 @@ function decodeExecutorView(raw: unknown): ExecutorView {
     const att = asObject(
       s.attention,
       "executor.session.attention",
-      new Set(["state", "stop_reason", "not_supported", "refused_permissions", "pending_approval", "stall"]),
+      new Set(["state", "stop_reason", "not_supported", "refused_permissions", "pending_approval", "blocked", "stall"]),
     );
     const attention: ExecutorAttention = {
       state: asEnum(att.state, EXECUTOR_ATTENTION_STATES, "executor.session.attention.state"),
@@ -1089,6 +1095,17 @@ function decodeExecutorView(raw: unknown): ExecutorView {
         ...(pa.approval_ref !== undefined
           ? { approval_ref: asString(pa.approval_ref, "executor.session.attention.pending_approval.approval_ref") }
           : {}),
+      };
+    }
+    if (att.blocked !== undefined && att.blocked !== null) {
+      const blocked = asObject(
+        att.blocked,
+        "executor.session.attention.blocked",
+        new Set(["reason", "screen"]),
+      );
+      attention.blocked = {
+        reason: asEnum(blocked.reason, new Set(["owner_onboarding_required"] as const), "executor.session.attention.blocked.reason"),
+        screen: asEnum(blocked.screen, new Set(["theme", "terms", "login"] as const), "executor.session.attention.blocked.screen"),
       };
     }
     const row: ExecutorSessionRow = {

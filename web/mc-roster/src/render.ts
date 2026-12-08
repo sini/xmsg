@@ -15,7 +15,15 @@ import { buildTree } from "./tree.ts";
 import { advertisedEndpoint, endpointSelection, executorSelection, sessionPanel } from "./session-panel.ts";
 import type { TreeSelection } from "./session-panel.ts";
 import type { ChannelMessageRow, ChannelRow } from "./projection.ts";
-import type { EndpointEntry, ExecutorSessionRow, ExecutorView, HarnessPage, HarnessText, NodeView } from "./protocol.ts";
+import type { EndpointEntry, ExecutorAttentionBlock, ExecutorSessionRow, ExecutorView, HarnessPage, HarnessText, NodeView } from "./protocol.ts";
+
+function formatAttentionBlocked(blocked: ExecutorAttentionBlock | null | undefined): string | undefined {
+  if (!blocked) return undefined;
+  if (blocked.reason === "owner_onboarding_required") {
+    return `Needs owner: agy ${blocked.screen} screen`;
+  }
+  return undefined;
+}
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -416,8 +424,15 @@ export class RosterRenderer {
         }
         for (const session of branch.sessions) {
           const selection = executorSelection(nv.node, session.session_id, session.generation);
+          const blockedLabel = formatAttentionBlocked(session.attention.blocked);
           add(leaves, 3, selection.key, session.session_id,
-            [session.harness, "executor", session.state, ...badgesFor([session.attention.state])],
+            [
+              session.harness,
+              "executor",
+              session.state,
+              ...badgesFor([session.attention.state]),
+              ...(blockedLabel ? [blockedLabel] : []),
+            ],
             () => cb.onSelectTree(nv.node, selection), key);
         }
       }
@@ -999,6 +1014,13 @@ export class RosterRenderer {
             row.appendChild(this.sessionLink(nodeName, selection, cb, ["stall", selection.key]));
             requests.appendChild(row);
           }
+          const blockedLabel = formatAttentionBlocked(sess.attention.blocked);
+          if (blockedLabel) {
+            const row = el("li", undefined, `${nodeName} · ${sess.session_id}#${sess.generation} · ${blockedLabel}`);
+            row.setAttribute("data-executor-blocked", `${nodeName}:${sess.session_id}:${sess.generation}`);
+            row.appendChild(this.sessionLink(nodeName, selection, cb, ["blocked", selection.key]));
+            requests.appendChild(row);
+          }
           if (sess.attention.state !== "awaiting_approval") continue;
           const pa = sess.attention.pending_approval;
           const toolLabel = pa ? pa.tool_label : "permission";
@@ -1377,6 +1399,10 @@ export class RosterRenderer {
       const label = request.kind === "blocked_input" ? "Needs input" : "Needs approval";
       requests.appendChild(el("li", undefined, `${label} · ${formatAgeMs(serverNow - request.since)} ago`));
     }
+    const blockedLabel = formatAttentionBlocked(executor?.attention.blocked);
+    if (blockedLabel) {
+      requests.appendChild(el("li", undefined, blockedLabel));
+    }
     if (executor?.attention.state === "awaiting_approval") {
       const approval = data.approval;
       const remaining = approval ? approval.expires_at * 1000 - serverNow : 0;
@@ -1683,6 +1709,10 @@ export class RosterRenderer {
         attLabel += ` — ${row.attention.stop_reason}`;
       }
       attTd.appendChild(el("span", undefined, attLabel));
+      const blockedLabel = formatAttentionBlocked(row.attention.blocked);
+      if (blockedLabel) {
+        attTd.appendChild(el("div", undefined, blockedLabel));
+      }
       if (row.attention.not_supported.length > 0) {
         attTd.appendChild(
           el("div", "mc-muted", `not_supported: ${row.attention.not_supported.join(", ")}`),
