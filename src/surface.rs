@@ -3195,9 +3195,8 @@ async fn deliver_send(
                         target.recipient_harness(),
                     ).map_err(db_err)?;
                     if capture_on_local_resolution {
-                        let local_addressee = (!target.is_parked()).then(|| target.session());
                         crate::message_body::capture_send(
-                            &tx, state, &message_id, text, now, body_sender, local_addressee,
+                            &tx, state, &message_id, text, now, body_sender, Some(&target),
                         ).map_err(db_err)?;
                     }
                     if awaits_reply {

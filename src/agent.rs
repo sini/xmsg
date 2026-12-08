@@ -2261,14 +2261,20 @@ pub(crate) fn lookup_current_reg(
             Ok(gen.map(|g| format!("codex:{g}")))
         }
         "agy" => {
-            let store = state.agy_store.read().unwrap();
+            let store = state
+                .agy_store
+                .read()
+                .map_err(|_| AppError::Internal("session registry unavailable".into()))?;
             Ok(store
                 .get(&caller.session_id)
                 .filter(|info| !info.reg.is_empty() && info.pid == caller.pid)
                 .map(|info| info.reg.clone()))
         }
         "pi" => {
-            let store = state.pi_store.read().unwrap();
+            let store = state
+                .pi_store
+                .read()
+                .map_err(|_| AppError::Internal("session registry unavailable".into()))?;
             Ok(store
                 .get(&caller.session_id)
                 .filter(|info| !info.reg.is_empty() && info.pid == caller.pid)
