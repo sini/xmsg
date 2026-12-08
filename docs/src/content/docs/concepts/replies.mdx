@@ -189,7 +189,7 @@ default and rechecks before sending a single notice to the original sender for
 that registration. The notice points to the assignment and contains no message
 or error text. A new turn, marked completion, or sender release cancels the
 pending notice. Executor-managed sessions use their own stall detection.
-Support for unmanaged Claude Code roots (planned) uses attested `Stop` (with
+Support for unmanaged Claude Code roots (<Status id="xmsg.awaited-reply" />) uses attested `Stop` (with
 empty/completed `background_tasks`, empty `session_crons`, and no open
 correlations) and `StopFailure` hooks (optionally corroborated by
 `isApiErrorMessage` transcript records), cleared on `UserPromptSubmit`.

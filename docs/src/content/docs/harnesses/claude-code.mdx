@@ -99,7 +99,7 @@ events to `agent.sock`. Thus each subagent gets a delegated sub-address (`<P>/<n
 - **`SubagentStop`:** Sends `{"action":"subagent","event":"stop","agent_id":…}` on `agent.sock`.
   This clears the active turn. Then later messages to `<P>/<child>@<node>` go to the parent `P`,
   with a `to=<P>/<child> agent_id=<agent_id>` header.
-- **`Stop`, `StopFailure`, and `UserPromptSubmit` (planned):** `xmsg install claude` also installs
+- **`Stop`, `StopFailure`, and `UserPromptSubmit` (<Status id="xmsg.awaited-reply" />):** `xmsg install claude` also installs
   `Stop`, `StopFailure`, and `UserPromptSubmit` hooks for root activity and
   [awaited-reply](/concepts/replies/#awaiting-a-completion) stall notices. A root `Stop` (without
   `agent_id`) reports `background_tasks` and `session_crons` so `xmsg` treats the root as idle only
