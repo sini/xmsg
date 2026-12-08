@@ -114,6 +114,7 @@ struct Fixture {
     socket: PathBuf,
     token: String,
     serve: Option<Child>,
+    pane_budget: Option<Duration>,
 }
 
 impl Drop for Fixture {
@@ -334,6 +335,14 @@ fn start_with(
     quit_keys: &[&str],
     prepare: impl FnOnce(&Path, &Path, &mut RuntimeConfig),
 ) -> Option<Fixture> {
+    start_with_budget(quit_keys, None, prepare)
+}
+
+fn start_with_budget(
+    quit_keys: &[&str],
+    pane_budget: Option<Duration>,
+    prepare: impl FnOnce(&Path, &Path, &mut RuntimeConfig),
+) -> Option<Fixture> {
     let tmux = tmux()?;
     // /tmp keeps every socket path inside sun_path.
     let dir = tempfile::Builder::new()
@@ -363,6 +372,7 @@ fn start_with(
         tmux,
         token,
         serve: None,
+        pane_budget,
     };
     fixture.serve();
     Some(fixture)
@@ -371,13 +381,20 @@ fn start_with(
 impl Fixture {
     /// Starts `serve` and waits until its lifecycle socket answers.
     fn serve(&mut self) {
-        let serve = Command::new(EXECUTOR)
+        let mut command = Command::new(EXECUTOR);
+        command
             .args(["serve", "--config"])
             .arg(&self.config)
             .env("FAKE_TUI_TOKEN", &self.token)
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap();
+            .env_remove("XMSG_EXECUTOR_TEST_PANE_BUDGET_MS")
+            .stdin(Stdio::null());
+        if let Some(budget) = self.pane_budget {
+            command.env(
+                "XMSG_EXECUTOR_TEST_PANE_BUDGET_MS",
+                budget.as_millis().to_string(),
+            );
+        }
+        let serve = command.spawn().unwrap();
         self.serve = Some(serve);
         let until = Instant::now() + Duration::from_secs(20);
         while std::os::unix::net::UnixStream::connect(&self.configuration.paths.lifecycle_socket)
@@ -2132,7 +2149,7 @@ fn remote_pane(f: &Fixture, session: &str, generation: u64, actor: &str) -> Valu
 
 #[test]
 fn remote_pane_requires_an_exact_grant_and_audits_the_remote_actor() {
-    let Some(f) = start_with(&[], |_, _, config| {
+    let Some(f) = start_with_budget(&[], Some(Duration::from_secs(3)), |_, _, config| {
         config.multiplexers[0].observe_pane = true;
         for principal in ["owner", REMOTE_PANE_ACTOR] {
             config.control.grants.push(Grant {
@@ -2284,7 +2301,7 @@ fn pane_view_requires_source_consent_and_a_recorded_live_binding() {
         json!({"status":"error","code":"not_supported"})
     );
     drop(off);
-    let f = start_with(&[], |_, _, config| {
+    let f = start_with_budget(&[], Some(Duration::from_secs(3)), |_, _, config| {
         config.multiplexers[0].observe_pane = true
     })
     .unwrap();

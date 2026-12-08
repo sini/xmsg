@@ -998,6 +998,7 @@ dependencies = [
  "tokio",
  "unicode-general-category",
  "xmsg",
+ "xmsg-executor",
 ]
 
 [[package]]

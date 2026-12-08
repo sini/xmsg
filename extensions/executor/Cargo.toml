@@ -21,7 +21,11 @@ unicode-general-category = "1.1"
 tokio = { version = "1", features = ["rt", "net", "time", "io-util"] }
 xmsg = { path = "../..", default-features = false, features = ["client"] }
 
+[features]
+test-hooks = []
+
 [dev-dependencies]
 rcgen = "0.14.10"
 tempfile = "3.17"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+xmsg-executor = { path = ".", features = ["test-hooks"] }

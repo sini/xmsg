@@ -27,6 +27,18 @@ const COMMAND_BUDGET: Duration = Duration::from_millis(250);
 const MAX_COLS: usize = 160;
 const MAX_ROWS: usize = 50;
 
+fn capture_budget() -> Duration {
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    if let Some(millis) = std::env::var("XMSG_EXECUTOR_TEST_PANE_BUDGET_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|millis| (250..=5_000).contains(millis))
+    {
+        return Duration::from_millis(millis);
+    }
+    COMMAND_BUDGET
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Frame {
@@ -133,7 +145,7 @@ impl Source {
         crate::journal::audit(&tx, &actor, &request_id, "pane_view_intent", now)?;
         tx.commit().map_err(metadata_error)?;
 
-        let result = capture(&self.config, &bound, Instant::now() + COMMAND_BUDGET);
+        let result = capture(&self.config, &bound, Instant::now() + capture_budget());
         let tx = journal
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
