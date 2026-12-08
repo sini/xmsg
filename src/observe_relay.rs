@@ -1654,6 +1654,7 @@ pub mod test_hooks {
             config,
             hub: hub_name.to_owned(),
             witness,
+            hub_targets: None,
         });
         let sem = Arc::new(tokio::sync::Semaphore::new(1));
         let slot = Arc::new(sem.acquire_owned().await.unwrap());
@@ -1693,7 +1694,7 @@ pub mod test_hooks {
             targets: None,
             dial: None,
         };
-        super::validate_dto(body, &control, &config).map_err(|f| f.text())
+        super::validate_dto(body, &control, &config, super::Transport::Queue).map_err(|f| f.text())
     }
 
     pub fn validate_public_reply_dto(
