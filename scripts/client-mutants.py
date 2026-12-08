@@ -20,8 +20,6 @@ def require(condition, detail):
     if not condition:
         raise RuntimeError(detail)
 
-from mutant_anchors import check_anchors, rewrite
-
 ROOT = Path(__file__).resolve().parents[1]
 TARGET_DIR = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
 if not TARGET_DIR.is_absolute():
@@ -263,6 +261,8 @@ def require_cached_builds(log, expected):
 
 
 def main():
+    from mutant_anchors import check_anchors, rewrite
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--shard", type=int, choices=(0, 1))
