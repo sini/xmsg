@@ -1047,14 +1047,18 @@ async fn message_inner(
     )
     .map_err(|_| unavailable())?;
     if public {
-        let _slot = state
-            .public_slots
-            .try_acquire_for(&state.fed)
-            .ok_or_else(|| AppError::RateLimited("public observation read busy".into()))?;
+        let slot = Arc::new(
+            state
+                .public_slots
+                .try_acquire_for(&state.fed)
+                .ok_or_else(|| AppError::RateLimited("public observation read busy".into()))?,
+        );
+        let capture_slot = slot.clone();
         let reader = state.fed.clone();
         let capture_scope = scope.clone();
         let msg_id = query.message_id;
         let captured = tokio::task::spawn_blocking(move || {
+            let _slot = capture_slot;
             let db = reader.db.lock().map_err(|_| public_body_denied())?;
             crate::message_body::capture_public(&db, &capture_scope, &msg_id)
                 .ok()
@@ -1069,6 +1073,7 @@ async fn message_inner(
         let reader = state.fed.clone();
         let peer = admission.peer.clone();
         let bytes = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             let db = reader.db.lock().map_err(|_| public_body_denied())?;
             captured
                 .release(&db, &scope, &peer)
@@ -1080,7 +1085,10 @@ async fn message_inner(
         .map_err(|_| public_body_denied())??;
         current(&state, &admission).map_err(|_| public_body_denied())?;
         return Ok((
-            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            [
+                ("content-type", "application/json"),
+                ("cache-control", "no-store"),
+            ],
             bytes,
         )
             .into_response());
