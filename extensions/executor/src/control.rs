@@ -721,13 +721,19 @@ impl ControlService {
         {
             barrier();
         }
+        // Leave time to return a refusal before the lifecycle client gives up.
+        let journal_deadline = std::time::Instant::now() + crate::journal::RUNTIME_BUSY_TIMEOUT;
         let mut journal = loop {
             match self.journal.try_lock() {
                 Ok(guard) => break guard,
                 Err(std::sync::TryLockError::Poisoned(_)) => return Err(ErrorCode::Storage),
                 Err(std::sync::TryLockError::WouldBlock) => {
-                    if std::time::Instant::now() >= deadline {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
                         return Err(ErrorCode::DeadlineExpired);
+                    }
+                    if now >= journal_deadline {
+                        return Err(ErrorCode::JournalBusy);
                     }
                     std::thread::yield_now();
                 }

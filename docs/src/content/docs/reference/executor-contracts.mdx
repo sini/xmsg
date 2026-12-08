@@ -53,6 +53,10 @@ request again with the same `request_id`. The reply is then the original receipt
 marked `replayed`, if the first was admitted, and the request is never admitted
 twice. `call` says so on stderr.
 
+If the broker cannot acquire the journal for lifecycle admission within
+its 500 ms contention budget, it returns `journal_busy`. The call has
+recorded no new admission or effect. Retry the same request ID.
+
 ### Local teams tools
 
 When configured with `xmsg mcp --executor-lifecycle-socket <path>`, xmsg MCP
