@@ -192,3 +192,12 @@ remain unclassified (`never blocked`).
 <Status id="xmsg.session-tags" />
 
 Antigravity session tags are keyed by a per-registration mint (`mint:<uuid>`). **Daemon restart, eviction, or process takeover** mints a new key and drops previous tags. An `unregistered` session cannot add or remove tags (`denied`).
+
+## Awaited-reply stall notices
+
+For an unmanaged registered Antigravity session, `xmsg` derives turn-idle and
+terminal-error boundaries from the session's attested conversation database
+(`step_type = 15` without tool calls, and `step_type = 17` with the fatal-stop
+flag set) without projecting message or error text. Recoverable mid-turn step-17
+nudges and subsequent `USER_INPUT` / `SYSTEM_MESSAGE` / tool-calling steps reset
+the idle timer; see [Replies](/concepts/replies/#awaiting-a-completion).

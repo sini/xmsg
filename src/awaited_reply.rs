@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection};
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
 use crate::codex;
@@ -97,12 +98,20 @@ pub(crate) fn note_prompt(db: &Connection, root: &str) -> rusqlite::Result<()> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Assignment {
     id: String,
+    recipient_harness: String,
     root: String,
     generation: u64,
+    registration: String,
     sender_harness: String,
     sender_id: String,
     opened_ms: i64,
     stop_turn_id: Option<String>,
+}
+
+fn reg_generation(reg: &str) -> u64 {
+    let digest = Sha256::digest(reg.as_bytes());
+    let raw = u64::from_le_bytes(digest[..8].try_into().unwrap());
+    (raw & (i64::MAX as u64)).max(1)
 }
 
 const ELIGIBLE: &str = "
@@ -126,20 +135,113 @@ const ELIGIBLE: &str = "
                AND h.root_generation = c.generation AND h.state = 'inflight'
        )";
 
-fn eligible(db: &Connection, after: &str) -> rusqlite::Result<Vec<Assignment>> {
-    let mut statement = db.prepare(&format!("{ELIGIBLE} AND m.id > ?1 ORDER BY m.id LIMIT 8"))?;
-    let rows = statement.query_map([after], |row| {
-        Ok(Assignment {
-            id: row.get(0)?,
-            root: row.get(1)?,
-            generation: row.get::<_, i64>(2)? as u64,
-            sender_harness: row.get(3)?,
-            sender_id: row.get(4)?,
-            opened_ms: row.get(5)?,
-            stop_turn_id: row.get(6)?,
-        })
+const ELIGIBLE_AGY: &str = "
+    SELECT m.id, m.session_id, m.return_harness, m.return_session_id,
+           max(a.opened_at_ms, a.delivered_at_ms, coalesce(a.last_prompt_ms, 0)) AS after_ms
+      FROM awaited_replies a
+      JOIN messages m ON m.id = a.message_id
+     WHERE a.closed = 0 AND a.delivered_at_ms IS NOT NULL AND m.recipient_harness = 'agy' AND m.outcome = 'delivered'
+       AND m.return_host = '' AND m.return_harness IS NOT NULL AND m.return_session_id IS NOT NULL";
+
+fn agy_assignment_eligible(
+    db: &Connection,
+    agy_store: &crate::agy::AgyStore,
+    proc_root: &std::path::Path,
+    id: &str,
+    session_key: &str,
+    sender_harness: &str,
+    sender_id: &str,
+    base_after_ms: i64,
+) -> Option<Assignment> {
+    let sessions = agy_store.read().ok()?;
+    let info = sessions.get(session_key).filter(|info| {
+        info.session_key == session_key
+            && info.has_credentials()
+            && crate::claim::is_uuid_shaped(&info.conversation_id)
+            && crate::agy::is_agy_session_alive(proc_root, info)
     })?;
-    rows.collect()
+    let generation = reg_generation(&info.reg);
+    let blocked: bool = db
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM awaited_reply_notices WHERE message_id = ?1 AND generation = ?2
+            ) OR EXISTS(
+                SELECT 1 FROM executor_launch_tags WHERE address = ?3 AND harness = 'agy' AND registration = ?4
+            )",
+            params![id, generation as i64, session_key, info.reg],
+            |row| row.get(0),
+        )
+        .ok()?;
+    if blocked {
+        return None;
+    }
+    Some(Assignment {
+        id: id.to_owned(),
+        recipient_harness: "agy".to_owned(),
+        root: session_key.to_owned(),
+        generation,
+        registration: info.reg.clone(),
+        sender_harness: sender_harness.to_owned(),
+        sender_id: sender_id.to_owned(),
+        opened_ms: base_after_ms.max(info.registered_at.saturating_mul(1000)),
+        stop_turn_id: None,
+    })
+}
+
+fn eligible(
+    db: &Connection,
+    agy_store: &crate::agy::AgyStore,
+    proc_root: &std::path::Path,
+    after: &str,
+) -> rusqlite::Result<Vec<Assignment>> {
+    let mut statement = db.prepare(&format!("{ELIGIBLE} AND m.id > ?1 ORDER BY m.id LIMIT 8"))?;
+    let mut out: Vec<Assignment> = statement
+        .query_map([after], |row| {
+            let generation = row.get::<_, i64>(2)? as u64;
+            Ok(Assignment {
+                id: row.get(0)?,
+                recipient_harness: "codex".to_owned(),
+                root: row.get(1)?,
+                generation,
+                registration: format!("codex:{generation}"),
+                sender_harness: row.get(3)?,
+                sender_id: row.get(4)?,
+                opened_ms: row.get(5)?,
+                stop_turn_id: row.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut agy_stmt = db.prepare(&format!(
+        "{ELIGIBLE_AGY} AND m.id > ?1 ORDER BY m.id LIMIT 8"
+    ))?;
+    let agy_rows = agy_stmt.query_map([after], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, i64>(4)?,
+        ))
+    })?;
+    for row in agy_rows {
+        let (id, session_key, sender_harness, sender_id, base_after_ms) = row?;
+        if let Some(assignment) = agy_assignment_eligible(
+            db,
+            agy_store,
+            proc_root,
+            &id,
+            &session_key,
+            &sender_harness,
+            &sender_id,
+            base_after_ms,
+        ) {
+            out.push(assignment);
+        }
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out.truncate(8);
+    Ok(out)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +251,65 @@ struct Boundary {
 }
 
 fn current_boundary(state: &AppState, assignment: &Assignment) -> Option<Boundary> {
+    match assignment.recipient_harness.as_str() {
+        "codex" => current_codex_boundary(state, assignment),
+        "agy" => current_agy_boundary(state, assignment),
+        _ => None,
+    }
+}
+
+fn current_agy_boundary(state: &AppState, assignment: &Assignment) -> Option<Boundary> {
+    let conversations = crate::harness_transcript::config_for_db(&state.db)
+        .and_then(|cfg| cfg.agy_conversations)?;
+    let since = {
+        let sessions = state.agy_store.read().ok()?;
+        let info = sessions.get(&assignment.root).filter(|info| {
+            info.session_key == assignment.root
+                && info.reg == assignment.registration
+                && info.has_credentials()
+                && crate::claim::is_uuid_shaped(&info.conversation_id)
+                && crate::agy::is_agy_session_alive(&state.agy_config.proc_root, info)
+        })?;
+        info.registered_at.saturating_mul(1000)
+    };
+    let after_ms = assignment.opened_ms.max(since);
+    let mut reader = crate::agy_transcript::Reader::default();
+    let page = reader
+        .read_turn_events(
+            &state.agy_store,
+            &state.agy_config,
+            &conversations,
+            &assignment.root,
+            None,
+        )
+        .ok()?;
+    if page.incomplete_tail || page.malformed_records != 0 || page.oversized_records != 0 {
+        return None;
+    }
+    let mut terminal = None;
+    for event in page.events {
+        let timestamp = event.timestamp.as_deref().and_then(|timestamp| {
+            OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339)
+                .ok()
+                .map(millis)
+        });
+        match event.kind {
+            EventKind::TurnStarted | EventKind::TurnAborted => terminal = None,
+            EventKind::TurnCompleted { error, .. } => {
+                terminal = timestamp
+                    .filter(|completed_ms| *completed_ms > after_ms)
+                    .map(|completed_ms| Boundary {
+                        completed_ms,
+                        error,
+                    });
+            }
+            _ => {}
+        }
+    }
+    terminal
+}
+
+fn current_codex_boundary(state: &AppState, assignment: &Assignment) -> Option<Boundary> {
     let runtime = codex::for_state(state);
     let runtime = runtime.lock().ok()?;
     if runtime.store.transcript_generation(&assignment.root) != Some(assignment.generation) {
@@ -224,18 +385,70 @@ fn claim(db: &Connection, assignment: &Assignment) -> rusqlite::Result<bool> {
     Ok(changed == 1)
 }
 
+fn claim_agy(db: &Connection, assignment: &Assignment) -> rusqlite::Result<bool> {
+    let changed = db.execute(
+        &format!(
+            "INSERT OR IGNORE INTO awaited_reply_notices (message_id, generation, outcome)
+             SELECT eligible.id, ?2, 'attempted' FROM ({ELIGIBLE_AGY}) AS eligible
+             WHERE eligible.id = ?1
+               AND eligible.return_harness = ?3 AND eligible.return_session_id = ?4
+               AND NOT EXISTS (
+                   SELECT 1 FROM awaited_reply_notices n WHERE n.message_id = eligible.id AND n.generation = ?2
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM executor_launch_tags e WHERE e.address = eligible.session_id AND e.harness = 'agy'
+                       AND e.registration = ?5
+               )"
+        ),
+        params![
+            assignment.id,
+            assignment.generation as i64,
+            assignment.sender_harness,
+            assignment.sender_id,
+            assignment.registration,
+        ],
+    )?;
+    Ok(changed == 1)
+}
+
 fn try_claim(state: &AppState, assignment: &Assignment) -> bool {
-    let runtime = codex::for_state(state);
-    let Ok(runtime) = runtime.try_lock() else {
-        return false;
-    };
-    if runtime.store.transcript_generation(&assignment.root) != Some(assignment.generation) {
-        return false;
+    match assignment.recipient_harness.as_str() {
+        "codex" => {
+            let runtime = codex::for_state(state);
+            let Ok(runtime) = runtime.try_lock() else {
+                return false;
+            };
+            if runtime.store.transcript_generation(&assignment.root) != Some(assignment.generation)
+            {
+                return false;
+            }
+            let Ok(db) = state.db.try_lock() else {
+                return false;
+            };
+            claim(&db, assignment).unwrap_or(false)
+        }
+        "agy" => {
+            let Ok(sessions) = state.agy_store.try_read() else {
+                return false;
+            };
+            let valid = sessions.get(&assignment.root).is_some_and(|info| {
+                info.session_key == assignment.root
+                    && info.reg == assignment.registration
+                    && info.has_credentials()
+                    && crate::claim::is_uuid_shaped(&info.conversation_id)
+                    && crate::agy::is_agy_session_alive(&state.agy_config.proc_root, info)
+            });
+            if !valid {
+                return false;
+            }
+            drop(sessions);
+            let Ok(db) = state.db.try_lock() else {
+                return false;
+            };
+            claim_agy(&db, assignment).unwrap_or(false)
+        }
+        _ => false,
     }
-    let Ok(db) = state.db.try_lock() else {
-        return false;
-    };
-    claim(&db, assignment).unwrap_or(false)
 }
 
 async fn deliver(
@@ -321,11 +534,9 @@ async fn run_worker(state: Arc<AppState>, grace: Duration, before_release: impl 
             now.duration_since(observation.last_seen)
                 < grace.saturating_add(Duration::from_secs(60))
         });
-        let assignments = state
-            .db
-            .lock()
-            .ok()
-            .and_then(|db| eligible(&db, &cursor).ok());
+        let assignments = state.db.lock().ok().and_then(|db| {
+            eligible(&db, &state.agy_store, &state.agy_config.proc_root, &cursor).ok()
+        });
         let Some(assignments) = assignments else {
             continue;
         };
@@ -429,15 +640,40 @@ mod tests {
         complete(&db, "follow-up-id", "codex", "lead").unwrap();
         complete(&db, "follow-up-id", "claude", "worker").unwrap();
         complete(&db, "unrelated", "codex", "worker").unwrap();
-        assert_eq!(eligible(&db, "").unwrap().len(), 1);
+        assert_eq!(
+            eligible(
+                &db,
+                &crate::agy::new_agy_store(),
+                std::path::Path::new("/nonexistent"),
+                ""
+            )
+            .unwrap()
+            .len(),
+            1
+        );
         complete(&db, "follow-up-id", "codex", "worker").unwrap();
-        assert!(eligible(&db, "").unwrap().is_empty());
+        assert!(eligible(
+            &db,
+            &crate::agy::new_agy_store(),
+            std::path::Path::new("/nonexistent"),
+            ""
+        )
+        .unwrap()
+        .is_empty());
     }
 
     #[test]
     fn claim_rechecks_generation_release_and_activity() {
         let db = delivered_assignment();
-        let chosen = eligible(&db, "").unwrap().pop().unwrap();
+        let chosen = eligible(
+            &db,
+            &crate::agy::new_agy_store(),
+            std::path::Path::new("/nonexistent"),
+            "",
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
         assert!(!release_awaited(&db, "brief", "codex", "worker").unwrap());
         db.execute(
             "UPDATE codex_roots SET generation=2 WHERE root_id='worker'",
@@ -445,14 +681,30 @@ mod tests {
         )
         .unwrap();
         assert!(!claim(&db, &chosen).unwrap());
-        let chosen = eligible(&db, "").unwrap().pop().unwrap();
+        let chosen = eligible(
+            &db,
+            &crate::agy::new_agy_store(),
+            std::path::Path::new("/nonexistent"),
+            "",
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
         db.execute(
             "UPDATE awaited_replies SET last_prompt_ms = opened_at_ms+10000",
             [],
         )
         .unwrap();
         assert!(!claim(&db, &chosen).unwrap());
-        let chosen = eligible(&db, "").unwrap().pop().unwrap();
+        let chosen = eligible(
+            &db,
+            &crate::agy::new_agy_store(),
+            std::path::Path::new("/nonexistent"),
+            "",
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
         db.execute_batch(
             "INSERT INTO codex_handoff VALUES ('next', 'worker', 2, 'hook', 'inflight', 1)",
         )
@@ -466,7 +718,15 @@ mod tests {
     #[test]
     fn notices_are_once_per_generation_and_managed_roots_are_excluded() {
         let db = delivered_assignment();
-        let chosen = eligible(&db, "").unwrap().pop().unwrap();
+        let chosen = eligible(
+            &db,
+            &crate::agy::new_agy_store(),
+            std::path::Path::new("/nonexistent"),
+            "",
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
         db.execute_batch(
             "INSERT INTO executor_launch_tags VALUES ('nonce', 'worker', 'codex', 'codex:1')",
         )
@@ -480,7 +740,15 @@ mod tests {
             [],
         )
         .unwrap();
-        let next = eligible(&db, "").unwrap().pop().unwrap();
+        let next = eligible(
+            &db,
+            &crate::agy::new_agy_store(),
+            std::path::Path::new("/nonexistent"),
+            "",
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
         assert!(claim(&db, &next).unwrap());
         db.execute("DELETE FROM messages WHERE id='brief'", [])
             .unwrap();

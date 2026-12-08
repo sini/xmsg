@@ -181,8 +181,9 @@ reports completion. A plan or check-in keeps the assignment open. As the recipie
 set `completes: true` when replying to the brief or a descendant in its reply thread.
 The original sender can close the assignment with `release_awaited(message_id)`.
 
-If a delivered assignment stays open when an unmanaged Codex root goes idle, xmsg
-waits ten minutes by default and rechecks before sending a single notice to the
-original sender for that registration. The notice points to the assignment and
-contains no message text. A new turn, marked completion or sender release cancels
-the pending notice. Executor-managed sessions use their own stall detection.
+If a delivered assignment stays open when an unmanaged Codex root or Antigravity
+session goes idle (or hits a terminal turn error), xmsg waits ten minutes by
+default and rechecks before sending a single notice to the original sender for
+that registration. The notice points to the assignment and contains no message
+or error text. A new turn, marked completion, or sender release cancels the
+pending notice. Executor-managed sessions use their own stall detection.
