@@ -105,6 +105,7 @@ fn obs(
 ) -> Observation {
     let cwd = dir.path().join(rel_cwd);
     std::fs::create_dir_all(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
     Observation {
         harness,
         key: Key::new(session_id, gen),
