@@ -34,8 +34,17 @@ pub(super) fn definitions() -> impl Iterator<Item = Value> {
             "stop" => "Stop an exact teammate generation",
             _ => "Read an exact teammate generation's normalized result",
         };
+        // spawn launches a harness that acts beyond the bus; stop ends a running generation.
+        let (read_only, destructive, open_world) = match name {
+            "spawn" => (false, false, true),
+            "stop" => (false, true, false),
+            _ => (true, false, false),
+        };
         json!({"name": name, "description": description, "inputSchema": {
             "type":"object","properties":properties,"required":required,"additionalProperties":false
+        }, "annotations": {
+            "readOnlyHint": read_only, "destructiveHint": destructive,
+            "idempotentHint": true, "openWorldHint": open_world
         }})
     })
 }

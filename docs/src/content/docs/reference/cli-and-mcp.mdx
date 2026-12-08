@@ -521,7 +521,12 @@ with `pairing.caller_indeterminate`). **No MCP tool** exposes pairing reads or m
 
 `xmsg mcp` gives eight tools over stdio JSON-RPC (`read_attachment`, `list`, `tag`, `send`,
 `release_awaited`, `reply`, `replies`, and `inbox`). With `--reply-only` / `XMSG_REPLY_ONLY=1`, it gives only `reply` and
-`replies`:
+`replies`.
+
+`read_attachment`, `list` and `replies` carry the MCP annotation `readOnlyHint: true`. `inbox` is marked
+non-destructive and closed-world but not read-only, because it marks the messages it returns `delivered`. `send`,
+`reply`, `tag` and `release_awaited` carry no annotations, so a harness treats them as possibly destructive and asks
+under its default approval mode.
 
 ### `read_attachment(message_id, index, offset?, length?, as_agent?)`
 

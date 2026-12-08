@@ -91,6 +91,13 @@ original receipt.
 Replacement results include the generation transition and its reason. The tool
 omits the worktree path and original brief.
 
+The tools carry MCP tool annotations. `status` and `result` are marked
+read-only (`readOnlyHint: true`), so a harness that approves read-only tools by
+default, such as Codex, may run them without asking. `spawn` and `stop` are not
+read-only, and `stop` is marked destructive, so they still ask for approval
+unless the operator pre-approves the xmsg MCP server or those tools in the
+harness configuration.
+
 ## Owner configuration and qualification
 
 `RuntimeConfig` version 1 separates these owner-selected settings from caller input:
