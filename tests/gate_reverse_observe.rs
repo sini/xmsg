@@ -6044,7 +6044,7 @@ async fn g538_targets_canonical_forms_and_public_parity() {
     });
     {
         let mut db = f.leaf_state.db.lock().unwrap();
-        let pub_dir = f._dir.path().join("pub");
+        let pub_dir = f._dir.path().join("pub").canonicalize().unwrap();
         xmsg::public_selection::reconcile(
             &mut db,
             &cfg,
