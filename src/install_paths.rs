@@ -131,6 +131,12 @@ pub enum InstallError {
     LegacyListenerActive { path: PathBuf },
     #[error("inconclusive metadata at {path}: {detail}")]
     InconclusiveMetadata { path: PathBuf, detail: String },
+    #[error(
+        "path {path} lies inside the reserved sealed-history namespace or a marked history root"
+    )]
+    ReservedHistoryNamespace { path: PathBuf },
+    #[error("sealed history is unavailable: {reason}")]
+    SealedHistoryUnavailable { reason: String },
     #[error("filesystem error at {path}: {source}")]
     Io {
         path: PathBuf,
@@ -248,16 +254,76 @@ pub fn resolve_optional_home(env: &ResolveEnv<'_>) -> Option<PathBuf> {
     resolve_account_home(env).ok()
 }
 
+pub const SEALED_HISTORY_MARKER: &str = ".xmsg-history";
+
+/// Returns the reserved sealed-history namespace `<account_home>/.local/share/xmsg/sealed-history`
+/// using `env.home_lookup.account_home(env.euid)` without invoking `resolve_account_home`
+/// (B1/B2/P1: never refuses pods with pinned `HOME`, returns `None` when UID has no passwd home).
+pub fn reserved_history_namespace(env: &ResolveEnv<'_>) -> Option<PathBuf> {
+    let home = env.home_lookup.account_home(env.euid)?;
+    if !home.is_absolute() {
+        return None;
+    }
+    Some(home.join(".local/share/xmsg/sealed-history"))
+}
+
+/// Refuses any ordinary path at or below the reserved sealed-history namespace or any ancestor
+/// carrying a `.xmsg-history` marker (C3 / F2).
+pub fn check_not_sealed_history_path(
+    path: &Path,
+    env: &ResolveEnv<'_>,
+) -> Result<(), InstallError> {
+    let canon = canonicalize_best_effort(path).map_err(|source| InstallError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if let Some(ns) = reserved_history_namespace(env) {
+        let canon_ns = canonicalize_best_effort(&ns).map_err(|source| InstallError::Io {
+            path: ns.clone(),
+            source,
+        })?;
+        if canon.starts_with(&canon_ns) {
+            return Err(InstallError::ReservedHistoryNamespace {
+                path: path.to_path_buf(),
+            });
+        }
+    }
+    for ancestor in canon.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        let marker = ancestor.join(SEALED_HISTORY_MARKER);
+        match fs::symlink_metadata(&marker) {
+            Ok(_) => {
+                return Err(InstallError::ReservedHistoryNamespace {
+                    path: path.to_path_buf(),
+                });
+            }
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || err.raw_os_error() == Some(libc::ENOTDIR) => {}
+            Err(_) => {
+                return Err(InstallError::ReservedHistoryNamespace {
+                    path: path.to_path_buf(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Expands a literal `~` or `~/` prefix using the authoritative account home rule.
 /// Literal non-tilde paths never resolve the account home.
 pub fn expand_explicit_path(raw: &Path, env: &ResolveEnv<'_>) -> Result<PathBuf, InstallError> {
-    if raw == Path::new("~") {
-        return resolve_account_home(env);
-    }
-    if let Ok(stripped) = raw.strip_prefix("~/") {
-        return Ok(resolve_account_home(env)?.join(stripped));
-    }
-    Ok(raw.to_path_buf())
+    let expanded = if raw == Path::new("~") {
+        resolve_account_home(env)?
+    } else if let Ok(stripped) = raw.strip_prefix("~/") {
+        resolve_account_home(env)?.join(stripped)
+    } else {
+        raw.to_path_buf()
+    };
+    check_not_sealed_history_path(&expanded, env)?;
+    Ok(expanded)
 }
 
 pub fn validated_xdg(
@@ -760,9 +826,12 @@ pub fn plan_install_roots(
         }
         None => {
             let sr = default_state_root(env)?;
+            check_not_sealed_history_path(&sr, env)?;
             (sr.join("xmsg.db"), sr, false)
         }
     };
+    check_not_sealed_history_path(&db_path, env)?;
+    check_not_sealed_history_path(&state_root, env)?;
 
     let (enroll_state_dir, enroll_explicit) = match &req.enroll_state {
         Some(raw) => (expand_explicit_path(raw, env)?, true),
@@ -950,9 +1019,12 @@ pub fn resolve_install(
         }
         None => {
             let sr = default_state_root(env)?;
+            check_not_sealed_history_path(&sr, env)?;
             (sr.join("xmsg.db"), sr, false)
         }
     };
+    check_not_sealed_history_path(&db_path, env)?;
+    check_not_sealed_history_path(&state_root, env)?;
 
     // 2. Resolve enrollment state dir and optional explicit peers file.
     let (enroll_state_dir, enroll_explicit) = match &req.enroll_state {

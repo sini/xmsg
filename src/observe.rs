@@ -531,6 +531,18 @@ impl Drop for Observer {
 
 type JournalResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS observer_meta (
+             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+             epoch TEXT NOT NULL, node TEXT NOT NULL,
+             capacity INTEGER NOT NULL, ttl INTEGER NOT NULL, queue INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS observer_events (
+             sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+             observed_at INTEGER NOT NULL, bytes INTEGER NOT NULL, payload TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS observer_events_age ON observer_events(observed_at);
+         PRAGMA user_version=1;";
+
 fn open_journal(
     path: &Path,
     node: &str,
@@ -584,19 +596,7 @@ fn open_journal(
     }
     conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;")?;
     let tx = conn.transaction()?;
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS observer_meta (
-             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-             epoch TEXT NOT NULL, node TEXT NOT NULL,
-             capacity INTEGER NOT NULL, ttl INTEGER NOT NULL, queue INTEGER NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS observer_events (
-             sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-             observed_at INTEGER NOT NULL, bytes INTEGER NOT NULL, payload TEXT NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS observer_events_age ON observer_events(observed_at);
-         PRAGMA user_version=1;",
-    )?;
+    tx.execute_batch(SCHEMA)?;
     let existing: Option<(String, i64)> = tx
         .query_row(
             "SELECT node,queue FROM observer_meta WHERE singleton=1",

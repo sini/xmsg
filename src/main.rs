@@ -131,6 +131,9 @@ enum Commands {
     /// Capture or verify an online state-only SQLite backup
     Backup(xmsg::backup::BackupArgs),
 
+    /// Initialize, import, inspect, or resume a sealed-history root
+    History(xmsg::backup::history::HistoryArgs),
+
     /// Node-side public observer selection
     Observe(ObserveArgs),
 }
@@ -839,6 +842,7 @@ fn main_from_args(
                 );
             }
         }
+        Commands::History(args) => xmsg::backup::history::run_cli(args)?,
         Commands::Watch(args) => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -1740,6 +1744,19 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
         return Err(
             "--enroll-listen, --enroll-ca-dir and --enroll-policy must be supplied together".into(),
         );
+    }
+    {
+        let lookup = xmsg::install_paths::SystemHomeLookup;
+        let resolve_env = xmsg::install_paths::ResolveEnv::from_process(&lookup);
+        xmsg::backup::history::check_raw_paths_not_sealed(
+            &[
+                args.db_path.as_deref(),
+                args.enroll_ca_dir.as_deref(),
+                args.enroll_state.as_deref(),
+                args.peers_file.as_deref(),
+            ],
+            &resolve_env,
+        )?;
     }
     if let Some(directory) = &args.enroll_ca_dir {
         use xmsg::enroll::Clock;

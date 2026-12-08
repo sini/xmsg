@@ -517,6 +517,24 @@ with `pairing.caller_indeterminate`). **No MCP tool** exposes pairing reads or m
 | `xmsg pair block <peer-id> [--note TEXT]` | Durably block a device across all grants and cancel its open intents (does not free grant slots). |
 | `xmsg pair unblock <peer-id>` | Lift a device block only when the interim no-restore proof holds (otherwise refuses `pairing.unblock_would_restore`). |
 
+## State-only backup and sealed history (`xmsg backup`, `xmsg history`)
+
+`xmsg backup <dir> [--verify] [--db-path <path>] [--collector-dir <dir>]` captures a verified
+online state-only SQLite snapshot (`primary`, optional `observe`, and optional `collector`), refusing
+symlinks, group/world-readable modes, and hot rollback journals (`SQLITE_READONLY_ROLLBACK`).
+`authority.sqlite`, `enroll/`, `peers.json`, `leaf_keys`, `install/claude`, `staging-cache`, and
+`executor` state are excluded (local POSIX only; no k8s/gVisor restore claim).
+
+`xmsg history` manages owner-controlled sealed-history roots under `~/.local/share/xmsg/sealed-history/`
+(never on active database or CA paths):
+
+| Command | Effect |
+|---|---|
+| `xmsg history init <root>` | Initialize an empty sealed-history root inside the reserved namespace with an `XHST` ledger. |
+| `xmsg history import <root> --from <backup-dir> --set-id <id>` | Verify a local backup set against the compiled C2 schema catalog and seal it read-only (`0400`) without touching active paths. |
+| `xmsg history inspect <root> --set-id <id>` | Validate the full `XHST` receipt chain and open committed sealed members read-only (`?immutable=1`). |
+| `xmsg history resume <root>` | Complete or roll back an interrupted history publication. |
+
 ## MCP server tools (`xmsg mcp`)
 
 `xmsg mcp` gives eight tools over stdio JSON-RPC (`read_attachment`, `list`, `tag`, `send`,

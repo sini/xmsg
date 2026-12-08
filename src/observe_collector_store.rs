@@ -184,6 +184,7 @@ pub struct Store {
     clock: EpochClock,
     mono_clock: MonoClock,
     limits: Limits,
+    _capture_lease: Option<crate::runtime_lock::CaptureLease>,
 }
 #[derive(Clone, Copy)]
 struct Limits {
@@ -521,6 +522,28 @@ fn transaction<T>(
     }
     result
 }
+pub const COLLECTOR_BASE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS nodes(node TEXT PRIMARY KEY,epoch TEXT,scope TEXT,next INTEGER NOT NULL DEFAULT 0,snapshot BLOB,snapshot_receipt INTEGER,snapshot_base INTEGER,snapshot_fingerprint BLOB,gaps TEXT NOT NULL DEFAULT '[]',truncated INTEGER NOT NULL DEFAULT 0,backfill INTEGER NOT NULL DEFAULT 1); CREATE TABLE IF NOT EXISTS events(node TEXT NOT NULL,epoch TEXT NOT NULL,sequence INTEGER NOT NULL,json BLOB NOT NULL,receipt INTEGER NOT NULL,base INTEGER NOT NULL,bytes INTEGER NOT NULL,PRIMARY KEY(node,epoch,sequence)); CREATE INDEX IF NOT EXISTS retention ON events(node,base,receipt,epoch,sequence);";
+
+pub fn init_collector_schema_for_catalog(c: &Connection) -> Result<(), rusqlite::Error> {
+    c.execute_batch(COLLECTOR_BASE_SCHEMA)?;
+    for (table, column, ty) in [
+        ("events", "origin_hub", "TEXT"),
+        ("nodes", "snapshot_origin_hub", "TEXT"),
+        ("nodes", "snapshot_activity", "BLOB"),
+        ("nodes", "display_name", "TEXT"),
+        ("nodes", "last_activity", "INTEGER"),
+    ] {
+        let columns = c
+            .prepare(&format!("PRAGMA table_info({table})"))?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !columns.iter().any(|name| name == column) {
+            c.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"))?;
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(
         state_dir: &Path,
@@ -631,6 +654,12 @@ impl Store {
                 return Err(StoreError::Invalid);
             }
         }
+        {
+            let lookup = crate::install_paths::SystemHomeLookup;
+            let env = crate::install_paths::ResolveEnv::from_process(&lookup);
+            crate::install_paths::check_not_sealed_history_path(state_dir, &env)
+                .map_err(|_| StoreError::UnsafePath)?;
+        }
         crate::agent::ensure_secure_socket_dir(state_dir, unsafe { libc::geteuid() })
             .map_err(|_| StoreError::UnsafePath)?;
         let m = fs::symlink_metadata(state_dir).map_err(|_| StoreError::UnsafePath)?;
@@ -638,6 +667,8 @@ impl Store {
             return Err(StoreError::UnsafePath);
         }
         let db = state_dir.join("collector.sqlite");
+        let capture_lease = crate::runtime_lock::CaptureLease::try_acquire_shared_if_enrolled(&db)
+            .map_err(|_| StoreError::UnsafePath)?;
         let journal = state_dir.join("collector.sqlite-journal");
         let db_cap = (limits.pages as u64)
             .checked_mul(4096)
@@ -699,7 +730,7 @@ impl Store {
             return Err(StoreError::Storage);
         }
         check_engine(rusqlite::version())?;
-        c.execute_batch("CREATE TABLE IF NOT EXISTS nodes(node TEXT PRIMARY KEY,epoch TEXT,scope TEXT,next INTEGER NOT NULL DEFAULT 0,snapshot BLOB,snapshot_receipt INTEGER,snapshot_base INTEGER,snapshot_fingerprint BLOB,gaps TEXT NOT NULL DEFAULT '[]',truncated INTEGER NOT NULL DEFAULT 0,backfill INTEGER NOT NULL DEFAULT 1); CREATE TABLE IF NOT EXISTS events(node TEXT NOT NULL,epoch TEXT NOT NULL,sequence INTEGER NOT NULL,json BLOB NOT NULL,receipt INTEGER NOT NULL,base INTEGER NOT NULL,bytes INTEGER NOT NULL,PRIMARY KEY(node,epoch,sequence)); CREATE INDEX IF NOT EXISTS retention ON events(node,base,receipt,epoch,sequence);")?;
+        c.execute_batch(COLLECTOR_BASE_SCHEMA)?;
         c.execute_batch("BEGIN IMMEDIATE")?;
         let migration = (|| -> Result<(), StoreError> {
             for (table, column, ty) in [
@@ -833,6 +864,7 @@ impl Store {
             clock,
             mono_clock,
             limits,
+            _capture_lease: capture_lease,
         };
         store.maintain()?;
         Ok(store)

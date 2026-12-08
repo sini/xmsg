@@ -64,6 +64,13 @@ When endpoints are unpinned, `serve` also probes legacy runtime sockets read-onl
 (`$XDG_RUNTIME_DIR/xmsg/`, or `DARWIN_USER_TEMP_DIR/xmsg/` on macOS, plus the leaf sibling
 `agent.sock`) and refuses with `LegacyListener` if an older daemon is still listening there.
 
+> **State-only online backup vs. stopped-state move:** `xmsg backup` and `xmsg history`
+> capture and inspect a **state-only** SQLite snapshot (`primary`, optional `observe`, and
+> optional `collector`) into an isolated sealed-history root (`~/.local/share/xmsg/sealed-history/`).
+> A state-only snapshot excludes `authority.sqlite`, `enroll/`, `peers.json`, `leaf_keys`,
+> `install/claude`, `staging-cache`, and `executor` state, so it cannot serve as the complete
+> directory backup, identity transfer, or rollback bundle for the stopped-state move above.
+
 ## Moving state safely while the daemon is stopped
 
 If you want to adopt the new platform state root (for example, moving macOS state from
