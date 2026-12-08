@@ -1585,6 +1585,7 @@ async fn msgbody_collector_client_never_logs_a_fetched_body() {
 async fn remote_executor_poll_floor_is_enforced_on_startup() {
     let mut fixture = Fixture::new().await;
     let node = fixture.config["sources"][0]["node"].clone();
+    fixture.config.as_object_mut().unwrap().remove("auth");
     fixture.config["mission_control"] = json!({
         "public_origin":"https://collector.example",
         "issuer":"https://owner.invalid",
