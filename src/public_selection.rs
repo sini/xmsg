@@ -64,10 +64,25 @@ pub struct Config {
     /// `(profile_id, profile_revision, pid, proc_start)` per launch: same-UID attribution.
     #[serde(default)]
     pub launch_journal: Option<PathBuf>,
+    #[serde(default = "default_public_read_slots")]
+    pub public_read_slots: usize,
+    #[serde(default = "default_public_reads_per_minute")]
+    pub public_reads_per_minute: usize,
 }
 
 fn default_rules() -> BTreeSet<Rule> {
     BTreeSet::from([Rule::Repo])
+}
+
+pub const DEFAULT_PUBLIC_READ_SLOTS: usize = 8;
+pub const DEFAULT_PUBLIC_READS_PER_MINUTE: usize = 60;
+
+fn default_public_read_slots() -> usize {
+    DEFAULT_PUBLIC_READ_SLOTS
+}
+
+fn default_public_reads_per_minute() -> usize {
+    DEFAULT_PUBLIC_READS_PER_MINUTE
 }
 
 impl Config {
@@ -87,6 +102,14 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.public_read_slots == 0
+            || self.public_read_slots > DEFAULT_PUBLIC_READ_SLOTS
+            || self.public_reads_per_minute == 0
+        {
+            return Err(format!(
+                "public selection: public_read_slots must be in 1..={DEFAULT_PUBLIC_READ_SLOTS} and public_reads_per_minute must be > 0"
+            ));
+        }
         let boundaries = std::iter::once(&self.label_boundary).chain(&self.cli_override_boundary);
         if self.public_roots.len() + self.private_roots.len() > MAX_ENTRIES
             || boundaries

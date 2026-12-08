@@ -514,11 +514,20 @@ limits, separate from the owner's: a quarter of `pending_handshakes_global`,
 a per-source cap keyed on the TCP peer address unless `trusted_proxy_header`
 names a header your proxy sets, a global sign-in rate, and a token-exchange
 limit. Community WebSocket connections take at most a quarter of
-`connections_global`, reserving the rest for the owner. Content reads are
-keyed by principal (default 10 reads and 512 KiB per minute per person, 120
-reads and 4 MiB per minute globally, and 64 KiB per page), and each node serves
-public reads from a dedicated `public_read_slots` pool capped at 60 reads per
-minute so owner exports never wait on community traffic. Setting `enable` back to `false` revokes every community session at the
+`connections_global`, reserving the rest for the owner. Content reads
+(X7 replies and harness transcripts) are keyed by principal (default 10 reads
+and 512 KiB per minute per person, 120 reads and 4 MiB per minute globally, and
+64 KiB per page with `content_page_max_bytes` enforced to at least 32 KiB,
+matching the node's 32 KiB public page bound). `public_roster` subscriptions
+and snapshots are metadata, bounded by `client_messages_per_sec` and the
+connection cap. Each node serves public reads (direct and relayed) from a
+dedicated `public_read_slots` pool (default 8 concurrent, max 8, and 60 reads per
+minute by default via `public_reads_per_minute`, configurable in the node's
+public-selection config) with a separate `observe-public:<peer>` rate bucket and
+separate `public_readers` harness lock so direct and leaf owner exports do not
+contend with community traffic. (On relayed reads, the hub's per-leaf
+single-flight pair and waiter slots are still shared, so a public relayed read
+can make an owner relayed read to the same leaf return Busy for up to 5 s.) Setting `enable` back to `false` revokes every community session at the
 next start.
 
 The planned `public_roster` WebSocket capability shows selected generations and

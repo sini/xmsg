@@ -411,14 +411,22 @@ async fn session(
                             "v": 1, "type": "harness_transcript", "re": id,
                             "node": node, "session": session, "page": capture.page,
                         }).to_string();
+                        let mut byte_refused = false;
                         match send_audited_frame(&mut socket, &writer, &[&node], payload, None, |state, bytes| {
                             if community {
-                                capture.complete_public(&issuer, &hub, state, &record, bytes)
+                                match capture.complete_public(&issuer, &hub, state, &record, bytes) {
+                                    Ok(()) => true,
+                                    Err(refused) => {
+                                        byte_refused = refused == Code::RateLimited;
+                                        false
+                                    }
+                                }
                             } else {
                                 capture.complete(&hub, state, &record, bytes)
                             }
                         }).await {
                             Ok(()) => continue,
+                            Err(WriteFailure::ScopeBeforeHandoff) if byte_refused => Code::RateLimited,
                             Err(WriteFailure::ScopeBeforeHandoff) => Code::NotFoundOrDenied,
                             Err(WriteFailure::Ended) => break,
                         }

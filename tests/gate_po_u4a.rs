@@ -63,6 +63,8 @@ fn setup_node(node: &str, peer_cfg: PeerConfig) -> (TempDir, Arc<FedState>, Conf
         name_patterns: Vec::new(),
         cli_override_boundary: None,
         launch_journal: None,
+        public_read_slots: xmsg::public_selection::DEFAULT_PUBLIC_READ_SLOTS,
+        public_reads_per_minute: xmsg::public_selection::DEFAULT_PUBLIC_READS_PER_MINUTE,
     };
     (dir, fed, cfg)
 }
@@ -972,6 +974,8 @@ async fn u4a_m12_leaf_observe_public_opt_in_and_m13_no_config_refusal() {
         name_patterns: Vec::new(),
         cli_override_boundary: None,
         launch_journal: None,
+        public_read_slots: xmsg::public_selection::DEFAULT_PUBLIC_READ_SLOTS,
+        public_reads_per_minute: xmsg::public_selection::DEFAULT_PUBLIC_READS_PER_MINUTE,
     };
     {
         let mut db = fed_leaf.db.lock().unwrap();
@@ -1231,6 +1235,8 @@ fn u4a_b_dead_process_before_reconcile_does_not_stamp() {
         name_patterns: Vec::new(),
         cli_override_boundary: None,
         launch_journal: None,
+        public_read_slots: xmsg::public_selection::DEFAULT_PUBLIC_READ_SLOTS,
+        public_reads_per_minute: xmsg::public_selection::DEFAULT_PUBLIC_READS_PER_MINUTE,
     };
     let mut child = std::process::Command::new("sleep")
         .arg("60")
@@ -1314,6 +1320,8 @@ fn u4a_b_after_reboot_boot_id_mismatch_does_not_stamp() {
         name_patterns: Vec::new(),
         cli_override_boundary: None,
         launch_journal: None,
+        public_read_slots: xmsg::public_selection::DEFAULT_PUBLIC_READ_SLOTS,
+        public_reads_per_minute: xmsg::public_selection::DEFAULT_PUBLIC_READS_PER_MINUTE,
     };
     let mut observation = obs(&dir, "pub-boot", "g1", "pub/p");
     observation.pid = Some(4242);
@@ -1364,6 +1372,8 @@ fn gate531_cfg(dir: &TempDir) -> Config {
         name_patterns: Vec::new(),
         cli_override_boundary: None,
         launch_journal: None,
+        public_read_slots: xmsg::public_selection::DEFAULT_PUBLIC_READ_SLOTS,
+        public_reads_per_minute: xmsg::public_selection::DEFAULT_PUBLIC_READS_PER_MINUTE,
     }
 }
 

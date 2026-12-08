@@ -447,18 +447,51 @@ pub fn project_public_replies(
         let (text, truncated) = truncate_reply_text(&rec.text);
         let replier =
             render_public_replier(conn, config, local_node, &rec.replier_session_id, mode);
-        let item = PublicReplyItem {
+        let mut item = PublicReplyItem {
             seq: rec.seq,
             created_at: rec.created_at,
             replier,
             text,
             truncated,
         };
-        let item_bytes = serde_json::to_vec(&item)
+        let mut item_bytes = serde_json::to_vec(&item)
             .map(|b| b.len())
             .unwrap_or(MAX_REPLY_TEXT_BYTES + 256)
             + 1;
-        if total_bytes + item_bytes > MAX_REPLY_RESPONSE_BYTES {
+        if held_items.is_empty() && total_bytes + item_bytes > crate::transcript::WIRE_PAGE_BYTES {
+            let cap = crate::transcript::WIRE_PAGE_BYTES.saturating_sub(256);
+            let full = item.text;
+            let mut lo = 0usize;
+            let mut hi = full.len();
+            let mut best = 0usize;
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let mut end = mid;
+                while end > 0 && !full.is_char_boundary(end) {
+                    end -= 1;
+                }
+                item.text = full[..end].to_owned();
+                item.truncated = true;
+                let len = serde_json::to_vec(&item)
+                    .map(|b| b.len() + 1)
+                    .unwrap_or(usize::MAX);
+                if len <= cap {
+                    best = end;
+                    lo = mid + 1;
+                } else {
+                    if mid == 0 {
+                        break;
+                    }
+                    hi = mid - 1;
+                }
+            }
+            item.text = full[..best].to_owned();
+            item.truncated = true;
+            item_bytes = serde_json::to_vec(&item)
+                .map(|b| b.len() + 1)
+                .unwrap_or(cap);
+        }
+        if total_bytes + item_bytes > crate::transcript::WIRE_PAGE_BYTES {
             has_more = true;
             break;
         }

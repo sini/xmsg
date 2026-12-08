@@ -5357,6 +5357,8 @@ async fn rs1a_targets_on_both_hops_and_validate_dto_transport_arms() {
             name_patterns: Vec::new(),
             cli_override_boundary: None,
             launch_journal: None,
+            public_read_slots: xmsg::public_selection::DEFAULT_PUBLIC_READ_SLOTS,
+            public_reads_per_minute: xmsg::public_selection::DEFAULT_PUBLIC_READS_PER_MINUTE,
         };
         let pid = std::process::id();
         let live = std::path::Path::new(xmsg::process::LIVE_PROC_ROOT);
@@ -5661,6 +5663,8 @@ fn g538_seed_public(f: &RelayFixture, token: &str) -> xmsg::public_selection::Co
         name_patterns: Vec::new(),
         cli_override_boundary: None,
         launch_journal: None,
+        public_read_slots: xmsg::public_selection::DEFAULT_PUBLIC_READ_SLOTS,
+        public_reads_per_minute: xmsg::public_selection::DEFAULT_PUBLIC_READS_PER_MINUTE,
     };
     let mut db = f.leaf_state.db.lock().unwrap();
     let now = xmsg::storage::now_epoch_secs();
@@ -6693,6 +6697,70 @@ async fn g538_canaries_transcript_roster_denied_session() {
     assert_eq!(
         g538_count(&all, &t_transcript) + g538_count(&all, &t_denied) + g538_count(&all, &t_label),
         0
+    );
+}
+
+#[tokio::test]
+async fn u5a_leaf_and_hub_public_bucket_split() {
+    let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+
+    // M18: leaf rate_limiter splits observe-public:<peer> from observe:<peer>.
+    let f = RelayFixture::new().await;
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]["observe_transcript"] = json!(true);
+        c["peers"][&f.collector.node]["observe_public"] = json!(true);
+    });
+    let mut public = policy_control(&f);
+    public.read = xmsg::observe_relay::Kind::Reply;
+    public.query = "v=2&message_id=m1&audience=public&private_counterparty=masked".into();
+    let owner = policy_control(&f);
+    for _ in 0..600 {
+        let _ = xmsg::observe_relay::test_hooks::admit_control(
+            &f.leaf_state,
+            &f.hub.node,
+            &f.hub.cert,
+            ip,
+            &public,
+        );
+    }
+    let owner_after_public = xmsg::observe_relay::test_hooks::admit_control(
+        &f.leaf_state,
+        &f.hub.node,
+        &f.hub.cert,
+        ip,
+        &owner,
+    );
+    assert_eq!(
+        owner_after_public, 200,
+        "M18: public reads must not drain the owner bucket at the leaf"
+    );
+
+    // M19: hub rate_limiter splits observe-public:<peer> from observe:<peer>.
+    let (hub_f, _addr, listener) = push_fixture(true).await;
+    drop(listener);
+    let pub_uri = format!("{}?v=2&message_id=m1&audience=public", hub_f.uri("reply"));
+    let mut pub_limited = false;
+    for _ in 0..620 {
+        let (st, _) = hub_f
+            .request(&hub_f.collector, "GET", &pub_uri, vec![], &[])
+            .await;
+        if st == 429 {
+            pub_limited = true;
+            break;
+        }
+        assert_eq!(
+            st, 503,
+            "M19: hub public read before limit must reach leaf dial (503)"
+        );
+    }
+    assert!(pub_limited, "M19: hub public bucket must exhaust");
+    let owner_snap_uri = format!("{}?v=2", hub_f.uri("snapshot"));
+    let (st, _) = hub_f
+        .request(&hub_f.collector, "GET", &owner_snap_uri, vec![], &[])
+        .await;
+    assert_eq!(
+        st, 503,
+        "M19: hub public reads must not drain the owner bucket (expected 503, got {st})"
     );
 }
 

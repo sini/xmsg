@@ -70,6 +70,8 @@ fn setup_node(node: &str, peer_cfg: PeerConfig) -> (TempDir, Arc<FedState>, Conf
         name_patterns: Vec::new(),
         cli_override_boundary: None,
         launch_journal: None,
+        public_read_slots: xmsg::public_selection::DEFAULT_PUBLIC_READ_SLOTS,
+        public_reads_per_minute: xmsg::public_selection::DEFAULT_PUBLIC_READS_PER_MINUTE,
     };
     (dir, fed, cfg)
 }
@@ -1410,6 +1412,8 @@ async fn u4b_m12_relay_leaf_read_observe_public_and_c6_mapping() {
         name_patterns: Vec::new(),
         cli_override_boundary: None,
         launch_journal: None,
+        public_read_slots: xmsg::public_selection::DEFAULT_PUBLIC_READ_SLOTS,
+        public_reads_per_minute: xmsg::public_selection::DEFAULT_PUBLIC_READS_PER_MINUTE,
     };
     let agy_conv = dir.path().join("agy-conv");
     std::fs::create_dir_all(&agy_conv).unwrap();

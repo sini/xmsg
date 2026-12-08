@@ -70,7 +70,7 @@ impl Default for CommunityConfig {
 }
 
 impl CommunityConfig {
-    pub(super) fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         (1..=3_650).contains(&self.idle_purge_days)
             && (1..=64).contains(&self.records_per_principal)
             && (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.pending_flows)
@@ -83,7 +83,7 @@ impl CommunityConfig {
                 .is_none_or(|name| hyper::header::HeaderName::from_bytes(name.as_bytes()).is_ok())
             && self.content_reads_per_principal_per_min > 0
             && self.content_reads_per_minute >= self.content_reads_per_principal_per_min
-            && self.content_page_max_bytes > 0
+            && self.content_page_max_bytes >= crate::transcript::WIRE_PAGE_BYTES
             && self.content_bytes_per_principal_per_min >= self.content_page_max_bytes
             && self.content_bytes_per_minute >= self.content_bytes_per_principal_per_min
     }

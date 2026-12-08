@@ -706,6 +706,8 @@ async fn u4b_community_ws_e2e_collector_read_and_handoff_refusal() {
         name_patterns: Vec::new(),
         cli_override_boundary: None,
         launch_journal: None,
+        public_read_slots: crate::public_selection::DEFAULT_PUBLIC_READ_SLOTS,
+        public_reads_per_minute: crate::public_selection::DEFAULT_PUBLIC_READS_PER_MINUTE,
     };
     let obs = crate::public_selection::observe(&fed);
     {
@@ -1082,14 +1084,161 @@ mod u4a_handoff_and_refusal_tests {
 }
 
 mod u5a_budgets {
-    use super::viewer_tests::{connect, hello};
+    use super::viewer_tests::{connect, hello, receive, send_json};
     use super::*;
     use crate::mission_control::authority;
     use crate::mission_control::budgets::{Budgets, Mode};
     use crate::mission_control::community_login::{LoginBudget, Refused as LoginRefused};
     use crate::mission_control::limits::ReadLimits;
+    use crate::mission_control::public_projection::{Poll, PrivateCounterparty};
+    use crate::mission_control::upstream::TranscriptFetcher;
+    use axum::body::Body;
+    use axum::http::{Request as HttpRequest, StatusCode as HttpStatusCode};
     use std::net::{IpAddr, Ipv4Addr};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
+    use tower::ServiceExt;
+
+    fn make_fed_node(
+        dir: &tempfile::TempDir,
+        rate_burst: u32,
+    ) -> (Arc<crate::fed::FedState>, Vec<u8>, String, String, String) {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::storage::init_db(&conn).unwrap();
+        conn.execute_batch(crate::public_selection::SCHEMA).unwrap();
+        let hub_uri = "spiffe://xmsg.test/host/hub/user/owner";
+        let leaf_uri = "spiffe://xmsg.test/host/u5-node/user/owner";
+        let relayed_uri = "spiffe://xmsg.test/host/relayed/user/owner";
+        let make_uri_cert = |uri: &str| {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+            params
+                .subject_alt_names
+                .push(rcgen::SanType::URI(uri.try_into().unwrap()));
+            params.self_signed(&key).unwrap().der().to_vec()
+        };
+        let hub_cert_der = make_uri_cert(hub_uri);
+        let leaf_cert_der = make_uri_cert(leaf_uri);
+        let collector_cert = rcgen::generate_simple_self_signed(vec!["collector".into()]).unwrap();
+        let collector_pin = crate::fed::spki_sha256_from_der(collector_cert.cert.der()).unwrap();
+        let mut peers = crate::fed::PeersMap::default();
+        let relayed_name = crate::node::node_name_from_uri(relayed_uri).unwrap();
+        for (name, pin, identities, leaf) in [
+            ("collector", Some(collector_pin), None, false),
+            ("hub", None, Some(vec![hub_uri.to_owned()]), true),
+            (
+                relayed_name.as_str(),
+                None,
+                Some(vec![relayed_uri.to_owned()]),
+                false,
+            ),
+        ] {
+            peers
+                .insert(crate::fed::PeerConfig {
+                    name: name.into(),
+                    address: "127.0.0.1:1".into(),
+                    pin,
+                    ca: None,
+                    identities,
+                    allow: vec!["observe".into()],
+                    observe_labels: false,
+                    observe_transcript: true,
+                    observe_public: true,
+                    observe_public_overrides: false,
+                    from: None,
+                    leaf,
+                    principals: Vec::new(),
+                    targets: None,
+                    dial: None,
+                })
+                .unwrap();
+        }
+        peers.reverse_observe.leaf_enabled = true;
+        peers
+            .reverse_observe
+            .routes
+            .push(crate::observe_relay::Route {
+                hub: hub_uri.to_owned(),
+                leaf: leaf_uri.to_owned(),
+                collector: relayed_uri.to_owned(),
+            });
+        let fed = Arc::new(crate::fed::FedState {
+            discovery: Default::default(),
+            node_name: "u5-node".into(),
+            peers: Arc::new(peers).into(),
+            cert_der: leaf_cert_der.clone(),
+            cert_chain_der: vec![leaf_cert_der],
+            key_der: vec![],
+            rate_limiter: Arc::new(crate::fed::RateLimiter::new(rate_burst, 60)),
+            db: Arc::new(std::sync::Mutex::new(conn)),
+            sessions_dirs: vec![dir.path().join("sessions")],
+            agy_config: crate::agy::AgyConfig {
+                presence_dir: dir.path().join("presence"),
+                brain_dir: dir.path().join("brain"),
+                proc_root: dir.path().join("proc"),
+                ..Default::default()
+            },
+            agy_store: crate::agy::new_agy_store(),
+            pi_store: crate::pi::new_pi_store(),
+            pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+            svc_store: crate::svc::new_svc_store(),
+            svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+            notify_tx: tokio::sync::broadcast::channel(16).0,
+            max_body: 65536,
+            max_attachment_bytes: 1024 * 1024,
+            is_leaf: false,
+            leaf_principal: None,
+            outbound_replies_pushed: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            dynamic_tls: Default::default(),
+            reply_ttl: Duration::from_secs(60),
+            list_queries: Default::default(),
+        });
+        (
+            fed,
+            hub_cert_der,
+            hub_uri.to_owned(),
+            leaf_uri.to_owned(),
+            relayed_uri.to_owned(),
+        )
+    }
+
+    async fn fed_request(
+        fed: &Arc<crate::fed::FedState>,
+        method: &str,
+        uri: &str,
+        body: Option<Vec<u8>>,
+    ) -> HttpStatusCode {
+        let app = crate::fed::build_fed_router(fed.clone());
+        let peers = fed.current_peers();
+        let peer = peers.get_peer_config("collector").unwrap();
+        let mut req = HttpRequest::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(body.map_or_else(Body::empty, Body::from))
+            .unwrap();
+        let pin = peer.pin.clone().unwrap();
+        req.extensions_mut()
+            .insert(Arc::new(crate::fed::AuthenticatedPeer {
+                leaf_authority: crate::fed::LeafAuthority {
+                    pin: pin.clone(),
+                    uris: Vec::new(),
+                    not_after: i64::MAX,
+                    mode: crate::fed::AdmissionMode::Pin,
+                },
+                name: "collector".to_owned(),
+                pin,
+                uri: None,
+                certificate_has_uri: false,
+                user: String::new(),
+                remote_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            }));
+        req.extensions_mut()
+            .insert(crate::observe_fed::TlsAdmission {
+                peers,
+                config: peer,
+            });
+        app.oneshot(req).await.unwrap().status()
+    }
 
     fn owner_claims(iss: &str) -> VerifiedClaims {
         VerifiedClaims {
@@ -1213,21 +1362,221 @@ mod u5a_budgets {
         );
         let mut owner_ws = connect(&fixture, &owner_cookie).await.unwrap();
         hello(&mut owner_ws).await;
-        drop((s1.close(None).await, s2.close(None).await));
-
-        // 3. Node public_read_slots reserve: saturate public_read_slots, owner read_slots stays open.
-        let pub_pool = crate::observe_fed::PublicReadSlots::new();
-        let owner_pool = Arc::new(tokio::sync::Semaphore::new(crate::observe_fed::MAX_READS));
-        let mut pub_permits = Vec::new();
-        for _ in 0..8 {
-            pub_permits.push(pub_pool.try_acquire().unwrap());
+        // M9: closing community WS connections releases their cap so they can reconnect.
+        let _ = s1.close(None).await;
+        let _ = s2.close(None).await;
+        drop((s1, s2));
+        let mut reopened_ok = false;
+        for _ in 0..20 {
+            if let Ok(mut s3) = connect(&fixture, &cookies[2]).await {
+                let _ = s3.close(None).await;
+                reopened_ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(pub_pool.try_acquire().is_none());
+        assert!(
+            reopened_ok,
+            "M9: closing community WS connections must release their ¼ cap"
+        );
+
+        // 3. Real node reserve (F1, F2, F3, M6, M7):
+        //    Hold all 8 owner read_slots(&fed); direct and relayed public reply AND
+        //    harness-transcript reads still pass slot admission (not 429).
+        let fed_dir = tempfile::tempdir().unwrap();
+        let (fed, hub_cert, hub_id, leaf_id, collector_id) = make_fed_node(&fed_dir, 60);
+        let owner_pool = crate::observe_fed::read_slots(&fed);
         let mut owner_permits = Vec::new();
         for _ in 0..crate::observe_fed::MAX_READS {
             owner_permits.push(owner_pool.clone().try_acquire_owned().unwrap());
         }
-        drop((pub_permits, owner_permits));
+        let direct_reply = fed_request(
+            &fed,
+            "GET",
+            "/fed/v2/observe/reply?v=2&message_id=m-missing&audience=public",
+            None,
+        )
+        .await;
+        assert_ne!(
+            direct_reply,
+            HttpStatusCode::TOO_MANY_REQUESTS,
+            "M6: direct public reply must not use saturated owner read_slots"
+        );
+        let harness_body = serde_json::to_vec(&json!({
+            "session": "01234567-89ab-cdef-0123-456789abcdef",
+            "scope": "0123456789abcdef0123456789abcdef",
+            "page": 1,
+            "audience": "public",
+        }))
+        .unwrap();
+        let direct_harness = fed_request(
+            &fed,
+            "POST",
+            "/fed/v2/observe/harness-transcript",
+            Some(harness_body),
+        )
+        .await;
+        assert_ne!(
+            direct_harness,
+            HttpStatusCode::TOO_MANY_REQUESTS,
+            "F3: direct public harness-transcript must not use saturated owner read_slots"
+        );
+
+        // Relayed public reply and harness-transcript via observe_relay::test_hooks::project_control (M7, F3):
+        let relay_controls = crate::observe_fed::test_hooks::controls(&fed);
+        let relay_reply = crate::observe_relay::Control {
+            id: "ctrl-reply".into(),
+            hub: hub_id.clone(),
+            leaf: leaf_id.clone(),
+            collector: collector_id.clone(),
+            read: crate::observe_relay::Kind::Reply,
+            query: "v=2&message_id=m-missing&audience=public".into(),
+            remaining_ms: 4000,
+            collector_spki: None,
+        };
+        let r1 = crate::observe_relay::test_hooks::project_control(
+            &fed,
+            "hub",
+            &hub_cert,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &relay_reply,
+        )
+        .await;
+        let relay_harness = crate::observe_relay::Control {
+            id: "ctrl-harness".into(),
+            hub: hub_id.clone(),
+            leaf: leaf_id.clone(),
+            collector: collector_id.clone(),
+            read: crate::observe_relay::Kind::HarnessTranscript,
+            query: serde_json::to_string(&json!({
+                "session": "01234567-89ab-cdef-0123-456789abcdef",
+                "scope": "0123456789abcdef0123456789abcdef",
+                "page": 1,
+                "audience": "public",
+            }))
+            .unwrap(),
+            remaining_ms: 4000,
+            collector_spki: None,
+        };
+        let r2 = crate::observe_relay::test_hooks::project_control(
+            &fed,
+            "hub",
+            &hub_cert,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &relay_harness,
+        )
+        .await;
+        assert_ne!(r1, Err(429), "M7: relayed public reply must not hit 429");
+        assert_ne!(
+            r2,
+            Err(429),
+            "M7/F3: relayed public harness-transcript must not hit 429"
+        );
+        // F7: RS1a push_inner public read must also bypass saturated owner slots.
+        let push_app = crate::fed::build_fed_router(fed.clone());
+        let push_peers = fed.current_peers();
+        let hub_peer = push_peers.get_peer_config("hub").unwrap();
+        let hub_pin = crate::fed::spki_sha256_from_der(&hub_cert).unwrap();
+        let push_body = serde_json::to_vec(&json!({
+            "control": {
+                "id": "ctrl-push",
+                "hub": hub_id.clone(),
+                "leaf": leaf_id,
+                "collector": collector_id,
+                "read": "reply",
+                "query": "v=2&message_id=m-missing&audience=public",
+                "remaining_ms": 4000,
+            }
+        }))
+        .unwrap();
+        let mut push_req = HttpRequest::builder()
+            .method("POST")
+            .uri("/fed/v2/observe/relay/push")
+            .header("content-type", "application/json")
+            .body(Body::from(push_body))
+            .unwrap();
+        push_req
+            .extensions_mut()
+            .insert(Arc::new(crate::fed::AuthenticatedPeer {
+                leaf_authority: crate::fed::LeafAuthority {
+                    pin: hub_pin.clone(),
+                    uris: vec![hub_id.clone()],
+                    not_after: i64::MAX,
+                    mode: crate::fed::AdmissionMode::Ca,
+                },
+                name: "hub".to_owned(),
+                pin: hub_pin,
+                uri: Some(hub_id),
+                certificate_has_uri: true,
+                user: String::new(),
+                remote_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            }));
+        push_req
+            .extensions_mut()
+            .insert(crate::observe_fed::TlsAdmission {
+                peers: push_peers,
+                config: hub_peer,
+            });
+        let push_status = push_app.oneshot(push_req).await.unwrap().status();
+        assert_ne!(
+            push_status,
+            HttpStatusCode::TOO_MANY_REQUESTS,
+            "F7: RS1a push_inner public read must not use saturated owner read_slots"
+        );
+        assert_eq!(
+            relay_controls
+                .read_admissions
+                .load(std::sync::atomic::Ordering::Relaxed),
+            3,
+            "M7/F3/F7: relayed and pushed public reads must bypass saturated owner slots (r1={r1:?}, r2={r2:?}, push={push_status})"
+        );
+        drop(owner_permits);
+
+        // F1 + F2: 60 public reads through build_fed_router hit 429 on #61 (strong registry),
+        // and owner snapshot/reply still get 200 (separate observe-public:<peer> bucket).
+        let (fed_rate, _, _, _, _) = make_fed_node(&fed_dir, 60);
+        for i in 0..60 {
+            let st = fed_request(
+                &fed_rate,
+                "GET",
+                &format!("/fed/v2/observe/reply?v=2&message_id=m-{i}&audience=public"),
+                None,
+            )
+            .await;
+            assert_ne!(
+                st,
+                HttpStatusCode::TOO_MANY_REQUESTS,
+                "public read #{i} should pass before 60/min"
+            );
+        }
+        let over = fed_request(
+            &fed_rate,
+            "GET",
+            "/fed/v2/observe/reply?v=2&message_id=m-61&audience=public",
+            None,
+        )
+        .await;
+        assert_eq!(
+            over,
+            HttpStatusCode::TOO_MANY_REQUESTS,
+            "F1: 61st public read through build_fed_router must return 429"
+        );
+        assert_eq!(
+            fed_request(&fed_rate, "GET", "/fed/v2/observe/snapshot?v=2", None).await,
+            HttpStatusCode::OK,
+            "F2: owner snapshot must stay 200 after 60 public reads"
+        );
+        assert_eq!(
+            fed_request(
+                &fed_rate,
+                "GET",
+                "/fed/v2/observe/reply?v=2&message_id=m-own",
+                None
+            )
+            .await,
+            HttpStatusCode::OK,
+            "F2: owner reply must stay 200 after 60 public reads"
+        );
     }
 
     #[tokio::test]
@@ -1237,8 +1586,9 @@ mod u5a_budgets {
         let mut settings = tests::config(&oidc.issuer());
         settings.community.enable = true;
         settings.community.content_reads_per_principal_per_min = 10;
-        settings.community.content_page_max_bytes = 512;
-        settings.community.content_bytes_per_principal_per_min = 1024;
+        settings.community.content_page_max_bytes = crate::transcript::WIRE_PAGE_BYTES;
+        settings.community.content_bytes_per_principal_per_min =
+            2 * crate::transcript::WIRE_PAGE_BYTES;
         let issuer = tests::issuer_with_config(&oidc, &directory, false, settings).await;
         issuer
             .authority
@@ -1289,17 +1639,18 @@ mod u5a_budgets {
             "11th read across the same principal's records must be refused"
         );
         // Byte budget shared across records + per-page cap enforced.
+        let page = crate::transcript::WIRE_PAGE_BYTES;
         assert!(
             budgets
-                .charge_community_bytes(live[0], 513, &issuer.config.community)
+                .charge_community_bytes(live[0], page + 1, &issuer.config.community)
                 .is_err(),
             "page above content_page_max_bytes must be refused"
         );
         budgets
-            .charge_community_bytes(live[0], 512, &issuer.config.community)
+            .charge_community_bytes(live[0], page, &issuer.config.community)
             .unwrap();
         budgets
-            .charge_community_bytes(live[1], 512, &issuer.config.community)
+            .charge_community_bytes(live[1], page, &issuer.config.community)
             .unwrap();
         assert!(
             budgets
@@ -1343,6 +1694,275 @@ mod u5a_budgets {
         let _t1 = trusted.begin(trusted.source(proxy_peer, &h1), now).unwrap();
         let _t2 = trusted.begin(trusted.source(proxy_peer, &h2), now).unwrap();
         assert!(trusted.begin(trusted.source(proxy_peer, &h3), now).is_ok());
+    }
+
+    struct SizedPublicFetcher(usize);
+
+    impl TranscriptFetcher for SizedPublicFetcher {
+        fn fetch_message_body<'a>(
+            &'a self,
+            _node: &'a str,
+            _message_id: &'a str,
+        ) -> crate::mission_control::upstream::MessageBodyFuture<'a> {
+            Box::pin(async { Err(crate::observe_collector_net::Error::Denied) })
+        }
+
+        fn fetch_replies<'a>(
+            &'a self,
+            _node: &'a str,
+            _message_id: &'a str,
+            _after: Option<i64>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            crate::observe_export::ExportRepliesResponse,
+                            crate::observe_collector_net::Error,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Err(crate::observe_collector_net::Error::Denied) })
+        }
+
+        fn fetch_public_replies<'a>(
+            &'a self,
+            node: &'a str,
+            message_id: &'a str,
+            _after: Option<i64>,
+            _private_counterparty: PrivateCounterparty,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            crate::observe_export::PublicRepliesResponse,
+                            crate::observe_collector_net::Error,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            let text = "x".repeat(self.0);
+            Box::pin(async move {
+                Ok(crate::observe_export::PublicRepliesResponse {
+                    v: 2,
+                    node: node.to_owned(),
+                    message_id: message_id.to_owned(),
+                    replies: vec![crate::observe_export::PublicReplyItem {
+                        seq: 1,
+                        created_at: 100,
+                        text,
+                        truncated: false,
+                        replier: "pub-agent".into(),
+                    }],
+                    has_more: false,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn u5a_ws_x7_and_harness_transcript_real_budgets() {
+        // P4: CommunityConfig::valid() enforces content_page_max_bytes >= WIRE_PAGE_BYTES.
+        let too_small = authority::CommunityConfig {
+            content_page_max_bytes: crate::transcript::WIRE_PAGE_BYTES - 1,
+            ..Default::default()
+        };
+        assert!(
+            !too_small.valid(),
+            "P4: content_page_max_bytes < WIRE_PAGE_BYTES must be rejected"
+        );
+
+        // M8: startup validation refuses connections_global < 4 when community providers exist.
+        let oidc = Oidc::new_at(crate::storage::now_epoch_secs()).await;
+        let mut bad_cfg = tests::config(&oidc.issuer());
+        bad_cfg.community.enable = true;
+        bad_cfg.session_limits.connections_global = 3;
+        bad_cfg.community_providers = vec![serde_json::from_value(json!({
+            "id": "fixture",
+            "kind": "oidc",
+            "label": "Fixture",
+            "mints": ["community"],
+            "issuer": "https://community.fixture.test",
+            "client_id": "c",
+            "client_secret_file": "/dev/null",
+            "redirect_uri": "https://collector.example/community/fixture/callback"
+        }))
+        .unwrap()];
+        assert!(
+            bad_cfg.validate().is_err(),
+            "M8: connections_global < 4 with community providers must be refused at startup"
+        );
+
+        // Real WS X7 read rate (M5) + byte charge (M4, M11):
+        let cfg = authority::CommunityConfig {
+            enable: true,
+            content_reads_per_principal_per_min: 10,
+            content_page_max_bytes: crate::transcript::WIRE_PAGE_BYTES,
+            content_bytes_per_principal_per_min: crate::transcript::WIRE_PAGE_BYTES,
+            ..Default::default()
+        };
+        let (_oidc, _dir, _issuer, fixture, cookies, _owner) = setup_ws_fixture(8, cfg).await;
+        let hub = fixture.command_read_hub();
+        hub.public_poll.send_replace(Arc::new(Poll {
+            nodes: vec![crate::mission_control::public_projection::tests::source(
+                "node-a",
+            )],
+        }));
+        // First test byte charging (20 KiB reply -> 1st ok, 2nd exceeds 32 KiB/min -> rate_limited):
+        hub.set_transcript_fetcher(Arc::new(SizedPublicFetcher(20 * 1024)));
+        let mut ws = connect(&fixture, &cookies[0]).await.unwrap();
+        send_json(
+            &mut ws,
+            json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":["public_roster"]}),
+        )
+        .await;
+        let _ = receive(&mut ws).await;
+        send_json(
+            &mut ws,
+            json!({"v":1,"type":"transcript","id":2,"node":"node-a","message_id":"m-b1"}),
+        )
+        .await;
+        assert_eq!(receive(&mut ws).await["type"], "transcript");
+        send_json(
+            &mut ws,
+            json!({"v":1,"type":"transcript","id":3,"node":"node-a","message_id":"m-b2"}),
+        )
+        .await;
+        let byte_refused = receive(&mut ws).await;
+        assert_eq!(
+            byte_refused["type"], "error",
+            "M4/M11: exceeding per-principal minute byte budget must refuse with error: {byte_refused}"
+        );
+        assert_eq!(byte_refused["code"], "rate_limited");
+
+        // Next test 10/min read cap on WS X7 (M5) with small replies and a fresh principal:
+        let mut cfg_reads = authority::CommunityConfig {
+            enable: true,
+            content_reads_per_principal_per_min: 10,
+            ..Default::default()
+        };
+        cfg_reads.content_bytes_per_principal_per_min = 4 * 1024 * 1024;
+        let (_oidc2, _dir2, _issuer2, fixture2, cookies2, _owner2) =
+            setup_ws_fixture(8, cfg_reads).await;
+        let hub2 = fixture2.command_read_hub();
+        hub2.public_poll.send_replace(Arc::new(Poll {
+            nodes: vec![crate::mission_control::public_projection::tests::source(
+                "node-a",
+            )],
+        }));
+        hub2.set_transcript_fetcher(Arc::new(SizedPublicFetcher(16)));
+        let mut ws2 = connect(&fixture2, &cookies2[0]).await.unwrap();
+        send_json(
+            &mut ws2,
+            json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":["public_roster"]}),
+        )
+        .await;
+        let _ = receive(&mut ws2).await;
+        for id in 2..=11u32 {
+            send_json(
+                &mut ws2,
+                json!({"v":1,"type":"transcript","id":id,"node":"node-a","message_id":"m-r"}),
+            )
+            .await;
+            assert_eq!(receive(&mut ws2).await["type"], "transcript");
+        }
+        send_json(
+            &mut ws2,
+            json!({"v":1,"type":"transcript","id":12,"node":"node-a","message_id":"m-r"}),
+        )
+        .await;
+        let read_refused = receive(&mut ws2).await;
+        assert_eq!(
+            read_refused["type"], "error",
+            "M5: 11th WS X7 read for same principal must be refused: {read_refused}"
+        );
+        assert_eq!(read_refused["code"], "rate_limited");
+
+        // F5: node project_public_replies bounds public X7 pages to WIRE_PAGE_BYTES (32 KiB).
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::storage::init_db(&db).unwrap();
+        db.execute_batch(crate::public_selection::SCHEMA).unwrap();
+        let sel_dir = tempfile::tempdir().unwrap();
+        let pub_cwd = sel_dir.path().join("pub/s");
+        std::fs::create_dir_all(&pub_cwd).unwrap();
+        let sel_cfg = crate::public_selection::Config {
+            public_roots: vec![sel_dir.path().join("pub")],
+            private_roots: Vec::new(),
+            rules: std::collections::BTreeSet::from([crate::public_selection::Rule::Repo]),
+            label_boundary: Default::default(),
+            name_patterns: Vec::new(),
+            cli_override_boundary: None,
+            launch_journal: None,
+            public_read_slots: crate::public_selection::DEFAULT_PUBLIC_READ_SLOTS,
+            public_reads_per_minute: crate::public_selection::DEFAULT_PUBLIC_READS_PER_MINUTE,
+        };
+        let key = crate::public_selection::Key::new("pub-s", "g1");
+        crate::public_selection::reconcile(
+            &mut db,
+            &sel_cfg,
+            &[crate::public_selection::Observation {
+                harness: crate::public_selection::Harness::Codex,
+                key: key.clone(),
+                tuple: "t".into(),
+                name: "pub-s".into(),
+                ancestors: Vec::new(),
+                cwd: pub_cwd,
+                position: Some(0),
+                pid: None,
+                proc_start: None,
+                boot_id: None,
+            }],
+            100,
+        )
+        .unwrap();
+        for seq in 1..=6i64 {
+            crate::public_selection::stamp(
+                &db,
+                &format!("reply:{seq}"),
+                std::slice::from_ref(&key),
+            )
+            .unwrap();
+        }
+        let scope = crate::observe_export::Scope::new("n", "collector", None, false).unwrap();
+        let big_text = "a".repeat(16 * 1024);
+        let records: Vec<_> = (1..=6i64)
+            .map(|seq| crate::storage::ReplyRecord {
+                attachments: Vec::new(),
+                seq,
+                message_id: "m-big".into(),
+                created_at: 100 + seq,
+                replier_session_id: "pub-s".into(),
+                text: big_text.clone(),
+                push_outcome: None,
+                pushed_message_id: None,
+                push_error: None,
+                replier: None,
+            })
+            .collect();
+        let (resp, held) = crate::observe_export::project_public_replies(
+            &db,
+            &sel_cfg,
+            &scope,
+            "m-big",
+            Some(&("pub-s".into(), "pub-s".into())),
+            records,
+            PrivateCounterparty::Label,
+        )
+        .unwrap_or_else(|| {
+            panic!("should project");
+        });
+        assert!(
+            resp.has_more,
+            "F5: 6 x 16 KiB replies must paginate at 32 KiB"
+        );
+        assert!(held.len() < 6);
+        let wire_len = serde_json::to_vec(&resp).unwrap().len();
+        assert!(
+            wire_len <= crate::transcript::WIRE_PAGE_BYTES + 1024,
+            "F5: public X7 page ({wire_len} B) must fit inside 64 KiB collector budget"
+        );
     }
 
     #[tokio::test]
@@ -1425,21 +2045,28 @@ mod u5a_budgets {
             }
         }
 
-        // Node public_read_slots saturation: 100 attempts.
-        let pub_pool = crate::observe_fed::PublicReadSlots::new();
-        let owner_pool = Arc::new(tokio::sync::Semaphore::new(crate::observe_fed::MAX_READS));
+        // Node saturation through real build_fed_router: 100 public reply requests.
+        let fed_dir = tempfile::tempdir().unwrap();
+        let (fed, _, _, _, _) = make_fed_node(&fed_dir, 60);
         let mut node_pub_ok = 0usize;
         let mut node_pub_refused = 0usize;
-        for _ in 0..100 {
-            if let Some(_p) = pub_pool.try_acquire() {
-                node_pub_ok += 1;
-            } else {
+        for i in 0..100 {
+            let st = fed_request(
+                &fed,
+                "GET",
+                &format!("/fed/v2/observe/reply?v=2&message_id=m-load-{i}&audience=public"),
+                None,
+            )
+            .await;
+            if st == HttpStatusCode::TOO_MANY_REQUESTS {
                 node_pub_refused += 1;
+            } else {
+                node_pub_ok += 1;
             }
         }
 
-        // Owner control under saturation: 25 upgrades + transcript reads + node read_slots
-        // (within owner's own 30/min upgrades_per_principal_per_min).
+        // Owner control under saturation: 25 real build_fed_router snapshot + reply requests
+        // + WS/Transcript budget checks.
         let owner_rec = issuer
             .authority
             .login_with_grants(
@@ -1454,7 +2081,7 @@ mod u5a_budgets {
             .record;
         let mut owner_latencies_us = Vec::with_capacity(25);
         let mut owner_ok = 0usize;
-        for _ in 0..25 {
+        for i in 0..25 {
             let t0 = Instant::now();
             let _ws = budgets
                 .take(&owner_rec, Mode::Upgrade, &issuer.config.session_limits)
@@ -1462,7 +2089,20 @@ mod u5a_budgets {
             let _tr = budgets
                 .take(&owner_rec, Mode::Transcript, &ReadLimits::default())
                 .unwrap();
-            let _node = owner_pool.clone().try_acquire_owned().unwrap();
+            assert_eq!(
+                fed_request(&fed, "GET", "/fed/v2/observe/snapshot?v=2", None).await,
+                HttpStatusCode::OK
+            );
+            assert_eq!(
+                fed_request(
+                    &fed,
+                    "GET",
+                    &format!("/fed/v2/observe/reply?v=2&message_id=m-own-{i}"),
+                    None
+                )
+                .await,
+                HttpStatusCode::OK
+            );
             owner_latencies_us.push(t0.elapsed().as_nanos() as f64 / 1_000.0);
             owner_ok += 1;
         }
@@ -1496,6 +2136,618 @@ mod u5a_budgets {
                 "owner_p50_us": p50_us,
                 "owner_p99_us": p99_us,
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn d1_d3_m22_public_reply_escaped_truncation_config_bound_and_pool_lifetime() {
+        use axum::body::Body;
+        use axum::http::Request as HttpRequest;
+        use tower::ServiceExt;
+
+        // D3: public_read_slots > DEFAULT_PUBLIC_READ_SLOTS must be rejected at validation.
+        let over_cfg = crate::public_selection::Config {
+            public_roots: Vec::new(),
+            private_roots: Vec::new(),
+            rules: std::collections::BTreeSet::new(),
+            label_boundary: Default::default(),
+            name_patterns: Vec::new(),
+            cli_override_boundary: None,
+            launch_journal: None,
+            public_read_slots: crate::public_selection::DEFAULT_PUBLIC_READ_SLOTS + 1,
+            public_reads_per_minute: crate::public_selection::DEFAULT_PUBLIC_READS_PER_MINUTE,
+        };
+        assert!(
+            over_cfg.validate().is_err(),
+            "D3: public_read_slots > DEFAULT_PUBLIC_READ_SLOTS must be rejected"
+        );
+
+        // D1: 16 KiB of quotes or ANSI escapes serializes past 32 KiB before truncation;
+        // project_public_replies must truncate by serialized size so both return 200 with
+        // truncated=true and the follow-up reply stays reachable via `after`.
+        for (label, text) in [
+            ("quotes16k", "\"".repeat(16 * 1024)),
+            ("ansi16k", "\u{1b}[0m".repeat(16 * 1024 / 4)),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (fed, _, _, _, _) = make_fed_node(&dir, 600);
+            let sel_dir = tempfile::tempdir().unwrap();
+            let pub_cwd = sel_dir.path().join("pub/s");
+            std::fs::create_dir_all(&pub_cwd).unwrap();
+            let sel_cfg = crate::public_selection::Config {
+                public_roots: vec![sel_dir.path().join("pub")],
+                private_roots: Vec::new(),
+                rules: std::collections::BTreeSet::from([crate::public_selection::Rule::Repo]),
+                label_boundary: Default::default(),
+                name_patterns: Vec::new(),
+                cli_override_boundary: None,
+                launch_journal: None,
+                public_read_slots: crate::public_selection::DEFAULT_PUBLIC_READ_SLOTS,
+                public_reads_per_minute: crate::public_selection::DEFAULT_PUBLIC_READS_PER_MINUTE,
+            };
+            let key = crate::public_selection::Key::new("pub-esc", "g1");
+            {
+                let mut db = fed.db.lock().unwrap();
+                crate::public_selection::reconcile(
+                    &mut db,
+                    &sel_cfg,
+                    &[crate::public_selection::Observation {
+                        harness: crate::public_selection::Harness::Codex,
+                        key: key.clone(),
+                        tuple: "t".into(),
+                        name: "pub-esc".into(),
+                        ancestors: Vec::new(),
+                        cwd: pub_cwd,
+                        position: Some(0),
+                        pid: None,
+                        proc_start: None,
+                        boot_id: None,
+                    }],
+                    100,
+                )
+                .unwrap();
+                crate::storage::insert_message(
+                    &db,
+                    &crate::storage::MessageRecord {
+                        id: "m-esc".into(),
+                        created_at: 100,
+                        session_id: "priv-esc@u5-node".into(),
+                        from_name: "pub-esc@u5-node".into(),
+                        bytes: 5,
+                        outcome: "delivered".into(),
+                        recipient_harness: "codex".into(),
+                        return_harness: Some("codex".into()),
+                        return_session_id: Some("pub-esc@u5-node".into()),
+                        thread_id: "t-esc".into(),
+                        return_host: None,
+                    },
+                )
+                .unwrap();
+                let r1 = crate::storage::insert_reply(
+                    &db,
+                    "m-esc",
+                    "priv-esc@u5-node",
+                    &text,
+                    None,
+                    None,
+                )
+                .unwrap();
+                let r2 = crate::storage::insert_reply(
+                    &db,
+                    "m-esc",
+                    "priv-esc@u5-node",
+                    "later reply",
+                    None,
+                    None,
+                )
+                .unwrap();
+                crate::public_selection::stamp(
+                    &db,
+                    &format!("reply:{}", r1.seq),
+                    std::slice::from_ref(&key),
+                )
+                .unwrap();
+                crate::public_selection::stamp(
+                    &db,
+                    &format!("reply:{}", r2.seq),
+                    std::slice::from_ref(&key),
+                )
+                .unwrap();
+            }
+
+            let app = crate::fed::build_fed_router(fed.clone());
+            let peers = fed.current_peers();
+            let peer = peers.get_peer_config("collector").unwrap();
+            let pin = peer.pin.clone().unwrap();
+            let mk_req = |uri: &str| {
+                let mut req = HttpRequest::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap();
+                req.extensions_mut()
+                    .insert(Arc::new(crate::fed::AuthenticatedPeer {
+                        leaf_authority: crate::fed::LeafAuthority {
+                            pin: pin.clone(),
+                            uris: Vec::new(),
+                            not_after: i64::MAX,
+                            mode: crate::fed::AdmissionMode::Pin,
+                        },
+                        name: "collector".to_owned(),
+                        pin: pin.clone(),
+                        uri: None,
+                        certificate_has_uri: false,
+                        user: String::new(),
+                        remote_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    }));
+                req.extensions_mut()
+                    .insert(crate::observe_fed::TlsAdmission {
+                        peers: peers.clone(),
+                        config: peer.clone(),
+                    });
+                req
+            };
+            let resp1 = app
+                .clone()
+                .oneshot(mk_req(
+                    "/fed/v2/observe/reply?v=2&message_id=m-esc&audience=public",
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp1.status(),
+                HttpStatusCode::OK,
+                "D1 ({label}): must return 200"
+            );
+            let body1 = axum::body::to_bytes(resp1.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let parsed1: Value = serde_json::from_slice(&body1).unwrap();
+            assert_eq!(
+                parsed1["replies"].as_array().unwrap().len(),
+                1,
+                "D1 ({label})"
+            );
+            assert_eq!(parsed1["replies"][0]["truncated"], true, "D1 ({label})");
+            assert_eq!(parsed1["has_more"], true, "D1 ({label})");
+
+            let after_seq = parsed1["replies"][0]["seq"].as_i64().unwrap();
+            let resp2 = app
+                .oneshot(mk_req(&format!(
+                    "/fed/v2/observe/reply?v=2&message_id=m-esc&audience=public&after={after_seq}"
+                )))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp2.status(),
+                HttpStatusCode::OK,
+                "D1 ({label}): follow-up after must return 200"
+            );
+            let body2 = axum::body::to_bytes(resp2.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let parsed2: Value = serde_json::from_slice(&body2).unwrap();
+            assert_eq!(parsed2["replies"][0]["text"], "later reply", "D1 ({label})");
+        }
+
+        // M22: without holding public_read_slots in the test, 61 direct public reads
+        // through build_fed_router hit 429 on #61 (pool registered on ExportState).
+        let dir = tempfile::tempdir().unwrap();
+        let (fed, _, _, _, _) = make_fed_node(&dir, 600);
+        for i in 0..60 {
+            let st = fed_request(
+                &fed,
+                "GET",
+                "/fed/v2/observe/reply?v=2&message_id=m-missing&audience=public",
+                None,
+            )
+            .await;
+            assert_ne!(
+                st,
+                HttpStatusCode::TOO_MANY_REQUESTS,
+                "M22 read #{i} must not hit 429"
+            );
+        }
+        let st61 = fed_request(
+            &fed,
+            "GET",
+            "/fed/v2/observe/reply?v=2&message_id=m-missing&audience=public",
+            None,
+        )
+        .await;
+        assert_eq!(
+            st61,
+            HttpStatusCode::TOO_MANY_REQUESTS,
+            "M22: 61st direct public read must hit 429"
+        );
+    }
+
+    #[tokio::test]
+    async fn d2_m15_m16_ws_harness_principal_and_byte_budgets() {
+        use super::viewer_tests::{receive, send_json};
+        use crate::mission_control::authority::CommunityCapability;
+        use crate::mission_control::community_provider::tests as provider;
+        use axum::body::Body;
+        use axum::http::Request as HttpRequest;
+        use std::os::unix::fs::MetadataExt;
+        use tower::ServiceExt;
+
+        const CODEX_SESS: &str = "11111111-1111-4111-8111-111111111111";
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open(dir.path().join("xmsg.db")).unwrap();
+        crate::storage::init_db(&conn).unwrap();
+        let mut peers = crate::fed::PeersMap::empty();
+        peers
+            .insert(crate::fed::PeerConfig {
+                name: "collector".to_owned(),
+                address: String::new(),
+                pin: Some("pin-collector".to_owned()),
+                ca: None,
+                identities: None,
+                allow: vec!["observe".to_owned()],
+                observe_labels: true,
+                observe_transcript: true,
+                observe_public: true,
+                observe_public_overrides: false,
+                from: None,
+                leaf: false,
+                principals: Vec::new(),
+                targets: None,
+                dial: None,
+            })
+            .unwrap();
+        let fed = Arc::new(crate::fed::FedState {
+            discovery: Default::default(),
+            node_name: "node-a".to_owned(),
+            peers: Arc::new(peers).into(),
+            cert_der: vec![],
+            cert_chain_der: vec![],
+            key_der: vec![],
+            rate_limiter: Arc::new(crate::fed::RateLimiter::new(600, 200)),
+            db: Arc::new(std::sync::Mutex::new(conn)),
+            sessions_dirs: vec![dir.path().join("sessions")],
+            agy_config: crate::agy::AgyConfig {
+                presence_dir: dir.path().join("presence"),
+                brain_dir: dir.path().join("brain"),
+                proc_root: dir.path().join("proc"),
+                ..Default::default()
+            },
+            agy_store: crate::agy::new_agy_store(),
+            pi_store: crate::pi::new_pi_store(),
+            pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+            svc_store: crate::svc::new_svc_store(),
+            svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+            notify_tx: tokio::sync::broadcast::channel(16).0,
+            max_body: 65536,
+            max_attachment_bytes: 1024 * 1024,
+            is_leaf: false,
+            leaf_principal: None,
+            outbound_replies_pushed: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            dynamic_tls: Default::default(),
+            reply_ttl: Duration::from_secs(60),
+            list_queries: Default::default(),
+        });
+        let codex_home = dir.path().join("codex-home");
+        let nested = codex_home.join("sessions/2026/11/04");
+        std::fs::create_dir_all(&nested).unwrap();
+        let codex_home = codex_home.canonicalize().unwrap();
+        let rollout = nested.join(format!("rollout-2026-11-04T17-12-20-{CODEX_SESS}.jsonl"));
+        let codex_cwd = dir.path().join("pub/codex");
+        std::fs::create_dir_all(&codex_cwd).unwrap();
+        let codex_cwd = codex_cwd.canonicalize().unwrap();
+        let header =
+            json!({"type":"session_meta","payload":{"id":CODEX_SESS,"session_id":CODEX_SESS}})
+                .to_string()
+                + "\n";
+        let pre = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"u4b-ws-pre-secret"}]}}).to_string() + "\n";
+        let post = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"u4b-ws-post-public"}]}}).to_string() + "\n";
+        std::fs::write(&rollout, format!("{header}{pre}")).unwrap();
+        let codex_exe = dir.path().join("bin/codex");
+        std::fs::create_dir_all(codex_exe.parent().unwrap()).unwrap();
+        std::fs::write(&codex_exe, b"").unwrap();
+        let codex_exe = codex_exe.canonicalize().unwrap();
+        let lock_dir = codex_home.join("thread-writer-locks");
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        let lock_path = lock_dir.join(format!("{CODEX_SESS}.lock"));
+        std::fs::write(&lock_path, b"").unwrap();
+        let lock_meta = std::fs::metadata(&lock_path).unwrap();
+        let proc_41 = fed.agy_config.proc_root.join("41");
+        std::fs::create_dir_all(&proc_41).unwrap();
+        std::fs::write(
+            proc_41.join("stat"),
+            format!("41 (codex) S {} 111", ["0"; 18].join(" ")),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&codex_cwd, proc_41.join("cwd")).unwrap();
+        std::os::unix::fs::symlink(&codex_exe, proc_41.join("exe")).unwrap();
+        std::fs::create_dir_all(proc_41.join("fd")).unwrap();
+        std::fs::create_dir_all(proc_41.join("fdinfo")).unwrap();
+        std::os::unix::fs::symlink(&lock_path, proc_41.join("fd/3")).unwrap();
+        std::fs::write(
+            proc_41.join("fdinfo/3"),
+            format!(
+                "pos:\t0\nflags:\t02100002\nino:\t{}\nlock:\t1: FLOCK  ADVISORY  WRITE 41 {:02x}:{:02x}:{} 0 EOF\n",
+                lock_meta.ino(),
+                crate::agy::dev_major(lock_meta.dev()),
+                crate::agy::dev_minor(lock_meta.dev()),
+                lock_meta.ino(),
+            ),
+        )
+        .unwrap();
+        let rt = crate::codex::init_for_db(
+            &fed.db,
+            crate::codex::CodexConfig {
+                trusted_codex_exes: vec![codex_exe],
+                codex_homes: vec![codex_home],
+                proc_root: fed.agy_config.proc_root.clone(),
+                ..Default::default()
+            },
+        );
+        {
+            let mut guard = rt.lock().unwrap();
+            let cfg_codex = guard.config.clone();
+            guard
+                .store
+                .register_fresh_root(
+                    &cfg_codex,
+                    crate::codex::FreshRootRegistration {
+                        owner_pid: 41,
+                        owner_starttime: "111",
+                        root_id: CODEX_SESS,
+                        cwd_hint: Some(codex_cwd.to_str().unwrap()),
+                        label_override: Some("codex-ws"),
+                        allow_candidate: false,
+                    },
+                )
+                .unwrap();
+            let db = fed.db.lock().unwrap();
+            let snap = guard
+                .store
+                .live_roots(&cfg_codex)
+                .into_iter()
+                .next()
+                .unwrap();
+            crate::storage::upsert_codex_root(&db, &snap).unwrap();
+        }
+        crate::harness_transcript::install(
+            &fed.db,
+            crate::harness_transcript::Config {
+                codex: true,
+                claude_projects: Default::default(),
+                claude_project_roots: Default::default(),
+                agy_conversations: None,
+            },
+        );
+        let sel_cfg = crate::public_selection::Config {
+            public_roots: vec![dir.path().join("pub")],
+            private_roots: vec![dir.path().join("priv")],
+            rules: std::collections::BTreeSet::from([crate::public_selection::Rule::Repo]),
+            label_boundary: Default::default(),
+            name_patterns: Vec::new(),
+            cli_override_boundary: None,
+            launch_journal: None,
+            public_read_slots: crate::public_selection::DEFAULT_PUBLIC_READ_SLOTS,
+            public_reads_per_minute: crate::public_selection::DEFAULT_PUBLIC_READS_PER_MINUTE,
+        };
+        let obs = crate::public_selection::observe(&fed);
+        {
+            let mut db = fed.db.lock().unwrap();
+            crate::public_selection::reconcile(&mut db, &sel_cfg, &obs, 100).unwrap();
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&rollout)
+            .unwrap();
+        std::io::Write::write_all(&mut f, post.as_bytes()).unwrap();
+        let app = crate::fed::build_fed_router(fed.clone());
+        let peers_map = fed.current_peers();
+        let peer_cfg = peers_map.get_peer_config("collector").unwrap();
+        let mut req = HttpRequest::builder()
+            .method("POST")
+            .uri("/fed/v2/observe/harness-transcript")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "session": CODEX_SESS,
+                    "scope": "0123456789abcdef0123456789abcdef",
+                    "cursor": null,
+                    "page": 1,
+                    "audience": "public"
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        req.extensions_mut()
+            .insert(Arc::new(crate::fed::AuthenticatedPeer {
+                leaf_authority: crate::fed::LeafAuthority {
+                    pin: "pin-collector".to_owned(),
+                    uris: Vec::new(),
+                    not_after: i64::MAX,
+                    mode: crate::fed::AdmissionMode::Pin,
+                },
+                name: "collector".to_owned(),
+                pin: "pin-collector".to_owned(),
+                uri: None,
+                certificate_has_uri: false,
+                user: String::new(),
+                remote_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            }));
+        req.extensions_mut()
+            .insert(crate::observe_fed::TlsAdmission {
+                peers: peers_map,
+                config: peer_cfg,
+            });
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), HttpStatusCode::OK);
+        let node_body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec();
+
+        // M15: 11th harness_transcript read by same principal hits rate_limited.
+        let net = crate::observe_collector_net::tests::Fixture::new().await;
+        let client =
+            Arc::new(crate::observe_collector_net::Client::new(&net.load().unwrap()).unwrap());
+        let node_name = client.sources[0].node.clone();
+        let responses: Vec<(&str, &str, &[u8])> = (0..12)
+            .map(|_| {
+                (
+                    "200 OK",
+                    "Content-Type: application/json\r\n",
+                    node_body.as_slice(),
+                )
+            })
+            .collect();
+        net.set_responses(&responses);
+
+        let harness = provider::harness(|settings| {
+            settings.community.capabilities = vec![
+                CommunityCapability::PublicRoster,
+                CommunityCapability::PublicMessages,
+                CommunityCapability::PublicTranscripts,
+            ];
+        })
+        .await;
+        let issuer = harness.issuer.clone();
+        let (_, member) = provider::sign_in(&issuer, "a", &harness.a, &[]).await;
+        let cookie = format!("{SESSION_COOKIE}={}", member.unwrap());
+        let fixture = Fixture::command_fixture(issuer.clone()).await;
+        let hub = fixture.command_read_hub();
+        hub.set_harness_transcript_client(client);
+        let mut src = crate::mission_control::public_projection::tests::source(&node_name);
+        src.endpoints[0].key.session_id = CODEX_SESS.to_owned();
+        hub.public_poll
+            .send_replace(Arc::new(crate::mission_control::public_projection::Poll {
+                nodes: vec![src],
+            }));
+
+        let mut socket = connect(&fixture, &cookie).await.unwrap();
+        send_json(
+            &mut socket,
+            json!({
+                "v": 1,
+                "type": "hello",
+                "id": 1,
+                "protocol": 1,
+                "capabilities": ["public_roster", "transcript", "harness_transcript"]
+            }),
+        )
+        .await;
+        let hello = receive(&mut socket).await;
+        assert_eq!(hello["type"], "hello");
+        for id in 2..=11u32 {
+            send_json(
+                &mut socket,
+                json!({"v":1,"type":"harness_transcript","id":id,"node":node_name,"session":CODEX_SESS}),
+            )
+            .await;
+            let frame = receive(&mut socket).await;
+            assert_eq!(
+                frame["type"], "harness_transcript",
+                "M15 read #{id} must succeed: {frame}"
+            );
+        }
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"harness_transcript","id":12,"node":node_name,"session":CODEX_SESS}),
+        )
+        .await;
+        let frame12 = receive(&mut socket).await;
+        assert_eq!(frame12["type"], "error");
+        assert_eq!(
+            frame12["code"], "rate_limited",
+            "M15: 11th harness read must hit rate_limited"
+        );
+
+        // M16 & Q3: exceeding per-principal minute byte budget on harness_transcript refuses with rate_limited.
+        let mut big_val: Value = serde_json::from_slice(&node_body).unwrap();
+        let ev_template = big_val["events"][0].clone();
+        let mut big_events = Vec::new();
+        for _ in 0..12 {
+            let mut ev = ev_template.clone();
+            ev["content"]["text"] = json!("x".repeat(1_500));
+            big_events.push(ev);
+        }
+        big_val["events"] = Value::Array(big_events);
+        let big_page = serde_json::to_vec(&big_val).unwrap();
+        crate::transcript::decode_wire_page(&big_page)
+            .expect("big_page must pass decode_wire_page");
+        let net2 = crate::observe_collector_net::tests::Fixture::new().await;
+        let client2 =
+            Arc::new(crate::observe_collector_net::Client::new(&net2.load().unwrap()).unwrap());
+        let node2 = client2.sources[0].node.clone();
+        net2.set_responses(&[
+            (
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                big_page.as_slice(),
+            ),
+            (
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                big_page.as_slice(),
+            ),
+        ]);
+        let harness2 = provider::harness(|settings| {
+            settings.community.capabilities = vec![
+                CommunityCapability::PublicRoster,
+                CommunityCapability::PublicMessages,
+                CommunityCapability::PublicTranscripts,
+            ];
+            settings.community.content_page_max_bytes = crate::transcript::WIRE_PAGE_BYTES;
+            settings.community.content_bytes_per_principal_per_min =
+                crate::transcript::WIRE_PAGE_BYTES;
+        })
+        .await;
+        let issuer2 = harness2.issuer.clone();
+        let (_, member2) = provider::sign_in(&issuer2, "a", &harness2.a, &[]).await;
+        let cookie2 = format!("{SESSION_COOKIE}={}", member2.unwrap());
+        let fixture2 = Fixture::command_fixture(issuer2.clone()).await;
+        let hub2 = fixture2.command_read_hub();
+        hub2.set_harness_transcript_client(client2);
+        let mut src2 = crate::mission_control::public_projection::tests::source(&node2);
+        src2.endpoints[0].key.session_id = CODEX_SESS.to_owned();
+        hub2.public_poll
+            .send_replace(Arc::new(crate::mission_control::public_projection::Poll {
+                nodes: vec![src2],
+            }));
+        let mut sock2 = connect(&fixture2, &cookie2).await.unwrap();
+        send_json(
+            &mut sock2,
+            json!({
+                "v": 1,
+                "type": "hello",
+                "id": 1,
+                "protocol": 1,
+                "capabilities": ["public_roster", "transcript", "harness_transcript"]
+            }),
+        )
+        .await;
+        let _ = receive(&mut sock2).await;
+        send_json(
+            &mut sock2,
+            json!({"v":1,"type":"harness_transcript","id":2,"node":node2,"session":CODEX_SESS}),
+        )
+        .await;
+        let f1 = receive(&mut sock2).await;
+        assert_eq!(
+            f1["type"], "harness_transcript",
+            "M16 first 20 KiB page must succeed: {f1}"
+        );
+        send_json(
+            &mut sock2,
+            json!({"v":1,"type":"harness_transcript","id":3,"node":node2,"session":CODEX_SESS}),
+        )
+        .await;
+        let f2 = receive(&mut sock2).await;
+        assert_eq!(
+            f2["type"], "error",
+            "M16: second 20 KiB page must exceed 32 KiB byte budget"
+        );
+        assert_eq!(
+            f2["code"], "rate_limited",
+            "Q3: harness byte refusal must read rate_limited"
         );
     }
 }

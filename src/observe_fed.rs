@@ -11,8 +11,6 @@ use tokio::sync::Semaphore;
 
 const MAX_QUERY: usize = 1024;
 pub(crate) const MAX_READS: usize = 8;
-const MAX_PUBLIC_READS: usize = 8;
-const MAX_PUBLIC_READS_PER_MIN: usize = 60;
 
 pub(crate) struct PublicReadSlots {
     slots: Arc<Semaphore>,
@@ -22,12 +20,42 @@ pub(crate) struct PublicReadSlots {
 impl PublicReadSlots {
     pub(crate) fn new() -> Self {
         Self {
-            slots: Arc::new(Semaphore::new(MAX_PUBLIC_READS)),
+            slots: Arc::new(Semaphore::new(
+                crate::public_selection::DEFAULT_PUBLIC_READ_SLOTS,
+            )),
             rate: std::sync::Mutex::default(),
         }
     }
 
-    pub(crate) fn try_acquire(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    pub(crate) fn try_acquire_for(
+        &self,
+        fed: &FedState,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let (max_slots, max_per_min) = fed
+            .db
+            .lock()
+            .ok()
+            .and_then(|db| crate::public_selection::stored_config(&db).ok().flatten())
+            .map_or(
+                (
+                    crate::public_selection::DEFAULT_PUBLIC_READ_SLOTS,
+                    crate::public_selection::DEFAULT_PUBLIC_READS_PER_MINUTE,
+                ),
+                |cfg| (cfg.public_read_slots, cfg.public_reads_per_minute),
+            );
+        self.try_acquire_with(max_slots, max_per_min)
+    }
+
+    pub(crate) fn try_acquire_with(
+        &self,
+        max_slots: usize,
+        max_per_min: usize,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let held = crate::public_selection::DEFAULT_PUBLIC_READ_SLOTS
+            .saturating_sub(self.slots.available_permits());
+        if held >= max_slots {
+            return None;
+        }
         let permit = self.slots.clone().try_acquire_owned().ok()?;
         let mut rate = self.rate.lock().ok()?;
         let now = std::time::Instant::now();
@@ -37,7 +65,7 @@ impl PublicReadSlots {
         {
             rate.pop_front();
         }
-        if rate.len() >= MAX_PUBLIC_READS_PER_MIN {
+        if rate.len() >= max_per_min {
             return None;
         }
         rate.push_back(now);
@@ -48,16 +76,16 @@ impl PublicReadSlots {
 pub(crate) fn public_read_slots(fed: &Arc<FedState>) -> Arc<PublicReadSlots> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock, Weak};
-    type Budgets = HashMap<usize, (Weak<FedState>, Weak<PublicReadSlots>)>;
+    type Budgets = HashMap<usize, (Weak<FedState>, Arc<PublicReadSlots>)>;
     static BUDGETS: OnceLock<Mutex<Budgets>> = OnceLock::new();
     let mut budgets = BUDGETS.get_or_init(Mutex::default).lock().unwrap();
-    budgets.retain(|_, (fed, slots)| fed.strong_count() > 0 && slots.strong_count() > 0);
+    budgets.retain(|_, (fed, _)| fed.strong_count() > 0);
     let key = Arc::as_ptr(fed) as usize;
-    if let Some(slots) = budgets.get(&key).and_then(|(_, slots)| slots.upgrade()) {
-        return slots;
+    if let Some((_, slots)) = budgets.get(&key) {
+        return Arc::clone(slots);
     }
     let slots = Arc::new(PublicReadSlots::new());
-    budgets.insert(key, (Arc::downgrade(fed), Arc::downgrade(&slots)));
+    budgets.insert(key, (Arc::downgrade(fed), Arc::clone(&slots)));
     slots
 }
 
@@ -87,6 +115,7 @@ pub struct TlsAdmission {
 struct ExportState {
     fed: Arc<FedState>,
     slots: Arc<Semaphore>,
+    public_slots: Arc<PublicReadSlots>,
     #[cfg(any(test, feature = "test-hooks"))]
     controls: Arc<test_hooks::Controls>,
 }
@@ -109,7 +138,7 @@ fn bad_query() -> AppError {
     AppError::BadRequest("invalid observation export query or body".into())
 }
 
-fn admit(state: &ExportState, request: &Request) -> Result<Admission, AppError> {
+fn admit_peer(state: &ExportState, request: &Request) -> Result<Admission, AppError> {
     let peer = request
         .extensions()
         .get::<Arc<AuthenticatedPeer>>()
@@ -139,20 +168,31 @@ fn admit(state: &ExportState, request: &Request) -> Result<Admission, AppError> 
         return Err(denied());
     }
     crate::fed::check_peer_source(&config, &peer.remote_ip).map_err(|_| denied())?;
-    if !state
-        .fed
-        .rate_limiter
-        .check_and_consume(&format!("observe:{}", peer.name), None)
-    {
-        return Err(AppError::RateLimited(
-            "observation export rate limited".into(),
-        ));
-    }
     Ok(Admission {
         peers,
         peer: peer.name.clone(),
         config,
     })
+}
+
+fn consume_rate(fed: &FedState, peer: &str, public_read: bool) -> Result<(), AppError> {
+    let key = if public_read {
+        format!("observe-public:{peer}")
+    } else {
+        format!("observe:{peer}")
+    };
+    if !fed.rate_limiter.check_and_consume(&key, None) {
+        return Err(AppError::RateLimited(
+            "observation export rate limited".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn admit(state: &ExportState, request: &Request) -> Result<Admission, AppError> {
+    let admission = admit_peer(state, request)?;
+    consume_rate(&state.fed, &admission.peer, false)?;
+    Ok(admission)
 }
 
 fn query_shape(request: &Request) -> Result<(), AppError> {
@@ -180,6 +220,7 @@ pub fn router(fed: Arc<FedState>) -> Router {
         #[cfg(any(test, feature = "test-hooks"))]
         controls: test_hooks::controls(&fed),
         slots: read_slots(&fed),
+        public_slots: public_read_slots(&fed),
         fed,
     });
     Router::new()
@@ -544,7 +585,7 @@ async fn harness_transcript_inner(
         .get::<Arc<AuthenticatedPeer>>()
         .cloned()
         .ok_or_else(denied)?;
-    let admission = admit(&state, &request)?;
+    let admission = admit_peer(&state, &request)?;
     if !admission.config.observe_transcript {
         return Err(denied());
     }
@@ -561,6 +602,7 @@ async fn harness_transcript_inner(
     if public_read && !admission.config.observe_public {
         return Err(AppError::NotFound("not_found_or_denied".into()));
     }
+    consume_rate(&state.fed, &admission.peer, public_read)?;
     let scope = Scope::new(
         &state.fed.node_name,
         &admission.peer,
@@ -575,11 +617,18 @@ async fn harness_transcript_inner(
         return Err(denied());
     }
     let reader = state.clone();
-    let permit = state
-        .slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| AppError::RateLimited("observation export busy".into()))?;
+    let permit = if public_read {
+        state
+            .public_slots
+            .try_acquire_for(&state.fed)
+            .ok_or_else(|| AppError::RateLimited("public observation read busy".into()))?
+    } else {
+        state
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| AppError::RateLimited("observation export busy".into()))?
+    };
     let current_admission = admission.peers.clone();
     let body = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -735,7 +784,7 @@ async fn reply_inner(
     log_peer: &mut Option<String>,
     log_message_id: &mut Option<String>,
 ) -> Result<Response, AppError> {
-    let admission = admit(&state, &request)?;
+    let admission = admit_peer(&state, &request)?;
     *log_peer = Some(admission.peer.clone());
     if !admission.config.observe_transcript {
         return Err(AppError::Denied(
@@ -749,6 +798,7 @@ async fn reply_inner(
     if public_read && !admission.config.observe_public {
         return Err(AppError::NotFound("not_found_or_denied".into()));
     }
+    consume_rate(&state.fed, &admission.peer, public_read)?;
     *log_message_id = Some(query.message_id.clone());
     let scope = Scope::new(
         &state.fed.node_name,
@@ -758,8 +808,9 @@ async fn reply_inner(
     )
     .map_err(|_| unavailable())?;
     let slot = if public_read {
-        public_read_slots(&state.fed)
-            .try_acquire()
+        state
+            .public_slots
+            .try_acquire_for(&state.fed)
             .ok_or_else(|| AppError::RateLimited("public observation read busy".into()))?
     } else {
         state
