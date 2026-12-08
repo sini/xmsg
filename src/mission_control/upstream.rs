@@ -143,6 +143,35 @@ impl ReadHub {
         })
     }
 
+    pub(super) fn update_public_poll(
+        &self,
+        authority: &super::authority::Authority,
+        next: std::sync::Arc<super::public_projection::Poll>,
+    ) {
+        let prev = self.public_poll.borrow().clone();
+        for src in &prev.nodes {
+            for ep in &src.endpoints {
+                if !ep.verdict.is_public() {
+                    continue;
+                }
+                let still_public = next.nodes.iter().any(|n| {
+                    n.node == src.node
+                        && n.endpoints
+                            .iter()
+                            .any(|ne| ne.verdict.is_public() && ne.key == ep.key)
+                });
+                if !still_public {
+                    let _ = authority.audit_public_withdrawal(
+                        &src.node,
+                        &ep.key.session_id,
+                        &ep.key.generation,
+                    );
+                }
+            }
+        }
+        self.public_poll.send_replace(next);
+    }
+
     pub(crate) fn accept_poll(
         &self,
         view: NodeView,

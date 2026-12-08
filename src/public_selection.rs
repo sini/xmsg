@@ -1520,6 +1520,25 @@ pub fn prune_public_read_audit(
     Ok(pruned)
 }
 
+/// Runs one periodic public-selection maintenance tick: reconciles source consent and prunes
+/// `public_read_audit` against the configured retention and row cap.
+pub fn run_tick(fs: &crate::fed::FedState, config: &Config, now: i64) -> Result<(), String> {
+    let observations = observe(fs);
+    let mut db = fs
+        .db
+        .lock()
+        .map_err(|_| "database lock poisoned".to_string())?;
+    reconcile(&mut db, config, &observations, now).map_err(|e| e.to_string())?;
+    prune_public_read_audit(
+        &mut db,
+        DEFAULT_AUDIT_RETENTION_DAYS,
+        DEFAULT_AUDIT_MAX_ROWS,
+        now,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub fn public_read_audit_pruned(conn: &Connection) -> rusqlite::Result<u64> {
     let count: Option<i64> = conn
         .query_row(

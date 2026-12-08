@@ -2333,22 +2333,15 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
                     tick.tick().await;
                     let (fs, config) = (fs_public.clone(), config.clone());
                     let result = tokio::task::spawn_blocking(move || {
-                        let observations = xmsg::public_selection::observe(&fs);
-                        let mut db = fs
-                            .db
-                            .lock()
-                            .map_err(|_| "database lock poisoned".to_string())?;
-                        xmsg::public_selection::reconcile(
-                            &mut db,
+                        xmsg::public_selection::run_tick(
+                            &fs,
                             &config,
-                            &observations,
                             xmsg::storage::now_epoch_secs(),
                         )
-                        .map_err(|e| e.to_string())
                     })
                     .await;
                     match result {
-                        Ok(Ok(_)) => {}
+                        Ok(Ok(())) => {}
                         Ok(Err(e)) => tracing::warn!("public selection reconcile failed: {e}"),
                         Err(e) => tracing::warn!("public selection reconcile task failed: {e}"),
                     }

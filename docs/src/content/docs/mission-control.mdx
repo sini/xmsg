@@ -528,14 +528,22 @@ separate `public_readers` harness lock so direct and leaf owner exports do not
 contend with community traffic. (On relayed reads, the hub's per-leaf
 single-flight pair and waiter slots are still shared, so a public relayed read
 can make an owner relayed read to the same leaf return Busy for up to 5 s.)
-Community reads are audited in `community_reads` (collector, coalesced per
+Community reads are audited in `community_reads` (collector, paths `roster`,
+`transcript`, and `harness_transcript`, coalesced per
 `(principal, path, node, target, minute, outcome)`) and `public_read_audit`
-(node, coalesced per `(peer, session_id, generation, minute, outcome)`); both
-commit before any bytes are released, keep rows for 30 days
-(`audit_retention_days`), and prune oldest-first above `audit_max_rows` (default
-50000) with a durable prune counter. Logins, revocations, purges, withdrawals,
-Mission Control overrides, and provider digest changes are audited per event. Setting `enable` back to `false` revokes every community session at the
-next start.
+(node, coalesced per `(peer, session_id, generation, minute, outcome)`). Both
+commit before any bytes are released. On the collector, `ok` rows keep their
+exact target while refusal rows beyond 8 distinct targets per
+`(principal, path, minute)` fold into `*` to bound audit volume under bursts;
+the collector keeps rows for `audit_retention_days` (default 30) and prunes
+oldest-first above `audit_max_rows` (default 50000) on its periodic watchdog
+tick and at login purge, exposing `community_reads_pruned` on owner-authenticated
+`GET /mission-control/health`. On the node, `public_read_audit` uses a 30-day
+retention window and 50000-row cap, pruning oldest-first on its periodic
+public-selection tick and exposing `public_read_audit_pruned` on local
+`GET /healthz`. Logins, revocations, purges, withdrawals, Mission Control
+overrides, and provider digest changes are audited per event. Setting `enable`
+back to `false` revokes every community session at the next start.
 
 The planned `public_roster` WebSocket capability shows selected generations and
 eligible event metadata. It removes a withdrawn generation and its events on the

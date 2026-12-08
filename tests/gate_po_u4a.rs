@@ -1686,3 +1686,392 @@ fn gate531_zombie_does_not_stamp() {
         "zombie (state Z) must not stamp"
     );
 }
+
+fn u5b_canary() -> String {
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("CNY{:x}{:x}", n, std::process::id())
+}
+
+fn u5b_count(hay: &[u8], needle: &str) -> usize {
+    hay.windows(needle.len())
+        .filter(|w| *w == needle.as_bytes())
+        .count()
+}
+
+fn u5b_fault(fed: &Arc<FedState>) {
+    fed.db
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER u5b_fi BEFORE INSERT ON public_read_audit BEGIN SELECT RAISE(ABORT,'u5b'); END;
+             CREATE TRIGGER u5b_fu BEFORE UPDATE ON public_read_audit BEGIN SELECT RAISE(ABORT,'u5b'); END;",
+        )
+        .unwrap();
+}
+
+fn u5b_unfault(fed: &Arc<FedState>) {
+    fed.db
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER u5b_fi; DROP TRIGGER u5b_fu;")
+        .unwrap();
+}
+
+fn u5b_rows(fed: &Arc<FedState>) -> Vec<(String, String, String, String, i64, i64)> {
+    let db = fed.db.lock().unwrap();
+    let mut stmt = db
+        .prepare("SELECT peer, session_id, generation, outcome, count, bytes FROM public_read_audit ORDER BY session_id")
+        .unwrap();
+    stmt.query_map([], |r| {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+        ))
+    })
+    .unwrap()
+    .map(|r| r.unwrap())
+    .collect()
+}
+
+fn u5b_dump(fed: &Arc<FedState>) -> Vec<u8> {
+    let db = fed.db.lock().unwrap();
+    let mut out = Vec::new();
+    for table in [
+        "public_read_audit",
+        "public_read_audit_meta",
+        "public_override_audit",
+    ] {
+        let mut stmt = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
+        let cols = stmt.column_count();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for i in 0..cols {
+                let v: rusqlite::types::Value = row.get(i).unwrap();
+                out.extend_from_slice(format!("{v:?}|").as_bytes());
+            }
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn u5b_direct_reply_audit_before_release() {
+    let canary = u5b_canary();
+    let (dir2, fed_on, cfg2) = setup_node("node-a", collector_peer(true, None));
+    {
+        let mut db = fed_on.db.lock().unwrap();
+        public_selection::reconcile(
+            &mut db,
+            &cfg2,
+            &[
+                obs(&dir2, "pub-1", "g1", "pub/proj"),
+                obs(&dir2, "priv-1", "g-priv", "priv/secret"),
+            ],
+            100,
+        )
+        .unwrap();
+        record_msg(&db, "m1", "pub-1@node-a", "priv-1@node-a", "t1");
+        xmsg::storage::insert_reply(&db, "m1", "priv-1@node-a", &canary, None, None).unwrap();
+    }
+    let (st, body) = get_reply(&fed_on, "m1", "public", "label").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(u5b_count(&body, &canary), 1);
+    let rows = u5b_rows(&fed_on);
+    assert!(
+        !rows.is_empty(),
+        "no public_read_audit row after an ok public read"
+    );
+    for r in &rows {
+        assert_eq!(
+            (r.3.as_str(), r.4, r.5),
+            ("ok", 1, body.len() as i64),
+            "{r:?}"
+        );
+    }
+    let (st2, body2) = get_reply(&fed_on, "m1", "public", "label").await;
+    assert_eq!(st2, StatusCode::OK);
+    let rows2 = u5b_rows(&fed_on);
+    assert_eq!(rows2.len(), rows.len(), "same-minute reads must coalesce");
+    for r in &rows2 {
+        assert_eq!((r.4, r.5), (2, (body.len() + body2.len()) as i64), "{r:?}");
+    }
+    let dump = u5b_dump(&fed_on);
+    assert_eq!(u5b_count(&dump, &canary), 0);
+    assert!(u5b_count(&dump, "pub-1") > 0, "scan instrument control");
+
+    u5b_fault(&fed_on);
+    let (st_f, body_f) = get_reply(&fed_on, "m1", "public", "label").await;
+    u5b_unfault(&fed_on);
+    assert_ne!(st_f, StatusCode::OK);
+    assert_eq!(u5b_count(&body_f, &canary), 0);
+
+    fed_on
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch("PRAGMA query_only=ON;")
+        .unwrap();
+    let (st_r, body_r) = get_reply(&fed_on, "m1", "public", "label").await;
+    fed_on
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch("PRAGMA query_only=OFF;")
+        .unwrap();
+    assert_ne!(st_r, StatusCode::OK);
+    assert_eq!(u5b_count(&body_r, &canary), 0);
+
+    let (st_c, body_c) = get_reply(&fed_on, "m1", "public", "label").await;
+    assert_eq!(st_c, StatusCode::OK);
+    assert_eq!(u5b_count(&body_c, &canary), 1);
+}
+
+#[tokio::test]
+async fn u5b_relay_reply_audit_before_release() {
+    let canary = u5b_canary();
+    let dir_leaf = tempfile::tempdir().unwrap();
+    let leaf_root = dir_leaf.path().canonicalize().unwrap();
+    let conn_leaf = Connection::open(leaf_root.join("xmsg.db")).unwrap();
+    xmsg::storage::init_db(&conn_leaf).unwrap();
+    let kp = rcgen::KeyPair::generate().unwrap();
+    let mut cert_params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+    let leaf_uri = "spiffe://test/ns/leaves/sa/leaf";
+    let hub_uri = "spiffe://test/host/hub/user/owner";
+    let coll_uri = "spiffe://test/ns/observers/sa/collector";
+    cert_params
+        .subject_alt_names
+        .push(rcgen::SanType::URI(leaf_uri.try_into().unwrap()));
+    let cert_der = cert_params.self_signed(&kp).unwrap().der().to_vec();
+    let mut leaf_peers = PeersMap::empty();
+    let mut coll_cfg = collector_peer(true, None);
+    coll_cfg.pin = None;
+    coll_cfg.identities = Some(vec![coll_uri.to_owned()]);
+    leaf_peers.insert(coll_cfg).unwrap();
+    leaf_peers
+        .insert(PeerConfig {
+            name: "hub".to_owned(),
+            address: String::new(),
+            pin: None,
+            ca: None,
+            identities: Some(vec![leaf_uri.to_owned()]),
+            allow: vec!["observe".to_owned()],
+            observe_labels: false,
+            observe_transcript: false,
+            observe_public: false,
+            observe_public_overrides: false,
+            from: None,
+            leaf: false,
+            principals: Vec::new(),
+            targets: None,
+            dial: None,
+        })
+        .unwrap();
+    leaf_peers.reverse_observe.leaf_enabled = true;
+    leaf_peers
+        .reverse_observe
+        .routes
+        .push(xmsg::observe_relay::Route {
+            hub: hub_uri.to_owned(),
+            leaf: leaf_uri.to_owned(),
+            collector: coll_uri.to_owned(),
+        });
+    let fed_leaf = Arc::new(FedState {
+        discovery: Default::default(),
+        node_name: xmsg::node::node_name_from_uri(leaf_uri).unwrap(),
+        peers: Arc::new(leaf_peers).into(),
+        cert_der,
+        cert_chain_der: vec![],
+        key_der: vec![],
+        rate_limiter: Arc::new(RateLimiter::new(600, 200)),
+        db: Arc::new(Mutex::new(conn_leaf)),
+        sessions_dirs: vec![],
+        agy_config: xmsg::agy::AgyConfig {
+            presence_dir: leaf_root.join("presence"),
+            brain_dir: leaf_root.join("brain"),
+            ..Default::default()
+        },
+        agy_store: xmsg::agy::new_agy_store(),
+        pi_store: xmsg::pi::new_pi_store(),
+        pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+        svc_store: xmsg::svc::new_svc_store(),
+        svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+        notify_tx: tokio::sync::broadcast::channel(16).0,
+        max_body: 65536,
+        max_attachment_bytes: 1024 * 1024,
+        is_leaf: true,
+        leaf_principal: None,
+        outbound_replies_pushed: Arc::new(AtomicU64::new(0)),
+        dynamic_tls: Default::default(),
+        reply_ttl: Duration::from_secs(60),
+        list_queries: Default::default(),
+    });
+    let cfg_leaf = Config {
+        public_roots: vec![leaf_root.join("pub")],
+        private_roots: vec![leaf_root.join("priv")],
+        rules: std::collections::BTreeSet::from([Rule::Repo]),
+        label_boundary: Default::default(),
+        name_patterns: Vec::new(),
+        cli_override_boundary: None,
+        launch_journal: None,
+        public_read_slots: xmsg::public_selection::DEFAULT_PUBLIC_READ_SLOTS,
+        public_reads_per_minute: xmsg::public_selection::DEFAULT_PUBLIC_READS_PER_MINUTE,
+    };
+    {
+        let mut db = fed_leaf.db.lock().unwrap();
+        public_selection::reconcile(
+            &mut db,
+            &cfg_leaf,
+            &[obs(&dir_leaf, "pub-1", "g1", "pub/p")],
+            100,
+        )
+        .unwrap();
+        let leaf_node = fed_leaf.node_name.clone();
+        record_msg(
+            &db,
+            "m1",
+            &format!("pub-1@{leaf_node}"),
+            &format!("priv-1@{leaf_node}"),
+            "t1",
+        );
+        xmsg::storage::insert_reply(
+            &db,
+            "m1",
+            &format!("priv-1@{leaf_node}"),
+            &canary,
+            None,
+            None,
+        )
+        .unwrap();
+    }
+    let q = "v=2&message_id=m1&audience=public&private_counterparty=masked";
+    let ok = xmsg::observe_relay::test_hooks::leaf_read_public_reply(
+        fed_leaf.clone(),
+        "hub",
+        hub_uri,
+        coll_uri,
+        q,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(u5b_count(&ok, &canary), 1);
+    let rows = u5b_rows(&fed_leaf);
+    assert!(!rows.is_empty());
+    for r in &rows {
+        assert_eq!(
+            (r.3.as_str(), r.4, r.5),
+            ("ok", 1, ok.len() as i64),
+            "{r:?}"
+        );
+    }
+    let dump = u5b_dump(&fed_leaf);
+    assert_eq!(u5b_count(&dump, &canary), 0);
+    u5b_fault(&fed_leaf);
+    let faulted = xmsg::observe_relay::test_hooks::leaf_read_public_reply(
+        fed_leaf.clone(),
+        "hub",
+        hub_uri,
+        coll_uri,
+        q,
+        true,
+    )
+    .await;
+    u5b_unfault(&fed_leaf);
+    assert!(
+        faulted.is_err(),
+        "relay public reply released with the audit faulted"
+    );
+    fed_leaf
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch("PRAGMA query_only=ON;")
+        .unwrap();
+    let ro = xmsg::observe_relay::test_hooks::leaf_read_public_reply(
+        fed_leaf.clone(),
+        "hub",
+        hub_uri,
+        coll_uri,
+        q,
+        true,
+    )
+    .await;
+    fed_leaf
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch("PRAGMA query_only=OFF;")
+        .unwrap();
+    assert!(ro.is_err());
+}
+
+#[tokio::test]
+async fn u5b_node_run_tick_prunes_and_withdrawn_audit() {
+    let (dir, fed, cfg) = setup_node("node-a", collector_peer(true, None));
+    let old_at = 100i64;
+    let now = old_at + (public_selection::DEFAULT_AUDIT_RETENTION_DAYS as i64 + 2) * 86_400;
+    {
+        let mut db = fed.db.lock().unwrap();
+        public_selection::reconcile(&mut db, &cfg, &[obs(&dir, "pub-1", "g1", "pub/proj")], 100)
+            .unwrap();
+        public_selection::record_public_read(&db, "collector", "pub-1", "g1", "ok", 120, old_at)
+            .unwrap();
+        // Withdraw the session via reconcile (moving to private root) and verify `withdrawn` row in public_override_audit (C6/M13).
+        public_selection::reconcile(
+            &mut db,
+            &cfg,
+            &[obs(&dir, "pub-1", "g1", "priv/secret")],
+            200,
+        )
+        .unwrap();
+        let withdrawn_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM public_override_audit WHERE session_id='pub-1' AND generation='g1' AND action='withdrawn'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            withdrawn_count, 1,
+            "C6/M13: reconcile close must write a withdrawn row in public_override_audit"
+        );
+    }
+
+    // C1: production tick must prune old public_read_audit rows and update public_read_audit_pruned.
+    public_selection::run_tick(&fed, &cfg, now).unwrap();
+    {
+        let db = fed.db.lock().unwrap();
+        let remaining: i64 = db
+            .query_row("SELECT COUNT(*) FROM public_read_audit", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0, "C1: run_tick must prune expired rows");
+        assert_eq!(
+            public_selection::public_read_audit_pruned(&db).unwrap(),
+            1,
+            "C1/C2: public_read_audit_pruned must increment after run_tick prune"
+        );
+
+        // M9: verify oldest-first cap pruning keeps the newer row.
+        public_selection::record_public_read(&db, "collector", "s-old", "g1", "ok", 10, now - 120)
+            .unwrap();
+        public_selection::record_public_read(&db, "collector", "s-new", "g1", "ok", 20, now - 60)
+            .unwrap();
+    }
+    {
+        let mut db = fed.db.lock().unwrap();
+        let pruned = public_selection::prune_public_read_audit(&mut db, 30, 1, now).unwrap();
+        assert_eq!(pruned, 1);
+        let kept: String = db
+            .query_row("SELECT session_id FROM public_read_audit", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, "s-new", "M9: cap prune must delete oldest-first");
+    }
+}
