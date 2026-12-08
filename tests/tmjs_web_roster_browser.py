@@ -106,6 +106,8 @@ class FixtureState:
         self.pane_view_node = None
         self.pane_view_nodes = []
         self.harness_transcript = False
+        self.transcript_harness = "claude"
+        self.grant_harness_transcript = True
         self.next_decide_refusal = None
         self.next_launch_session = None
         self.next_stop_connecting = False
@@ -365,7 +367,7 @@ def make_handler(state: FixtureState):
                         if msg.get("type") == "hello":
                             state.client_hellos.append(msg)
                             caps = ["observe", "activity"]
-                            if state.harness_transcript and "harness_transcript" in msg["capabilities"]:
+                            if state.harness_transcript and state.grant_harness_transcript and "harness_transcript" in msg["capabilities"]:
                                 caps.append("harness_transcript")
                             if "transcript" in msg["capabilities"]:
                                 caps.append("transcript")
@@ -633,7 +635,7 @@ def make_handler(state: FixtureState):
             transcript_session = "33333333-3333-4333-8333-333333333333"
             transcript_endpoint = {"descriptor": {
                 "id": f"{transcript_session}@laptop-a", "node": "laptop-a",
-                "kind": "instance", "harness": "claude", "state": "registered", "label": "Harness transcript fixture",
+                "kind": "instance", "harness": state.transcript_harness, "state": "registered", "label": "Harness transcript fixture",
             }}
             if state.exact_navigation and kind in ("node", "fleet"):
                 matching = [node for node in navigation_nodes() if kind == "fleet" or node["node"] == node_name]
@@ -824,6 +826,8 @@ def check_exact_navigation(browser, origin, state):
     }))
     expect(row).to_contain_text("desktop-b:arrival")
     expect(participant).to_be_focused()
+    expect(page.locator("[data-session-source='live']")).to_contain_text("No executor execution")
+    expect(page.get_by_role("button", name="Watch live")).to_have_count(0)
     # A tab switch keeps the selected session. Requests polls the fixed set of executor slots.
     page.get_by_role("button", name="Requests", exact=True).click()
     expect(page.locator("[data-session-panel='endpoint']")).to_contain_text("agent@desktop-b")
@@ -961,11 +965,14 @@ def check_pane_watch(browser, state, origin, *, allowed=True):
         )
         leaf(1).click()
         expect(leaf(1)).to_have_attribute("aria-selected", "true")
+        pane_source = page.locator("[data-session-source='pane']")
         if not allowed:
-            expect(page.get_by_role("heading", name="Pane", exact=True)).to_have_count(0)
+            expect(pane_source).to_contain_text("Pane access is not advertised for this node.")
+            expect(watch).to_have_count(0)
             assert not any(msg["type"] == "pane_view" for msg in state.client_frames[frame_start:])
             print("R5_UNADVERTISED_NODE PASS")
             return
+        expect(pane_source).to_contain_text("Read-only view of the selected tmux pane.")
         expect(watch, "R5_REMOTE_HELLO: advertised node offers pane viewing").to_be_visible()
         page.evaluate("""() => {
             navigator.clipboard.writeText = () => { window.__paneClipboard = true; };
@@ -1088,8 +1095,10 @@ def check_pane_watch(browser, state, origin, *, allowed=True):
     print("Watch pane requires explicit open and keeps exact-generation snapshots inert and transient PASS")
 
 
-def check_harness_transcript(browser, state, origin):
+def check_harness_transcript(browser, state, origin, harness, *, enabled=True):
     state.harness_transcript = True
+    state.transcript_harness = harness
+    state.grant_harness_transcript = enabled
     frame_start = len(state.client_frames)
     session = "33333333-3333-4333-8333-333333333333"
     cursor = "a" * 32
@@ -1105,10 +1114,11 @@ def check_harness_transcript(browser, state, origin):
             node = tree.locator("[aria-level='2'][aria-label^='laptop-a,']")
             node.focus()
             page.keyboard.press("ArrowRight")
-            tree.locator("[aria-level='3'][aria-label*='Harness transcript fixture']").click()
+            tree.locator("[aria-level='2'][aria-label^='laptop-a,']").locator(
+                "[aria-level='3'][aria-label*='Harness transcript fixture']"
+            ).click()
             section = page.locator("[data-harness-transcript]")
             toggle = section.get_by_role("button", name="Open transcript")
-            expect(toggle).to_be_visible()
             frames = lambda: [msg for msg in state.client_frames[frame_start:]
                               if msg.get("type") == "harness_transcript"]
 
@@ -1137,7 +1147,16 @@ def check_harness_transcript(browser, state, origin):
                     "node": request["node"], "session": request["session"], "page": data,
                 }))
 
+            source = page.locator("[data-session-source='transcript']")
             assert not frames()
+            if not enabled:
+                expect(source).to_contain_text("Transcript access is not advertised for this connection.")
+                expect(toggle).to_have_count(0)
+                assert not frames()
+                print("Transcript capability opt-out produces no fetch PASS")
+                return
+            expect(source).to_contain_text("Recorded transcript. Each page is requested from its node.")
+            expect(toggle).to_be_visible()
             toggle.click()
             first = sent(1)
             assert "cursor" not in first
@@ -1159,9 +1178,37 @@ def check_harness_transcript(browser, state, origin):
             send(second, "stale-page-canary")
             expect(toggle).to_be_visible()
             expect(section.get_by_text("stale-page-canary")).to_have_count(0)
-            print("U6 harness transcript disclosure, inert content, paging and late response PASS")
+
+            toggle.click()
+            denied = sent(3)
+            ws_send_text(state.ws_conns[-1], json.dumps({
+                "v": 1, "type": "error", "re": denied["id"], "code": "not_found_or_denied", "fatal": False,
+            }))
+            expect(source).to_contain_text("Transcript unavailable.")
+            expect(body).to_have_count(0)
+            section.get_by_role("button", name="Close transcript").click()
+            toggle.click()
+            selected = sent(4)
+            tree.locator("[aria-level='2'][aria-label^='laptop-stale,']").click()
+            expect(section).to_have_count(0)
+            send(selected, "late-selection-canary")
+            tree.locator("[aria-level='2'][aria-label^='laptop-a,']").locator(
+                "[aria-level='3'][aria-label*='Harness transcript fixture']"
+            ).click()
+            expect(toggle).to_be_visible()
+            expect(page.get_by_text("late-selection-canary")).to_have_count(0)
+
+            toggle.click()
+            current = sent(5)
+            send(current, "before-revoke")
+            expect(body).to_contain_text("before-revoke")
+            ws_send_close(state.ws_conns[-1], 4403)
+            expect(body).to_have_count(0)
+            print(f"U6 {harness} transcript source status, paging, selection and revocation PASS")
     finally:
         state.harness_transcript = False
+        state.transcript_harness = "claude"
+        state.grant_harness_transcript = True
 
 
 def main():
@@ -1750,7 +1797,9 @@ def main():
                         dict(base_sessions[5], generation=2),
                     ])
                     check_pane_watch(browser, state, origin)
-                    check_harness_transcript(browser, state, origin)
+                    for harness in ("codex", "claude", "agy"):
+                        check_harness_transcript(browser, state, origin, harness)
+                    check_harness_transcript(browser, state, origin, "codex", enabled=False)
                     state.pane_view_node = "home"
                     state.pane_view_nodes = ["laptop-a"]
                     check_pane_watch(browser, state, origin)
