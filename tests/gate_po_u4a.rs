@@ -1217,6 +1217,191 @@ async fn u4a_m24_has_more_false_when_release_withdraws_items() {
     assert!(!parsed.has_more);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn u4a_relay_public_read_clears_has_more_when_release_withdraws_items() {
+    let dir_leaf = tempfile::tempdir().unwrap();
+    let conn_leaf = Connection::open(dir_leaf.path().join("xmsg.db")).unwrap();
+    xmsg::storage::init_db(&conn_leaf).unwrap();
+    let kp = rcgen::KeyPair::generate().unwrap();
+    let mut cert_params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+    let leaf_uri = "spiffe://test/ns/leaves/sa/leaf";
+    let hub_uri = "spiffe://test/host/hub/user/owner";
+    let coll_uri = "spiffe://test/ns/observers/sa/collector";
+    cert_params
+        .subject_alt_names
+        .push(rcgen::SanType::URI(leaf_uri.try_into().unwrap()));
+    let cert_der = cert_params.self_signed(&kp).unwrap().der().to_vec();
+    let mut leaf_peers = PeersMap::empty();
+    let mut coll_cfg = collector_peer(true, None);
+    coll_cfg.pin = None;
+    coll_cfg.identities = Some(vec![coll_uri.to_owned()]);
+    leaf_peers.insert(coll_cfg).unwrap();
+    leaf_peers
+        .insert(PeerConfig {
+            name: "hub".to_owned(),
+            address: String::new(),
+            pin: None,
+            ca: None,
+            identities: Some(vec![leaf_uri.to_owned()]),
+            allow: vec!["observe".to_owned()],
+            observe_labels: false,
+            observe_transcript: false,
+            observe_public: false,
+            observe_public_overrides: false,
+            from: None,
+            leaf: false,
+            principals: Vec::new(),
+            targets: None,
+            dial: None,
+        })
+        .unwrap();
+    leaf_peers.reverse_observe.leaf_enabled = true;
+    leaf_peers
+        .reverse_observe
+        .routes
+        .push(xmsg::observe_relay::Route {
+            hub: hub_uri.to_owned(),
+            leaf: leaf_uri.to_owned(),
+            collector: coll_uri.to_owned(),
+        });
+    let fed_leaf = Arc::new(FedState {
+        discovery: Default::default(),
+        node_name: xmsg::node::node_name_from_uri(leaf_uri).unwrap(),
+        peers: Arc::new(leaf_peers).into(),
+        cert_der,
+        cert_chain_der: vec![],
+        key_der: vec![],
+        rate_limiter: Arc::new(RateLimiter::new(600, 200)),
+        db: Arc::new(Mutex::new(conn_leaf)),
+        sessions_dirs: vec![],
+        agy_config: xmsg::agy::AgyConfig {
+            presence_dir: dir_leaf.path().join("presence"),
+            brain_dir: dir_leaf.path().join("brain"),
+            ..Default::default()
+        },
+        agy_store: xmsg::agy::new_agy_store(),
+        pi_store: xmsg::pi::new_pi_store(),
+        pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+        svc_store: xmsg::svc::new_svc_store(),
+        svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+        notify_tx: tokio::sync::broadcast::channel(16).0,
+        max_body: 65536,
+        max_attachment_bytes: 1024 * 1024,
+        is_leaf: true,
+        leaf_principal: None,
+        outbound_replies_pushed: Arc::new(AtomicU64::new(0)),
+        dynamic_tls: Default::default(),
+        reply_ttl: Duration::from_secs(60),
+        list_queries: Default::default(),
+    });
+    let cfg_leaf = Config {
+        public_roots: vec![dir_leaf.path().join("pub")],
+        private_roots: vec![dir_leaf.path().join("priv")],
+        rules: std::collections::BTreeSet::from([Rule::Repo]),
+        label_boundary: Default::default(),
+        name_patterns: Vec::new(),
+        cli_override_boundary: None,
+        launch_journal: None,
+    };
+    let k_pub2 = Key::new("pub-2", "g2");
+    {
+        let mut db = fed_leaf.db.lock().unwrap();
+        public_selection::reconcile(
+            &mut db,
+            &cfg_leaf,
+            &[
+                obs(&dir_leaf, "pub-1", "g1", "pub/p1"),
+                obs(&dir_leaf, "pub-2", "g2", "pub/p2"),
+            ],
+            100,
+        )
+        .unwrap();
+        let leaf_node = fed_leaf.node_name.clone();
+        record_msg(
+            &db,
+            "m-more",
+            &format!("priv-1@{leaf_node}"),
+            &format!("priv-2@{leaf_node}"),
+            "t1",
+        );
+        for i in 0..63 {
+            xmsg::storage::insert_reply(
+                &db,
+                "m-more",
+                &format!("pub-1@{leaf_node}"),
+                &format!("r-{i}"),
+                None,
+                None,
+            )
+            .unwrap();
+        }
+        // 64th and 65th replies come from pub-2, triggering has_more=true before release.
+        xmsg::storage::insert_reply(
+            &db,
+            "m-more",
+            &format!("pub-2@{leaf_node}"),
+            "r-63",
+            None,
+            None,
+        )
+        .unwrap();
+        xmsg::storage::insert_reply(
+            &db,
+            "m-more",
+            &format!("pub-2@{leaf_node}"),
+            "r-64",
+            None,
+            None,
+        )
+        .unwrap();
+    }
+    let controls = xmsg::observe_fed::test_hooks::controls(&fed_leaf);
+    controls.before_emit.arm(1);
+    let q = "v=2&message_id=m-more&audience=public&private_counterparty=masked";
+    let req = xmsg::observe_relay::test_hooks::leaf_read_public_reply(
+        fed_leaf.clone(),
+        "hub",
+        hub_uri,
+        coll_uri,
+        q,
+        true,
+    );
+    let revoke = async {
+        tokio::time::timeout(Duration::from_secs(4), controls.before_emit.wait_for(1))
+            .await
+            .expect("before_emit reached");
+        {
+            let mut db = fed_leaf.db.lock().unwrap();
+            public_selection::write_override(
+                &mut db,
+                &k_pub2,
+                Source::Mc,
+                Action::Private,
+                Activation::Forward,
+                "op",
+                200,
+            )
+            .unwrap();
+            public_selection::reconcile(
+                &mut db,
+                &cfg_leaf,
+                &[
+                    obs(&dir_leaf, "pub-1", "g1", "pub/p1"),
+                    obs(&dir_leaf, "pub-2", "g2", "pub/p2"),
+                ],
+                201,
+            )
+            .unwrap();
+        }
+        controls.before_emit.release();
+    };
+    let (res, ()) = tokio::join!(req, revoke);
+    let body = res.expect("relay public read succeeds");
+    let parsed: PublicRepliesResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed.replies.len(), 63);
+    assert!(!parsed.has_more);
+}
+
 #[test]
 fn u4a_b_dead_process_before_reconcile_does_not_stamp() {
     let dir = TempDir::new().unwrap();
