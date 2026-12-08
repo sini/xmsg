@@ -1,0 +1,130 @@
+---
+title: Enabling the public observer
+description: Owner runbook for configuring community providers, node public selection, budgets, verification, and withdrawal.
+---
+
+:::caution[Private publication hold]
+Lifting the private publication hold is the **owner's decision**. By default, `community.enable` is `false`, `observe_public` is `false` on every peer, and no session or transcript is exposed to community observers. Enable these steps only for dedicated public contexts where you intend to publish.
+:::
+
+## 1. Prerequisites and topology
+
+Before enabling public observation:
+
+- Ensure the collector's `mission_control` configuration sets `session_limits.pending_handshakes_global >= 4` and `session_limits.connections_global >= 4` (community traffic can hold at most a quarter of each).
+- Decide `community.private_counterparty`: `"label"` (the default, showing a private party's label or canonical local name) or `"masked"` (literal `Private`).
+- Keep `observe_public` and `observe_public_overrides` off on any node or peer that should remain private.
+
+## 2. Configure community providers (collector)
+
+Add `community` and `community_providers` under `mission_control` in the collector config (Home Manager: `programs.xmsg.observeCollector.config.mission_control`). Each provider can only mint `"community"` sessions and never matches owner `grants`.
+
+```json
+"community": {
+  "enable": true,
+  "capabilities": ["public_roster", "public_messages", "public_transcripts"],
+  "private_counterparty": "label"
+},
+"community_providers": [
+  {
+    "id": "gitlab",
+    "kind": "oidc",
+    "label": "GitLab",
+    "mints": ["community"],
+    "issuer": "https://gitlab.com",
+    "client_id": "<client id>",
+    "client_secret_file": "/run/secrets/mc-gitlab-client",
+    "redirect_uri": "https://mc.example.org/community/gitlab/callback",
+    "scopes": ["openid"],
+    "admit": { "email_domains": ["example.org"] }
+  }
+]
+```
+
+- **OIDC (`"kind": "oidc"`):** supports `admit.email_domains` and `admit.claim`; requires `https` issuer, `pkce` enabled, no `offline_access` scope, and an exact `<public_origin>/community/<id>/callback` `redirect_uri`.
+- **GitHub OAuth App (`"preset": "github"`):** the planned GitHub OAuth App preset supports `admit.orgs` using a GitHub OAuth App (`client_secret_file`, `redirect_uri`). See [Mission Control community sign-in](/mission-control/#community-sign-in-providers) for full validation rules.
+
+## 3. Configure node public selection and rules
+
+On each node that hosts public sessions, pass `xmsg serve --public-selection-config PATH` (or `XMSG_PUBLIC_SELECTION_CONFIG`; Home Manager: `programs.xmsg.observePublic`):
+
+```json
+{
+  "rules": ["repo"],
+  "public_roots": ["/home/alice/src/public-repo"],
+  "private_roots": ["/home/alice/src/private-repo"],
+  "label_boundary": {
+    "roots": ["/home/alice/public-worktrees"],
+    "launch_profiles": [{ "id": "public-agent", "revision": "1" }]
+  },
+  "name_patterns": ["public-*"],
+  "cli_override_boundary": null,
+  "launch_journal": "/home/alice/.local/state/xmsg-executor/journal.sqlite",
+  "public_read_slots": 8,
+  "public_reads_per_minute": 60
+}
+```
+
+- `rules` accepts any subset of `repo` and `label` (default `["repo"]`, or `[]` for explicit overrides only). `private_roots` always win over `public_roots` and `label`.
+- `public_read_slots` caps concurrent public observation reads on the node (default `8`, valid `1..=8`).
+- `public_reads_per_minute` caps public observation read admissions per minute on the node (default `60`, must be `> 0`).
+- See [Fleet Observer selection config](/operations/fleet-observer/#selection-config) for full rule and override precedence.
+
+## 4. Enable node and relay peer opt-ins
+
+On each participating node, update the collector's peer entry in `peers.json` (or Home Manager `programs.xmsg.peers`):
+
+- Set `"observe_public": true` to allow `audience=public` metadata and X7 reply reads.
+- Set `"observe_transcript": true` if `public_transcripts` (U6 harness transcripts) should be served.
+- Optionally set `"observe_public_overrides": true` if you want Mission Control's **Share / Unshare / Backfill** buttons to manage overrides on that node (not used on outbound-only relayed leaves, which use the node CLI).
+- If the node is reached through a relay, both the node and the relay leaf config must opt in (`observe_public: true`, and `observe_transcript: true` for transcripts). `targets` remains an independent upper bound.
+
+## 5. Review budgets and defaults
+
+Community traffic is isolated from owner capacity by default:
+
+| Layer | Setting | Default |
+| --- | --- | --- |
+| Collector login | Community handshake cap | `pending_handshakes_global / 4` (min `4` global) |
+| Collector sessions | `records_per_principal` | `4` live sessions per `(provider, issuer, subject)` |
+| Collector purge | `idle_purge_days` | `30` days (revocation tombstones retained separately) |
+| Collector WS | Community connection cap | `connections_global / 4` (min `4` global) |
+| Collector content | `content_reads_per_principal_per_min` | `10` reads/min per principal |
+| Collector content | `content_reads_per_minute` | `120` reads/min globally |
+| Collector content | `content_page_max_bytes` | `65536` B (enforced `>= 32768` B) |
+| Collector content | `content_bytes_per_principal_per_min` | `524288` B (512 KiB/min per principal) |
+| Collector content | `content_bytes_per_minute` | `4194304` B (4 MiB/min globally) |
+| Node pool | `public_read_slots` / `public_reads_per_minute` | `8` concurrent (max `8`), `60` reads/min |
+| Node isolation | `observe-public:<peer>` & `public_readers` | Separate from owner `observe:<peer>` and `readers` |
+
+On relayed reads, the hub's per-leaf single-flight pair and waiter slots are still shared, so a public relayed read can make an owner relayed read to the same leaf return `Busy` for up to 5 s.
+
+## 6. Planned content-read audit
+
+Coalesced content-read auditing is planned and not yet landed on `main`:
+- Collector table `community_reads` (coalesced per `(principal, path, node, target, minute, outcome)`) and node table `public_read_audit` (coalesced per `(peer, session_id, generation, minute, outcome)`), committing before bytes are released.
+- Retention defaults: `30` days (`audit_retention_days`) and `50000` rows (`audit_max_rows`), pruned oldest-first with a durable prune counter.
+
+## 7. Verify before exposing traffic
+
+1. **Check node verdicts locally:**
+   ```sh
+   xmsg observe public list --config /path/to/public-selection.json
+   ```
+   Confirm only intended generations show a public verdict and private worktrees remain private.
+2. **Start / reload the node and collector:** verify startup succeeds without configuration errors (e.g., `pending_handshakes_global < 4`, `connections_global < 4`, `public_read_slots > 8`, or invalid `community_providers` fields are rejected at startup).
+3. **Verify sign-in and bounds:** confirm the community sign-in button appears under its configured `label`, signs in as `Class::Community` (no owner grants or actions), and returns `rate_limited` beyond per-principal/global budgets.
+
+## 8. Withdraw or revoke access
+
+- **Withdraw a single generation (node CLI):**
+  ```sh
+  xmsg observe public set-private <SESSION_ID> <GENERATION>
+  ```
+  A CLI `set-private` override beats any Mission Control `Share` override. You can also click **Unshare** in Mission Control when `observe_public_overrides` is enabled.
+- **Ban a community identity (collector CLI):**
+  ```sh
+  xmsg observe-collector admin --state-dir <dir> community revoke <provider> <issuer> <subject>
+  ```
+  Revoking closes active WebSockets with code `4403` and prevents future sign-ins until `community restore` is run.
+- **Disable community observation globally:** set `"community": { "enable": false }` in the collector config and restart; every community session is revoked at startup.
