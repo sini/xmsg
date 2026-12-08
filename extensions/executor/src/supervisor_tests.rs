@@ -9502,7 +9502,11 @@ fn interrupted_replacement_from_post_cancel_state_restarts_without_the_brief() {
         !prompts[1].contains(&canary),
         "gen 2's first prompt carried the brief"
     );
-    assert!(prompts[1].contains("interrupted"), "{}", prompts[1]);
+    assert!(
+        prompts[1].contains("Wait for the next message") && !prompts[1].contains("Original brief"),
+        "gen 2 did not get the interrupted template: {}",
+        prompts[1]
+    );
 
     // The restarted generation finishes its turn and, once registered, is ready for new work.
     h.service
