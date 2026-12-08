@@ -428,6 +428,7 @@ async fn test_oracle_3_reply_only_mcp() {
             "list",
             "tag",
             "send",
+            "withdraw",
             "reply",
             "replies",
             "inbox"
