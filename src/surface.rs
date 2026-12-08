@@ -3109,7 +3109,6 @@ async fn deliver_send(
         Sender::Session(session) => Some(session),
         Sender::Anonymous(_) => None,
     };
-    let proc_root = &state.agy_config.proc_root;
 
     // The record is written before anything is delivered, so a failure to write it fails
     // the send with nothing delivered; once delivered, its completion is bookkeeping that
@@ -3144,7 +3143,7 @@ async fn deliver_send(
         if !capture_on_local_resolution {
             crate::message_body::capture_send(
                 &tx,
-                proc_root,
+                state,
                 &message_id,
                 text,
                 now,
@@ -3198,7 +3197,7 @@ async fn deliver_send(
                     if capture_on_local_resolution {
                         let local_addressee = (!target.is_parked()).then(|| target.session());
                         crate::message_body::capture_send(
-                            &tx, proc_root, &message_id, text, now, body_sender, local_addressee,
+                            &tx, state, &message_id, text, now, body_sender, local_addressee,
                         ).map_err(db_err)?;
                     }
                     if awaits_reply {

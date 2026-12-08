@@ -2214,7 +2214,7 @@ fn handle_agent_tag(
     )
 }
 
-fn lookup_current_reg(
+pub(crate) fn lookup_current_reg(
     state: &AppState,
     db: &rusqlite::Connection,
     caller: &Session,

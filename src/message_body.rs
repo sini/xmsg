@@ -91,7 +91,7 @@ pub fn capture(
 
 pub(crate) fn capture_send(
     conn: &Connection,
-    proc_root: &std::path::Path,
+    state: &crate::http::AppState,
     message_id: &str,
     text: &str,
     created_at: i64,
@@ -101,7 +101,7 @@ pub(crate) fn capture_send(
     if store(conn, message_id, text, created_at)? {
         crate::public_selection::stamp_record_for_attested_parties(
             conn,
-            proc_root,
+            state,
             &format!("body:{message_id}"),
             [sender, local_addressee],
         )?;
@@ -464,13 +464,13 @@ mod tests {
             let observations: Vec<_> = [PUBLIC, PRIVATE, OTHER]
                 .into_iter()
                 .map(|id| {
-                    state.agy_store.write().unwrap().insert(
-                        id.into(),
-                        crate::agy::AgySessionInfo::new(id.into(), pid, start.clone(), None),
-                    );
+                    let session =
+                        crate::agy::AgySessionInfo::new(id.into(), pid, start.clone(), None);
+                    let key = Key::new(id, &session.reg);
+                    state.agy_store.write().unwrap().insert(id.into(), session);
                     Observation {
                         harness: Harness::Agy,
-                        key: Key::new(id, "generation-1"),
+                        key,
                         tuple: format!("fixture-{id}"),
                         cwd: if id == PUBLIC {
                             shared.clone()
@@ -540,6 +540,32 @@ mod tests {
             .await
             .unwrap();
 
+            // Re-registration can reuse the same process before the public poll sees it.
+            let registration = state.agy_store.read().unwrap()[PUBLIC].reg.clone();
+            state
+                .agy_store
+                .write()
+                .unwrap()
+                .get_mut(PUBLIC)
+                .unwrap()
+                .reg = "new-registration".into();
+            let unresolved_generation = send(
+                &state,
+                &Sender::Session(caller(PRIVATE)),
+                PUBLIC,
+                "new registration before the poll",
+                None,
+            )
+            .await
+            .unwrap();
+            state
+                .agy_store
+                .write()
+                .unwrap()
+                .get_mut(PUBLIC)
+                .unwrap()
+                .reg = registration;
+
             let mut db = state.db.lock().unwrap();
             db.execute(
                 "UPDATE messages SET thread_id=?1 WHERE id=?2",
@@ -563,7 +589,7 @@ mod tests {
                     if capture_on { vec![PUBLIC] } else { vec![] }
                 );
             }
-            for message in [&same_thread, &stale] {
+            for message in [&same_thread, &stale, &unresolved_generation] {
                 assert!(stamped(&db, &message.message_id).is_empty());
             }
             let parties = public_selection::candidate_keys_for_parties(
@@ -573,10 +599,10 @@ mod tests {
             )
             .unwrap();
             assert_eq!(parties.len(), if capture_on { 2 } else { 0 });
-            assert!(!parties.contains(&Key::new(OTHER, "generation-1")));
+            assert!(!parties.contains(&observations[2].key));
             if capture_on {
-                assert!(parties.contains(&Key::new(PUBLIC, "generation-1")));
-                assert!(parties.contains(&Key::new(PRIVATE, "generation-1")));
+                assert!(parties.contains(&observations[0].key));
+                assert!(parties.contains(&observations[1].key));
             }
             config.public_roots.push(private);
             public_selection::reconcile(&mut db, &config, &observations, now + 1).unwrap();
@@ -593,7 +619,7 @@ mod tests {
             )
             .unwrap()
             .is_empty());
-            assert_eq!(count(&db), if capture_on { 5 } else { 0 });
+            assert_eq!(count(&db), if capture_on { 6 } else { 0 });
 
             // Deletion or replacement invalidates the old capture's proof.
             forget(&db, &inbound.message_id).unwrap();
@@ -607,7 +633,7 @@ mod tests {
             .is_empty());
             capture_send(
                 &db,
-                proc_root,
+                &state,
                 &outbound.message_id,
                 "replacement bytes",
                 now + 1,
