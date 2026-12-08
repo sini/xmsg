@@ -88,7 +88,8 @@ pub(crate) struct NativeSubmission {
 
 pub(crate) fn initialize(db: &Connection) -> Result<(), ErrorCode> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS native_bindings(session_id TEXT NOT NULL,generation INTEGER NOT NULL,binding TEXT NOT NULL,turn_sequence INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(session_id,generation));
-      CREATE TABLE IF NOT EXISTS native_operations(admission_id INTEGER PRIMARY KEY,session_id TEXT NOT NULL,generation INTEGER NOT NULL,transport_epoch TEXT NOT NULL,enqueued_sequence INTEGER NOT NULL,state TEXT NOT NULL,command TEXT,rpc_id TEXT);").map_err(storage)
+      CREATE TABLE IF NOT EXISTS native_operations(admission_id INTEGER PRIMARY KEY,session_id TEXT NOT NULL,generation INTEGER NOT NULL,transport_epoch TEXT NOT NULL,enqueued_sequence INTEGER NOT NULL,state TEXT NOT NULL,command TEXT,rpc_id TEXT);
+      CREATE TABLE IF NOT EXISTS interrupts(session_id TEXT NOT NULL,generation INTEGER NOT NULL,turn_id TEXT NOT NULL,state TEXT NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(session_id,generation));").map_err(storage)
 }
 
 fn storage(_: impl std::fmt::Display) -> ErrorCode {
@@ -154,6 +155,16 @@ fn render_replacement_prompt(record: &crate::protocol::ReplacementRecord) -> Str
     let reason = match record.reason {
         crate::protocol::ReplaceReason::ContextExhausted => "context_exhausted",
         crate::protocol::ReplaceReason::Operator => "operator",
+        crate::protocol::ReplaceReason::Interrupted => {
+            return format!(
+                "Lane replacement (interrupted, generation {} -> {}).\nThe previous turn was interrupted; do not resume it.\nYour worktree is {} at {}, dirty={}.\nWait for the next message before doing any work.",
+                record.from_generation,
+                record.to_generation,
+                record.worktree,
+                record.result_revision,
+                record.dirty,
+            )
+        }
     };
     let note = record.note.as_deref().unwrap_or("none");
     format!(
@@ -194,6 +205,11 @@ impl Journal {
     ) -> Result<Option<crate::approval::NativePending>, ErrorCode> {
         if matches!(event, crate::acp::Event::PendingPermission { .. }) {
             return self.permission_event(native, driver, event, clock);
+        }
+        if let crate::acp::Event::PendingChoice { request_id, .. } = event {
+            return self
+                .record_pending_choice(native, driver, request_id, clock)
+                .map(|_| None);
         }
         let policy = self.runtime_policy.clone();
         let tx = self
@@ -327,6 +343,15 @@ impl Journal {
                 }
                 tx.execute("UPDATE approvals SET consumed=1 WHERE session_id=?1 AND generation=?2 AND turn_id=?3",params![native.identity.session_id,generation,turn_id]).map_err(storage)?;
                 tx.execute("UPDATE native_pending SET state=?1 WHERE session_id=?2 AND generation=?3 AND turn_id=?4 AND state IN('pending','decision_recorded')",params![if qualified && !quiescence_unproven {"turn_ended"} else {"unknown"},native.identity.session_id,generation,turn_id]).map_err(storage)?;
+                tx.execute("UPDATE native_choices SET state=?1 WHERE session_id=?2 AND generation=?3 AND turn_id=?4 AND state IN('pending','decision_recorded')",params![if qualified && !quiescence_unproven {"turn_ended"} else {"unknown"},native.identity.session_id,generation,turn_id]).map_err(storage)?;
+                let interrupt = if stop_reason == "cancelled" {
+                    "protocol_cancelled"
+                } else if qualified && !quiescence_unproven {
+                    "turn_finished"
+                } else {
+                    "stop_unqualified"
+                };
+                set_interrupt(&tx, native, Some(turn_id), interrupt, at)?;
                 if qualified && !quiescence_unproven {
                     if stop_reason == "refusal" {
                         crate::teammate_stall::record(
@@ -365,8 +390,9 @@ impl Journal {
                 }
             }
             crate::acp::Event::RequestFailed { turn_id, .. } => {
-                if turn_id.is_some() {
+                if let Some(turn) = turn_id {
                     mark_unknown(&tx, native)?;
+                    set_interrupt(&tx, native, Some(turn), "prompt_failed", at)?;
                 }
                 if let Some(rpc) = rpc {
                     tx.execute("UPDATE native_operations SET state='unknown' WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND rpc_id=?4",params![native.identity.session_id,generation,native.transport_epoch,serde_json::to_string(rpc).map_err(storage)?]).map_err(storage)?;
@@ -409,6 +435,14 @@ impl Journal {
         tx.execute("UPDATE native_content SET state='unknown' WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('submitting','submitted')",params![native.identity.session_id,integer(native.identity.generation)?,native.transport_epoch]).map_err(storage)?;
         tx.execute("UPDATE approvals SET consumed=1 WHERE id IN(SELECT approval_id FROM native_pending WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('pending','decision_recorded'))",params![native.identity.session_id,integer(native.identity.generation)?,native.transport_epoch]).map_err(storage)?;
         tx.execute("UPDATE native_pending SET state='unknown' WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('pending','decision_recorded')",params![native.identity.session_id,integer(native.identity.generation)?,native.transport_epoch]).map_err(storage)?;
+        tx.execute("UPDATE native_choices SET state='unknown' WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('pending','decision_recorded')",params![native.identity.session_id,integer(native.identity.generation)?,native.transport_epoch]).map_err(storage)?;
+        set_interrupt(
+            &tx,
+            native,
+            None,
+            "transport_lost",
+            crate::runtime_process::unix_now()?,
+        )?;
         tx.commit().map_err(storage)
     }
 
@@ -424,8 +458,8 @@ impl Journal {
         let Some(submission) = self.reserve_native(id, driver, epoch, clock)? else {
             return Ok(false);
         };
-        let frame = match driver.begin(submission.command.clone()) {
-            Ok(frame) => frame,
+        let frames = match driver.begin_frames(submission.command.clone()) {
+            Ok(frames) => frames,
             Err(_) => {
                 self.db.execute("UPDATE native_operations SET state='not_supported' WHERE admission_id=?1 AND state='submitting'",[id]).map_err(storage)?;
                 if let Command::Prompt { turn_id, .. } = &submission.command {
@@ -436,7 +470,7 @@ impl Journal {
                 return Err(ErrorCode::NotSupported);
             }
         };
-        let res = self.write_reserved_native(&submission, frame, clock, writer);
+        let res = self.write_reserved_frames(&submission, frames, clock, writer);
         if res.is_err() {
             driver.transport_lost();
         }
@@ -450,6 +484,18 @@ impl Journal {
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
         writer: &mut crate::supervisor::DeadlineIo<'_, impl std::io::Write + std::os::fd::AsRawFd>,
     ) -> Result<bool, ErrorCode> {
+        self.write_reserved_frames(submission, vec![frame], clock, writer)
+    }
+
+    /// Writes a reserved operation's frames in order; the last one is the operation itself.
+    pub(crate) fn write_reserved_frames(
+        &mut self,
+        submission: &NativeSubmission,
+        frames: Vec<crate::framing::Frame>,
+        clock: &dyn Fn() -> Result<i64, ErrorCode>,
+        writer: &mut crate::supervisor::DeadlineIo<'_, impl std::io::Write + std::os::fd::AsRawFd>,
+    ) -> Result<bool, ErrorCode> {
+        let frame = frames.last().ok_or(ErrorCode::Storage)?.clone();
         let id = submission.admission_id;
         let epoch = &submission.binding.transport_epoch;
         let policy = self.runtime_policy.clone();
@@ -487,7 +533,9 @@ impl Journal {
             if matches!(submission.command, Command::Prompt { .. }) {
                 check_owned_prompt_write(&tx, &submission.binding)?;
             }
-            crate::framing::write_frame(writer, &frame).map_err(|_| ErrorCode::Storage)?;
+            for frame in &frames {
+                crate::framing::write_frame(writer, frame).map_err(|_| ErrorCode::Storage)?;
+            }
             let rpc = match &frame {
                 crate::framing::Frame::Request(r) => {
                     Some(serde_json::to_string(&r.id).map_err(storage)?)
@@ -1083,5 +1131,30 @@ fn mark_unknown(tx: &rusqlite::Transaction<'_>, native: &NativeBinding) -> Resul
     tx.execute("UPDATE native_content SET state='unknown' WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('submitting','submitted')",params![native.identity.session_id,generation,native.transport_epoch]).map_err(storage)?;
     tx.execute("UPDATE approvals SET consumed=1 WHERE id IN(SELECT approval_id FROM native_pending WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('pending','decision_recorded'))",params![native.identity.session_id,generation,native.transport_epoch]).map_err(storage)?;
     tx.execute("UPDATE native_pending SET state='unknown' WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('pending','decision_recorded')",params![native.identity.session_id,generation,native.transport_epoch]).map_err(storage)?;
+    tx.execute("UPDATE native_choices SET state='unknown' WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('pending','decision_recorded')",params![native.identity.session_id,generation,native.transport_epoch]).map_err(storage)?;
+    Ok(())
+}
+
+/// Moves this generation's open interrupt record (for `turn`, when named) to `state`. A finished
+/// or replaced interrupt is closed and never reopened.
+fn set_interrupt(
+    tx: &rusqlite::Transaction<'_>,
+    native: &NativeBinding,
+    turn: Option<&String>,
+    state: &str,
+    at: i64,
+) -> Result<(), ErrorCode> {
+    // Transport loss also closes over the earlier open outcomes; every other event only answers
+    // a still-requested interrupt.
+    let from = if state == "transport_lost" {
+        "'requested','protocol_cancelled','prompt_failed','stop_unqualified'"
+    } else {
+        "'requested'"
+    };
+    tx.execute(
+        &format!("UPDATE interrupts SET state=?1,updated_at=?2 WHERE session_id=?3 AND generation=?4 AND (?5 IS NULL OR turn_id=?5) AND state IN({from})"),
+        params![state, at, native.identity.session_id, integer(native.identity.generation)?, turn],
+    )
+    .map_err(storage)?;
     Ok(())
 }

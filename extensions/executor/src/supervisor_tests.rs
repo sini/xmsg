@@ -371,6 +371,7 @@ fn fixture() -> Fixture {
             mode: TrustProfile::Safe,
             enabled: true,
             owner_selected: false,
+            typed_choices: false,
         }],
         defaults: vec![DispatchTemplate {
             team_id: "team-a".into(),
@@ -9348,4 +9349,245 @@ fn asserted_spawn_lead_has_no_binding_or_inbox_delivery() {
     );
     assert_eq!(fs::read_to_string(&caller_inbox).unwrap(), received);
     assert!(!asserted_inbox.exists());
+}
+
+fn interrupted_req(request_id: &str) -> ControlRequest {
+    ControlRequest {
+        version: 1,
+        request_id: request_id.into(),
+        target: Some(Target::Execution {
+            session_id: "session-1".into(),
+            generation: 1,
+        }),
+        action: Action::Replace(crate::protocol::ReplaceArgs {
+            reason: crate::protocol::ReplaceReason::Interrupted,
+            note: None,
+        }),
+        deadline: None,
+    }
+}
+/// Gen 1 as a cancelled turn leaves it: session unknown with its turn still set, the prompt
+/// unanswered in the adapter, and the durable interrupt record at `protocol_cancelled`.
+fn dispatch_canary_and_seed_post_cancel(h: &mut ReplaceHarness, brief: &str) -> (u32, UnixStream) {
+    let reply = h
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest::dispatch("dispatch-1".into(), brief.into()),
+            h.now,
+        )
+        .unwrap();
+    assert!(matches!(
+        reply.receipt.authorization,
+        crate::protocol::Authorization::Allowed { .. }
+    ));
+    crate::operator::serve_pass_with_fixture(
+        &h.service,
+        &h.configuration,
+        &mut h.launched,
+        Some(h.fixture.clone()),
+    );
+    let mut prompt = accept_fixture(&h.barrier, "gen1 prompt").unwrap();
+    let mut reached = [0];
+    prompt.read_exact(&mut reached).unwrap();
+    assert_eq!(reached, [b'P']);
+    let pid = h
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .execution("session-1", 1)
+        .unwrap()
+        .unwrap()
+        .diagnostic_pid
+        .unwrap();
+    {
+        let j = h.service.journal.lock().unwrap();
+        let turn: String =
+            j.db.query_row(
+                "SELECT active_turn FROM sessions WHERE id='session-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // What `mark_unknown` writes for a cancelled stop: the session and execution read unknown.
+        j.db.execute(
+            "UPDATE sessions SET state='unknown' WHERE id='session-1'",
+            [],
+        )
+        .unwrap();
+        j.db.execute(
+            "UPDATE executions SET state='unknown' WHERE session_id='session-1' AND generation=1",
+            [],
+        )
+        .unwrap();
+        j.db.execute(
+            "INSERT INTO interrupts VALUES('session-1',1,?1,'protocol_cancelled',?2)",
+            rusqlite::params![turn, h.now],
+        )
+        .unwrap();
+    }
+    (pid, prompt)
+}
+
+#[test]
+fn interrupted_replacement_from_post_cancel_state_restarts_without_the_brief() {
+    let mut random = [0u8; 12];
+    getrandom::fill(&mut random).unwrap();
+    let canary = format!("brief-canary-{}", hex::encode(random));
+    let mut h = replace_harness(false);
+    let (pid1, _prompt1) = dispatch_canary_and_seed_post_cancel(&mut h, &canary);
+    let status = read_status(
+        &h,
+        Target::Session {
+            session_id: "session-1".into(),
+        },
+        "status-seeded",
+    );
+    assert_eq!(status.state, crate::protocol::SessionState::Unknown);
+    assert!(!status.ready_for_work);
+
+    let reply = h
+        .service
+        .lifecycle(peer(), interrupted_req("replace-interrupted"), h.now)
+        .unwrap();
+    assert!(
+        matches!(
+            reply.receipt.authorization,
+            crate::protocol::Authorization::Allowed { .. }
+        ),
+        "{:?}",
+        reply.receipt.authorization
+    );
+    let mut prompt2 = serve_until_replacement_prompt(&mut h, "gen2 prompt");
+    assert_ne!(
+        unsafe { libc::kill(-i32::try_from(pid1).unwrap(), 0) },
+        0,
+        "gen 1 still runs"
+    );
+    let (gen2, interrupt1, record): (i64, String, String) = {
+        let j = h.service.journal.lock().unwrap();
+        j.db.query_row(
+            "SELECT (SELECT COUNT(*) FROM executions WHERE session_id='session-1' AND generation=2),
+                    (SELECT state FROM interrupts WHERE session_id='session-1' AND generation=1),
+                    (SELECT record FROM replacements WHERE session_id='session-1')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!((gen2, interrupt1.as_str()), (1, "replaced"));
+    assert!(
+        !record.contains(&canary),
+        "the replacement record kept the brief"
+    );
+    let trace = fs::read_to_string(h._f.dir.path().join("native-wire.jsonl")).unwrap();
+    let prompts: Vec<String> = trace
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|frame| frame["method"] == "session/prompt")
+        .map(|frame| {
+            frame["params"]["prompt"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(
+        prompts[0].contains(&canary),
+        "positive control: gen 1 got the brief"
+    );
+    assert!(
+        !prompts[1].contains(&canary),
+        "gen 2's first prompt carried the brief"
+    );
+    assert!(prompts[1].contains("interrupted"), "{}", prompts[1]);
+
+    // The restarted generation finishes its turn and, once registered, is ready for new work.
+    h.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "INSERT INTO bus_addresses VALUES('session-1',2,'teammate@fixture')",
+            [],
+        )
+        .unwrap();
+    prompt2.write_all(b"R").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        let status = read_status(
+            &h,
+            Target::Session {
+                session_id: "session-1".into(),
+            },
+            &format!(
+                "status-gen2-{}",
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+            ),
+        );
+        if status.ready_for_work || Instant::now() >= deadline {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.generation, 2);
+    assert_eq!(status.state, crate::protocol::SessionState::Background);
+    assert!(status.ready_for_work, "{status:?}");
+    cleanup_launched(&mut h);
+}
+
+#[test]
+fn interrupted_replacement_with_an_unproved_stop_launches_nothing() {
+    let mut h = replace_harness(false);
+    let (_pid1, _prompt1) = dispatch_canary_and_seed_post_cancel(&mut h, "stop unknown brief");
+    let sock_dir = h
+        .configuration
+        .paths
+        .runtime_root
+        .join(runtime_component("session-1", 1));
+    let _ = fs::remove_file(sock_dir.join(crate::supervisor::SUPERVISOR_SOCKET));
+    h.service
+        .lifecycle(peer(), interrupted_req("replace-unknown"), h.now)
+        .unwrap();
+    for _ in 0..3 {
+        crate::operator::serve_pass_with_fixture(
+            &h.service,
+            &h.configuration,
+            &mut h.launched,
+            Some(h.fixture.clone()),
+        );
+    }
+    let status = read_status(
+        &h,
+        Target::Session {
+            session_id: "session-1".into(),
+        },
+        "status-unknown",
+    );
+    assert_eq!(status.generation, 1);
+    assert_eq!(
+        status.replacement.unwrap().state,
+        crate::protocol::ReplacementState::StopUnknown
+    );
+    assert!(!status.ready_for_work);
+    let (gen2, interrupt1): (i64, String) = h
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM executions WHERE session_id='session-1' AND generation=2),
+                    (SELECT state FROM interrupts WHERE session_id='session-1' AND generation=1)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((gen2, interrupt1.as_str()), (0, "protocol_cancelled"));
+    cleanup_launched(&mut h);
 }

@@ -1,0 +1,407 @@
+{
+  "source": "codex-acp 2.7.0 buildUserInputSchema",
+  "generator": "extensions/executor/scripts/generate-choice-fixtures.ts",
+  "cases": {
+    "one_question": {
+      "sessionId": "native-session",
+      "toolCallId": "item-ask",
+      "mode": "form",
+      "message": "Codex needs your input to continue.",
+      "requestedSchema": {
+        "type": "object",
+        "properties": {
+          "q1": {
+            "title": "Codex question 1?",
+            "description": "Q1",
+            "_meta": {
+              "codex": {
+                "isOther": false,
+                "isSecret": false
+              }
+            },
+            "type": "string",
+            "oneOf": [
+              {
+                "const": "Alpha 1",
+                "title": "Alpha 1",
+                "description": "first"
+              },
+              {
+                "const": "Beta 1",
+                "title": "Beta 1"
+              }
+            ]
+          }
+        },
+        "required": [
+          "q1"
+        ]
+      },
+      "_meta": {
+        "codex": {
+          "autoResolutionMs": null
+        }
+      }
+    },
+    "four_questions": {
+      "sessionId": "native-session",
+      "toolCallId": "item-ask",
+      "mode": "form",
+      "message": "Codex needs your input to continue.",
+      "requestedSchema": {
+        "type": "object",
+        "properties": {
+          "q1": {
+            "title": "Codex question 1?",
+            "description": "Q1",
+            "_meta": {
+              "codex": {
+                "isOther": false,
+                "isSecret": false
+              }
+            },
+            "type": "string",
+            "oneOf": [
+              {
+                "const": "Alpha 1",
+                "title": "Alpha 1",
+                "description": "first"
+              },
+              {
+                "const": "Beta 1",
+                "title": "Beta 1"
+              }
+            ]
+          },
+          "q2": {
+            "title": "Codex question 2?",
+            "description": "Q2",
+            "_meta": {
+              "codex": {
+                "isOther": false,
+                "isSecret": false
+              }
+            },
+            "type": "string",
+            "oneOf": [
+              {
+                "const": "Alpha 2",
+                "title": "Alpha 2",
+                "description": "first"
+              },
+              {
+                "const": "Beta 2",
+                "title": "Beta 2"
+              }
+            ]
+          },
+          "q3": {
+            "title": "Codex question 3?",
+            "description": "Q3",
+            "_meta": {
+              "codex": {
+                "isOther": false,
+                "isSecret": false
+              }
+            },
+            "type": "string",
+            "oneOf": [
+              {
+                "const": "Alpha 3",
+                "title": "Alpha 3",
+                "description": "first"
+              },
+              {
+                "const": "Beta 3",
+                "title": "Beta 3"
+              }
+            ]
+          },
+          "q4": {
+            "title": "Codex question 4?",
+            "description": "Q4",
+            "_meta": {
+              "codex": {
+                "isOther": false,
+                "isSecret": false
+              }
+            },
+            "type": "string",
+            "oneOf": [
+              {
+                "const": "Alpha 4",
+                "title": "Alpha 4",
+                "description": "first"
+              },
+              {
+                "const": "Beta 4",
+                "title": "Beta 4"
+              }
+            ]
+          }
+        },
+        "required": [
+          "q1",
+          "q2",
+          "q3",
+          "q4"
+        ]
+      },
+      "_meta": {
+        "codex": {
+          "autoResolutionMs": null
+        }
+      }
+    },
+    "is_other": {
+      "sessionId": "native-session",
+      "toolCallId": "item-ask",
+      "mode": "form",
+      "message": "Codex needs your input to continue.",
+      "requestedSchema": {
+        "type": "object",
+        "properties": {
+          "q1": {
+            "title": "Codex question 1?",
+            "description": "Q1",
+            "_meta": {
+              "codex": {
+                "isOther": true,
+                "isSecret": false
+              }
+            },
+            "type": "string",
+            "oneOf": [
+              {
+                "const": "Alpha 1",
+                "title": "Alpha 1",
+                "description": "first"
+              },
+              {
+                "const": "Beta 1",
+                "title": "Beta 1"
+              },
+              {
+                "const": "None of the above",
+                "title": "None of the above",
+                "description": "Provide a different answer in the note field."
+              }
+            ]
+          },
+          "q1_note": {
+            "type": "string",
+            "title": "Additional answer or note",
+            "_meta": {
+              "codex": {
+                "questionId": "q1",
+                "role": "user_note",
+                "isSecret": false
+              }
+            }
+          }
+        },
+        "required": [
+          "q1"
+        ]
+      },
+      "_meta": {
+        "codex": {
+          "autoResolutionMs": null
+        }
+      }
+    },
+    "required_free_text": {
+      "sessionId": "native-session",
+      "toolCallId": "item-ask",
+      "mode": "form",
+      "message": "Codex needs your input to continue.",
+      "requestedSchema": {
+        "type": "object",
+        "properties": {
+          "q1": {
+            "title": "Codex question 1?",
+            "description": "Q1",
+            "_meta": {
+              "codex": {
+                "isOther": false,
+                "isSecret": false
+              }
+            },
+            "type": "string"
+          }
+        },
+        "required": [
+          "q1"
+        ]
+      },
+      "_meta": {
+        "codex": {
+          "autoResolutionMs": null
+        }
+      }
+    },
+    "secret": {
+      "sessionId": "native-session",
+      "toolCallId": "item-ask",
+      "mode": "form",
+      "message": "Codex needs your input to continue.",
+      "requestedSchema": {
+        "type": "object",
+        "properties": {
+          "q1": {
+            "title": "Codex question 1?",
+            "description": "Q1",
+            "_meta": {
+              "codex": {
+                "isOther": false,
+                "isSecret": true
+              }
+            },
+            "type": "string"
+          }
+        },
+        "required": [
+          "q1"
+        ]
+      },
+      "_meta": {
+        "codex": {
+          "autoResolutionMs": null
+        }
+      }
+    },
+    "five_questions": {
+      "sessionId": "native-session",
+      "toolCallId": "item-ask",
+      "mode": "form",
+      "message": "Codex needs your input to continue.",
+      "requestedSchema": {
+        "type": "object",
+        "properties": {
+          "q1": {
+            "title": "Codex question 1?",
+            "description": "Q1",
+            "_meta": {
+              "codex": {
+                "isOther": false,
+                "isSecret": false
+              }
+            },
+            "type": "string",
+            "oneOf": [
+              {
+                "const": "Alpha 1",
+                "title": "Alpha 1",
+                "description": "first"
+              },
+              {
+                "const": "Beta 1",
+                "title": "Beta 1"
+              }
+            ]
+          },
+          "q2": {
+            "title": "Codex question 2?",
+            "description": "Q2",
+            "_meta": {
+              "codex": {
+                "isOther": false,
+                "isSecret": false
+              }
+            },
+            "type": "string",
+            "oneOf": [
+              {
+                "const": "Alpha 2",
+                "title": "Alpha 2",
+                "description": "first"
+              },
+              {
+                "const": "Beta 2",
+                "title": "Beta 2"
+              }
+            ]
+          },
+          "q3": {
+            "title": "Codex question 3?",
+            "description": "Q3",
+            "_meta": {
+              "codex": {
+                "isOther": false,
+                "isSecret": false
+              }
+            },
+            "type": "string",
+            "oneOf": [
+              {
+                "const": "Alpha 3",
+                "title": "Alpha 3",
+                "description": "first"
+              },
+              {
+                "const": "Beta 3",
+                "title": "Beta 3"
+              }
+            ]
+          },
+          "q4": {
+            "title": "Codex question 4?",
+            "description": "Q4",
+            "_meta": {
+              "codex": {
+                "isOther": false,
+                "isSecret": false
+              }
+            },
+            "type": "string",
+            "oneOf": [
+              {
+                "const": "Alpha 4",
+                "title": "Alpha 4",
+                "description": "first"
+              },
+              {
+                "const": "Beta 4",
+                "title": "Beta 4"
+              }
+            ]
+          },
+          "q5": {
+            "title": "Codex question 5?",
+            "description": "Q5",
+            "_meta": {
+              "codex": {
+                "isOther": false,
+                "isSecret": false
+              }
+            },
+            "type": "string",
+            "oneOf": [
+              {
+                "const": "Alpha 5",
+                "title": "Alpha 5",
+                "description": "first"
+              },
+              {
+                "const": "Beta 5",
+                "title": "Beta 5"
+              }
+            ]
+          }
+        },
+        "required": [
+          "q1",
+          "q2",
+          "q3",
+          "q4",
+          "q5"
+        ]
+      },
+      "_meta": {
+        "codex": {
+          "autoResolutionMs": null
+        }
+      }
+    }
+  }
+}

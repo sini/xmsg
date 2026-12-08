@@ -1,0 +1,485 @@
+//! Typed choices in the journal: parked `elicitation/create` forms and their `choose` answers.
+//!
+//! Separate from approvals by construction: its own table and ids, never `approvals` or
+//! `native_pending`, so a choice can never satisfy `prepare_decision` nor an approval a choice.
+//! The journal keeps metadata only (ids, binding, state, select names and sha256 digests); the
+//! message, labels and answer values stay in the live driver and the `choose` admission.
+
+use crate::{
+    acp::{form, Driver, Event},
+    control::ErrorCode,
+    framing::RequestId,
+    journal::Journal,
+    lifecycle::NativeBinding,
+    protocol::{Action, ControlRequest, Target},
+};
+use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+
+const MAX_PARKED_CHOICES: i64 = 32;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChoiceRecord {
+    pub(crate) choice_id: String,
+    /// The prompt admission whose turn asked.
+    pub(crate) admission_id: i64,
+    pub(crate) request_id: RequestId,
+    pub(crate) binding: NativeBinding,
+    pub(crate) turn_id: String,
+    pub(crate) tool_call_id: Option<String>,
+    pub(crate) request_digest: String,
+    pub(crate) selects: Vec<form::SelectShape>,
+    pub(crate) policy_revision: u64,
+    pub(crate) expires_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) answer_digest: Option<String>,
+    /// The `choose` admission whose answer is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) decision_admission: Option<i64>,
+}
+
+pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS native_choices(choice_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,generation INTEGER NOT NULL,transport_epoch TEXT NOT NULL,turn_id TEXT NOT NULL,native_request_id TEXT NOT NULL,record TEXT NOT NULL,state TEXT NOT NULL,UNIQUE(session_id,generation,transport_epoch,turn_id,native_request_id));")
+        .map_err(|_| ErrorCode::Storage)
+}
+
+fn storage(_: impl std::fmt::Display) -> ErrorCode {
+    ErrorCode::Storage
+}
+
+/// The owner profile's flag for this session; off (or no profile) refuses every choice.
+fn require_flag(tx: &rusqlite::Connection, session: &str) -> Result<(), ErrorCode> {
+    let profile: String = tx
+        .query_row(
+            "SELECT profile_id FROM sessions WHERE id=?1",
+            [session],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(storage)?
+        .ok_or(ErrorCode::UnknownTarget)?;
+    let configuration = crate::journal::config(tx)?;
+    if !crate::journal::profile(&configuration, &profile)?.typed_choices {
+        return Err(ErrorCode::NotSupported);
+    }
+    Ok(())
+}
+
+/// The binding, live-turn and policy checks a parked approval gets, minus the approval capability.
+fn require_current_choice(
+    tx: &Transaction<'_>,
+    record: &ChoiceRecord,
+    policy: Option<&crate::runtime_policy::RuntimePolicy>,
+    clock: &dyn Fn() -> Result<i64, ErrorCode>,
+) -> Result<(), ErrorCode> {
+    let session = &record.binding.identity.session_id;
+    let generation = i64::try_from(record.binding.identity.generation).map_err(storage)?;
+    let active: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND generation=?2 AND active_turn=?3 AND state NOT IN('unknown','cancelling','ended','failed'))",params![session,generation,record.turn_id],|r|r.get(0)).map_err(storage)?;
+    if !active {
+        return Err(ErrorCode::StaleTurn);
+    }
+    if crate::lifecycle::binding(tx, session, record.binding.identity.generation)? != record.binding
+    {
+        return Err(ErrorCode::PendingMismatch);
+    }
+    let (principal, original, target) = crate::lifecycle::effect_request(tx, record.admission_id)?;
+    let selected = Journal::require_native_effect(
+        policy,
+        tx,
+        &principal,
+        &original,
+        &target,
+        record.admission_id,
+        clock,
+    )?;
+    let configuration = crate::journal::config(tx)?;
+    if record.policy_revision != configuration.revision {
+        return Err(ErrorCode::PendingMismatch);
+    }
+    policy.ok_or(ErrorCode::NotSupported)?.require_at(
+        &selected,
+        configuration.revision,
+        clock,
+        crate::journal::runtime_disabled(tx)?,
+    )
+}
+
+/// Checks a `choose` request against its parked choice and returns the answer digest. Mirrors
+/// `approval::prepare_decision`: state, session, generation, turn, digest, expiry, policy
+/// revision, the live-turn binding, and every required select answered from offered values.
+pub(crate) fn prepare_choice(
+    tx: &Transaction<'_>,
+    request: &ControlRequest,
+    clock: &dyn Fn() -> Result<i64, ErrorCode>,
+    policy: Option<&crate::runtime_policy::RuntimePolicy>,
+) -> Result<String, ErrorCode> {
+    let Action::Choose(args) = &request.action else {
+        return Err(ErrorCode::PendingMismatch);
+    };
+    let Some(Target::Turn {
+        session_id,
+        generation,
+        turn_id,
+    }) = &request.target
+    else {
+        return Err(ErrorCode::PendingMismatch);
+    };
+    require_flag(tx, session_id)?;
+    let (raw, state): (String, String) = tx
+        .query_row(
+            "SELECT record,state FROM native_choices WHERE choice_id=?1",
+            [&args.choice_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(storage)?
+        .ok_or(ErrorCode::PendingMismatch)?;
+    let record: ChoiceRecord = serde_json::from_str(&raw).map_err(storage)?;
+    require_current_choice(tx, &record, policy, clock)?;
+    match state.as_str() {
+        "pending" => {}
+        "withdrawn" => return Err(ErrorCode::ChoiceWithdrawn),
+        _ => return Err(ErrorCode::AlreadyConsumed),
+    }
+    if record.binding.identity.session_id != *session_id
+        || record.binding.identity.generation != *generation
+        || record.turn_id != *turn_id
+        || record.request_digest != args.request_digest
+        || record.policy_revision.to_string() != args.policy_revision
+        || record.expires_at != args.expires_at
+    {
+        return Err(ErrorCode::PendingMismatch);
+    }
+    if record.expires_at <= clock()? {
+        return Err(ErrorCode::DeadlineExpired);
+    }
+    form::check_answers(&record.selects, &record.request_digest, &args.answers)
+        .map_err(|_| ErrorCode::PendingMismatch)?;
+    Ok(form::answer_digest(&args.answers))
+}
+
+/// Records the admitted answer's digest; the supervisor writes the frame from the admission.
+pub(crate) fn record_choice_decision(
+    tx: &Transaction<'_>,
+    choice_id: &str,
+    admission_id: i64,
+    answer_digest: String,
+) -> Result<(), ErrorCode> {
+    let raw: String = tx
+        .query_row(
+            "SELECT record FROM native_choices WHERE choice_id=?1 AND state='pending'",
+            [choice_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(storage)?
+        .ok_or(ErrorCode::AlreadyConsumed)?;
+    let mut record: ChoiceRecord = serde_json::from_str(&raw).map_err(storage)?;
+    record.answer_digest = Some(answer_digest);
+    record.decision_admission = Some(admission_id);
+    let changed = tx
+        .execute(
+            "UPDATE native_choices SET state='decision_recorded',record=?1 WHERE choice_id=?2 AND state='pending'",
+            params![serde_json::to_string(&record).map_err(storage)?, choice_id],
+        )
+        .map_err(storage)?;
+    if changed != 1 {
+        return Err(ErrorCode::AlreadyConsumed);
+    }
+    Ok(())
+}
+
+impl Journal {
+    /// Parks one typed choice from the driver's metadata event.
+    pub(crate) fn record_pending_choice(
+        &mut self,
+        native: &NativeBinding,
+        driver: &Driver,
+        id: &RequestId,
+        clock: &dyn Fn() -> Result<i64, ErrorCode>,
+    ) -> Result<ChoiceRecord, ErrorCode> {
+        let Some(Event::PendingChoice {
+            request_id,
+            native_session_id,
+            turn_id,
+            tool_call_id,
+            request_digest,
+            selects,
+        }) = driver.outstanding_choice(id)
+        else {
+            return Err(ErrorCode::PendingMismatch);
+        };
+        if native_session_id != native.native_session_id
+            || driver.observed_model_id() != Some(native.native_model_id.as_str())
+            || !driver.approval_mode_observed()
+        {
+            return Err(ErrorCode::PendingMismatch);
+        }
+        let policy = self.runtime_policy.clone();
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        if crate::lifecycle::binding(&tx, &native.identity.session_id, native.identity.generation)?
+            != *native
+        {
+            return Err(ErrorCode::PendingMismatch);
+        }
+        let generation = i64::try_from(native.identity.generation).map_err(storage)?;
+        let (state, active): (String, Option<String>) = tx
+            .query_row(
+                "SELECT state,active_turn FROM sessions WHERE id=?1 AND generation=?2",
+                params![native.identity.session_id, generation],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(storage)?
+            .ok_or(ErrorCode::StaleGeneration)?;
+        if matches!(state.as_str(), "cancelling" | "unknown" | "ended")
+            || active.as_deref() != Some(turn_id.as_str())
+        {
+            return Err(ErrorCode::StaleTurn);
+        }
+        require_flag(&tx, &native.identity.session_id)?;
+        let admission = crate::content_delivery::prompt_admission(&tx, native, &turn_id)?;
+        let (principal, original, target) = crate::lifecycle::effect_request(&tx, admission)?;
+        let selected = Journal::require_native_effect(
+            policy.as_deref(),
+            &tx,
+            &principal,
+            &original,
+            &target,
+            admission,
+            clock,
+        )?;
+        let configuration = crate::journal::config(&tx)?;
+        policy
+            .as_deref()
+            .ok_or(ErrorCode::NotSupported)?
+            .require_at(
+                &selected,
+                configuration.revision,
+                clock,
+                crate::journal::runtime_disabled(&tx)?,
+            )?;
+        let now = clock()?;
+        let expires_at = original
+            .deadline
+            .unwrap_or(native.expires_at)
+            .min(native.expires_at);
+        if expires_at <= now {
+            return Err(ErrorCode::DeadlineExpired);
+        }
+        let rpc = serde_json::to_string(&request_id).map_err(storage)?;
+        let prior: Option<(String, String)> = tx.query_row("SELECT record,state FROM native_choices WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND turn_id=?4 AND native_request_id=?5",params![native.identity.session_id,generation,native.transport_epoch,turn_id,rpc],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(storage)?;
+        if let Some((raw, state)) = prior {
+            let previous: ChoiceRecord = serde_json::from_str(&raw).map_err(storage)?;
+            if previous.request_digest != request_digest {
+                return Err(ErrorCode::RequestConflict);
+            }
+            if state != "pending" {
+                return Err(ErrorCode::AlreadyConsumed);
+            }
+            return Ok(previous);
+        }
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM native_choices WHERE session_id=?1 AND generation=?2 AND state IN('pending','decision_recorded')",params![native.identity.session_id,generation],|r|r.get(0)).map_err(storage)?;
+        if count >= MAX_PARKED_CHOICES {
+            return Err(ErrorCode::ResourceLimit);
+        }
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(storage)?;
+        let record = ChoiceRecord {
+            choice_id: hex::encode(random),
+            admission_id: admission,
+            request_id,
+            binding: native.clone(),
+            turn_id,
+            tool_call_id,
+            request_digest,
+            selects,
+            policy_revision: configuration.revision,
+            expires_at,
+            answer_digest: None,
+            decision_admission: None,
+        };
+        tx.execute(
+            "INSERT INTO native_choices VALUES(?1,?2,?3,?4,?5,?6,?7,'pending')",
+            params![
+                record.choice_id,
+                native.identity.session_id,
+                generation,
+                native.transport_epoch,
+                record.turn_id,
+                rpc,
+                serde_json::to_string(&record).map_err(storage)?
+            ],
+        )
+        .map_err(storage)?;
+        tx.execute("INSERT INTO audit(principal,request_id,event,at) VALUES(?1,?2,'native_choice_created',?3)",params![principal,record.choice_id,now]).map_err(storage)?;
+        tx.commit().map_err(storage)?;
+        Ok(record)
+    }
+
+    /// Writes the admitted answer in two phases, as an approval decision is written: the row
+    /// moves to `response_submitting`, then to `response_submitted` with the frame, or `unknown`.
+    pub(crate) fn submit_choice(
+        &mut self,
+        choice_id: &str,
+        driver: &mut Driver,
+        epoch: &str,
+        clock: &dyn Fn() -> Result<i64, ErrorCode>,
+        writer: &mut crate::supervisor::DeadlineIo<'_, impl std::io::Write + std::os::fd::AsRawFd>,
+    ) -> Result<(), ErrorCode> {
+        writer.limit_to(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        let policy = self.runtime_policy.clone();
+        let refuse = |db: &rusqlite::Connection| {
+            db.execute(
+                "UPDATE native_choices SET state='unknown' WHERE choice_id=?1 AND state IN('decision_recorded','response_submitting')",
+                [choice_id],
+            )
+            .map_err(storage)
+        };
+        let prepared = (|| {
+            let tx = self
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage)?;
+            let (raw, state): (String, String) = tx
+                .query_row(
+                    "SELECT record,state FROM native_choices WHERE choice_id=?1",
+                    [choice_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(storage)?
+                .ok_or(ErrorCode::PendingMismatch)?;
+            if state != "decision_recorded" {
+                return Err(ErrorCode::AlreadyConsumed);
+            }
+            let record: ChoiceRecord = serde_json::from_str(&raw).map_err(storage)?;
+            if record.binding.transport_epoch != epoch {
+                return Err(ErrorCode::PendingMismatch);
+            }
+            let Some(Event::PendingChoice { request_digest, .. }) =
+                driver.outstanding_choice(&record.request_id)
+            else {
+                return Err(ErrorCode::PendingMismatch);
+            };
+            if request_digest != record.request_digest {
+                return Err(ErrorCode::PendingMismatch);
+            }
+            require_current_choice(&tx, &record, policy.as_deref(), clock)?;
+            let payload: String = tx
+                .query_row(
+                    "SELECT payload FROM admissions WHERE id=?1",
+                    [record
+                        .decision_admission
+                        .ok_or(ErrorCode::PendingMismatch)?],
+                    |r| r.get(0),
+                )
+                .map_err(storage)?;
+            let request: ControlRequest = serde_json::from_str(&payload).map_err(storage)?;
+            let Action::Choose(args) = request.action else {
+                return Err(ErrorCode::PendingMismatch);
+            };
+            if Some(form::answer_digest(&args.answers)) != record.answer_digest {
+                return Err(ErrorCode::PendingMismatch);
+            }
+            tx.execute("UPDATE native_choices SET state='response_submitting' WHERE choice_id=?1 AND state='decision_recorded'",[choice_id]).map_err(storage)?;
+            tx.commit().map_err(storage)?;
+            Ok((record, args.answers))
+        })();
+        let (record, answers) = match prepared {
+            Ok(prepared) => prepared,
+            Err(ErrorCode::JournalBusy) => return Err(ErrorCode::JournalBusy),
+            Err(error) => {
+                refuse(&self.db)?;
+                return Err(error);
+            }
+        };
+        let frame = match driver.answer_choice(&record.request_id, &answers) {
+            Ok(frame) => frame,
+            Err(_) => {
+                refuse(&self.db)?;
+                return Err(ErrorCode::PendingMismatch);
+            }
+        };
+        let result = (|| {
+            let tx = self
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage)?;
+            let current: String = tx
+                .query_row(
+                    "SELECT state FROM native_choices WHERE choice_id=?1",
+                    [choice_id],
+                    |r| r.get(0),
+                )
+                .map_err(storage)?;
+            if current != "response_submitting" {
+                return Err(ErrorCode::AlreadyConsumed);
+            }
+            require_current_choice(&tx, &record, policy.as_deref(), clock)?;
+            crate::framing::write_frame(writer, &frame).map_err(storage)?;
+            tx.execute("UPDATE native_choices SET state='response_submitted' WHERE choice_id=?1 AND state='response_submitting'",[choice_id]).map_err(storage)?;
+            tx.commit().map_err(storage)
+        })();
+        if let Err(error) = result {
+            driver.transport_lost();
+            refuse(&self.db)?;
+            self.native_transport_unknown(&record.binding)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// The adapter withdrew a parked choice (`$/cancel_request`); a later `choose` is refused.
+    pub(crate) fn withdraw_choice(
+        &mut self,
+        native: &NativeBinding,
+        request_id: &RequestId,
+    ) -> Result<(), ErrorCode> {
+        self.db.execute("UPDATE native_choices SET state='withdrawn' WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND native_request_id=?4 AND state IN('pending','decision_recorded')",params![native.identity.session_id,i64::try_from(native.identity.generation).map_err(storage)?,native.transport_epoch,serde_json::to_string(request_id).map_err(storage)?]).map_err(storage)?;
+        Ok(())
+    }
+
+    /// Takes this transport's parked choices whose expiry has passed, so each is answered cancel.
+    pub(crate) fn expire_native_choices(
+        &mut self,
+        native: &NativeBinding,
+        now: i64,
+    ) -> Result<Vec<ChoiceRecord>, ErrorCode> {
+        let generation = i64::try_from(native.identity.generation).map_err(storage)?;
+        let records: Vec<(String, String)> = {
+            let mut statement = self.db.prepare("SELECT choice_id,record FROM native_choices WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('pending','decision_recorded')").map_err(storage)?;
+            let rows = statement
+                .query_map(
+                    params![
+                        native.identity.session_id,
+                        generation,
+                        native.transport_epoch
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(storage)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(storage)?;
+            rows
+        };
+        let mut expired = Vec::new();
+        for (choice_id, raw) in records {
+            let record: ChoiceRecord = serde_json::from_str(&raw).map_err(storage)?;
+            if record.expires_at > now {
+                continue;
+            }
+            self.db.execute("UPDATE native_choices SET state='expired' WHERE choice_id=?1 AND state IN('pending','decision_recorded')",[choice_id]).map_err(storage)?;
+            expired.push(record);
+        }
+        Ok(expired)
+    }
+}
+
+#[cfg(test)]
+#[path = "choice_tests.rs"]
+mod tests;

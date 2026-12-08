@@ -1038,6 +1038,7 @@ unreadable stored report is left out of status rather than failing it.
 | Admitted, launching | `starting` | `false` | `null` |
 | Running, not yet registered on the bus | `working` | `false` | `null` |
 | Running and registered | `working` (or the turn's state) | `true` | `team_…` address |
+| Registered, after an interrupt whose turn is unknown | `unknown` or `working` | `true` (`ready_for_work: false`) | `team_…` address |
 | Running while the bus reconnects | `working` (or the turn's state) | `false` | `null` |
 | Running without a configured bus | `working` (or the turn's state) | `false` | `null` |
 | Running, registration refused | `working` (or the turn's state) | `false` | `null`, with `registration` |
@@ -1051,7 +1052,7 @@ Lane replacement is planned and not yet released.
 
 When an execution's context is spent (`context_exhausted`) or an operator requests
 a fresh generation, `replace` targets `Target::Execution { session_id, generation: N }`
-with `reason` (`context_exhausted` or `operator`) and an optional `note`
+with `reason` (`context_exhausted`, `operator` or `interrupted`) and an optional `note`
 (`<= MAX_TEXT_BYTES`). `replace` is never automatic; a caller issues it explicitly.
 A `Team` grant for `replace` authorizes nothing (`replace` requires an `Execution`
 or `Session` grant, or template delegation).
@@ -1082,6 +1083,118 @@ admitted `stop` on the same generation cancels a pending replacement.
 carries the `replacement` record (`repo_identity`, `worktree`, `base_revision`,
 `result_revision`, `dirty`, `task`, `last_result`, `last_stop_reason`, `reason`,
 `note`, `from_generation`, `to_generation`, `recorded_at`).
+
+### Interrupt record and readiness for work
+
+The interrupt record and `ready_for_work` are planned and not yet released.
+
+`ready` says only that the teammate is registered on the bus. It stays `true`
+while a turn is unknown after an interrupt, so it never means "ready for new
+work". `StatusReport` carries a separate `ready_for_work`, which is `true` only
+when `ready` is `true`, the state is `background`, no turn is active, and this
+generation has no open interrupt. An executor with no `bus` never reports
+`ready_for_work`.
+
+Each `interrupt` writes a durable record, and `StatusReport.interrupt` reads it
+back as `{ turn_id, state }` (absent when the generation has none). It survives
+a serve restart.
+
+| Event after `interrupt` | `interrupt.state` | Session state | `ready_for_work` |
+|---|---|---|---|
+| Interrupt admitted (the cancel may not be written yet) | `requested` | `unknown` (journal `cancelling`) | `false` |
+| The turn stopped `cancelled` | `protocol_cancelled` | `unknown` | `false` |
+| The turn won the race and stopped qualified (`end_turn`, `max_tokens`, `refusal`, …) | `turn_finished` | `background` | `true` once registered |
+| The turn stopped with another reason that could not be qualified | `stop_unqualified` | `unknown` | `false` |
+| The prompt failed with an error reply | `prompt_failed` | `unknown` | `false` |
+| The transport was lost | `transport_lost` | `unknown` | `false` |
+| A fenced `replace` stopped the generation and recorded the next | `replaced` (on the old generation) | the new generation's own | the new generation's own |
+| The `replace` fence ended `stop_unknown` | unchanged | `unknown` | `false` |
+
+While an interrupt is open and the state is `unknown`, the result's remaining
+work reads "replace (interrupted) to continue; the conversation restarts".
+
+The route to new work is `replace` with `reason: "interrupted"`. It runs the
+lane-replacement fence, so generation `N + 1` launches only once `N` is proved
+stopped. Its first prompt says the previous turn was interrupted, gives the
+worktree facts, and tells the agent to wait for the next message. It never
+carries the original brief, and the replacement record keeps only the brief's
+`sha256`. The conversation restarts: a stored conversation is not reloaded.
+
+Interrupting a turn also answers everything the adapter is waiting on, before
+`session/cancel`: each parked permission request gets the `cancelled` outcome
+(ACP v1 requires this), and each parked typed choice gets `{"action":"cancel"}`.
+
+### Typed choices
+
+Typed choices are planned and not yet released. The `typed_choice` capability
+is reported `unproven` for every pinned adapter until a runtime witness exists;
+it reports only, and never gates `choose`.
+
+An owner profile opts in with `typed_choices: true` (default `false`). With the
+flag on, `initialize` advertises `elicitation: {"form": {}}`, and the executor
+parks a form `elicitation/create` request as a choice, separate from approvals:
+its own journal table and ids, so a choice never satisfies `approve` and an
+approval never satisfies `choose`. With the flag off, or for any other mode
+(such as URL), the request gets JSON-RPC error `-32602` and nothing parks. A
+request-scoped form (no `sessionId`) is answered `{"action":"cancel"}`.
+
+The executor admits a form only when it can answer it from enumerated values:
+
+- Every `required` property is a select, and at least one property is. A select
+  is single (`enum`, or `oneOf` of `{const, title}`) or multi (`items.enum` or
+  `items.anyOf`).
+- At most 4 selects, each with at most one optional free-text companion (at most
+  8 properties), and 1 to 16 options per select. A label is at most 4096 bytes.
+- Optional free-text properties are admitted but never shown and never filled.
+  An option that exists only to point at such a field (codex-acp's
+  "None of the above" for an `isOther` question) is never offered.
+- Anything else is refused and answered `{"action":"cancel"}` without parking: a
+  required free-text, secret, number or URL field, a field with a `format` or
+  `writeOnly`, or more selects or options than the bounds.
+
+The cost: a refused Codex question reads as no answer, and the agent goes on
+without one; a refused Claude question denies its tool. Schema `default`
+values are ignored: a select that is not picked is not sent.
+
+`choose` answers one parked choice. Its target is the choice's turn
+(`{"kind":"turn","session_id":…,"generation":…,"turn_id":…}`) and its
+arguments are:
+
+| Field | Meaning |
+|---|---|
+| `choice_id` | The parked choice |
+| `request_digest` | The digest of the request as parked |
+| `policy_revision` | The policy revision the choice was parked under |
+| `expires_at` | The choice's expiry, as parked |
+| `answers` | `{ select: [value, …] }`: one value for a single select, one or more for a multi-select, every required select answered |
+
+The executor writes one `{"action":"accept","content":{…}}` holding the picked
+selects only: a string for a single select, an array for a multi-select. It
+binds what `approve` binds: the session, generation and live turn, the digest,
+expiry and policy revision, and the current policy. Refusals write no frame:
+
+| Code | When |
+|---|---|
+| `not_supported` | The profile flag is off |
+| `grant_denied` | The caller holds no `choose` grant |
+| `stale_generation` | The target names an earlier generation |
+| `stale_turn` | The turn is no longer live, including while it is being interrupted |
+| `pending_mismatch` | No such choice (an approval id included), or the digest, revision, expiry, or answers do not match the form |
+| `deadline_expired` | The choice expired |
+| `already_consumed` | The choice was already answered, cancelled or expired |
+| `choice_withdrawn` | The adapter withdrew the request with `$/cancel_request` |
+
+`choose` is a grant verb of its own. It is in no default template's
+`lifecycle_verbs` and cannot take a `node_sessions` grant; grant it per session.
+Whoever holds the grant may answer, agents included. A replayed `choose` (the
+same request id) returns the recorded receipt and writes nothing.
+
+An expired choice, a choice the journal cannot record, and a withdrawn choice
+are each answered `{"action":"cancel"}`. The journal keeps a choice's metadata
+only: ids, binding, state, select names and sha256 digests of the request,
+options and answer. The message, labels and answer values stay with the live
+runtime, and the `choose` admission keeps the request as every control request
+does.
 
 ### Live events read
 

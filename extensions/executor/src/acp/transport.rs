@@ -44,6 +44,11 @@ struct Permission {
     options: Vec<PermissionOption>,
     event: Event,
 }
+struct Choice {
+    id: RequestId,
+    form: form::Form,
+    event: Event,
+}
 
 /// A single-session mapping state machine; it never reads, writes, spawns or grants authority.
 pub struct Driver {
@@ -53,6 +58,7 @@ pub struct Driver {
     next_id: i64,
     pending: Vec<Pending>,
     permissions: Vec<Permission>,
+    choices: Vec<Choice>,
     session: Option<String>,
     active_turn: Option<String>,
     turn_unknown: bool,
@@ -77,6 +83,7 @@ impl Driver {
             next_id: 1,
             pending: Vec::new(),
             permissions: Vec::new(),
+            choices: Vec::new(),
             session: None,
             active_turn: None,
             turn_unknown: false,
@@ -91,6 +98,10 @@ impl Driver {
             close_requested: false,
             close_result: None,
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_typed_choices(&mut self) {
+        self.adapter.typed_choices = true;
     }
     pub fn native_session_id(&self) -> Option<&str> {
         self.session.as_deref()
@@ -161,10 +172,63 @@ impl Driver {
             .map(|permission| permission.event.clone())
     }
 
+    /// A parked typed choice's metadata event, while its turn is live.
+    pub fn outstanding_choice(&self, id: &RequestId) -> Option<Event> {
+        if self.unavailable || self.turn_unknown || self.cancelling || self.active_turn.is_none() {
+            return None;
+        }
+        self.choices
+            .iter()
+            .find(|choice| choice.id == *id)
+            .map(|choice| choice.event.clone())
+    }
+    /// What a caller is shown for a parked choice: the message, the selects and their options.
+    pub fn choice_view(&self, id: &RequestId) -> Option<form::Form> {
+        self.outstanding_choice(id)?;
+        self.choices
+            .iter()
+            .find(|choice| choice.id == *id)
+            .map(|choice| choice.form.clone())
+    }
+    /// The one accept frame for a parked choice, holding only the picked select values.
+    pub fn answer_choice(
+        &mut self,
+        id: &RequestId,
+        answers: &std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Result<Frame, Error> {
+        if self.unavailable {
+            return Err(Error::Unavailable);
+        }
+        let position = self
+            .choices
+            .iter()
+            .position(|choice| choice.id == *id)
+            .ok_or(Error::Protocol)?;
+        let content = self.choices[position].form.accept_content(answers)?;
+        let frame = choice_response(id.clone(), json!({"action":"accept","content":content}));
+        bounded(&frame)?;
+        self.choices.remove(position);
+        Ok(frame)
+    }
+    /// Answers a parked choice `cancel` (expiry, or a journal that could not park it).
+    pub fn cancel_choice(&mut self, id: &RequestId) -> Result<Frame, Error> {
+        if self.unavailable {
+            return Err(Error::Unavailable);
+        }
+        let position = self
+            .choices
+            .iter()
+            .position(|choice| choice.id == *id)
+            .ok_or(Error::Protocol)?;
+        self.choices.remove(position);
+        Ok(choice_response(id.clone(), json!({"action":"cancel"})))
+    }
+
     /// An uncertain transport cannot be reused or replayed through this state machine.
     pub fn transport_lost(&mut self) {
         self.unavailable = true;
         self.permissions.clear();
+        self.choices.clear();
         self.pending.clear();
         self.requested_mode = None;
         self.mode_observed = false;
@@ -172,7 +236,22 @@ impl Driver {
         self.observed_model = None;
     }
 
+    /// One frame per command. A Cancel that must also answer parked requests needs
+    /// `begin_frames`, and is refused here before anything changes.
     pub fn begin(&mut self, command: Command) -> Result<Frame, Error> {
+        if matches!(command, Command::Cancel { .. })
+            && (!self.permissions.is_empty() || !self.choices.is_empty())
+        {
+            return Err(Error::Protocol);
+        }
+        let mut frames = self.begin_frames(command)?;
+        frames.pop().ok_or(Error::Protocol)
+    }
+
+    /// The frames for a command, in write order. Cancel answers every parked permission
+    /// `cancelled` and every parked choice `cancel` before `session/cancel` (ACP v1 requires the
+    /// permission answers).
+    pub fn begin_frames(&mut self, command: Command) -> Result<Vec<Frame>, Error> {
         if self.unavailable || self.close_requested {
             return Err(Error::Unavailable);
         }
@@ -187,7 +266,7 @@ impl Driver {
                 (
                     "initialize",
                     json!({"protocolVersion":1,"clientInfo":{"name":client_name,"version":env!("CARGO_PKG_VERSION")},
-                    "clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}),
+                    "clientCapabilities":client_capabilities(self.adapter.typed_choices_enabled())}),
                     Operation::Initialize,
                 )
             }
@@ -320,12 +399,28 @@ impl Driver {
                     params: Some(json!({"sessionId":native_session_id})),
                 });
                 bounded(&frame)?;
+                let mut frames: Vec<Frame> = self
+                    .permissions
+                    .iter()
+                    .map(|permission| {
+                        Frame::Success(Success {
+                            jsonrpc: "2.0".into(),
+                            id: permission.id.clone(),
+                            result: json!({"outcome":{"outcome":"cancelled"}}),
+                        })
+                    })
+                    .chain(self.choices.iter().map(|choice| {
+                        choice_response(choice.id.clone(), json!({"action":"cancel"}))
+                    }))
+                    .collect();
+                frames.push(frame);
                 self.permissions.clear();
+                self.choices.clear();
                 self.cancelling = true;
-                return Ok(frame);
+                return Ok(frames);
             }
         };
-        self.begin_request(method, params, operation)
+        Ok(vec![self.begin_request(method, params, operation)?])
     }
 
     fn begin_request(
@@ -539,6 +634,7 @@ impl Driver {
                     self.cancelling = false;
                 }
                 self.permissions.clear();
+                self.choices.clear();
                 Event::PromptFinished {
                     turn_id,
                     stop_reason,
@@ -579,6 +675,7 @@ impl Driver {
         if let Operation::Prompt(turn) = &operation {
             if self.active_turn.as_ref() == Some(turn) {
                 self.permissions.clear();
+                self.choices.clear();
                 self.turn_unknown = true;
             }
         }
@@ -602,6 +699,9 @@ impl Driver {
     fn request(&mut self, request: Request) -> Result<Vec<Event>, Error> {
         if matches!(request.id, RequestId::Null(())) {
             return Err(Error::Protocol);
+        }
+        if request.method == "elicitation/create" {
+            return self.elicitation(request);
         }
         if request.method != "session/request_permission" {
             return Ok(vec![Event::UnsupportedRequest {
@@ -684,7 +784,102 @@ impl Driver {
         });
         Ok(vec![event])
     }
+    fn elicitation(&mut self, request: Request) -> Result<Vec<Event>, Error> {
+        let answered = |reason: &str, response: Frame| {
+            Ok(vec![Event::ChoiceAnswered {
+                request_id: request.id.clone(),
+                reason: reason.into(),
+                response,
+            }])
+        };
+        let params = request.params.clone().unwrap_or(Value::Null);
+        // Only an advertised mode is routed: form, and only with the profile flag on (ACP v1).
+        if !self.adapter.typed_choices_enabled()
+            || params.get("mode").and_then(Value::as_str) != Some("form")
+        {
+            return answered(
+                "unadvertised_mode",
+                Frame::Failure(Failure {
+                    jsonrpc: "2.0".into(),
+                    id: request.id.clone(),
+                    error: crate::framing::RpcError {
+                        code: -32602,
+                        message: "elicitation mode not advertised".into(),
+                        data: None,
+                    },
+                }),
+            );
+        }
+        let cancel = choice_response(request.id.clone(), json!({"action":"cancel"}));
+        // A request-scoped form has no session to park it in.
+        if params.get("sessionId").is_none() {
+            return answered("request_scoped", cancel);
+        }
+        let session = string(&params, "sessionId")?;
+        self.session_matches(&session)?;
+        let turn = self.active_turn.clone().ok_or(Error::Turn)?;
+        if self.cancelling || self.turn_unknown {
+            return answered("turn_not_live", cancel);
+        }
+        let form = match form::admit(self.adapter.harness(), &params) {
+            Ok(form) => form,
+            Err(reason) => return answered(reason, cancel),
+        };
+        let request_digest =
+            form::sha256_hex(&serde_json::to_vec(&params).map_err(|_| Error::Protocol)?);
+        if let Some(prior) = self.choices.iter().find(|choice| choice.id == request.id) {
+            let Event::PendingChoice {
+                request_digest: prior_digest,
+                ..
+            } = &prior.event
+            else {
+                return Err(Error::Protocol);
+            };
+            return if *prior_digest == request_digest {
+                Ok(Vec::new())
+            } else {
+                Err(Error::Protocol)
+            };
+        }
+        if self.choices.len() >= MAX_PENDING_PERMISSIONS {
+            return Err(Error::PendingLimit);
+        }
+        let tool_call_id = match params.get("toolCallId") {
+            Some(_) => Some(string(&params, "toolCallId")?),
+            None => None,
+        };
+        let event = Event::PendingChoice {
+            request_id: request.id.clone(),
+            native_session_id: session,
+            turn_id: turn,
+            tool_call_id,
+            selects: form.shapes(&request_digest),
+            request_digest,
+        };
+        self.choices.push(Choice {
+            id: request.id,
+            form,
+            event: event.clone(),
+        });
+        Ok(vec![event])
+    }
     fn notification(&mut self, notification: Notification) -> Result<Vec<Event>, Error> {
+        if notification.method == "$/cancel_request" {
+            let withdrawn = notification
+                .params
+                .as_ref()
+                .and_then(|params| params.get("requestId"))
+                .and_then(|id| serde_json::from_value::<RequestId>(id.clone()).ok())
+                .and_then(|id| self.choices.iter().position(|choice| choice.id == id));
+            if let Some(position) = withdrawn {
+                let choice = self.choices.remove(position);
+                return Ok(vec![Event::ChoiceAnswered {
+                    response: choice_response(choice.id.clone(), json!({"action":"cancel"})),
+                    request_id: choice.id,
+                    reason: "withdrawn".into(),
+                }]);
+            }
+        }
         let Some(params) = notification.params else {
             return Ok(vec![Event::UnknownNotification {
                 method: notification.method,
@@ -787,6 +982,21 @@ impl Driver {
     }
 }
 
+fn client_capabilities(typed_choices: bool) -> Value {
+    let mut capabilities =
+        json!({"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false});
+    if typed_choices {
+        capabilities["elicitation"] = json!({"form":{}});
+    }
+    capabilities
+}
+fn choice_response(id: RequestId, result: Value) -> Frame {
+    Frame::Success(Success {
+        jsonrpc: "2.0".into(),
+        id,
+        result,
+    })
+}
 fn field(value: &str) -> bool {
     !value.is_empty() && value.len() <= 4096 && !value.contains('\0')
 }

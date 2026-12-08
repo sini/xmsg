@@ -3,6 +3,7 @@
 mod agy;
 mod claude;
 mod codex;
+pub mod form;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -42,6 +43,8 @@ pub enum Error {
     UnknownReply,
     #[error("permission response is not a genuine one-use option")]
     Permission,
+    #[error("choice answer does not match the parked form")]
+    Choice,
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +52,7 @@ pub struct Adapter {
     harness: Harness,
     owner_mode: Option<String>,
     declared_model: Option<String>,
+    typed_choices: bool,
 }
 impl Adapter {
     pub fn for_pin(pin: &HarnessPin) -> Result<Self, Error> {
@@ -87,6 +91,7 @@ impl Adapter {
             harness: pin.harness.clone(),
             owner_mode: None,
             declared_model: None,
+            typed_choices: false,
         })
     }
     /// Owner trust. An owner-selected UNSAFE profile passes its configured native mode, with
@@ -98,6 +103,14 @@ impl Adapter {
             self.declared_model = Some(model_id.to_owned());
         }
         self
+    }
+    /// The owner profile's `typed_choices` flag: advertise form elicitation and route it.
+    pub fn typed_choices(mut self, enabled: bool) -> Self {
+        self.typed_choices = enabled;
+        self
+    }
+    pub fn typed_choices_enabled(&self) -> bool {
+        self.typed_choices
     }
     pub fn declared_model(&self) -> Option<&str> {
         self.declared_model.as_deref()
@@ -257,6 +270,22 @@ pub enum Event {
     },
     PermissionAutoCancelled {
         request_id: RequestId,
+        response: crate::framing::Frame,
+    },
+    /// A parked typed choice. Metadata only: the labels and message stay in the driver.
+    PendingChoice {
+        request_id: RequestId,
+        native_session_id: String,
+        turn_id: String,
+        tool_call_id: Option<String>,
+        request_digest: String,
+        selects: Vec<form::SelectShape>,
+    },
+    /// A form request answered without parking (`cancel`, or `-32602` for an unadvertised mode).
+    /// `withdrawn` means the adapter sent `$/cancel_request` for a parked choice.
+    ChoiceAnswered {
+        request_id: RequestId,
+        reason: String,
         response: crate::framing::Frame,
     },
     ToolUpdate {

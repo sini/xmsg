@@ -74,6 +74,13 @@
             "state": "unproven",
             "reason": "Source/package presence is not runtime conformance."
           }
+        },
+        {
+          "capability": "typed_choice",
+          "state": {
+            "state": "unproven",
+            "reason": "Source/package presence is not runtime conformance."
+          }
         }
       ],
       "profiles": [
@@ -186,6 +193,13 @@
             "state": "unproven",
             "reason": "Source/package presence is not runtime conformance."
           }
+        },
+        {
+          "capability": "typed_choice",
+          "state": {
+            "state": "unproven",
+            "reason": "Source/package presence is not runtime conformance."
+          }
         }
       ],
       "profiles": [
@@ -294,6 +308,13 @@
         },
         {
           "capability": "reviewer_isolation",
+          "state": {
+            "state": "unproven",
+            "reason": "Source/package presence is not runtime conformance."
+          }
+        },
+        {
+          "capability": "typed_choice",
           "state": {
             "state": "unproven",
             "reason": "Source/package presence is not runtime conformance."

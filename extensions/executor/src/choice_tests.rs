@@ -1,0 +1,996 @@
+use super::*;
+use crate::{
+    auth::{Grant, GrantTarget, ProvisionedCredentials},
+    control::{ControlReply, ControlService},
+    framing::{Frame, Request, Success},
+    lifecycle::tests::{fixture_with_control, peer, queue, submit, submit_at, Fixture, EPOCH},
+    protocol::{ChooseArgs, EmptyArgs, Verb},
+};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+const CLAUDE: &str =
+    include_str!("../fixtures/conformance/claude-acp-0.108.0-ask-user-question.json");
+const CODEX: &str = include_str!("../fixtures/conformance/codex-acp-2.7.0-request-user-input.json");
+
+fn case(fixtures: &str, name: &str) -> Value {
+    let mut params = serde_json::from_str::<Value>(fixtures).unwrap()["cases"][name].clone();
+    assert!(params.is_object(), "missing fixture case {name}");
+    params["sessionId"] = json!("native");
+    params
+}
+fn elicit(id: i64, params: Value) -> Frame {
+    Frame::Request(Request {
+        jsonrpc: "2.0".into(),
+        id: RequestId::Number(id),
+        method: "elicitation/create".into(),
+        params: Some(params),
+    })
+}
+fn native(f: &Fixture) -> NativeBinding {
+    crate::lifecycle::binding(&f.service.journal.lock().unwrap().db, "session-1", 1).unwrap()
+}
+/// The standard lifecycle fixture with the profile flag and a `choose` grant as given, and one
+/// prompt (`turn-2`) live.
+fn choice_fixture(flag: bool, grant: bool) -> Fixture {
+    let mut f = fixture_with_control(false, i64::MAX, Some(16), None, None, &mut |control| {
+        control.profiles[0].typed_choices = flag;
+        if grant {
+            control.grants.push(Grant {
+                principal: "worker".into(),
+                verb: Verb::Choose,
+                target: GrantTarget::Session {
+                    session_id: "session-1".into(),
+                    generation: 1,
+                },
+            });
+        }
+    });
+    f.driver.fixture_typed_choices();
+    let id = queue(&f);
+    assert!(submit(&mut f, id, EPOCH).0.unwrap());
+    f
+}
+fn observe(f: &mut Fixture, frame: Frame, rpc: Option<&RequestId>) -> Vec<Result<(), ErrorCode>> {
+    let events = f.driver.observe(frame).unwrap();
+    let native = native(f);
+    events
+        .iter()
+        .map(|event| {
+            f.service
+                .journal
+                .lock()
+                .unwrap()
+                .observe_native(&native, &f.driver, event, rpc, &|| Ok(103))
+                .map(drop)
+        })
+        .collect()
+}
+fn park(f: &mut Fixture, id: i64, params: Value) -> ChoiceRecord {
+    for result in observe(f, elicit(id, params), None) {
+        result.unwrap();
+    }
+    let raw: String = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT record FROM native_choices WHERE native_request_id=?1",
+            [serde_json::to_string(&RequestId::Number(id)).unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+fn answers(pairs: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), v.iter().map(|s| (*s).to_owned()).collect()))
+        .collect()
+}
+fn choose_request(
+    id: &str,
+    record: &ChoiceRecord,
+    picks: BTreeMap<String, Vec<String>>,
+) -> ControlRequest {
+    ControlRequest {
+        version: 1,
+        request_id: id.into(),
+        target: Some(Target::Turn {
+            session_id: "session-1".into(),
+            generation: 1,
+            turn_id: record.turn_id.clone(),
+        }),
+        action: Action::Choose(ChooseArgs {
+            choice_id: record.choice_id.clone(),
+            request_digest: record.request_digest.clone(),
+            policy_revision: record.policy_revision.to_string(),
+            expires_at: record.expires_at,
+            answers: picks,
+        }),
+        deadline: None,
+    }
+}
+fn denial(reply: &ControlReply) -> Option<String> {
+    match &reply.receipt.authorization {
+        crate::protocol::Authorization::Denied { code } => Some(code.clone()),
+        _ => None,
+    }
+}
+fn choose(f: &Fixture, request: ControlRequest, at: i64) -> Option<String> {
+    denial(&f.service.lifecycle(peer(), request, at).unwrap())
+}
+fn state(f: &Fixture, choice: &str) -> String {
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT state FROM native_choices WHERE choice_id=?1",
+            [choice],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+fn write_choice(f: &mut Fixture, choice: &str, at: i64) -> (Result<(), ErrorCode>, Vec<u8>) {
+    use std::io::Read;
+    let (mut writer, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
+    let result = {
+        let mut io = crate::supervisor::DeadlineIo::new(
+            &mut writer,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        f.service.journal.lock().unwrap().submit_choice(
+            choice,
+            &mut f.driver,
+            EPOCH,
+            &|| Ok(at),
+            &mut io,
+        )
+    };
+    drop(writer);
+    let mut wire = vec![];
+    reader.read_to_end(&mut wire).unwrap();
+    (result, wire)
+}
+fn frames(wire: &[u8]) -> Vec<Value> {
+    wire.split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect()
+}
+fn interrupt(f: &mut Fixture) -> Vec<Value> {
+    let reply = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: 1,
+                request_id: "interrupt".into(),
+                target: Some(Target::Turn {
+                    session_id: "session-1".into(),
+                    generation: 1,
+                    turn_id: "turn-2".into(),
+                }),
+                action: Action::Interrupt(EmptyArgs {}),
+                deadline: None,
+            },
+            103,
+        )
+        .unwrap();
+    assert_eq!(denial(&reply), None);
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .queue_native(3, &|| Ok(103))
+        .unwrap();
+    let (result, wire) = submit_at(f, 3, EPOCH, 104);
+    assert!(result.unwrap());
+    frames(&wire)
+}
+fn prompt_rpc(f: &Fixture) -> RequestId {
+    let rpc: String = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT rpc_id FROM native_operations WHERE admission_id=2",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&rpc).unwrap()
+}
+fn reply_prompt(f: &mut Fixture, result: Value) {
+    let rpc = prompt_rpc(f);
+    for observed in observe(
+        f,
+        Frame::Success(Success {
+            jsonrpc: "2.0".into(),
+            id: rpc.clone(),
+            result,
+        }),
+        Some(&rpc),
+    ) {
+        observed.unwrap();
+    }
+}
+/// Status as a freshly opened journal connection reads it: a restarted serve's view.
+fn status(f: &Fixture) -> crate::protocol::StatusReport {
+    let journal = Journal::open_existing(&f.configuration.paths.journal).unwrap();
+    crate::execution::journal_reports(
+        &journal.db,
+        &Target::Session {
+            session_id: "session-1".into(),
+        },
+        103,
+    )
+    .unwrap()
+    .0
+}
+fn register_bus(f: &Fixture) {
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO bus_addresses VALUES('session-1',1,'teammate@fixture')",
+            [],
+        )
+        .unwrap();
+}
+fn interrupt_state(
+    report: &crate::protocol::StatusReport,
+) -> Option<crate::protocol::InterruptState> {
+    report.interrupt.as_ref().map(|i| i.state)
+}
+
+#[test]
+fn typed_choice_parks_one_metadata_row_bound_to_the_turn() {
+    for (fixtures, name) in [(CLAUDE, "four_questions"), (CODEX, "is_other")] {
+        let mut f = choice_fixture(true, true);
+        let record = park(&mut f, 70, case(fixtures, name));
+        assert_eq!(state(&f, &record.choice_id), "pending");
+        assert_eq!(
+            (
+                record.binding.identity.session_id.as_str(),
+                record.binding.identity.generation,
+                record.turn_id.as_str()
+            ),
+            ("session-1", 1, "turn-2")
+        );
+        // A repeated identical request is the same row.
+        let again = park(&mut f, 70, case(fixtures, name));
+        assert_eq!(again.choice_id, record.choice_id);
+        let rows: i64 = f
+            .service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row("SELECT COUNT(*) FROM native_choices", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+    // Flag off at the owner profile: nothing parks even if the driver routes.
+    let mut off = choice_fixture(false, true);
+    let results = observe(&mut off, elicit(71, case(CLAUDE, "one_question")), None);
+    assert_eq!(results, vec![Err(ErrorCode::NotSupported)]);
+}
+
+#[test]
+fn typed_choice_choose_refusals_each_have_a_code_and_one_frame_total() {
+    let mut f = choice_fixture(true, true);
+    let record = park(&mut f, 72, case(CODEX, "four_questions"));
+    let ok = answers(&[
+        ("q1", &["Alpha 1"]),
+        ("q2", &["Beta 2"]),
+        ("q3", &["Alpha 3"]),
+        ("q4", &["Beta 4"]),
+    ]);
+    let mut stale = choose_request("stale", &record, ok.clone());
+    stale.target = Some(Target::Turn {
+        session_id: "session-1".into(),
+        generation: 2,
+        turn_id: "turn-2".into(),
+    });
+    let mut revision = choose_request("revision", &record, ok.clone());
+    if let Action::Choose(args) = &mut revision.action {
+        args.policy_revision = "2".into();
+    }
+    for (request, code) in [
+        (
+            choose_request(
+                "outside",
+                &record,
+                answers(&[
+                    ("q1", &["Delta"]),
+                    ("q2", &["Beta 2"]),
+                    ("q3", &["Alpha 3"]),
+                    ("q4", &["Beta 4"]),
+                ]),
+            ),
+            "pending_mismatch",
+        ),
+        (
+            choose_request("missing", &record, answers(&[("q1", &["Alpha 1"])])),
+            "pending_mismatch",
+        ),
+        (
+            choose_request(
+                "two",
+                &record,
+                answers(&[
+                    ("q1", &["Alpha 1", "Beta 1"]),
+                    ("q2", &["Beta 2"]),
+                    ("q3", &["Alpha 3"]),
+                    ("q4", &["Beta 4"]),
+                ]),
+            ),
+            "pending_mismatch",
+        ),
+        (stale, "stale_generation"),
+        (revision, "pending_mismatch"),
+        (
+            choose_request("expired", &record, ok.clone()),
+            "deadline_expired",
+        ),
+    ] {
+        let at = if request.request_id == "expired" {
+            171
+        } else {
+            103
+        };
+        assert_eq!(
+            choose(&f, request.clone(), at).as_deref(),
+            Some(code),
+            "{}",
+            request.request_id
+        );
+        assert_eq!(
+            state(&f, &record.choice_id),
+            "pending",
+            "{}",
+            request.request_id
+        );
+    }
+    // No grant.
+    let mut ungranted = choice_fixture(true, false);
+    let other = park(&mut ungranted, 72, case(CODEX, "four_questions"));
+    assert_eq!(
+        choose(
+            &ungranted,
+            choose_request("ungranted", &other, ok.clone()),
+            103
+        )
+        .as_deref(),
+        Some("grant_denied")
+    );
+    // The profile flag turned off after the choice parked.
+    let mut flagged = choice_fixture(true, true);
+    let parked = park(&mut flagged, 72, case(CODEX, "four_questions"));
+    flagged
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE configuration SET body=json_remove(body,'$.profiles[0].typed_choices')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        choose(
+            &flagged,
+            choose_request("flag-off", &parked, ok.clone()),
+            103
+        )
+        .as_deref(),
+        Some("not_supported")
+    );
+    // The good answer, then a second answer.
+    assert_eq!(
+        choose(&f, choose_request("first", &record, ok.clone()), 103),
+        None
+    );
+    assert_eq!(state(&f, &record.choice_id), "decision_recorded");
+    assert_eq!(
+        choose(&f, choose_request("second", &record, ok.clone()), 103).as_deref(),
+        Some("already_consumed")
+    );
+    let (sent, wire) = write_choice(&mut f, &record.choice_id, 103);
+    sent.unwrap();
+    let (again, repeated) = write_choice(&mut f, &record.choice_id, 103);
+    assert!(again.is_err());
+    let mut all = frames(&wire);
+    all.extend(frames(&repeated));
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(
+        all[0]["result"],
+        json!({"action":"accept","content":{"q1":"Alpha 1","q2":"Beta 2","q3":"Alpha 3","q4":"Beta 4"}})
+    );
+    assert_eq!(state(&f, &record.choice_id), "response_submitted");
+}
+
+#[test]
+fn typed_choice_and_approval_ids_never_cross() {
+    let mut f = choice_fixture(true, true);
+    let record = park(&mut f, 73, case(CLAUDE, "one_question"));
+    // A choice id offered as an approval.
+    {
+        let mut journal = f.service.journal.lock().unwrap();
+        let tx = journal.db.transaction().unwrap();
+        let request = ControlRequest {
+            version: 1,
+            request_id: "approve-choice".into(),
+            target: Some(Target::Turn {
+                session_id: "session-1".into(),
+                generation: 1,
+                turn_id: "turn-2".into(),
+            }),
+            action: Action::Approve(crate::protocol::ApproveArgs {
+                approval_id: record.choice_id.clone(),
+                operation_digest: record.request_digest.clone(),
+                policy_revision: "1".into(),
+                expires_at: record.expires_at,
+                option_id: "Alpha 1".into(),
+                decision: crate::protocol::Decision::AllowOnce,
+            }),
+            deadline: None,
+        };
+        let confirmation = crate::approval::ApprovalChannelConfirmation {
+            approval_id: record.choice_id.clone(),
+            operation_digest: record.request_digest.clone(),
+            confirmed_at: 103,
+        };
+        assert_eq!(
+            crate::approval::prepare_decision(
+                &tx,
+                &request,
+                crate::approval::DecisionCallAuthority::ApprovalChannel(Some(&confirmation)),
+                &|| Ok(103),
+                None,
+                crate::approval::DecisionPhase::ApprovalChannel,
+            ),
+            Err(ErrorCode::PendingMismatch)
+        );
+    }
+    let (approvals, pending): (i64, i64) = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM approvals),(SELECT COUNT(*) FROM native_pending)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (approvals, pending),
+        (0, 0),
+        "a choice reached the approval tables"
+    );
+    // An approval id offered as a choice.
+    f.driver.observe(Frame::Request(Request {jsonrpc:"2.0".into(),id:RequestId::Number(74),method:"session/request_permission".into(),params:Some(json!({"sessionId":"native","toolCall":{"toolCallId":"tool","title":"t"},"options":[{"optionId":"once","name":"Once","kind":"allow_once"}]}))})).unwrap();
+    let native = native(&f);
+    let parked = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .record_native_pending(&native, &f.driver, &RequestId::Number(74), &|| Ok(103))
+        .unwrap();
+    let mut as_choice = choose_request(
+        "approval-as-choice",
+        &record,
+        answers(&[("question_0", &["Alpha 1"])]),
+    );
+    if let Action::Choose(args) = &mut as_choice.action {
+        args.choice_id = parked.approval_id.clone();
+    }
+    assert_eq!(
+        choose(&f, as_choice, 103).as_deref(),
+        Some("pending_mismatch")
+    );
+    let (_, wire) = write_choice(&mut f, &record.choice_id, 103);
+    assert!(wire.is_empty());
+}
+
+#[test]
+fn typed_choice_choose_while_cancelling_is_a_stale_turn() {
+    let mut f = choice_fixture(true, true);
+    let record = park(&mut f, 75, case(CLAUDE, "one_question"));
+    let reply = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: 1,
+                request_id: "interrupt".into(),
+                target: Some(Target::Turn {
+                    session_id: "session-1".into(),
+                    generation: 1,
+                    turn_id: "turn-2".into(),
+                }),
+                action: Action::Interrupt(EmptyArgs {}),
+                deadline: None,
+            },
+            103,
+        )
+        .unwrap();
+    assert_eq!(denial(&reply), None);
+    assert_eq!(
+        choose(
+            &f,
+            choose_request("late", &record, answers(&[("question_0", &["Alpha 1"])])),
+            103
+        )
+        .as_deref(),
+        Some("stale_turn")
+    );
+    assert_eq!(state(&f, &record.choice_id), "cancelled");
+    let (_, wire) = write_choice(&mut f, &record.choice_id, 103);
+    assert!(wire.is_empty());
+}
+
+#[test]
+fn typed_choice_withdrawn_choice_refuses_choose_with_no_frame() {
+    let mut f = choice_fixture(true, true);
+    let record = park(&mut f, 76, case(CLAUDE, "one_question"));
+    let events = f
+        .driver
+        .observe(Frame::Notification(crate::framing::Notification {
+            jsonrpc: "2.0".into(),
+            method: "$/cancel_request".into(),
+            params: Some(json!({"requestId":76})),
+        }))
+        .unwrap();
+    assert!(matches!(&events[..], [Event::ChoiceAnswered { reason, .. }] if reason == "withdrawn"));
+    let native = native(&f);
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .withdraw_choice(&native, &RequestId::Number(76))
+        .unwrap();
+    assert_eq!(state(&f, &record.choice_id), "withdrawn");
+    assert_eq!(
+        choose(
+            &f,
+            choose_request("after", &record, answers(&[("question_0", &["Alpha 1"])])),
+            103
+        )
+        .as_deref(),
+        Some("choice_withdrawn")
+    );
+    let (_, wire) = write_choice(&mut f, &record.choice_id, 103);
+    assert!(wire.is_empty());
+}
+
+#[test]
+fn typed_choice_expiry_is_answered_cancel_and_a_busy_journal_never_parks() {
+    let mut f = choice_fixture(true, true);
+    let record = park(&mut f, 77, case(CLAUDE, "one_question"));
+    let native = native(&f);
+    let early = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .expire_native_choices(&native, record.expires_at - 1)
+        .unwrap();
+    assert!(early.is_empty());
+    let expired = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .expire_native_choices(&native, record.expires_at)
+        .unwrap();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(state(&f, &record.choice_id), "expired");
+    let frame =
+        serde_json::to_value(f.driver.cancel_choice(&expired[0].request_id).unwrap()).unwrap();
+    assert_eq!(
+        (frame["id"].clone(), frame["result"].clone()),
+        (json!(77), json!({"action":"cancel"}))
+    );
+    // A journal held by another writer: the choice is not parked, and the driver can still answer.
+    let events = f
+        .driver
+        .observe(elicit(78, case(CLAUDE, "one_question")))
+        .unwrap();
+    let writer = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+    writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .busy_timeout(std::time::Duration::ZERO)
+        .unwrap();
+    let result = f.service.journal.lock().unwrap().observe_native(
+        &native,
+        &f.driver,
+        &events[0],
+        None,
+        &|| Ok(103),
+    );
+    assert!(result.is_err(), "a held journal parked the choice");
+    writer.execute_batch("ROLLBACK").unwrap();
+    let frame =
+        serde_json::to_value(f.driver.cancel_choice(&RequestId::Number(78)).unwrap()).unwrap();
+    assert_eq!(frame["result"], json!({"action":"cancel"}));
+    let rows: i64 = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT COUNT(*) FROM native_choices WHERE native_request_id='78'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[test]
+fn typed_choice_interrupt_states_are_durable_and_ready_needs_proof() {
+    // requested, then protocol_cancelled; the parked choice is answered before session/cancel.
+    let mut f = choice_fixture(true, true);
+    register_bus(&f);
+    let record = park(&mut f, 79, case(CLAUDE, "one_question"));
+    let written = {
+        let reply = f
+            .service
+            .lifecycle(
+                peer(),
+                ControlRequest {
+                    version: 1,
+                    request_id: "interrupt".into(),
+                    target: Some(Target::Turn {
+                        session_id: "session-1".into(),
+                        generation: 1,
+                        turn_id: "turn-2".into(),
+                    }),
+                    action: Action::Interrupt(EmptyArgs {}),
+                    deadline: None,
+                },
+                103,
+            )
+            .unwrap();
+        assert_eq!(denial(&reply), None);
+        let report = status(&f);
+        assert_eq!(
+            interrupt_state(&report),
+            Some(crate::protocol::InterruptState::Requested)
+        );
+        assert!(!report.ready_for_work);
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .queue_native(3, &|| Ok(103))
+            .unwrap();
+        let (result, wire) = submit_at(&mut f, 3, EPOCH, 104);
+        assert!(result.unwrap());
+        frames(&wire)
+    };
+    assert_eq!(written.len(), 2, "{written:?}");
+    assert_eq!(
+        (written[0]["id"].clone(), written[0]["result"].clone()),
+        (json!(79), json!({"action":"cancel"}))
+    );
+    assert_eq!(written[1]["method"], "session/cancel");
+    assert_eq!(state(&f, &record.choice_id), "cancelled");
+    reply_prompt(&mut f, json!({"stopReason":"cancelled"}));
+    let report = status(&f);
+    assert_eq!(
+        interrupt_state(&report),
+        Some(crate::protocol::InterruptState::ProtocolCancelled)
+    );
+    assert_eq!(report.state, crate::protocol::SessionState::Unknown);
+    assert!(!report.ready_for_work);
+    let result = crate::execution::journal_reports(
+        &Journal::open_existing(&f.configuration.paths.journal)
+            .unwrap()
+            .db,
+        &Target::Session {
+            session_id: "session-1".into(),
+        },
+        103,
+    )
+    .unwrap()
+    .1;
+    assert_eq!(
+        result.remaining_work,
+        ["replace (interrupted) to continue; the conversation restarts"]
+    );
+    // Serve passes that re-adopt the live supervisor make the bus `ready` true again; readiness
+    // for work still needs proof the interrupted turn is over.
+    let identity = native(&f).identity;
+    for pass in 0..3 {
+        let cursor: i64 = f
+            .service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT cursor FROM executions WHERE session_id='session-1' AND generation=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .readopt_running(
+                &identity,
+                std::process::id(),
+                u64::try_from(cursor).unwrap(),
+                105 + pass,
+            )
+            .unwrap();
+        let report = status(&f);
+        assert_eq!(
+            interrupt_state(&report),
+            Some(crate::protocol::InterruptState::ProtocolCancelled)
+        );
+        assert!(
+            report.ready,
+            "pass {pass}: the fixture lost its live registration"
+        );
+        assert!(
+            !report.ready_for_work,
+            "pass {pass}: ready for work without proof of quiescence"
+        );
+    }
+
+    // The turn won the race: turn_finished, background, ready for work.
+    let mut won = choice_fixture(true, true);
+    register_bus(&won);
+    interrupt(&mut won);
+    reply_prompt(&mut won, json!({"stopReason":"end_turn"}));
+    let report = status(&won);
+    assert_eq!(
+        interrupt_state(&report),
+        Some(crate::protocol::InterruptState::TurnFinished)
+    );
+    assert_eq!(report.state, crate::protocol::SessionState::Background);
+    assert!(report.ready && report.ready_for_work);
+
+    // An unqualified non-cancelled stop fails closed.
+    let mut unqualified = choice_fixture(true, true);
+    register_bus(&unqualified);
+    interrupt(&mut unqualified);
+    unqualified.service.journal.lock().unwrap().runtime_policy = Some(std::sync::Arc::new(
+        crate::runtime_policy::RuntimePolicy::reviewed(unqualified.configuration.clone()).unwrap(),
+    ));
+    reply_prompt(&mut unqualified, json!({"stopReason":"end_turn"}));
+    let report = status(&unqualified);
+    assert_eq!(
+        interrupt_state(&report),
+        Some(crate::protocol::InterruptState::StopUnqualified)
+    );
+    assert!(!report.ready_for_work);
+
+    // The prompt failed.
+    let mut failed = choice_fixture(true, true);
+    register_bus(&failed);
+    interrupt(&mut failed);
+    let rpc = prompt_rpc(&failed);
+    for observed in observe(
+        &mut failed,
+        Frame::Failure(crate::framing::Failure {
+            jsonrpc: "2.0".into(),
+            id: rpc.clone(),
+            error: crate::framing::RpcError {
+                code: -32603,
+                message: "failed".into(),
+                data: None,
+            },
+        }),
+        Some(&rpc),
+    ) {
+        observed.unwrap();
+    }
+    let report = status(&failed);
+    assert_eq!(
+        interrupt_state(&report),
+        Some(crate::protocol::InterruptState::PromptFailed)
+    );
+    assert!(!report.ready_for_work);
+
+    // The transport was lost.
+    let mut lost = choice_fixture(true, true);
+    register_bus(&lost);
+    interrupt(&mut lost);
+    let native = native(&lost);
+    lost.service
+        .journal
+        .lock()
+        .unwrap()
+        .native_transport_unknown(&native)
+        .unwrap();
+    let report = status(&lost);
+    assert_eq!(
+        interrupt_state(&report),
+        Some(crate::protocol::InterruptState::TransportLost)
+    );
+    assert!(!report.ready_for_work);
+
+    // No interrupt at all: a finished turn is ready for work.
+    let mut plain = choice_fixture(true, true);
+    register_bus(&plain);
+    reply_prompt(&mut plain, json!({"stopReason":"end_turn"}));
+    let report = status(&plain);
+    assert_eq!(report.interrupt, None);
+    assert!(report.ready_for_work);
+}
+
+#[test]
+fn typed_choice_fenced_generation_parks_nothing() {
+    let mut f = choice_fixture(true, true);
+    let native = native(&f);
+    let events = f
+        .driver
+        .observe(elicit(80, case(CLAUDE, "one_question")))
+        .unwrap();
+    // The generation moves on (as a replacement's record step does) before the late event lands.
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute("UPDATE sessions SET generation=2,state='admitted',active_turn=NULL WHERE id='session-1'", [])
+        .unwrap();
+    for event in &events {
+        assert!(f
+            .service
+            .journal
+            .lock()
+            .unwrap()
+            .observe_native(&native, &f.driver, event, None, &|| Ok(103))
+            .is_err());
+    }
+    let rows: i64 = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM native_choices)+(SELECT COUNT(*) FROM native_pending)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0, "the fenced incarnation parked a request");
+    let stale = ControlRequest {
+        version: 1,
+        request_id: "stale".into(),
+        target: Some(Target::Turn {
+            session_id: "session-1".into(),
+            generation: 1,
+            turn_id: "turn-2".into(),
+        }),
+        action: Action::Choose(ChooseArgs {
+            choice_id: "none".into(),
+            request_digest: "none".into(),
+            policy_revision: "1".into(),
+            expires_at: 170,
+            answers: answers(&[("question_0", &["Alpha 1"])]),
+        }),
+        deadline: None,
+    };
+    assert_eq!(choose(&f, stale, 103).as_deref(), Some("stale_generation"));
+}
+
+#[test]
+fn typed_choice_journal_holds_no_question_label_or_answer_text() {
+    let mut random = [0u8; 12];
+    getrandom::fill(&mut random).unwrap();
+    let canary = format!("canary{}", hex::encode(random));
+    let mut params = case(CLAUDE, "one_question");
+    params["message"] = json!(format!("{canary} question"));
+    params["requestedSchema"]["properties"]["question_0"]["oneOf"][0] =
+        json!({"const": format!("{canary} label"), "title": format!("{canary} label")});
+    let mut f = choice_fixture(true, true);
+    let record = park(&mut f, 81, params);
+    assert_eq!(
+        choose(
+            &f,
+            choose_request(
+                "canary",
+                &record,
+                answers(&[("question_0", &[&format!("{canary} label")])])
+            ),
+            103
+        ),
+        None
+    );
+    let (sent, wire) = write_choice(&mut f, &record.choice_id, 103);
+    sent.unwrap();
+    assert!(
+        String::from_utf8_lossy(&wire).contains(&canary),
+        "the answer never reached the wire"
+    );
+    let count = |sql: &str| -> i64 {
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(sql, [format!("%{canary}%")], |r| r.get(0))
+            .unwrap()
+    };
+    // Positive control: the instrument finds the token where it is meant to be, the admission.
+    assert_eq!(
+        count("SELECT COUNT(*) FROM admissions WHERE payload LIKE ?1"),
+        1
+    );
+    for table in [
+        "SELECT COUNT(*) FROM native_choices WHERE record LIKE ?1 OR choice_id LIKE ?1",
+        "SELECT COUNT(*) FROM execution_events WHERE event LIKE ?1",
+        "SELECT COUNT(*) FROM replacements WHERE COALESCE(record,'')||COALESCE(note,'') LIKE ?1",
+    ] {
+        assert_eq!(count(table), 0, "{table}");
+    }
+}
+
+#[test]
+fn typed_choice_replayed_choose_after_restart_writes_no_second_frame() {
+    let mut f = choice_fixture(true, true);
+    let record = park(&mut f, 82, case(CLAUDE, "one_question"));
+    let request = choose_request(
+        "replayed",
+        &record,
+        answers(&[("question_0", &["Alpha 1"])]),
+    );
+    let first = f.service.lifecycle(peer(), request.clone(), 103).unwrap();
+    assert_eq!(denial(&first), None);
+    let (sent, wire) = write_choice(&mut f, &record.choice_id, 103);
+    sent.unwrap();
+    assert_eq!(frames(&wire).len(), 1);
+    // A restarted daemon: a new service over the same journal file.
+    let policy = f.service.journal.lock().unwrap().runtime_policy.clone();
+    let restarted = ControlService::open(
+        &f.configuration.paths.journal,
+        xmsg::client::current_uid(),
+        f.configuration.control.clone(),
+        ProvisionedCredentials::from_bytes(
+            b"synthetic-owner-only-proof-0000000000",
+            b"synthetic-approval-channel-only-proof-0000000000",
+        )
+        .unwrap(),
+    )
+    .unwrap()
+    .fixture_attributed("worker")
+    .fixture_time(103);
+    restarted.journal.lock().unwrap().runtime_policy = policy;
+    let again = restarted.lifecycle(peer(), request, 104).unwrap();
+    assert!(again.replayed && again.historical);
+    assert_eq!(again.receipt, first.receipt);
+    drop(restarted);
+    let (_, repeated) = write_choice(&mut f, &record.choice_id, 104);
+    assert!(
+        repeated.is_empty(),
+        "a replayed choose wrote a second frame"
+    );
+    assert_eq!(state(&f, &record.choice_id), "response_submitted");
+}

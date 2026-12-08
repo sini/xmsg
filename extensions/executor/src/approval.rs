@@ -486,6 +486,7 @@ pub(crate) fn record_permission_refusal(
 pub(crate) fn cancel_turn(
     tx: &Transaction<'_>,
     target: &crate::protocol::Target,
+    now: i64,
 ) -> Result<(), ErrorCode> {
     let crate::protocol::Target::Turn {
         session_id,
@@ -502,6 +503,8 @@ pub(crate) fn cancel_turn(
     )
     .map_err(|_| ErrorCode::Storage)?;
     tx.execute("UPDATE native_pending SET state='cancelled' WHERE session_id=?1 AND generation=?2 AND turn_id=?3 AND state IN('pending','decision_recorded')",params![session_id,generation,turn_id]).map_err(|_|ErrorCode::Storage)?;
+    tx.execute("UPDATE native_choices SET state='cancelled' WHERE session_id=?1 AND generation=?2 AND turn_id=?3 AND state IN('pending','decision_recorded')",params![session_id,generation,turn_id]).map_err(|_|ErrorCode::Storage)?;
+    tx.execute("INSERT INTO interrupts VALUES(?1,?2,?3,'requested',?4) ON CONFLICT(session_id,generation) DO UPDATE SET turn_id=excluded.turn_id,state='requested',updated_at=excluded.updated_at",params![session_id,generation,turn_id,now]).map_err(|_|ErrorCode::Storage)?;
     let changed=tx.execute("UPDATE sessions SET state='cancelling' WHERE id=?1 AND generation=?2 AND active_turn=?3",params![session_id,generation,turn_id]).map_err(|_|ErrorCode::Storage)?;
     if changed != 1 {
         return Err(ErrorCode::StaleTurn);
@@ -514,6 +517,11 @@ pub(crate) fn disable_pending(tx: &Transaction<'_>) -> Result<(), ErrorCode> {
         .map_err(|_| ErrorCode::Storage)?;
     tx.execute(
         "UPDATE native_pending SET state='cancelled' WHERE state IN('pending','decision_recorded')",
+        [],
+    )
+    .map_err(|_| ErrorCode::Storage)?;
+    tx.execute(
+        "UPDATE native_choices SET state='cancelled' WHERE state IN('pending','decision_recorded')",
         [],
     )
     .map_err(|_| ErrorCode::Storage)?;
@@ -533,6 +541,11 @@ pub(crate) fn disable_pending_for_execution(
     .map_err(|_| ErrorCode::Storage)?;
     tx.execute(
         "UPDATE native_pending SET state='cancelled' WHERE session_id=?1 AND generation=?2 AND state IN('pending','decision_recorded')",
+        params![session_id, generation],
+    )
+    .map_err(|_| ErrorCode::Storage)?;
+    tx.execute(
+        "UPDATE native_choices SET state='cancelled' WHERE session_id=?1 AND generation=?2 AND state IN('pending','decision_recorded')",
         params![session_id, generation],
     )
     .map_err(|_| ErrorCode::Storage)?;

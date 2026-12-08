@@ -125,6 +125,24 @@ pub(crate) fn fixture_with_turn_budget_at(
     parent: Option<&std::path::Path>,
     now: Option<i64>,
 ) -> Fixture {
+    fixture_with_control(
+        auto_input,
+        caller_expiry,
+        max_prompt_turns,
+        parent,
+        now,
+        &mut |_| {},
+    )
+}
+/// The standard fixture with its owner control edited before the service opens.
+pub(crate) fn fixture_with_control(
+    auto_input: bool,
+    caller_expiry: i64,
+    max_prompt_turns: Option<u32>,
+    parent: Option<&std::path::Path>,
+    now: Option<i64>,
+    edit: &mut dyn FnMut(&mut OwnerConfig),
+) -> Fixture {
     let dir = match parent {
         Some(parent) => tempfile::tempdir_in(parent),
         None => tempfile::tempdir(),
@@ -206,7 +224,7 @@ pub(crate) fn fixture_with_turn_budget_at(
             max_prompt_turns,
         },
     };
-    let control = OwnerConfig {
+    let mut control = OwnerConfig {
         stall_leads: Default::default(),
         stall_notice_limits: Default::default(),
         approval: None,
@@ -228,6 +246,7 @@ pub(crate) fn fixture_with_turn_budget_at(
             mode: TrustProfile::Safe,
             enabled: true,
             owner_selected: false,
+            typed_choices: false,
         }],
         defaults: vec![DispatchTemplate {
             team_id: "team".into(),
@@ -242,6 +261,7 @@ pub(crate) fn fixture_with_turn_budget_at(
             ],
         }],
     };
+    edit(&mut control);
     let program_model = control.defaults[0].resolved.model.clone();
     let mut configuration = RuntimeConfig {
         owner_trust: false,

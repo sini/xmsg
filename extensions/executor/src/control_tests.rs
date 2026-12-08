@@ -97,6 +97,7 @@ fn config(grants: Vec<Grant>) -> OwnerConfig {
             mode: TrustProfile::Safe,
             enabled: true,
             owner_selected: false,
+            typed_choices: false,
         }],
         defaults: vec![],
     }

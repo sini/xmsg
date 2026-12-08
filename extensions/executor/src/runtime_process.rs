@@ -790,7 +790,8 @@ fn write_native(
 
 fn negative_native_reply(event: &Event) -> Option<Frame> {
     match event {
-        Event::PermissionAutoCancelled { response, .. } => Some(response.clone()),
+        Event::PermissionAutoCancelled { response, .. }
+        | Event::ChoiceAnswered { response, .. } => Some(response.clone()),
         Event::UnsupportedRequest { request_id, .. } => {
             Some(Frame::Failure(crate::framing::Failure {
                 jsonrpc: "2.0".into(),
@@ -1247,6 +1248,18 @@ impl Session {
                 "expired",
             )?;
         }
+        for choice in self
+            .journal
+            .expire_native_choices(&self.binding, unix_now()?)?
+        {
+            if let Ok(frame) = self.driver.cancel_choice(&choice.request_id) {
+                write_native(
+                    self.input.as_mut().ok_or(SupervisorError::Protocol)?,
+                    &frame,
+                    self.expires,
+                )?;
+            }
+        }
         Ok(())
     }
     /// Tells each `approval.notify` address that a request is parked. Without a bus the
@@ -1344,9 +1357,25 @@ impl Session {
                 if matches!(event, Event::PermissionAutoCancelled { .. }) {
                     self.refuse_permission(None, None, "turn_not_live")?;
                 }
+                if let Event::ChoiceAnswered {
+                    request_id, reason, ..
+                } = &event
+                {
+                    if reason == "withdrawn" {
+                        let binding = &self.binding;
+                        retry_metadata(
+                            &mut self.journal,
+                            self.expires.min(Instant::now() + OBSERVE_BUSY_WINDOW),
+                            |journal| journal.withdraw_choice(binding, request_id),
+                        )?;
+                    }
+                }
                 continue;
             }
-            let pending = matches!(event, Event::PendingPermission { .. });
+            let pending = matches!(
+                event,
+                Event::PendingPermission { .. } | Event::PendingChoice { .. }
+            );
             // A reader or another writer holding the journal delays this write; a busy journal
             // is retried for a bounded time instead of ending the session at the first refusal.
             let busy_deadline = self.expires.min(Instant::now() + OBSERVE_BUSY_WINDOW);
@@ -1367,6 +1396,17 @@ impl Session {
                 self.notify(parked)?;
             }
             if let Err(error) = result {
+                if let Event::PendingChoice { request_id, .. } = &event {
+                    // A choice the journal could not park is answered cancel; the loop goes on.
+                    if let Ok(frame) = self.driver.cancel_choice(request_id) {
+                        write_native(
+                            self.input.as_mut().ok_or(SupervisorError::Protocol)?,
+                            &frame,
+                            self.expires,
+                        )?;
+                    }
+                    continue;
+                }
                 if pending {
                     if let Event::PendingPermission {
                         request_id,
@@ -1486,6 +1526,22 @@ impl Session {
         })?;
         if let Some(id) = decision {
             let _ = self.decide(&id);
+        }
+        let choice: Option<String> = retry_metadata(&mut self.journal, deadline, |journal| {
+            journal.db.query_row("SELECT choice_id FROM native_choices WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state='decision_recorded' ORDER BY rowid LIMIT 1",rusqlite::params![identity.session_id,i64::try_from(identity.generation).map_err(|_|ErrorCode::Storage)?,epoch],|r|r.get(0)).optional().map_err(crate::journal::metadata_error)
+        })?;
+        if let Some(id) = choice {
+            let mut writer = DeadlineIo::new(
+                self.input.as_mut().ok_or(SupervisorError::Protocol)?,
+                self.expires.min(Instant::now() + Duration::from_secs(2)),
+            )?;
+            let _ = self.journal.submit_choice(
+                &id,
+                &mut self.driver,
+                &self.binding.transport_epoch,
+                &unix_now,
+                &mut writer,
+            );
         }
         if self.closing.is_some() {
             return Ok(());
@@ -2005,7 +2061,14 @@ pub(crate) fn launch_adapter(
     selected: &crate::capability::ResolvedDispatch,
     program: &crate::runtime_config::ProgramConfig,
 ) -> Result<Adapter, ErrorCode> {
-    let adapter = Adapter::for_pin(pin).map_err(|_| ErrorCode::NotSupported)?;
+    let typed_choices = configuration
+        .control
+        .profiles
+        .iter()
+        .any(|p| p.id == selected.environment.profile && p.enabled && p.typed_choices);
+    let adapter = Adapter::for_pin(pin)
+        .map_err(|_| ErrorCode::NotSupported)?
+        .typed_choices(typed_choices);
     if !configuration.owner_trust {
         return Ok(adapter);
     }
