@@ -361,7 +361,7 @@ fn admission_receipt(
             return Err(invalid);
         }
         recomputed
-    } else if principal == "owner"
+    } else if principal == crate::auth::OWNER_PRINCIPAL
         && request.action.verb() == crate::protocol::Verb::Dispatch
         && db
             .query_row(

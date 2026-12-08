@@ -3238,18 +3238,18 @@ fn teams_mcp_drives_the_owner_lifecycle_socket() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn teams_mcp_qualifies_a_codex_parent() {
-    qualify_teams_parent("codex");
+fn teams_mcp_synthetic_codex_parent() {
+    exercise_teams_parent("codex");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn teams_mcp_qualifies_an_agy_parent() {
-    qualify_teams_parent("agy");
+fn teams_mcp_synthetic_agy_parent() {
+    exercise_teams_parent("agy");
 }
 
 #[cfg(target_os = "linux")]
-fn qualify_teams_parent(harness: &str) {
+fn exercise_teams_parent(harness: &str) {
     use std::io::{BufRead, BufReader};
 
     struct Process(Child);
@@ -3278,9 +3278,14 @@ fn qualify_teams_parent(harness: &str) {
             let deadline = Instant::now() + Duration::from_secs(15);
             for read in 0.. {
                 let mut args = execution.clone();
-                args["request_id"] = json!(format!("startup-{}-{read}", execution["session_id"]));
+                args["request_id"] = json!(format!(
+                    "startup-{}-{}-{read}",
+                    execution["session_id"], execution["generation"]
+                ));
                 let reply = self.call("status", args);
-                if reply["status_report"]["state"] == "working" {
+                if reply["status_report"]["state"] == "working"
+                    && reply["status_report"]["generation"] == execution["generation"]
+                {
                     return;
                 }
                 assert!(
@@ -3292,13 +3297,20 @@ fn qualify_teams_parent(harness: &str) {
         }
     }
 
-    let Some(f) = start_with(&[], |_, _, config| {
+    let f = start_with(&[], |_, _, config| {
         let policy = &mut config.control.defaults[0];
         policy.lifecycle_verbs.push(Verb::Result);
         policy.resolved.budget.worker_slots = 2;
-    }) else {
-        return;
-    };
+        config.control.grants.push(Grant {
+            principal: "owner".into(),
+            verb: Verb::Replace,
+            target: GrantTarget::Session {
+                session_id: "session-1".into(),
+                generation: 1,
+            },
+        });
+    })
+    .expect("synthetic teams cells require tmux");
     let root = f.socket.parent().unwrap();
     let binary = PathBuf::from(std::env::var_os("XMSG_EXECUTOR_FIXTURE_DAEMON").unwrap());
     assert_eq!(
@@ -3424,7 +3436,7 @@ fn qualify_teams_parent(harness: &str) {
     args.insert("generation".into(), json!(2));
     let stale = first.call("stop", Value::Object(args));
     assert_eq!(stale["code"], "stale_generation", "{stale}");
-    for tool in ["status", "result", "stop"] {
+    for tool in ["status", "result"] {
         let mut args = execution.clone();
         args.insert("request_id".into(), json!(tool));
         let reply = first.call(tool, Value::Object(args));
@@ -3441,6 +3453,26 @@ fn qualify_teams_parent(harness: &str) {
             assert_eq!(reply["result"]["outcome"], "working");
         }
     }
+    let replaced = f.call(
+        "replace-bound",
+        "replace",
+        json!({"kind":"execution","session_id":execution["session_id"],"generation":1}),
+        json!({"reason":"context_exhausted"}),
+    );
+    assert_eq!(
+        replaced["receipt"]["authorization"]["state"], "allowed",
+        "{replaced}"
+    );
+    let mut successor = admitted["execution"].clone();
+    successor["generation"] = json!(2);
+    first.wait_for_working(&successor);
+    let mut old = admitted["execution"].clone();
+    old["request_id"] = json!("stop-prior-generation");
+    let stale = first.call("stop", old);
+    assert_eq!(stale["code"], "stale_generation", "{stale}");
+    successor["request_id"] = json!("stop-replacement");
+    let stopped = first.call("stop", successor);
+    assert_eq!(stopped["status"], "ok", "{stopped}");
     f.status_until("first execution stopped", |status| {
         status["state"] == "stopped"
     });
