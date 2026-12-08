@@ -57,6 +57,11 @@ If the broker cannot acquire the journal for lifecycle admission within
 its 500 ms contention budget, it returns `journal_busy`. The call has
 recorded no new admission or effect. Retry the same request ID.
 
+Status and Result report `trust_profile` as `safe` or `unsafe` when the
+journal has the original dispatch selection. Replacement generations keep
+that profile. Older records may omit the field. Update strict lifecycle
+reply readers, including the collector, before using the new executor.
+
 ### Local teams tools
 
 When configured with `xmsg mcp --executor-lifecycle-socket <path>`, xmsg MCP

@@ -889,6 +889,8 @@ pub struct ReplacementRecord {
 pub struct NormalizedResult {
     pub session_id: String,
     pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_profile: Option<crate::capability::TrustProfile>,
     pub turn_id: Option<String>,
     pub outcome: Outcome,
     pub summary: String,
@@ -948,6 +950,8 @@ pub enum ObservationSource {
 pub struct StatusReport {
     pub session_id: String,
     pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_profile: Option<crate::capability::TrustProfile>,
     pub turn_id: Option<String>,
     pub state: SessionState,
     pub observed_at: i64,

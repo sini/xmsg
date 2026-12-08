@@ -673,6 +673,8 @@ pub(crate) struct Model {
 pub(crate) struct StatusReport {
     pub session_id: String,
     pub generation: u64,
+    #[serde(default)]
+    pub trust_profile: Option<TrustProfile>,
     pub turn_id: Option<String>,
     pub state: SessionState,
     pub observed_at: i64,
@@ -699,6 +701,13 @@ pub(crate) struct StatusReport {
     pub exit_cause: Option<String>,
     #[serde(default)]
     pub attach: Option<TerminalAttach>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TrustProfile {
+    Safe,
+    Unsafe,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2019,6 +2028,17 @@ mod tests {
         let reply: ControlReply = serde_json::from_str(raw).unwrap();
         assert_eq!(reply.request_id, "vec-list-1");
         assert_eq!(reply.list.as_ref().unwrap().sessions.len(), 1);
+
+        let mut labelled: serde_json::Value = serde_json::from_str(raw).unwrap();
+        labelled["list"]["sessions"][0]["status"]["trust_profile"] = serde_json::json!("unsafe");
+        let reply: ControlReply = serde_json::from_value(labelled.clone()).unwrap();
+        assert!(matches!(
+            reply.list.unwrap().sessions[0].status.trust_profile,
+            Some(TrustProfile::Unsafe)
+        ));
+        labelled["list"]["sessions"][0]["status"]["trust_profile"] =
+            serde_json::json!("unrecognized");
+        assert!(serde_json::from_value::<ControlReply>(labelled).is_err());
 
         let extra =
             include_str!("../../tests/vectors/executor-lifecycle/v1/list_reply_extra_field.json");

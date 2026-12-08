@@ -647,6 +647,11 @@ fn multiplexer_remote_unsafe_dispatch_requires_its_own_grant_and_launches() {
                         target: GrantTarget::NodeSessions {},
                     },
                     Grant {
+                        principal: "owner".into(),
+                        verb: Verb::Result,
+                        target: GrantTarget::NodeSessions {},
+                    },
+                    Grant {
                         principal: REMOTE_PRINCIPAL.into(),
                         verb: Verb::Dispatch,
                         target: GrantTarget::Team {
@@ -671,6 +676,15 @@ fn multiplexer_remote_unsafe_dispatch_requires_its_own_grant_and_launches() {
             let status = f.status_until("remote launch with an attach point", |s| {
                 s["attach"].is_object()
             });
+            for verb in ["status", "result"] {
+                let report = f.call(
+                    &format!("unsafe-{verb}"),
+                    verb,
+                    json!({"kind":"execution","session_id":"session-1","generation":1}),
+                    json!({"max_events":1,"max_text_bytes":1024}),
+                );
+                assert_eq!(report[verb]["trust_profile"], "unsafe", "{report}");
+            }
             let session = status["attach"]["session"].as_str().unwrap();
             let until = Instant::now() + Duration::from_secs(10);
             while !f.screen(session).contains(&f.token) {
@@ -3195,9 +3209,11 @@ fn teams_mcp_drives_the_owner_lifecycle_socket() {
         );
         if name == "status" {
             assert_eq!(reply["status_report"]["generation"], 1);
+            assert_eq!(reply["status_report"]["trust_profile"], "safe");
             assert!(reply["status_report"].get("attach").is_none());
         } else if name == "result" {
             assert_eq!(reply["result"]["generation"], 1);
+            assert_eq!(reply["result"]["trust_profile"], "safe");
         }
     }
     f.status_until("stopped", |s| s["state"] == "stopped");
