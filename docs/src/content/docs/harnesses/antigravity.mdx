@@ -201,3 +201,19 @@ terminal-error boundaries from the session's attested conversation database
 flag set) without projecting message or error text. Recoverable mid-turn step-17
 nudges and subsequent `USER_INPUT` / `SYSTEM_MESSAGE` / tool-calling steps reset
 the idle timer; see [Replies](/concepts/replies/#awaiting-a-completion).
+
+## Executor tmux launches need an onboarded profile
+
+An [executor tmux template](/reference/executor-contracts/#multiplexer-environments) with
+`terminal.starter` runs agy in the account's existing profile. A profile that has
+not finished agy's first-run onboarding stops at the color scheme picker, the
+Terms of Service & Data Use screen or the login screen before the composer.
+Only the owner can answer them. The executor never types into these screens
+and never accepts anything for you. It holds the starter prompt back and
+reports `blocked: { "reason": "owner_onboarding_required", "screen": … }`
+(`theme`, `terms` or `login`) in that generation's
+[Status attention](/reference/executor-contracts/#status-attention). Attach to
+the pane, complete onboarding, and the starter continues once the composer
+appears and clears the reason. If the startup deadline passes first, the launch
+fails as a startup timeout in the terminal composer phase and the reason stays
+on that generation. Onboard the profile once, then launch again.

@@ -1,0 +1,24 @@
+Select login method:
+
+  > Log in with Google
+    Continue with Google Cloud
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  ↑/↓ Navigate · enter Confirm
+                                                     auto · Gemini 4 Neon · high

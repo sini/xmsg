@@ -5469,6 +5469,59 @@ fn lc10_list_reply_with_observe_drops_matches_its_vector() {
 }
 
 #[test]
+fn lc10_list_reply_with_owner_onboarding_matches_its_vector_and_clears() {
+    let f = fixture_with_turn_budget_in(false, i64::MAX, Some(4), None);
+    stabilize_wire_template(&f);
+    let list = |id: &str| {
+        f.service
+            .lifecycle(
+                peer(),
+                ControlRequest {
+                    version: crate::protocol::CONTROL_VERSION,
+                    request_id: id.into(),
+                    target: None,
+                    action: Action::List(crate::protocol::ListArgs { max_sessions: 64 }),
+                    deadline: None,
+                },
+                105,
+            )
+            .unwrap()
+    };
+    let identity = binding(&f.service.journal.lock().unwrap().db, "session-1", 1)
+        .unwrap()
+        .identity;
+    let set = |screen| {
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .set_terminal_onboarding(&identity, screen)
+            .unwrap()
+    };
+    let blocked = |id: &str| list(id).list.unwrap().sessions[0].status.attention.blocked;
+    assert_eq!(blocked("vec-list-0"), None);
+    set(Some(crate::protocol::OnboardingScreen::Theme));
+    set(Some(crate::protocol::OnboardingScreen::Terms));
+    let actual = serde_json::to_string_pretty(&list("vec-list-1")).unwrap() + "\n";
+    let expected = include_str!(
+        "../../../tests/vectors/executor-lifecycle/v1/list_reply_owner_onboarding.json"
+    );
+    assert_eq!(actual, expected);
+    // Another generation's identity neither records nor clears this one.
+    let mut other = identity.clone();
+    other.generation = 2;
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .set_terminal_onboarding(&other, None)
+        .unwrap();
+    assert!(blocked("vec-list-2").is_some());
+    set(None);
+    assert_eq!(blocked("vec-list-3"), None);
+}
+
+#[test]
 fn lc10_list_reply_with_a_startup_failure_matches_its_vector() {
     let f = fixture_with_turn_budget_in(false, i64::MAX, Some(4), None);
     stabilize_wire_template(&f);
