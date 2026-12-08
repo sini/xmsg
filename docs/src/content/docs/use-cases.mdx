@@ -178,6 +178,26 @@ environment. The executor then starts the harness's own TUI (`codex`,
 `status` shows no turns, events or readiness for these sessions; see what it
 [cannot see in this mode](/reference/executor-contracts/#multiplexer-environments).
 
+## Spawn a Codex teammate and collect its result
+
+With the [local teams tools](/reference/executor-contracts/#local-teams-tools)
+enabled and an owner-configured team named `codex-review`, a parent can call
+`spawn` with this input:
+
+```json
+{
+  "request_id": "review-1",
+  "team_id": "codex-review",
+  "brief": "Review the changes in this team's worktree and report your findings."
+}
+```
+
+Keep the returned `execution` reference. Pass its `executor`, `session_id`,
+and `generation` to `status` with a new request ID to check progress or stalls.
+Use those same execution fields with `result` and a new request ID to collect
+the normalized result. If you need to end the teammate early, use `stop` with
+the same execution reference.
+
 ## Let a hosted model talk to your local agents
 
 A hosted model, such as one running in ChatGPT, cannot reach the Unix sockets on your machine. The

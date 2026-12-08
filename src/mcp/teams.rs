@@ -205,8 +205,17 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
         failure.remove("detail");
         output["pre_launch_failure"] = Value::Object(failure);
     }
-    if let Some(result) = result.get("result").filter(|result| !result.is_null()) {
-        output["result"] = result.clone();
+    if let Some(result) = result["result"].as_object() {
+        let mut result = result.clone();
+        if let Some(replacement) = result.get_mut("replacement") {
+            // The owner receipt cannot prove which MCP caller authored the earlier brief.
+            *replacement = json!({
+                "from_generation":replacement["from_generation"],
+                "to_generation":replacement["to_generation"],
+                "reason":replacement["reason"],
+            });
+        }
+        output["result"] = Value::Object(result);
     }
     output
 }

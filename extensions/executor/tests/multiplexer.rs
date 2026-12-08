@@ -3193,6 +3193,27 @@ fn teams_mcp_drives_the_owner_lifecycle_socket() {
         )
         .unwrap();
     assert_eq!((count, owners), (1, 1));
+    let mut tag = std::os::unix::net::UnixStream::connect(&agent).unwrap();
+    let registration =
+        json!({"action":"mcp_start","executor_launch":"0123456789abcdef0123456789abcdef"});
+    writeln!(tag, "{registration}").unwrap();
+    let tagged: Value =
+        serde_json::from_str(&read_line_with_poll(tag, Duration::from_secs(5))).unwrap();
+    assert_eq!(tagged["status"], "ok", "{tagged}");
+    let denied = call(
+        "spawn",
+        json!({"request_id":"managed","team_id":"team","brief":"fixture"}),
+    );
+    assert_eq!(denied["code"], "managed_spawn", "{denied}");
+    let after: u32 = journal
+        .query_row(
+            "SELECT COUNT(*) FROM admissions WHERE verb='\"dispatch\"'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(after, count, "managed spawn changed the admission count");
+
     drop(input);
     mcp.0.wait().unwrap();
     reads.join().unwrap();
