@@ -140,10 +140,16 @@ CASES = {
             edit(
                 COMMAND,
                 """        drop(slot);
-        Ok(stored(id, &row, false, request))""",
+        Ok(stored(&self.commands, id, &row, false, request))
+    }
+
+    fn spawn_executor_submission(""",
                 """        drop(slot);
         store::consume_intent(&state.conn, &hash).map_err(store_error)?;
-        Ok(stored(id, &row, false, request))""",
+        Ok(stored(&self.commands, id, &row, false, request))
+    }
+
+    fn spawn_executor_submission(""",
             ),
             edit(
                 COMMAND,
@@ -647,13 +653,19 @@ pub(super) struct Transition""",
         (
             edit(
                 COMMAND,
-                """                self.command_entitled_stored(&state, &record.record_id, &request)?;
-                Ok(stored(id, &row, true, request))""",
-                """                self.command_entitled_stored(&state, &record.record_id, &request)?;
+                """                let request = decode(&row.request_json)?;
+                self.command_entitled_stored(&state, &record.record_id, &request)?;
+                Ok(stored(&self.commands, id, &row, true, request))
+            }
+            CommandRequest::Commit {""",
+                """                let request = decode(&row.request_json)?;
+                self.command_entitled_stored(&state, &record.record_id, &request)?;
                 if self.commands.bind(&request).is_err() {
                     return Err(Refusal::NOT_FOUND);
                 }
-                Ok(stored(id, &row, true, request))""",
+                Ok(stored(&self.commands, id, &row, true, request))
+            }
+            CommandRequest::Commit {""",
             ),
         ),
     ),
