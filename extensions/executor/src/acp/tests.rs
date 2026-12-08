@@ -1657,6 +1657,19 @@ fn typed_choice_refuses_forms_it_cannot_answer_safely() {
 
 #[test]
 fn typed_choice_view_and_answer_carry_selects_only() {
+    let mut one = ready_with(Harness::Claude, true);
+    prompt(&mut one, "a");
+    one.observe(elicit(79, choice_case(Harness::Claude, "one_question")))
+        .unwrap();
+    let view = one.choice_view(&RequestId::Number(79)).unwrap();
+    assert_eq!(
+        view.selects
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        ["question_0"],
+        "the view offered a free-text field"
+    );
     let mut driver = ready_with(Harness::Claude, true);
     prompt(&mut driver, "a");
     driver
