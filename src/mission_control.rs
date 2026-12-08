@@ -1272,6 +1272,7 @@ impl Issuer {
                 | "/invite/redeem"
                 | "/invites/revoke"
                 | "/reviewers/revoke"
+                | "/mission-control/health"
                 | "/oauth/device_authorization"
                 | "/oauth/token"
         ) {
@@ -1307,6 +1308,23 @@ impl Issuer {
             (Method::POST, "/public-override") => self.public_override(request, hub).await,
             (Method::POST, "/public-override-status") => {
                 self.public_override_status(request, hub).await
+            }
+            (Method::GET, "/mission-control/health") => {
+                let Some((_, record)) = self.browser_reader(request.headers()).await else {
+                    return forbidden();
+                };
+                if record.grants != authority::Grants::Owner {
+                    return forbidden();
+                }
+                let Ok(pruned) = self.authority.community_reads_pruned() else {
+                    return unavailable();
+                };
+                response(
+                    StatusCode::OK,
+                    "application/json",
+                    serde_json::json!({"status": "ok", "community_reads_pruned": pruned})
+                        .to_string(),
+                )
             }
             (Method::GET, "/") => match self.browser_reader(request.headers()).await {
                 Some((handle, record)) => {

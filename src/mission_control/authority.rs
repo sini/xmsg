@@ -1689,13 +1689,11 @@ impl Authority {
         Ok(pruned)
     }
 
-    #[cfg(test)]
     pub(crate) fn community_reads_pruned(&self) -> Result<u64> {
         let state = self.locked()?;
         community::reads_pruned(&state.conn)
     }
 
-    #[cfg(test)]
     pub(crate) fn audit_public_withdrawal(
         &self,
         node: &str,
@@ -2349,6 +2347,7 @@ impl Authority {
         drop(self);
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_community_prune: Option<Instant> = None;
         loop {
             ticker.tick().await;
             let Some(authority) = authority.upgrade() else {
@@ -2358,6 +2357,24 @@ impl Authority {
             #[cfg(test)]
             state.watchdog_tick.notify_one();
             let now = Instant::now();
+            if last_community_prune.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5))
+            {
+                if let Ok(tx) = state
+                    .conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                {
+                    if community::prune_reads(
+                        &tx,
+                        &authority.config.community,
+                        super::authority::now(),
+                    )
+                    .is_ok()
+                    {
+                        let _ = tx.commit();
+                    }
+                }
+                last_community_prune = Some(now);
+            }
             for registration in state.live.values_mut() {
                 if let Some(change) = registration.invalidation {
                     registration.dispatch();

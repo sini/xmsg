@@ -395,15 +395,6 @@ pub(super) async fn capture_public(
     let mut page = match result {
         Ok(page) => page,
         Err(error) => {
-            let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
-            let _ = state.audit_community_read(
-                record,
-                "harness_transcript",
-                &node,
-                &session,
-                0,
-                "refused",
-            );
             return Err(match error {
                 Error::EndpointNotFound
                 | Error::Denied

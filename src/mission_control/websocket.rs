@@ -433,6 +433,22 @@ async fn session(
                     }
                     Err(code) => code,
                 };
+                if community {
+                    let outcome = match refused {
+                        Code::RateLimited => "rate_limited",
+                        Code::Forbidden => "forbidden",
+                        Code::Unavailable => "unavailable",
+                        _ => "not_found_or_denied",
+                    };
+                    let _ = issuer.authority.audit_community_read(
+                        &record,
+                        "harness_transcript",
+                        &node,
+                        &session,
+                        0,
+                        outcome,
+                    );
+                }
                 if send_error(&mut socket, Some(id), refused, false).await.is_err() { break; }
             }
             frame = socket.next() => {
@@ -762,7 +778,7 @@ async fn session(
                                         if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() { break; }
                                         continue;
                                     }
-                                    match send_public_roster(&mut socket, &writer, &issuer, &hub, &sub, Some(id), None).await {
+                                    match send_public_roster(&mut socket, &writer, &issuer, &record, &hub, &sub, Some(id), None).await {
                                         Ok(Some(roster)) => { public.insert(sub, roster); }
                                         Ok(None) => {}
                                         Err(WriteFailure::ScopeBeforeHandoff) => {
@@ -852,7 +868,7 @@ async fn session(
                 }
             }
             _ = public_changes.changed(), if !public.is_empty() => {
-                if !update_public_rosters(&mut socket, &writer, &issuer, &hub, &mut public).await {
+                if !update_public_rosters(&mut socket, &writer, &issuer, &record, &hub, &mut public).await {
                     break;
                 }
             }
@@ -919,7 +935,7 @@ async fn session(
                 break;
             }
             _ = tick.tick() => {
-                if !public.is_empty() && !update_public_rosters(&mut socket, &writer, &issuer, &hub, &mut public).await {
+                if !public.is_empty() && !update_public_rosters(&mut socket, &writer, &issuer, &record, &hub, &mut public).await {
                     break;
                 }
                 if send_value(&mut socket,&writer,json!({"v":1,"type":"tick","server_at":stamp()})).await.is_err() { break; }
@@ -1320,6 +1336,7 @@ async fn send_public_roster(
     socket: &mut Socket,
     writer: &SessionWriter,
     issuer: &Issuer,
+    record: &super::authority::Record,
     hub: &ReadHub,
     sub: &str,
     reply: Option<u32>,
@@ -1347,7 +1364,14 @@ async fn send_public_roster(
         &nodes,
         frame.to_string(),
         Some((hub, &poll)),
-        |_, _| true,
+        |state, bytes| {
+            if record.class != super::authority::Class::Community {
+                return true;
+            }
+            state
+                .audit_community_read(record, "roster", "*", "", bytes, "ok")
+                .is_ok()
+        },
     )
     .await?;
     Ok(Some(roster))
@@ -1357,11 +1381,23 @@ async fn update_public_rosters(
     socket: &mut Socket,
     writer: &SessionWriter,
     issuer: &Issuer,
+    record: &super::authority::Record,
     hub: &ReadHub,
     subscriptions: &mut BTreeMap<String, super::public_projection::Roster>,
 ) -> bool {
     for (sub, previous) in subscriptions {
-        match send_public_roster(socket, writer, issuer, hub, sub, None, Some(previous)).await {
+        match send_public_roster(
+            socket,
+            writer,
+            issuer,
+            record,
+            hub,
+            sub,
+            None,
+            Some(previous),
+        )
+        .await
+        {
             Ok(Some(current)) => *previous = current,
             Ok(None) | Err(WriteFailure::ScopeBeforeHandoff) => {}
             Err(WriteFailure::Ended) => return false,

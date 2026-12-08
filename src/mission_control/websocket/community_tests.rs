@@ -1240,7 +1240,7 @@ mod u5a_budgets {
         app.oneshot(req).await.unwrap().status()
     }
 
-    fn owner_claims(iss: &str) -> VerifiedClaims {
+    pub(super) fn owner_claims(iss: &str) -> VerifiedClaims {
         VerifiedClaims {
             provider: iss.to_owned(),
             iss: iss.to_owned(),
@@ -1253,7 +1253,7 @@ mod u5a_budgets {
         }
     }
 
-    async fn setup_ws_fixture(
+    pub(super) async fn setup_ws_fixture(
         connections_global: usize,
         community_cfg: authority::CommunityConfig,
     ) -> (
@@ -1662,7 +1662,7 @@ mod u5a_budgets {
 
     #[test]
     fn l3_per_ip_source_ignores_spoofed_forwarded_for_by_default() {
-        let mut cfg = authority::CommunityConfig {
+        let mut cfg = crate::mission_control::authority::CommunityConfig {
             flows_per_ip: 2,
             ..Default::default()
         };
@@ -3071,6 +3071,503 @@ mod u5b_audit {
         assert_eq!(
             crate::public_selection::public_read_audit_pruned(&db).unwrap(),
             2
+        );
+    }
+
+    #[tokio::test]
+    async fn u5b_collector_harness_audit_before_release() {
+        use super::viewer_tests::{connect, receive, receive_text, send_json};
+        use crate::mission_control::authority::CommunityCapability;
+        use crate::mission_control::community_provider::tests as provider;
+
+        const CODEX_SESS: &str = "11111111-1111-4111-8111-111111111111";
+        let canary = {
+            let n = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            format!("CNY{:x}{:x}", n, std::process::id())
+        };
+        let page = serde_json::to_vec(&json!({
+            "events": [{"kind": "message", "role": "user", "content": {"text": canary, "truncated": true}}],
+            "ignored_records": 0, "oversized_records": 0, "malformed_records": 0,
+            "earlier_window_omitted": false, "incomplete_tail": false
+        }))
+        .unwrap();
+        let net = crate::observe_collector_net::tests::Fixture::new().await;
+        let client =
+            Arc::new(crate::observe_collector_net::Client::new(&net.load().unwrap()).unwrap());
+        let node_name = client.sources[0].node.clone();
+        net.set_responses(&[
+            ("200 OK", "Content-Type: application/json\r\n", &page),
+            ("404 Not Found", "", b""),
+            ("200 OK", "Content-Type: application/json\r\n", &page),
+            ("200 OK", "Content-Type: application/json\r\n", &page),
+        ]);
+        let harness = provider::harness(|settings| {
+            settings.community.capabilities = vec![
+                CommunityCapability::PublicRoster,
+                CommunityCapability::PublicMessages,
+                CommunityCapability::PublicTranscripts,
+            ];
+        })
+        .await;
+        let issuer = harness.issuer.clone();
+        let (_, member) = provider::sign_in(&issuer, "a", &harness.a, &[]).await;
+        let cookie = format!("{SESSION_COOKIE}={}", member.unwrap());
+        let fixture = Fixture::command_fixture(issuer.clone()).await;
+        let hub = fixture.command_read_hub();
+        hub.set_harness_transcript_client(client);
+        let mut src = crate::mission_control::public_projection::tests::source(&node_name);
+        src.endpoints[0].key.session_id = CODEX_SESS.to_owned();
+        hub.public_poll
+            .send_replace(Arc::new(crate::mission_control::public_projection::Poll {
+                nodes: vec![src],
+            }));
+        let mut socket = connect(&fixture, &cookie).await.unwrap();
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"hello","id":1,"protocol":1,
+                "capabilities":["public_roster","transcript","harness_transcript"]}),
+        )
+        .await;
+        let _ = receive(&mut socket).await;
+        let rows = || -> Vec<(String, String, String, String, i64, i64)> {
+            let state = issuer.authority.locked().unwrap();
+            let mut stmt = state
+                .conn
+                .prepare("SELECT path,node,target,outcome,count,bytes FROM community_reads ORDER BY outcome")
+                .unwrap();
+            stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+        };
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"harness_transcript","id":2,"node":node_name,"session":CODEX_SESS}),
+        )
+        .await;
+        let ok = receive_text(&mut socket).await;
+        let r1 = rows();
+        assert_eq!(ok.matches(canary.as_str()).count(), 1);
+        assert_eq!(r1.len(), 1);
+        assert_eq!((r1[0].3.as_str(), r1[0].5), ("ok", ok.len() as i64));
+
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"harness_transcript","id":3,"node":node_name,"session":CODEX_SESS}),
+        )
+        .await;
+        let _refused = receive_text(&mut socket).await;
+        let r2 = rows();
+        assert!(
+            r2.iter().any(|r| r.3 == "not_found_or_denied" && r.5 == 0),
+            "C8: node 404 harness refusal must write 0-byte refusal row: {r2:?}"
+        );
+
+        {
+            let state = issuer.authority.locked().unwrap();
+            state
+                .conn
+                .execute_batch(
+                    "CREATE TRIGGER u5b_ci BEFORE INSERT ON community_reads BEGIN SELECT RAISE(ABORT,'u5b'); END;
+                     CREATE TRIGGER u5b_cu BEFORE UPDATE ON community_reads BEGIN SELECT RAISE(ABORT,'u5b'); END;",
+                )
+                .unwrap();
+        }
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"harness_transcript","id":4,"node":node_name,"session":CODEX_SESS}),
+        )
+        .await;
+        let faulted = receive_text(&mut socket).await;
+        {
+            let state = issuer.authority.locked().unwrap();
+            state
+                .conn
+                .execute_batch("DROP TRIGGER u5b_ci; DROP TRIGGER u5b_cu;")
+                .unwrap();
+        }
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"harness_transcript","id":5,"node":node_name,"session":CODEX_SESS}),
+        )
+        .await;
+        let again = receive_text(&mut socket).await;
+        assert_eq!(
+            faulted.matches(canary.as_str()).count(),
+            0,
+            "M2: harness released with community_reads faulted"
+        );
+        assert_eq!(
+            again.matches(canary.as_str()).count(),
+            1,
+            "recovery control"
+        );
+    }
+
+    #[tokio::test]
+    async fn u5b_collector_harness_budget_and_handoff_refusals_audited() {
+        use super::viewer_tests::{connect, receive, send_json};
+        use crate::mission_control::authority::CommunityCapability;
+        use crate::mission_control::community_provider::tests as provider;
+
+        const CODEX_SESS: &str = "22222222-2222-4222-8222-222222222222";
+        let chunk = "x".repeat(1500);
+        let events: Vec<_> = (0..10)
+            .map(|_| json!({"kind": "message", "role": "user", "content": {"text": chunk, "truncated": true}}))
+            .collect();
+        let page = serde_json::to_vec(&json!({
+            "events": events,
+            "ignored_records": 0, "oversized_records": 0, "malformed_records": 0,
+            "earlier_window_omitted": false, "incomplete_tail": false
+        }))
+        .unwrap();
+        let net = crate::observe_collector_net::tests::Fixture::new().await;
+        let client =
+            Arc::new(crate::observe_collector_net::Client::new(&net.load().unwrap()).unwrap());
+        let node_name = client.sources[0].node.clone();
+        net.set_responses(&[
+            ("200 OK", "Content-Type: application/json\r\n", &page),
+            ("200 OK", "Content-Type: application/json\r\n", &page),
+            ("200 OK", "Content-Type: application/json\r\n", &page),
+            ("200 OK", "Content-Type: application/json\r\n", &page),
+            ("200 OK", "Content-Type: application/json\r\n", &page),
+        ]);
+        let harness = provider::harness(|settings| {
+            settings.community.capabilities = vec![
+                CommunityCapability::PublicRoster,
+                CommunityCapability::PublicMessages,
+                CommunityCapability::PublicTranscripts,
+            ];
+            settings.community.content_reads_per_principal_per_min = 5;
+            settings.community.content_bytes_per_principal_per_min = 64 * 1024;
+        })
+        .await;
+        let issuer = harness.issuer.clone();
+        let (_, member) = provider::sign_in(&issuer, "a", &harness.a, &[]).await;
+        let cookie = format!("{SESSION_COOKIE}={}", member.unwrap());
+        let fixture = Fixture::command_fixture(issuer.clone()).await;
+        let hub = fixture.command_read_hub();
+        hub.set_harness_transcript_client(client);
+        let mut src = crate::mission_control::public_projection::tests::source(&node_name);
+        src.endpoints[0].key.session_id = CODEX_SESS.to_owned();
+        hub.public_poll
+            .send_replace(Arc::new(crate::mission_control::public_projection::Poll {
+                nodes: vec![src],
+            }));
+        let mut socket = connect(&fixture, &cookie).await.unwrap();
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"hello","id":1,"protocol":1,
+                "capabilities":["public_roster","transcript","harness_transcript"]}),
+        )
+        .await;
+        let _ = receive(&mut socket).await;
+
+        // 4 reads of ~15 KiB = ~60 KiB <= 64 KiB (all ok)
+        for req_id in 2..=5 {
+            send_json(
+                &mut socket,
+                json!({"v":1,"type":"harness_transcript","id":req_id,"node":node_name,"session":CODEX_SESS}),
+            )
+            .await;
+            let resp = receive(&mut socket).await;
+            assert_eq!(resp["type"], "harness_transcript", "{resp}");
+        }
+
+        // 5th read: complete_public byte-budget refusal (~75 KiB > 64 KiB)
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"harness_transcript","id":6,"node":node_name,"session":CODEX_SESS}),
+        )
+        .await;
+        let byte_ref = receive(&mut socket).await;
+        assert_eq!(byte_ref["code"], "rate_limited");
+
+        // 6th read: take_community_read count-budget refusal (limit 5 already consumed)
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"harness_transcript","id":7,"node":node_name,"session":CODEX_SESS}),
+        )
+        .await;
+        let count_ref = receive(&mut socket).await;
+        assert_eq!(count_ref["code"], "rate_limited");
+
+        // 7th read: pre-fetch entitlement refusal (wrong node not in public_poll)
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"harness_transcript","id":8,"node":"missing-node","session":CODEX_SESS}),
+        )
+        .await;
+        let ent_ref = receive(&mut socket).await;
+        assert_eq!(ent_ref["code"], "not_found_or_denied");
+
+        let state = issuer.authority.locked().unwrap();
+        let rl_count: i64 = state
+            .conn
+            .query_row(
+                "SELECT count FROM community_reads WHERE path='harness_transcript' AND outcome='rate_limited'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rl_count, 2,
+            "C8: both byte-budget and read-budget refusals must audit"
+        );
+        let nfd_count: i64 = state
+            .conn
+            .query_row(
+                "SELECT count FROM community_reads WHERE path='harness_transcript' AND node='missing-node' AND outcome='not_found_or_denied'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(nfd_count, 1, "C8: entitlement refusal must audit");
+    }
+
+    #[tokio::test]
+    async fn u5b_collector_roster_audit_and_fail_closed() {
+        use super::viewer_tests::{connect, receive, receive_text, send_json};
+        use crate::mission_control::authority::CommunityCapability;
+        use crate::mission_control::community_provider::tests as provider;
+
+        let harness = provider::harness(|settings| {
+            settings.community.capabilities = vec![CommunityCapability::PublicRoster];
+        })
+        .await;
+        let issuer = harness.issuer.clone();
+        let (_, member) = provider::sign_in(&issuer, "a", &harness.a, &[]).await;
+        let cookie = format!("{SESSION_COOKIE}={}", member.unwrap());
+        let fixture = Fixture::command_fixture(issuer.clone()).await;
+        let hub = fixture.command_read_hub();
+        hub.public_poll
+            .send_replace(Arc::new(crate::mission_control::public_projection::Poll {
+                nodes: vec![crate::mission_control::public_projection::tests::source(
+                    "node-a",
+                )],
+            }));
+        let mut socket = connect(&fixture, &cookie).await.unwrap();
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":["public_roster"]}),
+        )
+        .await;
+        let _ = receive(&mut socket).await;
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"subscribe","id":2,"sub":"pub-r","scope":{"kind":"fleet"}}),
+        )
+        .await;
+        let roster_frame = receive_text(&mut socket).await;
+        assert!(roster_frame.contains("\"type\":\"public_roster\""));
+        let (count, bytes): (i64, i64) = {
+            let state = issuer.authority.locked().unwrap();
+            state
+                .conn
+                .query_row(
+                    "SELECT count, bytes FROM community_reads WHERE path='roster' AND outcome='ok'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(count, 1);
+        assert_eq!(bytes, roster_frame.len() as i64);
+
+        // Fault community_reads and verify public_roster_changed fails closed (does not release).
+        {
+            let state = issuer.authority.locked().unwrap();
+            state
+                .conn
+                .execute_batch(
+                    "CREATE TRIGGER u5b_r_ci BEFORE INSERT ON community_reads BEGIN SELECT RAISE(ABORT,'u5b'); END;
+                     CREATE TRIGGER u5b_r_cu BEFORE UPDATE ON community_reads BEGIN SELECT RAISE(ABORT,'u5b'); END;",
+                )
+                .unwrap();
+        }
+        hub.public_poll
+            .send_replace(Arc::new(crate::mission_control::public_projection::Poll {
+                nodes: vec![crate::mission_control::public_projection::tests::source(
+                    "node-b",
+                )],
+            }));
+        let next = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            receive_text(&mut socket),
+        )
+        .await;
+        assert!(
+            next.is_err(),
+            "C5: public_roster_changed must not send when community_reads is faulted"
+        );
+    }
+
+    #[tokio::test]
+    async fn u5b_collector_refusal_folding_coalesce_retention_watchdog_health_and_withdrawal() {
+        let cfg = crate::mission_control::authority::CommunityConfig {
+            enable: true,
+            audit_retention_days: 30,
+            audit_max_rows: 100,
+            ..Default::default()
+        };
+        let (oidc, _dir, issuer, fixture, cookies, owner_cookie) =
+            super::u5a_budgets::setup_ws_fixture(1, cfg).await;
+        let cookie = &cookies[0];
+        let comm_claims = crate::enroll_ca::VerifiedClaims {
+            provider: "fixture".into(),
+            iss: oidc.issuer(),
+            sub: "comm-0".into(),
+            email: Some("comm0@example.org".into()),
+            email_verified: true,
+            hd: None,
+            groups: Vec::new(),
+            preferred_username: None,
+        };
+        let record = issuer
+            .authority
+            .login_community("fixture", "digest-1", &comm_claims)
+            .unwrap()
+            .record;
+
+        // M6 + M14: two `ok` reads in the same minute coalesce and sum bytes; minute = last_at / 60 (not seconds).
+        issuer
+            .authority
+            .audit_community_read(&record, "transcript", "node-a", "m-coal", 111, "ok")
+            .unwrap();
+        issuer
+            .authority
+            .audit_community_read(&record, "transcript", "node-a", "m-coal", 222, "ok")
+            .unwrap();
+        let (cnt, sum_bytes, stored_min, last_at): (i64, i64, i64, i64) = {
+            let state = issuer.authority.locked().unwrap();
+            state
+                .conn
+                .query_row(
+                    "SELECT count, bytes, minute, last_at FROM community_reads WHERE target='m-coal' AND outcome='ok'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!((cnt, sum_bytes, stored_min), (2, 333, last_at / 60));
+
+        // C4: 20 distinct refusal targets in one minute fold beyond 8 into `*` (9 rows total).
+        for i in 0..20 {
+            issuer
+                .authority
+                .audit_community_read(
+                    &record,
+                    "transcript",
+                    "node-a",
+                    &format!("m-ref-{i}"),
+                    0,
+                    "rate_limited",
+                )
+                .unwrap();
+        }
+        {
+            let state = issuer.authority.locked().unwrap();
+            let refusal_rows: i64 = state
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM community_reads WHERE path='transcript' AND outcome='rate_limited' AND minute=?1",
+                    [stored_min],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(refusal_rows, 9, "C4: 8 distinct targets + 1 folded '*' row");
+            let folded_count: i64 = state
+                .conn
+                .query_row(
+                    "SELECT count FROM community_reads WHERE path='transcript' AND target='*' AND outcome='rate_limited'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(folded_count, 12);
+
+            // M10: insert an expired row (>30d old) with audit_max_rows=100 (total rows << 100 so cap does not fire).
+            let expired_at = crate::storage::now_epoch_secs() - 31 * 86_400;
+            state
+                .conn
+                .execute(
+                    "INSERT INTO community_reads(principal,path,node,target,minute,outcome,count,bytes,last_at)
+                     VALUES (?1,'transcript','node-a','expired-target',?2,'ok',1,50,?3)",
+                    rusqlite::params![&record.principal, expired_at / 60, expired_at],
+                )
+                .unwrap();
+        }
+
+        // C3: watchdog prunes expired row without any login!
+        let wd_issuer = issuer.clone();
+        let wd = tokio::spawn(async move {
+            let _ = wd_issuer.authority.clone().watchdog().await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        wd.abort();
+        assert_eq!(
+            issuer.authority.community_reads_pruned().unwrap(),
+            1,
+            "C3/M10: watchdog must prune expired row without login"
+        );
+
+        // C2: owner GET /mission-control/health returns community_reads_pruned; community cookie gets 403.
+        let client = reqwest::Client::new();
+        let comm_resp = client
+            .get(format!("{}/mission-control/health", fixture.url))
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(comm_resp.status(), 403);
+        let owner_resp = client
+            .get(format!("{}/mission-control/health", fixture.url))
+            .header("cookie", &owner_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(owner_resp.status(), 200);
+        let health_json: serde_json::Value = owner_resp.json().await.unwrap();
+        assert_eq!(health_json["community_reads_pruned"], 1);
+
+        // C6: hub.update_public_poll records public_withdrawn in audit when a source is evicted.
+        let hub = fixture.command_read_hub();
+        hub.update_public_poll(
+            &issuer.authority,
+            Arc::new(crate::mission_control::public_projection::Poll {
+                nodes: vec![crate::mission_control::public_projection::tests::source(
+                    "node-evict",
+                )],
+            }),
+        );
+        hub.update_public_poll(
+            &issuer.authority,
+            Arc::new(crate::mission_control::public_projection::Poll::default()),
+        );
+        let state = issuer.authority.locked().unwrap();
+        let evicted: i64 = state
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM audit WHERE action='public_withdrawn' AND node='node-evict'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            evicted, 1,
+            "C6: update_public_poll eviction must audit public_withdrawn"
         );
     }
 }

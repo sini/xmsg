@@ -180,9 +180,40 @@ pub(super) struct CommunityRead<'a> {
     pub(super) at: i64,
 }
 
+const REFUSAL_TARGET_CAP: i64 = 8;
+
 pub(super) fn record_read(conn: &Connection, read: &CommunityRead<'_>) -> Result<()> {
     let minute = read.at.div_euclid(60);
     let byte_count = i64::try_from(read.bytes).unwrap_or(i64::MAX);
+    // C4: keep exact targets for `ok` rows, and fold refusal rows beyond REFUSAL_TARGET_CAP
+    // distinct targets per (principal, path, minute) into `*` to bound audit growth under bursts.
+    let target = if read.outcome == "ok" || read.target == "*" {
+        read.target
+    } else {
+        let already_present: bool = conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM community_reads
+                 WHERE principal=?1 AND path=?2 AND node=?3 AND target=?4 AND minute=?5 AND outcome=?6
+             )",
+            params![read.principal, read.path, read.node, read.target, minute, read.outcome],
+            |r| r.get(0),
+        )?;
+        if already_present {
+            read.target
+        } else {
+            let distinct: i64 = conn.query_row(
+                "SELECT COUNT(DISTINCT target) FROM community_reads
+                 WHERE principal=?1 AND path=?2 AND minute=?3 AND outcome != 'ok' AND target != '*'",
+                params![read.principal, read.path, minute],
+                |r| r.get(0),
+            )?;
+            if distinct >= REFUSAL_TARGET_CAP {
+                "*"
+            } else {
+                read.target
+            }
+        }
+    };
     conn.execute(
         "INSERT INTO community_reads(principal, path, node, target, minute, outcome, count, bytes, last_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)
@@ -194,7 +225,7 @@ pub(super) fn record_read(conn: &Connection, read: &CommunityRead<'_>) -> Result
             read.principal,
             read.path,
             read.node,
-            read.target,
+            target,
             minute,
             read.outcome,
             byte_count,
@@ -230,7 +261,6 @@ pub(super) fn prune_reads(conn: &Connection, config: &CommunityConfig, at: i64) 
     Ok(pruned)
 }
 
-#[cfg(test)]
 pub(super) fn reads_pruned(conn: &Connection) -> Result<u64> {
     let count: Option<i64> = conn
         .query_row(

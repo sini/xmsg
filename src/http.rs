@@ -716,6 +716,13 @@ async fn healthz_handler(
         health["build_revision"] = json!(option_env!("XMSG_BUILD_REVISION").unwrap_or("unknown"));
         health["discovery"] = crate::discovery::health(state.fed_state.as_deref());
         health["pairing"] = crate::pairing::store::health(state.fed_state.as_deref());
+        if let Some(fs) = state.fed_state.as_deref() {
+            if let Ok(db) = fs.db.lock() {
+                if let Ok(pruned) = crate::public_selection::public_read_audit_pruned(&db) {
+                    health["public_read_audit_pruned"] = json!(pruned);
+                }
+            }
+        }
     }
     (StatusCode::OK, Json(health))
 }
