@@ -153,6 +153,7 @@ export default defineConfig({
 						{ label: 'Upgrading an Existing Install', slug: 'operations/upgrading' },
 						{ label: 'Enrollment CA', slug: 'operations/enrollment-ca' },
 						{ label: 'Fleet Observer', slug: 'operations/fleet-observer' },
+						{ label: 'Enabling the public observer', slug: 'operations/enabling-public-observer' },
 						{ label: 'Owner-attachable tmux teammates', slug: 'operations/owner-tmux-teammates' },
 						{ label: 'OCI & Docker', slug: 'operations/docker' },
 						{ label: 'Kubernetes & Helm', slug: 'operations/helm-and-kubernetes' },
