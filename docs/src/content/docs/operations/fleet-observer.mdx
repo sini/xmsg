@@ -1206,11 +1206,15 @@ templates that actor may dispatch. Use the owner's identity as the poll
 actor if both should see the same set. Effects use the signed-in owner's
 verified issuer and subject with the original command timestamp. Review the [Mission Control command flow](/mission-control/#remote-launch-and-stop).
 
-Add `"decide"` to the observed node's `commands` to offer owner-only
-Approve and Deny. The collector fetches a bounded review of the pending
-request using the signed-in owner identity. The node returns the safe tool
-label, approval binding and allow-once or reject-once option IDs after
-checking the peer right and executor grant. [Mission Control remote approvals](/mission-control/#remote-approvals).
+Add `"decide"` to the observed node's `commands` to offer Approve and Deny
+to the owner browser. To opt in another human, add their verified OIDC
+identity to that remote executor's `approve_identities` and grant the
+browser `approve` over the target on the collector. For example,
+`"approve_identities": [{ "iss": "https://id.example", "sub": "operator-subject" }]`.
+Grant `approve` on the executor for the same person's remote principal and
+the intended target. The collector fetches a bounded review as the signed-in
+human. The node checks the peer right and executor grant before returning
+the safe tool label, approval binding and once-only option IDs. [Mission Control remote approvals](/mission-control/#remote-approvals).
 
 The node records every forwarded call in `executor_forward_audit` in its own
 database before it forwards anything, and prunes read rows after 7 days and

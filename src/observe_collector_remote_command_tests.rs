@@ -478,6 +478,7 @@ async fn r4_remote_live_view_requires_owner_and_ends_on_withdrawal() {
         crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs()).await;
     let mut settings = crate::mission_control::tests::config(&oidc.issuer());
     settings.remote_executors.push(RemoteExecutorConfig {
+        approve_identities: Vec::new(),
         node: node.clone(),
         observe: true,
         commands: vec![],
@@ -635,6 +636,7 @@ async fn gate_r4_setup(responses: &[Vec<u8>], hold: bool, live_view: bool) -> Ga
         crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs()).await;
     let mut settings = crate::mission_control::tests::config(&oidc.issuer());
     settings.remote_executors.push(RemoteExecutorConfig {
+        approve_identities: Vec::new(),
         node: node.clone(),
         observe: true,
         commands: vec![],
@@ -1262,7 +1264,7 @@ struct RemoteApprovalFixture {
     expires_at: i64,
     native_decisions: tokio::sync::mpsc::UnboundedReceiver<Value>,
     socket_task: tokio::task::JoinHandle<()>,
-    owner_record: String,
+    browser_record: String,
     _collector: Fixture,
     _directory: tempfile::TempDir,
     _node_directory: tempfile::TempDir,
@@ -1275,8 +1277,22 @@ impl Drop for RemoteApprovalFixture {
     }
 }
 
+struct HumanFixture {
+    subject: &'static str,
+    opted_in: bool,
+    in_scope: bool,
+}
+
 impl RemoteApprovalFixture {
     async fn start(reject_once: bool, cut_decision_reply: bool) -> Self {
+        Self::start_with_human(reject_once, cut_decision_reply, None).await
+    }
+
+    async fn start_with_human(
+        reject_once: bool,
+        cut_decision_reply: bool,
+        named: Option<HumanFixture>,
+    ) -> Self {
         let directory = private_tempdir();
         let oidc =
             crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs())
@@ -1290,14 +1306,38 @@ impl RemoteApprovalFixture {
             net,
             ..
         } = &forwarding;
-        let mut settings = crate::mission_control::tests::config(&oidc.issuer());
-        settings.remote_executors.push(
-            serde_json::from_value(json!({
-                "node":node,"observe":true,"commands":["decide"],
-                "actor":{"iss":POLL_ISSUER,"sub":POLL_SUBJECT}
-            }))
-            .unwrap(),
-        );
+        let mut settings = json!({
+            "public_origin":"https://collector.example", "issuer":oidc.issuer(), "client_id":"web-client",
+            "redirect_uri":"https://collector.example/login/callback", "allowlist":["alice@example.org"],
+            "native_client_id":"tui-client"
+        });
+        let identity = |subject: &str| json!({"iss":oidc.issuer(),"sub":subject});
+        let approve_identities = match &named {
+            Some(fixture) if fixture.opted_in => vec![identity(fixture.subject)],
+            Some(fixture) => vec![
+                identity("unrelated-subject"),
+                json!({"iss":"https://other-issuer.example","sub":fixture.subject}),
+            ],
+            None => vec![],
+        };
+        settings["remote_executors"] = json!([{
+            "node":node,"observe":true,"commands":["decide"],
+            "actor":{"iss":POLL_ISSUER,"sub":POLL_SUBJECT},
+            "approve_identities":approve_identities
+        }]);
+        if let Some(fixture) = &named {
+            let scope = if fixture.in_scope {
+                json!({"kind":"node","node":node})
+            } else {
+                json!({"kind":"session","node":node,"endpoint":format!("outside@{node}")})
+            };
+            settings["grants"] = json!([{
+                "name":"named-approver", "match":{"subject":identity(fixture.subject)},
+                "preset":"approver", "expires_at":"never",
+                "scope":[scope]
+            }]);
+        }
+        let settings = serde_json::from_value(settings).unwrap();
         let (issuer, authority, owner) = crate::mission_control::tests::remote_command_fixture(
             &oidc,
             &directory,
@@ -1306,13 +1346,40 @@ impl RemoteApprovalFixture {
             OWNER_SUBJECT,
         )
         .await;
+        let chosen = named
+            .as_ref()
+            .map(|fixture| {
+                authority
+                    .login_with_grants(
+                        &crate::enroll_ca::VerifiedClaims {
+                            provider: oidc.issuer(),
+                            iss: oidc.issuer(),
+                            sub: fixture.subject.into(),
+                            email: None,
+                            email_verified: false,
+                            hd: None,
+                            groups: vec![],
+                            preferred_username: None,
+                        },
+                        &oidc.issuer(),
+                        None,
+                        None,
+                        &[],
+                        None,
+                    )
+                    .unwrap()
+            })
+            .unwrap_or(owner);
+        let actor_subject = named
+            .as_ref()
+            .map_or(OWNER_SUBJECT, |fixture| fixture.subject);
         issuer.set_remote_executor_client(net.clone());
         let collector = Fixture::command_fixture(issuer.clone()).await;
         let (node_directory, lifecycle, approvals) = approval_sockets(fed);
         let expires_at = crate::storage::now_epoch_secs() + 120;
         let carrier = json!({
-            "kind":"mission_control","issuer":peer,"subject":format!("{}#{OWNER_SUBJECT}", oidc.issuer()),
-            "actor":format!("remote:{peer}/{}#{OWNER_SUBJECT}", oidc.issuer())
+            "kind":"mission_control","issuer":peer,"subject":format!("{}#{actor_subject}", oidc.issuer()),
+            "actor":format!("remote:{peer}/{}#{actor_subject}", oidc.issuer())
         });
         let (decisions, native_decisions) = tokio::sync::mpsc::unbounded_channel();
         let socket_task = tokio::spawn(async move {
@@ -1360,7 +1427,14 @@ impl RemoteApprovalFixture {
                 }
             }
         });
-        let browser = browser(&collector, &owner.handle, true).await;
+        let browser = browser(
+            &collector,
+            &chosen.handle,
+            named
+                .as_ref()
+                .is_none_or(|fixture| fixture.opted_in && fixture.in_scope),
+        )
+        .await;
         Self {
             forwarding,
             authority,
@@ -1369,7 +1443,7 @@ impl RemoteApprovalFixture {
             expires_at,
             native_decisions,
             socket_task,
-            owner_record: owner.record.record_id,
+            browser_record: chosen.record.record_id,
             _collector: collector,
             _directory: directory,
             _node_directory: node_directory,
@@ -1377,12 +1451,16 @@ impl RemoteApprovalFixture {
         }
     }
 
-    async fn prepare(&mut self, id: &str, decision: &str) -> Value {
-        let prepared = exchange(&mut self.browser, 2, json!({
+    async fn prepare_reply(&mut self, id: &str, decision: &str) -> Value {
+        exchange(&mut self.browser, 2, json!({
             "v":1,"type":"prepare","request_id":id,"requested_at":chrono::Utc::now().timestamp_millis(),
             "verb":"decide","target":{"node":self.forwarding.node,"selector":{"kind":"execution","session_id":"session-1","generation":1}},
             "params":{"approval_ref":APPROVAL_ID,"decision":decision,"tool_label":"execute","expires_at":self.expires_at}
-        })).await;
+        })).await
+    }
+
+    async fn prepare(&mut self, id: &str, decision: &str) -> Value {
+        let prepared = self.prepare_reply(id, decision).await;
         assert_eq!(prepared["type"], "prepared", "{prepared}");
         json!({"v":1,"type":"commit","request_id":id,"intent":prepared["intent"],"digest":prepared["digest"]})
     }
@@ -1481,7 +1559,7 @@ async fn r3c_gate_owner_revoked_before_first_write_never_reaches_node() {
     tokio::time::timeout(LIMIT, controls.before_handshake.wait_for(1))
         .await
         .expect("effect did not reach the TLS handshake");
-    fixture.authority.revoke(&fixture.owner_record).unwrap();
+    fixture.authority.revoke(&fixture.browser_record).unwrap();
     controls.before_handshake.release();
 
     let row = fixture.outcome(id).await;
@@ -3591,4 +3669,85 @@ async fn reviewer_redeem_refuses_cross_site_and_preserves_the_invite() {
         ok, 200,
         "token spent by a refused cross-site redeem: {seen:?}"
     );
+}
+
+#[tokio::test]
+async fn s9_named_humans_review_and_decide_over_mtls_only_when_opted_in_and_scoped() {
+    for (subject, decision, option) in [
+        ("synthetic-reviewer-two", "approve", "once"),
+        ("synthetic-reviewer-three", "deny", "no"),
+    ] {
+        let mut fixture = RemoteApprovalFixture::start_with_human(
+            true,
+            false,
+            Some(HumanFixture {
+                subject,
+                opted_in: true,
+                in_scope: true,
+            }),
+        )
+        .await;
+        let id = "00000000000000000000000000000051";
+        let commit = fixture.prepare(id, decision).await;
+        let receipt = exchange(&mut fixture.browser, 3, commit).await;
+        let receipt = settle_approval(&mut fixture.browser, 10, id, receipt).await;
+        assert_eq!(receipt["outcome"], "admitted", "{receipt}");
+        let call = fixture.native_decision().await;
+        assert_eq!(call["request"]["args"]["option_id"], option);
+        assert!(call["carrier"]["actor"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("#{subject}")));
+        fixture.assert_no_more_native_decisions().await;
+    }
+
+    for (opted_in, in_scope) in [(false, true), (true, false)] {
+        let mut fixture = RemoteApprovalFixture::start_with_human(
+            true,
+            false,
+            Some(HumanFixture {
+                subject: "synthetic-reviewer-two",
+                opted_in,
+                in_scope,
+            }),
+        )
+        .await;
+        let id = "00000000000000000000000000000052";
+        let result = fixture.prepare_reply(id, "approve").await;
+        assert_ne!(result["type"], "prepared", "{result}");
+        assert!(fixture.forwarding.fed.db.lock().unwrap().query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM executor_forward_audit WHERE verb IN ('approve','approval_review'))",
+            [], |row| row.get::<_, bool>(0),
+        ).unwrap());
+        fixture.assert_no_more_native_decisions().await;
+    }
+}
+
+#[tokio::test]
+async fn s9_named_human_revoked_before_first_write_never_reaches_node() {
+    let mut fixture = RemoteApprovalFixture::start_with_human(
+        false,
+        false,
+        Some(HumanFixture {
+            subject: "synthetic-reviewer-two",
+            opted_in: true,
+            in_scope: true,
+        }),
+    )
+    .await;
+    let id = "00000000000000000000000000000053";
+    let commit = fixture.prepare(id, "approve").await;
+    let controls = crate::observe_fed::test_hooks::controls(&fixture.forwarding.fed);
+    controls.before_handshake.arm(1);
+    let receipt = exchange(&mut fixture.browser, 3, commit).await;
+    assert_eq!(receipt["outcome"], "effect_unknown", "{receipt}");
+    tokio::time::timeout(LIMIT, controls.before_handshake.wait_for(1))
+        .await
+        .unwrap();
+    fixture.authority.revoke(&fixture.browser_record).unwrap();
+    controls.before_handshake.release();
+    let audit = fixture.outcome(id).await;
+    assert_eq!(audit.outcome.as_deref(), Some("refused"));
+    assert!(fixture.node_decisions().is_empty());
+    fixture.assert_no_more_native_decisions().await;
 }

@@ -1565,6 +1565,7 @@ async fn remote_executor_poll_publishes_unreachable_after_five_busy_cycles() {
     ))
     .unwrap();
     let remote = RemoteExecutorConfig {
+        approve_identities: Vec::new(),
         node: node.clone(),
         observe: true,
         commands: vec![],

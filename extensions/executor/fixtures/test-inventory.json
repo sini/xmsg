@@ -284,6 +284,7 @@
   "lifecycle::tests::remote_approval_checks_revocation_before_consuming_pending",
   "lifecycle::tests::remote_approval_grant_must_match_target_and_principal",
   "lifecycle::tests::remote_approval_needs_an_explicit_grant_before_it_consumes_pending",
+  "lifecycle::tests::remote_approval_rechecks_grant_and_revocation_before_native_response",
   "lifecycle::tests::remote_approval_review_requires_credential_current_grant_and_exact_pending",
   "lifecycle::tests::replaced_caller_record_cannot_silently_requalify_old_admission",
   "lifecycle::tests::requested_budget_cannot_erase_cap",

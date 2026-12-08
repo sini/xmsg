@@ -14,9 +14,9 @@ use super::command_wire::{
     Target,
 };
 use super::executor_wire::{
-    self, ApprovalChannelConfig, ApprovalChannelError, ExecutorAction, ExecutorAvailability,
-    ExecutorConfig, ExecutorOutcome, ExecutorView, LocalExecutorSubmitter, RemoteActorConfig,
-    RemoteExecutorConfig, TransportPhase,
+    self, ApprovalChannelConfig, ApprovalChannelError, DecideActor, DecideActorClass,
+    ExecutorAction, ExecutorAvailability, ExecutorConfig, ExecutorOutcome, ExecutorView,
+    LocalExecutorSubmitter, RemoteActorConfig, RemoteExecutorConfig, TransportPhase,
 };
 use super::Issuer;
 
@@ -546,6 +546,10 @@ impl Commands {
         {
             return false;
         }
+        self.approval_scope(record, node, target)
+    }
+
+    fn approval_scope(&self, record: &Record, node: &str, target: Option<(&str, u64)>) -> bool {
         if record.grants.allows_executor_node(node) {
             return true;
         }
@@ -996,7 +1000,15 @@ impl Issuer {
             PreparedRequest::Decide(decide) => {
                 if self.commands.remote_decide(&decide.target.node) {
                     return self
-                        .remote_decide_actor(state, &record.record_id, &decide.target.node)
+                        .remote_decide_actor(
+                            state,
+                            &record.record_id,
+                            &decide.target.node,
+                            Some((
+                                &decide.target.selector.session_id,
+                                decide.target.selector.generation,
+                            )),
+                        )
                         .map(|_| record)
                         .ok_or(Refusal::NOT_FOUND);
                 }
@@ -1035,11 +1047,33 @@ impl Issuer {
             StoredCommandRequest::Stop(send) => {
                 self.command_entitled(state, record_id, &PreparedRequest::Stop(send.clone()))
             }
-            StoredCommandRequest::Decide(frozen) => self.command_entitled(
-                state,
-                record_id,
-                &PreparedRequest::Decide(frozen.request.clone()),
-            ),
+            StoredCommandRequest::Decide(frozen) => {
+                let record = self.command_entitled(
+                    state,
+                    record_id,
+                    &PreparedRequest::Decide(frozen.request.clone()),
+                )?;
+                let target = &frozen.request.target;
+                if let Some(expected) = &frozen.remote_actor {
+                    if self
+                        .remote_decide_actor(
+                            state,
+                            record_id,
+                            &target.node,
+                            Some((&target.selector.session_id, target.selector.generation)),
+                        )
+                        .as_ref()
+                        != Some(expected)
+                    {
+                        return Err(Refusal::NOT_FOUND);
+                    }
+                } else if self.commands.remote_decide(&target.node)
+                    && !Commands::remote_owner(&record, &target.node)
+                {
+                    return Err(Refusal::NOT_FOUND);
+                }
+                Ok(record)
+            }
         }
     }
 
@@ -1323,8 +1357,16 @@ impl Issuer {
                         let node = &decide.target.node;
                         let remote_actor = if self.commands.remote_decide(node) {
                             Some(
-                                self.remote_decide_actor(&state, &record.record_id, node)
-                                    .ok_or(Refusal::NOT_FOUND)?,
+                                self.remote_decide_actor(
+                                    &state,
+                                    &record.record_id,
+                                    node,
+                                    Some((
+                                        &decide.target.selector.session_id,
+                                        decide.target.selector.generation,
+                                    )),
+                                )
+                                .ok_or(Refusal::NOT_FOUND)?,
                             )
                         } else {
                             None
@@ -1365,7 +1407,15 @@ impl Issuer {
                         )?;
                         if let Some(actor) = &remote_actor {
                             if self
-                                .remote_decide_actor(&state, &record.record_id, node)
+                                .remote_decide_actor(
+                                    &state,
+                                    &record.record_id,
+                                    node,
+                                    Some((
+                                        &decide.target.selector.session_id,
+                                        decide.target.selector.generation,
+                                    )),
+                                )
                                 .as_ref()
                                 != Some(actor)
                             {
@@ -1433,6 +1483,7 @@ impl Issuer {
                         let frozen = FrozenDecide {
                             approval: pending.approval,
                             request: decide,
+                            remote_actor,
                         };
                         let presentation = json!({
                             "verb":"decide","node":target_node,
@@ -1547,6 +1598,21 @@ impl Issuer {
             } else {
                 refused(&self.commands, id, request_id, "conflict", at, Some(frozen))
             };
+        }
+        // Old owner outcomes can be read, but an unbound intent must be prepared again.
+        if let StoredCommandRequest::Decide(frozen) = &request {
+            if self.commands.remote_decide(&frozen.request.target.node)
+                && frozen.remote_actor.is_none()
+            {
+                return refused(
+                    &self.commands,
+                    id,
+                    request_id,
+                    "target_changed",
+                    at,
+                    Some(request),
+                );
+            }
         }
         if binding.consumed {
             return refused(&self.commands, id, request_id, "intent_invalid", at, None);
@@ -1847,29 +1913,81 @@ impl Issuer {
         state: &State,
         record_id: &str,
         node: &str,
-    ) -> Option<RemoteActorConfig> {
+        target: Option<(&str, u64)>,
+    ) -> Option<DecideActor> {
         let record = state.command_record(record_id).ok()?;
-        if !self.commands.remote_decide(node)
-            || !Commands::remote_owner(&record, node)
-            || state.node_masked(node)
+        let remote = self.commands.remotes.iter().find(|remote| {
+            remote.node == node && remote.commands.iter().any(|verb| verb == "decide")
+        })?;
+        if state.node_masked(node)
+            || record.class != Class::Browser
+            || record.on_behalf_of.is_some()
         {
             return None;
         }
-        let super::executor_wire::ApprovalChannelDecisionCarrier::MissionControl {
-            issuer,
-            subject,
-            ..
-        } = state.approval_decision_carrier(record_id).ok()??;
-        Some(RemoteActorConfig {
-            iss: issuer,
-            sub: subject,
+        if Commands::remote_owner(&record, node) {
+            let super::executor_wire::ApprovalChannelDecisionCarrier::MissionControl {
+                issuer,
+                subject,
+                ..
+            } = state.approval_decision_carrier(record_id).ok()??;
+            return Some(DecideActor {
+                identity: RemoteActorConfig {
+                    iss: issuer,
+                    sub: subject,
+                },
+                class: DecideActorClass::Owner,
+            });
+        }
+        if !matches!(record.grants, Grants::Granted { .. })
+            || !Commands::can_approve(&record)
+            || !self.commands.approval_scope(&record, node, target)
+        {
+            return None;
+        }
+        let identity = state.oidc_approver_identity(&record.principal).ok()??;
+        remote
+            .approve_identities
+            .contains(&identity)
+            .then_some(DecideActor {
+                identity,
+                class: DecideActorClass::ScopedHuman,
+            })
+    }
+
+    pub(super) fn decide_allowed(
+        &self,
+        record: &Record,
+        node: &str,
+        target: Option<(&str, u64)>,
+    ) -> bool {
+        if !self.commands.remote_decide(node) {
+            return self.commands.decide_allowed(record, node, target);
+        }
+        if record.class != Class::Browser || record.on_behalf_of.is_some() {
+            return false;
+        }
+        if Commands::remote_owner(record, node) {
+            return true;
+        }
+        self.authority.locked().is_ok_and(|state| {
+            self.remote_decide_actor(&state, &record.record_id, node, target)
+                .is_some()
         })
+    }
+
+    pub(super) fn advertises_commands(&self, record: &Record) -> bool {
+        self.commands.advertises_to(record)
+            || self.commands.remotes.iter().any(|remote| {
+                !remote.approve_identities.is_empty()
+                    && self.decide_allowed(record, &remote.node, None)
+            })
     }
 
     async fn lookup_remote_approval(
         self: &Arc<Self>,
         record: &Record,
-        actor: &RemoteActorConfig,
+        actor: &DecideActor,
         decide: &DecidePreparedRequest,
     ) -> Result<Option<executor_wire::RemoteApprovalReview>, ApprovalChannelError> {
         let client = self
@@ -1880,7 +1998,7 @@ impl Issuer {
         let node = &decide.target.node;
         let request_id = executor_request_id(&record.principal, &decide.request_id);
         let body = json!({
-            "actor": {"iss": actor.iss, "sub": actor.sub, "class": "owner", "grant": "approve"},
+            "actor": actor.wire(),
             "call": {"request": {
                 "version": 1, "request_id": format!("{request_id}-review"), "verb": "approval_review",
                 "target": {
@@ -1894,11 +2012,17 @@ impl Issuer {
         let issuer = Arc::clone(self);
         let record_id = record.record_id.clone();
         let guard_node = node.clone();
+        let guard_selector = decide.target.selector.clone();
         let guard_actor = actor.clone();
         let recheck = move || {
             issuer.authority.locked().is_ok_and(|state| {
                 issuer
-                    .remote_decide_actor(&state, &record_id, &guard_node)
+                    .remote_decide_actor(
+                        &state,
+                        &record_id,
+                        &guard_node,
+                        Some((&guard_selector.session_id, guard_selector.generation)),
+                    )
                     .as_ref()
                     == Some(&guard_actor)
             })
@@ -1924,9 +2048,19 @@ impl Issuer {
         let approval = &frozen.approval;
         let actor = {
             let state = self.authority.locked().map_err(|_| denied.clone())?;
-            let actor = self
-                .remote_decide_actor(&state, &row.record_id, node)
-                .ok_or_else(|| denied.clone())?;
+            let actor = frozen.remote_actor.clone().ok_or_else(|| denied.clone())?;
+            if self
+                .remote_decide_actor(
+                    &state,
+                    &row.record_id,
+                    node,
+                    Some((&approval.session_id, approval.generation)),
+                )
+                .as_ref()
+                != Some(&actor)
+            {
+                return Err(denied);
+            }
             let now = self.commands.now() / 1000;
             if now >= approval.expires_at {
                 return Err(ApprovalChannelError::Refused("expired"));
@@ -1947,7 +2081,7 @@ impl Issuer {
             args["decision"] = json!("deny");
         }
         let body = json!({
-            "actor": {"iss": actor.iss, "sub": actor.sub, "class": "owner", "grant": "approve"},
+            "actor": actor.wire(),
             "requested_at": row.requested_at,
             "call": {"request": {
                 "version": 1, "request_id": request_id, "verb": "approve",
@@ -1964,11 +2098,18 @@ impl Issuer {
         let record_id = row.record_id.clone();
         let guard_node = node.clone();
         let expires_at = approval.expires_at;
+        let guard_session = approval.session_id.clone();
+        let guard_generation = approval.generation;
         let recheck = move || {
             issuer.authority.locked().is_ok_and(|state| {
                 issuer.commands.now() / 1000 < expires_at
                     && issuer
-                        .remote_decide_actor(&state, &record_id, &guard_node)
+                        .remote_decide_actor(
+                            &state,
+                            &record_id,
+                            &guard_node,
+                            Some((&guard_session, guard_generation)),
+                        )
                         .as_ref()
                         == Some(&actor)
             })

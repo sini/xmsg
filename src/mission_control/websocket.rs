@@ -215,7 +215,7 @@ async fn session(
         .authority
         .community_capabilities(&record)
         .contains(&super::authority::CommunityCapability::PublicTranscripts);
-    let commands = issuer.commands.advertises_to(&record);
+    let commands = issuer.advertises_commands(&record);
     let observe_executor = !viewer
         && (issuer
             .config

@@ -362,6 +362,8 @@ pub(super) struct FrozenApproval {
 pub(super) struct FrozenDecide {
     pub approval: FrozenApproval,
     pub request: DecidePreparedRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_actor: Option<super::executor_wire::DecideActor>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -380,6 +382,7 @@ impl StoredCommandRequest {
             PreparedRequest::Dispatch(s) => Self::Dispatch(s.clone()),
             PreparedRequest::Stop(s) => Self::Stop(s.clone()),
             PreparedRequest::Decide(d) => Self::Decide(FrozenDecide {
+                remote_actor: None,
                 approval: FrozenApproval {
                     approval_id: String::new(),
                     expires_at: 0,
@@ -409,6 +412,8 @@ impl StoredCommandRequest {
         #[derive(Serialize)]
         struct CanonicalDecide<'a> {
             approval: &'a FrozenApproval,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            remote_actor: &'a Option<super::executor_wire::DecideActor>,
             request: &'a DecidePreparedRequest,
             verb: &'static str,
         }
@@ -426,6 +431,7 @@ impl StoredCommandRequest {
             }
             Self::Decide(f) => serde_json::to_vec(&CanonicalDecide {
                 approval: &f.approval,
+                remote_actor: &f.remote_actor,
                 request: &f.request,
                 verb: "decide",
             })

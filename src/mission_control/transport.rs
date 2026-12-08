@@ -72,9 +72,10 @@ pub(super) fn grants(record: &Record) -> &[Scope] {
 pub(super) fn project_executor_view(issuer: &Issuer, record: &Record, view: &mut ExecutorView) {
     if issuer.commands.is_remote(&view.node) {
         view.commands.retain(|verb| {
-            issuer
-                .commands
-                .executor_command_allowed(record, verb, &view.node)
+            verb == "decide"
+                || issuer
+                    .commands
+                    .executor_command_allowed(record, verb, &view.node)
         });
     }
     view.allow_unsafe_launch = issuer
@@ -101,7 +102,7 @@ pub(super) fn project_executor_view(issuer: &Issuer, record: &Record, view: &mut
         else {
             continue;
         };
-        if issuer.commands.decide_allowed(
+        if issuer.decide_allowed(
             record,
             &view.node,
             Some((&session.session_id, session.generation)),
@@ -112,7 +113,7 @@ pub(super) fn project_executor_view(issuer: &Issuer, record: &Record, view: &mut
         }
     }
     view.commands.retain(|verb| {
-        verb != "decide" || allowed_row || issuer.commands.decide_allowed(record, &view.node, None)
+        verb != "decide" || allowed_row || issuer.decide_allowed(record, &view.node, None)
     });
 }
 

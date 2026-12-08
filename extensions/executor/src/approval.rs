@@ -112,6 +112,29 @@ impl ApprovalPolicy {
     }
 }
 
+pub(crate) fn require_remote_approve(
+    db: &Transaction<'_>,
+    actor: &str,
+    target: &Target,
+) -> Result<(), ErrorCode> {
+    crate::caller_admission::require_record_not_revoked(
+        db,
+        crate::caller_policy::REMOTE_RECORD,
+        1,
+    )?;
+    let configuration = crate::journal::config(db)?;
+    if !crate::journal::has_current_grant(
+        db,
+        &configuration,
+        actor,
+        crate::protocol::Verb::Approve,
+        target,
+    )? {
+        return Err(ErrorCode::GrantDenied);
+    }
+    Ok(())
+}
+
 /// Who recorded a decision. Provenance is approval or agent; one is never written as the other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -263,6 +286,49 @@ pub(crate) enum StoredDecisionCall {
 }
 
 impl StoredDecisionCall {
+    fn remote_actor(&self) -> Option<&str> {
+        let Self::ApprovalChannel(call) = self else {
+            return None;
+        };
+        let Some(ApprovalChannelCarrier::MissionControl { actor, .. }) = &call.carrier else {
+            return None;
+        };
+        actor.starts_with("remote:").then_some(actor.as_str())
+    }
+
+    fn response_authority(
+        &self,
+        tx: &Transaction<'_>,
+        clock: &dyn Fn() -> Result<i64, ErrorCode>,
+        policy: Option<&crate::runtime_policy::RuntimePolicy>,
+    ) -> Result<bool, ErrorCode> {
+        let (request, authority) = match self {
+            Self::ApprovalChannel(call) => (
+                &call.request,
+                DecisionCallAuthority::ApprovalChannel(Some(&call.confirmation)),
+            ),
+            Self::Agent(call) => (
+                &call.request,
+                DecisionCallAuthority::Agent(&call.authorization),
+            ),
+        };
+        if let Some(actor) = self.remote_actor() {
+            require_remote_approve(
+                tx,
+                actor,
+                request.target.as_ref().ok_or(ErrorCode::PendingMismatch)?,
+            )?;
+        }
+        prepare_decision(
+            tx,
+            request,
+            authority,
+            clock,
+            policy,
+            DecisionPhase::Response,
+        )
+    }
+
     fn from_json(payload: &str) -> Result<Self, ErrorCode> {
         let probe: serde_json::Value =
             serde_json::from_str(payload).map_err(|_| ErrorCode::Storage)?;
@@ -866,26 +932,12 @@ impl crate::journal::Journal {
             {
                 return Err(ErrorCode::PendingMismatch);
             }
-            let recheck = match &stored_call {
-                StoredDecisionCall::ApprovalChannel(c) => prepare_decision(
-                    &tx,
-                    &c.request,
-                    DecisionCallAuthority::ApprovalChannel(Some(&c.confirmation)),
-                    clock,
-                    policy.as_deref(),
-                    DecisionPhase::Response,
-                ),
-                StoredDecisionCall::Agent(c) => prepare_decision(
-                    &tx,
-                    &c.request,
-                    DecisionCallAuthority::Agent(&c.authorization),
-                    clock,
-                    policy.as_deref(),
-                    DecisionPhase::Response,
-                ),
-            };
-            if let Err(err) = recheck {
-                if let StoredDecisionCall::Agent(c) = &stored_call {
+            if let Err(err) = stored_call.response_authority(&tx, clock, policy.as_deref()) {
+                let actor = match &stored_call {
+                    StoredDecisionCall::Agent(call) => Some(call.authorization.principal.as_str()),
+                    StoredDecisionCall::ApprovalChannel(_) => stored_call.remote_actor(),
+                };
+                if let Some(actor) = actor {
                     let now = clock().unwrap_or(0);
                     let changed = tx
                         .execute(
@@ -904,8 +956,12 @@ impl crate::journal::Journal {
                         tx.execute(
                             "INSERT INTO audit(principal,request_id,event,at) VALUES(?1,?2,?3,?4)",
                             params![
-                                c.authorization.principal,
-                                c.request.request_id,
+                                actor,
+                                match &stored_call {
+                                    StoredDecisionCall::Agent(call) => &call.request.request_id,
+                                    StoredDecisionCall::ApprovalChannel(call) =>
+                                        &call.request.request_id,
+                                },
                                 format!("native_decision_refused: {err}"),
                                 now
                             ],
@@ -965,24 +1021,7 @@ impl crate::journal::Journal {
             if current != "response_submitting" {
                 return Err(ErrorCode::AlreadyConsumed);
             }
-            match &call {
-                StoredDecisionCall::ApprovalChannel(c) => prepare_decision(
-                    &tx,
-                    &c.request,
-                    DecisionCallAuthority::ApprovalChannel(Some(&c.confirmation)),
-                    clock,
-                    policy.as_deref(),
-                    DecisionPhase::Response,
-                )?,
-                StoredDecisionCall::Agent(c) => prepare_decision(
-                    &tx,
-                    &c.request,
-                    DecisionCallAuthority::Agent(&c.authorization),
-                    clock,
-                    policy.as_deref(),
-                    DecisionPhase::Response,
-                )?,
-            };
+            call.response_authority(&tx, clock, policy.as_deref())?;
             crate::framing::write_frame(writer, &frame).map_err(|_| ErrorCode::Storage)?;
             tx.execute("UPDATE native_pending SET state='response_submitted' WHERE approval_id=?1 AND state='response_submitting'",[approval_id]).map_err(|_|ErrorCode::Storage)?;
             tx.commit().map_err(|_| ErrorCode::Storage)

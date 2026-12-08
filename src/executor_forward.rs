@@ -316,6 +316,11 @@ pub(crate) fn permitted(
 ) -> Result<(), &'static str> {
     let has = |op: &str| config.allow.iter().any(|item| item == op);
     let right = right(call.verb).ok_or("verb_not_forwarded")?;
+    if call.actor.class == "scoped_human"
+        && (!matches!(call.verb, "approval_review" | "approve") || call.actor.grant != "approve")
+    {
+        return Err("no_right");
+    }
     if !has("observe")
         || !has(right)
         || (call.verb == "events" && call.actor.class != "owner")
@@ -773,7 +778,9 @@ fn forward_approval_review(
         .approval
         .as_ref()
         .ok_or(("approval_off", Outcome::Refused))?;
-    if call.actor.class != "owner" || call.actor.grant != "approve" {
+    if !matches!(call.actor.class.as_str(), "owner" | "scoped_human")
+        || call.actor.grant != "approve"
+    {
         return Err(("approval_owner_required", Outcome::Refused));
     }
     let invalid = || ("approval_shape", Outcome::Refused);
@@ -873,7 +880,7 @@ fn forward_approval(
         .approval
         .as_ref()
         .ok_or(("approval_off", Outcome::Refused))?;
-    if call.actor.class != "owner" {
+    if !matches!(call.actor.class.as_str(), "owner" | "scoped_human") {
         return Err(("approval_owner_required", Outcome::Refused));
     }
     let invalid = || ("approval_shape", Outcome::Refused);

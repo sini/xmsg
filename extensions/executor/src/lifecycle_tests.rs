@@ -7186,3 +7186,62 @@ fn remote_approval_review_requires_credential_current_grant_and_exact_pending() 
     );
     assert_eq!(decision_count(&f), 0);
 }
+
+#[test]
+fn remote_approval_rechecks_grant_and_revocation_before_native_response() {
+    for revoked in [None, Some("principal"), Some("grant")] {
+        let mut f = fixture();
+        let call = remote_approval_with_grant(
+            &mut f,
+            REMOTE_APPROVER,
+            crate::auth::GrantTarget::NodeSessions {},
+        );
+        let approval_id = call.confirmation.approval_id.clone();
+        f.service
+            .native_approval(peer(), APPROVAL_PROOF, call)
+            .unwrap();
+        assert_eq!(native_state(&f, &approval_id), "decision_recorded");
+        if let Some(revoked) = revoked {
+            let journal = f.service.journal.lock().unwrap();
+            if revoked == "principal" {
+                journal
+                    .db
+                    .execute("INSERT INTO caller_revocations VALUES('remote',1,104)", [])
+                    .unwrap();
+            } else {
+                let body: String = journal
+                    .db
+                    .query_row("SELECT body FROM configuration", [], |row| row.get(0))
+                    .unwrap();
+                let mut configuration: OwnerConfig = serde_json::from_str(&body).unwrap();
+                configuration
+                    .grants
+                    .retain(|grant| grant.principal != REMOTE_APPROVER);
+                journal
+                    .db
+                    .execute(
+                        "UPDATE configuration SET body=?1",
+                        [serde_json::to_string(&configuration).unwrap()],
+                    )
+                    .unwrap();
+            }
+        }
+        let (sent, wire) = respond(&mut f, &approval_id, EPOCH, 104);
+        if revoked.is_none() {
+            sent.unwrap();
+            let answer: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(answer["result"]["outcome"]["optionId"], "once");
+            assert_eq!(native_state(&f, &approval_id), "response_submitted");
+        } else {
+            assert!(
+                matches!(
+                    sent,
+                    Err(ErrorCode::GrantDenied | ErrorCode::CallerQualificationUnavailable)
+                ),
+                "{sent:?}"
+            );
+            assert!(wire.is_empty(), "revoked approval wrote a native answer");
+            assert_eq!(native_state(&f, &approval_id), "pending");
+        }
+    }
+}
