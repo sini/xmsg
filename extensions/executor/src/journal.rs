@@ -231,6 +231,7 @@ impl Journal {
         crate::lifecycle::initialize(&db)?;
         crate::content_delivery::initialize(&db)?;
         crate::approval::initialize(&db)?;
+        crate::choice::initialize(&db)?;
         crate::teammate_stall::initialize(&db)?;
         Ok(Self {
             db,
@@ -387,6 +388,7 @@ impl Journal {
         let configuration = config(&tx)?;
         let mut caller_admission = None;
         let mut recorded_decision = None;
+        let mut choice_answer = None;
         let has_verified_attribution = attested_principal
             .is_some_and(|tp| tp.authority_stamp().is_some() && tp.attestor_epoch().is_some());
         let outcome = admit_new(
@@ -516,6 +518,14 @@ impl Journal {
                 )?;
                 recorded_decision = Some(decision);
             }
+            if matches!(request.action, Action::Choose(_)) {
+                choice_answer = Some(crate::choice::prepare_choice(
+                    &tx,
+                    request,
+                    clock,
+                    runtime_policy.as_deref(),
+                )?);
+            }
             Ok((target, resolved))
         });
         let (target, resolved, denial) = match outcome {
@@ -532,7 +542,10 @@ impl Journal {
                 caller_id = Some(id);
             }
             if matches!(request.action, Action::Interrupt(_)) {
-                crate::approval::cancel_turn(&tx, target)?;
+                crate::approval::cancel_turn(&tx, target, now)?;
+            }
+            if let (Action::Choose(args), Some(digest)) = (&request.action, choice_answer.take()) {
+                crate::choice::record_choice_decision(&tx, &args.choice_id, id, digest)?;
             }
             let generation = match target {
                 Target::Execution { generation, .. } | Target::Turn { generation, .. } => {

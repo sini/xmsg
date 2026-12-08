@@ -998,7 +998,7 @@ fn cancel_clears_approval_eligibility_immediately_and_late_native_requests_stay_
         .outstanding_permission(&RequestId::Number(88))
         .is_some());
     driver
-        .begin(Command::Cancel {
+        .begin_frames(Command::Cancel {
             native_session_id: "native".into(),
             turn_id: "a".into(),
         })
@@ -1478,4 +1478,445 @@ fn agy_safe_mode_accepts_default_and_parks_permission_requests() {
     assert!(driver
         .outstanding_permission(&RequestId::Number(77))
         .is_some());
+}
+
+// ---- Typed choices (form elicitation) -------------------------------------------------------
+
+fn choice_case(harness: Harness, case: &str) -> Value {
+    let fixtures: Value = serde_json::from_str(match harness {
+        Harness::Claude => {
+            include_str!("../../fixtures/conformance/claude-acp-0.108.0-ask-user-question.json")
+        }
+        Harness::Codex => {
+            include_str!("../../fixtures/conformance/codex-acp-2.7.0-request-user-input.json")
+        }
+        _ => panic!("no choice fixture"),
+    })
+    .unwrap();
+    let mut params = fixtures["cases"][case].clone();
+    assert!(params.is_object(), "missing fixture case {case}");
+    // The generated forms name a placeholder session; bind them to this driver's.
+    params["sessionId"] = json!("native");
+    params
+}
+fn elicit(id: i64, params: Value) -> Frame {
+    Frame::Request(Request {
+        jsonrpc: "2.0".into(),
+        id: RequestId::Number(id),
+        method: "elicitation/create".into(),
+        params: Some(params),
+    })
+}
+fn ready_with(harness: Harness, typed_choices: bool) -> Driver {
+    let mode = if harness == Harness::Codex {
+        "workspace-write"
+    } else {
+        "default"
+    };
+    let mut driver = start_session(initialized_with(
+        Adapter::for_pin(&pin(harness))
+            .unwrap()
+            .typed_choices(typed_choices),
+    ));
+    let set = request(
+        driver
+            .begin(Command::SetMode {
+                native_session_id: "native".into(),
+                mode_id: mode.into(),
+            })
+            .unwrap(),
+    );
+    driver.observe(reply(set.id, json!({}))).unwrap();
+    driver.observe(mode_update(mode)).unwrap();
+    select_model(&mut driver, "fixture-model", mode);
+    driver
+}
+fn answered(events: &[Event]) -> (String, Value) {
+    match events {
+        [Event::ChoiceAnswered {
+            reason, response, ..
+        }] => (reason.clone(), serde_json::to_value(response).unwrap()),
+        other => panic!("expected one answered choice, got {other:?}"),
+    }
+}
+fn picks(pairs: &[(&str, &[&str])]) -> std::collections::BTreeMap<String, Vec<String>> {
+    pairs
+        .iter()
+        .map(|(name, values)| {
+            (
+                (*name).to_owned(),
+                values.iter().map(|v| (*v).to_owned()).collect(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn typed_choice_flag_gates_advertisement_and_routing() {
+    for (on, expected) in [(true, Some(json!({"form":{}}))), (false, None)] {
+        let mut driver = Driver::new(
+            Adapter::for_pin(&pin(Harness::Claude))
+                .unwrap()
+                .typed_choices(on),
+        );
+        let init = request(
+            driver
+                .begin(Command::Initialize {
+                    client_name: "fixture".into(),
+                })
+                .unwrap(),
+        );
+        assert_eq!(
+            init.params.unwrap()["clientCapabilities"].get("elicitation"),
+            expected.as_ref(),
+            "advertisement does not follow the typed_choices flag"
+        );
+    }
+    let mut off = ready_with(Harness::Claude, false);
+    prompt(&mut off, "a");
+    let events = off
+        .observe(elicit(70, choice_case(Harness::Claude, "one_question")))
+        .unwrap();
+    let (reason, response) = answered(&events);
+    assert_eq!(reason, "unadvertised_mode");
+    assert_eq!(response["error"]["code"], -32602);
+    assert!(off.outstanding_choice(&RequestId::Number(70)).is_none());
+}
+
+#[test]
+fn typed_choice_pinned_forms_park_bound_to_session_and_turn() {
+    for (harness, case) in [
+        (Harness::Claude, "one_question"),
+        (Harness::Claude, "four_questions"),
+        (Harness::Claude, "multi_select"),
+        (Harness::Codex, "one_question"),
+        (Harness::Codex, "four_questions"),
+        (Harness::Codex, "is_other"),
+    ] {
+        let mut driver = ready_with(harness.clone(), true);
+        prompt(&mut driver, "a");
+        let events = driver
+            .observe(elicit(71, choice_case(harness.clone(), case)))
+            .unwrap();
+        match &events[..] {
+            [Event::PendingChoice {
+                request_id,
+                native_session_id,
+                turn_id,
+                selects,
+                ..
+            }] => {
+                assert_eq!(*request_id, RequestId::Number(71));
+                assert_eq!(
+                    (native_session_id.as_str(), turn_id.as_str()),
+                    ("native", "a")
+                );
+                let expected = match case {
+                    "four_questions" => 4,
+                    _ => 1,
+                };
+                assert_eq!(selects.len(), expected, "{harness:?} {case}");
+            }
+            other => panic!("{harness:?} {case} did not park: {other:?}"),
+        }
+        assert!(driver.outstanding_choice(&RequestId::Number(71)).is_some());
+        let mut wrong = choice_case(harness.clone(), case);
+        wrong["sessionId"] = json!("other");
+        let mut other = ready_with(harness.clone(), true);
+        prompt(&mut other, "a");
+        assert!(other.observe(elicit(72, wrong)).is_err());
+        assert!(other.outstanding_choice(&RequestId::Number(72)).is_none());
+    }
+}
+
+#[test]
+fn typed_choice_refuses_forms_it_cannot_answer_safely() {
+    let mut long = choice_case(Harness::Claude, "one_question");
+    long["requestedSchema"]["properties"]["question_0"]["oneOf"][0]["title"] =
+        json!("x".repeat(4097));
+    let mut number = choice_case(Harness::Codex, "one_question");
+    number["requestedSchema"]["properties"]["q1"] = json!({"type":"number","title":"How many?"});
+    let mut many = choice_case(Harness::Codex, "one_question");
+    many["requestedSchema"]["properties"]["q1"]["oneOf"] = json!((0..17)
+        .map(|n| json!({"const":format!("o{n}"),"title":format!("o{n}")}))
+        .collect::<Vec<_>>());
+    let cases = [
+        (
+            Harness::Codex,
+            choice_case(Harness::Codex, "required_free_text"),
+            "required_free_text",
+        ),
+        (
+            Harness::Codex,
+            choice_case(Harness::Codex, "secret"),
+            "required_free_text",
+        ),
+        (Harness::Codex, number, "property_type"),
+        (
+            Harness::Claude,
+            choice_case(Harness::Claude, "five_questions"),
+            "form_size",
+        ),
+        (
+            Harness::Codex,
+            choice_case(Harness::Codex, "five_questions"),
+            "form_size",
+        ),
+        (Harness::Claude, long, "option_label"),
+        (Harness::Codex, many, "option_count"),
+    ];
+    for (harness, params, why) in cases {
+        let mut driver = ready_with(harness, true);
+        prompt(&mut driver, "a");
+        let events = driver.observe(elicit(73, params)).unwrap();
+        let (reason, response) = answered(&events);
+        assert_eq!(reason, why);
+        assert_eq!(response["result"], json!({"action":"cancel"}));
+        assert!(driver.outstanding_choice(&RequestId::Number(73)).is_none());
+    }
+    let mut driver = ready_with(Harness::Claude, true);
+    prompt(&mut driver, "a");
+    let mut url = choice_case(Harness::Claude, "one_question");
+    url["mode"] = json!("url");
+    let (reason, response) = answered(&driver.observe(elicit(74, url)).unwrap());
+    assert_eq!(
+        (reason.as_str(), &response["error"]["code"]),
+        ("unadvertised_mode", &json!(-32602))
+    );
+    let mut scoped = choice_case(Harness::Claude, "one_question");
+    scoped.as_object_mut().unwrap().remove("sessionId");
+    scoped["requestId"] = json!("outer");
+    let (reason, response) = answered(&driver.observe(elicit(75, scoped)).unwrap());
+    assert_eq!(
+        (reason.as_str(), &response["result"]),
+        ("request_scoped", &json!({"action":"cancel"}))
+    );
+    // The transport stays alive: a pinned form still parks afterwards.
+    let events = driver
+        .observe(elicit(76, choice_case(Harness::Claude, "one_question")))
+        .unwrap();
+    assert!(matches!(&events[..], [Event::PendingChoice { .. }]));
+}
+
+#[test]
+fn typed_choice_view_and_answer_carry_selects_only() {
+    let mut driver = ready_with(Harness::Claude, true);
+    prompt(&mut driver, "a");
+    driver
+        .observe(elicit(80, choice_case(Harness::Claude, "four_questions")))
+        .unwrap();
+    let view = driver.choice_view(&RequestId::Number(80)).unwrap();
+    let names: Vec<&str> = view.selects.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["question_0", "question_1", "question_2", "question_3"]
+    );
+    let view_json = serde_json::to_string(&view).unwrap();
+    assert!(!view_json.contains("_custom") && !view_json.contains("\"Other\""));
+    let frame = driver
+        .answer_choice(
+            &RequestId::Number(80),
+            &picks(&[("question_1", &["Beta 2"])]),
+        )
+        .unwrap();
+    let wire = serde_json::to_value(&frame).unwrap();
+    assert_eq!(
+        wire["result"],
+        json!({"action":"accept","content":{"question_1":"Beta 2"}}),
+        "accept content carried a free-text key or an unpicked select"
+    );
+
+    let mut multi = ready_with(Harness::Claude, true);
+    prompt(&mut multi, "a");
+    multi
+        .observe(elicit(81, choice_case(Harness::Claude, "multi_select")))
+        .unwrap();
+    let wire = serde_json::to_value(
+        multi
+            .answer_choice(
+                &RequestId::Number(81),
+                &picks(&[("question_0", &["Alpha 1", "Gamma 1"])]),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        wire["result"]["content"],
+        json!({"question_0":["Alpha 1","Gamma 1"]})
+    );
+
+    let mut single = ready_with(Harness::Codex, true);
+    prompt(&mut single, "a");
+    single
+        .observe(elicit(82, choice_case(Harness::Codex, "is_other")))
+        .unwrap();
+    for bad in [
+        picks(&[("q1", &["Alpha 1", "Beta 1"])]),
+        picks(&[("q1", &["None of the above"])]),
+        picks(&[("q1_note", &["typed"])]),
+        picks(&[]),
+    ] {
+        assert!(single.answer_choice(&RequestId::Number(82), &bad).is_err());
+    }
+    let wire = serde_json::to_value(
+        single
+            .answer_choice(&RequestId::Number(82), &picks(&[("q1", &["Alpha 1"])]))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(wire["result"]["content"], json!({"q1":"Alpha 1"}));
+}
+
+#[test]
+fn typed_choice_ignores_schema_defaults() {
+    let mut params = choice_case(Harness::Claude, "four_questions");
+    params["requestedSchema"]["properties"]["question_0"]["default"] = json!("Alpha 1");
+    let mut driver = ready_with(Harness::Claude, true);
+    prompt(&mut driver, "a");
+    driver.observe(elicit(83, params)).unwrap();
+    let wire = serde_json::to_value(
+        driver
+            .answer_choice(
+                &RequestId::Number(83),
+                &picks(&[("question_2", &["Gamma 3"])]),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        wire["result"]["content"],
+        json!({"question_2":"Gamma 3"}),
+        "an unpicked select was answered with its schema default"
+    );
+}
+
+#[test]
+fn typed_choice_codex_other_option_is_never_offered() {
+    let mut driver = ready_with(Harness::Codex, true);
+    prompt(&mut driver, "a");
+    driver
+        .observe(elicit(84, choice_case(Harness::Codex, "is_other")))
+        .unwrap();
+    let view = driver.choice_view(&RequestId::Number(84)).unwrap();
+    let offered: Vec<&str> = view.selects[0]
+        .options
+        .iter()
+        .map(|o| o.value.as_str())
+        .collect();
+    assert_eq!(
+        offered,
+        ["Alpha 1", "Beta 1"],
+        "the note-tied option was offered"
+    );
+    assert_eq!(view.selects.len(), 1, "the note field was offered");
+}
+
+#[test]
+fn typed_choice_cancel_answers_outstanding_permission_and_choice_first() {
+    let mut driver = ready_with(Harness::Claude, true);
+    prompt(&mut driver, "a");
+    driver.observe(permission(88)).unwrap();
+    driver
+        .observe(elicit(89, choice_case(Harness::Claude, "one_question")))
+        .unwrap();
+    let cancel = Command::Cancel {
+        native_session_id: "native".into(),
+        turn_id: "a".into(),
+    };
+    assert!(
+        driver.begin(cancel.clone()).is_err(),
+        "a single-frame cancel would drop the owed answers"
+    );
+    assert!(driver
+        .outstanding_permission(&RequestId::Number(88))
+        .is_some());
+    let frames: Vec<Value> = driver
+        .begin_frames(cancel)
+        .unwrap()
+        .into_iter()
+        .map(|frame| serde_json::to_value(frame).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 3, "{frames:?}");
+    assert_eq!(frames[0]["id"], 88);
+    assert_eq!(
+        frames[0]["result"],
+        json!({"outcome":{"outcome":"cancelled"}})
+    );
+    assert_eq!(frames[1]["id"], 89);
+    assert_eq!(frames[1]["result"], json!({"action":"cancel"}));
+    assert_eq!(frames[2]["method"], "session/cancel");
+    assert!(driver.outstanding_choice(&RequestId::Number(89)).is_none());
+    // A late form after cancel is answered cancel, never parked.
+    let (reason, response) = answered(
+        &driver
+            .observe(elicit(90, choice_case(Harness::Claude, "one_question")))
+            .unwrap(),
+    );
+    assert_eq!(
+        (reason.as_str(), &response["result"]),
+        ("turn_not_live", &json!({"action":"cancel"}))
+    );
+}
+
+#[test]
+fn typed_choice_withdrawal_answers_cancel_and_unparks() {
+    let mut driver = ready_with(Harness::Claude, true);
+    prompt(&mut driver, "a");
+    driver
+        .observe(elicit(91, choice_case(Harness::Claude, "one_question")))
+        .unwrap();
+    let events = driver
+        .observe(Frame::Notification(Notification {
+            jsonrpc: "2.0".into(),
+            method: "$/cancel_request".into(),
+            params: Some(json!({"requestId":91})),
+        }))
+        .unwrap();
+    let (reason, response) = answered(&events);
+    assert_eq!(
+        (reason.as_str(), &response["id"]),
+        ("withdrawn", &json!(91))
+    );
+    assert_eq!(response["result"], json!({"action":"cancel"}));
+    assert!(driver.outstanding_choice(&RequestId::Number(91)).is_none());
+    assert!(driver
+        .answer_choice(
+            &RequestId::Number(91),
+            &picks(&[("question_0", &["Alpha 1"])])
+        )
+        .is_err());
+}
+
+#[test]
+fn typed_choice_cancelled_stop_stays_unproven_and_blocks_the_next_prompt() {
+    let mut driver = ready_with(Harness::Claude, true);
+    let turn = prompt(&mut driver, "a");
+    driver
+        .observe(elicit(92, choice_case(Harness::Claude, "one_question")))
+        .unwrap();
+    driver
+        .begin_frames(Command::Cancel {
+            native_session_id: "native".into(),
+            turn_id: "a".into(),
+        })
+        .unwrap();
+    let events = driver
+        .observe(reply(turn.id, json!({"stopReason":"cancelled"})))
+        .unwrap();
+    assert!(matches!(
+        &events[..],
+        [Event::PromptFinished {
+            quiescence_unproven: true,
+            ..
+        }]
+    ));
+    assert!(driver.turn_is_unknown());
+    assert!(matches!(
+        driver.begin(Command::Prompt {
+            native_session_id: "native".into(),
+            turn_id: "b".into(),
+            text: "next".into(),
+        }),
+        Err(Error::Turn)
+    ));
 }

@@ -244,6 +244,7 @@ fn configuration(root: &Path, tmux: PinnedExecutable, quit_keys: Vec<String>) ->
                 mode: TrustProfile::Safe,
                 enabled: true,
                 owner_selected: false,
+                typed_choices: false,
             }],
             defaults: vec![DispatchTemplate {
                 team_id: "team".into(),

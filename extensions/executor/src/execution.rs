@@ -263,6 +263,22 @@ pub(crate) fn journal_reports(
         .optional()
         .map_err(storage)?;
     let (exit_code, fallback) = close.unwrap_or_default();
+    let interrupt = db
+        .query_row(
+            "SELECT turn_id,state FROM interrupts WHERE session_id=?1 AND generation=?2",
+            params![session, integer(generation)?],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(storage)?
+        .map(|(turn_id, state)| {
+            Ok::<_, ErrorCode>(crate::protocol::InterruptStatus {
+                turn_id,
+                state: serde_json::from_value(serde_json::Value::String(state)).map_err(storage)?,
+            })
+        })
+        .transpose()?;
+    let interrupt_open = interrupt.as_ref().is_some_and(|i| i.state.open());
     let (status, outcome, summary, remaining) = match state.as_str() {
         "admitted" | "reserved" | "spawn_intent" => (
             SessionState::Starting,
@@ -311,6 +327,12 @@ pub(crate) fn journal_reports(
             Outcome::Unknown,
             "journal is terminal; task outcome remains unverified",
             "verify final outcome and artifacts",
+        ),
+        _ if interrupt_open => (
+            SessionState::Unknown,
+            Outcome::Unknown,
+            "execution effect is unknown after an interrupt",
+            "replace (interrupted) to continue; the conversation restarts",
         ),
         _ => (
             SessionState::Unknown,
@@ -488,6 +510,7 @@ pub(crate) fn journal_reports(
         .map(|record| record.result_revision.clone())
         .or_else(|| dispatch.map(|resolved| resolved.workspace.base_revision));
     let result_revision = outgoing_record.map(|r| r.result_revision);
+    let background = status == SessionState::Background;
     Ok((
         StatusReport {
             session_id: session.clone(),
@@ -499,6 +522,13 @@ pub(crate) fn journal_reports(
             source: ObservationSource::Journal,
             attention,
             ready: running && alive && address.is_some(),
+            ready_for_work: running
+                && alive
+                && address.is_some()
+                && background
+                && turn.is_none()
+                && !interrupt_open,
+            interrupt,
             address,
             replacement: status_replacement,
             exit_code,

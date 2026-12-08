@@ -762,7 +762,15 @@ fn replace_once_inner(
         base_revision: facts.base_revision,
         result_revision: facts.result_revision,
         dirty: facts.dirty,
-        task: crate::protocol::ReplacementTask { brief, sha256 },
+        // An interrupted replacement never re-runs the brief, so its record keeps the digest only.
+        task: crate::protocol::ReplacementTask {
+            brief: if reason == crate::protocol::ReplaceReason::Interrupted {
+                String::new()
+            } else {
+                brief
+            },
+            sha256,
+        },
         last_result: Box::new(last_result),
         last_stop_reason: status_n.attention.stop_reason,
         reason,
@@ -846,6 +854,11 @@ fn replace_once_inner(
     if rec_changed != 1 {
         return Ok(());
     }
+    tx.execute(
+        "UPDATE interrupts SET state='replaced',updated_at=?1 WHERE session_id=?2 AND generation=?3 AND state NOT IN('turn_finished','replaced')",
+        rusqlite::params![now, session_id, from_gen_i64],
+    )
+    .map_err(|_| ErrorCode::Storage)?;
     tx.commit().map_err(|_| ErrorCode::Storage)?;
     Ok(())
 }

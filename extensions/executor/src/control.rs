@@ -69,6 +69,9 @@ pub enum ErrorCode {
     PendingMismatch,
     #[error("already_consumed")]
     AlreadyConsumed,
+    /// The adapter withdrew the parked choice (`$/cancel_request`); nothing was written.
+    #[error("choice_withdrawn")]
+    ChoiceWithdrawn,
     #[error("not_supported")]
     NotSupported,
     #[error("resource_limit")]
@@ -92,6 +95,9 @@ pub struct OwnerProfile {
     pub mode: TrustProfile,
     pub enabled: bool,
     pub owner_selected: bool,
+    /// Advertise ACP form elicitation and route typed choices to `choose`. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub typed_choices: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

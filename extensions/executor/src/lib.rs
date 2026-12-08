@@ -8,6 +8,7 @@ mod caller_admission;
 #[allow(dead_code)]
 mod caller_policy;
 pub mod capability;
+mod choice;
 #[allow(dead_code)]
 mod content_delivery;
 #[allow(dead_code)]

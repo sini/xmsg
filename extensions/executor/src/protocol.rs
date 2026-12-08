@@ -326,11 +326,24 @@ pub struct ApproveArgs {
     pub decision: Decision,
 }
 
+/// Answers one parked typed choice: `answers` maps each picked select to its values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ChooseArgs {
+    pub choice_id: String,
+    pub request_digest: String,
+    pub policy_revision: String,
+    pub expires_at: i64,
+    pub answers: std::collections::BTreeMap<String, Vec<String>>,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplaceReason {
     ContextExhausted,
     Operator,
+    /// Continue after an interrupt: the new generation's first prompt omits the brief.
+    Interrupted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -357,6 +370,7 @@ pub enum Verb {
     List,
     Events,
     Pane,
+    Choose,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -374,6 +388,7 @@ pub enum Action {
     Approve(ApproveArgs),
     List(ListArgs),
     Events(EventsArgs),
+    Choose(ChooseArgs),
 }
 
 impl Action {
@@ -391,6 +406,7 @@ impl Action {
             Self::Approve(_) => Verb::Approve,
             Self::List(_) => Verb::List,
             Self::Events(_) => Verb::Events,
+            Self::Choose(_) => Verb::Choose,
         }
     }
     fn args(&self) -> Result<Box<serde_json::value::RawValue>, serde_json::Error> {
@@ -409,6 +425,7 @@ impl Action {
             Self::Approve(a) => serde_json::value::to_raw_value(a),
             Self::List(a) => serde_json::value::to_raw_value(a),
             Self::Events(a) => serde_json::value::to_raw_value(a),
+            Self::Choose(a) => serde_json::value::to_raw_value(a),
         }
     }
 }
@@ -551,7 +568,7 @@ impl ControlRequest {
                     return Err(ContractError::Target);
                 }
             }
-            Action::Interrupt(_) | Action::Approve(_) => {
+            Action::Interrupt(_) | Action::Approve(_) | Action::Choose(_) => {
                 if !matches!(self.target, Some(Target::Turn { .. })) {
                     return Err(ContractError::Target);
                 }
@@ -617,6 +634,25 @@ impl ControlRequest {
                 {
                     return Err(ContractError::Invalid("read_limit"));
                 }
+            }
+        }
+        if let Action::Choose(a) = &self.action {
+            token(&a.choice_id, "choice_id")?;
+            token(&a.request_digest, "request_digest")?;
+            token(&a.policy_revision, "policy_revision")?;
+            if a.expires_at <= 0
+                || a.answers.is_empty()
+                || a.answers.len() > crate::acp::form::MAX_FORM_SELECTS
+                || a.answers.iter().any(|(name, values)| {
+                    token(name, "answers").is_err()
+                        || values.is_empty()
+                        || values.len() > crate::acp::form::MAX_SELECT_OPTIONS
+                        || values.iter().any(|value| {
+                            value.is_empty() || value.len() > 4096 || value.contains('\0')
+                        })
+                })
+            {
+                return Err(ContractError::Invalid("answers"));
             }
         }
         if let Action::Approve(a) = &self.action {
@@ -692,6 +728,9 @@ impl<'de> Deserialize<'de> for ControlRequest {
             }
             Verb::Events => {
                 Action::Events(serde_json::from_str(r.args.get()).map_err(D::Error::custom)?)
+            }
+            Verb::Choose => {
+                Action::Choose(serde_json::from_str(r.args.get()).map_err(D::Error::custom)?)
             }
             Verb::Pane => return Err(D::Error::custom("pane requires a dedicated frame")),
         };
@@ -862,6 +901,8 @@ pub struct StatusReplacement {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ReplacementTask {
+    /// Empty for an `interrupted` replacement, which keeps only the brief's digest.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub brief: String,
     pub sha256: String,
 }
@@ -982,6 +1023,46 @@ pub struct StatusReport {
     /// A running multiplexer session's attach point; absent for headless sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attach: Option<TerminalAttach>,
+    /// The last interrupt of this generation and what became of it; absent when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupt: Option<InterruptStatus>,
+    /// Ready for new work: `ready`, state background, no active turn and no open interrupt.
+    /// Distinct from `ready`, which is bus registration only.
+    #[serde(default)]
+    pub ready_for_work: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InterruptStatus {
+    pub turn_id: String,
+    pub state: InterruptState,
+}
+
+/// What became of an interrupt, from the durable `interrupts` record.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InterruptState {
+    /// Admitted; the cancel frame may not be written yet.
+    Requested,
+    /// The turn stopped `cancelled`; quiescence is unproven.
+    ProtocolCancelled,
+    /// The turn won the race and stopped with a qualified reason.
+    TurnFinished,
+    /// The turn stopped with a non-cancelled reason that could not be qualified.
+    StopUnqualified,
+    /// The prompt failed with an error reply.
+    PromptFailed,
+    /// The transport was lost.
+    TransportLost,
+    /// A fenced `interrupted` replacement stopped this generation and recorded the next.
+    Replaced,
+}
+impl InterruptState {
+    /// True while the interrupt blocks `ready_for_work`.
+    pub fn open(self) -> bool {
+        !matches!(self, Self::TurnFinished | Self::Replaced)
+    }
 }
 
 /// A launch that spawned its runtime but never got its ready report, recorded by the journal.

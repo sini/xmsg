@@ -1,0 +1,325 @@
+{
+  "source": "claude-agent-acp 0.108.0 askUserQuestionsToCreateRequest",
+  "generator": "extensions/executor/scripts/generate-choice-fixtures.ts",
+  "cases": {
+    "one_question": {
+      "mode": "form",
+      "sessionId": "native-session",
+      "toolCallId": "tool-ask",
+      "message": "Question 1?",
+      "requestedSchema": {
+        "type": "object",
+        "properties": {
+          "question_0": {
+            "type": "string",
+            "title": "Q1",
+            "oneOf": [
+              {
+                "const": "Alpha 1",
+                "title": "Alpha 1",
+                "description": "first"
+              },
+              {
+                "const": "Beta 1",
+                "title": "Beta 1"
+              },
+              {
+                "const": "Gamma 1",
+                "title": "Gamma 1"
+              }
+            ]
+          },
+          "question_0_custom": {
+            "type": "string",
+            "title": "Other",
+            "description": "Type your own answer, or add a note to the option you chose above (optional)."
+          }
+        }
+      }
+    },
+    "four_questions": {
+      "mode": "form",
+      "sessionId": "native-session",
+      "toolCallId": "tool-ask",
+      "message": "Please answer the following questions.",
+      "requestedSchema": {
+        "type": "object",
+        "properties": {
+          "question_0": {
+            "type": "string",
+            "title": "Q1",
+            "description": "Question 1?",
+            "oneOf": [
+              {
+                "const": "Alpha 1",
+                "title": "Alpha 1",
+                "description": "first"
+              },
+              {
+                "const": "Beta 1",
+                "title": "Beta 1"
+              },
+              {
+                "const": "Gamma 1",
+                "title": "Gamma 1"
+              }
+            ]
+          },
+          "question_0_custom": {
+            "type": "string",
+            "title": "Other",
+            "description": "Type your own answer, or add a note to the option you chose above (optional)."
+          },
+          "question_1": {
+            "type": "string",
+            "title": "Q2",
+            "description": "Question 2?",
+            "oneOf": [
+              {
+                "const": "Alpha 2",
+                "title": "Alpha 2",
+                "description": "first"
+              },
+              {
+                "const": "Beta 2",
+                "title": "Beta 2"
+              },
+              {
+                "const": "Gamma 2",
+                "title": "Gamma 2"
+              }
+            ]
+          },
+          "question_1_custom": {
+            "type": "string",
+            "title": "Other",
+            "description": "Type your own answer, or add a note to the option you chose above (optional)."
+          },
+          "question_2": {
+            "type": "string",
+            "title": "Q3",
+            "description": "Question 3?",
+            "oneOf": [
+              {
+                "const": "Alpha 3",
+                "title": "Alpha 3",
+                "description": "first"
+              },
+              {
+                "const": "Beta 3",
+                "title": "Beta 3"
+              },
+              {
+                "const": "Gamma 3",
+                "title": "Gamma 3"
+              }
+            ]
+          },
+          "question_2_custom": {
+            "type": "string",
+            "title": "Other",
+            "description": "Type your own answer, or add a note to the option you chose above (optional)."
+          },
+          "question_3": {
+            "type": "string",
+            "title": "Q4",
+            "description": "Question 4?",
+            "oneOf": [
+              {
+                "const": "Alpha 4",
+                "title": "Alpha 4",
+                "description": "first"
+              },
+              {
+                "const": "Beta 4",
+                "title": "Beta 4"
+              },
+              {
+                "const": "Gamma 4",
+                "title": "Gamma 4"
+              }
+            ]
+          },
+          "question_3_custom": {
+            "type": "string",
+            "title": "Other",
+            "description": "Type your own answer, or add a note to the option you chose above (optional)."
+          }
+        }
+      }
+    },
+    "multi_select": {
+      "mode": "form",
+      "sessionId": "native-session",
+      "toolCallId": "tool-ask",
+      "message": "Question 1?",
+      "requestedSchema": {
+        "type": "object",
+        "properties": {
+          "question_0": {
+            "type": "array",
+            "title": "Q1",
+            "items": {
+              "anyOf": [
+                {
+                  "const": "Alpha 1",
+                  "title": "Alpha 1",
+                  "description": "first"
+                },
+                {
+                  "const": "Beta 1",
+                  "title": "Beta 1"
+                },
+                {
+                  "const": "Gamma 1",
+                  "title": "Gamma 1"
+                }
+              ]
+            }
+          },
+          "question_0_custom": {
+            "type": "string",
+            "title": "Other",
+            "description": "Type your own answer to add to your selection above (optional)."
+          }
+        }
+      }
+    },
+    "five_questions": {
+      "mode": "form",
+      "sessionId": "native-session",
+      "toolCallId": "tool-ask",
+      "message": "Please answer the following questions.",
+      "requestedSchema": {
+        "type": "object",
+        "properties": {
+          "question_0": {
+            "type": "string",
+            "title": "Q1",
+            "description": "Question 1?",
+            "oneOf": [
+              {
+                "const": "Alpha 1",
+                "title": "Alpha 1",
+                "description": "first"
+              },
+              {
+                "const": "Beta 1",
+                "title": "Beta 1"
+              },
+              {
+                "const": "Gamma 1",
+                "title": "Gamma 1"
+              }
+            ]
+          },
+          "question_0_custom": {
+            "type": "string",
+            "title": "Other",
+            "description": "Type your own answer, or add a note to the option you chose above (optional)."
+          },
+          "question_1": {
+            "type": "string",
+            "title": "Q2",
+            "description": "Question 2?",
+            "oneOf": [
+              {
+                "const": "Alpha 2",
+                "title": "Alpha 2",
+                "description": "first"
+              },
+              {
+                "const": "Beta 2",
+                "title": "Beta 2"
+              },
+              {
+                "const": "Gamma 2",
+                "title": "Gamma 2"
+              }
+            ]
+          },
+          "question_1_custom": {
+            "type": "string",
+            "title": "Other",
+            "description": "Type your own answer, or add a note to the option you chose above (optional)."
+          },
+          "question_2": {
+            "type": "string",
+            "title": "Q3",
+            "description": "Question 3?",
+            "oneOf": [
+              {
+                "const": "Alpha 3",
+                "title": "Alpha 3",
+                "description": "first"
+              },
+              {
+                "const": "Beta 3",
+                "title": "Beta 3"
+              },
+              {
+                "const": "Gamma 3",
+                "title": "Gamma 3"
+              }
+            ]
+          },
+          "question_2_custom": {
+            "type": "string",
+            "title": "Other",
+            "description": "Type your own answer, or add a note to the option you chose above (optional)."
+          },
+          "question_3": {
+            "type": "string",
+            "title": "Q4",
+            "description": "Question 4?",
+            "oneOf": [
+              {
+                "const": "Alpha 4",
+                "title": "Alpha 4",
+                "description": "first"
+              },
+              {
+                "const": "Beta 4",
+                "title": "Beta 4"
+              },
+              {
+                "const": "Gamma 4",
+                "title": "Gamma 4"
+              }
+            ]
+          },
+          "question_3_custom": {
+            "type": "string",
+            "title": "Other",
+            "description": "Type your own answer, or add a note to the option you chose above (optional)."
+          },
+          "question_4": {
+            "type": "string",
+            "title": "Q5",
+            "description": "Question 5?",
+            "oneOf": [
+              {
+                "const": "Alpha 5",
+                "title": "Alpha 5",
+                "description": "first"
+              },
+              {
+                "const": "Beta 5",
+                "title": "Beta 5"
+              },
+              {
+                "const": "Gamma 5",
+                "title": "Gamma 5"
+              }
+            ]
+          },
+          "question_4_custom": {
+            "type": "string",
+            "title": "Other",
+            "description": "Type your own answer, or add a note to the option you chose above (optional)."
+          }
+        }
+      }
+    }
+  }
+}

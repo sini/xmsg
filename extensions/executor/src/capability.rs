@@ -87,6 +87,8 @@ pub enum Capability {
     NativeChildren,
     PerCallControlBinding,
     ReviewerIsolation,
+    /// Reported only: `choose` is gated by the profile flag and the grant, never by this.
+    TypedChoice,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
