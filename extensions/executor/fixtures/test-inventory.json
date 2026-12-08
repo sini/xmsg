@@ -97,6 +97,7 @@
   "content::tests::meta_identity_claims_never_change_the_attested_binding",
   "content::tests::omitted_arguments_forward_only_for_all_optional_tools",
   "content::tests::standard_meta_is_accepted_and_never_forwarded",
+  "content::tests::tools_list_marks_only_list_read_only",
   "content::tests::unknown_envelope_fields_and_tool_arguments_stay_refused",
   "content_origin_is_sdk_provenance_not_control_authority",
   "control::tests::a_bridge_principal_named_remote_is_refused",

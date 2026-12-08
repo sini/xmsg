@@ -669,7 +669,7 @@ fn tool_result(id: RequestId, result: Value) -> Value {
 }
 fn tool_definitions() -> Value {
     json!([
-        {"name":"list","description":"List bus recipients; narrow filters or raise limit.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"node":{"type":"string"},"kind":{"enum":["service","instance","subagent"]},"status":{"enum":["live","inactive"]},"within":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500,"default":50}},"additionalProperties":false}},
+        {"name":"list","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"description":"List bus recipients; narrow filters or raise limit.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"node":{"type":"string"},"kind":{"enum":["service","instance","subagent"]},"status":{"enum":["live","inactive"]},"within":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500,"default":50}},"additionalProperties":false}},
         {"name":"send","description":"Send text as this execution's ordinary bus service.","inputSchema":{"type":"object","properties":{"to":{"type":"string"},"text":{"type":"string","maxLength":65536},"request_id":{"type":"string","maxLength":128}},"required":["to","text","request_id"],"additionalProperties":false}},
         {"name":"reply","description":"Reply with text as this execution's ordinary bus service.","inputSchema":{"type":"object","properties":{"message_id":{"type":"string"},"text":{"type":"string","maxLength":65536},"request_id":{"type":"string","maxLength":128}},"required":["message_id","text","request_id"],"additionalProperties":false}}
     ])
