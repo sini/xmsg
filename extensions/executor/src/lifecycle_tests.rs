@@ -4809,7 +4809,7 @@ fn lc1_list_returns_status_reports_and_writes_nothing() {
     );
     let j = f.service.journal.lock().unwrap();
     for s in &list.sessions {
-        let (expected_status, _) = crate::execution::journal_reports(
+        let (mut expected_status, _) = crate::execution::journal_reports(
             &j.db,
             &Target::Session {
                 session_id: s.status.session_id.clone(),
@@ -4817,6 +4817,8 @@ fn lc1_list_returns_status_reports_and_writes_nothing() {
             105,
         )
         .unwrap();
+        assert_eq!(expected_status.trust_profile, Some(TrustProfile::Safe));
+        expected_status.trust_profile = None;
         assert_eq!(s.status, expected_status);
     }
     let s2 = list
