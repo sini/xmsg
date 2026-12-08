@@ -184,15 +184,28 @@ fn agy_assignment_eligible(
     })
 }
 
+const AGY_SCAN_PAGES_PER_TICK: usize = 16;
+
+#[cfg(test)]
 fn eligible(
     db: &Connection,
     agy_store: &crate::agy::AgyStore,
     proc_root: &std::path::Path,
     after: &str,
 ) -> rusqlite::Result<Vec<Assignment>> {
+    let mut cursor = after.to_owned();
+    eligible_next(db, agy_store, proc_root, &mut cursor)
+}
+
+fn eligible_next(
+    db: &Connection,
+    agy_store: &crate::agy::AgyStore,
+    proc_root: &std::path::Path,
+    cursor: &mut String,
+) -> rusqlite::Result<Vec<Assignment>> {
     let mut statement = db.prepare(&format!("{ELIGIBLE} AND m.id > ?1 ORDER BY m.id LIMIT 8"))?;
     let mut out: Vec<Assignment> = statement
-        .query_map([after], |row| {
+        .query_map([cursor.as_str()], |row| {
             let generation = row.get::<_, i64>(2)? as u64;
             Ok(Assignment {
                 id: row.get(0)?,
@@ -211,9 +224,10 @@ fn eligible(
     let mut agy_stmt = db.prepare(&format!(
         "{ELIGIBLE_AGY} AND m.id > ?1 ORDER BY m.id LIMIT 8"
     ))?;
-    let mut agy_cursor = after.to_owned();
+    let mut agy_cursor = cursor.clone();
     let mut agy_surviving = 0usize;
-    loop {
+    let mut agy_exhausted = true;
+    for _ in 0..AGY_SCAN_PAGES_PER_TICK {
         let page: Vec<(String, String, String, String, i64)> = agy_stmt
             .query_map([&agy_cursor], |row| {
                 Ok((
@@ -226,9 +240,10 @@ fn eligible(
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if page.is_empty() {
+            agy_exhausted = true;
             break;
         }
-        let exhausted = page.len() < 8;
+        agy_exhausted = page.len() < 8;
         for (id, session_key, sender_harness, sender_id, base_after_ms) in page {
             agy_cursor = id.clone();
             if let Some(assignment) = agy_assignment_eligible(
@@ -247,12 +262,19 @@ fn eligible(
                 agy_surviving += 1;
             }
         }
-        if agy_surviving >= 8 || exhausted {
+        if agy_surviving >= 8 || agy_exhausted {
             break;
         }
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out.truncate(8);
+    if out.is_empty() {
+        if agy_exhausted {
+            cursor.clear();
+        } else {
+            *cursor = agy_cursor;
+        }
+    }
     Ok(out)
 }
 
@@ -551,14 +573,17 @@ async fn run_worker(state: Arc<AppState>, grace: Duration, before_release: impl 
                 < grace.saturating_add(Duration::from_secs(60))
         });
         let assignments = state.db.lock().ok().and_then(|db| {
-            eligible(&db, &state.agy_store, &state.agy_config.proc_root, &cursor).ok()
+            eligible_next(
+                &db,
+                &state.agy_store,
+                &state.agy_config.proc_root,
+                &mut cursor,
+            )
+            .ok()
         });
         let Some(assignments) = assignments else {
             continue;
         };
-        if assignments.is_empty() {
-            cursor.clear();
-        }
         for assignment in assignments {
             cursor.clone_from(&assignment.id);
             let read = {
