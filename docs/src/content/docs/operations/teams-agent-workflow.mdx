@@ -79,16 +79,18 @@ Use Status to confirm the outcome.
 
 ## Track a completion reply
 
-Awaited replies are planned. Once available, a parent using the ordinary
-xmsg MCP can track a same-node follow-up separately from the launch. After Status
-reports a registered address, call `send` with that exact address, the
-follow-up, and `awaits_reply: true`. Save the returned `message_id`.
+Use ordinary xmsg MCP to track a same-node follow-up separately from the
+launch. After Status reports a registered address, call `send` with that
+exact address, the follow-up, and `awaits_reply: true`. Save the returned
+`message_id`.
 
 Using an xmsg MCP connection that exposes the completion flag, the intended
 teammate can call `reply` on that message or a descendant in its reply thread
 with `completes: true` once the work is done. An ordinary progress reply keeps
 the assignment open. A marked completion closes the message assignment.
-Use executor `result` separately to collect the execution outcome.
+If you sent the follow-up and no longer need a completion reply, call
+`release_awaited` with the original `message_id`. Use executor `result`
+separately to collect the execution outcome.
 
-Managed teammates continue to use executor stall detection. The planned
+Managed teammates continue to use executor stall detection. The
 unanswered-message idle notice is for unmanaged Codex sessions.
