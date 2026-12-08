@@ -12,7 +12,7 @@ import {
   transcriptKey,
 } from "./projection.ts";
 import { buildTree } from "./tree.ts";
-import { executorSelection, sessionPanel } from "./session-panel.ts";
+import { advertisedEndpoint, endpointSelection, executorSelection, sessionPanel } from "./session-panel.ts";
 import type { TreeSelection } from "./session-panel.ts";
 import type { ChannelMessageRow, ChannelRow } from "./projection.ts";
 import type { EndpointEntry, ExecutorSessionRow, ExecutorView, HarnessPage, HarnessText, NodeView } from "./protocol.ts";
@@ -283,6 +283,7 @@ export class RosterRenderer {
     const focusedTree = insideRoster ? focused.dataset.treeKey : undefined;
     const field = insideRoster ? focused.dataset.executorField : undefined;
     const channelFilter = insideRoster ? focused.dataset.channelFilter : undefined;
+    const sessionLink = insideRoster ? focused.dataset.sessionLink : undefined;
     const paneToggle = insideRoster && focused.hasAttribute("data-pane-toggle");
     this.liveRoot.replaceChildren(frag);
     if (paneToggle) this.liveRoot.querySelector<HTMLElement>("[data-pane-toggle]")?.focus({ preventScroll: true });
@@ -293,6 +294,10 @@ export class RosterRenderer {
     }
     if (focusedTree) {
       this.liveRoot.querySelector<HTMLElement>("[data-tree-key][tabindex='0']")?.focus({ preventScroll: true });
+    }
+    if (sessionLink) {
+      Array.from(this.liveRoot.querySelectorAll<HTMLElement>("[data-session-link]"))
+        .find((element) => element.dataset.sessionLink === sessionLink)?.focus({ preventScroll: true });
     }
     if (field) {
       const restored = Array.from(this.liveRoot.querySelectorAll<HTMLElement>("[data-executor-field]"))
@@ -382,11 +387,11 @@ export class RosterRenderer {
         const leaves = children(nodeItem);
         for (const { entry, attention } of branch.endpoints) {
           const ep = entry.descriptor;
-          const leaf = JSON.stringify(["endpoint", nv.node, ep.id]);
+          const selection = endpointSelection(nv.node, ep.id);
           const activity = this.displayActivity(entry);
-          add(leaves, 3, leaf, ep.label ?? ep.id,
+          add(leaves, 3, selection.key, ep.label ?? ep.id,
             [ep.harness, ep.kind, `${activity.glyph} ${activity.label}`, ...badgesFor(attention)],
-            () => cb.onSelectTree(nv.node, { kind: "endpoint", key: leaf, id: ep.id }), key);
+            () => cb.onSelectTree(nv.node, selection), key);
         }
         for (const session of branch.sessions) {
           const selection = executorSelection(nv.node, session.session_id, session.generation);
@@ -487,23 +492,18 @@ export class RosterRenderer {
     li.appendChild(el("span", "mc-channel-time", this.formatChannelTime(row.first_at)));
 
     const fromNode = this.nodeForEndpoint(store, row.from);
-    if (fromNode) {
-      const btn = el("button", "mc-btn mc-btn-small", this.endpointLabelFor(store, row.from));
-      btn.type = "button";
-      btn.addEventListener("click", () => cb.onSelectNode(fromNode));
-      li.appendChild(btn);
-    } else {
-      li.appendChild(el("span", undefined, this.endpointLabelFor(store, row.from)));
-    }
-    li.appendChild(el("span", "mc-muted", "→"));
-    const toNode = this.nodeForEndpoint(store, row.to);
-    if (toNode) {
-      const btn = el("button", "mc-btn mc-btn-small", this.endpointLabelFor(store, row.to));
-      btn.type = "button";
-      btn.addEventListener("click", () => cb.onSelectNode(toNode));
-      li.appendChild(btn);
-    } else {
-      li.appendChild(el("span", undefined, this.endpointLabelFor(store, row.to)));
+    for (const side of ["from", "to"] as const) {
+      if (side === "to") li.appendChild(el("span", "mc-muted", "→"));
+      const id = row[side];
+      const node = this.nodeForEndpoint(store, id);
+      const label = this.endpointLabelFor(store, id);
+      if (node && id && advertisedEndpoint(store, node, id)) {
+        li.appendChild(this.sessionLink(node, endpointSelection(node, id), cb, ["channel", row.key, side], label));
+      } else {
+        const participant = el("span", undefined, label);
+        participant.title = "Session unavailable";
+        li.appendChild(participant);
+      }
     }
 
     const stageSummary = row.stages
@@ -857,6 +857,16 @@ export class RosterRenderer {
     return panel;
   }
 
+  private sessionLink(
+    node: string, selection: TreeSelection, cb: RenderCallbacks, key: string[], label = "Session detail",
+  ): HTMLButtonElement {
+    const button = el("button", "mc-btn mc-btn-small", label);
+    button.type = "button";
+    button.dataset.sessionLink = JSON.stringify(key);
+    button.addEventListener("click", () => cb.onSelectTree(node, selection));
+    return button;
+  }
+
   private renderRequests(store: RosterStore, serverNowMs: number, cb: RenderCallbacks): HTMLElement {
     const panel = el("section", "mc-node");
     panel.appendChild(el("h2", "mc-node-name", "Requests"));
@@ -879,6 +889,9 @@ export class RosterRenderer {
           row.appendChild(el("span", "mc-muted", ` — ${item.detail.reason}`));
         }
         const node = store.nodes.get(item.node);
+        if (advertisedEndpoint(store, item.node, item.endpoint)) {
+          row.appendChild(this.sessionLink(item.node, endpointSelection(item.node, item.endpoint), cb, ["attention", item.id]));
+        }
         if (node && node.status !== "removed_retained") {
           const detail = el("button", "mc-btn mc-btn-small", "Node detail");
           detail.type = "button";
@@ -911,6 +924,7 @@ export class RosterRenderer {
         if (ev.available.state === "refused") continue;
         for (const sess of ev.sessions) {
           const stall = sess.attention.stall;
+          const selection = executorSelection(nodeName, sess.session_id, sess.generation);
           const lastActivity = stall
             ? ` · last activity ${formatAgeMs(serverNowMs - stall.last_activity * 1000)} ago`
             : "";
@@ -924,6 +938,7 @@ export class RosterRenderer {
             const reason = stall.reason === "provider_refusal" ? "provider refusal" : "process exited";
             const row = el("li", undefined, `${nodeName} · ${sess.session_id}#${sess.generation} · ${reason}${lastActivity}`);
             row.setAttribute("data-executor-stall", `${nodeName}:${sess.session_id}:${sess.generation}`);
+            row.appendChild(this.sessionLink(nodeName, selection, cb, ["stall", selection.key]));
             requests.appendChild(row);
           }
           if (sess.attention.state !== "awaiting_approval") continue;
@@ -940,6 +955,7 @@ export class RosterRenderer {
             `${nodeName} · ${sess.session_id}#${sess.generation} · needs approval (${toolLabel}) · ${expiryText}${lastActivity}`,
           );
           row.setAttribute("data-executor-request", `${nodeName}:${sess.session_id}:${sess.generation}`);
+          row.appendChild(this.sessionLink(nodeName, selection, cb, ["approval", selection.key]));
           const detail = el("button", "mc-btn mc-btn-small", "Node detail");
           detail.type = "button";
           detail.addEventListener("click", () => {

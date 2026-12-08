@@ -110,6 +110,7 @@ class FixtureState:
         self.next_launch_session = None
         self.next_stop_connecting = False
         self.executor_view = None
+        self.exact_navigation = False
 
     def wait_for_ws_conns(self, expected: int, timeout: float = 5.0) -> None:
         with self.ws_cond:
@@ -185,6 +186,18 @@ def make_idp_handler(state: FixtureState):
             pass
 
     return IdpHandler
+
+
+def navigation_nodes():
+    nodes = ["laptop-a", "desktop-b"] + [f"load-{i:02}" for i in range(28)]
+    return [{
+        "node": node, "status": "healthy", "delivery": "live", "history_hidden": False,
+        "endpoints": [{"descriptor": {
+            "id": f"agent@{node}", "node": node, "kind": "instance",
+            "harness": "codex", "state": "registered", "label": "Shared label",
+        }}] if index < 2 else [],
+        "endpoints_truncated": False, "exchanges": [], "source_gaps": [],
+    } for index, node in enumerate(nodes)]
 
 
 def make_handler(state: FixtureState):
@@ -584,6 +597,9 @@ def make_handler(state: FixtureState):
                          "endpoint": "b-input@laptop-a", "since": 1794999990001,
                          "detail": {"delivery": "delayed"}},
                     ])
+                if state.exact_navigation:
+                    items.append({"id": "nav_request", "kind": "blocked_input", "node": "desktop-b",
+                                  "endpoint": "agent@desktop-b", "since": 1794999990000, "detail": {}})
                 if state.session_panel:
                     items.append({"id": "att_session", "kind": "blocked_permission", "node": "laptop-a",
                                   "endpoint": "claude-1@laptop-a", "since": 1794999990000,
@@ -600,13 +616,16 @@ def make_handler(state: FixtureState):
                 return
 
             if kind == "executor":
+                executor = state.executor_view
+                if state.exact_navigation and node_name != executor["node"]:
+                    executor = {**executor, "node": node_name, "sessions": []}
                 ws_send_text(
                     conn,
                     json.dumps({
                         "v": 1, "type": "snapshot", "sub": sub, "part": 0, "final": True,
                         "stream_epoch": "e1", "cursor": f"exec_{node_name}_c1", "server_at": 1795000000100,
                         "truncated": False, "nodes": [],
-                        "executor": state.executor_view,
+                        "executor": executor,
                     }),
                 )
                 return
@@ -616,6 +635,14 @@ def make_handler(state: FixtureState):
                 "id": f"{transcript_session}@laptop-a", "node": "laptop-a",
                 "kind": "instance", "harness": "claude", "state": "registered", "label": "Harness transcript fixture",
             }}
+            if state.exact_navigation and kind in ("node", "fleet"):
+                matching = [node for node in navigation_nodes() if kind == "fleet" or node["node"] == node_name]
+                ws_send_text(conn, json.dumps({
+                    "v": 1, "type": "snapshot", "sub": sub, "part": 0, "final": True,
+                    "stream_epoch": "e1", "cursor": f"{kind}_{node_name}_nav", "server_at": 1795000000100,
+                    "truncated": False, "nodes": matching,
+                }))
+                return
             if kind == "node":
                 exchanges = []
                 if state.session_panel:
@@ -750,6 +777,88 @@ def check_requests(browser, origin, state):
         finally:
             ctx.close()
     print("VR-6 Requests browser gate PASS")
+
+
+def check_exact_navigation(browser, origin, state):
+    state.scenario = "auth_ssr_fixture"
+    state.exact_navigation = True
+    state.grant_executor = True
+    session = {
+        "session_id": "nav-work", "generation": 1, "team_id": "first-generation",
+        "harness": "codex", "repo_identity": "repo", "base_revision": "a" * 40,
+        "state": "working", "ready": True, "address": "agent@laptop-a", "observed_at": 1795000000000,
+        "attention": {"state": "working", "stop_reason": None, "not_supported": [], "refused_permissions": 0,
+                      "stall": {"reason": "provider_refusal", "last_activity": 1795000000}},
+    }
+    state.executor_view = {
+        "node": "laptop-a", "delivery": "live", "observed_at": 1795000000000,
+        "available": {"state": "ok"}, "truncated": False, "sessions": [session], "templates": [],
+    }
+    owner = browser.new_context()
+    page = owner.new_page()
+    start = len(state.client_frames)
+    page.goto(f"{origin}/", wait_until="domcontentloaded")
+    page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
+    page.get_by_role("button", name="Channel", exact=True).click()
+    ws = state.ws_conns[-1]
+    event = {"sequence": 10, "observed_at": 1795000000, "persisted_at": 1795000000,
+             "kind": "message_recorded", "from": "agent@laptop-a", "to": "agent@desktop-b",
+             "message_id": "nav-message", "available": "not_recorded"}
+    ws_send_text(ws, json.dumps({
+        "v": 1, "type": "event", "sub": "fleet", "seq": 10, "cursor": "nav-exchange",
+        "at": 1795000000000, "delta": {"kind": "exchange", "node": "laptop-a", "event": event},
+    }))
+    row = page.locator("[data-channel-message='nav-message']")
+    for node in ("laptop-a", "desktop-b"):
+        participant = row.get_by_role("button", name=f"Shared label (agent@{node})", exact=True)
+        participant.focus()
+        page.keyboard.press("Enter")
+        expect(page.locator("[data-session-panel='endpoint']")).to_contain_text(f"agent@{node}")
+        expect(participant).to_be_focused()
+    # A tab switch keeps the selected session. Requests polls the fixed set of executor slots.
+    page.get_by_role("button", name="Requests", exact=True).click()
+    expect(page.locator("[data-session-panel='endpoint']")).to_contain_text("agent@desktop-b")
+    stall = page.locator("[data-executor-stall='laptop-a:nav-work:1']")
+    stall.get_by_role("button", name="Session detail").click()
+    panel = page.locator("[data-session-panel='executor']")
+    expect(panel).to_contain_text("nav-work#1")
+    sub = next(frame["sub"] for frame in state.client_frames[start:]
+               if frame.get("scope") == {"kind": "executor", "node": "laptop-a"})
+    replacement = {**state.executor_view, "sessions": [{**session, "generation": 2, "team_id": "NEW-GENERATION"}]}
+    ws_send_text(ws, json.dumps({
+        "v": 1, "type": "event", "sub": sub, "seq": 1, "cursor": "nav-replacement",
+        "at": 1795000001000, "delta": {"kind": "executor_changed", **replacement},
+    }))
+    expect(panel.get_by_role("heading", name="Session unavailable")).to_be_visible()
+    expect(panel).not_to_contain_text("NEW-GENERATION")
+    active = set()
+    for frame in state.client_frames[start:]:
+        if frame.get("type") == "subscribe":
+            active.add(frame["sub"])
+            assert len(active) <= 16, frame
+        elif frame.get("type") == "unsubscribe":
+            active.discard(frame["sub"])
+    assert len(active) == 16, active
+    owner.close()
+
+    state.scenario = "requests_viewer"
+    viewer = browser.new_context()
+    page = viewer.new_page()
+    start = len(state.client_frames)
+    page.goto(f"{origin}/#live/laptop-a/nav-work/2", wait_until="domcontentloaded")
+    page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
+    page.get_by_role("button", name="Requests", exact=True).click()
+    page.locator("[data-request-id='nav_request']").get_by_role("button", name="Session detail").click()
+    expect(page.locator("[data-session-panel='endpoint']")).to_contain_text("agent@desktop-b")
+    expect(page.locator("[data-session-panel='executor'], [data-executor-stall]")).to_have_count(0)
+    assert not [frame for frame in state.client_frames[start:]
+                if frame.get("scope", {}).get("kind") in {"executor", "live_view"}]
+    viewer.close()
+    state.scenario = "normal"
+    state.exact_navigation = False
+    state.grant_executor = False
+    state.executor_view = None
+    print("Exact session navigation, replacement fence, keyboard focus and subscription cap PASS")
 
 
 def check_control_states(browser, origin, state):
@@ -1117,6 +1226,7 @@ def main():
 
                     check_control_states(browser, origin, state)
                     check_requests(browser, origin, state)
+                    check_exact_navigation(browser, origin, state)
 
                     # WR-1, WR-2, WR-6, WR-7 under bypass_csp=False and True
                     state.scenario = "auth_ssr_fixture"
