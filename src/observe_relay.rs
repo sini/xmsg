@@ -2396,7 +2396,17 @@ async fn leaf_read(
                         query.private_counterparty,
                     )
                     .ok_or(Failure::Denied)?;
-                    let mut released = Vec::with_capacity(held_items.len());
+                    drop(db);
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    io_controls.before_emit.pause_blocking();
+                    let db = source.db.lock().map_err(|_| Failure::Unreachable)?;
+                    let Some(config) = crate::public_selection::stored_config(&db)
+                        .map_err(|_| Failure::Unreachable)?
+                    else {
+                        return Err(Failure::Denied);
+                    };
+                    let held_count = held_items.len();
+                    let mut released = Vec::with_capacity(held_count);
                     for (item, held) in held_items {
                         if held
                             .release(&db, &config)
@@ -2407,6 +2417,9 @@ async fn leaf_read(
                     }
                     if released.is_empty() {
                         return Err(Failure::Denied);
+                    }
+                    if released.len() < held_count {
+                        payload.has_more = false;
                     }
                     payload.replies = released;
                     tracing::info!(
