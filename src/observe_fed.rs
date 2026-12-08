@@ -865,20 +865,28 @@ async fn reply_inner(
         let held_count = held_items.len();
         #[cfg(any(test, feature = "test-hooks"))]
         test_hooks::controls(&state.fed).before_emit.pause().await;
-        let released = tokio::task::spawn_blocking(move || {
+        let audit_reader = state.fed.clone();
+        let (released, audited_keys) = tokio::task::spawn_blocking(move || {
             let db = release_reader.db.lock().map_err(|_| unavailable())?;
             let Some(config) =
                 crate::public_selection::stored_config(&db).map_err(|_| unavailable())?
             else {
-                return Ok::<_, AppError>(Vec::new());
+                return Ok::<_, AppError>((Vec::new(), Vec::new()));
             };
             let mut out = Vec::with_capacity(held_items.len());
+            let mut keys = Vec::new();
             for (item, held) in held_items {
+                let item_keys = held.parties().to_vec();
                 if held.release(&db, &config).map_err(|_| unavailable())? {
                     out.push(item);
+                    for k in item_keys {
+                        if !keys.contains(&k) {
+                            keys.push(k);
+                        }
+                    }
                 }
             }
-            Ok(out)
+            Ok((out, keys))
         })
         .await
         .map_err(|_| unavailable())??;
@@ -889,6 +897,28 @@ async fn reply_inner(
             payload.has_more = false;
         }
         payload.replies = released;
+        let body_bytes = serde_json::to_vec(&payload).map_err(|_| unavailable())?;
+        let byte_len = body_bytes.len();
+        let audit_peer = admission.peer.clone();
+        tokio::task::spawn_blocking(move || {
+            let db = audit_reader.db.lock().map_err(|_| unavailable())?;
+            let now = crate::storage::now_epoch_secs();
+            for k in &audited_keys {
+                crate::public_selection::record_public_read(
+                    &db,
+                    &audit_peer,
+                    &k.session_id,
+                    &k.generation,
+                    "ok",
+                    byte_len,
+                    now,
+                )
+                .map_err(|_| unavailable())?;
+            }
+            Ok::<_, AppError>(())
+        })
+        .await
+        .map_err(|_| unavailable())??;
         tracing::info!(
             peer = %admission.peer,
             message_id = %query.message_id,
@@ -898,8 +928,14 @@ async fn reply_inner(
             has_more = payload.has_more,
             "observe public reply read"
         );
-        let response = Json(payload).into_response();
-        return Ok(response);
+        return Ok((
+            [
+                ("content-type", "application/json"),
+                ("cache-control", "no-store"),
+            ],
+            body_bytes,
+        )
+            .into_response());
     }
     let payload = tokio::task::spawn_blocking(move || {
         let _slot = slot;

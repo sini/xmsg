@@ -257,7 +257,7 @@ impl Node {
         &self,
         fs: &FedState,
         session: &str,
-    ) -> Result<(Binding, u64, Option<u64>), ReadError> {
+    ) -> Result<(Binding, u64, Option<u64>, crate::public_selection::Key), ReadError> {
         use crate::public_selection::{self, Activation, Harness, Key, Verdict};
         let (binding, key, harness, ended) = match self.resolve(fs, session) {
             Ok(binding) => {
@@ -361,7 +361,7 @@ impl Node {
         } else {
             None
         };
-        Ok((binding, cut, end_cut))
+        Ok((binding, cut, end_cut, key))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -507,10 +507,11 @@ pub(crate) fn read_page(
     audit(fs, peer, query, "started", 0)?;
     let result = (|| {
         let is_public = query.audience == crate::observe_export::Audience::Public;
-        let (binding, cut, end_cut) = if is_public {
-            node.resolve_public(fs, &query.session)?
+        let (binding, cut, end_cut, public_key) = if is_public {
+            let (b, c, ec, k) = node.resolve_public(fs, &query.session)?;
+            (b, c, ec, Some(k))
         } else {
-            (node.resolve(fs, &query.session)?, 0, None)
+            (node.resolve(fs, &query.session)?, 0, None, None)
         };
         let identity = match &binding {
             Binding::Codex(generation) | Binding::EndedCodex { generation, .. } => {
@@ -539,7 +540,7 @@ pub(crate) fn read_page(
         let recheck_ok = if is_public {
             node.resolve_public(fs, &query.session)
                 .ok()
-                .is_some_and(|(b, c, ec)| b == binding && c == cut && ec == end_cut)
+                .is_some_and(|(b, c, ec, _)| b == binding && c == cut && ec == end_cut)
         } else {
             node.resolve(fs, &query.session)
                 .ok()
@@ -547,6 +548,19 @@ pub(crate) fn read_page(
         };
         if body.len() > transcript::WIRE_PAGE_BYTES || !recheck_ok || !current() {
             return Err(ReadError::Changed);
+        }
+        if let Some(key) = public_key {
+            let db = fs.db.lock().map_err(|_| ReadError::Unavailable)?;
+            crate::public_selection::record_public_read(
+                &db,
+                peer,
+                &key.session_id,
+                &key.generation,
+                "ok",
+                body.len(),
+                crate::storage::now_epoch_secs(),
+            )
+            .map_err(|_| ReadError::Unavailable)?;
         }
         Ok(body)
     })();

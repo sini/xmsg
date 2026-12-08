@@ -40,6 +40,8 @@ pub(crate) struct CommunityConfig {
     pub content_page_max_bytes: usize,
     pub content_bytes_per_principal_per_min: usize,
     pub content_bytes_per_minute: usize,
+    pub audit_retention_days: u64,
+    pub audit_max_rows: usize,
 }
 
 impl Default for CommunityConfig {
@@ -65,6 +67,8 @@ impl Default for CommunityConfig {
             content_page_max_bytes: 64 * 1024,
             content_bytes_per_principal_per_min: 512 * 1024,
             content_bytes_per_minute: 4 * 1024 * 1024,
+            audit_retention_days: 30,
+            audit_max_rows: 50_000,
         }
     }
 }
@@ -86,6 +90,8 @@ impl CommunityConfig {
             && self.content_page_max_bytes >= crate::transcript::WIRE_PAGE_BYTES
             && self.content_bytes_per_principal_per_min >= self.content_page_max_bytes
             && self.content_bytes_per_minute >= self.content_bytes_per_principal_per_min
+            && (1..=3_650).contains(&self.audit_retention_days)
+            && self.audit_max_rows > 0
     }
 }
 
@@ -106,6 +112,24 @@ CREATE TABLE IF NOT EXISTS community_records (
 );
 CREATE INDEX IF NOT EXISTS community_records_identity
     ON community_records(provider, issuer, subject);
+CREATE TABLE IF NOT EXISTS community_reads (
+    principal TEXT NOT NULL,
+    path TEXT NOT NULL,
+    node TEXT NOT NULL,
+    target TEXT NOT NULL,
+    minute INTEGER NOT NULL,
+    outcome TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    bytes INTEGER NOT NULL,
+    last_at INTEGER NOT NULL,
+    PRIMARY KEY(principal, path, node, target, minute, outcome)
+);
+CREATE INDEX IF NOT EXISTS community_reads_minute
+    ON community_reads(minute, last_at);
+CREATE TABLE IF NOT EXISTS community_audit_meta (
+    key TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);
 ";
 
 pub(crate) fn valid_provider_id(id: &str) -> bool {
@@ -128,7 +152,8 @@ fn tombstoned(conn: &Connection, provider: &str, issuer: &str, subject: &str) ->
     )?)
 }
 
-/// Deletes principal rows idle past the purge horizon. Tombstones are never purged.
+/// Deletes principal rows idle past the purge horizon and prunes `community_reads`.
+/// Tombstones are never purged.
 pub(super) fn purge(tx: &Transaction<'_>, config: &CommunityConfig, at: i64) -> Result<()> {
     let horizon = at.saturating_sub(config.idle_purge_days.saturating_mul(86_400) as i64);
     let purged = tx.execute(
@@ -141,7 +166,80 @@ pub(super) fn purge(tx: &Transaction<'_>, config: &CommunityConfig, at: i64) -> 
             params![at, purged.to_string()],
         )?;
     }
+    let _ = prune_reads(tx, config, at)?;
     Ok(())
+}
+
+pub(super) struct CommunityRead<'a> {
+    pub(super) principal: &'a str,
+    pub(super) path: &'a str,
+    pub(super) node: &'a str,
+    pub(super) target: &'a str,
+    pub(super) bytes: usize,
+    pub(super) outcome: &'a str,
+    pub(super) at: i64,
+}
+
+pub(super) fn record_read(conn: &Connection, read: &CommunityRead<'_>) -> Result<()> {
+    let minute = read.at.div_euclid(60);
+    let byte_count = i64::try_from(read.bytes).unwrap_or(i64::MAX);
+    conn.execute(
+        "INSERT INTO community_reads(principal, path, node, target, minute, outcome, count, bytes, last_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)
+         ON CONFLICT(principal, path, node, target, minute, outcome) DO UPDATE SET
+             count = count + 1,
+             bytes = bytes + excluded.bytes,
+             last_at = CASE WHEN excluded.last_at > last_at THEN excluded.last_at ELSE last_at END",
+        params![
+            read.principal,
+            read.path,
+            read.node,
+            read.target,
+            minute,
+            read.outcome,
+            byte_count,
+            read.at
+        ],
+    )?;
+    Ok(())
+}
+
+pub(super) fn prune_reads(conn: &Connection, config: &CommunityConfig, at: i64) -> Result<usize> {
+    let horizon = at.saturating_sub(config.audit_retention_days.saturating_mul(86_400) as i64);
+    let mut pruned = conn.execute("DELETE FROM community_reads WHERE last_at < ?1", [horizon])?;
+    let total: i64 = conn.query_row("SELECT COUNT(*) FROM community_reads", [], |r| r.get(0))?;
+    let cap = i64::try_from(config.audit_max_rows).unwrap_or(i64::MAX);
+    if total > cap {
+        let excess = total - cap;
+        pruned += conn.execute(
+            "DELETE FROM community_reads WHERE rowid IN (
+                 SELECT rowid FROM community_reads
+                 ORDER BY last_at ASC, minute ASC, rowid ASC
+                 LIMIT ?1
+             )",
+            [excess],
+        )?;
+    }
+    if pruned > 0 {
+        conn.execute(
+            "INSERT INTO community_audit_meta(key, value) VALUES ('community_reads_pruned', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = value + excluded.value",
+            [i64::try_from(pruned).unwrap_or(i64::MAX)],
+        )?;
+    }
+    Ok(pruned)
+}
+
+#[cfg(test)]
+pub(super) fn reads_pruned(conn: &Connection) -> Result<u64> {
+    let count: Option<i64> = conn
+        .query_row(
+            "SELECT value FROM community_audit_meta WHERE key = 'community_reads_pruned'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(count.unwrap_or(0).max(0) as u64)
 }
 
 /// `community.enable = false` revokes every community record at apply.

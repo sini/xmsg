@@ -375,23 +375,14 @@ pub(super) async fn capture_public(
         hub.budgets
             .take_community_read(&current, &issuer.config.community)
             .map_err(|_| Code::RateLimited)?;
-        let page = hub.harness_pages.start_public(
+        hub.harness_pages.start_public(
             &current,
             &node,
             &session,
             &route,
             cursor.as_deref(),
             remaining(lease_at, &current),
-        )?;
-        audit(
-            &state,
-            &current,
-            &node,
-            &session,
-            "harness_transcript_intent",
-            &format!("started:{}", page.0.page),
-        )?;
-        page
+        )?
     };
     let query = crate::harness_transcript::Query {
         session: session.clone(),
@@ -405,14 +396,14 @@ pub(super) async fn capture_public(
         Ok(page) => page,
         Err(error) => {
             let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
-            audit(
-                &state,
+            let _ = state.audit_community_read(
                 record,
+                "harness_transcript",
                 &node,
                 &session,
-                "harness_transcript_complete",
-                &format!("refused:{}", query.page),
-            )?;
+                0,
+                "refused",
+            );
             return Err(match error {
                 Error::EndpointNotFound
                 | Error::Denied
@@ -469,15 +460,16 @@ impl Capture {
         {
             return Err(super::request::Code::RateLimited);
         }
-        if audit(
-            state,
-            &current,
-            &self.node,
-            &self.session,
-            "harness_transcript_complete",
-            &format!("ok:{}:{bytes}", self.index),
-        )
-        .is_err()
+        if state
+            .audit_community_read(
+                &current,
+                "harness_transcript",
+                &self.node,
+                &self.session,
+                bytes,
+                "ok",
+            )
+            .is_err()
         {
             return Err(super::request::Code::NotFoundOrDenied);
         }

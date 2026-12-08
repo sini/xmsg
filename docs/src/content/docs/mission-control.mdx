@@ -527,7 +527,14 @@ public-selection config) with a separate `observe-public:<peer>` rate bucket and
 separate `public_readers` harness lock so direct and leaf owner exports do not
 contend with community traffic. (On relayed reads, the hub's per-leaf
 single-flight pair and waiter slots are still shared, so a public relayed read
-can make an owner relayed read to the same leaf return Busy for up to 5 s.) Setting `enable` back to `false` revokes every community session at the
+can make an owner relayed read to the same leaf return Busy for up to 5 s.)
+Community reads are audited in `community_reads` (collector, coalesced per
+`(principal, path, node, target, minute, outcome)`) and `public_read_audit`
+(node, coalesced per `(peer, session_id, generation, minute, outcome)`); both
+commit before any bytes are released, keep rows for 30 days
+(`audit_retention_days`), and prune oldest-first above `audit_max_rows` (default
+50000) with a durable prune counter. Logins, revocations, purges, withdrawals,
+Mission Control overrides, and provider digest changes are audited per event. Setting `enable` back to `false` revokes every community session at the
 next start.
 
 The planned `public_roster` WebSocket capability shows selected generations and

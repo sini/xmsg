@@ -307,6 +307,23 @@ CREATE TABLE IF NOT EXISTS public_override_audit (
     action TEXT NOT NULL,
     activation TEXT NOT NULL,
     outcome TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS public_read_audit (
+    peer TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    minute INTEGER NOT NULL,
+    outcome TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    bytes INTEGER NOT NULL,
+    last_at INTEGER NOT NULL,
+    PRIMARY KEY(peer, session_id, generation, minute, outcome)
+);
+CREATE INDEX IF NOT EXISTS public_read_audit_minute
+    ON public_read_audit(minute, last_at);
+CREATE TABLE IF NOT EXISTS public_read_audit_meta (
+    key TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
 );";
 
 #[derive(Debug, thiserror::Error)]
@@ -1065,6 +1082,11 @@ pub fn reconcile(
             }
             (false, Some(_)) => {
                 close_interval(&tx, &key, now)?;
+                tx.execute(
+                    "INSERT INTO public_override_audit(at,peer,principal,session_id,generation,action,activation,outcome)
+                     VALUES (?1,'node','reconcile',?2,?3,'withdrawn','forward','closed')",
+                    params![now, key.session_id, key.generation],
+                )?;
                 changes.push(Change::Closed(key));
             }
             _ => {}
@@ -1423,11 +1445,90 @@ impl Held {
         }))
     }
 
+    pub fn parties(&self) -> &[Key] {
+        &self.parties
+    }
+
     /// The release recheck: a page fetched while its interval was open is released only if
     /// it is still releasable at release.
     pub fn release(self, conn: &Connection, config: &Config) -> rusqlite::Result<bool> {
         releasable(conn, config, &self.record, &self.parties)
     }
+}
+
+pub const DEFAULT_AUDIT_RETENTION_DAYS: u64 = 30;
+pub const DEFAULT_AUDIT_MAX_ROWS: usize = 50_000;
+
+/// Coalesces a node public read into `public_read_audit` per `(peer, session, generation, minute, outcome)`.
+pub fn record_public_read(
+    conn: &Connection,
+    peer: &str,
+    session_id: &str,
+    generation: &str,
+    outcome: &str,
+    bytes: usize,
+    at: i64,
+) -> rusqlite::Result<()> {
+    let minute = at.div_euclid(60);
+    let byte_count = i64::try_from(bytes).unwrap_or(i64::MAX);
+    conn.execute(
+        "INSERT INTO public_read_audit(peer, session_id, generation, minute, outcome, count, bytes, last_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)
+         ON CONFLICT(peer, session_id, generation, minute, outcome) DO UPDATE SET
+             count = count + 1,
+             bytes = bytes + excluded.bytes,
+             last_at = CASE WHEN excluded.last_at > last_at THEN excluded.last_at ELSE last_at END",
+        params![peer, session_id, generation, minute, outcome, byte_count, at],
+    )?;
+    Ok(())
+}
+
+/// Prunes `public_read_audit` rows older than `retention_days` and oldest-first above `max_rows`.
+pub fn prune_public_read_audit(
+    conn: &mut Connection,
+    retention_days: u64,
+    max_rows: usize,
+    at: i64,
+) -> rusqlite::Result<usize> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let horizon = at.saturating_sub(retention_days.saturating_mul(86_400) as i64);
+    let mut pruned = tx.execute(
+        "DELETE FROM public_read_audit WHERE last_at < ?1",
+        [horizon],
+    )?;
+    let total: i64 = tx.query_row("SELECT COUNT(*) FROM public_read_audit", [], |r| r.get(0))?;
+    let cap = i64::try_from(max_rows).unwrap_or(i64::MAX);
+    if total > cap {
+        let excess = total - cap;
+        pruned += tx.execute(
+            "DELETE FROM public_read_audit WHERE rowid IN (
+                 SELECT rowid FROM public_read_audit
+                 ORDER BY last_at ASC, minute ASC, rowid ASC
+                 LIMIT ?1
+             )",
+            [excess],
+        )?;
+    }
+    if pruned > 0 {
+        tx.execute(
+            "INSERT INTO public_read_audit_meta(key, value) VALUES ('public_read_audit_pruned', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = value + excluded.value",
+            [i64::try_from(pruned).unwrap_or(i64::MAX)],
+        )?;
+    }
+    tx.commit()?;
+    Ok(pruned)
+}
+
+pub fn public_read_audit_pruned(conn: &Connection) -> rusqlite::Result<u64> {
+    let count: Option<i64> = conn
+        .query_row(
+            "SELECT value FROM public_read_audit_meta WHERE key = 'public_read_audit_pruned'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(count.unwrap_or(0).max(0) as u64)
 }
 
 /// The CLI actor: the caller's `(uid, pid, exe)`. Attribution, not a boundary.
