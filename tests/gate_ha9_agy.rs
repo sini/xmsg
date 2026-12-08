@@ -1932,6 +1932,12 @@ fn create_fake_agy_db(convs_dir: &Path, cascade: &str) -> rusqlite::Connection {
     conn
 }
 
+/// The agy conversations directory, canonical: `transcript_fs::open_owned_directory` walks
+/// from `/` with `O_NOFOLLOW`, and a macOS tempdir sits under the `/var -> private/var` symlink.
+fn conversations_dir(h: &AgyTestHarness) -> PathBuf {
+    h._tmp.path().canonicalize().unwrap().join("conversations")
+}
+
 fn install_agy_capture(h: &AgyTestHarness) -> PathBuf {
     let log_path = h._tmp.path().join("agy-delivered.log");
     let script = format!(
@@ -1974,7 +1980,7 @@ fn register_fake_agy(h: &AgyTestHarness, session_key: &str, pid: u32, starttime:
 #[tokio::test]
 async fn agy_awaited_reply_notifies_once_after_plan_and_fatal_step17() {
     let h = AgyTestHarness::start().await;
-    let convs_dir = h._tmp.path().join("conversations");
+    let convs_dir = conversations_dir(&h);
     let db = create_fake_agy_db(&convs_dir, RECIP_UUID);
     xmsg::harness_transcript::install(
         &h.state.db,
@@ -2066,7 +2072,7 @@ async fn agy_awaited_reply_notifies_once_after_plan_and_fatal_step17() {
 #[tokio::test]
 async fn agy_awaited_reply_recoverable_step17_and_new_turn_suppress_notice_and_withhold_canaries() {
     let h = AgyTestHarness::start().await;
-    let convs_dir = h._tmp.path().join("conversations");
+    let convs_dir = conversations_dir(&h);
     let db = create_fake_agy_db(&convs_dir, RECIP_UUID);
     xmsg::harness_transcript::install(
         &h.state.db,
@@ -2271,7 +2277,7 @@ fn g_ins(db: &rusqlite::Connection, idx: i64, kind: i64, payload: Vec<u8>) {
 
 async fn g_env() -> (AgyTestHarness, PathBuf) {
     let h = AgyTestHarness::start().await;
-    let convs = h._tmp.path().join("conversations");
+    let convs = conversations_dir(&h);
     fs::create_dir_all(&convs).unwrap();
     fs::set_permissions(&convs, fs::Permissions::from_mode(0o700)).unwrap();
     xmsg::harness_transcript::install(
