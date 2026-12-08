@@ -62,16 +62,19 @@ async function runTest1() {
   const mockPi = new MockExtensionAPI();
   extensionDefault(mockPi);
 
-  assert.equal(mockPi.tools.length, 4);
+  assert.equal(mockPi.tools.length, 5);
   const toolNames = mockPi.tools.map((t) => t.name);
   assert.ok(toolNames.includes("list"), "list tool must be registered");
   assert.ok(toolNames.includes("send"), "send tool must be registered");
   assert.ok(toolNames.includes("reply"), "reply tool must be registered");
   assert.ok(toolNames.includes("replies"), "replies tool must be registered");
 
+  assert.ok(toolNames.includes("release_awaited"));
+
   const sendTool = mockPi.tools.find((t) => t.name === "send");
   assert.ok(sendTool.parameters.properties.to);
   assert.ok(sendTool.parameters.properties.text);
+  assert.equal(sendTool.parameters.properties.awaits_reply.type, "boolean");
   assert.equal(sendTool.parameters.properties.push_replies, undefined);
   assert.equal(sendTool.parameters.properties.ref, undefined);
 
@@ -81,6 +84,7 @@ async function runTest1() {
   assert.equal(replyTool.parameters.type, "object");
   assert.ok(replyTool.parameters.properties.message_id);
   assert.ok(replyTool.parameters.properties.text);
+  assert.equal(replyTool.parameters.properties.completes.type, "boolean");
   console.log("✔ Test 1 passed: Pi extension registers 'list', 'send', and 'reply' tools with valid schemas");
 }
 
@@ -207,6 +211,8 @@ async function runTest3() {
               outcome: "delivered",
             }) + "\n"
           );
+        } else if (receivedReq.action === "release_awaited") {
+          socket.write(JSON.stringify({ status: "ok" }) + "\n");
         } else if (receivedReq.action === "replies") {
           socket.write(
             JSON.stringify({
@@ -264,7 +270,7 @@ async function runTest3() {
   // 1. Successful reply over agent.sock
   const result1 = await replyTool.execute(
     "call-1",
-    { message_id: "msg-valid", text: "Hello from Pi!" },
+    { message_id: "msg-valid", text: "Hello from Pi!", completes: true },
     undefined,
     undefined,
     { sessionManager: { getSessionId: () => "pi-sess-replier" } },
@@ -275,6 +281,7 @@ async function runTest3() {
   assert.equal(receivedReq.message_id, "msg-valid");
   assert.equal(receivedReq.messageId, undefined);
   assert.equal(receivedReq.text, "Hello from Pi!");
+  assert.equal(receivedReq.completes, true);
   assert.equal(result1.content[0].text, "Reply sent (seq 1)");
   assert.equal(result1.details.seq, 1);
 
@@ -310,6 +317,13 @@ async function runTest3() {
   assert.deepEqual(Object.keys(receivedReq).sort(), ["action", "schema_version", "text", "to"]);
   assert.equal(result3.details.address, "victim-session@node");
   assert.equal(result3.details.message_id, "msg-sent-1");
+
+  await sendTool.execute("call-awaited", { to: "victim-session", text: "Awaited", awaits_reply: true });
+  assert.equal(receivedReq.awaits_reply, true);
+  bridge.registerReleaseAwaitedTool();
+  const releaseTool = mockPi.tools.find((t) => t.name === "release_awaited");
+  await releaseTool.execute("call-release", { message_id: "msg-sent-1" });
+  assert.deepEqual(receivedReq, { action: "release_awaited", schema_version: 2, message_id: "msg-sent-1" });
 
   // 4. Successful replies over agent.sock with schema_version: 2
   bridge.registerRepliesTool();

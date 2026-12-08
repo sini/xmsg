@@ -300,12 +300,16 @@ impl<K: Clone + Eq, B: Clone + Eq> Pager<K, B> {
         verify: impl FnOnce(&B) -> Result<(), ReadError>,
         project: impl Fn(&Value) -> Result<Record, ReadError>,
     ) -> Result<Page, ReadError> {
-        self.read_records(scope, key, cursor, min_start, max_end, open, verify, |line| {
-            match serde_json::from_slice::<Value>(line) {
-                Ok(row) => project(&row),
-                Err(_) => Ok(Record::Malformed),
-            }
-        })
+        self.read_records(
+            scope,
+            key,
+            cursor,
+            min_start,
+            max_end,
+            open,
+            verify,
+            |line| decode_record(line, &project),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -387,6 +391,19 @@ impl<K: Clone + Eq, B: Clone + Eq> Pager<K, B> {
     }
 }
 
+pub(crate) fn decode_record(
+    line: &[u8],
+    project: impl Fn(&Value) -> Result<Record, ReadError>,
+) -> Result<Record, ReadError> {
+    if line.len() > RECORD_BYTES {
+        return Ok(Record::Oversized);
+    }
+    match serde_json::from_slice::<Value>(line) {
+        Ok(row) => project(&row),
+        Err(_) => Ok(Record::Malformed),
+    }
+}
+
 fn project_page(
     window: Window,
     bytes: &[u8],
@@ -416,37 +433,33 @@ fn project_page(
             .position(|byte| *byte == b'\n')
             .unwrap();
         let line = &bytes[position.byte..position.byte + record_len];
-        if record_len > RECORD_BYTES {
-            page.oversized_records += 1;
-        } else {
-            let events = match project(line)? {
-                Record::Events(events) => events,
-                Record::Oversized => {
-                    page.oversized_records += 1;
-                    position.byte += record_len + 1;
-                    continue;
-                }
-                Record::Malformed => {
-                    page.malformed_records += 1;
-                    position.byte += record_len + 1;
-                    continue;
-                }
-            };
-            if events.is_empty() {
-                page.ignored_records += 1;
+        let events = match project(line)? {
+            Record::Events(events) => events,
+            Record::Oversized => {
+                page.oversized_records += 1;
+                position.byte += record_len + 1;
+                continue;
             }
-            for event in events.into_iter().skip(position.event) {
-                let cost = serde_json::to_vec(&event)
-                    .map_err(|_| ReadError::Unavailable)?
-                    .len()
-                    + 1;
-                if page.events.len() >= PAGE_EVENTS || encoded + cost > PAGE_EVENT_BYTES {
-                    break 'records;
-                }
-                encoded += cost;
-                page.events.push(event);
-                position.event += 1;
+            Record::Malformed => {
+                page.malformed_records += 1;
+                position.byte += record_len + 1;
+                continue;
             }
+        };
+        if events.is_empty() {
+            page.ignored_records += 1;
+        }
+        for event in events.into_iter().skip(position.event) {
+            let cost = serde_json::to_vec(&event)
+                .map_err(|_| ReadError::Unavailable)?
+                .len()
+                + 1;
+            if page.events.len() >= PAGE_EVENTS || encoded + cost > PAGE_EVENT_BYTES {
+                break 'records;
+            }
+            encoded += cost;
+            page.events.push(event);
+            position.event += 1;
         }
         position.byte += record_len + 1;
         position.event = 0;

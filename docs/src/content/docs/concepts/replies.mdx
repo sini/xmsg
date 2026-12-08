@@ -179,10 +179,10 @@ define these paths and the retry window.
 On the same node, send a brief with `awaits_reply: true` to track whether the recipient
 reports completion. A plan or check-in keeps the assignment open. As the recipient,
 set `completes: true` when replying to the brief or a descendant in its reply thread.
-The original sender can close the assignment with `withdraw(message_id)`.
+The original sender can close the assignment with `release_awaited(message_id)`.
 
 If a delivered assignment stays open when an unmanaged Codex root goes idle, xmsg
 waits ten minutes by default and rechecks before sending a single notice to the
 original sender for that registration. The notice points to the assignment and
-contains no message text. A new turn, marked completion or withdrawal cancels
+contains no message text. A new turn, marked completion or sender release cancels
 the pending notice. Executor-managed sessions use their own stall detection.

@@ -1328,7 +1328,7 @@ pub(crate) async fn deliver_until(
         message_id,
         body,
         origin,
-        (None, expires_at, true),
+        (None, expires_at, true, false),
     )
     .await
 }
@@ -1375,7 +1375,27 @@ pub(crate) async fn deliver_with_in_reply_to_until(
         message_id,
         body,
         origin,
-        (in_reply_to, expires_at, false),
+        (in_reply_to, expires_at, false, false),
+    )
+    .await
+}
+
+pub(crate) async fn deliver_awaited_notice(
+    local: &Local<'_>,
+    target: &ResolvedTarget,
+    notice_id: &str,
+    body: &str,
+    node: &str,
+    message_id: &str,
+) -> Result<(String, String, &'static str), AppError> {
+    deliver_impl(
+        local,
+        target,
+        "xmsg",
+        notice_id,
+        body,
+        Origin::anonymous("xmsg", node),
+        (Some(message_id), None, false, true),
     )
     .await
 }
@@ -1387,7 +1407,12 @@ async fn deliver_impl(
     message_id: &str,
     body: &str,
     origin: Origin,
-    (in_reply_to, expires_at, check_expiry_ceiling): (Option<&str>, Option<i64>, bool),
+    (in_reply_to, expires_at, check_expiry_ceiling, notice): (
+        Option<&str>,
+        Option<i64>,
+        bool,
+        bool,
+    ),
 ) -> Result<(String, String, &'static str), AppError> {
     crate::fed::check_origin(&origin)?;
     crate::fed::validate_no_control_chars("from_name", from_name)?;
@@ -1397,10 +1422,17 @@ async fn deliver_impl(
         None => String::new(),
     };
     let attachment_summary = attachment_lines(local, message_id)?;
+    let reply_preamble = |irt| {
+        if notice {
+            format!("[xmsg] notice for message_id={irt} — message_id={message_id}")
+        } else {
+            format!("[xmsg] reply to message_id={irt} — message_id={message_id}; reply with the xmsg reply tool (tools: send, reply, list, replies)")
+        }
+    };
     let envelope_text = || {
         match in_reply_to {
         Some(irt) => format!(
-            "[xmsg] reply to message_id={irt} — message_id={message_id}; reply with the xmsg reply tool (tools: send, reply, list, replies){attachment_summary}\n\n{body}"
+            "{}{attachment_summary}\n\n{body}", reply_preamble(irt)
         ),
         None => format!(
             "[xmsg] from={from_name}{ref_part} message_id={message_id} — reply with the xmsg reply tool (tools: send, reply, list, replies){attachment_summary}\n\n{body}"
@@ -1488,7 +1520,7 @@ async fn deliver_impl(
             let subagent_envelope = || {
                 match in_reply_to {
                 Some(irt) => format!(
-                    "[xmsg] reply to message_id={irt} — message_id={message_id}; reply with the xmsg reply tool (tools: send, reply, list, replies)\n{subagent_header}\n\n{body}"
+                    "{}\n{subagent_header}\n{body}", reply_preamble(irt)
                 ),
                 None => format!(
                     "[xmsg] from={from_name}{ref_part} message_id={message_id} — reply with the xmsg reply tool (tools: send, reply, list, replies)\n{subagent_header}\n\n{body}"
@@ -3449,13 +3481,13 @@ async fn push_federated_reply(
 /// with the reply ID before the reply is pushed, a reply with a key another reply holds
 /// returns that reply (or, while it is still being pushed, its ID with `push_outcome`
 /// `pending` and `seq` 0), and a key whose reply failed is replied again, same reply ID.
-pub(crate) fn withdraw(
+pub(crate) fn release_awaited(
     state: &AppState,
     caller: &Session,
     message_id: &str,
 ) -> Result<(), AppError> {
     let db = state.db.lock().map_err(db_err)?;
-    if crate::awaited_reply::withdraw(&db, message_id, &caller.harness, &caller.session_id)
+    if crate::awaited_reply::release_awaited(&db, message_id, &caller.harness, &caller.session_id)
         .map_err(db_err)?
     {
         Ok(())

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::transcript::{event, Pager, Record, Source};
+use crate::transcript::{decode_record, event, Pager, Record, Source, RECORD_BYTES};
 pub use crate::transcript::{Event, EventKind, Page, ReadError, Role, TextField};
 
 use super::{open_readonly_rollout, CodexConfig, CodexStore};
@@ -37,10 +37,9 @@ impl Reader {
         min_byte: u64,
     ) -> Result<Page, ReadError> {
         self.read_projected(store, config, scope, root_id, cursor, min_byte, |line| {
-            match serde_json::from_slice::<Value>(line) {
-                Ok(row) => Ok(Record::Events(project_event(&row).into_iter().collect())),
-                Err(_) => Ok(Record::Malformed),
-            }
+            decode_record(line, |row| {
+                Ok(Record::Events(project_event(row).into_iter().collect()))
+            })
         })
     }
 
@@ -163,6 +162,17 @@ impl Reader {
 }
 
 fn project_turn_record(line: &[u8]) -> Result<Record, ReadError> {
+    if line.len() > RECORD_BYTES {
+        #[derive(serde::Deserialize)]
+        struct Kind<'a> {
+            #[serde(rename = "type")]
+            kind: &'a str,
+        }
+        return Ok(match serde_json::from_slice::<Kind<'_>>(line) {
+            Ok(row) if row.kind != "event_msg" => Record::Events(Vec::new()),
+            _ => Record::Oversized,
+        });
+    }
     #[derive(serde::Deserialize)]
     struct Row<'a> {
         #[serde(rename = "type")]

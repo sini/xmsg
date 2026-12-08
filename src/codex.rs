@@ -1329,6 +1329,7 @@ pub struct CodexRootEntry {
     pub label: String,
     pub cwd: Option<String>,
     pub registered_at: i64,
+    registered_at_ms: i64,
     pub rollout_dev: u64,
     pub rollout_ino: u64,
     pub watch: LockLeaseWatch,
@@ -1492,6 +1493,10 @@ impl CodexStore {
 
     pub(crate) fn transcript_generation(&self, root_id: &str) -> Option<u64> {
         self.roots.get(root_id).map(|root| root.generation)
+    }
+
+    pub(crate) fn transcript_registered_at_ms(&self, root_id: &str) -> Option<i64> {
+        self.roots.get(root_id).map(|root| root.registered_at_ms)
     }
 
     pub fn new(max_persisted_generation: u64, initially_revoked: HashSet<String>) -> Self {
@@ -1777,6 +1782,7 @@ impl CodexStore {
                     label: final_label,
                     cwd: final_cwd,
                     registered_at: crate::storage::now_epoch_secs(),
+                    registered_at_ms: chrono::Utc::now().timestamp_millis(),
                     rollout_dev: rollout_meta.rollout_dev,
                     rollout_ino: rollout_meta.rollout_ino,
                     watch,
@@ -1933,6 +1939,7 @@ impl CodexStore {
             label: final_label,
             cwd: final_cwd,
             registered_at: crate::storage::now_epoch_secs(),
+            registered_at_ms: chrono::Utc::now().timestamp_millis(),
             rollout_dev: rollout_meta.rollout_dev,
             rollout_ino: rollout_meta.rollout_ino,
             watch,
@@ -3591,6 +3598,7 @@ mod readonly_attribution_tests {
                 label: "fixture".into(),
                 cwd: None,
                 registered_at: 1,
+                registered_at_ms: 1_000,
                 rollout_dev: dev,
                 rollout_ino: ino,
                 watch,

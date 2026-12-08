@@ -51,7 +51,7 @@ pub(crate) fn complete(
     Ok(())
 }
 
-pub(crate) fn withdraw(
+pub(crate) fn release_awaited(
     db: &Connection,
     message_id: &str,
     sender_harness: &str,
@@ -107,7 +107,7 @@ struct Assignment {
 
 const ELIGIBLE: &str = "
     SELECT m.id, m.session_id, c.generation, m.return_harness AS sender_harness, m.return_session_id AS sender_id,
-           max(a.opened_at_ms, a.delivered_at_ms, coalesce(a.last_prompt_ms, 0)) AS after_ms, CASE WHEN a.stop_generation = c.generation THEN a.stop_turn_id END AS stop_turn_id
+           max(a.opened_at_ms, a.delivered_at_ms, coalesce(a.last_prompt_ms, 0), c.registered_at * 1000) AS after_ms, CASE WHEN a.stop_generation = c.generation THEN a.stop_turn_id END AS stop_turn_id
       FROM awaited_replies a
       JOIN messages m ON m.id = a.message_id
       JOIN codex_roots c ON c.root_id = m.session_id
@@ -154,6 +154,10 @@ fn current_boundary(state: &AppState, assignment: &Assignment) -> Option<Boundar
     if runtime.store.transcript_generation(&assignment.root) != Some(assignment.generation) {
         return None;
     }
+    let since = runtime
+        .store
+        .transcript_registered_at_ms(&assignment.root)?;
+    let after_ms = assignment.opened_ms.max(since);
     let config = &runtime.config;
 
     let mut reader = Reader::default();
@@ -176,7 +180,7 @@ fn current_boundary(state: &AppState, assignment: &Assignment) -> Option<Boundar
                 EventKind::TurnStarted | EventKind::TurnAborted => terminal = None,
                 EventKind::TurnCompleted { error, turn_id } => {
                     terminal = timestamp
-                        .filter(|completed_ms| *completed_ms > assignment.opened_ms)
+                        .filter(|completed_ms| *completed_ms > after_ms)
                         .filter(|_| {
                             error
                                 || turn_id.as_ref().is_some_and(|turn| {
@@ -250,14 +254,13 @@ async fn deliver(
     );
     let outcome = match tokio::time::timeout(
         Duration::from_secs(5),
-        crate::surface::deliver_with_in_reply_to(
+        crate::surface::deliver_awaited_notice(
             &state.local(),
             &target,
-            "xmsg",
             &notice_id,
             &body,
-            crate::client::Origin::anonymous("xmsg", &state.node_name),
-            Some(&assignment.id),
+            &state.node_name,
+            &assignment.id,
         ),
     )
     .await
@@ -294,6 +297,19 @@ impl Observation {
 
 /// Run one daemon-owned notice worker. Evidence and grace are scoped to this process.
 pub async fn run(state: Arc<AppState>, grace: Duration) {
+    run_worker(state, grace, |_| {}).await;
+}
+
+#[cfg(feature = "test-hooks")]
+pub async fn run_with_release_hook_for_test(
+    state: Arc<AppState>,
+    grace: Duration,
+    before_release: impl Fn(&str),
+) {
+    run_worker(state, grace, before_release).await;
+}
+
+async fn run_worker(state: Arc<AppState>, grace: Duration, before_release: impl Fn(&str)) {
     let mut cursor = String::new();
     let mut observations = std::collections::HashMap::<String, Observation>::new();
     let mut timer = tokio::time::interval(Duration::from_secs(2));
@@ -341,6 +357,7 @@ pub async fn run(state: Arc<AppState>, grace: Duration) {
                 continue;
             }
             let target = crate::http::resolve_target_session(&state, &assignment.sender_id).await;
+            before_release(&assignment.id);
             let state_for_read = state.clone();
             let assignment_for_read = assignment.clone();
             let still_idle = tokio::task::spawn_blocking(move || {
@@ -418,10 +435,10 @@ mod tests {
     }
 
     #[test]
-    fn claim_rechecks_generation_withdrawal_and_activity() {
+    fn claim_rechecks_generation_release_and_activity() {
         let db = delivered_assignment();
         let chosen = eligible(&db, "").unwrap().pop().unwrap();
-        assert!(!withdraw(&db, "brief", "codex", "worker").unwrap());
+        assert!(!release_awaited(&db, "brief", "codex", "worker").unwrap());
         db.execute(
             "UPDATE codex_roots SET generation=2 WHERE root_id='worker'",
             [],
@@ -442,7 +459,7 @@ mod tests {
         .unwrap();
         assert!(!claim(&db, &chosen).unwrap());
         db.execute("DELETE FROM codex_handoff", []).unwrap();
-        assert!(withdraw(&db, "brief", "codex", "lead").unwrap());
+        assert!(release_awaited(&db, "brief", "codex", "lead").unwrap());
         assert!(!claim(&db, &chosen).unwrap());
     }
 
