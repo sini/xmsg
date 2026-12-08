@@ -9923,9 +9923,9 @@ async fn awaited_reply_notifies_after_plan_and_errored_turn() {
         awaits_reply: true,
         attachments: Vec::new(),
         schema_version: None,
-        to,
         text: "synthetic brief".into(),
-        idempotency_key: Some("awaited-brief".into()),
+        idempotency_key: Some(format!("brief:{to}")),
+        to,
         as_agent: None,
         codex_session: Some(sender.into()),
         codex_thread: Some(sender.into()),
@@ -10043,4 +10043,23 @@ async fn awaited_reply_notifies_after_plan_and_errored_turn() {
     .await;
     worker.abort();
     assert_eq!(result.expect("one notice after the errored turn"), 1);
+    handle_codex_hook_frame(
+        &env.state,
+        &recipient_peer,
+        "SessionEnd",
+        None,
+        &json!({"session_id":recipient}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        handle_agent_frame(
+            &env.state,
+            &sender_peer,
+            send(format!("{recipient}@test.node"))
+        )
+        .await
+        .unwrap()["message_id"],
+        id
+    );
 }

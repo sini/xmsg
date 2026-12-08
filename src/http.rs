@@ -1138,6 +1138,10 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Ucre
 
 type PeerInfo = Option<axum::Extension<axum::extract::ConnectInfo<HttpPeer>>>;
 
+fn http_peer(peer: &PeerInfo) -> Option<&crate::process::PeerCred> {
+    peer.as_ref().and_then(|p| p.0 .0.peer.as_ref())
+}
+
 /// An HTTP caller (A15, AM-2). On `http.sock`, the caller's ancestry is walked to a session
 /// or service, and a traced caller acts as that sender; an untraced one is anonymous. With
 /// no peer credentials (TCP), the caller is the leaf principal in leaf mode and anonymous
@@ -1270,6 +1274,11 @@ async fn send_handler(
     }
     let req: SendRequest =
         serde_json::from_value(raw).map_err(|e| AppError::BadRequest(e.to_string()))?;
+    if req.awaits_reply && http_peer(&peer).is_none() {
+        return Err(AppError::BadRequest(
+            "awaits_reply requires a local reply-capable sender".into(),
+        ));
+    }
     let sender = http_sender(&state, &peer, req.from.as_deref()).await;
     let res = surface::send_with_awaited_reply(
         &state,
@@ -1289,6 +1298,9 @@ async fn withdraw_handler(
     peer: PeerInfo,
     AxumPath(id): AxumPath<String>,
 ) -> Result<StatusCode, AppError> {
+    if http_peer(&peer).is_none() {
+        return Err(AppError::NotRecipient(id));
+    }
     let Sender::Session(caller) = http_sender(&state, &peer, None).await else {
         return Err(AppError::NotRecipient(id));
     };
@@ -1303,6 +1315,9 @@ async fn reply_handler(
     body: Bytes,
 ) -> Result<Response, AppError> {
     let req: ReplyRequest = parse_json(&state, &body)?;
+    if req.completes && http_peer(&peer).is_none() {
+        return Err(AppError::NotRecipient(id));
+    }
     let caller = match http_sender(&state, &peer, None).await {
         Sender::Session(s) => s,
         Sender::Anonymous(_) => {
