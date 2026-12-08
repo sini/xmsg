@@ -321,7 +321,7 @@ def main():
     if sys.argv[1:] == ['--self-test']:
         print(json.dumps(self_controls(), sort_keys=True))
         return
-    if len(sys.argv) >= 2 and sys.argv[1] == '--validate-manifests':
+    if len(sys.argv) >= 2 and sys.argv[1] in ('--validate-manifests', '--check-anchors'):
         crate = Path(__file__).resolve().parent.parent
         root = crate.parent.parent
         paths = [Path(p) for p in sys.argv[2:]]

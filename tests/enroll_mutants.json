@@ -1357,7 +1357,7 @@
         "end": ""
       }
     ],
-    "expected_literal": "assertion failed: peers.get_peer_config(\"carol.lap\").is_none()"
+    "expected_literal": "expired admitted entry retained after mailbox drained"
   },
   {
     "label": "hub-bare-bundle-ambiguity",

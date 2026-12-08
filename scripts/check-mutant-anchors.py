@@ -8,6 +8,7 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[1]
 checks = [(script,) for script in sorted((root / "scripts").glob("*-mutants.py"))]
 checks += [
+    (root / "extensions/executor/scripts/control_faults.py",),
     (root / "tests/enroll_hub_mutants.py",),
     (root / "tests/enroll_mutants.py", "--cases", root / "tests/enroll_mutants.json"),
     (root / "tests/enroll_mutants.py", "--cases", root / "tests/e2e_mutants.json"),

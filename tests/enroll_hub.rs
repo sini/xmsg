@@ -271,6 +271,14 @@ fn expired_admitted_entry_is_pruned_only_when_mailbox_empty() {
     assert_eq!(peers.prune_admitted_clients(&db, 1).unwrap(), 0);
     storage::delete_peer_mailbox_message(&db, "carol.lap", "a").unwrap();
     assert_eq!(peers.prune_admitted_clients(&db, 1).unwrap(), 1);
+    assert!(
+        !peers
+            .admitted_clients
+            .read()
+            .unwrap()
+            .contains_key("spiffe://example.org/host/lap/user/carol"),
+        "expired admitted entry retained after mailbox drained"
+    );
     assert!(peers.get_peer_config("carol.lap").is_none());
 }
 
