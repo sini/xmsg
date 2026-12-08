@@ -2688,6 +2688,18 @@ pub async fn send_with_attachments(
     idempotency_key: Option<&str>,
     refs: &[AttachmentRef],
 ) -> Result<SendResult, AppError> {
+    send_with_awaited_reply(state, sender, to, text, idempotency_key, refs, false).await
+}
+
+pub(crate) async fn send_with_awaited_reply(
+    state: &Arc<AppState>,
+    sender: &Sender,
+    to: &str,
+    text: &str,
+    idempotency_key: Option<&str>,
+    refs: &[AttachmentRef],
+    awaits_reply: bool,
+) -> Result<SendResult, AppError> {
     send_impl(
         state,
         sender,
@@ -2695,7 +2707,7 @@ pub async fn send_with_attachments(
         text,
         idempotency_key,
         refs,
-        SendMode::Ordinary,
+        SendMode::Ordinary { awaits_reply },
     )
     .await
 }
@@ -2723,14 +2735,14 @@ pub(crate) async fn send_service(
 
 #[derive(Clone, Copy)]
 enum SendMode {
-    Ordinary,
+    Ordinary { awaits_reply: bool },
     Service(Option<i64>),
 }
 
 impl SendMode {
     fn expires_at(self) -> Option<i64> {
         match self {
-            Self::Ordinary => None,
+            Self::Ordinary { .. } => None,
             Self::Service(expires_at) => expires_at,
         }
     }
@@ -2765,6 +2777,42 @@ pub(crate) fn validate_service_expiry(expires_at: Option<i64>) -> Result<(), App
     Ok(())
 }
 
+fn resolve_send_node(state: &AppState, node: Option<&str>) -> Result<Option<String>, AppError> {
+    // `@node` scopes resolution to that node; a bare reference resolves over the view (XA6).
+    // A bare host (no '.') in `@node` resolves when exactly one node in view has that host;
+    // matching more than one is `ambiguous`, naming the candidates.
+    Ok(match (node, state.fed_state.as_ref()) {
+        (Some(n), _) if n == state.node_name => Some(state.node_name.clone()),
+        (Some(n), Some(fs)) if fs.current_peers().contains_name(n) => Some(n.to_string()),
+        (Some(n), fed_opt) if !n.contains('.') => {
+            let mut candidates = std::collections::BTreeSet::new();
+            if host_part(&state.node_name) == Some(n) {
+                candidates.insert(state.node_name.clone());
+            }
+            if let Some(fs) = fed_opt {
+                for k in peer_keys_for_host(&fs.current_peers(), n) {
+                    candidates.insert(k);
+                }
+            }
+            let candidates: Vec<String> = candidates.into_iter().collect();
+            if candidates.len() > 1 {
+                return Err(AppError::Ambiguous(format!(
+                    "ambiguous node '{n}': {}",
+                    candidates.join(", ")
+                )));
+            }
+            Some(
+                candidates
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| n.to_string()),
+            )
+        }
+        (Some(n), _) => Some(n.to_string()),
+        (None, _) => None,
+    })
+}
+
 async fn send_impl(
     state: &Arc<AppState>,
     sender: &Sender,
@@ -2793,12 +2841,39 @@ async fn send_impl(
             ));
         }
     }
+    if matches!(mode, SendMode::Ordinary { awaits_reply: true }) {
+        if matches!(sender, Sender::Anonymous(_)) || state.is_leaf() {
+            return Err(AppError::BadRequest(
+                "awaits_reply requires a local reply-capable sender".into(),
+            ));
+        }
+        let resolved_node = resolve_send_node(state, node)?;
+        let remote = match (resolved_node.as_deref(), state.fed_state.as_ref()) {
+            (Some(node), _) => node != state.node_name,
+            (None, Some(fed)) => !matches!(
+                crate::mesh::resolve(state, fed, target_ref).await?,
+                Dest::Local
+            ),
+            (None, None) => false,
+        };
+        if remote {
+            return Err(AppError::BadRequest(
+                "awaits_reply requires a same-node recipient".into(),
+            ));
+        }
+    }
     let from_name = sender.label(&state.node_name)?;
     let principal = sender.idempotency_principal();
     let refs = attachments::normalize_refs(refs, state.max_attachment_bytes)?;
     let digest = attachment_digest(&refs)?;
     let refs_digest = match mode {
-        SendMode::Ordinary => digest,
+        SendMode::Ordinary {
+            awaits_reply: false,
+        } => digest,
+        SendMode::Ordinary { awaits_reply: true } => Some(format!(
+            "awaits-reply:{}",
+            digest.as_deref().unwrap_or_default()
+        )),
         SendMode::Service(expires_at) => {
             // Existing text-only keys keep their original digest.
             let mut identity = match expires_at {
@@ -2926,101 +3001,73 @@ async fn deliver_send(
     let service_only = matches!(mode, SendMode::Service(_));
     let expires_at = mode.expires_at();
     validate_service_expiry(expires_at)?;
+    let awaits_reply = matches!(mode, SendMode::Ordinary { awaits_reply: true });
     prepare_attachment_refs(state, sender, refs).await?;
     let (target_ref, node) = parse_to(to)?;
     let from_name = from_name.to_string();
     let (ret_harness, ret_session_id) = sender.inbox();
     let now = storage::now_epoch_secs();
 
-    // `@node` scopes resolution to that node; a bare reference resolves over the view (XA6).
-    // A bare host (no '.') in `@node` resolves when exactly one node in view has that host;
-    // matching more than one is `ambiguous`, naming the candidates.
-    let resolved_node: Option<String> = match (node, state.fed_state.as_ref()) {
-        (Some(n), _) if n == state.node_name => Some(state.node_name.clone()),
-        (Some(n), Some(fs)) if fs.current_peers().contains_name(n) => Some(n.to_string()),
-        (Some(n), fed_opt) if !n.contains('.') => {
-            let mut candidates = std::collections::BTreeSet::new();
-            if host_part(&state.node_name) == Some(n) {
-                candidates.insert(state.node_name.clone());
-            }
-            if let Some(fs) = fed_opt {
-                for k in peer_keys_for_host(&fs.current_peers(), n) {
-                    candidates.insert(k);
+    let resolved_node = resolve_send_node(state, node)?;
+    let mut dest = if awaits_reply {
+        Dest::Local
+    } else {
+        match (resolved_node.as_deref(), state.fed_state.as_ref()) {
+            (Some(n), _) if n == state.node_name => Dest::Local,
+            (Some(n), Some(fs)) => {
+                let peers = fs.current_peers();
+                if peers.is_ambiguous_alias(n) {
+                    return Err(AppError::Ambiguous(format!(
+                        "node '{n}' has ambiguous identity patterns"
+                    )));
                 }
-            }
-            let candidates: Vec<String> = candidates.into_iter().collect();
-            if candidates.len() > 1 {
-                return Err(AppError::Ambiguous(format!(
-                    "ambiguous node '{n}': {}",
-                    candidates.join(", ")
-                )));
-            }
-            Some(
-                candidates
-                    .into_iter()
-                    .next()
-                    .unwrap_or_else(|| n.to_string()),
-            )
-        }
-        (Some(n), _) => Some(n.to_string()),
-        (None, _) => None,
-    };
+                let conflicts = crate::discovery::dial::identity_conflicts(fs, n);
+                if !conflicts.is_empty() {
+                    return Err(AppError::Ambiguous(format!(
+                        "node '{n}' has ambiguous identities: {}",
+                        conflicts.join(", ")
+                    )));
+                }
+                let is_direct = if let Some(peer) = peers.get(n) {
+                    crate::discovery::dial::is_direct(fs, peer)
+                } else {
+                    peers.get_peer_config(n).is_some()
+                };
 
-    let mut dest = match (resolved_node.as_deref(), state.fed_state.as_ref()) {
-        (Some(n), _) if n == state.node_name => Dest::Local,
-        (Some(n), Some(fs)) => {
-            let peers = fs.current_peers();
-            if peers.is_ambiguous_alias(n) {
-                return Err(AppError::Ambiguous(format!(
-                    "node '{n}' has ambiguous identity patterns"
-                )));
-            }
-            let conflicts = crate::discovery::dial::identity_conflicts(fs, n);
-            if !conflicts.is_empty() {
-                return Err(AppError::Ambiguous(format!(
-                    "node '{n}' has ambiguous identities: {}",
-                    conflicts.join(", ")
-                )));
-            }
-            let is_direct = if let Some(peer) = peers.get(n) {
-                crate::discovery::dial::is_direct(fs, peer)
-            } else {
-                peers.get_peer_config(n).is_some()
-            };
-
-            if is_direct {
-                Dest::Peer {
-                    node: peers.key_for(n).unwrap_or(n).to_string(),
-                    key: target_ref.to_string(),
-                    cached: false,
-                    id: false,
+                if is_direct {
+                    Dest::Peer {
+                        node: peers.key_for(n).unwrap_or(n).to_string(),
+                        key: target_ref.to_string(),
+                        cached: false,
+                        id: false,
+                    }
+                } else if let Some(hub) = peers.route_for(n) {
+                    // Transparent routing: a member node is reached through the designated hub.
+                    Dest::Peer {
+                        node: hub.to_string(),
+                        key: format!("{target_ref}@{n}"),
+                        cached: false,
+                        id: false,
+                    }
+                } else if let Some(hub_peer) = peers.default_route_link() {
+                    let wire_node = peers
+                        .key_for(n)
+                        .and_then(|k| peers.canonical_name(k))
+                        .unwrap_or(n);
+                    Dest::Peer {
+                        node: hub_peer.name.clone(),
+                        key: format!("{target_ref}@{wire_node}"),
+                        cached: false,
+                        id: false,
+                    }
+                } else {
+                    return Err(unknown_node_in_view(state, node.unwrap_or(n)));
                 }
-            } else if let Some(hub) = peers.route_for(n) {
-                // Transparent routing: a member node is reached through the designated hub.
-                Dest::Peer {
-                    node: hub.to_string(),
-                    key: format!("{target_ref}@{n}"),
-                    cached: false,
-                    id: false,
-                }
-            } else if let Some(hub_peer) = peers.default_route_link() {
-                let wire_node = peers
-                    .key_for(n)
-                    .and_then(|k| peers.canonical_name(k))
-                    .unwrap_or(n);
-                Dest::Peer {
-                    node: hub_peer.name.clone(),
-                    key: format!("{target_ref}@{wire_node}"),
-                    cached: false,
-                    id: false,
-                }
-            } else {
-                return Err(unknown_node_in_view(state, node.unwrap_or(n)));
             }
+            (Some(n), _) => return Err(unknown_node_in_view(state, node.unwrap_or(n))),
+            (None, Some(fs)) => crate::mesh::resolve(state, fs, target_ref).await?,
+            (None, None) => Dest::Local,
         }
-        (Some(n), _) => return Err(unknown_node_in_view(state, node.unwrap_or(n))),
-        (None, Some(fs)) => crate::mesh::resolve(state, fs, target_ref).await?,
-        (None, None) => Dest::Local,
     };
 
     // The record is written before anything is delivered, so a failure to write it fails
@@ -3088,16 +3135,18 @@ async fn deliver_send(
                 };
                 {
                     let db = state.db.lock().map_err(db_err)?;
-                    crate::observe_effects::autocommit_registered(&db, |db| {
-                        let _ = storage::delete_outbound(db, &message_id);
-                        storage::record_message_recipient(
-                            db,
-                            &message_id,
-                            &target.session().session_id,
-                            target.recipient_harness(),
-                        )
-                    })
-                    .map_err(db_err)?;
+                    let tx = crate::observe_effects::transaction(&state.db, &db).map_err(db_err)?;
+                    let _ = storage::delete_outbound(&tx, &message_id);
+                    storage::record_message_recipient(
+                        &tx,
+                        &message_id,
+                        &target.session().session_id,
+                        target.recipient_harness(),
+                    ).map_err(db_err)?;
+                    if awaits_reply {
+                        crate::awaited_reply::open(&tx, &message_id).map_err(db_err)?;
+                    }
+                    tx.commit().map_err(db_err)?;
                 }
                 let (id, harness, outcome) = deliver_until(
                     &state.local(),
@@ -3398,6 +3447,21 @@ async fn push_federated_reply(
 /// with the reply ID before the reply is pushed, a reply with a key another reply holds
 /// returns that reply (or, while it is still being pushed, its ID with `push_outcome`
 /// `pending` and `seq` 0), and a key whose reply failed is replied again, same reply ID.
+pub(crate) fn withdraw(
+    state: &AppState,
+    caller: &Session,
+    message_id: &str,
+) -> Result<(), AppError> {
+    let db = state.db.lock().map_err(db_err)?;
+    if crate::awaited_reply::withdraw(&db, message_id, &caller.harness, &caller.session_id)
+        .map_err(db_err)?
+    {
+        Ok(())
+    } else {
+        Err(AppError::NotRecipient(message_id.to_string()))
+    }
+}
+
 pub async fn reply(
     state: &Arc<AppState>,
     caller: &Session,
@@ -3415,6 +3479,27 @@ pub async fn reply_with_attachments(
     text: &str,
     idempotency_key: Option<&str>,
     refs: &[AttachmentRef],
+) -> Result<ReplyRecord, AppError> {
+    reply_with_completion(
+        state,
+        caller,
+        message_id,
+        text,
+        idempotency_key,
+        refs,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn reply_with_completion(
+    state: &Arc<AppState>,
+    caller: &Session,
+    message_id: &str,
+    text: &str,
+    idempotency_key: Option<&str>,
+    refs: &[AttachmentRef],
+    completes: bool,
 ) -> Result<ReplyRecord, AppError> {
     if message_id.is_empty() || text.is_empty() {
         return Err(AppError::BadRequest(
@@ -3462,6 +3547,14 @@ pub async fn reply_with_attachments(
     let principal = Sender::Session(caller.clone()).idempotency_principal();
     let refs = attachments::normalize_refs(refs, state.max_attachment_bytes)?;
     let refs_digest = attachment_digest(&refs)?;
+    let refs_digest = if completes {
+        Some(format!(
+            "completes:{}",
+            refs_digest.as_deref().unwrap_or_default()
+        ))
+    } else {
+        refs_digest
+    };
     let reply_id = match idempotency_key {
         None => ulid::Ulid::new().to_string(),
         Some(key) => {
@@ -3550,6 +3643,7 @@ pub async fn reply_with_attachments(
                     text: &text,
                     reply_id,
                     attachments: refs,
+                    completes,
                 },
             )
             .await;
@@ -3616,6 +3710,7 @@ struct ReplyDelivery<'a> {
     text: &'a str,
     reply_id: String,
     attachments: Vec<AttachmentRef>,
+    completes: bool,
 }
 
 /// Commit reply recovery and definite non-handoff custody together before any relay.
@@ -3630,6 +3725,7 @@ pub(crate) async fn stage_codex_reply(
     text: &str,
     replier: (&str, &str),
     return_host: Option<&str>,
+    completes: bool,
     received_attachments: Option<(&[AttachmentRef], &str, i64)>,
 ) -> Result<Option<ReplyRecord>, AppError> {
     let ret_session_id = recipient.to_string();
@@ -3792,6 +3888,10 @@ pub(crate) async fn stage_codex_reply(
                 )
                 .map_err(db_err)?
             };
+            if completes {
+                crate::awaited_reply::complete(&tx, message_id, replier.0, replier.1)
+                    .map_err(db_err)?;
+            }
             tx.commit().map_err(db_err)?;
             (record, held_for_parked)
         };
@@ -3860,6 +3960,7 @@ async fn deliver_reply(
         text,
         reply_id,
         attachments: refs,
+        completes,
     } = delivery;
     prepare_attachment_refs(state, &Sender::Session(caller.clone()), &refs).await?;
     let (remote_host, has_inbox, ret_harness, ret_session_id) = if caller_is_sender {
@@ -3896,7 +3997,13 @@ async fn deliver_reply(
             .is_some_and(|p| p.leaf)
     });
 
-    let mut early_reply = if !refs.is_empty() && !to_leaf {
+    let track_ancestry = if remote_host.is_none() && !is_forwarded {
+        let db = state.db.lock().map_err(db_err)?;
+        crate::awaited_reply::is_open(&db, &msg.thread_id).map_err(db_err)?
+    } else {
+        false
+    };
+    let mut early_reply = if (!refs.is_empty() && !to_leaf) || track_ancestry {
         let db = state.db.lock().map_err(db_err)?;
         let tx = crate::observe_effects::transaction(&state.db, &db).map_err(db_err)?;
         authorize_attachments(
@@ -3965,6 +4072,7 @@ async fn deliver_reply(
             text,
             (&caller.harness, &caller.session_id),
             None,
+            completes,
             None,
         )
         .await?
@@ -4222,8 +4330,9 @@ async fn deliver_reply(
 
     let record = {
         let db = state.db.lock().map_err(db_err)?;
+        let tx = crate::observe_effects::transaction(&state.db, &db).map_err(db_err)?;
         let record = if let Some(mut record) = early_reply {
-            db.execute(
+            tx.execute(
                 "UPDATE replies SET push_outcome=?1 WHERE seq=?2",
                 rusqlite::params![push_outcome, record.seq],
             )
@@ -4231,18 +4340,21 @@ async fn deliver_reply(
             record.push_outcome = push_outcome.map(str::to_string);
             record
         } else {
-            crate::observe_effects::autocommit_registered(&db, |observed_connection| {
-                crate::storage::insert_reply(
-                    observed_connection,
-                    message_id,
-                    &caller.session_id,
-                    text,
-                    push_outcome,
-                    pushed_id,
-                )
-            })
+            crate::storage::insert_reply(
+                &tx,
+                message_id,
+                &caller.session_id,
+                text,
+                push_outcome,
+                pushed_id,
+            )
             .map_err(db_err)?
         };
+        if completes {
+            crate::awaited_reply::complete(&tx, message_id, &caller.harness, &caller.session_id)
+                .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
         let _ = storage::purge_replies(&db, state.reply_ttl.as_secs());
         let _ = storage::purge_messages(&db, state.reply_ttl.as_secs());
         let mut record = reply_attachments(&db, record)?;

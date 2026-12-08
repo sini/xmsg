@@ -722,6 +722,7 @@ impl AgentClient {
         attachments: &[AttachmentRef],
     ) -> Result<SendResult, ClientError> {
         self.send_frame(AgentFrame::Send {
+            awaits_reply: false,
             schema_version: Some(SCHEMA_VERSION),
             to: to.to_owned(),
             text: text.to_owned(),
@@ -763,6 +764,7 @@ impl AgentClient {
     ) -> Result<ReplyRecord, ClientError> {
         let response = self
             .agent(AgentFrame::Reply {
+                completes: false,
                 schema_version: Some(SCHEMA_VERSION),
                 message_id: message_id.to_owned(),
                 text: text.to_owned(),

@@ -852,6 +852,7 @@ async fn c2_mcp_environment_and_attributed_tool_paths() {
         &env.state,
         &peer,
         AgentFrame::Send {
+            awaits_reply: false,
             attachments: Vec::new(),
             schema_version: None,
             to: format!("{root_p}/{child_x}"),
@@ -892,6 +893,7 @@ async fn c2_mcp_environment_and_attributed_tool_paths() {
         &env.state,
         &peer,
         AgentFrame::Reply {
+            completes: false,
             attachments: Vec::new(),
             schema_version: None,
             message_id: msg_id.clone(),
@@ -1498,6 +1500,7 @@ async fn c4_one_owner_many_roots_and_nested_owner() {
         &env.state,
         &peer_o1,
         AgentFrame::Send {
+            awaits_reply: false,
             attachments: Vec::new(),
             schema_version: None,
             to: root_2.to_string(),
@@ -1517,6 +1520,7 @@ async fn c4_one_owner_many_roots_and_nested_owner() {
         &env.state,
         &peer_o1,
         AgentFrame::Send {
+            awaits_reply: false,
             attachments: Vec::new(),
             schema_version: None,
             to: root_1.to_string(),
@@ -1587,6 +1591,7 @@ async fn c4_one_owner_many_roots_and_nested_owner() {
         &env.state,
         &peer_o1,
         AgentFrame::Send {
+            awaits_reply: false,
             attachments: Vec::new(),
             schema_version: None,
             to: root_1.to_string(),
@@ -1610,6 +1615,7 @@ async fn c4_one_owner_many_roots_and_nested_owner() {
         &env.state,
         &peer_nested,
         AgentFrame::Send {
+            awaits_reply: false,
             attachments: Vec::new(),
             schema_version: None,
             to: root_2.to_string(),
@@ -1632,6 +1638,7 @@ async fn c4_one_owner_many_roots_and_nested_owner() {
         &env.state,
         &peer_o2,
         AgentFrame::Send {
+            awaits_reply: false,
             attachments: Vec::new(),
             schema_version: None,
             to: root_1.to_string(),
@@ -1698,6 +1705,7 @@ async fn c5_c6_server_enforcement_and_direct_child_admission() {
         &env.state,
         &peer,
         AgentFrame::Send {
+            awaits_reply: false,
             attachments: Vec::new(),
             schema_version: None,
             to: format!("{root_p}/{child_x}"),
@@ -1776,6 +1784,7 @@ async fn c5_c6_server_enforcement_and_direct_child_admission() {
         &env.state,
         &peer,
         AgentFrame::Send {
+            awaits_reply: false,
             attachments: Vec::new(),
             schema_version: None,
             to: root_p.to_string(),
@@ -1798,6 +1807,7 @@ async fn c5_c6_server_enforcement_and_direct_child_admission() {
         &env.state,
         &peer,
         AgentFrame::Send {
+            awaits_reply: false,
             attachments: Vec::new(),
             schema_version: None,
             to: root_p.to_string(),
@@ -1820,6 +1830,7 @@ async fn c5_c6_server_enforcement_and_direct_child_admission() {
         &env.state,
         &peer,
         AgentFrame::Send {
+            awaits_reply: false,
             attachments: Vec::new(),
             schema_version: None,
             to: root_p.to_string(),
@@ -1908,6 +1919,7 @@ async fn c7_c9_hook_carriers_preamble_and_child_turn_lifecycle() {
         &env.state,
         &peer,
         AgentFrame::Send {
+            awaits_reply: false,
             attachments: Vec::new(),
             schema_version: None,
             to: root_p.to_string(),
@@ -2001,6 +2013,7 @@ async fn c7_c9_hook_carriers_preamble_and_child_turn_lifecycle() {
         &env.state,
         &peer,
         AgentFrame::Send {
+            awaits_reply: false,
             attachments: Vec::new(),
             schema_version: None,
             to: root_p.to_string(),
@@ -2018,6 +2031,7 @@ async fn c7_c9_hook_carriers_preamble_and_child_turn_lifecycle() {
         &env.state,
         &peer,
         AgentFrame::Send {
+            awaits_reply: false,
             attachments: Vec::new(),
             schema_version: None,
             to: format!("{root_p}/{child_x}"),
@@ -2061,6 +2075,7 @@ async fn c7_c9_hook_carriers_preamble_and_child_turn_lifecycle() {
         &env.state,
         &peer,
         AgentFrame::Send {
+            awaits_reply: false,
             attachments: Vec::new(),
             schema_version: None,
             to: format!("{root_p}/{child_x}"),
@@ -3260,6 +3275,7 @@ async fn c16_codex_hook_fail_open_on_resumed_and_unreachable_and_exit2_mutant() 
             &env.state,
             &peer,
             AgentFrame::Send {
+                awaits_reply: false,
                 attachments: Vec::new(),
                 schema_version: None,
                 to: root_a.to_string(),
@@ -3421,6 +3437,7 @@ async fn c17_resume_reattestation_all_cases_and_revoked_by_operator_with_valid_w
         &env.state,
         &peer_sender,
         AgentFrame::Send {
+            awaits_reply: false,
             attachments: Vec::new(),
             schema_version: None,
             to: root_p.to_string(),
@@ -3645,6 +3662,7 @@ async fn c17_resume_reattestation_all_cases_and_revoked_by_operator_with_valid_w
         &env.state,
         &peer_sender,
         AgentFrame::Send {
+            awaits_reply: false,
             attachments: Vec::new(),
             schema_version: None,
             to: root_p.to_string(),
@@ -4124,6 +4142,7 @@ async fn c18_push_mode_redetection_and_pending_handoff_migration_across_resume()
         &env.state,
         &peer_sender,
         AgentFrame::Send {
+            awaits_reply: false,
             attachments: Vec::new(),
             schema_version: None,
             to: root_p.to_string(),
@@ -4163,6 +4182,7 @@ async fn c18_push_mode_redetection_and_pending_handoff_migration_across_resume()
         &env.state,
         &peer_sender,
         AgentFrame::Send {
+            awaits_reply: false,
             attachments: Vec::new(),
             schema_version: None,
             to: root_p.to_string(),
@@ -4211,6 +4231,7 @@ async fn c18_push_mode_redetection_and_pending_handoff_migration_across_resume()
         &env.state,
         &peer_sender,
         AgentFrame::Send {
+            awaits_reply: false,
             attachments: Vec::new(),
             schema_version: None,
             to: root_p.to_string(),
@@ -4547,6 +4568,7 @@ async fn c19_shared_home_sibling_flock_scan_and_unlocked_fd_rejection() {
         &env.state,
         &peer_o1,
         AgentFrame::Send {
+            awaits_reply: false,
             attachments: Vec::new(),
             schema_version: None,
             to: p2.to_string(),
@@ -9853,4 +9875,172 @@ async fn gate502_mcp_start_hold(env: &CodexTestEnv) -> (Value, tempfile::TempDir
         srv.abort();
     });
     (serde_json::from_str(&line).unwrap(), sock_dir)
+}
+
+#[tokio::test]
+async fn awaited_reply_notifies_after_plan_and_errored_turn() {
+    use std::io::Write as _;
+
+    let env = CodexTestEnv::new();
+    let sender = "019a0000-0000-7000-8000-000000009101";
+    let recipient = "019a0000-0000-7000-8000-000000009102";
+    let mut recipient_rollout = None;
+    for (root, pid) in [(sender, 9101), (recipient, 9102)] {
+        env.write_fake_proc(pid, 1, "9100", &env.codex_exe);
+        env.create_writer_lock(&env.codex_home, pid, root, 3);
+        let rollout = env.write_root_rollout(&env.codex_home, root, "/workspace");
+        handle_codex_hook_frame(
+            &env.state,
+            &env.peer(pid),
+            "SessionStart",
+            None,
+            &json!({"session_id":root,"source":"startup","cwd":"/workspace"}),
+        )
+        .await
+        .unwrap();
+        if root == recipient {
+            recipient_rollout = Some(rollout);
+        }
+    }
+    let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = http.local_addr().unwrap();
+    let router = xmsg::http::build_router(env.state.clone());
+    let http_task = tokio::spawn(async move { axum::serve(http, router).await.unwrap() });
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("http://{address}/v1/messages"))
+        .json(&json!({"to":recipient,"text":"anonymous brief","awaits_reply":true}))
+        .send()
+        .await
+        .unwrap();
+    http_task.abort();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let sender_peer = env.peer(9101);
+    let recipient_peer = env.peer(9102);
+    let send = |to: String| AgentFrame::Send {
+        awaits_reply: true,
+        attachments: Vec::new(),
+        schema_version: None,
+        to,
+        text: "synthetic brief".into(),
+        idempotency_key: Some("awaited-brief".into()),
+        as_agent: None,
+        codex_session: Some(sender.into()),
+        codex_thread: Some(sender.into()),
+        codex_turn: None,
+    };
+    assert!(matches!(
+        handle_agent_frame(
+            &env.state,
+            &sender_peer,
+            send(format!("{recipient}@peer.invalid"))
+        )
+        .await,
+        Err(xmsg::error::AppError::BadRequest(_))
+    ));
+    let send_result = handle_agent_frame(
+        &env.state,
+        &sender_peer,
+        send(format!("{recipient}@test.node")),
+    )
+    .await
+    .unwrap();
+    let id = send_result["message_id"].as_str().unwrap();
+    assert_eq!(
+        handle_agent_frame(
+            &env.state,
+            &sender_peer,
+            send(format!("{recipient}@test.node"))
+        )
+        .await
+        .unwrap()["message_id"],
+        id
+    );
+    {
+        let db = env.state.db.lock().unwrap();
+        storage::complete_codex_handoff_accepted(&db, recipient, &[id.into()]).unwrap();
+    }
+    let reply = |root: &str, parent: &str, text: &str, completes| AgentFrame::Reply {
+        completes,
+        attachments: Vec::new(),
+        schema_version: None,
+        message_id: parent.into(),
+        text: text.into(),
+        idempotency_key: Some(format!("reply-{text}")),
+        as_agent: None,
+        codex_session: Some(root.into()),
+        codex_thread: Some(root.into()),
+        codex_turn: None,
+    };
+    handle_agent_frame(
+        &env.state,
+        &recipient_peer,
+        reply(recipient, id, "Plan: synthetic check-in", false),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        handle_agent_frame(
+            &env.state,
+            &recipient_peer,
+            reply(recipient, id, "Plan: synthetic check-in", true)
+        )
+        .await,
+        Err(xmsg::error::AppError::Conflict(_))
+    ));
+    handle_agent_frame(
+        &env.state,
+        &sender_peer,
+        reply(sender, id, "sender follow-up", true),
+    )
+    .await
+    .unwrap();
+
+    let mut rollout = fs::OpenOptions::new()
+        .append(true)
+        .open(recipient_rollout.unwrap())
+        .unwrap();
+    let timestamp = (time::OffsetDateTime::now_utc() + time::Duration::seconds(1))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    for payload in [
+        json!({"type":"task_started"}),
+        json!({"type":"task_complete","error":{"message":"synthetic provider error"}}),
+    ] {
+        writeln!(
+            rollout,
+            "{}",
+            json!({
+                "type":"event_msg", "timestamp":timestamp, "payload":payload,
+            })
+        )
+        .unwrap();
+    }
+    let worker = tokio::spawn(xmsg::awaited_reply::run(
+        env.state.clone(),
+        Duration::from_millis(1),
+    ));
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let count = {
+                let db = env.state.db.lock().unwrap();
+                db.query_row(
+                    "SELECT COUNT(*) FROM pi_pending_messages
+                      WHERE session_id = ?1 AND id LIKE 'awaited-reply-%'",
+                    [sender],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+            };
+            if count != 0 {
+                break count;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    worker.abort();
+    assert_eq!(result.expect("one notice after the errored turn"), 1);
 }

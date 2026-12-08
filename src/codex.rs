@@ -3739,6 +3739,17 @@ mod readonly_attribution_tests {
         }
         assert!(!encoded.contains("DROP_"));
         assert!(!encoded.contains(f.home.to_str().unwrap()));
+        let metadata = reader
+            .read_turn_events(&f.store, &f.config, A, None)
+            .unwrap();
+        assert_eq!(metadata.events.len(), 2);
+        assert!(matches!(
+            metadata.events[1].kind,
+            transcript::EventKind::TurnCompleted { error: false, .. }
+        ));
+        let encoded = serde_json::to_string(&metadata).unwrap();
+        assert!(!encoded.contains("visible"));
+        assert!(!encoded.contains("DROP_"));
     }
 
     #[test]

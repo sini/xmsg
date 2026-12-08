@@ -173,3 +173,16 @@ reported outcome. Use `replies` when the sender has no inbox, or when a push did
 The [shared reply surface](https://github.com/sini/xmsg/blob/76f8f1e8249777cfb63c4d0287431cbbf6b2ce76/src/surface.rs)
 and [key retention](https://github.com/sini/xmsg/blob/76f8f1e8249777cfb63c4d0287431cbbf6b2ce76/src/storage.rs)
 define these paths and the retry window.
+
+## Awaiting a completion
+
+On the same node, send a brief with `awaits_reply: true` to track whether the recipient
+reports completion. A plan or check-in keeps the assignment open. As the recipient,
+set `completes: true` when replying to the brief or a descendant in its reply thread.
+The original sender can close the assignment with `withdraw(message_id)`.
+
+If a delivered assignment stays open when an unmanaged Codex root goes idle, xmsg
+waits ten minutes by default and rechecks before sending a single notice to the
+original sender for that registration. The notice points to the assignment and
+contains no message text. A new turn, marked completion or withdrawal cancels
+the pending notice. Executor-managed sessions use their own stall detection.

@@ -308,11 +308,7 @@ async fn test_mcp_initialize_and_tools_list() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(
-        tools.len(),
-        7,
-        "Exactly 7 tools listed, including read_attachment and tag"
-    );
+    assert_eq!(tools.len(), 8, "Exactly 8 tools listed, including withdraw");
 
     let list_tool = tools.iter().find(|tool| tool["name"] == "list").unwrap();
     let limit_schema = &list_tool["inputSchema"]["properties"]["limit"];
