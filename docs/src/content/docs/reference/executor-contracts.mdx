@@ -36,9 +36,28 @@ and socket arguments below must be absolute paths.
 | `terminal-exec --manifest <file>` | Internal: the first process of a [multiplexer](#multiplexer-environments) pane. It reads and removes the launch's private hand-off file, checks the program against its pin and replaces itself with it. |
 
 The native runtime bootstrap is internal, not an operator activation interface.
-There is no control-MCP facade: a shared MCP process is not proof of the agent
-that issued a lifecycle call. The CLI-first facade preserves the actual kernel
-peer for each connection.
+### Planned local teams tools
+
+When configured with `xmsg mcp --executor-lifecycle-socket <path>`, xmsg MCP
+exposes `spawn`, `status`, `stop`, and `result` under executor owner trust.
+Set the option to the absolute path of the private lifecycle socket, or set
+`XMSG_MCP_EXECUTOR_LIFECYCLE_SOCKET`. The executor authenticates the socket
+peer by UID. Every same-UID agent on this path acts as `owner` and shares
+the owner's configured grants and worker limits. The executor's content MCP
+continues to expose text messaging tools. The CLI continues to preserve the
+kernel peer for each connection.
+
+A parent agent can call `spawn` with a configured `team_id`, a `brief`, and a
+`request_id`. Use the returned `execution` reference with a new request ID
+to check `status`, read `result`, or `stop` that generation. A returned spawn
+receipt can precede readiness. Status includes the journaled stall
+attention. The optional `executor` selector accepts the local node name.
+Executor-launched teammates cannot use `spawn` through this MCP surface.
+
+A configured but unreachable socket returns `unavailable`. If a spawn or stop
+reply is lost after submission, the tool reports `effect_unknown`. Retry with
+the same arguments and request ID from the same caller address to recover the
+original receipt.
 
 `call` accepts `{ "request": { ... } }`, with optional `caller_context`. The
 request has `version`, `request_id`, `verb`, `target`, `args` and optional

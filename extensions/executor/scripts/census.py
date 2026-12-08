@@ -10,6 +10,7 @@ HELPER_ENTRYPOINTS = {"supervisor::tests::fixture_process_entrypoint", "control:
 # Tests gated with #[cfg(target_os = "linux")] because they exercise Linux /proc
 # process-lineage attestation or /proc start-time/boot_id fencing (fail-closed on darwin).
 LINUX_ONLY_TESTS = {
+    "teams_mcp_drives_the_owner_lifecycle_socket",
     "lifecycle::tests::c12_point_of_effect_recheck_refuses_revoked_reregistered_or_stale_agent_decision",
     "lifecycle::tests::c1_named_dispatcher_approves_teammate_request_and_records_agent_decider",
     "lifecycle::tests::c8_same_execution_sub_address_and_setsid_descendant_denied_while_dispatcher_succeeds",

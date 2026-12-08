@@ -248,6 +248,7 @@ async fn mcp_reply_to_agy_and_claude_delivery_failures_surface_classified_errors
         presence_dir,
         proc_locks_path: dir.path().join("proc-locks"),
         reply_only: false,
+        executor_lifecycle_socket: None,
     };
     // 1. Reply to agy sender whose delivery fails -> classified `inbox_unavailable:` error
     let agy_reply_res = tokio::task::spawn_blocking({
@@ -353,6 +354,7 @@ async fn mcp_reply_stored_outcome_allows_null_message_id() {
         presence_dir: dir.path().join("presence"),
         proc_locks_path: dir.path().join("proc-locks"),
         reply_only: false,
+        executor_lifecycle_socket: None,
     };
     let res = tokio::task::spawn_blocking(move || {
         let client = reqwest::blocking::Client::new();

@@ -3032,3 +3032,164 @@ fn demo_dispatch_refuses_a_replaced_pin_and_workspace_inputs() {
     );
     assert!(!f.tmux(&["has-session", "-t", "=xmsg-team-session-1-g1"]).0);
 }
+
+// This fixture writes a live Claude registration using the Linux process start token.
+#[cfg(target_os = "linux")]
+#[test]
+fn teams_mcp_drives_the_owner_lifecycle_socket() {
+    use std::io::{BufRead, BufReader};
+
+    let Some(mut f) = start_with(&[], |_, _, configuration| {
+        configuration.control.defaults[0]
+            .lifecycle_verbs
+            .push(Verb::Result);
+    }) else {
+        return;
+    };
+    let root = f.socket.parent().unwrap();
+    let sessions = root.join("team-sessions");
+    private_dir(&sessions);
+    let inbox = root.join("team-inbox.sock");
+    let _inbox = std::os::unix::net::UnixListener::bind(&inbox).unwrap();
+    let pid = std::process::id();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let start = stat
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap();
+    std::fs::write(
+        sessions.join(format!("{pid}.json")),
+        json!({"pid":pid,"sessionId":"0199cecf-6000-7000-8000-000000006100",
+               "name":"fixture parent","cwd":root,"kind":"interactive","status":"idle",
+               "startedAt":1000,"updatedAt":1000,"procStart":start,"messagingSocketPath":inbox})
+        .to_string(),
+    )
+    .unwrap();
+    let binary = PathBuf::from(std::env::var_os("XMSG_EXECUTOR_FIXTURE_DAEMON").unwrap());
+    assert_eq!(
+        hex(&std::fs::read(&binary).unwrap()),
+        std::env::var("XMSG_EXECUTOR_FIXTURE_DAEMON_SHA256").unwrap()
+    );
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let agent = root.join("team-agent.sock");
+    let mut daemon = ChildGuard(
+        Command::new(&binary)
+            .env_clear()
+            .env("HOME", root)
+            .env("XDG_RUNTIME_DIR", root)
+            .args(["serve", "--db-path"])
+            .arg(root.join("team-bus.db"))
+            .arg("--sessions-dir")
+            .arg(&sessions)
+            .arg("--agent-sock")
+            .arg(&agent)
+            .arg("--register-sock")
+            .arg(root.join("team-reg.sock"))
+            .arg("--http-sock")
+            .arg(root.join("team-http.sock"))
+            .stdout(Stdio::null())
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while std::os::unix::net::UnixStream::connect(&agent).is_err() {
+        assert!(daemon.0.try_wait().unwrap().is_none() && Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut mcp = ChildGuard(
+        Command::new(&binary)
+            .env_clear()
+            .env("HOME", root)
+            .env("XDG_RUNTIME_DIR", root)
+            .arg("mcp")
+            .arg("--agent-sock")
+            .arg(&agent)
+            .arg("--executor-lifecycle-socket")
+            .arg(&f.configuration.paths.lifecycle_socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut input = mcp.0.stdin.take().unwrap();
+    let reader = BufReader::new(mcp.0.stdout.take().unwrap());
+    let (send, recv) = std::sync::mpsc::channel();
+    let reads = std::thread::spawn(move || {
+        for line in reader.lines() {
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut call = |name: &str, args: Value| -> Value {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
+        writeln!(input, "{request}").unwrap();
+        let line = recv.recv_timeout(Duration::from_secs(20)).unwrap().unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        reply["result"]["structuredContent"].clone()
+    };
+    let launch = json!({"request_id":"spawn","team_id":"team","brief":"fixture"});
+    let spawned = call("spawn", launch.clone());
+    assert_eq!(spawned["status"], "ok", "{spawned}");
+    let exec = spawned["execution"].as_object().unwrap();
+    assert_eq!(exec["generation"], 1);
+    f.status_until("running with an attach point", |s| s["attach"].is_object());
+    f.restart_serve();
+    assert_eq!(call("spawn", launch.clone())["replayed"], true);
+    let mut changed = launch;
+    changed["brief"] = json!("different brief");
+    let conflict = call("spawn", changed);
+    assert_eq!(conflict["code"], "request_conflict", "{conflict}");
+    let denied = call(
+        "spawn",
+        json!({"request_id":"other","team_id":"foreign","brief":"fixture"}),
+    );
+    assert!(
+        denied["status"] == "refused" || denied["receipt"]["authorization"]["state"] == "denied",
+        "{denied}"
+    );
+    let mut stale = exec.clone();
+    stale.insert("request_id".into(), json!("stale-stop"));
+    stale.insert("generation".into(), json!(2));
+    let stale = call("stop", Value::Object(stale));
+    assert_eq!(stale["code"], "stale_generation", "{stale}");
+
+    for name in ["status", "result", "stop"] {
+        let mut args = exec.clone();
+        args.insert("request_id".into(), json!(name));
+        let reply = call(name, Value::Object(args));
+        assert_eq!(
+            reply["receipt"]["authorization"]["state"], "allowed",
+            "{reply}"
+        );
+        if name == "status" {
+            assert_eq!(reply["status_report"]["generation"], 1);
+            assert!(reply["status_report"].get("attach").is_none());
+        } else if name == "result" {
+            assert_eq!(reply["result"]["generation"], 1);
+        }
+    }
+    f.status_until("stopped", |s| s["state"] == "stopped");
+    let journal = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+    let (count, owners): (u32, u32) = journal
+        .query_row(
+            "SELECT COUNT(*),SUM(principal='owner') FROM admissions WHERE verb='\"dispatch\"'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((count, owners), (1, 1));
+    drop(input);
+    mcp.0.wait().unwrap();
+    reads.join().unwrap();
+}

@@ -891,6 +891,7 @@ async fn test_oracle_5_mcp_list_host() {
         presence_dir: node_b._temp.path().join("presence"),
         proc_locks_path: node_b._temp.path().join("proc_locks"),
         reply_only: false,
+        executor_lifecycle_socket: None,
     };
 
     let mcp_cfg_clone = mcp_cfg.clone();
@@ -1101,6 +1102,7 @@ async fn list_limit_local_oracles() {
         presence_dir: node._temp.path().join("presence"),
         proc_locks_path: node._temp.path().join("proc_locks"),
         reply_only: false,
+        executor_lifecycle_socket: None,
     };
     let mcp = tokio::task::spawn_blocking(move || {
         let client = reqwest::blocking::Client::new();

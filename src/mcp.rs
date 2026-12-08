@@ -1,3 +1,5 @@
+mod teams;
+
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -16,6 +18,7 @@ pub struct McpConfig {
     pub presence_dir: PathBuf,
     pub proc_locks_path: PathBuf,
     pub reply_only: bool,
+    pub executor_lifecycle_socket: Option<PathBuf>,
 }
 
 impl McpConfig {
@@ -58,6 +61,7 @@ impl McpConfig {
             presence_dir,
             proc_locks_path: PathBuf::from(crate::agy::LIVE_PROC_LOCKS),
             reply_only: false,
+            executor_lifecycle_socket: None,
         }
     }
 
@@ -405,13 +409,17 @@ pub fn handle_jsonrpc(
             })
         }),
         "tools/list" => id.map(|id| {
-            let tools: Vec<Value> = tool_definitions()
-                .into_iter()
-                .filter(|t| {
-                    !config.reply_only
-                        || REPLY_ONLY_TOOLS.contains(&t["name"].as_str().unwrap_or(""))
-                })
-                .collect();
+            let tools: Vec<Value> =
+                tool_definitions()
+                    .into_iter()
+                    .filter(|t| {
+                        !config.reply_only
+                            || REPLY_ONLY_TOOLS.contains(&t["name"].as_str().unwrap_or(""))
+                    })
+                    .chain(teams::definitions().filter(|_| {
+                        !config.reply_only && config.executor_lifecycle_socket.is_some()
+                    }))
+                    .collect();
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -695,6 +703,7 @@ pub fn tool_definitions() -> Vec<Value> {
 fn check_args(name: &str, args: &Value) -> Result<(), String> {
     let allowed: Vec<String> = tool_definitions()
         .into_iter()
+        .chain(teams::definitions())
         .find(|t| t["name"] == name)
         .and_then(|t| t["inputSchema"]["properties"].as_object().cloned())
         .map(|p| p.keys().cloned().collect())
@@ -830,6 +839,17 @@ pub fn execute_tool_with_meta(
 ) -> Value {
     if config.reply_only && !REPLY_ONLY_TOOLS.contains(&name) {
         return tool_err(format!("tool '{name}' is not available in reply-only mode"));
+    }
+    if teams::NAMES.contains(&name) {
+        if let Err(error) = check_args(name, args) {
+            return tool_err(error);
+        }
+        let result = teams::call(config, name, args, codex_meta);
+        return json!({
+            "content": [{"type":"text","text":result.to_string()}],
+            "structuredContent": result,
+            "isError": result["status"] != "ok"
+        });
     }
     if !tool_definitions().iter().any(|t| t["name"] == name) {
         return tool_err(format!("unknown tool: {name}"));

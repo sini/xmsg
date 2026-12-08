@@ -567,6 +567,7 @@ async fn test_oracle_1_3_5_local_default_list_registered_at_and_parked_send() {
             presence_dir: a.tmp.path().join("presence"),
             proc_locks_path: a.tmp.path().join("locks"),
             reply_only: false,
+            executor_lifecycle_socket: None,
         };
         let mcp_res = tokio::task::spawn_blocking(move || {
             let client = reqwest::blocking::Client::new();

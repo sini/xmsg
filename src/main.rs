@@ -586,6 +586,10 @@ pub struct McpArgs {
     #[arg(long, env = "XMSG_AGENT_SOCK")]
     pub agent_sock: Option<PathBuf>,
 
+    /// Enable local teams tools through this executor's owner-trust lifecycle socket.
+    #[arg(long, env = "XMSG_MCP_EXECUTOR_LIFECYCLE_SOCKET")]
+    pub executor_lifecycle_socket: Option<PathBuf>,
+
     /// Expose only the reply tool (no list, no send)
     #[arg(long, env = "XMSG_REPLY_ONLY")]
     pub reply_only: bool,
@@ -1001,6 +1005,7 @@ fn main_from_args(
             let sessions_dirs = resolve_sessions_dirs(args.sessions_dirs);
             let mut config = McpConfig::new(sessions_dirs, args.xmsg_url);
             config.reply_only = args.reply_only;
+            config.executor_lifecycle_socket = args.executor_lifecycle_socket;
             if let Some(sock) = http_sock {
                 config.http_sock = Some(sock);
             }

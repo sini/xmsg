@@ -312,6 +312,7 @@ impl Ha9Harness {
             presence_dir: self._tmp.path().join("presence"),
             proc_locks_path: self._tmp.path().join("proc_locks"),
             reply_only: false,
+            executor_lifecycle_socket: None,
         }
     }
 

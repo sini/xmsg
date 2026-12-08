@@ -71,6 +71,12 @@ pub enum SvcFrame {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentFrame {
+    ExecutorMcpCaller {
+        schema_version: u32,
+        codex_session: Option<String>,
+        codex_thread: Option<String>,
+        codex_turn: Option<String>,
+    },
     ExecutorLaunchLookup {
         schema_version: u32,
         nonce: String,
