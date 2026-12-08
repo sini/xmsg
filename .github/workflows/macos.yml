@@ -447,10 +447,10 @@ jobs:
           needle = "let _ = socket.shutdown(Shutdown::Both);"
           replacement = "let _ = socket;"
           witness = "observe_collector::tests::mission_control_blocked_writes_end_by_audited_cutoff"
-          cutoff_diagnostics = {
-              "blocked socket remained open past the recorded cutoff: Elapsed(())",
-              "assertion failed: closed <= cutoff.into_std()",
-          }
+          cutoff_diagnostics = (
+              "blocked socket remained open past the recorded cutoff:",
+              "blocked socket closed past the recorded cutoff:",
+          )
 
           def run():
               result = subprocess.run(
@@ -468,7 +468,10 @@ jobs:
               result = run()
               assert result.returncode == 101
               assert f"test {witness} ... FAILED" in result.stdout
-              matched = cutoff_diagnostics.intersection(result.stdout.splitlines())
+              matched = [
+                  line for line in result.stdout.splitlines()
+                  if line.startswith(cutoff_diagnostics)
+              ]
               assert len(matched) == 1, "expected a cutoff failure from the mutant"
               print(f"SP5 RED accepted: {matched.pop()}", flush=True)
           finally:

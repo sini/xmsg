@@ -2616,7 +2616,11 @@ async fn run_blocked_writes_end_by_audited_cutoff(
                 crate::mission_control::tests::last_handoff(&issuer).unwrap() <= change,
                 "post-change payload admitted"
             );
-            assert!(closed <= cutoff.into_std());
+            let late_by = closed.saturating_duration_since(cutoff.into_std());
+            assert!(
+                late_by.is_zero(),
+                "blocked socket closed past the recorded cutoff: {late_by:?} late"
+            );
             let elapsed = closed.saturating_duration_since(change);
             #[cfg(target_os = "macos")]
             {
