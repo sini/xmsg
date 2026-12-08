@@ -10409,3 +10409,54 @@ async fn awaited_oversized_non_event_preserves_notice_and_preamble_is_informatio
     );
     assert!(!envelope.contains("reply with the xmsg reply tool"));
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_starttime_refuses_an_unreaped_zombie() {
+    use std::time::Instant;
+
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let observed = loop {
+        // SAFETY: waitid writes a siginfo_t. Zeroing it distinguishes no event from a child exit.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if rc == 0 {
+            // SAFETY: a successful waitid reports the child's PID in siginfo_t.
+            if unsafe { info.si_pid() } == pid as libc::pid_t {
+                break Ok(());
+            }
+        } else {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                break Err(error);
+            }
+        }
+        if Instant::now() >= deadline {
+            break Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "waitid did not observe the unreaped child's exit",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let captured = xmsg::process::starttime(Path::new(xmsg::process::LIVE_PROC_ROOT), pid);
+    if observed.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().unwrap();
+    observed.unwrap();
+    assert!(status.success(), "{status}");
+    assert_eq!(captured.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+}
