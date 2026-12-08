@@ -1163,9 +1163,9 @@ pub mod history {
         Ok(())
     }
 
-    fn validate_chain(
-        marker_dir: &Path,
-    ) -> Result<(Selector, Vec<(Receipt, [u8; 32])>), BackupError> {
+    type ValidatedChain = (Selector, Vec<(Receipt, [u8; 32])>);
+
+    fn validate_chain(marker_dir: &Path) -> Result<ValidatedChain, BackupError> {
         let deadline = Instant::now() + VALIDATION_DEADLINE;
         let sel_path = marker_dir.join("selector");
         check_regular_non_symlink(&sel_path)?;
