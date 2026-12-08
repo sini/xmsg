@@ -646,6 +646,11 @@ async fn leaf_executor_list(
     let fs_recheck = fs.clone();
     let admission_recheck = admission.clone();
     let control_recheck = control.clone();
+    #[cfg(any(test, feature = "test-hooks"))]
+    test_hooks::controls(&fs)
+        .before_executor_forward
+        .pause()
+        .await;
     let outcome = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         crate::executor_forward::forward_with_reason(
@@ -1281,7 +1286,11 @@ fn validate_dto(
     config: &PeerConfig,
     transport: Transport,
 ) -> Result<(), Failure> {
-    if body.len() > MAX_BYTES {
+    let max_bytes = match control.read {
+        Kind::ExecutorList => crate::executor_forward::MAX_REPLY_BYTES + 1024,
+        _ => MAX_BYTES,
+    };
+    if body.len() > max_bytes {
         return Err(Failure::Invalid);
     }
     let node = identity_node(&control.leaf).ok_or(Failure::Invalid)?;
@@ -1469,6 +1478,7 @@ pub mod test_hooks {
         pub before_admission: crate::observe_fed::test_hooks::Gate,
         pub before_dispatch: crate::observe_fed::test_hooks::Gate,
         pub before_forward: crate::observe_fed::test_hooks::Gate,
+        pub before_executor_forward: crate::observe_fed::test_hooks::Gate,
         pub before_post: crate::observe_fed::test_hooks::Gate,
         pub before_send: crate::observe_fed::test_hooks::Gate,
         pub after_answer_chunk: crate::observe_fed::test_hooks::Gate,
@@ -2419,7 +2429,11 @@ async fn leaf_read(
     })
     .await
     .map_err(|_| Failure::Unreachable)??;
-    if body.len() > MAX_BYTES {
+    let max_bytes = match control.read {
+        Kind::ExecutorList => crate::executor_forward::MAX_REPLY_BYTES + 1024,
+        _ => MAX_BYTES,
+    };
+    if body.len() > max_bytes {
         return Err(Failure::Invalid);
     }
     #[cfg(any(test, feature = "test-hooks"))]

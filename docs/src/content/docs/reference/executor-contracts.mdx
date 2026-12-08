@@ -1243,12 +1243,16 @@ more than `remote_clock_skew_secs` into the future (default 30). Planned remote 
 an explicit `events` grant and a current remote caller record on every read.
 
 For non-leaf nodes behind a hub, `list` (read-only) can also be relayed via
-`POST /fed/v2/observe/relay/{node}/executor-list` on the push transport: the
-forwarded principal remains `remote:<collector peer>/<iss>#<sub>` (never the
-hub's name), the node audit intent records `reason = "via:<hub>"`, and an
-untargeted `list` is refused (`not_found_or_denied`) whenever either the node
-or hub `targets` filter is set. Lifecycle effects (`dispatch`, `stop`,
-`decide`), `live_view`, and `pane` are never relayed through a hub.
+`POST /fed/v2/observe/relay/{node}/executor-list` on the push transport
+(requests capped at 8 KiB; outcome replies capped at `MAX_REPLY_BYTES + 1024`;
+`leaf: true` nodes return `501 Unsupported`): the forwarded principal remains
+`remote:<collector peer>/<iss>#<sub>` (never the hub's name), the node audit
+intent records `reason = "via:<hub>"`, and an untargeted `list` is refused
+(`not_found_or_denied`) whenever either the node or hub `targets` filter is set.
+On the collector, a relay source in `remote_executors` is observe-only and
+requires `observe: true, commands: [], live_view: false, pane: false`. Lifecycle
+effects (`dispatch`, `stop`, `decide`), `live_view`, and `pane` are never relayed
+through a hub.
 
 #### Remote approval
 

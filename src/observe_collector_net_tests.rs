@@ -1880,11 +1880,36 @@ async fn rs1b_collector_relay_source_routes_list_only_and_refuses_effects() {
         serde_json::from_slice::<serde_json::Value>(&resp).unwrap(),
         json!({"forwarded": true, "reply": {"status": "ok", "sessions": []}})
     );
-    let reqs = fixture.ledger.lock().unwrap();
-    assert_eq!(reqs.len(), 1);
-    assert!(
-        reqs[0].starts_with(&format!("POST /fed/v2/observe/relay/{node}/executor-list ")),
-        "{}",
-        reqs[0]
-    );
+    {
+        let reqs = fixture.ledger.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(
+            reqs[0].starts_with(&format!("POST /fed/v2/observe/relay/{node}/executor-list ")),
+            "{}",
+            reqs[0]
+        );
+    }
+
+    // P1: Config::load with a relay source + observe-only remote_executors loads,
+    // while adding commands (or live_view/pane/observe=false) refuses.
+    fixture.config["mission_control"] = json!({
+        "public_origin": "https://collector.example",
+        "issuer": "https://owner.invalid",
+        "client_id": "web-client",
+        "redirect_uri": "https://collector.example/login/callback",
+        "native_client_id": "tui-client",
+        "remote_executors": [{
+            "node": node,
+            "observe": true,
+            "commands": [],
+            "live_view": false,
+            "pane": false,
+            "actor": {"iss": "https://mc", "sub": "alice"},
+            "poll_ms": 5000
+        }]
+    });
+    assert!(fixture.load().is_ok());
+
+    fixture.config["mission_control"]["remote_executors"][0]["commands"] = json!(["dispatch"]);
+    assert_eq!(fixture.load().err(), Some(Error::Configuration));
 }
