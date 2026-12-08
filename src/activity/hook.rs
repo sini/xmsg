@@ -309,12 +309,19 @@ pub fn normalize_hook_payload(
     Some(frame)
 }
 
-fn detect_process_owner() -> Option<OwnerProof> {
-    let (pid, started_at) = crate::process::Ancestry::new(
-        Path::new(crate::process::LIVE_PROC_ROOT),
-        std::process::id(),
-    )
-    .nth(1)?;
+fn detect_process_owner(harness: ActivityHarness) -> Option<OwnerProof> {
+    let proc_root = Path::new(crate::process::LIVE_PROC_ROOT);
+    // Claude Code may run the hook under a shell that does not exec it, so the owner is the
+    // ancestor holding the session file, found by the walk `register claude --hook` uses.
+    let claude = (harness == ActivityHarness::Claude)
+        .then(|| {
+            let dirs = crate::registry::resolve_sessions_dirs(Vec::new());
+            crate::registry::find_ancestor_session_entry(proc_root, &dirs, std::process::id())
+        })
+        .flatten()
+        .map(|(pid, start, _)| (pid, start));
+    let (pid, started_at) =
+        claude.or_else(|| crate::process::Ancestry::new(proc_root, std::process::id()).nth(1))?;
     let started_at = started_at.parse::<u64>().ok()?;
     Some(OwnerProof { pid, started_at })
 }
@@ -389,7 +396,7 @@ pub fn run_activity_hook(
         return (0, stdout_str);
     };
 
-    let owner = detect_process_owner();
+    let owner = detect_process_owner(harness);
     if let Some(frame) = normalize_hook_payload(harness, &stdin_bytes, correlated, owner) {
         let _ = send_frame_with_deadline(sock, &frame, deadline);
     }

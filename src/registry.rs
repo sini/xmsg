@@ -399,6 +399,18 @@ pub fn find_ancestor_session_in_dirs(
     sessions_dirs: &[PathBuf],
     start_pid: u32,
 ) -> Result<Session, AppError> {
+    find_ancestor_session_entry(proc_root, sessions_dirs, start_pid)
+        .map(|(_, _, entry)| entry.into())
+        .ok_or_else(|| AppError::NotFound("no live ancestor agent session found".to_string()))
+}
+
+/// The ancestor walk of [`find_ancestor_session_in_dirs`], returning the matched ancestor's pid,
+/// its start token as read from `proc_root`, and its session file.
+pub fn find_ancestor_session_entry(
+    proc_root: &Path,
+    sessions_dirs: &[PathBuf],
+    start_pid: u32,
+) -> Option<(u32, String, SessionFileEntry)> {
     for (pid, start) in process::Ancestry::new(proc_root, start_pid)
         .skip(1)
         .take(32)
@@ -415,17 +427,14 @@ pub fn find_ancestor_session_in_dirs(
                                 &entry.proc_start,
                             )
                         {
-                            return Ok(entry.into());
+                            return Some((pid, start, entry));
                         }
                     }
                 }
             }
         }
     }
-
-    Err(AppError::NotFound(
-        "no live ancestor agent session found".to_string(),
-    ))
+    None
 }
 
 /// Compatibility wrapper for single-directory ancestor walk.

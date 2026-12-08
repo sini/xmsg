@@ -678,6 +678,11 @@ path = "tests/gate_activity_export.rs"
 required-features = ["daemon"]
 
 [[test]]
+name = "gate_activity_binding"
+path = "tests/gate_activity_binding.rs"
+required-features = ["daemon"]
+
+[[test]]
 name = "gate_tmjs12_install_contract"
 path = "tests/gate_tmjs12_install_contract.rs"
 required-features = ["daemon"]

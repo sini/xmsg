@@ -191,7 +191,9 @@ Use session identities and grants for authorization.
 <Status id="fleet-observer.activity-export" />
 
 When `xmsg serve --activity` is enabled, Codex's existing hook frames are also
-reduced by the activity engine without changing hook replies. Add optional
+reduced by the activity engine without changing hook replies. Each event is
+attributed to the trusted Codex owner process the hook was admitted under, so it
+binds to that root's recorded owner and start time. Add optional
 `xmsg activity hook codex` for `PermissionRequest` and `Interrupt`. Input and
 background-task gaps remain unclassified (`unknown(unreported)`).
 
