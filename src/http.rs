@@ -1750,3 +1750,94 @@ pub fn http_request_unix_within(
 pub fn http_get_unix(sock_path: &Path, path_and_query: &str) -> io::Result<(StatusCode, String)> {
     http_request_unix(sock_path, "GET", path_and_query, None)
 }
+
+#[cfg(test)]
+mod u5b_tests {
+    use super::*;
+    use http_body_util::BodyExt;
+    use std::sync::atomic::AtomicU64;
+
+    #[tokio::test]
+    async fn u5b_local_healthz_exposes_public_read_audit_pruned() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::storage::init_db(&conn).unwrap();
+        {
+            let db = &conn;
+            crate::public_selection::record_public_read(
+                db,
+                "collector",
+                "s-old",
+                "g1",
+                "ok",
+                128,
+                100,
+            )
+            .unwrap();
+        }
+        let mut conn = conn;
+        let now = 100 + (crate::public_selection::DEFAULT_AUDIT_RETENTION_DAYS as i64 + 2) * 86_400;
+        let pruned =
+            crate::public_selection::prune_public_read_audit(&mut conn, 30, 50_000, now).unwrap();
+        assert_eq!(pruned, 1);
+
+        let kp = rcgen::KeyPair::generate().unwrap();
+        let cert_params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+        let cert_der = cert_params.self_signed(&kp).unwrap().der().to_vec();
+        let db = Arc::new(Mutex::new(conn));
+        let fed = Arc::new(crate::fed::FedState {
+            discovery: Default::default(),
+            node_name: "node-healthz".into(),
+            peers: Arc::new(crate::fed::PeersMap::empty()).into(),
+            cert_der,
+            cert_chain_der: vec![],
+            key_der: vec![],
+            rate_limiter: Arc::new(crate::fed::RateLimiter::new(600, 200)),
+            db: db.clone(),
+            sessions_dirs: vec![],
+            agy_config: Default::default(),
+            agy_store: crate::agy::new_agy_store(),
+            pi_store: crate::pi::new_pi_store(),
+            pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+            svc_store: crate::svc::new_svc_store(),
+            svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+            notify_tx: tokio::sync::broadcast::channel(16).0,
+            max_body: 65536,
+            max_attachment_bytes: 65536,
+            is_leaf: false,
+            leaf_principal: None,
+            outbound_replies_pushed: Arc::new(AtomicU64::new(0)),
+            dynamic_tls: Default::default(),
+            reply_ttl: std::time::Duration::from_secs(60),
+            list_queries: Default::default(),
+        });
+        let state = Arc::new(AppState {
+            sessions_dirs: vec![],
+            agy_config: Default::default(),
+            agy_store: crate::agy::new_agy_store(),
+            pi_store: crate::pi::new_pi_store(),
+            pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+            svc_store: crate::svc::new_svc_store(),
+            svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+            node_name: "node-healthz".into(),
+            max_body: 65536,
+            max_attachment_bytes: 65536,
+            request_counter: AtomicU64::new(1),
+            db,
+            notify_tx: tokio::sync::broadcast::channel(16).0,
+            reply_ttl: std::time::Duration::from_secs(60),
+            idempotency_ttl: std::time::Duration::from_secs(60),
+            long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            fed_state: Some(fed),
+        });
+        let resp = healthz_handler(State(state), Some(Extension(LocalHealth)))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body["public_read_audit_pruned"], 1,
+            "D2/M20: local /healthz must expose public_read_audit_pruned"
+        );
+    }
+}

@@ -533,15 +533,15 @@ Community reads are audited in `community_reads` (collector, paths `roster`,
 `(principal, path, node, target, minute, outcome)`) and `public_read_audit`
 (node, coalesced per `(peer, session_id, generation, minute, outcome)`). Both
 commit before any bytes are released. On the collector, `ok` rows keep their
-exact target while refusal rows beyond 8 distinct targets per
-`(principal, path, minute)` fold into `*` to bound audit volume under bursts;
-the collector keeps rows for `audit_retention_days` (default 30) and prunes
-oldest-first above `audit_max_rows` (default 50000) on its periodic watchdog
-tick and at login purge, exposing `community_reads_pruned` on owner-authenticated
-`GET /mission-control/health`. On the node, `public_read_audit` uses a 30-day
-retention window and 50000-row cap, pruning oldest-first on its periodic
-public-selection tick and exposing `public_read_audit_pruned` on local
-`GET /healthz`. Logins, revocations, purges, withdrawals, Mission Control
+exact node and target while refusal rows beyond 6 distinct `(node, target)` pairs
+per `(principal, path, minute)` fold both `node` and `target` into `*` to bound
+audit volume under bursts even when `node` varies; the collector keeps rows for
+`audit_retention_days` (default 30) and prunes oldest-first above `audit_max_rows`
+(default 50000) on its periodic watchdog tick and at login purge, exposing
+`community_reads_pruned` on owner-authenticated `GET /mission-control/health`.
+On the node, `public_read_audit` uses fixed constants for retention (30 days)
+and row cap (50000 rows), pruning oldest-first on its periodic public-selection
+tick and exposing `public_read_audit_pruned` on local `GET /healthz`. Logins, revocations, purges, withdrawals, Mission Control
 overrides, and provider digest changes are audited per event. Setting `enable`
 back to `false` revokes every community session at the next start.
 
