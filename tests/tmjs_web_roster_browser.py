@@ -599,7 +599,7 @@ def make_handler(state: FixtureState):
                     ])
                 if state.exact_navigation:
                     items.append({"id": "nav_request", "kind": "blocked_input", "node": "desktop-b",
-                                  "endpoint": "agent@desktop-b", "since": 1794999990000, "detail": {}})
+                                  "endpoint": "agent@desktop-b", "since": 1794999990000, "detail": {"delivery": "live"}})
                 if state.session_panel:
                     items.append({"id": "att_session", "kind": "blocked_permission", "node": "laptop-a",
                                   "endpoint": "claude-1@laptop-a", "since": 1794999990000,
@@ -797,10 +797,12 @@ def check_exact_navigation(browser, origin, state):
     owner = browser.new_context()
     page = owner.new_page()
     start = len(state.client_frames)
+    connection = len(state.ws_conns)
     page.goto(f"{origin}/", wait_until="domcontentloaded")
-    page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
+    state.wait_for_ws_conns(connection + 1)
+    expect(page.get_by_role("tree").locator("[aria-level='2']")).to_have_count(30)
     page.get_by_role("button", name="Channel", exact=True).click()
-    ws = state.ws_conns[-1]
+    ws = state.ws_conns[connection]
     event = {"sequence": 10, "observed_at": 1795000000, "persisted_at": 1795000000,
              "kind": "message_recorded", "from": "agent@laptop-a", "to": "agent@desktop-b",
              "message_id": "nav-message", "available": "not_recorded"}
@@ -815,6 +817,13 @@ def check_exact_navigation(browser, origin, state):
         page.keyboard.press("Enter")
         expect(page.locator("[data-session-panel='endpoint']")).to_contain_text(f"agent@{node}")
         expect(participant).to_be_focused()
+    updated = dict(event, sequence=11, kind="arrival", observed_at=1795000001)
+    ws_send_text(ws, json.dumps({
+        "v": 1, "type": "event", "sub": "fleet", "seq": 11, "cursor": "nav-arrival",
+        "at": 1795000001000, "delta": {"kind": "exchange", "node": "desktop-b", "event": updated},
+    }))
+    expect(row).to_contain_text("desktop-b:arrival")
+    expect(participant).to_be_focused()
     # A tab switch keeps the selected session. Requests polls the fixed set of executor slots.
     page.get_by_role("button", name="Requests", exact=True).click()
     expect(page.locator("[data-session-panel='endpoint']")).to_contain_text("agent@desktop-b")
