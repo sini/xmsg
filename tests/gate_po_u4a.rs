@@ -1306,6 +1306,8 @@ async fn u4a_relay_public_read_clears_has_more_when_release_withdraws_items() {
         name_patterns: Vec::new(),
         cli_override_boundary: None,
         launch_journal: None,
+        public_read_slots: xmsg::public_selection::DEFAULT_PUBLIC_READ_SLOTS,
+        public_reads_per_minute: xmsg::public_selection::DEFAULT_PUBLIC_READS_PER_MINUTE,
     };
     let k_pub2 = Key::new("pub-2", "g2");
     {
