@@ -37,8 +37,24 @@ pub(super) fn project_turn(kind: i64, format: i64, bytes: &[u8]) -> Record {
     turn_events(kind, bytes).map_or(Record::Malformed, Record::Events)
 }
 
+/// Projects oversized rows using only `step_type` and `step_format` without reading `step_payload`.
+pub(super) fn project_oversized_turn(kind: i64, format: i64) -> Record {
+    if format != 0 {
+        return Record::Events(Vec::new());
+    }
+    match kind {
+        USER_INPUT | EPHEMERAL_MESSAGE | SYSTEM_MESSAGE | GENERIC => Record::Events(vec![Event {
+            kind: EventKind::TurnStarted,
+            timestamp: None,
+        }]),
+        PLANNER_RESPONSE | ERROR_MESSAGE => Record::Oversized,
+        _ => Record::Events(Vec::new()),
+    }
+}
+
 fn turn_events(kind: i64, bytes: &[u8]) -> Option<Vec<Event>> {
     let step = WireMessage::parse(bytes)?;
+    // Defense in depth: outer parse/field checks also reject mismatched payloads.
     if step.num(1) != Some(kind as u64) {
         return None;
     }

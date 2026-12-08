@@ -109,6 +109,7 @@ impl Reader {
             cursor,
             min_step,
             step::project,
+            |_, _| Record::Oversized,
         )
     }
 
@@ -130,6 +131,7 @@ impl Reader {
             cursor,
             0,
             step::project_turn,
+            step::project_oversized_turn,
         )
     }
 
@@ -144,6 +146,7 @@ impl Reader {
         cursor: Option<&str>,
         min_step: i64,
         project: fn(i64, i64, &[u8]) -> Record,
+        project_oversized: fn(i64, i64) -> Record,
     ) -> Result<Page, ReadError> {
         if conversations.as_os_str().as_bytes().len() > PROJECT_PATH_BYTES
             || session_key.is_empty()
@@ -169,8 +172,13 @@ impl Reader {
                     .unchecked_transaction()
                     .map_err(sqlite_error)?;
                 let trajectory = identity(&tx, &registration.cascade)?;
-                let (source, upper_step, digest) =
-                    snapshot(&tx, prior.map(|prior| prior.upper_step), min_step, project)?;
+                let (source, upper_step, digest) = snapshot(
+                    &tx,
+                    prior.map(|prior| prior.upper_step),
+                    min_step,
+                    project,
+                    project_oversized,
+                )?;
                 verify_open_db(&tx, conversations, &registration.cascade, db.source)?;
                 tx.commit().map_err(sqlite_error)?;
                 Ok((
@@ -248,7 +256,9 @@ impl Reader {
                 let trajectory = identity(&tx, cascade)?;
                 let upper = prior.map_or(cap_inclusive, |prior| prior.2.min(cap_inclusive));
                 let (source, upper_step, digest) =
-                    snapshot(&tx, Some(upper), min_step, step::project)?;
+                    snapshot(&tx, Some(upper), min_step, step::project, |_, _| {
+                        Record::Oversized
+                    })?;
                 verify_open_db(&tx, conversations, cascade, db.source)?;
                 tx.commit().map_err(sqlite_error)?;
                 Ok((source, (db.source, trajectory, upper_step, digest)))
@@ -435,6 +445,7 @@ fn snapshot(
     prior_upper: Option<i64>,
     min_step: i64,
     project: fn(i64, i64, &[u8]) -> Record,
+    project_oversized: fn(i64, i64) -> Record,
 ) -> Result<(Source, i64, [u8; 32]), ReadError> {
     let mut stmt = tx.prepare(
         "SELECT idx, step_type, step_format, length(step_payload),          CASE WHEN length(step_payload)<=?1 THEN step_payload END          FROM main.steps WHERE idx>=?4 AND idx<=?2 ORDER BY idx DESC LIMIT ?3",
@@ -475,7 +486,7 @@ fn snapshot(
             break;
         }
         let record = if length > RECORD_BYTES as i64 {
-            Record::Oversized
+            project_oversized(kind, format)
         } else {
             project(kind, format, bytes.unwrap_or_default())
         };
@@ -903,5 +914,51 @@ mod tests {
         assert_eq!(events[4]["kind"], "turn_completed");
         assert_eq!(events[4]["error"], true);
         assert_eq!(events[5]["kind"], "turn_started");
+    }
+
+    #[test]
+    fn g573_fuzz_project_turn_never_panics() {
+        use crate::transcript::Record;
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut fatal_24 = message(&[(3, &message(&[(1, b"x")]))]);
+        varint(&mut fatal_24, 5 << 3);
+        varint(&mut fatal_24, 1);
+        let call = message(&[(2, b"read_file"), (3, b"{}")]);
+        let seeds = vec![
+            (17, step(17, &[(24, &fatal_24)])),
+            (15, step(15, &[(20, &message(&[(8, b"t"), (7, &call)]))])),
+            (15, step(15, &[(20, &message(&[(8, b"t")]))])),
+            (14, user("brief")),
+        ];
+        for (kind, base) in &seeds {
+            for cut in 0..=base.len() {
+                let r = std::panic::catch_unwind(|| step::project_turn(*kind, 0, &base[..cut]));
+                assert!(r.is_ok(), "panic on truncation");
+            }
+        }
+        for _ in 0..200_000 {
+            let len = (next() % 64) as usize;
+            let mut b: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            if next().is_multiple_of(2) {
+                let (_, base) = &seeds[(next() % 4) as usize];
+                let mut c = base.clone();
+                let i = (next() as usize) % c.len();
+                c[i] = next() as u8;
+                b = c;
+            }
+            for kind in [14i64, 15, 17, 90, 101, 132] {
+                let r = std::panic::catch_unwind(|| step::project_turn(kind, 0, &b));
+                assert!(
+                    matches!(r, Ok(Record::Malformed | Record::Events(_))),
+                    "unexpected outcome on random input"
+                );
+            }
+        }
     }
 }

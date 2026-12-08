@@ -211,30 +211,44 @@ fn eligible(
     let mut agy_stmt = db.prepare(&format!(
         "{ELIGIBLE_AGY} AND m.id > ?1 ORDER BY m.id LIMIT 8"
     ))?;
-    let agy_rows = agy_stmt.query_map([after], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, i64>(4)?,
-        ))
-    })?;
-    for row in agy_rows {
-        let (id, session_key, sender_harness, sender_id, base_after_ms) = row?;
-        if let Some(assignment) = agy_assignment_eligible(
-            db,
-            agy_store,
-            proc_root,
-            (
-                &id,
-                &session_key,
-                &sender_harness,
-                &sender_id,
-                base_after_ms,
-            ),
-        ) {
-            out.push(assignment);
+    let mut agy_cursor = after.to_owned();
+    let mut agy_surviving = 0usize;
+    loop {
+        let page: Vec<(String, String, String, String, i64)> = agy_stmt
+            .query_map([&agy_cursor], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if page.is_empty() {
+            break;
+        }
+        let exhausted = page.len() < 8;
+        for (id, session_key, sender_harness, sender_id, base_after_ms) in page {
+            agy_cursor = id.clone();
+            if let Some(assignment) = agy_assignment_eligible(
+                db,
+                agy_store,
+                proc_root,
+                (
+                    &id,
+                    &session_key,
+                    &sender_harness,
+                    &sender_id,
+                    base_after_ms,
+                ),
+            ) {
+                out.push(assignment);
+                agy_surviving += 1;
+            }
+        }
+        if agy_surviving >= 8 || exhausted {
+            break;
         }
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -263,9 +277,11 @@ fn current_agy_boundary(state: &AppState, assignment: &Assignment) -> Option<Bou
         let sessions = state.agy_store.read().ok()?;
         let info = sessions.get(&assignment.root).filter(|info| {
             info.session_key == assignment.root
+                // Defense in depth: registered_at fence also blocks evidence from prior registrations.
                 && info.reg == assignment.registration
                 && info.has_credentials()
                 && crate::claim::is_uuid_shaped(&info.conversation_id)
+                // Defense in depth: eligible() also filters dead sessions before scheduling.
                 && crate::agy::is_agy_session_alive(&state.agy_config.proc_root, info)
         })?;
         info.registered_at.saturating_mul(1000)
@@ -431,9 +447,11 @@ fn try_claim(state: &AppState, assignment: &Assignment) -> bool {
             };
             let valid = sessions.get(&assignment.root).is_some_and(|info| {
                 info.session_key == assignment.root
+                    // Defense in depth: registered_at fence also blocks evidence from prior registrations.
                     && info.reg == assignment.registration
                     && info.has_credentials()
                     && crate::claim::is_uuid_shaped(&info.conversation_id)
+                    // Defense in depth: eligible() also filters dead sessions before scheduling.
                     && crate::agy::is_agy_session_alive(&state.agy_config.proc_root, info)
             });
             if !valid {
