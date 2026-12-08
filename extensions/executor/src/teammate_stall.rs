@@ -83,6 +83,9 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), ErrorCode> {
             id TEXT PRIMARY KEY, session_id TEXT NOT NULL, generation INTEGER NOT NULL,
             reason TEXT NOT NULL, last_activity INTEGER NOT NULL,
             lead TEXT, attempted INTEGER);
+         CREATE TABLE IF NOT EXISTS stall_lead_bindings(
+            session_id TEXT NOT NULL, generation INTEGER NOT NULL, address TEXT NOT NULL,
+            PRIMARY KEY(session_id,generation));
          CREATE INDEX IF NOT EXISTS teammate_stalls_session
             ON teammate_stalls(session_id,generation,reason);
          CREATE TABLE IF NOT EXISTS stall_notice_registration(
@@ -206,12 +209,14 @@ pub(crate) fn status(
     db.query_row(
         &format!(
             "SELECT n.last_activity,
-                    ({CURRENT}) AND l.value IS NOT NULL AND n.attempted IS NULL
+                    ({CURRENT}) AND coalesce(bound.address,l.value) IS NOT NULL AND n.attempted IS NULL
                         AND n.attempts<?5 AND (n.attempts>0 OR coalesce(b.started,0)<?7)
                         AND (SELECT refused FROM stall_notice_registration WHERE singleton=1),
                     ({CURRENT}) AND coalesce(n.attempted=0,n.attempts>=?5)
                FROM teammate_stalls n
                LEFT JOIN sessions s ON s.id=n.session_id AND s.generation=n.generation
+               LEFT JOIN stall_lead_bindings bound
+                      ON bound.session_id=n.session_id AND bound.generation=n.generation
                LEFT JOIN json_each(?6) l ON l.key=s.team_id
                LEFT JOIN stall_notice_budget b ON b.session_id=n.session_id
               WHERE n.session_id=?2 AND n.generation=?3 AND n.reason=?4
@@ -270,6 +275,8 @@ pub(crate) fn record_exit(
     record_at(db, id, Reason::ProcessExit, "exit", at.unwrap_or(now), now)
 }
 
+const NOTICE_SUPPRESSED: i64 = 2;
+
 type Notice = (String, String, String, i64, String, i64, u32);
 
 fn next_notice(
@@ -280,11 +287,13 @@ fn next_notice(
     let leads = serde_json::to_string(&policy.stall_leads).map_err(|_| ErrorCode::Storage)?;
     db.query_row(
         &format!(
-            "SELECT n.id,l.value,n.session_id,n.generation,n.reason,n.last_activity,n.attempts
+            "SELECT n.id,coalesce(bound.address,l.value),n.session_id,n.generation,n.reason,n.last_activity,n.attempts
            FROM teammate_stalls n JOIN sessions s ON s.id=n.session_id AND s.generation=n.generation
-           JOIN json_each(?2) l ON l.key=s.team_id
+           LEFT JOIN stall_lead_bindings bound ON bound.session_id=n.session_id AND bound.generation=n.generation
+           LEFT JOIN json_each(?2) l ON l.key=s.team_id
            LEFT JOIN stall_notice_budget b ON b.session_id=n.session_id
           WHERE n.attempted IS NULL AND n.next_attempt<=?1 AND n.attempts<?3
+            AND coalesce(bound.address,l.value) IS NOT NULL
             AND (n.attempts>0 OR coalesce(b.started,0)<?4)
             AND (n.reason<>'process_exit' OR n.recorded_at>=?5) AND {CURRENT}
           ORDER BY n.next_attempt,n.rowid LIMIT 1",
@@ -312,6 +321,7 @@ fn next_notice(
     .map_err(journal::metadata_error)
 }
 
+#[cfg(test)]
 pub(crate) fn notify_one(
     service: &crate::control::ControlService,
     send: &mut impl FnMut(&str, &str, &str) -> bool,
@@ -319,9 +329,19 @@ pub(crate) fn notify_one(
     notify_one_at(service, crate::runtime_process::unix_now()?, send)
 }
 
+#[cfg(test)]
 pub(crate) fn notify_one_at(
     service: &crate::control::ControlService,
     now: i64,
+    send: &mut impl FnMut(&str, &str, &str) -> bool,
+) -> Result<(), ErrorCode> {
+    notify_one_at_with_liveness(service, now, &mut |_| None, send)
+}
+
+pub(crate) fn notify_one_at_with_liveness(
+    service: &crate::control::ControlService,
+    now: i64,
+    is_live: &mut impl FnMut(&str) -> Option<bool>,
     send: &mut impl FnMut(&str, &str, &str) -> bool,
 ) -> Result<(), ErrorCode> {
     // Commit the attempt before submission so a crash cannot reset its retry count.
@@ -361,34 +381,37 @@ pub(crate) fn notify_one_at(
         .map_err(journal::metadata_error)?;
     let policy = journal::config(&tx)?;
     let leads = serde_json::to_string(&policy.stall_leads).map_err(|_| ErrorCode::Storage)?;
-    let current_lead: Option<String> = tx
+    let current_lead: Option<(String, bool)> = tx
         .query_row(
             &format!(
-                "SELECT l.value FROM teammate_stalls n
+                "SELECT coalesce(bound.address,l.value),bound.address IS NOT NULL FROM teammate_stalls n
            JOIN sessions s ON s.id=n.session_id AND s.generation=n.generation
-           JOIN json_each(?2) l ON l.key=s.team_id
-          WHERE n.id=?3 AND n.attempted IS NULL AND n.attempts<=?4 AND {CURRENT}"
+           LEFT JOIN stall_lead_bindings bound ON bound.session_id=n.session_id AND bound.generation=n.generation
+           LEFT JOIN json_each(?2) l ON l.key=s.team_id
+          WHERE n.id=?3 AND n.attempted IS NULL AND n.attempts<=?4
+            AND coalesce(bound.address,l.value) IS NOT NULL AND {CURRENT}"
             ),
             params![now, leads, id, policy.stall_notice_limits.attempts],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(journal::metadata_error)?;
-    let Some(lead) = current_lead else {
+    let Some((lead, bound)) = current_lead else {
         return Ok(());
     };
     let key = serde_json::to_vec(&("executor-stall-destination-v1", &id, &lead))
         .map_err(|_| ErrorCode::Storage)?;
-    let sent = send(&lead, &format!(
+    let liveness = if bound { is_live(&lead) } else { Some(true) };
+    let sent = liveness == Some(true) && send(&lead, &format!(
         "Executor attention: {session}#{generation} · {reason} · last activity {at}. See Mission Control."
     ), &hex::encode(Sha256::digest(key)));
+    let attempted = match liveness {
+        Some(false) => Some(NOTICE_SUPPRESSED),
+        _ => (sent || attempt >= policy.stall_notice_limits.attempts).then_some(i64::from(sent)),
+    };
     tx.execute(
         "UPDATE teammate_stalls SET lead=?1,attempted=?2 WHERE id=?3",
-        params![
-            lead,
-            (sent || attempt >= policy.stall_notice_limits.attempts).then_some(sent),
-            id
-        ],
+        params![lead, attempted, id],
     )
     .map_err(journal::metadata_error)?;
     tx.commit().map_err(journal::metadata_error)
@@ -437,9 +460,45 @@ pub(crate) fn run_notices(
                 set_registration_refused(&service, false);
                 backoff = Duration::from_secs(5);
                 while !stop.load(std::sync::atomic::Ordering::Acquire) && client.health().is_ok() {
-                    let _ = notify_one(&service, &mut |to, text, key| {
-                        runtime.block_on(client.send(to, text, Some(key))).is_ok()
-                    });
+                    if let Ok(now) = crate::runtime_process::unix_now() {
+                        let _ = notify_one_at_with_liveness(
+                            &service,
+                            now,
+                            &mut |address| {
+                                if address
+                                    .rsplit_once('@')
+                                    .is_none_or(|(_, node)| node != bus.node)
+                                {
+                                    return Some(false);
+                                }
+                                let listed = runtime
+                                    .block_on(async {
+                                        tokio::time::timeout(
+                                            Duration::from_millis(500),
+                                            client.list(xmsg::client::ListQuery {
+                                                node: Some(bus.node.clone()),
+                                                status: Some("live".into()),
+                                                limit: Some(500),
+                                                ..Default::default()
+                                            }),
+                                        )
+                                        .await
+                                    })
+                                    .ok()?
+                                    .ok()?;
+                                if listed.recipients.iter().any(|row| row.address == address) {
+                                    Some(true)
+                                } else if listed.truncated {
+                                    None
+                                } else {
+                                    Some(false)
+                                }
+                            },
+                            &mut |to, text, key| {
+                                runtime.block_on(client.send(to, text, Some(key))).is_ok()
+                            },
+                        );
+                    }
                     std::thread::sleep(Duration::from_secs(1));
                 }
             }

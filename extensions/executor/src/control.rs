@@ -282,6 +282,8 @@ pub struct ControlReply {
     pub historical: bool,
     pub receipt: OperationReceipt,
     pub dispatch: Option<AdmittedDispatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_address: Option<String>,
     pub decision: Option<crate::protocol::ApproveArgs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_launch_failure: Option<PreLaunchFailure>,
@@ -403,6 +405,8 @@ pub(crate) struct LifecycleFrame {
     pub(crate) caller_context: Option<xmsg::client::caller_attribution::CallerContext>,
     #[serde(default)]
     pub(crate) remote: Option<RemoteCaller>,
+    #[serde(default)]
+    pub(crate) lead_address: Option<String>,
 }
 pub(crate) trait WallClock: Send + Sync {
     fn now(&self) -> i64;
@@ -618,7 +622,7 @@ impl ControlService {
         stream: &std::os::unix::net::UnixStream,
         call: LifecycleCall,
     ) -> Result<ControlReply, ErrorCode> {
-        self.lifecycle_from_frame(stream, call, None)
+        self.lifecycle_from_frame(stream, call, None, None)
     }
     /// A call with `remote` is accepted only on a connection that qualifies as `owner` under
     /// owner trust, and then runs as the remote principal, never as `owner`.
@@ -627,10 +631,25 @@ impl ControlService {
         stream: &std::os::unix::net::UnixStream,
         call: LifecycleCall,
         remote: Option<RemoteCaller>,
+        lead_address: Option<&str>,
     ) -> Result<ControlReply, ErrorCode> {
         call.request
             .validate()
             .map_err(|_| ErrorCode::MalformedFrame)?;
+        if let Some(address) = lead_address {
+            if !self.owner_trust
+                || remote.is_some()
+                || call.caller_context.is_some()
+                || !matches!(call.request.action, crate::protocol::Action::Dispatch(_))
+                || address.len() > 512
+                || address.chars().any(|c| c.is_control() || c.is_whitespace())
+                || address
+                    .split_once('@')
+                    .is_none_or(|(id, node)| id.is_empty() || node.is_empty() || node.contains('@'))
+            {
+                return Err(ErrorCode::MalformedFrame);
+            }
+        }
         if let Some(remote) = &remote {
             if call.caller_context.is_some() || !remote.valid() {
                 return Err(ErrorCode::MalformedFrame);
@@ -661,6 +680,7 @@ impl ControlService {
             .filter(|_| crate::journal::is_remote_effect(&call.request))
         {
             Some(remote) => crate::journal::remote_input_digest(&call.request, remote)?,
+            None if lead_address.is_some() => crate::journal::lead_input_digest(&call.request)?,
             None => crate::journal::input_digest(&call.request)?,
         };
         let binding = auth::CallBinding {
@@ -743,6 +763,7 @@ impl ControlService {
                 &call.request,
                 self.clock.as_ref(),
                 deadline,
+                lead_address,
             )
         }));
         let restored = journal

@@ -809,9 +809,11 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
     let listener = UnixListener::bind(&socket).unwrap();
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
     let (seen_tx, mut seen) = tokio::sync::mpsc::channel(8);
+    let proc_root = f.proc_root.clone();
+    let caller_pid = std::process::id();
     let executor = tokio::spawn(async move {
         let mut admissions = std::collections::HashMap::new();
-        for _ in 0..6 {
+        for index in 0..7 {
             let (stream, _) = listener.accept().await.unwrap();
             assert_eq!(
                 stream.peer_cred().unwrap().uid(),
@@ -832,11 +834,14 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
                 let session = admissions.entry(key.to_owned()).or_insert(next);
                 dispatch = json!({"session_id":format!("session-{session}")});
             }
+            if index == 2 {
+                write_proc_stat(&proc_root, caller_pid, 1, "200");
+            }
             let reply = json!({"status":"ok","result":{
                 "request_id":key,"receipt":{"request_id":key,"target":request["target"],
                     "authorization":{"state":"allowed","policy_revision":"1"},
                     "admission":{"state":"durable","admission_id":"1","generation":1}},
-                "dispatch":dispatch,"replayed":replayed,"historical":false,
+                "dispatch":dispatch,"replayed":replayed,"historical":false,"lead_address":frame["lead_address"],
                 "status":{"ready":false,"attention":{"stall":{"reason":"process_exit","last_activity":1}},
                           "attach":{"socket":"/tmp/PRIVATE-CANARY"}},
                 "result":{"outcome":"completed","replacement":{
@@ -845,12 +850,12 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
                     "last_result":{"replacement":{"worktree":"/tmp/PRIVATE-CANARY"}}
                 }}
             }});
+            seen_tx.send(frame).await.unwrap();
             stream
                 .get_mut()
                 .write_all(format!("{reply}\n").as_bytes())
                 .await
                 .unwrap();
-            seen_tx.send(frame).await.unwrap();
         }
     });
     let identify = |pid| write_proc_stat(&f.proc_root, std::process::id(), pid, "200");
@@ -864,7 +869,21 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
         )
     };
     identify(5000);
-    let spawn = json!({"team_id":"team","brief":"fixture brief","request_id":"reuse"});
+    let spawn =
+        json!({"team_id":"team","brief":"fixture brief","request_id":"reuse","lead":"self"});
+    let mut asserted = spawn.clone();
+    asserted["lead"] = json!("asserted@test-host");
+    let rejected = call("spawn", asserted).await.unwrap();
+    assert!(
+        seen.try_recv().is_err(),
+        "an asserted lead reached executor admission"
+    );
+
+    assert_eq!(
+        rejected["result"]["structuredContent"]["code"],
+        "invalid_lead"
+    );
+
     let first = call("spawn", spawn.clone()).await.unwrap();
     assert_eq!(
         first["result"]["structuredContent"]["execution"]["session_id"], "session-1",
@@ -874,6 +893,12 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
     retry["executor"] = json!("test-host");
     let replay = call("spawn", retry).await.unwrap();
     assert_eq!(replay["result"]["structuredContent"]["replayed"], true);
+    let stale = call("spawn", spawn.clone()).await.unwrap();
+    assert_eq!(stale["result"]["structuredContent"]["replayed"], true);
+    assert_eq!(
+        stale["result"]["structuredContent"]["lead"]["state"],
+        "stale"
+    );
     write_proc_stat(&f.proc_root, 5001, 1, "101");
     write_session_file(
         &f.sessions_dir,
@@ -927,8 +952,16 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
     executor.await.unwrap();
     let first = seen.recv().await.unwrap();
     let replay = seen.recv().await.unwrap();
+    let stale = seen.recv().await.unwrap();
     let second = seen.recv().await.unwrap();
     assert_eq!(first, replay);
+    assert_eq!(first, stale);
+    assert_eq!(
+        first["lead_address"],
+        "0199cecf-5000-7000-8000-000000005000@test-host"
+    );
+    assert!(first["request"]["args"].get("lead_address").is_none());
+    assert_ne!(second["lead_address"], first["lead_address"]);
     assert_ne!(
         first["request"]["request_id"],
         second["request"]["request_id"]

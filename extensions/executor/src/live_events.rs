@@ -248,6 +248,7 @@ impl Journal {
                 observed_effect: ObservedEffect::NotObserved,
             },
             dispatch: None,
+            lead_address: None,
             decision: None,
             pre_launch_failure: None,
             status: None,
