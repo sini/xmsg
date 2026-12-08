@@ -76,7 +76,7 @@ link in place of the roster, and it hides **Sign out**. A page that the browser
 restores from its back-forward cache (Back, or reopening a suspended tab) reloads
 itself, so it never reuses an old session's token or connection.
 
-## Planned fleet tree
+## Fleet tree
 
 The fleet rail groups nodes under hosts and shows each node's endpoints.
 Expand a node to see activity, reachability and attention at a glance. Use
@@ -120,12 +120,16 @@ executor is absent, still loading, unreachable, or refusing access.
 A fresh complete snapshot clears recovered gap notices. If an open tab
 still shows an old notice, reload it to fetch the latest snapshot.
 
-### Planned session panel
+### Session panel
 
 Select an endpoint or executor session in the fleet tree to inspect it in
 the side pane. The panel shows the selected identity, available activity
 and its age, and open requests for that identity. Executor selections are
-scoped to the session generation.
+scoped to the session generation. Select a visible participant in **Channel** or
+choose **Session detail** in **Requests** to open that exact address or
+execution. The tree expands to show the selected session. Switching tabs
+keeps the selection. If its generation is replaced, the old selection
+reads **Session unavailable** until you select the new generation.
 
 For a running tmux session, the owner’s browser can copy the exact attach
 command, such as `tmux -S /path/to/socket attach -t session-name`. This

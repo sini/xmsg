@@ -147,8 +147,14 @@ class MissionControlClient {
         this.renderNow();
       },
       onSelectTree: (node, selection) => {
+        if (selection.kind !== "node" && !sessionPanel(this.store, node, selection, this.viewer)) return;
         this.pendingLaunch = null;
-        if (selection.kind === "node" && !this.expandedNodes.delete(node)) this.expandedNodes.add(node);
+        if (selection.kind === "node") {
+          if (!this.expandedNodes.delete(node)) this.expandedNodes.add(node);
+        } else {
+          this.hiddenHosts.delete(hostGroup(node).key);
+          this.expandedNodes.add(node);
+        }
         this.treeSelection = selection;
         this.selectNode(node);
       },
@@ -471,7 +477,7 @@ class MissionControlClient {
 
   /** `#live/<node>/<session_id>/<generation>` opens that executor session's live view. */
   private followHash(): void {
-    const m = liveHash();
+    const m = this.viewer ? null : liveHash();
     if (m && this.ws && this.store.wsOpen && !this.offeredLive) {
       // Renegotiate once so hello can offer live_view; an owner without it stays refused.
       const old = this.ws;
@@ -700,7 +706,7 @@ class MissionControlClient {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const url = `${proto}//${window.location.host}/v1/mission-control/session`;
     this.openedThisAttempt = false;
-    this.offeredLive = !this.viewer || liveHash() !== null;
+    this.offeredLive = !this.viewer;
     this.store.noteDialAttempt(Date.now());
     const ws = new WebSocket(url, "xmsg.mission-control.v1");
     this.ws = ws;

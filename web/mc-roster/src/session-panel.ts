@@ -5,13 +5,23 @@ export type TreeSelection =
   | { kind: "endpoint"; key: string; id: string }
   | { kind: "executor"; key: string; id: string; generation: number };
 
+export function endpointSelection(node: string, id: string): TreeSelection {
+  return { kind: "endpoint", key: JSON.stringify(["endpoint", node, id]), id };
+}
+
+export function advertisedEndpoint(store: RosterStore, nodeName: string, id: string): boolean {
+  const node = store.nodes.get(nodeName);
+  return !!node && !node.history_hidden && node.status !== "removed_retained" && node.status !== "denied" &&
+    node.endpoints.some((entry) => entry.descriptor.id === id);
+}
+
 export function executorSelection(node: string, id: string, generation: number): TreeSelection {
   return { kind: "executor", key: JSON.stringify(["executor", node, id, generation]), id, generation };
 }
 
 export function sessionPanel(store: RosterStore, nodeName: string, selection: TreeSelection, viewer: boolean) {
   const node = store.nodes.get(nodeName);
-  if (!node || node.history_hidden || node.status === "removed_retained" || selection.kind === "node") return null;
+  if (!node || node.history_hidden || node.status === "removed_retained" || node.status === "denied" || selection.kind === "node") return null;
 
   const view = !viewer && store.capabilities.includes("executor") ? store.executors.get(nodeName) : undefined;
   const executor = selection.kind === "executor" && view?.available.state !== "refused"
