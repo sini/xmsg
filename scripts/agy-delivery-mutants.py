@@ -1,4 +1,5 @@
 """XA6 single-site source mutants, each built and executed in an isolated artifact directory."""
+import argparse
 import hashlib
 import json
 import os
@@ -8,6 +9,8 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+
+from mutant_anchors import check_anchors
 
 ROOT = Path(__file__).resolve().parents[1]
 TEST_FILE = "tests/e2e_agy_delivery.rs"
@@ -40,14 +43,22 @@ CASES = {
     ),
     "M3-drop-or-error-instead-of-queue": (
         "src/surface.rs",
-        '                    Ok(_) => return Ok((session.session_id.clone(), "agy", "delivered")),\n                    Err(AppError::CredentialsStale(_)) => {}\n                    Err(e) => return Err(e),',
-        '                    Ok(_) => return Ok((session.session_id.clone(), "agy", "delivered")),\n                    Err(e) => return Err(e),',
+        """                        return Ok((session.session_id.clone(), "agy".to_string(), "delivered"));
+                    }
+                    Err(AppError::CredentialsStale(_)) => {}
+                    Err(e) => return Err(e),""",
+        """                        return Ok((session.session_id.clone(), "agy".to_string(), "delivered"));
+                    }
+                    Err(e) => return Err(e),""",
         STALE_QUEUE_REARM,
     ),
     "M4-push-reply-sender-gone-on-stale": (
         "src/surface.rs",
-        '                            Ok(()) => return "pushed",\n                            Err(AppError::CredentialsStale(_)) => {}\n                            Err(AppError::Gone { .. }) => return "sender_gone",',
-        '                            Ok(()) => return "pushed",\n                            Err(AppError::Gone { .. }) | Err(AppError::CredentialsStale(_)) => return "sender_gone",',
+        """                            Ok(()) => return ("pushed", None),
+                            Err(AppError::CredentialsStale(_)) => {}
+                            Err(e @ AppError::Gone { .. }) => {""",
+        """                            Ok(()) => return ("pushed", None),
+                            Err(e @ (AppError::CredentialsStale(_) | AppError::Gone { .. })) => {""",
         STALE_QUEUE_REARM,
     ),
     "M5-proc-watcher-no-rearm-on-escrow": (
@@ -187,6 +198,11 @@ def arm(name, mutation, seed):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-anchors", action="store_true")
+    if parser.parse_args().check_anchors:
+        check_anchors(ROOT, {name: ((file, old, new),) for name, (file, old, new, _) in CASES.items()})
+        return
     arm("control", None, SEED)
     for name, mutation in CASES.items():
         arm(name, mutation, SEED)

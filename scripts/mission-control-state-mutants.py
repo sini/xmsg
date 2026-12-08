@@ -10,6 +10,8 @@ import tempfile
 from pathlib import Path
 
 
+from mutant_anchors import check_anchors, rewritten_sources
+
 ROOT = Path(__file__).resolve().parents[1]
 MATCH = runpy.run_path(str(ROOT / "scripts/mission-control-wire-mutants.py"))["run"]
 
@@ -415,6 +417,7 @@ pub(super) struct Transition""",
             edit(
                 COMMAND,
                 """                        grant.expires_at > crate::storage::now_epoch_secs()
+                            && self.authority.delegated_rate_allowed(grant.rate)
                             && grant
                                 .verbs
                                 .iter()
@@ -428,6 +431,7 @@ pub(super) struct Transition""",
                             |row| row.get(0),
                         ).unwrap_or(false);
                         live_owner && grant.expires_at > crate::storage::now_epoch_secs()
+                            && self.authority.delegated_rate_allowed(grant.rate)
                             && grant
                                 .verbs
                                 .iter()
@@ -765,7 +769,7 @@ CASES.update({
     "m-gr4-mint-accepts-6": (
         f'{TRANSPORT_TEST}grant_rate_cell1_mint_bound_enforces_one_to_five',
         'mint_delegated must refuse rate=6',
-        (edit(AUTHORITY, '            || !(1..=rate_ceiling).contains(&grant.rate)', '            || !(1..=rate_ceiling.saturating_add(1)).contains(&grant.rate)'),),
+        (edit(AUTHORITY, '    pub(super) fn delegated_rate_allowed(&self, rate: u32) -> bool {\n        (1..=self.config.delegated_rate_ceiling).contains(&rate)\n    }', '    pub(super) fn delegated_rate_allowed(&self, rate: u32) -> bool {\n        (1..=self.config.delegated_rate_ceiling.saturating_add(1)).contains(&rate)\n    }'),),
     ),
     "m-gr5-window-le": (
         f'{TRANSPORT_TEST}grant_rate_cell4_boundaries_one_five_and_exact_half_open_window',
@@ -809,16 +813,8 @@ CASES.update({
 
 
 def apply(tree, edits):
-    originals = {}
-    rewritten = {}
-    for filename, old, new in edits:
-        source = tree / filename
-        if source not in originals:
-            originals[source] = source.read_text()
-            rewritten[source] = originals[source]
-        if rewritten[source].count(old) != 1:
-            raise RuntimeError(f"{filename}: source anchor is not unique: {old!r}")
-        rewritten[source] = rewritten[source].replace(old, new, 1)
+    rewritten = rewritten_sources(tree, edits)
+    originals = {source: source.read_text() for source in rewritten}
     for source, contents in rewritten.items():
         source.write_text(contents)
     return originals
@@ -855,7 +851,11 @@ def main():
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--case", choices=tuple(CASES), action="append")
     selection.add_argument("--shard", metavar="INDEX/TOTAL", help="zero-based shard")
+    parser.add_argument("--check-anchors", action="store_true")
     args = parser.parse_args()
+    if args.check_anchors:
+        check_anchors(ROOT, {name: case[2] for name, case in CASES.items()})
+        return
     selected = args.case or tuple(CASES)
     if args.shard is not None:
         try:

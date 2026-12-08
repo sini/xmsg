@@ -20,6 +20,8 @@ def require(condition, detail):
     if not condition:
         raise RuntimeError(detail)
 
+from mutant_anchors import check_anchors, rewrite
+
 ROOT = Path(__file__).resolve().parents[1]
 TARGET_DIR = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
 if not TARGET_DIR.is_absolute():
@@ -36,8 +38,8 @@ CASES = [
     ),
     ("required-origin", "src/client/mod.rs", "let parsed: ServiceResponse = match serde_json::from_value(response)", 'let parsed: ServiceResponse = match serde_json::from_value({ let mut response = response; response.as_object_mut().unwrap().entry("origin").or_insert(serde_json::json!({"node":"fixture"})); response })', "delivery_requires_origin_and_preserves_all_origin_kinds"),
     ("wrong-registration-node", "src/client/mod.rs", 'is_some_and(|node| node != &registration.node)', 'is_some_and(|_node| false)', "missing_or_wrong_registration_identity_is_refused"),
-    ("agent-version", "src/client/mod.rs", "schema_version: Some(SCHEMA_VERSION),", "schema_version: None,", "socket_specific_exact_frame_keys"),
-    ("forbidden-sender-field", "src/client/mod.rs", "as_agent: None,", 'as_agent: Some("injected".to_owned()),', "socket_specific_exact_frame_keys"),
+    ("agent-version", "src/client/mod.rs", "self.send_frame(AgentFrame::Send {\n            awaits_reply: false,\n            schema_version: Some(SCHEMA_VERSION),", "self.send_frame(AgentFrame::Send {\n            awaits_reply: false,\n            schema_version: None,", "socket_specific_exact_frame_keys"),
+    ("forbidden-sender-field", "src/client/mod.rs", "            idempotency_key: key.map(str::to_owned),\n            as_agent: None,", '            idempotency_key: key.map(str::to_owned),\n            as_agent: Some("injected".to_owned()),', "socket_specific_exact_frame_keys"),
     ("normal-edge-leak", "Cargo.toml", 'client = []', 'client = ["dep:rusqlite"]', "@graph"),
     ("self-dev-default-leak", "Cargo.toml", 'xmsg = { path = ".", default-features = false, features = ["test-hooks"] }', 'xmsg = { path = ".", features = ["test-hooks"] }', "@feature"),
     ("live-wrong-revision", "ci/xmsg-pin.toml", "16f20a15bda3688d5364afb0a2eb558ae643cb9b", "9d1f5fa38356a8f9208594db951c8e6502fe8e5d", "@live"),
@@ -69,7 +71,7 @@ CASES = [
     ("health-no-wire-effects", "src/client/health.rs", "let mut byte = 0_u8;", 'let frame = b"{\\"action\\":\\"poll\\",\\"waitSecs\\":0}\\n"; unsafe { libc::send(fd, frame.as_ptr().cast(), frame.len(), libc::MSG_DONTWAIT); } let mut byte = 0_u8;', "registration_health_is_idle_and_snapshots_die_with_owner"),
     ("health-idle-eof", "src/client/health.rs", "return Err(ClientError::Disconnected);", "return Ok(());", "registration_health_detects_idle_eof_and_half_close"),
     ("health-disposal-reuse", "src/client/health.rs", "*self.descriptor.lock().unwrap_or_else(|e| e.into_inner()) = None;", "();", "@health-disposal"),
-    ("live-health-eof", "src/client/mod.rs", "self.live.check()", "Ok(())", "@live"),
+    ("live-health-eof", "src/client/mod.rs", "/// Non-consuming, point-in-time health of the registration transport.\n    pub fn health(&self) -> Result<(), ClientError> {\n        self.live.check()", "/// Non-consuming, point-in-time health of the registration transport.\n    pub fn health(&self) -> Result<(), ClientError> {\n        Ok(())", "@live"),
     ("health-timeout-recheck", "src/client/mod.rs", ".map_err(|_| ClientError::Timeout)\n        .and_then(|result| result)", ".map_err(|_| ClientError::Timeout)?", "registration_health_rechecks_after_an_agent_timeout"),
     ("health-peek-eof", "src/client/health.rs", "Ok(result == 0)", "Ok(false)", "@health-peek"),
     ("xr7-discard-db-error", "src/agent.rs", 'crate::storage::unrevoke_codex_root_by_operator(&db, sid).map_err(|e| {\n                AppError::Internal(format!("failed to persist codex unrevoke for \'{sid}\': {e}"))\n            })?;', "let _ = crate::storage::unrevoke_codex_root_by_operator(&db, sid);", "@codex-revoke"),
@@ -261,12 +263,16 @@ def require_cached_builds(log, expected):
 
 
 def main():
-    self_test_daemon_hash_guard()
     parser = argparse.ArgumentParser()
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--shard", type=int, choices=(0, 1))
     parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--check-anchors", action="store_true")
     args = parser.parse_args()
+    if args.check_anchors:
+        check_anchors(ROOT, {name: ((file, old, new),) for name, file, old, new, _ in CASES})
+        return
+    self_test_daemon_hash_guard()
     live = args.live
     require(args.shard is None or live, "sharding requires --live")
     cases = [case for case in CASES if (case[-1] in LIVE_TESTS) == live]
@@ -288,16 +294,7 @@ def main():
             require(green.returncode == 0 and marker in green.stdout and (test != "@live" or "shared-client: verified baseline and candidate service contract completed" in green.stdout), (name, "invalid green", green.stdout, green.stderr))
             source = dest / filename
             text = source.read_text()
-            if name in ("forbidden-sender-field", "agent-version"):
-                start = text.index("    pub async fn send_with_attachments(")
-                end = text.index("    pub async fn reply(", start)
-                send = text[start:end]
-                require(send.count(old) == 1, (name, send.count(old)))
-                source.write_text(text[:start] + send.replace(old, new, 1) + text[end:])
-            else:
-                expected_count = 2 if name == "live-health-eof" else 1
-                require(text.count(old) == expected_count, (name, text.count(old)))
-                source.write_text(text.replace(old, new, 1))
+            source.write_text(rewrite(text, old, new))
             red = run(dest, test, changed_source=filename, label=f"{name}:mutant")
             if test == "@graph":
                 reason = "test target inventory mismatch" if name == "missing-test-target" else "rusqlite"

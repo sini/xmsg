@@ -9,6 +9,8 @@ import tempfile
 from pathlib import Path
 
 
+from mutant_anchors import check_anchors
+
 ROOT = Path(__file__).resolve().parents[1]
 RUN = runpy.run_path(str(ROOT / "scripts/mission-control-wire-mutants.py"))["run"]
 APPLY = runpy.run_path(str(ROOT / "scripts/mission-control-state-mutants.py"))["apply"]
@@ -227,7 +229,11 @@ CASES = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", choices=tuple(CASES), action="append")
+    parser.add_argument("--check-anchors", action="store_true")
     args = parser.parse_args()
+    if args.check_anchors:
+        check_anchors(ROOT, {name: case[2] for name, case in CASES.items()})
+        return
     selected = args.case or tuple(CASES)
     artifacts = ROOT / ".artifacts" / "mission-control-recovery-mutants"
     artifacts.mkdir(parents=True, exist_ok=True)

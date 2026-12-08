@@ -1,4 +1,5 @@
 """Exercise read-only CA diagnostics against source faults on the native host."""
+import argparse
 import json
 import hashlib
 import os
@@ -7,6 +8,8 @@ import platform
 import shutil
 import subprocess
 import tempfile
+
+from mutant_anchors import check_cases, rewritten_sources
 
 ROOT = Path(__file__).resolve().parents[1]
 PENDING = "enroll::protocol_tests::device_tests::diagnostic_pending_count_is_private_and_does_not_prune"
@@ -45,7 +48,27 @@ def asset_hashes(root):
             for f in (root / "assets").rglob("*") if f.is_file()}
 
 
+def case_edit(root, name, filename, old, new):
+    if name == "pending-prune":
+        original = (root / filename).read_text()
+        begin = "    pub(crate) fn pending_device_approval_count(&self) -> usize {"
+        following = "    pub(crate) fn pending_device_requests"
+        if original.count(begin) != 1 or original.count(following) != 1:
+            raise ValueError(f"{filename}: expected one anchor for each pending-prune boundary")
+        start = original.index(begin)
+        end = original.index(following, start)
+        old = original[start:end] + following
+        new = begin + "\n        self.pending_device_requests().len()\n    }\n\n" + following
+    return filename, old, new
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-anchors", action="store_true")
+    if parser.parse_args().check_anchors:
+        cases = {name: (file, old, new) for name, file, old, new, _, _ in CASES}
+        check_cases(cases, lambda name: rewritten_sources(ROOT, (case_edit(ROOT, name, *cases[name]),)))
+        return
     artifacts = ROOT / ".artifacts" / "ca-health-mutants"
     artifacts.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("CARGO_TARGET_DIR", str(ROOT / "target"))
@@ -63,11 +86,7 @@ def main():
         for name, filename, old, new, selected, reason in CASES:
             source = tree / filename
             original = source.read_text()
-            if name == "pending-prune":
-                start = original.index("    pub(crate) fn pending_device_approval_count(&self) -> usize {")
-                end = original.index("    pub(crate) fn pending_device_requests", start)
-                old = original[start:end]
-                new = "    pub(crate) fn pending_device_approval_count(&self) -> usize {\n        self.pending_device_requests().len()\n    }\n\n"
+            _, old, new = case_edit(tree, name, filename, old, new)
             green(tree, selected, name + "-baseline", artifacts)
             require(original.count(old) == 1, f"{name}: source anchor is not unique")
             source.write_text(original.replace(old, new, 1))

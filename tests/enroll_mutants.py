@@ -8,12 +8,15 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import threading
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from mutant_anchors import check_cases, rewrite
 
 
 def digest(file):
@@ -42,13 +45,11 @@ def source_copy(destination):
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "node_modules"))
 
 
-def edit(tree, item):
+def rewrite_edit(text, item):
     filename = item["file"]
     relative = Path(filename)
     assert not relative.is_absolute() and relative.parts[0] == "src" and ".." not in relative.parts
     assert "tests" not in relative.parts and not relative.stem.endswith("_tests") and "fixture" not in filename
-    file = tree / filename
-    text = file.read_text()
     start = text.index(item["start"]) if item.get("start") else 0
     end = text.index(item["end"], start) if item.get("end") else len(text)
     fragment = text[start:end]
@@ -60,7 +61,20 @@ def edit(tree, item):
         if following.startswith("mod ") or following.startswith("pub(crate) mod "):
             assert offset < match.start(), "a test body is not a production fault"
     assert item["needle"] != item["replacement"]
-    file.write_text(text[:start] + fragment.replace(item["needle"], item["replacement"], 1) + text[end:])
+    return text[:start] + rewrite(fragment, item["needle"], item["replacement"]) + text[end:]
+
+
+def edit(tree, item):
+    file = tree / item["file"]
+    file.write_text(rewrite_edit(file.read_text(), item))
+
+
+def check_source_case(case):
+    sources = {}
+    for item in case["edits"]:
+        source = ROOT / item["file"]
+        current = sources[source] if source in sources else source.read_text()
+        sources[source] = rewrite_edit(current, item)
 
 
 def instrument(tree, case, nonce):
@@ -209,9 +223,14 @@ def main():
     parser.add_argument("--evidence", type=Path, default=ROOT / ".artifacts/enrollment-gates")
     parser.add_argument("--case", action="append")
     parser.add_argument("--preflight", action="store_true")
+    parser.add_argument("--check-anchors", action="store_true")
     args = parser.parse_args()
     cases = json.loads(args.cases.read_text())
     assert cases and len({c["label"] for c in cases}) == len(cases)
+    if args.check_anchors:
+        by_name = {case["label"]: case for case in cases}
+        check_cases(by_name, lambda name: check_source_case(by_name[name]))
+        return
     if args.case:
         cases = [c for c in cases if c["label"] in args.case]
         assert len(cases) == len(set(args.case)), "unknown case"

@@ -11,6 +11,8 @@ import tempfile
 from pathlib import Path
 
 
+from mutant_anchors import check_anchors
+
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = "mission_control::command_wire::tests"
 PATH = "src/mission_control"
@@ -141,7 +143,11 @@ def run(tree, artifacts, label, selected, reason=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", choices=tuple(case[0] for case in CASES), action="append")
+    parser.add_argument("--check-anchors", action="store_true")
     args = parser.parse_args()
+    if args.check_anchors:
+        check_anchors(ROOT, {name: ((file, old, new),) for name, file, old, new, _, _ in CASES})
+        return
     cases = [case for case in CASES if not args.case or case[0] in args.case]
     check_executor_limit(ROOT)
     artifacts = ROOT / ".artifacts" / "mission-control-wire-mutants"
