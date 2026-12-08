@@ -887,6 +887,10 @@ existing exact-pending, freshness, and replay checks.
 | `revocation_slo_ms`, `authority_watchdog_ms` | 1,000 ms and 250 ms |
 | `delegated_rate_ceiling`, `delegated_wildcards` | `5` and `false` |
 
+Mission Control checks delegated rates when it mints a grant and when it
+authorizes a command. A stored rate below 1 or above the current
+`delegated_rate_ceiling` denies the command for that grant.
+
 ### Planned Mission Control read transports
 
 <Status id="mission-control.http" />

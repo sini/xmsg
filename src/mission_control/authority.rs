@@ -1330,7 +1330,6 @@ impl Authority {
     pub(crate) fn mint_delegated(&self, owner: &str, grant: DelegatedGrant) -> Result<Issued> {
         let at = now();
         let wildcards = self.config.delegated_wildcards;
-        let rate_ceiling = self.config.delegated_rate_ceiling.max(1);
         if !bounded(&grant.holder, 128)
             || grant.targets.is_empty()
             || grant.targets.len() > 256
@@ -1358,7 +1357,7 @@ impl Authority {
             })
             || !grant.confirm_verbs.is_empty()
             || grant.presenter.is_some()
-            || !(1..=rate_ceiling).contains(&grant.rate)
+            || !self.delegated_rate_allowed(grant.rate)
             || grant
                 .read_scope
                 .as_ref()
@@ -1410,6 +1409,10 @@ impl Authority {
 
     fn valid_scope(&self, scopes: &[Scope]) -> bool {
         valid_scopes(&self.config.nodes, scopes)
+    }
+
+    pub(super) fn delegated_rate_allowed(&self, rate: u32) -> bool {
+        (1..=self.config.delegated_rate_ceiling).contains(&rate)
     }
 
     pub(super) fn delegated_wildcards(&self) -> bool {

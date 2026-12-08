@@ -966,6 +966,7 @@ impl Issuer {
                     Grants::Owner => true,
                     Grants::Delegated { grant } => {
                         grant.expires_at > crate::storage::now_epoch_secs()
+                            && self.authority.delegated_rate_allowed(grant.rate)
                             && grant
                                 .verbs
                                 .iter()
@@ -3679,7 +3680,7 @@ pub(super) mod tests {
             .authority
             .edit_fixture_record(&delegated.record.record_id, |record| {
                 if let Grants::Delegated { grant } = &mut record.grants {
-                    grant.rate = 60;
+                    grant.rate = 5;
                     grant.verbs = vec!["send".to_owned()];
                     grant.confirm_verbs = vec!["send".to_owned()];
                     grant.targets = vec![super::super::authority::Target {
