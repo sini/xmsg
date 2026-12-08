@@ -1335,10 +1335,9 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
     }
     let mut good = ControlRequest::dispatch("real-acp".into(), "only fake brief".into());
     if expired_permission {
-        // Leave bootstrap time independent of the expiration below. The notified request expires
-        // for real at this deadline, after a scratch bus starts and registers; on a loaded hosted
-        // runner that bootstrap took about 19 s, so the deadline leaves a minute.
-        good.deadline = Some(now + if notified { 60 } else { 90 });
+        // Leave bootstrap time independent of the synthetic expiration below: a loaded hosted
+        // runner took about 19 s to start and register a scratch bus before launch.
+        good.deadline = Some(now + 90);
     }
     if prelaunch_failure {
         good.target = Some(Target::Team {
@@ -2737,9 +2736,34 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             "an unrecorded refusal was swallowed and the session kept serving"
         );
     } else if refused_permission {
-        if expired_permission && !notified {
+        // The pointer names the request's expiry as parked, before the synthetic expiration.
+        let mut parked_expires_at = None;
+        if expired_permission {
+            use rusqlite::OptionalExtension;
             let generation = i64::try_from(started.identity.generation).unwrap();
             let bound = std::time::Instant::now() + Duration::from_secs(30);
+            // Expire a notified request only after its duplicate is handled, or the duplicate
+            // would meet an expired record instead of the parked one.
+            while notified
+                && !service
+                    .journal
+                    .lock()
+                    .unwrap()
+                    .db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM execution_events
+                         WHERE event LIKE '%notified-requests-sent%')",
+                        [],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .unwrap()
+            {
+                assert!(
+                    std::time::Instant::now() < bound,
+                    "the notified requests were never handled"
+                );
+                std::thread::sleep(Duration::from_millis(30));
+            }
             loop {
                 let changed = {
                     let mut journal = service.journal.lock().unwrap();
@@ -2747,6 +2771,16 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
                         .db
                         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                         .unwrap();
+                    parked_expires_at = tx
+                        .query_row(
+                            "SELECT json_extract(record,'$.expires_at') FROM native_pending
+                             WHERE session_id=?1 AND generation=?2 AND state='pending'",
+                            rusqlite::params![started.identity.session_id, generation],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .optional()
+                        .unwrap()
+                        .or(parked_expires_at);
                     let changed = tx
                         .execute(
                             "UPDATE native_pending SET record=json_set(record,'$.expires_at',0)
@@ -2780,14 +2814,10 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
                 std::thread::sleep(Duration::from_millis(30));
             }
         }
-        // A notified request is answered only at its real deadline, so wait from that deadline.
-        let until_deadline = good.deadline.filter(|_| notified).map_or(0, |deadline| {
-            u64::try_from(deadline - crate::runtime_process::unix_now().unwrap()).unwrap_or(0)
-        });
         let mut denied = accept_fixture_within(
             &buffer_barrier,
             "native permission answer",
-            Duration::from_secs(30 + until_deadline),
+            Duration::from_secs(30),
         )
         .unwrap_or_else(|_| {
             panic!(
@@ -2897,17 +2927,18 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
                 received.push(delivery.text().to_owned());
             }
             assert_eq!(received.len(), 1, "pointer messages received: {received:?}");
-            let (approval_id, expires_at): (String, i64) = service
+            let approval_id: String = service
                 .journal
                 .lock()
                 .unwrap()
                 .db
-                .query_row(
-                    "SELECT approval_id,json_extract(record,'$.expires_at') FROM native_pending",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
+                .query_row("SELECT approval_id FROM native_pending", [], |r| r.get(0))
                 .unwrap();
+            let expires_at = parked_expires_at.expect("the notified request never parked");
+            assert!(
+                expires_at > now,
+                "parked expiry {expires_at} is not after {now}"
+            );
             let text = &received[0];
             for required in [
                 format!("session={}", started.identity.session_id),

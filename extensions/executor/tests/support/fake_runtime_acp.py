@@ -164,6 +164,11 @@ for raw in sys.stdin:
             # A notified run sends the same request again: it must not be announced twice.
             for _ in range(2 if notified else 1):
                 print(request, flush=True)
+            if notified:
+                # Frames are handled in order: once this is recorded, both requests have been.
+                print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": session, "update": {"sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "notified-requests-sent"}}}}), flush=True)
             continue
         if fairness:
             frames = []
