@@ -622,8 +622,30 @@ impl<'de> Deserialize<'de> for IncomingId {
 #[serde(deny_unknown_fields)]
 struct ToolParams {
     name: String,
+    // MCP makes `arguments` optional; omitted means `{}`, so tools with required arguments still refuse.
+    #[serde(default = "empty_arguments")]
     arguments: Box<RawValue>,
+    // Standard MCP request metadata (progressToken and the like); its values are never read, identity comes from the binding.
+    #[serde(rename = "_meta", default)]
+    meta: serde_json::Map<String, Value>,
 }
+fn empty_arguments() -> Box<RawValue> {
+    RawValue::from_string("{}".into()).expect("static JSON object")
+}
+/// `_meta` keys that would claim identity or authority; a frame carrying one is refused, not trusted.
+const META_CLAIMS: &[&str] = &[
+    "as_agent",
+    "from",
+    "sender",
+    "identity",
+    "session",
+    "session_id",
+    "generation",
+    "nonce",
+    "owner",
+    "approval",
+    "lifecycle",
+];
 enum LocalAction {
     Response(Value),
     Forward { id: RequestId, call: ContentCall },
@@ -682,7 +704,8 @@ fn local_action(bytes: &[u8]) -> LocalAction {
             let parsed = frame
                 .params
                 .as_ref()
-                .and_then(|p| serde_json::from_str::<ToolParams>(p.get()).ok());
+                .and_then(|p| serde_json::from_str::<ToolParams>(p.get()).ok())
+                .filter(|p| !META_CLAIMS.iter().any(|claim| p.meta.contains_key(*claim)));
             let Some(params) = parsed else {
                 return LocalAction::Response(rpc_error(
                     id,

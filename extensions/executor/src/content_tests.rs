@@ -469,3 +469,101 @@ async fn admitted_inflight_call_may_complete_but_next_call_is_rechecked() {
     );
     assert_eq!(denied["error"], "content_effect_denied");
 }
+fn params_frame(params: Value) -> Vec<u8> {
+    serde_json::to_vec(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":params}))
+        .unwrap()
+}
+fn forwarded(value: LocalAction) -> ContentCall {
+    let LocalAction::Forward { call, .. } = value else {
+        panic!("valid content frame was refused")
+    };
+    call
+}
+#[test]
+fn omitted_arguments_forward_only_for_all_optional_tools() {
+    let baseline = forwarded(local_action(&tool_frame("list", json!({}))));
+    assert_eq!(
+        forwarded(local_action(&params_frame(json!({"name":"list"})))),
+        baseline
+    );
+    for name in ["send", "reply"] {
+        invalid(local_action(&params_frame(json!({ "name": name }))));
+    }
+    invalid(local_action(&params_frame(
+        json!({"name":"list","arguments":null}),
+    )));
+}
+#[test]
+fn standard_meta_is_accepted_and_never_forwarded() {
+    let baseline = forwarded(local_action(&tool_frame("list", json!({}))));
+    for meta in [
+        json!({}),
+        json!({"progressToken":"progress-a"}),
+        json!({"progressToken":7,"claudecode/toolUseId":"toolu_a"}),
+    ] {
+        assert_eq!(
+            forwarded(local_action(&params_frame(
+                json!({"name":"list","arguments":{},"_meta":meta})
+            ))),
+            baseline
+        );
+        assert_eq!(
+            forwarded(local_action(&params_frame(
+                json!({"name":"list","_meta":meta})
+            ))),
+            baseline
+        );
+    }
+    invalid(local_action(&params_frame(
+        json!({"name":"list","_meta":"progress-a"}),
+    )));
+}
+#[tokio::test]
+async fn meta_identity_claims_never_change_the_attested_binding() {
+    for key in [
+        "as_agent",
+        "from",
+        "sender",
+        "identity",
+        "session",
+        "session_id",
+        "generation",
+        "nonce",
+        "owner",
+        "approval",
+        "lifecycle",
+    ] {
+        invalid(local_action(&params_frame(
+            json!({"name":"send","arguments":send_args(),"_meta":{ key: "parent" }}),
+        )));
+    }
+    let call = forwarded(local_action(&params_frame(json!({
+        "name":"send",
+        "arguments":send_args(),
+        "_meta":{"progressToken":"p","xmsg/as_agent":"parent","agent":"parent"}
+    }))));
+    assert_eq!(call, send_call());
+    let (bus, bound, mut store) = (FakeBus::default(), binding(7), PermitStore::default());
+    assert_eq!(dispatch(&bus, &bound, &call, &mut store).await["ok"], true);
+    assert_eq!(store.admissions[0].0, bound);
+    assert_eq!(store.admissions[0].2, idempotency_key(&bound, "request-a"));
+}
+#[test]
+fn unknown_envelope_fields_and_tool_arguments_stay_refused() {
+    invalid(local_action(&params_frame(
+        json!({"name":"list","arguments":{},"meta":{}}),
+    )));
+    invalid(local_action(&params_frame(
+        json!({"name":"list","as_agent":"parent"}),
+    )));
+    invalid(local_action(
+        &serde_json::to_vec(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list"},"_meta":{}}))
+            .unwrap(),
+    ));
+    invalid(local_action(&params_frame(
+        json!({"name":"list","arguments":{"unknown_option":true}}),
+    )));
+    invalid(local_action(&params_frame(
+        json!({"name":"list","arguments":{"unknown_option":true},"_meta":{}}),
+    )));
+}
