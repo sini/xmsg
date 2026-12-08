@@ -6941,3 +6941,846 @@ async fn rs1b_relayed_executor_list_parity_audit_targets_and_d2_d7() {
         before_ctrl
     );
 }
+// ---------------- g543 gate probes (gen-gate, PR #543 RS1b) ----------------
+
+struct G543Exec {
+    lines: Arc<Mutex<Vec<Value>>>,
+    via_rows_at_receipt: Arc<Mutex<Vec<i64>>>,
+    big: Arc<AtomicU64>,
+}
+
+fn g543_exec(f: &RelayFixture, canary: String) -> G543Exec {
+    let sock = f._dir.path().canonicalize().unwrap().join("g543-exec.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let lines: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let via: Arc<Mutex<Vec<i64>>> = Arc::default();
+    let big = Arc::new(AtomicU64::new(0));
+    let (l2, v2, b2) = (lines.clone(), via.clone(), big.clone());
+    let db = f.leaf_state.db.clone();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader, Write};
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            if reader.read_line(&mut line).is_err() || line.is_empty() {
+                continue;
+            }
+            let val: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+            let n: i64 = db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM executor_forward_audit WHERE phase='intent' AND reason LIKE 'via:%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(-1);
+            v2.lock().unwrap().push(n);
+            let alice = val["remote"]["principal"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("#alice"));
+            l2.lock().unwrap().push(val);
+            let sessions = if alice {
+                json!([{ "session_id": canary.clone() }])
+            } else {
+                json!([])
+            };
+            let mut reply =
+                serde_json::to_string(&json!({"status":"ok","result":{"sessions":sessions}}))
+                    .unwrap();
+            let want = b2.load(std::sync::atomic::Ordering::SeqCst) as usize;
+            if want > reply.len() + 10 {
+                let base = r#"{"status":"ok","result":{"sessions":[],"pad":""}}"#;
+                let pad = "x".repeat(want - base.len());
+                reply = format!(r#"{{"status":"ok","result":{{"sessions":[],"pad":"{pad}"}}}}"#);
+                assert_eq!(reply.len(), want);
+            }
+            let _ = stream.write_all(reply.as_bytes());
+            let _ = stream.write_all(b"\n");
+        }
+    });
+    xmsg::executor_forward::install(
+        &f.leaf_state.db,
+        xmsg::executor_forward::Config {
+            approval: None,
+            socket: sock,
+            read_retention_secs: xmsg::executor_forward::DEFAULT_READ_RETENTION_SECS,
+            effect_retention_secs: xmsg::executor_forward::DEFAULT_EFFECT_RETENTION_SECS,
+        },
+    );
+    G543Exec {
+        lines,
+        via_rows_at_receipt: via,
+        big,
+    }
+}
+
+async fn g543_proxy(
+    target: std::net::SocketAddr,
+) -> (std::net::SocketAddr, Arc<AtomicU64>, AbortTask) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicU64::new(0));
+    let c2 = count.clone();
+    (
+        address,
+        count,
+        AbortTask(tokio::spawn(async move {
+            loop {
+                let Ok((mut inbound, _)) = listener.accept().await else {
+                    break;
+                };
+                c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    if let Ok(mut out) = tokio::net::TcpStream::connect(target).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+                    }
+                });
+            }
+        })),
+    )
+}
+
+fn g543_body(sub: &str, request: Value) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "actor": {"iss": "https://mc", "sub": sub, "class": "collector", "grant": "executor_observe"},
+        "call": {"request": request}
+    }))
+    .unwrap()
+}
+fn g543_req(verb: &str) -> Value {
+    json!({"version": 1, "verb": verb, "request_id": format!("g543-{verb}"), "args": {}})
+}
+fn g543_push(
+    f: &RelayFixture,
+    id: &str,
+    read: xmsg::observe_relay::Kind,
+    query: &str,
+    hub_targets: Value,
+    executor: Value,
+) -> Vec<u8> {
+    let mut ctrl = policy_control(f);
+    ctrl.id = id.into();
+    ctrl.read = read;
+    ctrl.query = query.into();
+    ctrl.collector_spki = Some(f.collector.pin.clone());
+    serde_json::to_vec(&json!({
+        "control": ctrl,
+        "hub_targets": hub_targets,
+        "collector_spki": f.collector.pin,
+        "executor": executor
+    }))
+    .unwrap()
+}
+fn g543_audit(f: &RelayFixture, sql: &str) -> i64 {
+    f.leaf_state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(sql, [], |r| r.get(0))
+        .unwrap()
+}
+fn g543_has(body: &[u8], token: &str) -> usize {
+    String::from_utf8_lossy(body).matches(token).count()
+}
+
+#[tokio::test]
+async fn g543_effects_never_reach_the_executor() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use xmsg::observe_relay::Kind;
+    let (f, address, _listener) = push_fixture(false).await;
+    let canary = format!("CANARY{}", ulid::Ulid::new());
+    let exec = g543_exec(&f, canary.clone());
+    let (proxy, dials, _p) = g543_proxy(address).await;
+    reload(&f.state, |c| {
+        c["peers"][&f.leaf.node]["address"] = json!(proxy.to_string());
+        c["peers"][&f.collector.node]["allow"] = json!(["observe", "executor_observe"]);
+    });
+    // The node grants every executor right, so only the relay's verb gate stands between an
+    // effect and the socket.
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]["allow"] = json!([
+            "observe",
+            "executor_observe",
+            "execute",
+            "approve",
+            "live_view",
+            "pane"
+        ]);
+    });
+    let lines = || exec.lines.lock().unwrap().len();
+    // Positive control: list crosses, one dial, one executor line.
+    let (s, b) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("executor-list"),
+            g543_body("alice", g543_req("list")),
+            &[],
+        )
+        .await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&b).unwrap()["forwarded"],
+        true
+    );
+    assert_eq!((lines(), dials.load(SeqCst)), (1, 1));
+    // Encoded `list` is still list (positive): the escape is decoded, not compared raw.
+    let escaped = br#"{"actor":{"iss":"https://mc","sub":"alice","class":"collector","grant":"executor_observe"},"call":{"request":{"version":1,"verb":"list","request_id":"g543-esc","args":{}}}}"#;
+    let (s, _) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("executor-list"),
+            escaped.to_vec(),
+            &[],
+        )
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!((lines(), dials.load(SeqCst)), (2, 2));
+
+    let effects = [
+        "dispatch",
+        "stop",
+        "approve",
+        "approval_review",
+        "events",
+        "pane",
+        "send",
+        "steer",
+        "interrupt",
+        "resume",
+        "replace",
+        "status",
+        "result",
+        "LIST",
+        "List",
+        "list ",
+        "Dispatch",
+        "DISPATCH",
+        "",
+    ];
+    let mut refused = 0;
+    for verb in effects {
+        let mut req = g543_req(verb);
+        if verb == "pane" {
+            req = json!({"version":1,"verb":"pane","request_id":"g543-pane","target":{"kind":"execution","session_id":"s1","generation":1},"args":{},"deadline":null});
+        }
+        if verb == "events" {
+            req["args"] = json!({"max_events": 1, "max_text_bytes": 1});
+        }
+        // Through the hub.
+        let (s, _) = f
+            .request(
+                &f.collector,
+                "POST",
+                &f.uri("executor-list"),
+                g543_body("alice", req.clone()),
+                &[],
+            )
+            .await;
+        assert_eq!(s, 400, "hub verb {verb:?}");
+        // Straight at the node, as a forging hub would.
+        let push = g543_push(
+            &f,
+            &format!("g543-{verb}"),
+            Kind::ExecutorList,
+            "",
+            Value::Null,
+            serde_json::from_slice(&g543_body("alice", req)).unwrap(),
+        );
+        let (s, _) = send_push_raw(address, &f.hub, &f.leaf, &push).await;
+        assert_eq!(s, 400, "node verb {verb:?}");
+        refused += 2;
+    }
+    // A list with a target.
+    let mut t = g543_req("list");
+    t["target"] = json!({"session_id": "s1"});
+    let (s, _) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("executor-list"),
+            g543_body("alice", t.clone()),
+            &[],
+        )
+        .await;
+    assert_eq!(s, 400);
+    let push = g543_push(
+        &f,
+        "g543-tgt",
+        Kind::ExecutorList,
+        "",
+        Value::Null,
+        serde_json::from_slice(&g543_body("alice", t)).unwrap(),
+    );
+    assert_eq!(send_push_raw(address, &f.hub, &f.leaf, &push).await.0, 400);
+    // Duplicate verb keys at the hub, both orders.
+    for dup in [
+        r#""verb":"list","verb":"dispatch""#,
+        r#""verb":"dispatch","verb":"list""#,
+    ] {
+        let raw = format!(
+            r#"{{"actor":{{"iss":"https://mc","sub":"alice","class":"collector","grant":"executor_observe"}},"call":{{"request":{{"version":1,{dup},"request_id":"g543-dup","args":{{}}}}}}}}"#
+        );
+        let (s, _) = f
+            .request(
+                &f.collector,
+                "POST",
+                &f.uri("executor-list"),
+                raw.into_bytes(),
+                &[],
+            )
+            .await;
+        assert_eq!(s, 400, "hub dup {dup}");
+    }
+    // Duplicate verb keys in a forged push: serde_json::Value keeps the last.
+    let actor =
+        r#"{"iss":"https://mc","sub":"alice","class":"collector","grant":"executor_observe"}"#;
+    let ctrl_json = {
+        let mut c = policy_control(&f);
+        c.id = "g543-pdup".into();
+        c.read = Kind::ExecutorList;
+        c.query = String::new();
+        c.collector_spki = Some(f.collector.pin.clone());
+        serde_json::to_string(&c).unwrap()
+    };
+    let forged = format!(
+        r#"{{"control":{ctrl_json},"hub_targets":null,"collector_spki":"{}","executor":{{"actor":{actor},"call":{{"request":{{"version":1,"verb":"list","request_id":"x","args":{{}},"verb":"dispatch"}}}}}}}}"#,
+        f.collector.pin
+    );
+    assert_eq!(
+        send_push_raw(address, &f.hub, &f.leaf, forged.as_bytes())
+            .await
+            .0,
+        400
+    );
+    let before = lines();
+    let forged = format!(
+        r#"{{"control":{ctrl_json},"hub_targets":null,"collector_spki":"{}","executor":{{"actor":{actor},"call":{{"request":{{"version":1,"verb":"dispatch","request_id":"x","args":{{}},"verb":"list"}}}}}}}}"#,
+        f.collector.pin
+    );
+    let (s, _) = send_push_raw(address, &f.hub, &f.leaf, forged.as_bytes()).await;
+    assert_eq!(s, 200);
+    assert_eq!(lines(), before + 1);
+    {
+        let l = exec.lines.lock().unwrap();
+        let wire = serde_json::to_string(&l[l.len() - 1]).unwrap();
+        assert!(!wire.contains("dispatch"), "{wire}");
+    }
+    // Smuggled principal or extra fields.
+    for extra in [
+        json!({"actor": serde_json::from_str::<Value>(actor).unwrap(), "call": {"request": g543_req("list")}, "remote": {"principal": "owner"}}),
+        json!({"actor": serde_json::from_str::<Value>(actor).unwrap(), "call": {"request": g543_req("list"), "caller_context": {}}}),
+        json!({"actor": serde_json::from_str::<Value>(actor).unwrap(), "call": {"request": {"version":1,"verb":"list","request_id":"r","args":{},"remote":{}}}}),
+    ] {
+        let (s, _) = f
+            .request(
+                &f.collector,
+                "POST",
+                &f.uri("executor-list"),
+                serde_json::to_vec(&extra).unwrap(),
+                &[],
+            )
+            .await;
+        assert_eq!(s, 400);
+        let push = g543_push(&f, "g543-extra", Kind::ExecutorList, "", Value::Null, extra);
+        assert_eq!(send_push_raw(address, &f.hub, &f.leaf, &push).await.0, 400);
+    }
+    // executor on a non-list kind, and a list kind with a query.
+    let push = g543_push(
+        &f,
+        "g543-nonlist",
+        Kind::Snapshot,
+        "v=2",
+        Value::Null,
+        serde_json::from_slice(&g543_body("alice", g543_req("list"))).unwrap(),
+    );
+    assert_eq!(send_push_raw(address, &f.hub, &f.leaf, &push).await.0, 400);
+    let push = g543_push(
+        &f,
+        "g543-q",
+        Kind::ExecutorList,
+        "v=2",
+        Value::Null,
+        serde_json::from_slice(&g543_body("alice", g543_req("list"))).unwrap(),
+    );
+    assert_eq!(send_push_raw(address, &f.hub, &f.leaf, &push).await.0, 400);
+    // Other effect kinds and methods at the hub.
+    for (m, k) in [
+        ("POST", "public-override"),
+        ("POST", "executor-call"),
+        ("POST", "executor"),
+        ("GET", "executor-list"),
+        ("POST", "Executor-List"),
+        ("POST", "public-override-status"),
+    ] {
+        let (s, _) = f
+            .request(
+                &f.collector,
+                m,
+                &f.uri(k),
+                g543_body("alice", g543_req("list")),
+                &[],
+            )
+            .await;
+        assert_eq!(s, 400, "{m} {k}");
+    }
+    let (s, _) = f
+        .request(
+            &f.collector,
+            "POST",
+            &format!("{}?x=1", f.uri("executor-list")),
+            g543_body("alice", g543_req("list")),
+            &[],
+        )
+        .await;
+    assert_eq!(s, 400);
+    // Totals: only the three lists reached the executor; the hub dialled only for them.
+    assert_eq!(lines(), 3, "executor lines");
+    assert_eq!(dials.load(SeqCst), 2, "hub dials");
+    for l in exec.lines.lock().unwrap().iter() {
+        assert_eq!(l["request"]["verb"], "list");
+    }
+    assert_eq!(
+        g543_audit(
+            &f,
+            "SELECT count(*) FROM executor_forward_audit WHERE verb <> 'list'"
+        ),
+        0
+    );
+    assert!(refused > 30);
+}
+
+#[tokio::test]
+async fn g543_targets_grants_audit_and_canary() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use xmsg::observe_relay::Kind;
+    let (f, address, _listener) = push_fixture(false).await;
+    let canary = format!("CANARY{}", ulid::Ulid::new());
+    let exec = g543_exec(&f, canary.clone());
+    let (proxy, dials, _p) = g543_proxy(address).await;
+    reload(&f.state, |c| {
+        c["peers"][&f.leaf.node]["address"] = json!(proxy.to_string());
+        c["peers"][&f.collector.node]["allow"] = json!(["observe", "executor_observe"]);
+    });
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]["allow"] = json!(["observe", "executor_observe"]);
+    });
+    let lines = || exec.lines.lock().unwrap().len();
+    let list = |sub: &str| g543_body(sub, g543_req("list"));
+    let mut leaked = 0usize;
+    // Positive control: alice sees the canary, relayed equals direct, principal is the collector's.
+    let (s, b) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("executor-list"),
+            list("alice"),
+            &[],
+        )
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        g543_has(&b, &canary),
+        1,
+        "positive control: canary visible to alice"
+    );
+    let direct = request_to(
+        address,
+        &f.leaf,
+        &f.collector,
+        "POST",
+        "/fed/v2/executor/call",
+        list("alice"),
+        &[("content-type", "application/json")],
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&b).unwrap(),
+        serde_json::from_slice::<Value>(&direct.1).unwrap()
+    );
+    {
+        let l = exec.lines.lock().unwrap();
+        assert_eq!(l.len(), 2);
+        assert_eq!(
+            l[0]["remote"]["principal"],
+            format!("remote:{}/https://mc#alice", f.collector.node)
+        );
+        assert_eq!(l[0]["remote"]["peer"], l[1]["remote"]["peer"]);
+        assert_eq!(l[0]["remote"]["principal"], l[1]["remote"]["principal"]);
+        assert_eq!(l[0]["request"], l[1]["request"]);
+        assert!(!serde_json::to_string(&l[0]).unwrap().contains(&f.hub.node));
+    }
+    // The via row exists when the executor receives the bytes (intent before forward).
+    assert_eq!(exec.via_rows_at_receipt.lock().unwrap()[0], 1);
+    assert_eq!(g543_audit(&f, &format!("SELECT count(*) FROM executor_forward_audit WHERE phase='intent' AND reason='via:{}'", f.hub.full())), 1);
+    // D7 second arm: bob, an actor the executor grants nothing, sees nothing; the hub forwards bob.
+    let (s, b) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("executor-list"),
+            list("bob"),
+            &[],
+        )
+        .await;
+    assert_eq!(s, 200);
+    leaked += g543_has(&b, &canary);
+    assert!(
+        exec.lines.lock().unwrap().last().unwrap()["remote"]["principal"]
+            .as_str()
+            .unwrap()
+            .ends_with("#bob")
+    );
+    let n_lines = lines();
+    // Node targets, hub targets (incl. empty), and a forged widening push: refused, nothing written.
+    let refused = json!({"forwarded": false, "code": "not_found_or_denied"});
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]["targets"] = json!(["s1"])
+    });
+    let (s, b) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("executor-list"),
+            list("alice"),
+            &[],
+        )
+        .await;
+    assert_eq!(
+        (s, serde_json::from_slice::<Value>(&b).unwrap()),
+        (200, refused.clone())
+    );
+    leaked += g543_has(&b, &canary);
+    let push = g543_push(
+        &f,
+        "g543-widen",
+        Kind::ExecutorList,
+        "",
+        Value::Null,
+        serde_json::from_slice(&list("alice")).unwrap(),
+    );
+    let (s, b) = send_push_raw(address, &f.hub, &f.leaf, &push).await;
+    assert_eq!(
+        (s, serde_json::from_slice::<Value>(&b).unwrap()),
+        (200, refused.clone())
+    );
+    leaked += g543_has(&b, &canary);
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]
+            .as_object_mut()
+            .unwrap()
+            .remove("targets");
+    });
+    for t in [json!(["s1"]), json!([])] {
+        reload(&f.state, |c| {
+            c["peers"][&f.collector.node]["targets"] = t.clone()
+        });
+        let (s, b) = f
+            .request(
+                &f.collector,
+                "POST",
+                &f.uri("executor-list"),
+                list("alice"),
+                &[],
+            )
+            .await;
+        assert_eq!(
+            (s, serde_json::from_slice::<Value>(&b).unwrap()),
+            (200, refused.clone()),
+            "hub targets {t}"
+        );
+        leaked += g543_has(&b, &canary);
+    }
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]
+            .as_object_mut()
+            .unwrap()
+            .remove("targets");
+    });
+    assert_eq!(lines(), n_lines, "targets arms wrote to the executor");
+    // Node entry without executor_observe: refused, nothing written.
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]["allow"] = json!(["observe"])
+    });
+    let (s, b) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("executor-list"),
+            list("alice"),
+            &[],
+        )
+        .await;
+    assert_eq!(
+        (s, serde_json::from_slice::<Value>(&b).unwrap()),
+        (200, refused.clone())
+    );
+    leaked += g543_has(&b, &canary);
+    // (Node entry without observe: refused by the peers loader, "executor_observe requires observe".)
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]["allow"] = json!(["observe", "executor_observe"])
+    });
+    assert_eq!(lines(), n_lines);
+    // Hub entry without executor_observe: 403, zero dials.
+    let d0 = dials.load(SeqCst);
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]["allow"] = json!(["observe"])
+    });
+    let (s, _) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("executor-list"),
+            list("alice"),
+            &[],
+        )
+        .await;
+    assert_eq!(s, 403);
+    assert_eq!(
+        dials.load(SeqCst),
+        d0,
+        "hub dialled without executor_observe"
+    );
+    reload(&f.state, |c| {
+        c["peers"][&f.collector.node]["allow"] = json!(["observe", "executor_observe"])
+    });
+    // A failed intent row is fail-closed: nothing written.
+    f.leaf_state.db.lock().unwrap().execute_batch(
+        "CREATE TEMP TRIGGER g543_fail BEFORE INSERT ON executor_forward_audit WHEN NEW.phase='intent' BEGIN SELECT RAISE(ABORT,'g543'); END;").unwrap();
+    let (s, b) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("executor-list"),
+            list("alice"),
+            &[],
+        )
+        .await;
+    assert_eq!(
+        (s, serde_json::from_slice::<Value>(&b).unwrap()),
+        (200, refused.clone())
+    );
+    leaked += g543_has(&b, &canary);
+    assert_eq!(lines(), n_lines, "failed audit still forwarded");
+    f.leaf_state
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER g543_fail;")
+        .unwrap();
+    // Positive control again after the arms: alice sees the canary.
+    let (s, b) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("executor-list"),
+            list("alice"),
+            &[],
+        )
+        .await;
+    assert_eq!(
+        g543_has(&b, &canary),
+        1,
+        "final control {s} {}",
+        String::from_utf8_lossy(&b)
+    );
+    assert_eq!(leaked, 0, "canary leaked");
+}
+
+#[tokio::test]
+async fn g543_bounds_and_leaf_refusal() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (f, address, _listener) = push_fixture(false).await;
+    let exec = g543_exec(&f, format!("CANARY{}", ulid::Ulid::new()));
+    let (proxy, dials, _p) = g543_proxy(address).await;
+    reload(&f.state, |c| {
+        c["peers"][&f.leaf.node]["address"] = json!(proxy.to_string());
+        c["peers"][&f.collector.node]["allow"] = json!(["observe", "executor_observe"]);
+    });
+    reload(&f.leaf_state, |c| {
+        c["peers"][&f.collector.node]["allow"] = json!(["observe", "executor_observe"]);
+    });
+    // 8 KiB request bound: exactly 8192 crosses, 8193 does not and is never dialled.
+    let sized = |n: usize| {
+        let base = g543_body(
+            "alice",
+            json!({"version":1,"verb":"list","request_id":"r","args":{"p":""}}),
+        );
+        let pad = "x".repeat(n - base.len());
+        let b = g543_body(
+            "alice",
+            json!({"version":1,"verb":"list","request_id":"r","args":{"p":pad}}),
+        );
+        assert_eq!(b.len(), n);
+        b
+    };
+    let (s, _) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("executor-list"),
+            sized(8192),
+            &[],
+        )
+        .await;
+    assert_eq!(s, 200);
+    let d0 = dials.load(SeqCst);
+    let (s, _) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("executor-list"),
+            sized(8193),
+            &[],
+        )
+        .await;
+    assert_eq!(s, 400);
+    assert_eq!(dials.load(SeqCst), d0);
+    // Reply bound: an executor reply at the node's cap crosses the hub intact.
+    let max = xmsg::executor_forward::MAX_REPLY_BYTES;
+    exec.big.store(max as u64, SeqCst);
+    let (s, b) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("executor-list"),
+            g543_body("alice", g543_req("list")),
+            &[],
+        )
+        .await;
+    assert_eq!(s, 200);
+    assert!(
+        b.len() > 256 * 1024,
+        "reply at MAX_REPLY_BYTES must exceed MAX_BYTES: {}",
+        b.len()
+    );
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["forwarded"], true);
+    // One byte over at the executor: never forwarded as a reply.
+    exec.big.store(max as u64 + 1, SeqCst);
+    let (s, b) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("executor-list"),
+            g543_body("alice", g543_req("list")),
+            &[],
+        )
+        .await;
+    assert_eq!(s, 200);
+    assert!(b.len() < 1024, "{}", b.len());
+    exec.big.store(0, SeqCst);
+    // D2: a leaf target refuses executor-list, pending == 0 sampled throughout, no control received.
+    reload(&f.state, |c| c["peers"][&f.leaf.node]["leaf"] = json!(true));
+    let gates = xmsg::observe_relay::test_hooks::controls(&f.leaf_state);
+    let before = gates
+        .controls_received
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let d0 = dials.load(SeqCst);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let peak = Arc::new(AtomicU64::new(0));
+    let samples = Arc::new(AtomicU64::new(0));
+    let sampler = {
+        let (stop, peak, samples, hub) =
+            (stop.clone(), peak.clone(), samples.clone(), f.state.clone());
+        tokio::spawn(async move {
+            while !stop.load(SeqCst) {
+                peak.fetch_max(
+                    xmsg::observe_relay::test_hooks::pending(&hub) as u64,
+                    SeqCst,
+                );
+                samples.fetch_add(1, SeqCst);
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    let (s, _) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("executor-list"),
+            g543_body("alice", g543_req("list")),
+            &[],
+        )
+        .await;
+    stop.store(true, SeqCst);
+    sampler.await.unwrap();
+    assert_eq!(s, 501);
+    assert!(samples.load(SeqCst) > 0);
+    assert_eq!(peak.load(SeqCst), 0, "pending rose during the leaf request");
+    assert_eq!(
+        gates
+            .controls_received
+            .load(std::sync::atomic::Ordering::Relaxed),
+        before
+    );
+    assert_eq!(dials.load(SeqCst), d0);
+}
+
+#[tokio::test]
+async fn rs1b_forging_node_executor_list_and_relay_recheck() {
+    // P2a (M16): a forging node returning an invalid body on executor-list push is refused 400.
+    let f = RelayFixture::new().await;
+    let (fake_addr, _fake_task, _) = g538_fake_node(
+        &f.leaf,
+        f.leaf_state.current_peers(),
+        200,
+        br#"{"unexpected":true}"#.to_vec(),
+        false,
+    )
+    .await;
+    reload(&f.state, |c| {
+        c["peers"][&f.leaf.node]["leaf"] = json!(false);
+        c["peers"][&f.leaf.node]["address"] = json!(fake_addr.to_string());
+        c["peers"][&f.collector.node]["allow"] = json!(["observe", "executor_observe"]);
+    });
+    let (s_forge, _) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("executor-list"),
+            g543_body("alice", g543_req("list")),
+            &[],
+        )
+        .await;
+    assert_eq!(s_forge, 400);
+
+    // P2b (M15): peers reloaded between admission and executor forward refires leaf_current and writes 0 lines.
+    let (f, _addr, _listener) = push_fixture(false).await;
+    let exec = g543_exec(&f, "can-p2".into());
+    for s in [&f.state, &f.leaf_state] {
+        reload(s, |c| {
+            c["peers"][&f.collector.node]["allow"] = json!(["observe", "executor_observe"]);
+        });
+    }
+    let gates = xmsg::observe_relay::test_hooks::controls(&f.leaf_state);
+    gates.before_executor_forward.arm(1);
+    let uri = f.uri("executor-list");
+    let req_fut = f.request(
+        &f.collector,
+        "POST",
+        &uri,
+        g543_body("alice", g543_req("list")),
+        &[],
+    );
+    let race_fut = async {
+        gates.before_executor_forward.wait_for(1).await;
+        reload(&f.leaf_state, |c| {
+            c["peers"][&f.collector.node]["allow"] = json!(["observe"]);
+        });
+        gates.before_executor_forward.release();
+    };
+    let ((s_recheck, b_recheck), ()) = tokio::join!(req_fut, race_fut);
+    assert_eq!(s_recheck, 200);
+    let v: Value = serde_json::from_slice(&b_recheck).unwrap();
+    assert_eq!(v["forwarded"], false);
+    assert_eq!(v["code"], "not_found_or_denied");
+    assert!(exec.lines.lock().unwrap().is_empty());
+}
