@@ -234,9 +234,11 @@ unchanged. With it on:
 - For an owner-selected UNSAFE profile, the configured `native_mode` is accepted
   as the session mode and Claude is started with
   `allowDangerouslySkipPermissions: true`. A SAFE profile keeps the approval-channel-only
-  modes. agy has no approval-channel-only mode, so it launches only under an UNSAFE
-  profile. Its configured `native_model_id` is declared, not observed: no
-  `SetModel` request is sent.
+  modes (`default` for Claude and agy, `read-only` or `workspace-write` for Codex), never
+  passes `--dangerously-skip-permissions` for agy, and leaves agy's live `default` mode
+  `unproven` until runtime conformance is executed. agy `1.5.10` does not advertise form
+  elicitation at `initialize`, so typed choices are `not_supported` at this pin. agy's
+  configured `native_model_id` is declared, not observed: no `SetModel` request is sent.
 
 Grants must name the principal `owner`. `owner-disable` refuses every derived
 record, and a policy revision change refuses work admitted under the previous

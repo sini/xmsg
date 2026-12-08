@@ -1,5 +1,6 @@
 [
   "acp::tests::adapter_started_new_turn_is_protocol_failure_not_strict_steer_success",
+  "acp::tests::agy_safe_mode_accepts_default_and_parks_permission_requests",
   "acp::tests::always_unknown_and_repeated_permission_options_are_refused",
   "acp::tests::an_unknown_turn_cannot_reopen_approval_eligibility",
   "acp::tests::arbitrary_stop_reason_cannot_become_a_turn_completion",
@@ -447,6 +448,7 @@
   "runtime_config::tests::configuration_is_strict_and_keeps_programs_owner_selected",
   "runtime_config::tests::executable_pin_checks_actual_bytes_without_execution",
   "runtime_config::tests::private_configuration_reads_refuse_permissions_symlink_and_oversize",
+  "runtime_config::tests::safe_agy_acp_profile_refuses_dangerously_skip_permissions",
   "runtime_config::tests::startup_refuses_retired_approval_config_with_replacements",
   "runtime_process::descriptor_tests::native_descriptor_outside_limit_is_a_named_refusal",
   "runtime_process::descriptor_tests::native_descriptor_unavailable_inventory_is_a_named_refusal",
