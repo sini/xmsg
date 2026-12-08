@@ -892,7 +892,7 @@ impl Journal {
         tx.commit().map_err(storage)?;
         if profile_revocation {
             if let Some(policy) = &self.runtime_policy {
-                policy.after_profile_revocation(expected, configuration.revision);
+                policy.advance_owner_eligibility_revision(expected, configuration.revision);
             }
         }
         Ok(configuration.revision)

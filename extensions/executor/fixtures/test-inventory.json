@@ -408,6 +408,7 @@
   "pin_versions_are_the_measured_tuple_not_newer_review_versions",
   "prefer_live_allowance_is_explicit_and_cannot_widen_generation_or_deadline",
   "prefer_live_send_receipt_can_observe_an_actual_injected_turn",
+  "profile_revocation_leaves_another_template_launchable",
   "qualification_metadata_never_crosses_native_review_or_schema_modes",
   "r1_replace_decodes_and_validates_only_on_execution_target",
   "receipt_effect_turn_must_match_addressed_target",
