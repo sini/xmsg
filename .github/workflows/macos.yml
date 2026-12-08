@@ -38,4 +38,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: rustup toolchain install 1.95.0 --profile minimal && rustup default 1.95.0
-      - run: cargo test --locked --lib observe_collector::tests::mission_control_blocked_writes_end_by_audited_cutoff -- --exact --nocapture
+      - name: Measure cutoff before and after restoring the timer
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          path = Path("src/mission_control/authority.rs")
+          source = path.read_text()
+          needle = "let result = socket.shutdown(Shutdown::Both);"
+          assert source.count(needle) == 1
+          command = ["cargo", "test", "--locked", "--lib",
+                     "observe_collector::tests::mission_control_blocked_writes_end_by_audited_cutoff",
+                     "--", "--exact", "--nocapture"]
+          try:
+              path.write_text(source.replace(needle, "let result: std::io::Result<()> = Ok(());"))
+              print("SP5_ARM mutant", flush=True)
+              subprocess.run(command, check=True)
+          finally:
+              path.write_text(source)
+          print("SP5_ARM restored", flush=True)
+          subprocess.run(command, check=True)
+          PY
