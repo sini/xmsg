@@ -184,7 +184,7 @@ async fn u3_roster_evicts_a_withdrawn_generation_on_the_next_export_poll() {
         "capabilities":["public_roster","history","harness_transcript","message_body","pane_view","live_view"]})).await;
     assert_eq!(
         receive(&mut socket).await["capabilities"],
-        json!(["public_roster", "harness_transcript"])
+        json!(["public_roster", "harness_transcript", "message_body"])
     );
     let request = json!({"v":1,"type":"subscribe","id":2,"sub":"public","scope":{"kind":"fleet"}});
     send_json(&mut socket, request.clone()).await;
