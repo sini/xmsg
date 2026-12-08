@@ -9455,7 +9455,9 @@ async fn codex_restart_continuity_different_process_rebind_drops_tags() {
     restart_codex_fixture(&env);
     let pid2 = 7905;
     env.write_fake_proc(pid2, 1, "7905", &env.codex_exe);
-    env.create_writer_lock(&env.codex_home, pid2, root, 3);
+    // A new owner gets a new lock inode, as Codex's close/remove/create does: on Darwin a fork that
+    // retained the old description can post a late NOTE_FUNLOCK on a reused inode (XF6).
+    env.recreate_writer_lock(&env.codex_home, pid2, root, 3);
     let peer2 = env.peer(pid2);
     handle_codex_hook_frame(
         &env.state,
@@ -9663,7 +9665,8 @@ async fn gate502_t2_same_pid_new_starttime_drops_tags() {
     restart_codex_fixture(&env);
     // pid reused by a new process with a different start time.
     env.write_fake_proc(pid, 1, "9999", &env.codex_exe);
-    env.create_writer_lock(&env.codex_home, pid, root, 4);
+    // New lock inode across the owner handover, as in the different-process cell above (XF6).
+    env.recreate_writer_lock(&env.codex_home, pid, root, 4);
     handle_codex_hook_frame(
         &env.state,
         &peer,

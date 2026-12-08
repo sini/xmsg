@@ -1043,9 +1043,13 @@ async fn remote_approve_rechecks_peers_after_pending_before_decide_write() {
     match listener.accept() {
         Ok((mut stream, _)) => {
             stream.set_nonblocking(false).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
+            // Darwin returns EINVAL from setsockopt once the peer has closed; the read below then
+            // returns any buffered bytes, or 0, without blocking.
+            match stream.set_read_timeout(Some(Duration::from_secs(2))) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+                Err(error) => panic!("set_read_timeout failed: {error}"),
+            }
             assert_eq!(
                 stream.read(&mut [0]).unwrap(),
                 0,
