@@ -5348,6 +5348,7 @@ async fn rs1a_targets_on_both_hops_and_validate_dto_transport_arms() {
     {
         let pub_dir = f._dir.path().join("pub");
         std::fs::create_dir_all(&pub_dir).unwrap();
+        let pub_dir = pub_dir.canonicalize().unwrap();
         let cfg = xmsg::public_selection::Config {
             public_roots: vec![pub_dir.clone()],
             private_roots: Vec::new(),
@@ -5651,6 +5652,7 @@ fn g538_snap(f: &RelayFixture, hub: &Identity) -> Vec<u8> {
 fn g538_seed_public(f: &RelayFixture, token: &str) -> xmsg::public_selection::Config {
     let pub_dir = f._dir.path().join("pub");
     std::fs::create_dir_all(&pub_dir).unwrap();
+    let pub_dir = pub_dir.canonicalize().unwrap();
     let cfg = xmsg::public_selection::Config {
         public_roots: vec![pub_dir.clone()],
         private_roots: Vec::new(),
