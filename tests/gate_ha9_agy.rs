@@ -370,6 +370,7 @@ impl AgyTestHarness {
             presence_dir: self.presence_dir.clone(),
             proc_locks_path: self.proc_locks.clone(),
             reply_only: false,
+            executor_lifecycle_socket: None,
         }
     }
 

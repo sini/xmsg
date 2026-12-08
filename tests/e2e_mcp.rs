@@ -72,6 +72,7 @@ impl McpHarness {
             presence_dir: PathBuf::from("/tmp/nonexistent-presence"),
             proc_locks_path: PathBuf::from("/tmp/nonexistent-proc-locks"),
             reply_only: false,
+            executor_lifecycle_socket: None,
         }
     }
 }
@@ -722,5 +723,230 @@ async fn executor_launch_lookup_is_private_and_incarnation_scoped() {
     assert_eq!(
         lookup_executor_launch(&options, NONCE, 5000).await.unwrap(),
         None
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn teams_tools_are_discovered_only_with_the_executor_socket() {
+    let f = start_mcp_harness().await;
+    let tools = |configured| {
+        use std::process::{Command, Stdio};
+        let mut command = Command::new(env!("CARGO_BIN_EXE_xmsg"));
+        spawn::scrub_xmsg_env(&mut command);
+        command
+            .arg("mcp")
+            .arg("--agent-sock")
+            .arg(&f.agent_sock)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        if configured {
+            command
+                .arg("--executor-lifecycle-socket")
+                .arg(f.agent_sock.with_file_name("executor.sock"));
+        }
+        command
+    };
+    let mut unconfigured = tools(false);
+    let mut configured = tools(true);
+    let names = |command: &mut std::process::Command| {
+        let mut child = command.spawn().unwrap();
+        use std::io::Write;
+        writeln!(
+            child.stdin.take().unwrap(),
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list"}}"#
+        )
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "MCP did not accept the executor configuration"
+        );
+        let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        reply["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let (off, on) =
+        tokio::task::spawn_blocking(move || (names(&mut unconfigured), names(&mut configured)))
+            .await
+            .unwrap();
+    for name in ["spawn", "status", "stop", "result"] {
+        assert!(!off.iter().any(|tool| tool == name));
+        assert!(on.iter().any(|tool| tool == name), "missing {name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let f = start_mcp_harness().await;
+    use std::os::unix::fs::PermissionsExt;
+    let socket = f
+        .agent_sock
+        .canonicalize()
+        .unwrap()
+        .with_file_name("executor.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let (seen_tx, mut seen) = tokio::sync::mpsc::channel(8);
+    let executor = tokio::spawn(async move {
+        let mut admissions = std::collections::HashMap::new();
+        for _ in 0..6 {
+            let (stream, _) = listener.accept().await.unwrap();
+            assert_eq!(
+                stream.peer_cred().unwrap().uid(),
+                xmsg::client::current_uid()
+            );
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            let request = &frame["request"];
+            let key = request["request_id"].as_str().unwrap();
+            let spawn = request["verb"] == "dispatch";
+            let mut replayed = false;
+            let mut dispatch = Value::Null;
+            if spawn {
+                let next = admissions.len() + 1;
+                replayed = admissions.contains_key(key);
+                let session = admissions.entry(key.to_owned()).or_insert(next);
+                dispatch = json!({"session_id":format!("session-{session}")});
+            }
+            let reply = json!({"status":"ok","result":{
+                "request_id":key,"receipt":{"request_id":key,"target":request["target"],
+                    "authorization":{"state":"allowed","policy_revision":"1"},
+                    "admission":{"state":"durable","admission_id":"1","generation":1}},
+                "dispatch":dispatch,"replayed":replayed,"historical":false,
+                "status":{"ready":false,"attention":{"stall":{"reason":"process_exit","last_activity":1}},
+                          "attach":{"socket":"/tmp/PRIVATE-CANARY"}},
+                "result":{"outcome":"completed"}
+            }});
+            stream
+                .get_mut()
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+            seen_tx.send(frame).await.unwrap();
+        }
+    });
+    let identify = |pid| write_proc_stat(&f.proc_root, std::process::id(), pid, "200");
+    let mut config = f.mcp_config();
+    config.agent_sock = config.agent_sock.canonicalize().unwrap();
+    config.executor_lifecycle_socket = Some(socket);
+    let call = |tool, arguments| {
+        call_mcp_single(
+            &config,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":arguments}}),
+        )
+    };
+    identify(5000);
+    let spawn = json!({"team_id":"team","brief":"fixture brief","request_id":"reuse"});
+    let first = call("spawn", spawn.clone()).await.unwrap();
+    assert_eq!(
+        first["result"]["structuredContent"]["execution"]["session_id"], "session-1",
+        "{first}"
+    );
+    let replay = call("spawn", spawn.clone()).await.unwrap();
+    assert_eq!(replay["result"]["structuredContent"]["replayed"], true);
+    write_proc_stat(&f.proc_root, 5001, 1, "101");
+    write_session_file(
+        &f.sessions_dir,
+        5001,
+        "0199cecf-5000-7000-8000-000000005001",
+        "other-agent",
+        "101",
+        &f.agent_sock.with_file_name("target_inbox.sock"),
+    );
+    identify(5001);
+    let second = call("spawn", spawn.clone()).await.unwrap();
+    assert_eq!(
+        second["result"]["structuredContent"]["execution"]["session_id"],
+        "session-2"
+    );
+    let args = json!({"session_id":"session-1","generation":1,"request_id":"read-key","executor":"test-host"});
+    for verb in ["status", "result", "stop"] {
+        let reply = call(verb, args.clone()).await.unwrap();
+        assert_eq!(
+            reply["result"]["structuredContent"]["status"], "ok",
+            "{reply}"
+        );
+        assert!(!reply.to_string().contains("PRIVATE-CANARY"));
+        if verb == "status" {
+            assert_eq!(
+                reply["result"]["structuredContent"]["status_report"]["attention"]["stall"]
+                    ["reason"],
+                "process_exit"
+            );
+        }
+    }
+    executor.await.unwrap();
+    let first = seen.recv().await.unwrap();
+    let replay = seen.recv().await.unwrap();
+    let second = seen.recv().await.unwrap();
+    assert_eq!(first, replay);
+    assert_ne!(
+        first["request"]["request_id"],
+        second["request"]["request_id"]
+    );
+    for verb in ["status", "result", "stop"] {
+        let frame = seen.recv().await.unwrap();
+        assert_eq!(frame["request"]["verb"], verb);
+        assert_eq!(
+            frame["request"]["target"],
+            json!({"kind":"execution","session_id":"session-1","generation":1})
+        );
+        assert_eq!(frame.as_object().unwrap().len(), 1);
+    }
+
+    for (args, code) in [
+        (
+            json!({"team_id":"team","brief":"ok","request_id":"one","executor":"foreign"}),
+            "non_local_executor",
+        ),
+        (
+            json!({"team_id":"team","brief":"x".repeat(262145),"request_id":"two"}),
+            "invalid_brief",
+        ),
+        (spawn.clone(), "executor_unreachable"),
+    ] {
+        let reply = call("spawn", args).await.unwrap();
+        assert_eq!(
+            reply["result"]["structuredContent"]["code"], code,
+            "{reply}"
+        );
+    }
+    let asserted = call(
+        "spawn",
+        json!({"team_id":"team","brief":"ok","request_id":"one","principal":"owner"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(asserted["result"]["isError"], true);
+    assert!(asserted.to_string().contains("unknown argument"));
+    let agent_socket = config.agent_sock.clone();
+    tokio::task::spawn_blocking(move || {
+        xmsg::mcp::call_agent_sock(
+            &agent_socket,
+            &json!({"action":"mcp_start","executor_launch":"0123456789abcdef0123456789abcdef"}),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let managed = call("spawn", spawn.clone()).await.unwrap();
+    assert_eq!(
+        managed["result"]["structuredContent"]["code"], "managed_spawn",
+        "{managed}"
+    );
+    identify(1);
+    let unresolved = call("spawn", spawn).await.unwrap();
+    assert_eq!(
+        unresolved["result"]["structuredContent"]["code"],
+        "caller_unresolved"
     );
 }

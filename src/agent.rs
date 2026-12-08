@@ -1579,6 +1579,54 @@ pub async fn handle_agent_frame(
     .await;
     let caller_trace = trace_caller_or_codex_owner(state, peer);
     match frame {
+        AgentFrame::ExecutorMcpCaller {
+            codex_session,
+            codex_thread,
+            codex_turn,
+            ..
+        } => {
+            let codex_owner = match &caller_trace {
+                Ok(CallerTrace::CodexOwner {
+                    owner_pid,
+                    owner_starttime,
+                }) => Some((i64::from(*owner_pid), owner_starttime.clone())),
+                _ => None,
+            };
+            let caller = context_owner(
+                state,
+                caller_trace,
+                None,
+                codex_session.as_deref(),
+                codex_thread.as_deref(),
+                codex_turn.as_deref(),
+            )?;
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| AppError::Internal("session storage unavailable".into()))?;
+            let reg = lookup_current_reg(
+                state,
+                &db,
+                &caller,
+                codex_owner
+                    .as_ref()
+                    .map(|(pid, start)| (*pid, start.as_str())),
+            )?;
+            let executor_launched: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM executor_launch_tags
+                 WHERE address=?1 AND harness=?2 AND registration=?3)",
+                    rusqlite::params![caller.session_id, caller.harness, reg],
+                    |r| r.get(0),
+                )
+                .map_err(|_| AppError::Internal("session storage unavailable".into()))?;
+            Ok(serde_json::json!({
+                "status":"ok",
+                "address":format!("{}@{}", caller.session_id, state.node_name),
+                "node":state.node_name,
+                "executor_launched": executor_launched,
+            }))
+        }
         AgentFrame::UpdateContext {
             session_id,
             codex_session,
