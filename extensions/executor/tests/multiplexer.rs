@@ -3273,6 +3273,23 @@ fn qualify_teams_parent(harness: &str) {
         fn call(&mut self, tool: &str, args: Value) -> Value {
             self.ask(json!({"action":"call","tool":tool,"args":args}))
         }
+
+        fn wait_for_working(&mut self, execution: &Value) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            for read in 0.. {
+                let mut args = execution.clone();
+                args["request_id"] = json!(format!("startup-{}-{read}", execution["session_id"]));
+                let reply = self.call("status", args);
+                if reply["status_report"]["state"] == "working" {
+                    return;
+                }
+                assert!(
+                    reply["pre_launch_failure"].is_null() && Instant::now() < deadline,
+                    "fixture launch did not reach working: {reply}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
     }
 
     let Some(f) = start_with(&[], |_, _, config| {
@@ -3360,7 +3377,7 @@ fn qualify_teams_parent(harness: &str) {
     const SECOND: &str = "0199cecf-6000-7000-8000-000000006102";
     let mut first = spawn_parent(FIRST);
     let mut second = spawn_parent(SECOND);
-    let launch = json!({"request_id":"spawn","team_id":"team","brief":"qualification fixture"});
+    let launch = json!({"request_id":"spawn","team_id":"team","brief":"qualification fixture","lead":"self"});
     let refused = first.call("spawn", launch.clone());
     assert_eq!(refused["code"], "caller_unresolved", "{harness}: {refused}");
     for (parent, expected) in [(&mut first, FIRST), (&mut second, SECOND)] {
@@ -3383,14 +3400,17 @@ fn qualify_teams_parent(harness: &str) {
 
     let admitted = first.call("spawn", launch.clone());
     assert_eq!(admitted["status"], "ok", "{harness}: {admitted}");
-    f.status_until("running with an attach point", |status| {
-        status["attach"].is_object()
-    });
     let execution = admitted["execution"].as_object().unwrap();
+    first.wait_for_working(&admitted["execution"]);
     assert_eq!(execution["generation"], 1);
     let replay = first.call("spawn", launch.clone());
     assert_eq!(replay["replayed"], true, "{replay}");
     assert_eq!(replay["receipt"], admitted["receipt"]);
+    assert_eq!(replay["lead"], admitted["lead"]);
+    let mut changed = launch.clone();
+    changed.as_object_mut().unwrap().remove("lead");
+    let conflict = first.call("spawn", changed);
+    assert_eq!(conflict["code"], "request_conflict", "{conflict}");
     let distinct = second.call("spawn", launch);
     assert_eq!(distinct["status"], "ok", "{distinct}");
     assert_ne!(distinct["execution"]["session_id"], execution["session_id"]);
@@ -3429,6 +3449,20 @@ fn qualify_teams_parent(harness: &str) {
     let stopped = second.call("stop", Value::Object(cleanup));
     assert_eq!(stopped["status"], "ok", "{stopped}");
 
+    let unbound = second.call(
+        "spawn",
+        json!({
+            "request_id":"unbound","team_id":"team","brief":"no-lead control",
+        }),
+    );
+    assert_eq!(unbound["status"], "ok", "{unbound}");
+    assert!(unbound["lead"].is_null(), "{unbound}");
+    second.wait_for_working(&unbound["execution"]);
+    let mut cleanup = unbound["execution"].clone();
+    cleanup["request_id"] = json!("stop-unbound");
+    let stopped = second.call("stop", cleanup);
+    assert_eq!(stopped["status"], "ok", "{stopped}");
+
     let tagged = first.ask(json!({"action":"tag"}));
     assert_eq!(tagged["status"], "ok", "{tagged}");
     assert_eq!(
@@ -3463,7 +3497,27 @@ fn qualify_teams_parent(harness: &str) {
         .unwrap();
     assert_eq!(
         counts,
-        (2, 2),
+        (3, 3),
         "{harness}: refused or replayed requests changed owner admissions"
     );
+    let binding_count: u32 = journal
+        .query_row("SELECT COUNT(*) FROM stall_lead_bindings", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(binding_count, 2);
+    for (spawn, root_id) in [(&admitted, FIRST), (&distinct, SECOND)] {
+        let execution = &spawn["execution"];
+        let node = execution["executor"].as_str().unwrap();
+        let address = format!("{root_id}@{node}");
+        assert_eq!(spawn["lead"], json!({"address":address,"state":"live"}));
+        let bound: String = journal
+            .query_row(
+                "SELECT address FROM stall_lead_bindings WHERE session_id=?1 AND generation=?2",
+                rusqlite::params![execution["session_id"].as_str().unwrap(), 1],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(bound, address);
+    }
 }

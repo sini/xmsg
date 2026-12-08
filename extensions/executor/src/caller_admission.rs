@@ -361,6 +361,21 @@ fn admission_receipt(
             return Err(invalid);
         }
         recomputed
+    } else if principal == "owner"
+        && request.action.verb() == crate::protocol::Verb::Dispatch
+        && db
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM admissions a
+                    JOIN stall_lead_bindings b ON b.session_id=a.session_id AND b.generation=1
+                    WHERE a.id=?1
+                )",
+                [id],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(crate::journal::metadata_error)?
+    {
+        crate::journal::lead_input_digest(&request)?
     } else {
         crate::journal::input_digest(&request)?
     };
