@@ -1176,3 +1176,37 @@ test("tmux metadata is decoded for executor snapshots and rejects invalid wire v
   assert.throws(() => decode({ attach_command: ["tmux"] }, {}), DecodeError);
   assert.throws(() => decode({}, { backend: "unknown" }), DecodeError);
 });
+
+test("attention.blocked decodes owner_onboarding_required strictly and rejects unknown fields", () => {
+  const baseSession = {
+    session_id: "session-onb", generation: 1, team_id: "test", harness: "agy",
+    repo_identity: "repo", base_revision: "a".repeat(40), state: "starting",
+    attention: { state: "unknown", stop_reason: null, not_supported: [], refused_permissions: 0 },
+    ready: false, address: null, observed_at: 1,
+  };
+  const decodeBlocked = (blocked) => decodeServerMessage(JSON.stringify({
+    v: 1, type: "snapshot", sub: "exec", part: 0, final: true, stream_epoch: "test",
+    cursor: "cursor", server_at: 1, truncated: false, nodes: [],
+    executor: {
+      node: "local", delivery: "live", observed_at: 1, available: { state: "ok" },
+      truncated: false,
+      sessions: [{
+        ...baseSession,
+        attention: { ...baseSession.attention, ...(blocked === undefined ? {} : { blocked }) },
+      }],
+      templates: [],
+    },
+  })).executor.sessions[0].attention.blocked;
+
+  assert.equal(decodeBlocked(undefined), undefined);
+  assert.equal(decodeBlocked(null), undefined);
+  for (const screen of ["theme", "terms", "login"]) {
+    assert.deepEqual(
+      decodeBlocked({ reason: "owner_onboarding_required", screen }),
+      { reason: "owner_onboarding_required", screen },
+    );
+  }
+  assert.throws(() => decodeBlocked({ reason: "owner_onboarding_required", screen: "terms", extra: 1 }), DecodeError);
+  assert.throws(() => decodeBlocked({ reason: "other", screen: "terms" }), DecodeError);
+  assert.throws(() => decodeBlocked({ reason: "owner_onboarding_required", screen: "other" }), DecodeError);
+});
