@@ -639,6 +639,7 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
             last_refused_permission: None,
             last_decision: None,
             pending_approval: None,
+            blocked: None,
         },
         ready: true,
         address: Some("team_a@node".into()),

@@ -6,7 +6,7 @@ use crate::{
     control::ErrorCode,
     execution::ExecutionIdentity,
     journal::Journal,
-    protocol::{Harness, MultiplexerKind, TerminalAttach},
+    protocol::{Harness, MultiplexerKind, OnboardingScreen, TerminalAttach},
     runtime_config::{MultiplexerConfig, PinnedExecutable, ProgramConfig, RuntimeConfig},
     runtime_process::{retry_metadata, unix_now},
     supervisor::{
@@ -78,6 +78,77 @@ fn starter_composer_ready(harness: &Harness, pane: &str) -> bool {
         })
 }
 
+/// agy's first-run screens, which only the owner may answer: the starter never types into them.
+fn onboarding_screen(harness: &Harness, pane: &str) -> Option<OnboardingScreen> {
+    if !matches!(harness, Harness::Agy) {
+        return None;
+    }
+    [
+        ("Choose your color scheme:", OnboardingScreen::Theme),
+        ("Terms of Service & Data Use", OnboardingScreen::Terms),
+        ("Select login method:", OnboardingScreen::Login),
+        ("Waiting for you to sign in...", OnboardingScreen::Login),
+    ]
+    .into_iter()
+    .find_map(|(text, screen)| pane.contains(text).then_some(screen))
+}
+
+/// What one capture of a starter pane shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Composer {
+    Loading,
+    Ready,
+    Onboarding(OnboardingScreen),
+}
+
+fn starter_composer(harness: &Harness, pane: &str) -> Composer {
+    match onboarding_screen(harness, pane) {
+        Some(screen) => Composer::Onboarding(screen),
+        None if starter_composer_ready(harness, pane) => Composer::Ready,
+        None => Composer::Loading,
+    }
+}
+
+/// Waits for the starter composer, recording any onboarding screen in its way and clearing it
+/// once the composer appears. Sends no input. `Ok(false)` is the deadline passing.
+fn await_starter_composer(
+    adapter: &dyn MultiplexerAdapter,
+    attach: &TerminalAttach,
+    harness: &Harness,
+    ready_by: Instant,
+    alive: impl Fn() -> bool,
+    mut record: impl FnMut(Option<OnboardingScreen>) -> Result<(), SupervisorError>,
+) -> Result<bool, SupervisorError> {
+    let mut previous = false;
+    let mut blocked = None;
+    loop {
+        if Instant::now() >= ready_by {
+            return Ok(false);
+        }
+        if !alive() {
+            return Err(SupervisorError::BackendUnavailable);
+        }
+        let composer = adapter.composer(attach, harness, ready_by);
+        if let Composer::Onboarding(screen) = composer {
+            if blocked != Some(screen) {
+                record(Some(screen))?;
+                blocked = Some(screen);
+            }
+        }
+        if confirm_starter_composer(harness, &mut previous, composer == Composer::Ready) {
+            if blocked.is_some() {
+                record(None)?;
+            }
+            return Ok(true);
+        }
+        std::thread::sleep(
+            ready_by
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(100)),
+        );
+    }
+}
+
 fn confirm_starter_composer(harness: &Harness, previous: &mut bool, ready: bool) -> bool {
     // agy can paint the markers before its composer is ready to receive input.
     let consecutive = std::mem::replace(previous, ready) && ready;
@@ -108,8 +179,7 @@ pub(crate) trait MultiplexerAdapter {
     /// The exit status of a pane whose process has exited, when the multiplexer kept it.
     fn exit_status(&self, attach: &TerminalAttach) -> Option<i32>;
     fn send_keys(&self, attach: &TerminalAttach, keys: &[String]) -> Result<(), SupervisorError>;
-    fn composer_ready(&self, attach: &TerminalAttach, harness: &Harness, deadline: Instant)
-        -> bool;
+    fn composer(&self, attach: &TerminalAttach, harness: &Harness, deadline: Instant) -> Composer;
     fn submit_line(
         &self,
         attach: &TerminalAttach,
@@ -334,17 +404,12 @@ impl MultiplexerAdapter for Tmux {
         self.run(&args).map(drop)
     }
 
-    fn composer_ready(
-        &self,
-        attach: &TerminalAttach,
-        harness: &Harness,
-        deadline: Instant,
-    ) -> bool {
+    fn composer(&self, attach: &TerminalAttach, harness: &Harness, deadline: Instant) -> Composer {
         self.run_before(
             &["capture-pane", "-p", "-t", &attach.pane],
             deadline.min(Instant::now() + TERMINAL_INPUT_BOUND),
         )
-        .is_ok_and(|pane| starter_composer_ready(harness, &pane))
+        .map_or(Composer::Loading, |pane| starter_composer(harness, &pane))
     }
 
     fn submit_line(
@@ -842,25 +907,22 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         if terminal.starter {
             startup_marker.phase = crate::protocol::StartupPhase::TerminalComposer;
             startup_marker.write(directory)?;
-            let mut previous = false;
-            loop {
-                if Instant::now() >= ready_by {
-                    startup_marker.timed_out = true;
-                    startup_marker.write(directory)?;
-                    return Err(ErrorCode::DeadlineExpired.into());
-                }
-                if !alive(attach.pid) {
-                    return Err(SupervisorError::BackendUnavailable);
-                }
-                let ready = adapter.composer_ready(&attach, &harness, ready_by);
-                if confirm_starter_composer(&harness, &mut previous, ready) {
-                    break;
-                }
-                std::thread::sleep(
-                    ready_by
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(100)),
-                );
+            let ready = await_starter_composer(
+                adapter.as_ref(),
+                &attach,
+                &harness,
+                ready_by,
+                || alive(attach.pid),
+                |screen| {
+                    retry_metadata(&mut journal, ready_by, |j| {
+                        j.set_terminal_onboarding(identity, screen)
+                    })
+                },
+            )?;
+            if !ready {
+                startup_marker.timed_out = true;
+                startup_marker.write(directory)?;
+                return Err(ErrorCode::DeadlineExpired.into());
             }
             retry_metadata(&mut journal, ready_by, |j| {
                 j.validate_bootstrap(admission, identity, &manifest.workspace, unix_now()?)
@@ -1421,6 +1483,185 @@ mod tests {
         let imports = include_str!("../fixtures/panes/claude-external-imports.txt");
         assert!(imports.contains("❯ No, disable external imports"));
         assert!(!starter_composer_ready(&Harness::Claude, imports));
+    }
+
+    /// Replays captured panes, repeating the last, and counts any input sent to the pane.
+    struct Panes {
+        panes: std::cell::RefCell<std::collections::VecDeque<&'static str>>,
+        inputs: std::cell::Cell<usize>,
+    }
+
+    impl Panes {
+        fn new(panes: &[&'static str]) -> Self {
+            Self {
+                panes: std::cell::RefCell::new(panes.iter().copied().collect()),
+                inputs: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl MultiplexerAdapter for Panes {
+        fn prepare_server(&self, _: &Path, _: Instant) -> Result<(), SupervisorError> {
+            unreachable!()
+        }
+        fn launch_command(&self, _: &str, _: &Path, _: &[OsString]) -> Command {
+            unreachable!()
+        }
+        fn launched(&self, _: &str, _: &str) -> Result<TerminalAttach, SupervisorError> {
+            unreachable!()
+        }
+        fn exit_status(&self, _: &TerminalAttach) -> Option<i32> {
+            unreachable!()
+        }
+        fn send_keys(&self, _: &TerminalAttach, _: &[String]) -> Result<(), SupervisorError> {
+            self.inputs.set(self.inputs.get() + 1);
+            Ok(())
+        }
+        fn composer(&self, _: &TerminalAttach, harness: &Harness, _: Instant) -> Composer {
+            let mut panes = self.panes.borrow_mut();
+            let pane = if panes.len() > 1 {
+                panes.pop_front().unwrap()
+            } else {
+                panes[0]
+            };
+            starter_composer(harness, pane)
+        }
+        fn submit_line(
+            &self,
+            _: &TerminalAttach,
+            _: &Path,
+            _: &str,
+            _: &str,
+            _: Instant,
+        ) -> Result<(), SupervisorError> {
+            self.inputs.set(self.inputs.get() + 1);
+            Ok(())
+        }
+        fn stop(&self, _: &TerminalAttach) -> Result<(), SupervisorError> {
+            unreachable!()
+        }
+        fn stop_failed_startup(&self, _: &TerminalAttach) -> Result<(), SupervisorError> {
+            unreachable!()
+        }
+        fn abandon(&self, _: &str) {
+            unreachable!()
+        }
+    }
+
+    /// Runs the starter wait over `panes` for at most `within`, returning its outcome, the
+    /// onboarding records it made and the input it sent.
+    fn starter_wait(
+        harness: Harness,
+        panes: &[&'static str],
+        within: Duration,
+    ) -> (
+        Result<bool, SupervisorError>,
+        Vec<Option<OnboardingScreen>>,
+        usize,
+    ) {
+        let adapter = Panes::new(panes);
+        let attach = TerminalAttach {
+            kind: MultiplexerKind::Tmux,
+            session: "fixture".into(),
+            pane: "%0".into(),
+            pid: 1,
+            socket: None,
+            command: "tmux -S /fixture attach -t fixture".into(),
+        };
+        let mut records = Vec::new();
+        let outcome = await_starter_composer(
+            &adapter,
+            &attach,
+            &harness,
+            Instant::now() + within,
+            || true,
+            |screen| {
+                records.push(screen);
+                Ok(())
+            },
+        );
+        (outcome, records, adapter.inputs.get())
+    }
+
+    const AGY_THEME: &str = include_str!("../fixtures/panes/agy-onboarding-theme.txt");
+    const AGY_TERMS: &str = include_str!("../fixtures/panes/agy-onboarding-terms.txt");
+    // Reconstructed from agy 1.5.10's own strings: the login screen lies behind the terms screen,
+    // which the capture did not accept.
+    const AGY_LOGIN: &str = include_str!("../fixtures/panes/agy-onboarding-login.txt");
+    const AGY_COMPOSER: &str = ">\n? for shortcuts";
+
+    #[test]
+    fn terminal_starter_holds_back_at_each_agy_onboarding_screen() {
+        // Captured 80x24 panes from agy 1.5.10 in an empty profile, theme then terms.
+        for (pane, screen) in [
+            (AGY_THEME, OnboardingScreen::Theme),
+            (AGY_TERMS, OnboardingScreen::Terms),
+            (AGY_LOGIN, OnboardingScreen::Login),
+        ] {
+            assert_eq!(
+                starter_composer(&Harness::Agy, pane),
+                Composer::Onboarding(screen)
+            );
+            let (outcome, records, inputs) =
+                starter_wait(Harness::Agy, &[pane], Duration::from_millis(300));
+            assert!(matches!(outcome, Ok(false)), "{screen:?} did not time out");
+            assert_eq!(records, [Some(screen)], "{screen:?}");
+            assert_eq!(inputs, 0, "input was sent to the {screen:?} screen");
+        }
+    }
+
+    #[test]
+    fn terminal_starter_clears_onboarding_once_the_agy_composer_appears() {
+        let (outcome, records, inputs) = starter_wait(
+            Harness::Agy,
+            &[AGY_THEME, AGY_THEME, AGY_TERMS, AGY_LOGIN, "", AGY_COMPOSER],
+            Duration::from_secs(5),
+        );
+        assert!(matches!(outcome, Ok(true)));
+        assert_eq!(
+            records,
+            [
+                Some(OnboardingScreen::Theme),
+                Some(OnboardingScreen::Terms),
+                Some(OnboardingScreen::Login),
+                None
+            ]
+        );
+        assert_eq!(inputs, 0);
+    }
+
+    #[test]
+    fn terminal_starter_composers_still_become_ready_without_onboarding() {
+        let codex = "› Ask Codex to do anything\n← for agents · ? for shortcuts";
+        let claude = "❯\n⏸ manual mode on · ? for shortcuts · ← for agents";
+        for (harness, panes) in [
+            (Harness::Agy, ["", AGY_COMPOSER]),
+            (Harness::Codex, ["", codex]),
+            (Harness::Claude, ["", claude]),
+        ] {
+            let (outcome, records, inputs) =
+                starter_wait(harness.clone(), &panes, Duration::from_secs(5));
+            assert!(matches!(outcome, Ok(true)), "{harness:?}");
+            assert!(records.is_empty(), "{harness:?}");
+            assert_eq!(inputs, 0, "{harness:?}");
+        }
+        // The agy screens' text is no onboarding block for another harness, and the Codex and
+        // Claude dialogs stay a plain wait.
+        for harness in [Harness::Codex, Harness::Claude] {
+            for pane in [AGY_THEME, AGY_TERMS, AGY_LOGIN] {
+                assert_eq!(starter_composer(&harness, pane), Composer::Loading);
+            }
+        }
+        for (harness, pane) in [
+            (Harness::Codex, format!("{codex}\nFolder access")),
+            (Harness::Claude, format!("{claude}\nQuick safety check")),
+            (
+                Harness::Claude,
+                include_str!("../fixtures/panes/claude-external-imports.txt").into(),
+            ),
+        ] {
+            assert_eq!(starter_composer(&harness, &pane), Composer::Loading);
+        }
     }
 
     fn tmux(socket: Option<&str>) -> Tmux {

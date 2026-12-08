@@ -798,6 +798,29 @@ pub(crate) struct Attention {
     pub last_decision: Option<serde_json::Value>,
     #[serde(default)]
     pub pending_approval: Option<PendingApprovalSummary>,
+    #[serde(default)]
+    pub blocked: Option<AttentionBlock>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AttentionBlock {
+    pub reason: BlockReason,
+    pub screen: OnboardingScreen,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BlockReason {
+    OwnerOnboardingRequired,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OnboardingScreen {
+    Theme,
+    Terms,
+    Login,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -2030,6 +2053,34 @@ mod tests {
             }"#,
         );
         assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn lc10_executor_owner_onboarding_attention_decodes_strictly() {
+        let raw = include_str!(
+            "../../tests/vectors/executor-lifecycle/v1/list_reply_owner_onboarding.json"
+        );
+        let reply: ControlReply = serde_json::from_str(raw)
+            .expect("a session held at an onboarding screen made the whole list unreadable");
+        assert_eq!(
+            reply.list.unwrap().sessions[0].status.attention.blocked,
+            Some(AttentionBlock {
+                reason: BlockReason::OwnerOnboardingRequired,
+                screen: OnboardingScreen::Terms,
+            })
+        );
+        for (field, value) in [
+            ("screen", serde_json::json!("privacy")),
+            ("reason", serde_json::json!("onboarding")),
+            ("text", serde_json::json!("Terms of Service & Data Use")),
+        ] {
+            let mut changed: serde_json::Value = serde_json::from_str(raw).unwrap();
+            changed["list"]["sessions"][0]["status"]["attention"]["blocked"][field] = value;
+            assert!(
+                serde_json::from_value::<ControlReply>(changed).is_err(),
+                "blocked.{field} was accepted"
+            );
+        }
     }
 
     #[test]

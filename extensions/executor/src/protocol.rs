@@ -1066,6 +1066,31 @@ pub struct Attention {
     /// Never carries `operation_digest`, `options`, or tool arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_approval: Option<PendingApprovalSummary>,
+    /// A terminal starter held back before the composer; carries the screen kind, never its text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<AttentionBlock>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AttentionBlock {
+    pub reason: BlockReason,
+    pub screen: OnboardingScreen,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockReason {
+    /// The harness is at a first-run screen only the owner may answer.
+    OwnerOnboardingRequired,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OnboardingScreen {
+    Theme,
+    Terms,
+    Login,
 }
 
 /// Coarse summary of a parked permission request for Mission Control's owner-only Requests view.

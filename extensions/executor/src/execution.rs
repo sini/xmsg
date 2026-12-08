@@ -105,6 +105,7 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
       CREATE TABLE IF NOT EXISTS observe_drops(session_id TEXT NOT NULL,generation INTEGER NOT NULL,count INTEGER NOT NULL,last_at INTEGER NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS pre_launch_failures(admission_id INTEGER PRIMARY KEY,code TEXT NOT NULL,observed_at INTEGER NOT NULL,detail TEXT);
       CREATE TABLE IF NOT EXISTS startup_failures(session_id TEXT NOT NULL,generation INTEGER NOT NULL,failure TEXT NOT NULL,PRIMARY KEY(session_id,generation));
+      CREATE TABLE IF NOT EXISTS terminal_onboarding(session_id TEXT NOT NULL,generation INTEGER NOT NULL,screen TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS bus_registration_failures(session_id TEXT NOT NULL,generation INTEGER NOT NULL,report TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS execution_terminals(session_id TEXT NOT NULL,generation INTEGER NOT NULL,record TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS execution_pane_bindings(session_id TEXT NOT NULL,generation INTEGER NOT NULL,record TEXT NOT NULL,PRIMARY KEY(session_id,generation));
@@ -621,6 +622,20 @@ fn attention(
         .map(|reason| crate::teammate_stall::status(db, session, generation, reason, now))
         .transpose()?
         .flatten();
+    let blocked = db
+        .query_row(
+            "SELECT screen FROM terminal_onboarding WHERE session_id=?1 AND generation=?2",
+            params![session, generation],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(storage)?
+        // A row this build cannot read is dropped from status, never an error for the session.
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .map(|screen| crate::protocol::AttentionBlock {
+            reason: crate::protocol::BlockReason::OwnerOnboardingRequired,
+            screen,
+        });
     Ok(Attention {
         state: attention_state,
         stall,
@@ -633,6 +648,7 @@ fn attention(
         last_refused_permission,
         last_decision,
         pending_approval,
+        blocked,
     })
 }
 
@@ -1182,6 +1198,27 @@ impl Journal {
             ),
             None => self.db.execute(
                 "DELETE FROM bus_addresses WHERE session_id=?1 AND generation=?2 AND EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?3)",
+                params![id.session_id, generation, identity],
+            ),
+        }
+        .map(drop)
+        .map_err(journal::metadata_error)
+    }
+    /// Records the first-run screen holding this generation's starter back, or clears it.
+    pub(crate) fn set_terminal_onboarding(
+        &mut self,
+        id: &ExecutionIdentity,
+        screen: Option<crate::protocol::OnboardingScreen>,
+    ) -> Result<(), ErrorCode> {
+        let generation = integer(id.generation)?;
+        let identity = serde_json::to_string(id).map_err(storage)?;
+        match screen {
+            Some(screen) => self.db.execute(
+                "INSERT INTO terminal_onboarding SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?4) ON CONFLICT(session_id,generation) DO UPDATE SET screen=excluded.screen",
+                params![id.session_id, generation, serde_json::to_string(&screen).map_err(storage)?, identity],
+            ),
+            None => self.db.execute(
+                "DELETE FROM terminal_onboarding WHERE session_id=?1 AND generation=?2 AND EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?3)",
                 params![id.session_id, generation, identity],
             ),
         }

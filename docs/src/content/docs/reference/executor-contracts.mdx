@@ -662,7 +662,10 @@ adds the TUI's arguments and the keys a graceful stop sends. The optional
 `terminal.starter` (default `false`) waits for the terminal composer and sends
 one fixed starter prompt. It requires a configured bus and uses a
 harness-specific composer check. The starter does not answer folder-trust or
-other startup dialogs. For Antigravity the
+other startup dialogs. At Antigravity's first-run color scheme, Terms of
+Service & Data Use or login screen it sends no input and records
+[`blocked`](#status-attention) `owner_onboarding_required` for that generation
+until the owner finishes onboarding and the composer appears. For Antigravity the
 executor supplies the exact owned worktree in per-launch `--settings`.
 A missing composer is recorded as a startup timeout in the terminal composer
 phase. The dispatch brief still waits for the pane's verified registration.
@@ -944,6 +947,7 @@ A `status` reply's `StatusReport` carries `attention`, derived from the journal:
 | `last_refused_permission` | The latest of those: `turn_id`, `tool_call_id`, `reason` (the executor error code, `turn_not_live` or `expired`) and `observed_at`; otherwise `null` |
 | `last_decision` | The newest decision recorded for this generation: `approval_id`, `decision` (`allow_once` or `deny`), `decider` ([who decided](#who-decided)) and `decided_at` (`null` for a decision recorded before that time was kept); otherwise `null` |
 | `pending_approval` | When `state` is `awaiting_approval`, a coarse `{ tool_label, expires_at, approval_ref }` summary of the oldest pending request (omitted otherwise; never carries `operation_digest`, `options`, or tool arguments) |
+| `blocked` | A terminal starter held back before its composer: `{ reason, screen }` with `reason` `owner_onboarding_required` and `screen` `theme`, `terms` or `login`, for an Antigravity pane at a first-run screen only the owner can answer. It names the screen kind and never its text, belongs to that generation, and clears once the composer appears; omitted otherwise |
 | `stall` | Planned. The latest applicable teammate stall reason and last activity time. `notice_registration_refused` is present when the lead notice is pending and the daemon has refused registration. |
 
 `turn_ended` is not a verified completed task, and no attention state is ever
