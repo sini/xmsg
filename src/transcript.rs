@@ -74,11 +74,24 @@ pub enum Role {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EventKind {
     TurnStarted,
-    TurnCompleted,
+    TurnCompleted {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        error: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+    },
     TurnAborted,
-    Message { role: Role, content: TextField },
-    ToolCall { name: String, arguments: TextField },
-    ToolResult { output: TextField },
+    Message {
+        role: Role,
+        content: TextField,
+    },
+    ToolCall {
+        name: String,
+        arguments: TextField,
+    },
+    ToolResult {
+        output: TextField,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -287,6 +300,26 @@ impl<K: Clone + Eq, B: Clone + Eq> Pager<K, B> {
         verify: impl FnOnce(&B) -> Result<(), ReadError>,
         project: impl Fn(&Value) -> Result<Record, ReadError>,
     ) -> Result<Page, ReadError> {
+        self.read_records(scope, key, cursor, min_start, max_end, open, verify, |line| {
+            match serde_json::from_slice::<Value>(line) {
+                Ok(row) => project(&row),
+                Err(_) => Ok(Record::Malformed),
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_records(
+        &mut self,
+        scope: &str,
+        key: K,
+        cursor: Option<&str>,
+        min_start: u64,
+        max_end: Option<u64>,
+        open: impl FnOnce(Option<&B>) -> Result<(Source, B), ReadError>,
+        verify: impl FnOnce(&B) -> Result<(), ReadError>,
+        project: impl Fn(&[u8]) -> Result<Record, ReadError>,
+    ) -> Result<Page, ReadError> {
         let now = Instant::now();
         self.cursors.retain(|_, saved| saved.expires > now);
         if scope.is_empty() || scope.len() > 128 {
@@ -358,7 +391,7 @@ fn project_page(
     window: Window,
     bytes: &[u8],
     mut position: Position,
-    project: impl Fn(&Value) -> Result<Record, ReadError>,
+    project: impl Fn(&[u8]) -> Result<Record, ReadError>,
 ) -> Result<(Page, Option<Position>), ReadError> {
     let mut page = Page {
         events: Vec::new(),
@@ -386,38 +419,33 @@ fn project_page(
         if record_len > RECORD_BYTES {
             page.oversized_records += 1;
         } else {
-            match serde_json::from_slice::<Value>(line) {
-                Err(_) => page.malformed_records += 1,
-                Ok(row) => {
-                    let events = match project(&row)? {
-                        Record::Events(events) => events,
-                        Record::Oversized => {
-                            page.oversized_records += 1;
-                            position.byte += record_len + 1;
-                            continue;
-                        }
-                        Record::Malformed => {
-                            page.malformed_records += 1;
-                            position.byte += record_len + 1;
-                            continue;
-                        }
-                    };
-                    if events.is_empty() {
-                        page.ignored_records += 1;
-                    }
-                    for event in events.into_iter().skip(position.event) {
-                        let cost = serde_json::to_vec(&event)
-                            .map_err(|_| ReadError::Unavailable)?
-                            .len()
-                            + 1;
-                        if page.events.len() >= PAGE_EVENTS || encoded + cost > PAGE_EVENT_BYTES {
-                            break 'records;
-                        }
-                        encoded += cost;
-                        page.events.push(event);
-                        position.event += 1;
-                    }
+            let events = match project(line)? {
+                Record::Events(events) => events,
+                Record::Oversized => {
+                    page.oversized_records += 1;
+                    position.byte += record_len + 1;
+                    continue;
                 }
+                Record::Malformed => {
+                    page.malformed_records += 1;
+                    position.byte += record_len + 1;
+                    continue;
+                }
+            };
+            if events.is_empty() {
+                page.ignored_records += 1;
+            }
+            for event in events.into_iter().skip(position.event) {
+                let cost = serde_json::to_vec(&event)
+                    .map_err(|_| ReadError::Unavailable)?
+                    .len()
+                    + 1;
+                if page.events.len() >= PAGE_EVENTS || encoded + cost > PAGE_EVENT_BYTES {
+                    break 'records;
+                }
+                encoded += cost;
+                page.events.push(event);
+                position.event += 1;
             }
         }
         position.byte += record_len + 1;
@@ -493,7 +521,7 @@ fn valid_wire_event(event: &Event) -> bool {
         return false;
     }
     match &event.kind {
-        EventKind::TurnStarted | EventKind::TurnCompleted | EventKind::TurnAborted => true,
+        EventKind::TurnStarted | EventKind::TurnCompleted { .. } | EventKind::TurnAborted => true,
         EventKind::Message { content, .. } => content.text.len() <= TEXT_BYTES,
         EventKind::ToolCall { name, arguments } => {
             valid_tool_name(name) && arguments.text.len() <= TEXT_BYTES

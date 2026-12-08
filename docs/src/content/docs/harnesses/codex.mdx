@@ -215,3 +215,11 @@ message and tool text remain visible to an authorized owner.
 
 Mission Control access and the federated route are planned. Their authorization,
 node opt-in and audit checks are separate from the local reader.
+
+## Awaited reply idle notices
+
+For an open same-node assignment, xmsg uses the verified root Stop hook for a
+completed turn. If a provider error skips Stop, xmsg checks the registered
+rollout for the errored turn-completion event and verifies that no later turn or
+handoff has started. This check uses event metadata. The daemon owner can set
+`--awaited-reply-grace-secs` or `XMSG_AWAITED_REPLY_GRACE_SECS` (default 600).

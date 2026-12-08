@@ -84,6 +84,8 @@ pub struct LongPollQuery {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SendRequest {
+    #[serde(default)]
+    pub awaits_reply: bool,
     pub to: String,
     pub text: String,
     #[serde(default)]
@@ -98,6 +100,8 @@ pub struct SendRequest {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplyRequest {
+    #[serde(default)]
+    pub completes: bool,
     pub text: String,
     #[serde(default)]
     pub attachments: Vec<crate::client::AttachmentRef>,
@@ -123,6 +127,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(read_attachment_handler),
         )
         .route("/v1/messages/{id}", get(get_message_handler))
+        .route("/v1/messages/{id}/withdraw", post(withdraw_handler))
         .route(
             "/v1/messages/{id}/replies",
             get(get_replies_handler).post(reply_handler),
@@ -1266,16 +1271,29 @@ async fn send_handler(
     let req: SendRequest =
         serde_json::from_value(raw).map_err(|e| AppError::BadRequest(e.to_string()))?;
     let sender = http_sender(&state, &peer, req.from.as_deref()).await;
-    let res = surface::send_with_attachments(
+    let res = surface::send_with_awaited_reply(
         &state,
         &sender,
         &req.to,
         &req.text,
         req.idempotency_key.as_deref(),
         &req.attachments,
+        req.awaits_reply,
     )
     .await?;
     Ok((StatusCode::ACCEPTED, Json(res)).into_response())
+}
+
+async fn withdraw_handler(
+    State(state): State<Arc<AppState>>,
+    peer: PeerInfo,
+    AxumPath(id): AxumPath<String>,
+) -> Result<StatusCode, AppError> {
+    let Sender::Session(caller) = http_sender(&state, &peer, None).await else {
+        return Err(AppError::NotRecipient(id));
+    };
+    surface::withdraw(&state, &caller, &id)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn reply_handler(
@@ -1293,13 +1311,14 @@ async fn reply_handler(
             ))
         }
     };
-    let reply = surface::reply_with_attachments(
+    let reply = surface::reply_with_completion(
         &state,
         &caller,
         &id,
         &req.text,
         req.idempotency_key.as_deref(),
         &req.attachments,
+        req.completes,
     )
     .await?;
     Ok((StatusCode::OK, Json(reply)).into_response())

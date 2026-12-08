@@ -519,8 +519,8 @@ with `pairing.caller_indeterminate`). **No MCP tool** exposes pairing reads or m
 
 ## MCP server tools (`xmsg mcp`)
 
-`xmsg mcp` gives six tools over stdio JSON-RPC (`read_attachment`, `list`, `send`, `reply`,
-`replies`, and `inbox`). With `--reply-only` / `XMSG_REPLY_ONLY=1`, it gives only `reply` and
+`xmsg mcp` gives eight tools over stdio JSON-RPC (`read_attachment`, `list`, `tag`, `send`,
+`reply`, `withdraw`, `replies`, and `inbox`). With `--reply-only` / `XMSG_REPLY_ONLY=1`, it gives only `reply` and
 `replies`:
 
 ### `read_attachment(message_id, index, offset?, length?, as_agent?)`
@@ -558,13 +558,15 @@ Lists recipients the caller may see on this node and every reachable peer:
 
 Planned CLI example: `xmsg list --node alice.laptop --limit 100 --json`. CLI and MCP default to 50. This response change requires updating daemon and clients together.
 
-### `send(to, text, attachments?, as_agent?)`
+### `send(to, text, attachments?, awaits_reply?, as_agent?)`
 
 Sends a message to `<id or name>[@<node>]` (at most one `@`):
 
 - **`to`:** An instance UUID (with an optional `~n`), a delegated sub-address (`<P>/<child>`), a
   service name, or a unique live instance label. `@node` can follow it. xmsg refuses `ref`, `from`
   and a label that contains `' · '`, with a migration hint.
+- **`awaits_reply`:** Set to `true` to track completion from a same-node recipient. Default
+  `false`. Anonymous HTTP callers and cross-node destinations receive `BadRequest` if opted in.
 - **`attachments`:** Optional array of up to `8` [file attachments](/concepts/attachments/). Each
   entry is either `{ path, name?, media_type? }` (an absolute path to a regular file readable by
   `xmsg mcp`, defaulting `media_type` to `application/octet-stream`) or
@@ -577,11 +579,14 @@ Sends a message to `<id or name>[@<node>]` (at most one `@`):
   returns `queued` when xmsg proves custody for the live root's current generation,
   including an idle subagent's parent fallback.
 
-### `reply(message_id, text, attachments?, as_agent?)`
+### `reply(message_id, text, attachments?, completes?, as_agent?)`
 
 Answers the other party of `message_id`. If you received the message, the reply goes to the
 sender. If you sent it, the reply is a follow-up to the recipient in the same exchange:
 
+- **`completes`:** Set to `true` when the work is complete. Only the intended recipient's
+  marked reply closes the assignment. Default `false`. A reused HTTP reply idempotency key
+  must keep the same value.
 - **`attachments`:** Optional array of up to `8` `{ path, name?, media_type? }` or
   `{ name, text, media_type? }` entries, staged the same way as on `send`.
 - **`as_agent`:** When a subagent calls the tool, the harness `PreToolUse` hook sets it
@@ -603,6 +608,11 @@ sender. If you sent it, the reply is a follow-up to the recipient in the same ex
   reports `queued_for_parked` with its assigned message ID. The receipt updates to
   `pushed` after handoff. A reply that cannot queue for a revoked root reports
   `sender_gone`.
+
+### `withdraw(message_id, as_agent?)`
+
+Closes an awaited assignment you sent. The HTTP equivalent is
+`POST /v1/messages/{id}/withdraw`. It requires the authenticated original sender.
 
 ### `replies(message_id, wait?)`
 

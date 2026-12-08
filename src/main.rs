@@ -356,6 +356,10 @@ pub struct ServeArgs {
     #[arg(long, env = "XMSG_PUBLIC_SELECTION_CONFIG")]
     pub public_selection_config: Option<PathBuf>,
 
+    /// Grace after verified idle before notifying the sender of an open awaited reply.
+    #[arg(long, env = "XMSG_AWAITED_REPLY_GRACE_SECS", default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
+    pub awaited_reply_grace_secs: u64,
+
     /// Opt in to an owner-local attribution query for this lifecycle socket; qualification remains unavailable by default.
     #[arg(long)]
     pub executor_lifecycle_socket: Option<PathBuf>,
@@ -2645,6 +2649,10 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
         let enabled = !codex_config.trusted_codex_exes.is_empty();
         let _ = xmsg::codex::init_for_state(&state, codex_config);
         if enabled {
+            bg_tasks.push(tokio::spawn(xmsg::awaited_reply::run(
+                state.clone(),
+                Duration::from_secs(args.awaited_reply_grace_secs),
+            )));
             bg_tasks.push(tokio::spawn(xmsg::codex::run_restart_recovery(
                 state.clone(),
             )));

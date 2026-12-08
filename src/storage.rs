@@ -179,6 +179,34 @@ pub(crate) const SCHEMA_N: &str = r#"
             return_host TEXT NOT NULL DEFAULT ''
         );
 
+        CREATE TABLE IF NOT EXISTS awaited_replies (
+            message_id TEXT PRIMARY KEY,
+            closed INTEGER NOT NULL DEFAULT 0,
+            opened_at_ms INTEGER NOT NULL,
+            delivered_at_ms INTEGER,
+            stop_generation INTEGER,
+            stop_turn_id TEXT,
+            last_prompt_ms INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS awaited_reply_notices (
+            message_id TEXT NOT NULL,
+            generation INTEGER NOT NULL,
+            outcome TEXT NOT NULL,
+            PRIMARY KEY (message_id, generation)
+        );
+        CREATE TRIGGER IF NOT EXISTS awaited_reply_delivery
+        AFTER UPDATE OF outcome ON messages
+        WHEN NEW.outcome = 'delivered' AND OLD.outcome <> 'delivered' BEGIN
+            UPDATE awaited_replies SET delivered_at_ms =
+                CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)
+            WHERE message_id = NEW.id AND delivered_at_ms IS NULL;
+        END;
+        CREATE TRIGGER IF NOT EXISTS awaited_reply_retention
+        AFTER DELETE ON messages BEGIN
+            DELETE FROM awaited_replies WHERE message_id = OLD.id;
+            DELETE FROM awaited_reply_notices WHERE message_id = OLD.id;
+        END;
+
         CREATE TABLE IF NOT EXISTS outbound (
             id TEXT PRIMARY KEY,
             peer TEXT NOT NULL,

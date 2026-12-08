@@ -4654,6 +4654,7 @@ pub async fn deliver_federated_reply_locally(
                 text,
                 ("fed", replier_id),
                 Some(peer_name),
+                false,
                 Some((&refs, peer_name, storage::now_epoch_secs())),
             )
             .await?

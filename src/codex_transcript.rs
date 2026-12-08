@@ -36,6 +36,43 @@ impl Reader {
         cursor: Option<&str>,
         min_byte: u64,
     ) -> Result<Page, ReadError> {
+        self.read_projected(store, config, scope, root_id, cursor, min_byte, |line| {
+            match serde_json::from_slice::<Value>(line) {
+                Ok(row) => Ok(Record::Events(project_event(&row).into_iter().collect())),
+                Err(_) => Ok(Record::Malformed),
+            }
+        })
+    }
+
+    pub(crate) fn read_turn_events(
+        &mut self,
+        store: &CodexStore,
+        config: &CodexConfig,
+        root_id: &str,
+        cursor: Option<&str>,
+    ) -> Result<Page, ReadError> {
+        self.read_projected(
+            store,
+            config,
+            "awaited-reply",
+            root_id,
+            cursor,
+            0,
+            project_turn_record,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_projected(
+        &mut self,
+        store: &CodexStore,
+        config: &CodexConfig,
+        scope: &str,
+        root_id: &str,
+        cursor: Option<&str>,
+        min_byte: u64,
+        project: impl Fn(&[u8]) -> Result<Record, ReadError>,
+    ) -> Result<Page, ReadError> {
         if !crate::claim::is_uuid_shaped(root_id) {
             return Err(ReadError::Unavailable);
         }
@@ -58,11 +95,12 @@ impl Reader {
                 )
                 .map_err(|_| ReadError::Unavailable)
         };
-        self.pager.read_from(
+        self.pager.read_records(
             scope,
             root_id.to_owned(),
             cursor,
             min_byte,
+            None,
             |previous| {
                 let root = root()?;
                 if previous.is_some_and(|previous| *previous != root.generation) {
@@ -78,7 +116,7 @@ impl Reader {
                 Ok((Source::File(file), root.generation))
             },
             |_| verify(),
-            |row| Ok(Record::Events(project_event(row).into_iter().collect())),
+            project,
         )
     }
 
@@ -124,13 +162,78 @@ impl Reader {
     }
 }
 
+fn project_turn_record(line: &[u8]) -> Result<Record, ReadError> {
+    #[derive(serde::Deserialize)]
+    struct Row<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        timestamp: Option<&'a str>,
+        #[serde(borrow)]
+        payload: Option<Payload<'a>>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Payload<'a> {
+        #[serde(rename = "type")]
+        kind: Option<&'a str>,
+        turn_id: Option<&'a str>,
+        error: Option<serde::de::IgnoredAny>,
+    }
+
+    let Ok(row) = serde_json::from_slice::<Row<'_>>(line) else {
+        return Ok(Record::Malformed);
+    };
+    let kind = match (
+        row.kind,
+        row.payload
+            .and_then(|payload| Some((payload.kind?, payload.error.is_some(), payload.turn_id))),
+    ) {
+        ("event_msg", Some(("task_started", _, _))) => EventKind::TurnStarted,
+        ("event_msg", Some(("task_complete", error, turn_id))) => EventKind::TurnCompleted {
+            error,
+            turn_id: turn_id.filter(|id| id.len() <= 128).map(str::to_owned),
+        },
+        ("event_msg", Some(("turn_aborted", _, _))) => EventKind::TurnAborted,
+        _ => return Ok(Record::Events(Vec::new())),
+    };
+    let timestamp = row
+        .timestamp
+        .filter(|timestamp| {
+            timestamp.len() <= 40
+                && time::OffsetDateTime::parse(
+                    timestamp,
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .is_ok()
+        })
+        .map(str::to_owned);
+    Ok(Record::Events(vec![Event { timestamp, kind }]))
+}
+
+fn project_turn_event(row: &Value) -> Option<Event> {
+    if row["type"].as_str()? != "event_msg" {
+        return None;
+    }
+    let payload = &row["payload"];
+    let kind = match payload["type"].as_str()? {
+        "task_started" => EventKind::TurnStarted,
+        "task_complete" => EventKind::TurnCompleted {
+            error: !payload["error"].is_null(),
+            turn_id: None,
+        },
+        "turn_aborted" => EventKind::TurnAborted,
+        _ => return None,
+    };
+    Some(event(row, kind))
+}
+
 fn project_event(row: &Value) -> Option<Event> {
+    if let Some(turn) = project_turn_event(row) {
+        return Some(turn);
+    }
     let payload = &row["payload"];
     let event_type = payload["type"].as_str()?;
     let kind = match (row["type"].as_str()?, event_type) {
-        ("event_msg", "task_started") => EventKind::TurnStarted,
-        ("event_msg", "task_complete") => EventKind::TurnCompleted,
-        ("event_msg", "turn_aborted") => EventKind::TurnAborted,
         ("response_item", "message") => {
             let role = match payload["role"].as_str()? {
                 "user" => Role::User,

@@ -213,6 +213,8 @@ pub enum AgentFrame {
         codex_turn: Option<String>,
     },
     Send {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        awaits_reply: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schema_version: Option<u32>,
         to: String,
@@ -243,6 +245,8 @@ pub enum AgentFrame {
         idempotency_key: Option<String>,
     },
     Reply {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        completes: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schema_version: Option<u32>,
         message_id: String,
@@ -259,6 +263,14 @@ pub enum AgentFrame {
         codex_thread: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         codex_turn: Option<String>,
+    },
+    Withdraw {
+        schema_version: Option<u32>,
+        as_agent: Option<String>,
+        codex_session: Option<String>,
+        codex_thread: Option<String>,
+        codex_turn: Option<String>,
+        message_id: String,
     },
     Replies {
         #[serde(default, skip_serializing_if = "Option::is_none")]

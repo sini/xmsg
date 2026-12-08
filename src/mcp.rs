@@ -648,10 +648,24 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "to": { "type": "string", "description": "<id or name>[@<node>]" },
                     "text": { "type": "string", "description": "Message content" },
+                    "awaits_reply": { "type": "boolean" },
                     "attachments": attachments_prop,
                     "as_agent": as_agent_prop
                 },
                 "required": ["to", "text"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "withdraw",
+            "description": "Withdraw an awaited reply assignment you sent.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message_id": { "type": "string" },
+                    "as_agent": as_agent_prop
+                },
+                "required": ["message_id"],
                 "additionalProperties": false
             }
         }),
@@ -663,6 +677,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "message_id": { "type": "string", "description": "ID of the message being replied to" },
                     "text": { "type": "string", "description": "Reply text" },
+                    "completes": { "type": "boolean" },
                     "attachments": attachments_prop,
                     "as_agent": as_agent_prop
                 },
@@ -1017,6 +1032,12 @@ pub fn execute_tool_with_meta(
                 "to": to,
                 "text": text,
             });
+            if let Some(value) = args.get("awaits_reply") {
+                if !value.is_boolean() {
+                    return tool_err("'awaits_reply' must be a boolean".into());
+                }
+                payload["awaits_reply"] = value.clone();
+            }
             if codex_meta.present {
                 attach_codex_meta(&mut payload, codex_meta);
             } else if let Some(as_agent) =
@@ -1028,6 +1049,24 @@ pub fn execute_tool_with_meta(
                 return tool_err(e);
             }
             agent_tool(config, &payload, None, Duration::from_secs(20))
+        }
+        "withdraw" => {
+            let Some(message_id) = str_arg("message_id") else {
+                return tool_err("missing required string argument 'message_id'".into());
+            };
+            let mut payload = json!({
+                "action": "withdraw",
+                "schema_version": crate::surface::MCP_SCHEMA_VERSION,
+                "message_id": message_id,
+            });
+            if codex_meta.present {
+                attach_codex_meta(&mut payload, codex_meta);
+            } else if let Some(as_agent) =
+                str_arg("as_agent").map(str::trim).filter(|s| !s.is_empty())
+            {
+                payload["as_agent"] = Value::String(as_agent.to_string());
+            }
+            agent_tool(config, &payload, None, Duration::from_secs(5))
         }
         "reply" => {
             let (Some(message_id), Some(text)) = (str_arg("message_id"), str_arg("text")) else {
@@ -1041,6 +1080,12 @@ pub fn execute_tool_with_meta(
                 "message_id": message_id,
                 "text": text,
             });
+            if let Some(value) = args.get("completes") {
+                if !value.is_boolean() {
+                    return tool_err("'completes' must be a boolean".into());
+                }
+                payload["completes"] = value.clone();
+            }
             if codex_meta.present {
                 attach_codex_meta(&mut payload, codex_meta);
             } else if let Some(as_agent) =

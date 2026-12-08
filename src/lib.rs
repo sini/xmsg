@@ -11,6 +11,8 @@ pub mod agy_transcript;
 #[cfg(feature = "daemon")]
 pub mod attachments;
 #[cfg(feature = "daemon")]
+pub mod awaited_reply;
+#[cfg(feature = "daemon")]
 pub mod backup;
 #[cfg(feature = "daemon")]
 pub mod build_meta;

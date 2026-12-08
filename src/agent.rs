@@ -1828,6 +1828,7 @@ pub async fn handle_agent_frame(
         AgentFrame::Send {
             to,
             text,
+            awaits_reply,
             attachments,
             idempotency_key,
             as_agent,
@@ -1863,13 +1864,14 @@ pub async fn handle_agent_frame(
             match effective_res {
                 Ok(effective_caller) => {
                     let sender = surface::Sender::Session(effective_caller);
-                    surface::send_with_attachments(
+                    surface::send_with_awaited_reply(
                         state,
                         &sender,
                         &to,
                         &text,
                         idempotency_key.as_deref(),
                         &attachments,
+                        awaits_reply,
                     )
                     .await
                     .map(|r| {
@@ -1923,6 +1925,7 @@ pub async fn handle_agent_frame(
         AgentFrame::Reply {
             message_id,
             text,
+            completes,
             attachments,
             idempotency_key,
             as_agent,
@@ -1956,18 +1959,54 @@ pub async fn handle_agent_frame(
                 Err(e) => Err(e),
             };
             match effective_res {
-                Ok(effective_caller) => surface::reply_with_attachments(
+                Ok(effective_caller) => surface::reply_with_completion(
                     state,
                     &effective_caller,
                     &message_id,
                     &text,
                     idempotency_key.as_deref(),
                     &attachments,
+                    completes,
                 )
                 .await
                 .map(|r| serde_json::json!({ "status": "ok", "reply": r })),
                 Err(e) => Err(e),
             }
+        }
+        AgentFrame::Withdraw {
+            message_id,
+            as_agent,
+            codex_session,
+            codex_thread,
+            codex_turn,
+            ..
+        } => {
+            let effective_res = match caller_trace {
+                Ok(CallerTrace::CodexOwner {
+                    owner_pid,
+                    ref owner_starttime,
+                }) => resolve_codex_mcp_caller_and_drain(
+                    state,
+                    owner_pid,
+                    owner_starttime,
+                    codex_session.as_deref(),
+                    codex_thread.as_deref(),
+                    codex_turn.as_deref(),
+                    false,
+                ).await,
+                _ if codex_session.is_some() || codex_thread.is_some() => {
+                    Err(AppError::NotRecipient(
+                        "codex runtime metadata rejected: caller does not descend from a trusted --codex-exe process"
+                            .to_string(),
+                    ))
+                }
+                Ok(CallerTrace::Session(parent)) | Ok(CallerTrace::SessionWithReg(parent, _)) => {
+                    resolve_as_agent(state, parent, as_agent.as_deref(), false)
+                }
+                Err(e) => Err(e),
+            };
+            surface::withdraw(state, &effective_res?, &message_id)?;
+            Ok(serde_json::json!({"status": "ok"}))
         }
         AgentFrame::Replies {
             message_id,
@@ -3695,6 +3734,7 @@ pub async fn handle_codex_hook_frame(
                             crate::storage::upsert_codex_root(&db, &root_snap)
                                 .map_err(|e| AppError::Internal(e.to_string()))?;
                         }
+                        let _ = crate::awaited_reply::note_prompt(&db, session_id);
                         crate::storage::reserve_codex_hook_batch(
                             &db,
                             session_id,
@@ -4008,11 +4048,27 @@ pub async fn handle_codex_hook_frame(
                                 handoff_ids,
                             })
                         }
-                        None => Ok(CodexHookOutcome {
-                            root_id: session_id.to_string(),
-                            stdout: String::new(),
-                            handoff_ids: Vec::new(),
-                        }),
+                        None => {
+                            if let Some(turn) = hook_payload
+                                .turn_id
+                                .as_deref()
+                                .filter(|turn| !turn.is_empty() && turn.len() <= 128)
+                            {
+                                if let Ok(db) = state.db.lock() {
+                                    let _ = crate::awaited_reply::note_stop(
+                                        &db,
+                                        session_id,
+                                        root_snap.generation,
+                                        turn,
+                                    );
+                                }
+                            }
+                            Ok(CodexHookOutcome {
+                                root_id: session_id.to_string(),
+                                stdout: String::new(),
+                                handoff_ids: Vec::new(),
+                            })
+                        }
                     }
                 }
                 Err(msg) => {
