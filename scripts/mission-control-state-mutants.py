@@ -698,8 +698,8 @@ CASES.update({
     "m02-shipped-gate": (
         'shipped_collector_withholds_all_command_carriers',
         'shipped hello advertised commands',
-        (edit(WEBSOCKET, 'issuer.commands.advertises_to(&record)',
-              'issuer.commands.advertises_to(&record) || cfg!(not(test))'),),
+        (edit(WEBSOCKET, '    let commands = issuer.advertises_commands(&record);',
+              '    let commands = issuer.advertises_commands(&record) || cfg!(not(test));'),),
     ),
     "m19-work-cap": (
         'mission_control::command_limits_tests::sc14_work_cap_refuses_fresh_commit_but_not_matching_replay',
@@ -724,7 +724,8 @@ CASES.update({
     "m35-machine-capability": (
         'mission_control::command_limits_tests::sc11_machine_hello_never_grants_available_commands',
         'machine must not receive commands when fixture authority is available',
-        (edit(WEBSOCKET, 'issuer.commands.advertises_to(&record)', 'issuer.commands.advertises_to(&record) || record.class == super::authority::Class::Machine'),),
+        (edit(WEBSOCKET, '    let commands = issuer.advertises_commands(&record);',
+              '    let commands = issuer.advertises_commands(&record) || record.class == super::authority::Class::Machine;'),),
     ),
     "m39-intent-cap": (
         'mission_control::command_limits_tests::sc14_intent_cap_refuses_prepare_only_rows_at_exact_bound',
