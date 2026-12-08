@@ -1892,6 +1892,7 @@ async fn rs1b_collector_relay_source_routes_list_only_and_refuses_effects() {
 
     // P1: Config::load with a relay source + observe-only remote_executors loads,
     // while adding commands (or live_view/pane/observe=false) refuses.
+    fixture.config.as_object_mut().unwrap().remove("auth");
     fixture.config["mission_control"] = json!({
         "public_origin": "https://collector.example",
         "issuer": "https://owner.invalid",
