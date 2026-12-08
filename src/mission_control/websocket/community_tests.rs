@@ -1080,3 +1080,422 @@ mod u4a_handoff_and_refusal_tests {
         );
     }
 }
+
+mod u5a_budgets {
+    use super::viewer_tests::{connect, hello};
+    use super::*;
+    use crate::mission_control::authority;
+    use crate::mission_control::budgets::{Budgets, Mode};
+    use crate::mission_control::community_login::{LoginBudget, Refused as LoginRefused};
+    use crate::mission_control::limits::ReadLimits;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::Instant;
+
+    fn owner_claims(iss: &str) -> VerifiedClaims {
+        VerifiedClaims {
+            provider: iss.to_owned(),
+            iss: iss.to_owned(),
+            sub: "alice-owner".into(),
+            email: Some("alice@example.org".into()),
+            email_verified: true,
+            hd: None,
+            groups: Vec::new(),
+            preferred_username: None,
+        }
+    }
+
+    async fn setup_ws_fixture(
+        connections_global: usize,
+        community_cfg: authority::CommunityConfig,
+    ) -> (
+        Oidc,
+        tempfile::TempDir,
+        Arc<Issuer>,
+        Fixture,
+        Vec<String>,
+        String,
+    ) {
+        let oidc = Oidc::new_at(crate::storage::now_epoch_secs()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let mut settings = tests::config(&oidc.issuer());
+        settings.session_limits.connections_global = connections_global;
+        settings.community = community_cfg;
+        let issuer = tests::issuer_with_config(&oidc, &directory, false, settings).await;
+        issuer
+            .authority
+            .apply_community_providers(HashMap::from([("fixture".into(), "digest-1".into())]))
+            .unwrap();
+        let claims = VerifiedClaims {
+            provider: "https://community.fixture.test".into(),
+            iss: "https://community.fixture.test".into(),
+            sub: "u5-member".into(),
+            email: None,
+            email_verified: false,
+            hd: None,
+            groups: Vec::new(),
+            preferred_username: None,
+        };
+        let mut cookies = Vec::new();
+        for _ in 0..4 {
+            let issued = issuer
+                .authority
+                .login_community("fixture", "digest-1", &claims)
+                .unwrap();
+            cookies.push(format!("{SESSION_COOKIE}={}", issued.handle));
+        }
+        let owner_issued = issuer
+            .authority
+            .login_with_grants(
+                &owner_claims(&oidc.issuer()),
+                &oidc.issuer(),
+                None,
+                None,
+                &[],
+                None,
+            )
+            .unwrap();
+        let owner_cookie = format!("{SESSION_COOKIE}={}", owner_issued.handle);
+        let fixture = Fixture::command_fixture(issuer.clone()).await;
+        (oidc, directory, issuer, fixture, cookies, owner_cookie)
+    }
+
+    #[tokio::test]
+    async fn l1_owner_reserve_across_login_content_and_node() {
+        // 1. Login pool reserve: saturate community handshakes (8/4 = 2) and rate (30/min);
+        //    owner share remains untouched.
+        let cfg = authority::CommunityConfig {
+            enable: true,
+            ..Default::default()
+        };
+        let login = LoginBudget::new(cfg.clone(), 8);
+        let h1 = login.handshake().unwrap();
+        let h2 = login.handshake().unwrap();
+        assert!(matches!(login.handshake(), Err(LoginRefused::Handshakes)));
+        let now = Instant::now();
+        let mut flows = Vec::new();
+        for i in 0..30 {
+            let ip = IpAddr::V4(Ipv4Addr::new(10, 0, (i / 8) as u8, (i % 8 + 1) as u8));
+            flows.push(login.begin(ip, now).unwrap());
+        }
+        assert!(matches!(
+            login.begin(IpAddr::V4(Ipv4Addr::new(10, 0, 9, 1)), now),
+            Err(LoginRefused::Rate)
+        ));
+        drop((h1, h2, flows));
+
+        // 2. Content WS connection reserve: connections_global = 8 -> community cap = 2;
+        //    saturate community WS connections, owner still connects and reads.
+        let (_oidc, _dir, issuer, fixture, cookies, owner_cookie) =
+            setup_ws_fixture(8, cfg.clone()).await;
+        let claims_b = VerifiedClaims {
+            provider: "https://community.fixture.test".into(),
+            iss: "https://community.fixture.test".into(),
+            sub: "u5-member-2".into(),
+            email: None,
+            email_verified: false,
+            hd: None,
+            groups: Vec::new(),
+            preferred_username: None,
+        };
+        let cookie_b = format!(
+            "{SESSION_COOKIE}={}",
+            issuer
+                .authority
+                .login_community("fixture", "digest-1", &claims_b)
+                .unwrap()
+                .handle
+        );
+        let mut s1 = connect(&fixture, &cookies[0]).await.unwrap();
+        let mut s2 = connect(&fixture, &cookies[1]).await.unwrap();
+        assert!(
+            connect(&fixture, &cookie_b).await.is_err(),
+            "community connections must be capped at connections_global / 4"
+        );
+        let mut owner_ws = connect(&fixture, &owner_cookie).await.unwrap();
+        hello(&mut owner_ws).await;
+        drop((s1.close(None).await, s2.close(None).await));
+
+        // 3. Node public_read_slots reserve: saturate public_read_slots, owner read_slots stays open.
+        let pub_pool = crate::observe_fed::PublicReadSlots::new();
+        let owner_pool = Arc::new(tokio::sync::Semaphore::new(crate::observe_fed::MAX_READS));
+        let mut pub_permits = Vec::new();
+        for _ in 0..8 {
+            pub_permits.push(pub_pool.try_acquire().unwrap());
+        }
+        assert!(pub_pool.try_acquire().is_none());
+        let mut owner_permits = Vec::new();
+        for _ in 0..crate::observe_fed::MAX_READS {
+            owner_permits.push(owner_pool.clone().try_acquire_owned().unwrap());
+        }
+        drop((pub_permits, owner_permits));
+    }
+
+    #[tokio::test]
+    async fn l2_per_person_keyed_by_principal_and_four_records() {
+        let oidc = Oidc::new_at(crate::storage::now_epoch_secs()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let mut settings = tests::config(&oidc.issuer());
+        settings.community.enable = true;
+        settings.community.content_reads_per_principal_per_min = 10;
+        settings.community.content_page_max_bytes = 512;
+        settings.community.content_bytes_per_principal_per_min = 1024;
+        let issuer = tests::issuer_with_config(&oidc, &directory, false, settings).await;
+        issuer
+            .authority
+            .apply_community_providers(HashMap::from([("fixture".into(), "digest-1".into())]))
+            .unwrap();
+        let claims = VerifiedClaims {
+            provider: "https://community.fixture.test".into(),
+            iss: "https://community.fixture.test".into(),
+            sub: "l2-person".into(),
+            email: None,
+            email_verified: false,
+            hd: None,
+            groups: Vec::new(),
+            preferred_username: None,
+        };
+        let mut issued_list = Vec::new();
+        for _ in 0..10 {
+            let issued = issuer
+                .authority
+                .login_community("fixture", "digest-1", &claims)
+                .unwrap();
+            issued_list.push(issued);
+        }
+        let live: Vec<_> = issued_list
+            .iter()
+            .filter(|i| {
+                issuer
+                    .authority
+                    .admit(&i.handle, authority::Carrier::Cookie)
+                    .is_ok()
+            })
+            .map(|i| &i.record)
+            .collect();
+        assert_eq!(live.len(), 4, "at most 4 live records per principal");
+
+        let budgets = Budgets::default();
+        // Spread 10 reads across all 4 live records: the 11th on any record must be refused.
+        for i in 0..10 {
+            let rec = live[i % 4];
+            budgets
+                .take_community_read(rec, &issuer.config.community)
+                .unwrap();
+        }
+        assert!(
+            budgets
+                .take_community_read(live[3], &issuer.config.community)
+                .is_err(),
+            "11th read across the same principal's records must be refused"
+        );
+        // Byte budget shared across records + per-page cap enforced.
+        assert!(
+            budgets
+                .charge_community_bytes(live[0], 513, &issuer.config.community)
+                .is_err(),
+            "page above content_page_max_bytes must be refused"
+        );
+        budgets
+            .charge_community_bytes(live[0], 512, &issuer.config.community)
+            .unwrap();
+        budgets
+            .charge_community_bytes(live[1], 512, &issuer.config.community)
+            .unwrap();
+        assert!(
+            budgets
+                .charge_community_bytes(live[2], 1, &issuer.config.community)
+                .is_err(),
+            "per-principal minute byte budget must be shared across records"
+        );
+    }
+
+    #[test]
+    fn l3_per_ip_source_ignores_spoofed_forwarded_for_by_default() {
+        let mut cfg = authority::CommunityConfig {
+            flows_per_ip: 2,
+            ..Default::default()
+        };
+        let untrusted = LoginBudget::new(cfg.clone(), 16);
+        let proxy_peer = IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40));
+        let now = Instant::now();
+        let mut h1 = hyper::HeaderMap::new();
+        h1.insert("x-forwarded-for", "198.51.100.1".parse().unwrap());
+        let mut h2 = hyper::HeaderMap::new();
+        h2.insert("x-forwarded-for", "198.51.100.2".parse().unwrap());
+        let mut h3 = hyper::HeaderMap::new();
+        h3.insert("x-forwarded-for", "198.51.100.3".parse().unwrap());
+        let _f1 = untrusted
+            .begin(untrusted.source(proxy_peer, &h1), now)
+            .unwrap();
+        let _f2 = untrusted
+            .begin(untrusted.source(proxy_peer, &h2), now)
+            .unwrap();
+        assert!(
+            matches!(
+                untrusted.begin(untrusted.source(proxy_peer, &h3), now),
+                Err(LoginRefused::PerSource)
+            ),
+            "spoofed X-Forwarded-For must be ignored when trusted_proxy_header is unset"
+        );
+
+        cfg.trusted_proxy_header = Some("x-forwarded-for".into());
+        let trusted = LoginBudget::new(cfg, 16);
+        let _t1 = trusted.begin(trusted.source(proxy_peer, &h1), now).unwrap();
+        let _t2 = trusted.begin(trusted.source(proxy_peer, &h2), now).unwrap();
+        assert!(trusted.begin(trusted.source(proxy_peer, &h3), now).is_ok());
+    }
+
+    #[tokio::test]
+    async fn u5a_synthetic_load_measurement() {
+        let cfg = authority::CommunityConfig {
+            enable: true,
+            ..Default::default()
+        };
+        let oidc = Oidc::new_at(crate::storage::now_epoch_secs()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let mut settings = tests::config(&oidc.issuer());
+        settings.community = cfg.clone();
+        let issuer = tests::issuer_with_config(&oidc, &directory, false, settings).await;
+        issuer
+            .authority
+            .apply_community_providers(HashMap::from([("fixture".into(), "digest-1".into())]))
+            .unwrap();
+        let budgets = Arc::new(Budgets::default());
+
+        // Login saturation: 300 flow attempts across 40 IPs.
+        let login = LoginBudget::new(cfg.clone(), issuer.config.pending_handshakes_global);
+        let now = Instant::now();
+        let mut flows = Vec::new();
+        let mut flows_refused_full = 0usize;
+        let mut flows_refused_per_ip = 0usize;
+        let mut flows_refused_rate = 0usize;
+        for i in 0..300usize {
+            let ip = IpAddr::V4(Ipv4Addr::new(10, 1, (i / 40) as u8, (i % 40 + 1) as u8));
+            match login.begin(ip, now) {
+                Ok(p) => flows.push(p),
+                Err(LoginRefused::FlowsFull) => flows_refused_full += 1,
+                Err(LoginRefused::PerSource) => flows_refused_per_ip += 1,
+                Err(LoginRefused::Rate) => flows_refused_rate += 1,
+                Err(_) => {}
+            }
+        }
+        let flows_live_peak = flows.len();
+
+        // Content saturation: 20 community principals, 200 read attempts, 4 KiB pages.
+        let mut comm_records = Vec::new();
+        for p in 0..20usize {
+            let claims = VerifiedClaims {
+                provider: "https://community.fixture.test".into(),
+                iss: "https://community.fixture.test".into(),
+                sub: format!("synth-{p}"),
+                email: None,
+                email_verified: false,
+                hd: None,
+                groups: Vec::new(),
+                preferred_username: None,
+            };
+            comm_records.push(
+                issuer
+                    .authority
+                    .login_community("fixture", "digest-1", &claims)
+                    .unwrap()
+                    .record,
+            );
+        }
+        let mut comm_conns = Vec::new();
+        let mut comm_conns_refused = 0usize;
+        for rec in &comm_records {
+            match budgets.take(rec, Mode::Upgrade, &issuer.config.session_limits) {
+                Ok(slot) => comm_conns.push(slot),
+                Err(_) => comm_conns_refused += 1,
+            }
+        }
+        let mut comm_reads_ok = 0usize;
+        let mut comm_reads_refused = 0usize;
+        let mut comm_bytes_released = 0usize;
+        for i in 0..200usize {
+            let rec = &comm_records[i % comm_records.len()];
+            if budgets.take_community_read(rec, &cfg).is_ok()
+                && budgets.charge_community_bytes(rec, 4096, &cfg).is_ok()
+            {
+                comm_reads_ok += 1;
+                comm_bytes_released += 4096;
+            } else {
+                comm_reads_refused += 1;
+            }
+        }
+
+        // Node public_read_slots saturation: 100 attempts.
+        let pub_pool = crate::observe_fed::PublicReadSlots::new();
+        let owner_pool = Arc::new(tokio::sync::Semaphore::new(crate::observe_fed::MAX_READS));
+        let mut node_pub_ok = 0usize;
+        let mut node_pub_refused = 0usize;
+        for _ in 0..100 {
+            if let Some(_p) = pub_pool.try_acquire() {
+                node_pub_ok += 1;
+            } else {
+                node_pub_refused += 1;
+            }
+        }
+
+        // Owner control under saturation: 25 upgrades + transcript reads + node read_slots
+        // (within owner's own 30/min upgrades_per_principal_per_min).
+        let owner_rec = issuer
+            .authority
+            .login_with_grants(
+                &owner_claims(&oidc.issuer()),
+                &oidc.issuer(),
+                None,
+                None,
+                &[],
+                None,
+            )
+            .unwrap()
+            .record;
+        let mut owner_latencies_us = Vec::with_capacity(25);
+        let mut owner_ok = 0usize;
+        for _ in 0..25 {
+            let t0 = Instant::now();
+            let _ws = budgets
+                .take(&owner_rec, Mode::Upgrade, &issuer.config.session_limits)
+                .unwrap();
+            let _tr = budgets
+                .take(&owner_rec, Mode::Transcript, &ReadLimits::default())
+                .unwrap();
+            let _node = owner_pool.clone().try_acquire_owned().unwrap();
+            owner_latencies_us.push(t0.elapsed().as_nanos() as f64 / 1_000.0);
+            owner_ok += 1;
+        }
+        owner_latencies_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p50_us = owner_latencies_us[owner_latencies_us.len() / 2];
+        let p99_us = owner_latencies_us[(owner_latencies_us.len() * 99) / 100];
+
+        assert_eq!(owner_ok, 25);
+        assert_eq!(comm_conns.len(), 16);
+        assert_eq!(comm_conns_refused, 4);
+        assert_eq!(comm_reads_ok, 120);
+        assert_eq!(comm_reads_refused, 80);
+        assert_eq!(node_pub_ok, 60);
+        assert_eq!(node_pub_refused, 40);
+
+        eprintln!(
+            "U5A_MEASUREMENT_JSON={}",
+            json!({
+                "flows_live_peak": flows_live_peak,
+                "flows_refused_full": flows_refused_full,
+                "flows_refused_per_ip": flows_refused_per_ip,
+                "flows_refused_rate": flows_refused_rate,
+                "community_conns_peak": comm_conns.len(),
+                "community_conns_refused": comm_conns_refused,
+                "community_reads_ok": comm_reads_ok,
+                "community_reads_refused": comm_reads_refused,
+                "community_bytes_released": comm_bytes_released,
+                "node_public_reads_ok": node_pub_ok,
+                "node_public_reads_refused": node_pub_refused,
+                "owner_ops_ok": owner_ok,
+                "owner_p50_us": p50_us,
+                "owner_p99_us": p99_us,
+            })
+        );
+    }
+}

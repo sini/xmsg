@@ -10,7 +10,56 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 
 const MAX_QUERY: usize = 1024;
-const MAX_READS: usize = 8;
+pub(crate) const MAX_READS: usize = 8;
+const MAX_PUBLIC_READS: usize = 8;
+const MAX_PUBLIC_READS_PER_MIN: usize = 60;
+
+pub(crate) struct PublicReadSlots {
+    slots: Arc<Semaphore>,
+    rate: std::sync::Mutex<std::collections::VecDeque<std::time::Instant>>,
+}
+
+impl PublicReadSlots {
+    pub(crate) fn new() -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(MAX_PUBLIC_READS)),
+            rate: std::sync::Mutex::default(),
+        }
+    }
+
+    pub(crate) fn try_acquire(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let permit = self.slots.clone().try_acquire_owned().ok()?;
+        let mut rate = self.rate.lock().ok()?;
+        let now = std::time::Instant::now();
+        while rate
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) >= Duration::from_secs(60))
+        {
+            rate.pop_front();
+        }
+        if rate.len() >= MAX_PUBLIC_READS_PER_MIN {
+            return None;
+        }
+        rate.push_back(now);
+        Some(permit)
+    }
+}
+
+pub(crate) fn public_read_slots(fed: &Arc<FedState>) -> Arc<PublicReadSlots> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock, Weak};
+    type Budgets = HashMap<usize, (Weak<FedState>, Weak<PublicReadSlots>)>;
+    static BUDGETS: OnceLock<Mutex<Budgets>> = OnceLock::new();
+    let mut budgets = BUDGETS.get_or_init(Mutex::default).lock().unwrap();
+    budgets.retain(|_, (fed, slots)| fed.strong_count() > 0 && slots.strong_count() > 0);
+    let key = Arc::as_ptr(fed) as usize;
+    if let Some(slots) = budgets.get(&key).and_then(|(_, slots)| slots.upgrade()) {
+        return slots;
+    }
+    let slots = Arc::new(PublicReadSlots::new());
+    budgets.insert(key, (Arc::downgrade(fed), Arc::downgrade(&slots)));
+    slots
+}
 
 pub(crate) fn read_slots(fed: &Arc<FedState>) -> Arc<Semaphore> {
     use std::collections::HashMap;
@@ -708,11 +757,17 @@ async fn reply_inner(
         false,
     )
     .map_err(|_| unavailable())?;
-    let slot = state
-        .slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| AppError::RateLimited("observation export busy".into()))?;
+    let slot = if public_read {
+        public_read_slots(&state.fed)
+            .try_acquire()
+            .ok_or_else(|| AppError::RateLimited("public observation read busy".into()))?
+    } else {
+        state
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| AppError::RateLimited("observation export busy".into()))?
+    };
     let reader = state.fed.clone();
     let release_reader = state.fed.clone();
     let msg_id = query.message_id.clone();

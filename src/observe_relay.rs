@@ -1881,7 +1881,15 @@ pub mod test_hooks {
     ) -> Result<Vec<u8>, u16> {
         let admission = control_admission(fs, hub, cert, ip, control)
             .map_err(|error| error.into_response().status().as_u16())?;
-        let reservation = crate::observe_fed::read_slots(fs).try_acquire_owned();
+        let reservation = if control_is_public_read(control) {
+            crate::observe_fed::public_read_slots(fs)
+                .try_acquire()
+                .ok_or(())
+        } else {
+            crate::observe_fed::read_slots(fs)
+                .try_acquire_owned()
+                .map_err(|_| ())
+        };
         crate::observe_fed::test_hooks::controls(fs).read_decision(reservation.is_ok());
         let slot = reservation.map_err(|_| 429_u16)?;
         leaf_read(fs.clone(), Arc::new(admission), control, Arc::new(slot))
@@ -2110,6 +2118,21 @@ fn leaf_current(
     Ok(())
 }
 
+fn control_is_public_read(control: &Control) -> bool {
+    if control.read != Kind::Reply {
+        return false;
+    }
+    let Ok(uri) = format!("/?{}", control.query).parse::<axum::http::Uri>() else {
+        return false;
+    };
+    let Ok(axum::extract::Query(query)) =
+        axum::extract::Query::<crate::observe_export::ReplyQuery>::try_from_uri(&uri)
+    else {
+        return false;
+    };
+    query.audience == crate::observe_export::Audience::Public
+}
+
 pub(crate) async fn spawn_answer(
     fs: &Arc<FedState>,
     hub: &str,
@@ -2130,7 +2153,13 @@ pub(crate) async fn spawn_answer(
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let deadline = Instant::now() + Duration::from_millis(control.remaining_ms.min(5000));
     let admission = leaf_admit(fs, peers, hub, witness, &control, None).and_then(|admission| {
-        let reservation = slots.clone().try_acquire_owned();
+        let reservation = if control_is_public_read(&control) {
+            crate::observe_fed::public_read_slots(fs)
+                .try_acquire()
+                .ok_or(())
+        } else {
+            slots.clone().try_acquire_owned().map_err(|_| ())
+        };
         #[cfg(any(test, feature = "test-hooks"))]
         crate::observe_fed::test_hooks::controls(fs).read_decision(reservation.is_ok());
         reservation
