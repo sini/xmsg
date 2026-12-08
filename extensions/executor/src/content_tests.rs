@@ -567,3 +567,25 @@ fn unknown_envelope_fields_and_tool_arguments_stay_refused() {
         json!({"name":"list","arguments":{"unknown_option":true},"_meta":{}}),
     )));
 }
+#[test]
+fn tools_list_marks_only_list_read_only() {
+    let tools = tool_definitions();
+    let tools = tools.as_array().unwrap();
+    let find = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool {name}"))
+    };
+    assert_eq!(
+        find("list")["annotations"],
+        json!({
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false,
+        })
+    );
+    assert!(find("send").get("annotations").is_none());
+    assert!(find("reply").get("annotations").is_none());
+}
