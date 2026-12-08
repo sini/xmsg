@@ -59,6 +59,7 @@
       {"tests": 1, "desc": "Mission Control stale-session logout test"},
       {"tests": 19, "desc": "remote executor forwarding route, collector remote executors, peer executor rights and doctor warning tests, and the busy-slot remote poll test"},
       {"tests": 4, "desc": "Remote executor effect route and post-write outcome tests"},
+      {"tests": 3, "desc": "agy awaited-reply stall and fatal step-17 tests"},
       {"tests": 5, "desc": "Remote executor collector transport, receipt, and mutual TLS effect tests"},
       {"tests": 2, "desc": "Remote executor owner and source-slot regression tests"},
       {"tests": 2, "desc": "Remote executor approval route tests"},

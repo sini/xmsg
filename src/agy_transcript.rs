@@ -100,6 +100,51 @@ impl Reader {
         cursor: Option<&str>,
         min_step: i64,
     ) -> Result<Page, ReadError> {
+        self.read_projected(
+            store,
+            config,
+            conversations,
+            scope,
+            session_key,
+            cursor,
+            min_step,
+            step::project,
+        )
+    }
+
+    /// Reads turn-lifecycle events only (`TurnStarted`, `TurnCompleted`) without message or error text.
+    pub(crate) fn read_turn_events(
+        &mut self,
+        store: &AgyStore,
+        config: &AgyConfig,
+        conversations: &Path,
+        session_key: &str,
+        cursor: Option<&str>,
+    ) -> Result<Page, ReadError> {
+        self.read_projected(
+            store,
+            config,
+            conversations,
+            "awaited-reply",
+            session_key,
+            cursor,
+            0,
+            step::project_turn,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_projected(
+        &mut self,
+        store: &AgyStore,
+        config: &AgyConfig,
+        conversations: &Path,
+        scope: &str,
+        session_key: &str,
+        cursor: Option<&str>,
+        min_step: i64,
+        project: fn(i64, i64, &[u8]) -> Record,
+    ) -> Result<Page, ReadError> {
         if conversations.as_os_str().as_bytes().len() > PROJECT_PATH_BYTES
             || session_key.is_empty()
             || session_key.len() > 128
@@ -125,7 +170,7 @@ impl Reader {
                     .map_err(sqlite_error)?;
                 let trajectory = identity(&tx, &registration.cascade)?;
                 let (source, upper_step, digest) =
-                    snapshot(&tx, prior.map(|prior| prior.upper_step), min_step)?;
+                    snapshot(&tx, prior.map(|prior| prior.upper_step), min_step, project)?;
                 verify_open_db(&tx, conversations, &registration.cascade, db.source)?;
                 tx.commit().map_err(sqlite_error)?;
                 Ok((
@@ -202,7 +247,8 @@ impl Reader {
                     .map_err(sqlite_error)?;
                 let trajectory = identity(&tx, cascade)?;
                 let upper = prior.map_or(cap_inclusive, |prior| prior.2.min(cap_inclusive));
-                let (source, upper_step, digest) = snapshot(&tx, Some(upper), min_step)?;
+                let (source, upper_step, digest) =
+                    snapshot(&tx, Some(upper), min_step, step::project)?;
                 verify_open_db(&tx, conversations, cascade, db.source)?;
                 tx.commit().map_err(sqlite_error)?;
                 Ok((source, (db.source, trajectory, upper_step, digest)))
@@ -388,6 +434,7 @@ fn snapshot(
     tx: &Transaction<'_>,
     prior_upper: Option<i64>,
     min_step: i64,
+    project: fn(i64, i64, &[u8]) -> Record,
 ) -> Result<(Source, i64, [u8; 32]), ReadError> {
     let mut stmt = tx.prepare(
         "SELECT idx, step_type, step_format, length(step_payload),          CASE WHEN length(step_payload)<=?1 THEN step_payload END          FROM main.steps WHERE idx>=?4 AND idx<=?2 ORDER BY idx DESC LIMIT ?3",
@@ -430,7 +477,7 @@ fn snapshot(
         let record = if length > RECORD_BYTES as i64 {
             Record::Oversized
         } else {
-            step::project(kind, format, bytes.unwrap_or_default())
+            project(kind, format, bytes.unwrap_or_default())
         };
         let mut encoded = serde_json::to_vec(&record).map_err(|_| ReadError::Unavailable)?;
         if encoded.len() > RECORD_BYTES {
@@ -797,5 +844,64 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[0]["content"]["text"].as_str().unwrap().len(), 2048);
         assert_eq!(events[0]["content"]["truncated"], true);
+    }
+
+    #[test]
+    fn turn_events_emit_kinds_only_and_withhold_text_and_error_canaries() {
+        let fixture = Fixture::new();
+        let db = fixture.create_db(CASCADE);
+        let planner_canary = "AGY_PLANNER_CANARY_DO_NOT_LEAK";
+        let error_canary = "AGY_ERROR_CANARY_DO_NOT_LEAK";
+
+        let call = message(&[(2, b"read_file"), (3, b"{}")]);
+        let planner_with_tool = step(15, &[(20, &message(&[(8, b"checking"), (7, &call)]))]);
+        let planner_final = step(15, &[(20, &message(&[(8, planner_canary.as_bytes())]))]);
+        let recoverable_err = step(
+            17,
+            &[(
+                24,
+                &message(&[(3, &message(&[(2, error_canary.as_bytes())]))]),
+            )],
+        );
+        let mut fatal_24 = message(&[(3, &message(&[(1, error_canary.as_bytes())]))]);
+        varint(&mut fatal_24, (5 << 3) | 0);
+        varint(&mut fatal_24, 1);
+        let fatal_err = step(17, &[(24, &fatal_24)]);
+        let sys_msg = step(101, &[]);
+
+        insert(&db, 1, 14, user("brief"));
+        insert(&db, 2, 15, planner_with_tool);
+        insert(&db, 3, 17, recoverable_err);
+        insert(&db, 4, 15, planner_final);
+        insert(&db, 5, 17, fatal_err);
+        insert(&db, 6, 101, sys_msg);
+
+        let page = Reader::default()
+            .read_turn_events(
+                &fixture.store,
+                &fixture.config,
+                &fixture.directory,
+                SESSION,
+                None,
+            )
+            .unwrap();
+        let serialized = serde_json::to_string(&page).unwrap();
+        assert!(!serialized.contains(planner_canary));
+        assert!(!serialized.contains(error_canary));
+
+        let events: Vec<Value> = page
+            .events
+            .into_iter()
+            .map(|e| serde_json::to_value(e).unwrap())
+            .collect();
+        assert_eq!(events.len(), 6);
+        assert_eq!(events[0]["kind"], "turn_started");
+        assert_eq!(events[1]["kind"], "turn_started");
+        assert_eq!(events[2]["kind"], "turn_started");
+        assert_eq!(events[3]["kind"], "turn_completed");
+        assert!(events[3].get("error").is_none());
+        assert_eq!(events[4]["kind"], "turn_completed");
+        assert_eq!(events[4]["error"], true);
+        assert_eq!(events[5]["kind"], "turn_started");
     }
 }

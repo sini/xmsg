@@ -6,6 +6,9 @@ use crate::transcript::{valid_tool_name, Event, EventKind, Record, Role, TextFie
 
 const USER_INPUT: i64 = 14;
 const PLANNER_RESPONSE: i64 = 15;
+const ERROR_MESSAGE: i64 = 17;
+const EPHEMERAL_MESSAGE: i64 = 90;
+const SYSTEM_MESSAGE: i64 = 101;
 const GENERIC: i64 = 132;
 const MAX_FIELDS: usize = 4096;
 
@@ -14,6 +17,63 @@ pub(super) fn project(kind: i64, format: i64, bytes: &[u8]) -> Record {
         return Record::Events(Vec::new());
     }
     events(kind, bytes).map_or(Record::Malformed, Record::Events)
+}
+
+/// Projects only turn-lifecycle kinds (`TurnStarted`, `TurnCompleted`) without message or error text.
+pub(super) fn project_turn(kind: i64, format: i64, bytes: &[u8]) -> Record {
+    if format != 0
+        || !matches!(
+            kind,
+            USER_INPUT
+                | PLANNER_RESPONSE
+                | ERROR_MESSAGE
+                | EPHEMERAL_MESSAGE
+                | SYSTEM_MESSAGE
+                | GENERIC
+        )
+    {
+        return Record::Events(Vec::new());
+    }
+    turn_events(kind, bytes).map_or(Record::Malformed, Record::Events)
+}
+
+fn turn_events(kind: i64, bytes: &[u8]) -> Option<Vec<Event>> {
+    let step = WireMessage::parse(bytes)?;
+    if step.num(1) != Some(kind as u64) {
+        return None;
+    }
+    let metadata = step.bytes(5).and_then(WireMessage::parse);
+    let timestamp = metadata.as_ref().and_then(timestamp);
+    let event_kind = match kind {
+        USER_INPUT | EPHEMERAL_MESSAGE | SYSTEM_MESSAGE | GENERIC => EventKind::TurnStarted,
+        PLANNER_RESPONSE => {
+            let response = WireMessage::parse(step.bytes(20)?)?;
+            if response.repeated(7).next().is_some() {
+                EventKind::TurnStarted
+            } else {
+                EventKind::TurnCompleted {
+                    error: false,
+                    turn_id: None,
+                }
+            }
+        }
+        ERROR_MESSAGE => {
+            let err = WireMessage::parse(step.bytes(24)?)?;
+            if err.num(5) == Some(1) {
+                EventKind::TurnCompleted {
+                    error: true,
+                    turn_id: None,
+                }
+            } else {
+                EventKind::TurnStarted
+            }
+        }
+        _ => return None,
+    };
+    Some(vec![Event {
+        kind: event_kind,
+        timestamp,
+    }])
 }
 
 fn events(kind: i64, bytes: &[u8]) -> Option<Vec<Event>> {

@@ -1879,3 +1879,341 @@ async fn g6_eviction_queue_isolated_across_concurrent_harnesses_sharing_parent_i
         );
     }
 }
+
+fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 128 {
+        out.push((v as u8 & 127) | 128);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn pb_bytes(out: &mut Vec<u8>, tag: u64, data: &[u8]) {
+    pb_varint(out, (tag << 3) | 2);
+    pb_varint(out, data.len() as u64);
+    out.extend_from_slice(data);
+}
+
+fn pb_num(out: &mut Vec<u8>, tag: u64, val: u64) {
+    pb_varint(out, tag << 3);
+    pb_varint(out, val);
+}
+
+fn pb_step_with_ts(kind: u64, ts_secs: u64, body_tag: Option<(u64, &[u8])>) -> Vec<u8> {
+    let mut ts = Vec::new();
+    pb_num(&mut ts, 1, ts_secs);
+    let mut meta = Vec::new();
+    pb_bytes(&mut meta, 1, &ts);
+    let mut step = Vec::new();
+    pb_num(&mut step, 1, kind);
+    pb_bytes(&mut step, 5, &meta);
+    if let Some((t, b)) = body_tag {
+        pb_bytes(&mut step, t, b);
+    }
+    step
+}
+
+fn create_fake_agy_db(convs_dir: &Path, cascade: &str) -> rusqlite::Connection {
+    fs::create_dir_all(convs_dir).unwrap();
+    fs::set_permissions(convs_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let db_path = convs_dir.join(format!("{cascade}.db"));
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT);
+         CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER, step_payload BLOB);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO trajectory_meta VALUES (?1, ?2)",
+        rusqlite::params!["bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", cascade],
+    )
+    .unwrap();
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).unwrap();
+    conn
+}
+
+fn install_agy_capture(h: &AgyTestHarness) -> PathBuf {
+    let log_path = h._tmp.path().join("agy-delivered.log");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+        log_path.display()
+    );
+    write_exe::write_exe(&h.fake_agy, &script);
+    log_path
+}
+
+fn register_fake_agy(h: &AgyTestHarness, session_key: &str, pid: u32, starttime: &str) {
+    let lock_path = h.presence_dir.join(format!("{session_key}.lock"));
+    fs::write(&lock_path, "").unwrap();
+    setup_mock_process(
+        &h.proc_root,
+        pid,
+        1,
+        Some(&h.fake_agy),
+        Some(&lock_path),
+        starttime,
+    );
+    let mut info = xmsg::agy::AgySessionInfo::new(
+        session_key.to_owned(),
+        pid,
+        starttime.to_owned(),
+        Some(xmsg::agy::AgyCredentials {
+            ls_address: "127.0.0.1:1".to_owned(),
+            csrf_token: "tok".to_owned(),
+            is_stale: false,
+        }),
+    );
+    info.session_key = session_key.to_owned();
+    h.state
+        .agy_store
+        .write()
+        .unwrap()
+        .insert(session_key.to_owned(), info);
+}
+
+#[tokio::test]
+async fn agy_awaited_reply_notifies_once_after_plan_and_fatal_step17() {
+    let h = AgyTestHarness::start().await;
+    let convs_dir = h._tmp.path().join("conversations");
+    let db = create_fake_agy_db(&convs_dir, RECIP_UUID);
+    xmsg::harness_transcript::install(
+        &h.state.db,
+        xmsg::harness_transcript::Config {
+            codex: false,
+            claude_projects: Default::default(),
+            claude_project_roots: Default::default(),
+            agy_conversations: Some(convs_dir.clone()),
+        },
+    );
+
+    let agy_log = install_agy_capture(&h);
+    register_fake_agy(&h, P_UUID, 9201, "1000");
+    register_fake_agy(&h, RECIP_UUID, 9202, "1000");
+
+    h.set_caller_parent(9201);
+    let send_res = h
+        .agent_frame(json!({
+            "action": "send",
+            "to": RECIP_UUID,
+            "text": "synthetic brief",
+            "idempotency_key": "agy-brief-1",
+            "awaits_reply": true,
+        }))
+        .await;
+    assert_eq!(send_res["status"], "ok", "{send_res}");
+    assert_eq!(send_res["outcome"], "delivered");
+    let message_id = send_res["message_id"].as_str().unwrap().to_owned();
+
+    // Plan check-in (completes: false) leaves the assignment open.
+    h.set_caller_parent(9202);
+    let plan_res = h
+        .agent_frame(json!({
+            "action": "reply",
+            "message_id": message_id,
+            "text": "Plan: synthetic check-in",
+            "idempotency_key": "agy-plan-1",
+            "completes": false,
+        }))
+        .await;
+    assert_eq!(plan_res["status"], "ok", "{plan_res}");
+
+    let ts = (storage::now_epoch_secs() + 5) as u64;
+    let error_canary = "AGY_ERROR_CANARY_DO_NOT_LEAK";
+    let mut err_inner = Vec::new();
+    pb_bytes(&mut err_inner, 1, error_canary.as_bytes());
+    let mut err_24 = Vec::new();
+    pb_bytes(&mut err_24, 3, &err_inner);
+    pb_num(&mut err_24, 5, 1);
+    db.execute(
+        "INSERT INTO steps VALUES (1, 17, 0, ?1)",
+        [pb_step_with_ts(17, ts, Some((24, &err_24)))],
+    )
+    .unwrap();
+
+    let worker = tokio::spawn(xmsg::awaited_reply::run(
+        h.state.clone(),
+        Duration::from_millis(1),
+    ));
+    let count = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let n: i64 = h
+                .state
+                .db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM awaited_reply_notices WHERE message_id = ?1 AND outcome = 'delivered'",
+                    [&message_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if n > 0 {
+                break n;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("one notice after fatal step 17");
+    worker.abort();
+    assert_eq!(count, 1);
+
+    let captured = fs::read_to_string(&agy_log).unwrap();
+    assert!(captured.contains(&message_id), "log={captured}");
+    assert!(!captured.contains(error_canary));
+}
+
+#[tokio::test]
+async fn agy_awaited_reply_recoverable_step17_and_new_turn_suppress_notice_and_withhold_canaries() {
+    let h = AgyTestHarness::start().await;
+    let convs_dir = h._tmp.path().join("conversations");
+    let db = create_fake_agy_db(&convs_dir, RECIP_UUID);
+    xmsg::harness_transcript::install(
+        &h.state.db,
+        xmsg::harness_transcript::Config {
+            codex: false,
+            claude_projects: Default::default(),
+            claude_project_roots: Default::default(),
+            agy_conversations: Some(convs_dir.clone()),
+        },
+    );
+
+    let agy_log = install_agy_capture(&h);
+    register_fake_agy(&h, P_UUID, 9211, "1000");
+    register_fake_agy(&h, RECIP_UUID, 9212, "1000");
+
+    h.set_caller_parent(9211);
+    let send_res = h
+        .agent_frame(json!({
+            "action": "send",
+            "to": RECIP_UUID,
+            "text": "synthetic brief",
+            "idempotency_key": "agy-brief-2",
+            "awaits_reply": true,
+        }))
+        .await;
+    assert_eq!(send_res["status"], "ok", "{send_res}");
+    let message_id = send_res["message_id"].as_str().unwrap().to_owned();
+
+    let ts = (storage::now_epoch_secs() + 5) as u64;
+    let planner_canary = "AGY_PLANNER_CANARY_DO_NOT_LEAK";
+    let recoverable_canary = "AGY_RECOVERABLE_CANARY_DO_NOT_LEAK";
+    let mut plan_20 = Vec::new();
+    pb_bytes(&mut plan_20, 8, planner_canary.as_bytes());
+    let mut rec_inner = Vec::new();
+    pb_bytes(&mut rec_inner, 2, recoverable_canary.as_bytes());
+    let mut rec_24 = Vec::new();
+    pb_bytes(&mut rec_24, 3, &rec_inner);
+
+    db.execute(
+        "INSERT INTO steps VALUES (1, 15, 0, ?1)",
+        [pb_step_with_ts(15, ts, Some((20, &plan_20)))],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO steps VALUES (2, 17, 0, ?1)",
+        [pb_step_with_ts(17, ts + 1, Some((24, &rec_24)))],
+    )
+    .unwrap();
+
+    // Recoverable step 17 (24.5 unset) resets idle and must not notify.
+    let worker = tokio::spawn(xmsg::awaited_reply::run(
+        h.state.clone(),
+        Duration::from_millis(1),
+    ));
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    worker.abort();
+    let n: i64 = h
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM awaited_reply_notices WHERE message_id = ?1",
+            [&message_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 0, "recoverable step 17 must not notify");
+
+    // Step 15 with no tool calls followed by USER_INPUT (14) at release recheck must suppress notice.
+    db.execute(
+        "INSERT INTO steps VALUES (3, 15, 0, ?1)",
+        [pb_step_with_ts(15, ts + 2, Some((20, &plan_20)))],
+    )
+    .unwrap();
+    let db_for_hook = Mutex::new(db);
+    let injected = std::sync::atomic::AtomicBool::new(false);
+    let worker_hook = tokio::spawn(xmsg::awaited_reply::run_with_release_hook_for_test(
+        h.state.clone(),
+        Duration::from_millis(1),
+        move |_| {
+            if !injected.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                db_for_hook
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO steps VALUES (4, 14, 0, ?1)",
+                        [pb_step_with_ts(14, ts + 3, None)],
+                    )
+                    .unwrap();
+            }
+        },
+    ));
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    worker_hook.abort();
+    let n_after_recheck: i64 = h
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM awaited_reply_notices WHERE message_id = ?1",
+            [&message_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        n_after_recheck, 0,
+        "USER_INPUT at release recheck must suppress notice"
+    );
+
+    // A subsequent idle step 15 (no tool calls) notifies once and withholds all canaries.
+    let db2 = rusqlite::Connection::open(convs_dir.join(format!("{RECIP_UUID}.db"))).unwrap();
+    db2.execute(
+        "INSERT INTO steps VALUES (5, 15, 0, ?1)",
+        [pb_step_with_ts(15, ts + 4, Some((20, &plan_20)))],
+    )
+    .unwrap();
+    let worker2 = tokio::spawn(xmsg::awaited_reply::run(
+        h.state.clone(),
+        Duration::from_millis(1),
+    ));
+    let count2 = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let n: i64 = h
+                .state
+                .db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM awaited_reply_notices WHERE message_id = ?1 AND outcome = 'delivered'",
+                    [&message_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if n > 0 {
+                break n;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("one notice after final idle step 15");
+    worker2.abort();
+    assert_eq!(count2, 1);
+
+    let captured = fs::read_to_string(&agy_log).unwrap();
+    assert!(!captured.contains(planner_canary));
+    assert!(!captured.contains(recoverable_canary));
+}
