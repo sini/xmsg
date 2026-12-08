@@ -3736,8 +3736,8 @@ mod initial_peers {
                 .expect("startup peers available before dynamic TLS")
         }
 
-        #[cfg(test)]
-        pub(crate) fn fixture_replace_initial_peers(&self, peers: Arc<PeersMap>) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        pub fn fixture_replace_initial_peers(&self, peers: Arc<PeersMap>) {
             *self.peers.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(peers);
         }
 

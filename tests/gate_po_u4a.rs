@@ -235,6 +235,22 @@ async fn u6p_public_body_requires_its_own_consent_and_source_audit() {
 
     let controls = xmsg::observe_fed::test_hooks::controls(&fed);
     controls.before_emit.arm(1);
+    let peer_reload = async {
+        tokio::time::timeout(Duration::from_secs(4), controls.before_emit.wait_for(1))
+            .await
+            .expect("source reached release barrier before peer reload");
+        fed.fixture_replace_initial_peers(Arc::new(PeersMap::empty()));
+        controls.before_emit.release();
+    };
+    let peers = fed.current_peers();
+    let (after_reload, ()) = tokio::join!(body(&fed, "eligible"), peer_reload);
+    assert_eq!(
+        after_reload, denied,
+        "peer reload invalidates captured body"
+    );
+    fed.fixture_replace_initial_peers(peers);
+
+    controls.before_emit.arm(1);
     let revoke = async {
         tokio::time::timeout(Duration::from_secs(4), controls.before_emit.wait_for(1))
             .await
@@ -2166,5 +2182,536 @@ async fn u5b_node_run_tick_prunes_and_withdrawn_audit() {
             .query_row("SELECT session_id FROM public_read_audit", [], |r| r.get(0))
             .unwrap();
         assert_eq!(kept, "s-new", "M9: cap prune must delete oldest-first");
+    }
+}
+
+async fn get_public_body(fed: &Arc<FedState>, id: &str) -> (StatusCode, Vec<u8>) {
+    get_export(
+        fed,
+        format!("/fed/v2/observe/message?v=2&message_id={id}&audience=public"),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_body_requires_record_consent_and_has_opaque_refusals() {
+    let (dir, fed, cfg) = setup_node("node-a", collector_peer(true, None));
+    let g1 = obs(&dir, "public-sender", "g1", "pub/proj");
+    let now = xmsg::storage::now_epoch_secs();
+    {
+        let mut db = fed.db.lock().unwrap();
+        public_selection::reconcile(&mut db, &cfg, std::slice::from_ref(&g1), 100).unwrap();
+        xmsg::message_body::install(&db, Some(3600)).unwrap();
+        let mk = |id: &str, from: &str, to: &str, at: i64, stamp: bool| {
+            record_msg(&db, id, from, to, "t");
+            xmsg::message_body::capture(&db, id, &format!("G576_TEXT_{id}"), at).unwrap();
+            if stamp {
+                public_selection::stamp(&db, &format!("body:{id}"), std::slice::from_ref(&g1.key))
+                    .unwrap();
+            }
+        };
+        mk("fwd", "public-sender@node-a", "private@node-a", now, true);
+        mk(
+            "unstamped",
+            "public-sender@node-a",
+            "private@node-a",
+            now,
+            false,
+        );
+        mk(
+            "expired",
+            "public-sender@node-a",
+            "private@node-a",
+            now - 7200,
+            true,
+        );
+        mk("bystander", "other@node-a", "private@node-a", now, true);
+        mk(
+            "remote",
+            "public-sender@node-b",
+            "private@node-a",
+            now,
+            true,
+        );
+        mk(
+            "failed",
+            "public-sender@node-a",
+            "private@node-a",
+            now,
+            true,
+        );
+        db.execute("UPDATE messages SET outcome='failed' WHERE id='failed'", [])
+            .unwrap();
+        // private gap: party row only, as U6p-a records for a private-at-capture attested party.
+        mk("gap", "public-sender@node-a", "private@node-a", now, false);
+        db.execute(
+            "INSERT INTO public_party_generations(record,session_id,generation) VALUES ('body:gap','public-sender','g1')",
+            [],
+        )
+        .unwrap();
+        let stored: i64 = db
+            .query_row("SELECT count(*) FROM message_bodies", [], |r| r.get(0))
+            .unwrap();
+        eprintln!("G576 stored bodies: {stored}");
+        assert_eq!(
+            stored, 7,
+            "control: every fixture body is stored, expired included"
+        );
+    }
+    let ok = get_public_body(&fed, "fwd").await;
+    assert_eq!(ok.0, StatusCode::OK, "control");
+    let missing = get_public_body(&fed, "missing").await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    for id in [
+        "unstamped",
+        "expired",
+        "bystander",
+        "remote",
+        "failed",
+        "gap",
+    ] {
+        let r = get_public_body(&fed, id).await;
+        eprintln!(
+            "G576 node refusal {id}: {} len={} {:?}",
+            r.0,
+            r.1.len(),
+            String::from_utf8_lossy(&r.1)
+        );
+        assert_eq!(r, missing, "G576 {id} must be refused like missing");
+    }
+    // Peer without observe_public, and a node with capture off: identical bytes.
+    let (dir2, fed2, cfg2) = setup_node("node-a", collector_peer(false, None));
+    {
+        let mut db = fed2.db.lock().unwrap();
+        let p = obs(&dir2, "public-sender", "g1", "pub/proj");
+        public_selection::reconcile(&mut db, &cfg2, std::slice::from_ref(&p), 100).unwrap();
+        xmsg::message_body::install(&db, Some(3600)).unwrap();
+        record_msg(&db, "fwd", "public-sender@node-a", "private@node-a", "t");
+        xmsg::message_body::capture(&db, "fwd", "G576_TEXT_fwd", now).unwrap();
+        public_selection::stamp(&db, "body:fwd", std::slice::from_ref(&p.key)).unwrap();
+    }
+    let r = get_public_body(&fed2, "fwd").await;
+    eprintln!(
+        "G576 node refusal no-observe_public: {} len={}",
+        r.0,
+        r.1.len()
+    );
+    assert_eq!(r, missing, "G576 observe_public=false");
+    // Re-registration: a new generation g2 (forward public) does not carry g1's stamp.
+    {
+        let mut db = fed.db.lock().unwrap();
+        let g2 = obs(&dir, "public-sender", "g2", "pub/proj");
+        public_selection::reconcile(&mut db, &cfg, std::slice::from_ref(&g2), 300).unwrap();
+    }
+    let r = get_public_body(&fed, "fwd").await;
+    eprintln!(
+        "G576 after re-registration g2 (g1 ended, interval open): {}",
+        r.0
+    );
+    assert_eq!(
+        r.0,
+        StatusCode::OK,
+        "U4: an ended generation's own stamped record stays served"
+    );
+    let intervals = |fed: &Arc<FedState>| -> Vec<(String, String, i64, Option<i64>)> {
+        let db = fed.db.lock().unwrap();
+        let mut st = db.prepare("SELECT session_id,generation,interval_id,closed_at FROM public_intervals ORDER BY interval_id").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let ovr = |key: Key, action: Action, act: Activation, at: i64| {
+        let mut db = fed.db.lock().unwrap();
+        public_selection::write_override(&mut db, &key, Source::Mc, action, act, "op", at).unwrap();
+    };
+    let k2 = Key::new("public-sender", "g2");
+    ovr(g1.key.clone(), Action::Private, Activation::Forward, 305);
+    assert_eq!(
+        get_public_body(&fed, "fwd").await,
+        missing,
+        "G576 force-private g1 (g2 public)"
+    );
+    ovr(k2.clone(), Action::Public, Activation::Backfill, 310);
+    assert_eq!(
+        get_public_body(&fed, "fwd").await,
+        missing,
+        "G576 backfill on g2 must not release g1 body"
+    );
+    assert_eq!(
+        get_public_body(&fed, "gap").await,
+        missing,
+        "G576 backfill on g2 must not release g1 gap body"
+    );
+    ovr(g1.key.clone(), Action::Public, Activation::Forward, 315);
+    let repub = get_public_body(&fed, "fwd").await;
+    eprintln!(
+        "G576 g1 republished forward: fwd={} intervals={:?}",
+        repub.0,
+        intervals(&fed)
+    );
+    assert_eq!(
+        get_public_body(&fed, "gap").await,
+        missing,
+        "G576 forward republication never releases the gap"
+    );
+    ovr(g1.key.clone(), Action::Public, Activation::Backfill, 320);
+    let fwd_bf = get_public_body(&fed, "fwd").await;
+    let gap_bf = get_public_body(&fed, "gap").await;
+    eprintln!("G576 backfill g1: fwd={} gap={}", fwd_bf.0, gap_bf.0);
+    for id in ["unstamped", "bystander", "remote", "failed", "expired"] {
+        assert_eq!(
+            get_public_body(&fed, id).await,
+            missing,
+            "G576 backfill g1 must not release {id}"
+        );
+    }
+    ovr(g1.key.clone(), Action::Private, Activation::Forward, 330);
+    assert_eq!(
+        get_public_body(&fed, "fwd").await,
+        missing,
+        "G576 force-private g1"
+    );
+    assert_eq!(
+        get_public_body(&fed, "gap").await,
+        missing,
+        "G576 force-private g1 gap"
+    );
+    assert_eq!(
+        fwd_bf.0,
+        StatusCode::OK,
+        "G576 backfill g1 releases its own stamped record"
+    );
+    assert_eq!(
+        repub, missing,
+        "G576 forward republication must not resurrect interval-1 body"
+    );
+    eprintln!("G576 NOTE gap-under-backfill status {}", gap_bf.0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_body_node_pool_is_bounded() {
+    let (dir, fed, mut cfg) = setup_node("node-a", collector_peer(true, None));
+    cfg.public_reads_per_minute = 2;
+    let p = obs(&dir, "public-sender", "g1", "pub/proj");
+    {
+        let mut db = fed.db.lock().unwrap();
+        public_selection::reconcile(&mut db, &cfg, std::slice::from_ref(&p), 100).unwrap();
+        xmsg::message_body::install(&db, Some(3600)).unwrap();
+        record_msg(&db, "fwd", "public-sender@node-a", "private@node-a", "t");
+        xmsg::message_body::capture(&db, "fwd", "G576_POOL", xmsg::storage::now_epoch_secs())
+            .unwrap();
+        public_selection::stamp(&db, "body:fwd", std::slice::from_ref(&p.key)).unwrap();
+    }
+    let mut statuses = Vec::new();
+    for _ in 0..4 {
+        statuses.push(get_public_body(&fed, "fwd").await.0);
+    }
+    eprintln!("G576 pool statuses {statuses:?}");
+    assert_eq!(statuses[0], StatusCode::OK);
+    assert_eq!(statuses[1], StatusCode::OK);
+    assert_eq!(statuses[2], StatusCode::TOO_MANY_REQUESTS);
+    // owner reads never take a public slot
+    let owner = get_export(&fed, "/fed/v2/observe/message?v=2&message_id=fwd".into()).await;
+    assert_eq!(
+        owner.0,
+        StatusCode::OK,
+        "owner read after public pool exhausted"
+    );
+}
+
+fn public_body_leaf_fixture() -> (TempDir, Arc<FedState>, Config) {
+    let dir_leaf = tempfile::tempdir().unwrap();
+    let conn_leaf = Connection::open(dir_leaf.path().join("xmsg.db")).unwrap();
+    xmsg::storage::init_db(&conn_leaf).unwrap();
+    let kp = rcgen::KeyPair::generate().unwrap();
+    let mut cert_params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+    let leaf_uri = "spiffe://test/ns/leaves/sa/leaf";
+    let hub_uri = "spiffe://test/host/hub/user/owner";
+    let coll_uri = "spiffe://test/ns/observers/sa/collector";
+    cert_params
+        .subject_alt_names
+        .push(rcgen::SanType::URI(leaf_uri.try_into().unwrap()));
+    let cert_der = cert_params.self_signed(&kp).unwrap().der().to_vec();
+    let mut leaf_peers = PeersMap::empty();
+    let mut coll_cfg = collector_peer(true, None);
+    coll_cfg.pin = None;
+    coll_cfg.identities = Some(vec![coll_uri.to_owned()]);
+    leaf_peers.insert(coll_cfg).unwrap();
+    leaf_peers
+        .insert(PeerConfig {
+            name: "hub".to_owned(),
+            address: String::new(),
+            pin: None,
+            ca: None,
+            identities: Some(vec![leaf_uri.to_owned()]),
+            allow: vec!["observe".to_owned()],
+            observe_labels: false,
+            observe_transcript: false,
+            observe_public: false,
+            observe_public_overrides: false,
+            from: None,
+            leaf: false,
+            principals: Vec::new(),
+            targets: None,
+            dial: None,
+        })
+        .unwrap();
+    leaf_peers.reverse_observe.leaf_enabled = true;
+    leaf_peers
+        .reverse_observe
+        .routes
+        .push(xmsg::observe_relay::Route {
+            hub: hub_uri.to_owned(),
+            leaf: leaf_uri.to_owned(),
+            collector: coll_uri.to_owned(),
+        });
+    let fed_leaf = Arc::new(FedState {
+        discovery: Default::default(),
+        node_name: xmsg::node::node_name_from_uri(leaf_uri).unwrap(),
+        peers: Arc::new(leaf_peers).into(),
+        cert_der,
+        cert_chain_der: vec![],
+        key_der: vec![],
+        rate_limiter: Arc::new(RateLimiter::new(600, 200)),
+        db: Arc::new(Mutex::new(conn_leaf)),
+        sessions_dirs: vec![],
+        agy_config: xmsg::agy::AgyConfig {
+            presence_dir: dir_leaf.path().join("presence"),
+            brain_dir: dir_leaf.path().join("brain"),
+            ..Default::default()
+        },
+        agy_store: xmsg::agy::new_agy_store(),
+        pi_store: xmsg::pi::new_pi_store(),
+        pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+        svc_store: xmsg::svc::new_svc_store(),
+        svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+        notify_tx: tokio::sync::broadcast::channel(16).0,
+        max_body: 65536,
+        max_attachment_bytes: 1024 * 1024,
+        is_leaf: true,
+        leaf_principal: None,
+        outbound_replies_pushed: Arc::new(AtomicU64::new(0)),
+        dynamic_tls: Default::default(),
+        reply_ttl: Duration::from_secs(60),
+        list_queries: Default::default(),
+    });
+    let cfg_leaf = Config {
+        public_roots: vec![dir_leaf.path().join("pub")],
+        private_roots: vec![dir_leaf.path().join("priv")],
+        rules: std::collections::BTreeSet::from([Rule::Repo]),
+        label_boundary: Default::default(),
+        name_patterns: Vec::new(),
+        cli_override_boundary: None,
+        launch_journal: None,
+        public_read_slots: xmsg::public_selection::DEFAULT_PUBLIC_READ_SLOTS,
+        public_reads_per_minute: xmsg::public_selection::DEFAULT_PUBLIC_READS_PER_MINUTE,
+    };
+    (dir_leaf, fed_leaf, cfg_leaf)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_body_relay_leaf_release_and_hub_validation() {
+    let hub_uri = "spiffe://test/host/hub/user/owner";
+    let coll_uri = "spiffe://test/ns/observers/sa/collector";
+    let (dir, fed_leaf, cfg) = public_body_leaf_fixture();
+    let node = fed_leaf.node_name.clone();
+    assert_eq!(
+        node,
+        xmsg::observe_relay::test_hooks::message_body_fixture_node()
+    );
+    let p = obs(&dir, "pub-1", "g1", "pub/p");
+    let now = xmsg::storage::now_epoch_secs();
+    {
+        let mut db = fed_leaf.db.lock().unwrap();
+        public_selection::reconcile(&mut db, &cfg, std::slice::from_ref(&p), 100).unwrap();
+        xmsg::message_body::install(&db, Some(3600)).unwrap();
+        for (id, stamp) in [("m1", true), ("priv", false)] {
+            record_msg(
+                &db,
+                id,
+                &format!("pub-1@{node}"),
+                &format!("priv-1@{node}"),
+                "t1",
+            );
+            xmsg::message_body::capture(&db, id, &format!("G576_LEAF_{id}"), now).unwrap();
+            if stamp {
+                public_selection::stamp(&db, &format!("body:{id}"), std::slice::from_ref(&p.key))
+                    .unwrap();
+            }
+        }
+    }
+    let q = |id: &str| format!("v=2&message_id={id}&audience=public");
+    let read = |id: String, public: bool| {
+        let fs = fed_leaf.clone();
+        async move {
+            xmsg::observe_relay::test_hooks::leaf_read_message(
+                fs, "hub", hub_uri, coll_uri, &id, public,
+            )
+            .await
+        }
+    };
+    let mut limited = cfg.clone();
+    limited.public_reads_per_minute = 1;
+    {
+        let mut db = fed_leaf.db.lock().unwrap();
+        public_selection::reconcile(&mut db, &limited, std::slice::from_ref(&p), 101).unwrap();
+    }
+    assert!(read(q("m1"), true).await.is_ok(), "first public relay read");
+    assert_eq!(
+        read(q("m1"), true).await,
+        Err("busy"),
+        "public relay pool exhausted"
+    );
+    assert!(
+        read("v=2&message_id=m1".into(), true).await.is_ok(),
+        "owner relay read has a separate pool"
+    );
+    {
+        let mut db = fed_leaf.db.lock().unwrap();
+        public_selection::reconcile(&mut db, &cfg, std::slice::from_ref(&p), 102).unwrap();
+    }
+    assert_eq!(
+        read(q("m1"), false).await,
+        Err("denied"),
+        "observe_public off at the leaf"
+    );
+    let ok = read(q("m1"), true)
+        .await
+        .expect("leaf releases a consented body");
+    let v: serde_json::Value = serde_json::from_slice(&ok).unwrap();
+    eprintln!("G576 leaf ok: {v}");
+    assert_eq!(v["node"], node.as_str());
+    assert_eq!(v["witness"]["generation"], "g1");
+    let priv_r = read(q("priv"), true).await;
+    let missing_r = read(q("missing"), true).await;
+    eprintln!("G576 leaf refusals priv={priv_r:?} missing={missing_r:?}");
+    assert_eq!(priv_r, Err("denied"));
+    assert_eq!(priv_r, missing_r);
+    {
+        let db = fed_leaf.db.lock().unwrap();
+        let n: i64 = db
+            .query_row("SELECT coalesce(sum(count),0) FROM public_read_audit WHERE outcome='message_body_ok'", [], |r| r.get(0))
+            .unwrap();
+        eprintln!("G576 leaf source audit rows: {n}");
+        assert_eq!(n, 2, "only the two successful public reads were audited");
+        db.execute_batch("CREATE TRIGGER g576_fault BEFORE INSERT ON public_read_audit BEGIN SELECT RAISE(ABORT,'fault'); END;").unwrap();
+    }
+    assert_eq!(
+        read(q("m1"), true).await,
+        Err("denied"),
+        "leaf audit fault releases nothing"
+    );
+    fed_leaf
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER g576_fault")
+        .unwrap();
+    // Withdrawal at the leaf mid-release (between capture and release).
+    let controls = xmsg::observe_fed::test_hooks::controls(&fed_leaf);
+    controls.before_emit.arm(1);
+    let withdraw = async {
+        tokio::time::timeout(Duration::from_secs(4), controls.before_emit.wait_for(1))
+            .await
+            .unwrap();
+        {
+            let mut db = fed_leaf.db.lock().unwrap();
+            public_selection::write_override(
+                &mut db,
+                &p.key,
+                Source::Mc,
+                Action::Private,
+                Activation::Forward,
+                "op",
+                200,
+            )
+            .unwrap();
+        }
+        controls.before_emit.release();
+    };
+    let (withdrawn, ()) = tokio::join!(read(q("m1"), true), withdraw);
+    eprintln!("G576 leaf mid-release withdrawal: {withdrawn:?}");
+    assert_eq!(withdrawn, Err("denied"));
+
+    // Hub-side DTO validation.
+    let qm1 = q("m1");
+    let val = |body: &[u8], public: bool, targets: Option<Vec<String>>| {
+        xmsg::observe_relay::test_hooks::validate_message_dto(body, &qm1, public, targets)
+    };
+    assert_eq!(val(&ok, true, None), Ok(()));
+    assert_eq!(val(&ok, false, None), Err("denied"));
+    assert_eq!(
+        val(&ok, true, Some(vec!["pub-1".into()])),
+        Err("denied"),
+        "targets bound both endpoints"
+    );
+    let mut forged = v.clone();
+    forged["witness"]["session_id"] = "bystander".into();
+    assert_eq!(
+        val(&serde_json::to_vec(&forged).unwrap(), true, None),
+        Err("invalid"),
+        "witness must be a party"
+    );
+    let mut forged = v.clone();
+    forged["node"] = "other-node".into();
+    assert_eq!(
+        val(&serde_json::to_vec(&forged).unwrap(), true, None),
+        Err("invalid"),
+        "node bound"
+    );
+    let mut forged = v.clone();
+    forged["message_id"] = "priv".into();
+    assert_eq!(
+        val(&serde_json::to_vec(&forged).unwrap(), true, None),
+        Err("invalid"),
+        "message bound"
+    );
+    let mut forged = v.clone();
+    forged["extra"] = "x".into();
+    assert_eq!(
+        val(&serde_json::to_vec(&forged).unwrap(), true, None),
+        Err("invalid"),
+        "closed schema"
+    );
+    // A fabricated answer naming the public party passes hub validation: the witness is a
+    // consistency check, not a source authenticator (measured, not asserted as a defect).
+    let mut fabricated = v.clone();
+    fabricated["body"]["text"] = "G576_FABRICATED".into();
+    eprintln!(
+        "G576 fabricated answer at hub validate_dto: {:?}",
+        val(&serde_json::to_vec(&fabricated).unwrap(), true, None)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_body_node_targets_require_both_endpoints() {
+    for (targets, expect_ok) in [
+        (vec!["public-sender".to_owned(), "private".to_owned()], true),
+        (vec!["public-sender".to_owned()], false),
+    ] {
+        let (dir, fed, cfg) = setup_node("node-a", collector_peer(true, Some(targets.clone())));
+        let p = obs(&dir, "public-sender", "g1", "pub/proj");
+        {
+            let mut db = fed.db.lock().unwrap();
+            public_selection::reconcile(&mut db, &cfg, std::slice::from_ref(&p), 100).unwrap();
+            xmsg::message_body::install(&db, Some(3600)).unwrap();
+            record_msg(&db, "fwd", "public-sender@node-a", "private@node-a", "t");
+            xmsg::message_body::capture(
+                &db,
+                "fwd",
+                "G576_TARGETS",
+                xmsg::storage::now_epoch_secs(),
+            )
+            .unwrap();
+            public_selection::stamp(&db, "body:fwd", std::slice::from_ref(&p.key)).unwrap();
+        }
+        let (status, _) = get_public_body(&fed, "fwd").await;
+        eprintln!("G576 targets {targets:?}: {status}");
+        assert_eq!(
+            status == StatusCode::OK,
+            expect_ok,
+            "G576 targets {targets:?}"
+        );
     }
 }

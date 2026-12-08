@@ -597,6 +597,9 @@ async fn session(
                                     Err(WriteFailure::ScopeBeforeHandoff) => Code::NotFoundOrDenied,
                                     Err(WriteFailure::Ended) => break,
                                 };
+                                let _ = issuer.authority.audit_community_read(
+                                    &record, "message_body", &node, &message_id, 0, "not_found_or_denied",
+                                );
                                 if send_error(&mut socket, Some(id), refused, false).await.is_err() { break; }
                             }
                             Ok(request @ (ClientMessage::Transcript { .. } | ClientMessage::MessageBody { .. })) => {
@@ -1362,6 +1365,8 @@ async fn send_public_message_body(
         "body": response.body,
     })
     .to_string();
+    #[cfg(test)]
+    writer.queued_projection_gate(true, true).await;
     send_audited_frame(
         socket,
         writer,
@@ -1419,24 +1424,29 @@ async fn send_audited_frame(
             })
             .await?;
             let frame = RawFrame::message(payload.into_bytes(), OpCode::Data(Data::Text), true);
-            writer
-                .live
-                .authorize_payload_by_state(
-                    nodes.iter().copied(),
-                    |state| complete(state, bytes),
-                    || {
-                        let current = public_poll.map(|(hub, _)| hub.public_poll.borrow());
-                        if let Some((current, (_, expected))) = current.as_ref().zip(public_poll) {
-                            if !Arc::ptr_eq(current, expected) {
-                                return Err(WriteFailure::ScopeBeforeHandoff);
+            {
+                let held_poll = std::cell::OnceCell::new();
+                writer
+                    .live
+                    .authorize_payload_by_state(
+                        nodes.iter().copied(),
+                        |state| {
+                            if let Some((hub, expected)) = public_poll {
+                                let current = held_poll.get_or_init(|| hub.public_poll.borrow());
+                                if !Arc::ptr_eq(current, expected) {
+                                    return false;
+                                }
                             }
-                        }
-                        Pin::new(&mut *socket)
-                            .start_send(Message::Frame(frame))
-                            .map_err(|_| WriteFailure::Ended)
-                    },
-                )
-                .map_err(|_| WriteFailure::ScopeBeforeHandoff)??;
+                            complete(state, bytes)
+                        },
+                        || {
+                            Pin::new(&mut *socket)
+                                .start_send(Message::Frame(frame))
+                                .map_err(|_| WriteFailure::Ended)
+                        },
+                    )
+                    .map_err(|_| WriteFailure::ScopeBeforeHandoff)??;
+            }
             poll_fn(|cx| {
                 match writer.handoff(nodes.iter().copied(), None, || {
                     Pin::new(&mut *socket).poll_flush(cx)

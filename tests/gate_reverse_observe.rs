@@ -7861,3 +7861,73 @@ async fn rs1b_forging_node_executor_list_and_relay_recheck() {
     assert_eq!(v["code"], "not_found_or_denied");
     assert!(exec.lines.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn public_body_queue_rechecks_consent_before_posting() {
+    use xmsg::public_selection::{self, Action, Activation, Key, Source};
+
+    let f = RelayFixture::new().await;
+    let cfg = g538_seed_public(&f, "synthetic reply");
+    for state in [&f.state, &f.leaf_state] {
+        reload(state, |c| {
+            c["peers"][&f.collector.node]["observe_transcript"] = json!(true);
+            c["peers"][&f.collector.node]["observe_public"] = json!(true);
+        });
+    }
+    let key = Key::new("s1", "g1");
+    let now = xmsg::storage::now_epoch_secs();
+    let canary = "synthetic-public-body-at-queue-post";
+    {
+        let db = f.leaf_state.db.lock().unwrap();
+        xmsg::message_body::install(&db, Some(3600)).unwrap();
+        xmsg::message_body::capture(&db, "m-pub", canary, now).unwrap();
+        assert_eq!(
+            public_selection::stamp(&db, "body:m-pub", std::slice::from_ref(&key)).unwrap(),
+            1
+        );
+    }
+    let worker =
+        xmsg::observe_relay::test_hooks::start_worker(f.leaf_state.clone(), f.hub.node.clone());
+    let uri = format!("{}?v=2&message_id=m-pub&audience=public", f.uri("message"));
+    let read = || f.request(&f.collector, "GET", &uri, vec![], &[]);
+    let (status, bytes) = read().await;
+    assert_eq!(status, 200);
+    assert_eq!(g538_count(&bytes, canary), 1);
+
+    let gates = xmsg::observe_relay::test_hooks::controls(&f.leaf_state);
+    gates.before_send.arm(1);
+    let withdraw = async {
+        tokio::time::timeout(Duration::from_secs(4), gates.before_send.wait_for(1))
+            .await
+            .expect("queue answer reached the transport barrier");
+        {
+            let mut db = f.leaf_state.db.lock().unwrap();
+            public_selection::write_override(
+                &mut db,
+                &key,
+                Source::Mc,
+                Action::Private,
+                Activation::Forward,
+                "owner",
+                now,
+            )
+            .unwrap();
+            let root = &cfg.public_roots[0];
+            public_selection::reconcile(
+                &mut db,
+                &cfg,
+                &[g538_obs(root, "s1", "g1"), g538_obs(root, "s2", "g2")],
+                now,
+            )
+            .unwrap();
+        }
+        gates.before_send.release();
+    };
+    let ((status, bytes), ()) = tokio::join!(read(), withdraw);
+    assert_eq!(
+        status, 403,
+        "withdrawal must refuse the queued answer before posting"
+    );
+    assert_eq!(g538_count(&bytes, canary), 0);
+    worker.stop().await;
+}

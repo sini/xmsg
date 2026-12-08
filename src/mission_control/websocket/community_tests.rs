@@ -370,9 +370,23 @@ async fn community_ws_projects_transcript_and_body() {
                 use crate::message_body::{ExportMessageBody, PublicMessageBodyResponse};
                 use crate::public_selection::Key;
                 let session = match message_id {
-                    "m1" => "internal-public-id",
+                    "m1" | "g576-node-mismatch" | "g576-not-party" => "internal-public-id",
                     "wrong-generation" => "private-id-canary",
+                    "g576-unavailable" => {
+                        return Err(crate::observe_collector_net::Error::Unavailable)
+                    }
+                    "g576-malformed" => return Err(crate::observe_collector_net::Error::Malformed),
                     _ => return Err(crate::observe_collector_net::Error::Denied),
+                };
+                let node = if message_id == "g576-node-mismatch" {
+                    "node-b"
+                } else {
+                    node
+                };
+                let endpoints = if message_id == "g576-not-party" {
+                    ("someone-else".to_owned(), "private-id-canary".to_owned())
+                } else {
+                    (session.to_owned(), "private-id-canary".to_owned())
                 };
                 Ok(PublicMessageBodyResponse {
                     v: 2,
@@ -385,7 +399,7 @@ async fn community_ws_projects_transcript_and_body() {
                     },
                     witness: Key::new(session, "internal-generation"),
                     consent_epoch: 1,
-                    endpoints: (session.into(), "private-id-canary".into()),
+                    endpoints,
                 })
             })
         }
@@ -440,6 +454,8 @@ async fn community_ws_projects_transcript_and_body() {
         ];
         settings.community.private_counterparty =
             crate::mission_control::public_projection::PrivateCounterparty::Masked;
+        settings.community.content_reads_per_principal_per_min = 20;
+        settings.community.content_reads_per_minute = 1000;
     })
     .await;
     let issuer = harness.issuer.clone();
@@ -550,6 +566,113 @@ async fn community_ws_projects_transcript_and_body() {
     gate.release.notify_one();
     assert_eq!(super::viewer_tests::receive_text(&mut socket).await, denied);
 
+    {
+        let state = issuer.authority.locked().unwrap();
+        let counts: (i64, i64) = state
+            .conn
+            .query_row(
+                "SELECT coalesce(sum(CASE WHEN outcome = 'ok' THEN count END), 0),
+                    coalesce(sum(CASE WHEN outcome = 'not_found_or_denied' THEN count END), 0)
+             FROM community_reads WHERE path = 'message_body' AND target = 'm1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            counts,
+            (1, 1),
+            "a stale poll records a refusal, not another release"
+        );
+    }
+
+    // Refusal byte identity across classes, mask, canary, and revocation in flight.
+    {
+        hub.public_poll
+            .send_replace(Arc::new(crate::mission_control::public_projection::Poll {
+                nodes: vec![crate::mission_control::public_projection::tests::source(
+                    "node-a",
+                )],
+            }));
+        let mut socket = connect(&fixture, &cookie).await.unwrap();
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":["message_body"]}),
+        )
+        .await;
+        let _ = receive(&mut socket).await;
+        let mut refusals = Vec::new();
+        for id in [
+            "missing",
+            "wrong-generation",
+            "g576-node-mismatch",
+            "g576-not-party",
+            "g576-unavailable",
+            "g576-malformed",
+        ] {
+            send_json(&mut socket, request(id)).await;
+            refusals.push((id, super::viewer_tests::receive_text(&mut socket).await));
+        }
+        let maskable = issuer.authority.set_node_masked("node-a", true).is_ok();
+        eprintln!("G576 mask arm available: {maskable}");
+        if maskable {
+            send_json(&mut socket, request("m1")).await;
+            refusals.push((
+                "masked",
+                super::viewer_tests::receive_text(&mut socket).await,
+            ));
+            issuer.authority.set_node_masked("node-a", false).unwrap();
+        }
+        send_json(&mut socket, request("m1")).await;
+        let control = super::viewer_tests::receive_text(&mut socket).await;
+        assert!(
+            control.contains("public-body-canary"),
+            "G576 control read must release: {control}"
+        );
+        let mut released = 0;
+        let mut refused = None;
+        for _ in 0..30 {
+            send_json(&mut socket, request("m1")).await;
+            let t = super::viewer_tests::receive_text(&mut socket).await;
+            if t.contains("public-body-canary") {
+                released += 1;
+            } else {
+                refused = Some(t);
+                break;
+            }
+        }
+        eprintln!("G576 budget: released {released} before refusal {refused:?}");
+        assert_eq!(
+            refused.as_deref(),
+            Some(denied.as_str()),
+            "G576 per-principal read budget must refuse opaquely"
+        );
+        for (id, text) in &refusals {
+            eprintln!("G576 collector refusal {id} len={} {}", text.len(), text);
+            assert_eq!(text, &denied, "G576 refusal for {id} differs");
+        }
+        let state = issuer.authority.locked().unwrap();
+        let mut stmt = state.conn.prepare("SELECT * FROM community_reads").unwrap();
+        let cols = stmt.column_count();
+        let mut dump = String::new();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for i in 0..cols {
+                let v: rusqlite::types::Value = row.get(i).unwrap();
+                dump.push_str(&format!("{v:?}|"));
+            }
+            dump.push('\n');
+        }
+        eprintln!("G576 community_reads rows:\n{dump}");
+        assert_eq!(
+            dump.matches("public-body-canary").count(),
+            0,
+            "G576 canary in collector audit"
+        );
+        assert!(
+            dump.matches("\"m1\"").count() >= 1,
+            "G576 control: audit row for m1 present"
+        );
+    }
     // 3. HarnessTranscript stays refused for Community when PublicTranscripts is not enabled.
     send_json(
         &mut socket,
@@ -558,6 +681,53 @@ async fn community_ws_projects_transcript_and_body() {
     .await;
     let denied_harness = receive(&mut socket).await;
     assert_eq!(denied_harness["code"], "not_found_or_denied");
+    for revoke in [false, true] {
+        // Revoke between fetch and handoff: no body frame (revoke=false is the positive control).
+        let (_, m2) =
+            provider::sign_in(&issuer, "a", &harness.a, &[("sub", json!("g576-sub"))]).await;
+        let cookie2 = format!("{SESSION_COOKIE}={}", m2.unwrap());
+        let gate = issuer.authority.arm_projection_gate(true);
+        let mut socket = connect(&fixture, &cookie2).await.unwrap();
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":["message_body"]}),
+        )
+        .await;
+        let _ = receive(&mut socket).await;
+        send_json(&mut socket, request("m1")).await;
+        tokio::time::timeout(Duration::from_secs(5), gate.ready.notified())
+            .await
+            .unwrap();
+        if revoke {
+            issuer
+                .authority
+                .community_revoke("a", &harness.a.issuer(), "g576-sub")
+                .unwrap();
+        }
+        gate.release.notify_one();
+        let mut seen = String::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(Ok(frame)) = socket.next().await {
+                match frame {
+                    Message::Text(t) => {
+                        seen.push_str(t.as_str());
+                        if seen.contains("\"re\":3") {
+                            break;
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        eprintln!("G576 revoke={revoke} frames: {seen}");
+        assert_eq!(
+            seen.matches("public-body-canary").count(),
+            usize::from(!revoke),
+            "G576 revoke={revoke}"
+        );
+    }
 }
 
 #[tokio::test]

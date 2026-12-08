@@ -579,18 +579,11 @@ async fn push_inner(state: Arc<RelayState>, request: Request) -> Result<Response
         &control,
         push.hub_targets,
     )?;
-    let reservation = if control_is_public_read(&control) {
-        crate::observe_fed::public_read_slots(&state.fed)
-            .try_acquire_for(&state.fed)
-            .ok_or(())
-    } else {
-        crate::observe_fed::read_slots(&state.fed)
-            .try_acquire_owned()
-            .map_err(|_| ())
-    };
-    #[cfg(any(test, feature = "test-hooks"))]
-    crate::observe_fed::test_hooks::controls(&state.fed).read_decision(reservation.is_ok());
-    let slot = reservation.map_err(|_| Failure::Busy)?;
+    let slot = reserve_leaf_read(
+        &state.fed,
+        &control,
+        &crate::observe_fed::read_slots(&state.fed),
+    )?;
     let deadline = Instant::now() + Duration::from_millis(control.remaining_ms.min(5000));
     let result = if let Some(executor) = push.executor {
         leaf_executor_list(
@@ -1873,6 +1866,103 @@ pub mod test_hooks {
         };
         super::validate_dto(body, &control, &config, super::Transport::Queue).map_err(|f| f.text())
     }
+    pub async fn leaf_read_message(
+        fs: Arc<FedState>,
+        hub_name: &str,
+        hub_uri: &str,
+        collector: &str,
+        query: &str,
+        observe_public: bool,
+    ) -> Result<Vec<u8>, &'static str> {
+        let peers = fs.current_peers();
+        let leaf = super::own_identity(&fs).map_err(|f| f.text())?;
+        let control = super::Control {
+            id: "ctrl-1".to_owned(),
+            hub: hub_uri.to_owned(),
+            leaf: leaf.clone(),
+            collector: collector.to_owned(),
+            collector_spki: None,
+            read: super::Kind::Message,
+            query: query.to_owned(),
+            remaining_ms: 1000,
+        };
+        let config = PeerConfig {
+            name: collector.to_owned(),
+            address: String::new(),
+            pin: None,
+            ca: None,
+            identities: Some(vec![leaf.clone()]),
+            allow: vec!["observe".to_owned()],
+            observe_labels: true,
+            observe_transcript: true,
+            observe_public,
+            observe_public_overrides: false,
+            from: None,
+            leaf: false,
+            principals: Vec::new(),
+            targets: None,
+            dial: None,
+        };
+        let witness = PollWitness::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            Some(&fs.cert_der),
+            &config,
+        )
+        .map_err(|_| "denied")?;
+        let admission = Arc::new(LeafAdmission {
+            peers,
+            config,
+            hub: hub_name.to_owned(),
+            witness,
+            hub_targets: None,
+        });
+        let slot = Arc::new(
+            super::reserve_leaf_read(&fs, &control, &crate::observe_fed::read_slots(&fs))
+                .map_err(|e| e.text())?,
+        );
+        super::leaf_read(fs, admission, &control, slot)
+            .await
+            .map_err(|f| f.text())
+    }
+
+    pub fn validate_message_dto(
+        body: &[u8],
+        query: &str,
+        observe_public: bool,
+        targets: Option<Vec<String>>,
+    ) -> Result<(), &'static str> {
+        let control = super::Control {
+            id: "ctrl-1".to_owned(),
+            hub: "spiffe://test/host/hub/user/owner".to_owned(),
+            leaf: "spiffe://test/ns/leaves/sa/leaf".to_owned(),
+            collector: "spiffe://test/ns/observers/sa/collector".to_owned(),
+            collector_spki: None,
+            read: super::Kind::Message,
+            query: query.to_owned(),
+            remaining_ms: 1000,
+        };
+        let config = PeerConfig {
+            name: "collector".to_owned(),
+            address: String::new(),
+            pin: Some("pin".to_owned()),
+            ca: None,
+            identities: None,
+            allow: vec!["observe".to_owned()],
+            observe_labels: true,
+            observe_transcript: true,
+            observe_public,
+            observe_public_overrides: false,
+            from: None,
+            leaf: false,
+            principals: Vec::new(),
+            targets,
+            dial: None,
+        };
+        super::validate_dto(body, &control, &config, super::Transport::Queue).map_err(|f| f.text())
+    }
+    pub fn message_body_fixture_node() -> String {
+        super::identity_node("spiffe://test/ns/leaves/sa/leaf").unwrap()
+    }
     fn control_admission(
         fs: &Arc<FedState>,
         hub: &str,
@@ -2156,6 +2246,21 @@ fn message_query(query: &str) -> Result<crate::message_body::MessageQuery, Failu
     Ok(query)
 }
 
+fn reserve_leaf_read(
+    fs: &Arc<FedState>,
+    control: &Control,
+    slots: &Arc<Semaphore>,
+) -> Result<OwnedSemaphorePermit, Failure> {
+    let reservation = if control_is_public_read(control) {
+        crate::observe_fed::public_read_slots(fs).try_acquire_for(fs)
+    } else {
+        slots.clone().try_acquire_owned().ok()
+    };
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::observe_fed::test_hooks::controls(fs).read_decision(reservation.is_some());
+    reservation.ok_or(Failure::Busy)
+}
+
 fn control_is_public_read(control: &Control) -> bool {
     match control.read {
         Kind::Reply => {
@@ -2191,20 +2296,8 @@ pub(crate) async fn spawn_answer(
         .controls_received
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let deadline = Instant::now() + Duration::from_millis(control.remaining_ms.min(5000));
-    let admission = leaf_admit(fs, peers, hub, witness, &control, None).and_then(|admission| {
-        let reservation = if control_is_public_read(&control) {
-            crate::observe_fed::public_read_slots(fs)
-                .try_acquire_for(fs)
-                .ok_or(())
-        } else {
-            slots.clone().try_acquire_owned().map_err(|_| ())
-        };
-        #[cfg(any(test, feature = "test-hooks"))]
-        crate::observe_fed::test_hooks::controls(fs).read_decision(reservation.is_ok());
-        reservation
-            .map(|slot| (admission, slot))
-            .map_err(|_| Failure::Busy)
-    });
+    let admission = leaf_admit(fs, peers, hub, witness, &control, None)
+        .and_then(|admission| reserve_leaf_read(fs, &control, slots).map(|slot| (admission, slot)));
     let fs = fs.clone();
     let hub = hub.to_owned();
     match admission {
