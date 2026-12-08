@@ -567,9 +567,18 @@ async fn session(
                                     }
                                     _ => continue,
                                 };
-                                let audit = |outcome: &str| {
+                                let audit = |bytes: usize, outcome: &str| {
                                     if body_fetch {
                                         issuer.authority.audit_message_body_fetch(&record, &node, &message_id, outcome)
+                                    } else if community {
+                                        issuer.authority.audit_community_read(
+                                            &record,
+                                            "transcript",
+                                            &node,
+                                            &message_id,
+                                            bytes,
+                                            outcome,
+                                        )
                                     } else {
                                         issuer.authority.audit_transcript_fetch(&record, &node, &message_id, after, outcome)
                                     }
@@ -586,7 +595,7 @@ async fn session(
                                         && record.grants.allows_transcript_node(&node)
                                 };
                                 if !allowed {
-                                    let _ = audit("forbidden");
+                                    let _ = audit(0, "forbidden");
                                     if send_error(&mut socket, Some(id), Code::Forbidden, false).await.is_err() {
                                         break;
                                     }
@@ -601,7 +610,7 @@ async fn session(
                                         .map(|_| ())
                                 };
                                 if budget_ok.is_err() {
-                                    let _ = audit("rate_limited");
+                                    let _ = audit(0, "rate_limited");
                                     if send_error(&mut socket, Some(id), Code::RateLimited, false).await.is_err() {
                                         break;
                                     }
@@ -614,7 +623,7 @@ async fn session(
                                         .is_ok_and(|mask| mask.contains(n))
                                 };
                                 if masked(&node) {
-                                    let _ = audit("not_found_or_denied");
+                                    let _ = audit(0, "not_found_or_denied");
                                     if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() {
                                         break;
                                     }
@@ -683,7 +692,7 @@ async fn session(
                                 };
                                 match fetched {
                                     Ok(payload) => {
-                                        if community {
+                                        let wire_bytes = if community {
                                             let wire_bytes = payload.to_string().len();
                                             if hub
                                                 .budgets
@@ -694,7 +703,7 @@ async fn session(
                                                 )
                                                 .is_err()
                                             {
-                                                let _ = audit("rate_limited");
+                                                let _ = audit(0, "rate_limited");
                                                 if send_error(
                                                     &mut socket,
                                                     Some(id),
@@ -708,8 +717,11 @@ async fn session(
                                                 }
                                                 continue;
                                             }
-                                        }
-                                        if audit("ok").is_err() {
+                                            wire_bytes
+                                        } else {
+                                            0
+                                        };
+                                        if audit(wire_bytes, "ok").is_err() {
                                             if send_error(&mut socket, Some(id), Code::Internal, false)
                                                 .await
                                                 .is_err()
@@ -728,7 +740,7 @@ async fn session(
                                         } else {
                                             "unavailable"
                                         };
-                                        let _ = audit(outcome);
+                                        let _ = audit(0, outcome);
                                         if send_error(&mut socket, Some(id), code, false).await.is_err() {
                                             break;
                                         }

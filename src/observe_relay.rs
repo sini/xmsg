@@ -2407,12 +2407,19 @@ async fn leaf_read(
                     };
                     let held_count = held_items.len();
                     let mut released = Vec::with_capacity(held_count);
+                    let mut audited_keys = Vec::new();
                     for (item, held) in held_items {
+                        let item_keys = held.parties().to_vec();
                         if held
                             .release(&db, &config)
                             .map_err(|_| Failure::Unreachable)?
                         {
                             released.push(item);
+                            for k in item_keys {
+                                if !audited_keys.contains(&k) {
+                                    audited_keys.push(k);
+                                }
+                            }
                         }
                     }
                     if released.is_empty() {
@@ -2422,6 +2429,20 @@ async fn leaf_read(
                         payload.has_more = false;
                     }
                     payload.replies = released;
+                    let body_bytes = serde_json::to_vec(&payload).map_err(|_| Failure::Invalid)?;
+                    let now = crate::storage::now_epoch_secs();
+                    for k in &audited_keys {
+                        crate::public_selection::record_public_read(
+                            &db,
+                            &leaf_admission.config.name,
+                            &k.session_id,
+                            &k.generation,
+                            "ok",
+                            body_bytes.len(),
+                            now,
+                        )
+                        .map_err(|_| Failure::Unreachable)?;
+                    }
                     tracing::info!(
                         peer = %leaf_admission.config.name,
                         message_id = %query.message_id,
@@ -2430,7 +2451,7 @@ async fn leaf_read(
                         has_more = payload.has_more,
                         "observe public reply read via relay"
                     );
-                    return serde_json::to_vec(&payload).map_err(|_| Failure::Invalid);
+                    return Ok(body_bytes);
                 }
                 let payload = crate::observe_export::project_replies(
                     &scope,

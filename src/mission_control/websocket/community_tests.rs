@@ -2751,3 +2751,324 @@ mod u5a_budgets {
         );
     }
 }
+
+mod u5b_audit {
+    use super::viewer_tests::{connect, receive, send_json};
+    use super::*;
+    use crate::mission_control::public_projection::{Poll, PrivateCounterparty};
+    use crate::mission_control::upstream::TranscriptFetcher;
+
+    struct StaticPublicSource;
+
+    impl TranscriptFetcher for StaticPublicSource {
+        fn fetch_message_body<'a>(
+            &'a self,
+            _node: &'a str,
+            _message_id: &'a str,
+        ) -> crate::mission_control::upstream::MessageBodyFuture<'a> {
+            Box::pin(async { Err(crate::observe_collector_net::Error::Denied) })
+        }
+
+        fn fetch_replies<'a>(
+            &'a self,
+            _node: &'a str,
+            _message_id: &'a str,
+            _after: Option<i64>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            crate::observe_export::ExportRepliesResponse,
+                            crate::observe_collector_net::Error,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Err(crate::observe_collector_net::Error::Denied) })
+        }
+
+        fn fetch_public_replies<'a>(
+            &'a self,
+            node: &'a str,
+            message_id: &'a str,
+            _after: Option<i64>,
+            _private_counterparty: PrivateCounterparty,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            crate::observe_export::PublicRepliesResponse,
+                            crate::observe_collector_net::Error,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                Ok(crate::observe_export::PublicRepliesResponse {
+                    v: 2,
+                    node: node.to_owned(),
+                    message_id: message_id.to_owned(),
+                    replies: vec![crate::observe_export::PublicReplyItem {
+                        seq: 1,
+                        created_at: 100,
+                        text: "D1-CANARY-REPLY".into(),
+                        truncated: false,
+                        replier: "pub-agent".into(),
+                    }],
+                    has_more: false,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn d1_collector_community_reads_before_release_coalesce_and_prune() {
+        let oidc = Oidc::new_at(crate::storage::now_epoch_secs()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let mut settings = tests::config(&oidc.issuer());
+        settings.community.enable = true;
+        let issuer = tests::issuer_with_config(&oidc, &directory, false, settings).await;
+        issuer
+            .authority
+            .apply_community_providers(HashMap::from([("fixture".into(), "digest-1".into())]))
+            .unwrap();
+        let claims = VerifiedClaims {
+            provider: "https://community.fixture.test".into(),
+            iss: "https://community.fixture.test".into(),
+            sub: "d1-member".into(),
+            email: None,
+            email_verified: false,
+            hd: None,
+            groups: Vec::new(),
+            preferred_username: None,
+        };
+        let issued = issuer
+            .authority
+            .login_community("fixture", "digest-1", &claims)
+            .unwrap();
+        let cookie = format!("{SESSION_COOKIE}={}", issued.handle);
+        let fixture = Fixture::command_fixture(issuer.clone()).await;
+        let hub = fixture.command_read_hub();
+        hub.public_poll.send_replace(Arc::new(Poll {
+            nodes: vec![crate::mission_control::public_projection::tests::source(
+                "node-a",
+            )],
+        }));
+        hub.set_transcript_fetcher(Arc::new(StaticPublicSource));
+
+        let mut socket = connect(&fixture, &cookie).await.unwrap();
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":["public_roster"]}),
+        )
+        .await;
+        let _ = receive(&mut socket).await;
+
+        // Two reads in the same minute coalesce into one row in community_reads.
+        for id in [2u32, 3u32] {
+            send_json(
+                &mut socket,
+                json!({"v":1,"type":"transcript","id":id,"node":"node-a","message_id":"m-d1"}),
+            )
+            .await;
+            let frame = receive(&mut socket).await;
+            assert_eq!(frame["type"], "transcript", "{frame}");
+            assert!(frame.to_string().contains("D1-CANARY-REPLY"));
+        }
+
+        {
+            let state = issuer.authority.locked().unwrap();
+            let (rows, count, bytes): (i64, i64, i64) = state
+                .conn
+                .query_row(
+                    "SELECT COUNT(*), SUM(count), SUM(bytes) FROM community_reads
+                     WHERE principal=?1 AND path='transcript' AND node='node-a' AND target='m-d1' AND outcome='ok'",
+                    [&issued.record.principal],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(rows, 1, "reads in the same minute must coalesce");
+            assert_eq!(count, 2);
+            assert!(bytes > 0);
+            let owner_audit_rows: i64 = state
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM audit WHERE principal=?1 AND action='transcript_fetch'",
+                    [&issued.record.principal],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                owner_audit_rows, 0,
+                "community reads must not pollute owner audit"
+            );
+        }
+
+        // D-1 fault: fault community_reads -> zero bytes released!
+        {
+            let state = issuer.authority.locked().unwrap();
+            state
+                .conn
+                .execute_batch(
+                    "CREATE TRIGGER fault_community_reads BEFORE UPDATE ON community_reads
+                     BEGIN SELECT RAISE(ABORT, 'fault'); END;
+                     CREATE TRIGGER fault_community_reads_ins BEFORE INSERT ON community_reads
+                     BEGIN SELECT RAISE(ABORT, 'fault'); END;",
+                )
+                .unwrap();
+        }
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"transcript","id":4,"node":"node-a","message_id":"m-d1"}),
+        )
+        .await;
+        let faulted = receive(&mut socket).await;
+        assert_eq!(faulted["type"], "error", "{faulted}");
+        assert!(
+            !faulted.to_string().contains("D1-CANARY-REPLY"),
+            "D-1: zero bytes may be released when community_reads faults: {faulted}"
+        );
+
+        // Cleanup trigger and test 30-day retention + oldest-first cap + prune counter + withdrawal audit.
+        {
+            let state = issuer.authority.locked().unwrap();
+            state
+                .conn
+                .execute_batch(
+                    "DROP TRIGGER fault_community_reads;
+                     DROP TRIGGER fault_community_reads_ins;
+                     DELETE FROM community_reads;",
+                )
+                .unwrap();
+            let now = crate::storage::now_epoch_secs();
+            for (target, at) in [
+                ("old-31d", now - 31 * 86_400),
+                ("recent-1", now - 300),
+                ("recent-2", now - 200),
+                ("recent-3", now - 100),
+            ] {
+                state
+                    .conn
+                    .execute(
+                        "INSERT INTO community_reads(principal,path,node,target,minute,outcome,count,bytes,last_at)
+                         VALUES (?1,'transcript','node-a',?2,?3,'ok',1,100,?4)",
+                        rusqlite::params![&issued.record.principal, target, at / 60, at],
+                    )
+                    .unwrap();
+            }
+        }
+        let mut prune_cfg = issuer.config.community.clone();
+        prune_cfg.audit_retention_days = 30;
+        prune_cfg.audit_max_rows = 2;
+        let pruned = issuer
+            .authority
+            .prune_community_reads(&prune_cfg, crate::storage::now_epoch_secs())
+            .unwrap();
+        assert_eq!(pruned, 2, "must prune 31-day row + oldest excess row");
+        assert_eq!(issuer.authority.community_reads_pruned().unwrap(), 2);
+
+        issuer
+            .authority
+            .audit_public_withdrawal("node-a", "sess-a", "g1")
+            .unwrap();
+        let state = issuer.authority.locked().unwrap();
+        let remaining: Vec<String> = {
+            let mut stmt = state
+                .conn
+                .prepare("SELECT target FROM community_reads ORDER BY last_at ASC")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(remaining, vec!["recent-2", "recent-3"]);
+        let withdrawn_count: i64 = state
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM audit WHERE action='public_withdrawn' AND node='node-a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(withdrawn_count, 1);
+    }
+
+    #[test]
+    fn d1_node_public_read_audit_coalesce_prune_and_fault() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::public_selection::SCHEMA).unwrap();
+        let now = 1_700_000_000i64;
+        crate::public_selection::record_public_read(
+            &db,
+            "collector-a",
+            "sess-1",
+            "gen-1",
+            "ok",
+            128,
+            now,
+        )
+        .unwrap();
+        crate::public_selection::record_public_read(
+            &db,
+            "collector-a",
+            "sess-1",
+            "gen-1",
+            "ok",
+            256,
+            now + 5,
+        )
+        .unwrap();
+        let (rows, count, bytes): (i64, i64, i64) = db
+            .query_row(
+                "SELECT COUNT(*), SUM(count), SUM(bytes) FROM public_read_audit",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(count, 2);
+        assert_eq!(bytes, 384);
+
+        // Oldest-first + 30-day retention + prune counter
+        crate::public_selection::record_public_read(
+            &db,
+            "collector-a",
+            "sess-old",
+            "gen-old",
+            "ok",
+            64,
+            now - 31 * 86_400,
+        )
+        .unwrap();
+        crate::public_selection::record_public_read(
+            &db,
+            "collector-a",
+            "sess-2",
+            "gen-2",
+            "ok",
+            64,
+            now + 60,
+        )
+        .unwrap();
+        crate::public_selection::record_public_read(
+            &db,
+            "collector-a",
+            "sess-3",
+            "gen-3",
+            "ok",
+            64,
+            now + 120,
+        )
+        .unwrap();
+        let pruned =
+            crate::public_selection::prune_public_read_audit(&mut db, 30, 2, now + 120).unwrap();
+        assert_eq!(pruned, 2);
+        assert_eq!(
+            crate::public_selection::public_read_audit_pruned(&db).unwrap(),
+            2
+        );
+    }
+}

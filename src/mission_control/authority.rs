@@ -736,6 +736,29 @@ impl State {
         Ok(record.clone())
     }
 
+    pub(super) fn audit_community_read(
+        &self,
+        record: &Record,
+        path: &str,
+        node: &str,
+        target: &str,
+        bytes: usize,
+        outcome: &str,
+    ) -> Result<()> {
+        community::record_read(
+            &self.conn,
+            &community::CommunityRead {
+                principal: &record.principal,
+                path,
+                node,
+                target,
+                bytes,
+                outcome,
+                at: now(),
+            },
+        )
+    }
+
     pub(super) fn community_record(&self, id: &str) -> Result<Record> {
         let record = &self.records.get(id).ok_or(AuthorityError::Denied)?.record;
         if record.class != Class::Community
@@ -1640,6 +1663,52 @@ impl Authority {
             after,
             outcome,
         )
+    }
+
+    pub(crate) fn audit_community_read(
+        &self,
+        record: &Record,
+        path: &str,
+        node: &str,
+        target: &str,
+        bytes: usize,
+        outcome: &str,
+    ) -> Result<()> {
+        let state = self.locked()?;
+        state.audit_community_read(record, path, node, target, bytes, outcome)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prune_community_reads(&self, config: &CommunityConfig, at: i64) -> Result<usize> {
+        let mut state = self.locked()?;
+        let tx = state
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let pruned = community::prune_reads(&tx, config, at)?;
+        tx.commit()?;
+        Ok(pruned)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn community_reads_pruned(&self) -> Result<u64> {
+        let state = self.locked()?;
+        community::reads_pruned(&state.conn)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn audit_public_withdrawal(
+        &self,
+        node: &str,
+        session_id: &str,
+        generation: &str,
+    ) -> Result<()> {
+        let state = self.locked()?;
+        state.conn.execute(
+            "INSERT INTO audit(at, action, node, on_behalf_of, outcome)
+             VALUES (?1, 'public_withdrawn', ?2, ?3, ?4)",
+            params![now(), node, session_id, generation],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn audit_message_body_fetch(
