@@ -397,9 +397,9 @@ pub(crate) fn validate_outcome_body(bytes: &[u8]) -> Result<(), &'static str> {
         if obj.len() != 2 {
             return Err("malformed");
         }
-        if obj.contains_key("reply") {
-            Ok(())
-        } else if obj.get("outcome").and_then(|v| v.as_str()) == Some("effect_unknown") {
+        if obj.contains_key("reply")
+            || obj.get("outcome").and_then(|v| v.as_str()) == Some("effect_unknown")
+        {
             Ok(())
         } else {
             Err("malformed")
