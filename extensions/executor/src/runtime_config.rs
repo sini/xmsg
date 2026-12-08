@@ -423,7 +423,11 @@ impl RuntimeConfig {
     }
 
     /// Why the multiplexer settings are refused, named for `check-config`; `None` when valid.
-    pub fn multiplexer_refusal(&self) -> Option<String> {
+    pub fn is_dangerously_skip_permissions_flag(arg: &str) -> bool {
+        arg.trim_start_matches('-').split('=').next() == Some("dangerously-skip-permissions")
+    }
+
+    fn multiplexer_refusal(&self) -> Option<String> {
         use crate::protocol::{EnvironmentBackend, MultiplexerKind};
         let mut seen = std::collections::HashSet::new();
         for m in &self.multiplexers {
@@ -471,7 +475,7 @@ impl RuntimeConfig {
                 && self.program_for(&d.resolved).ok().is_some_and(|p| {
                     p.arguments
                         .iter()
-                        .any(|arg| arg.split('=').next() == Some("--dangerously-skip-permissions"))
+                        .any(|arg| Self::is_dangerously_skip_permissions_flag(arg))
                 })
             {
                 return Some(format!(
@@ -558,9 +562,9 @@ impl RuntimeConfig {
                 Some(t)
                     if d.resolved.harness == crate::protocol::Harness::Agy
                         && d.resolved.profile.mode != crate::capability::TrustProfile::Unsafe
-                        && t.arguments.iter().any(|arg| {
-                            arg.split('=').next() == Some("--dangerously-skip-permissions")
-                        }) =>
+                        && t.arguments
+                            .iter()
+                            .any(|arg| Self::is_dangerously_skip_permissions_flag(arg)) =>
                 {
                     return Some(format!(
                         "team {} needs an owner-selected unsafe profile to skip agy permissions",
@@ -1437,12 +1441,24 @@ mod tests {
         ]))
         .unwrap();
         config.control.defaults = vec![default_team.clone()];
-        let err = config.validate_detailed().unwrap_err();
-        assert!(
-            err.contains("needs an owner-selected unsafe profile to skip agy permissions"),
-            "got: {err}"
-        );
-        assert_eq!(config.validate(), Err(ErrorCode::InvalidConfiguration));
+        for flag in [
+            "--dangerously-skip-permissions",
+            "-dangerously-skip-permissions",
+            "--dangerously-skip-permissions=true",
+            "-dangerously-skip-permissions=true",
+        ] {
+            config.programs[0].arguments = vec!["acp".into(), flag.into()];
+            let err = config.validate_detailed().unwrap_err();
+            assert!(
+                err.contains("needs an owner-selected unsafe profile to skip agy permissions"),
+                "flag {flag} got: {err}"
+            );
+            assert_eq!(
+                config.validate(),
+                Err(ErrorCode::InvalidConfiguration),
+                "flag {flag}"
+            );
+        }
 
         // Removing --dangerously-skip-permissions from the SAFE profile validates cleanly.
         config.programs[0].arguments = vec!["acp".into()];
