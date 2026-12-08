@@ -483,6 +483,7 @@
   "supervisor::tests::amendment_19_cleanup_stopped_never_reclaims_inherited_worktree",
   "supervisor::tests::an_expired_parked_permission_request_is_cancelled_and_recorded",
   "supervisor::tests::artemis_delegations_filtered_by_current_policy_on_replace",
+  "supervisor::tests::asserted_spawn_lead_has_no_binding_or_inbox_delivery",
   "supervisor::tests::authenticated_event_cursor_reconnect_is_bounded_and_monotonic",
   "supervisor::tests::broker_crash_after_spawn_reconciles_live_supervisor_without_relaunch",
   "supervisor::tests::broker_crash_before_spawn_recovers_reserved_lease_without_double_creation",
