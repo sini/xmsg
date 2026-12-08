@@ -183,7 +183,7 @@ async fn u6p_public_body_requires_its_own_consent_and_source_audit() {
     let public = obs(&dir, "public-sender", "g1", "pub/proj");
     {
         let mut db = fed.db.lock().unwrap();
-        public_selection::reconcile(&mut db, &cfg, &[public.clone()], 100).unwrap();
+        public_selection::reconcile(&mut db, &cfg, std::slice::from_ref(&public), 100).unwrap();
         xmsg::message_body::install(&db, Some(3600)).unwrap();
         let now = xmsg::storage::now_epoch_secs();
         for id in ["eligible", "owner-only"] {
