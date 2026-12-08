@@ -8761,6 +8761,8 @@ fn spawned_lead_replays_and_notices_prefer_the_live_bound_address() {
     use crate::teammate_stall::{notify_one_at_with_liveness, record, Reason};
     for default in [None, Some("default@fixture.node")] {
         let mut f = fixture();
+        f.config.stall_notice_limits.per_session = 2;
+        f.config.stall_notice_limits.attempts = 2;
         for grant in &mut f.config.grants {
             grant.principal = crate::auth::OWNER_PRINCIPAL.into();
         }
@@ -8850,11 +8852,48 @@ fn spawned_lead_replays_and_notices_prefer_the_live_bound_address() {
         }
         assert_eq!(keys.len(), 2);
         assert_eq!(keys[0], keys[1]);
-        record_exit(&id, "lost", 108);
+        let set_attempted = |value: Option<i64>| {
+            let journal = service.journal.lock().unwrap();
+            assert_eq!(
+                journal
+                    .db
+                    .execute(
+                        "UPDATE teammate_stalls SET attempted=?1 WHERE attempts=2",
+                        [value]
+                    )
+                    .unwrap(),
+                1,
+                "bound notice attempt count changed"
+            );
+        };
+        // Simulate a crash after recording the last attempt and before writing its outcome.
+        set_attempted(None);
+        notify_one_at_with_liveness(&service, 118, &mut |_| Some(true), &mut |_, _, _| {
+            panic!("bound notice bypassed the attempt cap")
+        })
+        .unwrap();
+        set_attempted(Some(1));
+        if let Some(default) = default {
+            f.config.stall_leads.insert("team-a".into(), default.into());
+            f.config.revision += 1;
+            service
+                .admin(
+                    peer(),
+                    OWNER,
+                    crate::control::AdminCommand::ReplacePolicy {
+                        request_id: "restore-team-default".into(),
+                        expected_revision: f.config.revision - 1,
+                        configuration: f.config.clone(),
+                    },
+                    119,
+                )
+                .unwrap();
+        }
+        record_exit(&id, "lost", 119);
         let mut checked = false;
         notify_one_at_with_liveness(
             &service,
-            109,
+            120,
             &mut |address| {
                 assert_eq!(address, lead);
                 checked = true;
@@ -8864,8 +8903,13 @@ fn spawned_lead_replays_and_notices_prefer_the_live_bound_address() {
         )
         .unwrap();
         assert!(checked);
-        notify_one_at_with_liveness(&service, 120, &mut |_| Some(true), &mut |_, _, _| {
+        notify_one_at_with_liveness(&service, 135, &mut |_| Some(true), &mut |_, _, _| {
             panic!("suppressed notice was retried")
+        })
+        .unwrap();
+        record_exit(&id, "over-session-budget", 141);
+        notify_one_at_with_liveness(&service, 142, &mut |_| Some(true), &mut |_, _, _| {
+            panic!("bound notice bypassed the session cap")
         })
         .unwrap();
         let mut replacement = id.clone();
@@ -8891,8 +8935,8 @@ fn spawned_lead_replays_and_notices_prefer_the_live_bound_address() {
                 0
             );
         }
-        record_exit(&replacement, "replacement", 121);
-        notify_one_at_with_liveness(&service, 122, &mut |_| Some(true), &mut |_, _, _| {
+        record_exit(&replacement, "replacement", 143);
+        notify_one_at_with_liveness(&service, 144, &mut |_| Some(true), &mut |_, _, _| {
             panic!("replacement inherited the earlier binding")
         })
         .unwrap();
@@ -8904,6 +8948,7 @@ fn asserted_spawn_lead_has_no_binding_or_inbox_delivery() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let mut f = fixture();
+    f.config.stall_notice_limits.attempts = 1;
     for grant in &mut f.config.grants {
         grant.principal = crate::auth::OWNER_PRINCIPAL.into();
     }
@@ -8946,7 +8991,7 @@ fn asserted_spawn_lead_has_no_binding_or_inbox_delivery() {
         }
         (inbox, child)
     };
-    let (caller_inbox, _caller) = start_inbox(caller);
+    let (caller_inbox, caller_process) = start_inbox(caller);
     let (asserted_inbox, _asserted) = start_inbox(asserted);
     let caller = format!("{caller}@{}", bus.node);
     let asserted = format!("{asserted}@{}", bus.node);
@@ -9036,7 +9081,7 @@ fn asserted_spawn_lead_has_no_binding_or_inbox_delivery() {
     });
 
     let now = crate::runtime_process::unix_now().unwrap();
-    let bindings: Vec<String> = {
+    let (bindings, caller_execution) = {
         let mut journal = service.journal.lock().unwrap();
         let bindings: Vec<String> = journal
             .db
@@ -9046,14 +9091,25 @@ fn asserted_spawn_lead_has_no_binding_or_inbox_delivery() {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        for admission in 1..=bindings.len() as i64 {
-            let id = journal.reserve_launch(admission, now).unwrap().identity;
+        let mut caller_execution = None;
+        for (index, address) in bindings.iter().enumerate() {
+            let id = journal
+                .reserve_launch(index as i64 + 1, now)
+                .unwrap()
+                .identity;
             journal.mark_exited(&id, 0, now).unwrap();
+            if address == &caller {
+                caller_execution = Some(id);
+            }
         }
-        bindings
+        (bindings, caller_execution.unwrap())
     };
     let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
-    let worker = std::thread::spawn(move || crate::teammate_stall::run_notices(service, bus, stop));
+    let worker = {
+        let service = service.clone();
+        let bus = bus.clone();
+        std::thread::spawn(move || crate::teammate_stall::run_notices(service, bus, stop))
+    };
     let deadline = Instant::now() + Duration::from_secs(7);
     let asserted_admitted = bindings.contains(&asserted);
     while (!caller_inbox.is_file() || (asserted_admitted && !asserted_inbox.is_file()))
@@ -9078,6 +9134,49 @@ fn asserted_spawn_lead_has_no_binding_or_inbox_delivery() {
         .filter(|line| line.contains("Executor attention:"))
         .count();
     assert_eq!(asserted_deliveries, 0, "asserted address received a notice");
-    assert_eq!(bindings, vec![caller]);
+    assert_eq!(bindings, vec![caller.clone()]);
     assert_eq!(refused["structuredContent"]["code"], "invalid_lead");
+
+    drop(caller_process);
+    let now = crate::runtime_process::unix_now().unwrap();
+    {
+        let journal = service.journal.lock().unwrap();
+        crate::teammate_stall::record(
+            &journal.db,
+            &caller_execution,
+            crate::teammate_stall::Reason::ProcessExit,
+            "lost-registration",
+            now,
+        )
+        .unwrap();
+    }
+    let attempted = || {
+        let journal = service.journal.lock().unwrap();
+        journal
+            .db
+            .query_row(
+                "SELECT attempted FROM teammate_stalls WHERE session_id=?1 ORDER BY rowid DESC LIMIT 1",
+                [&caller_execution.session_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .unwrap()
+    };
+    stop.store(false, Ordering::Release);
+    let worker = {
+        let service = service.clone();
+        std::thread::spawn(move || crate::teammate_stall::run_notices(service, bus, stop))
+    };
+    let deadline = Instant::now() + Duration::from_secs(7);
+    while attempted().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    stop.store(true, Ordering::Release);
+    worker.join().unwrap();
+    assert_eq!(
+        attempted(),
+        Some(2),
+        "the worker must suppress an absent binding"
+    );
+    assert_eq!(fs::read_to_string(&caller_inbox).unwrap(), received);
+    assert!(!asserted_inbox.exists());
 }
