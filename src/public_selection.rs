@@ -1113,9 +1113,11 @@ fn live_generation_for_session(
     conn: &Connection,
     proc_root: &Path,
     session_id: &str,
+    attested: Option<(&str, u32)>,
 ) -> rusqlite::Result<Option<String>> {
     struct GenerationRow {
         gen: String,
+        harness: String,
         live: i64,
         pid: Option<i64>,
         proc_start: Option<String>,
@@ -1123,7 +1125,7 @@ fn live_generation_for_session(
     }
     let row = conn
         .query_row(
-            "SELECT generation, live, pid, proc_start, boot_id FROM public_generations WHERE session_id=?1 ORDER BY recorded_at DESC, rowid DESC LIMIT 1",
+            "SELECT generation, live, pid, proc_start, boot_id, harness FROM public_generations WHERE session_id=?1 ORDER BY recorded_at DESC, rowid DESC LIMIT 1",
             params![session_id],
             |r| {
                 Ok(GenerationRow {
@@ -1132,12 +1134,14 @@ fn live_generation_for_session(
                     pid: r.get(2)?,
                     proc_start: r.get(3)?,
                     boot_id: r.get(4)?,
+                    harness: r.get(5)?,
                 })
             },
         )
         .optional()?;
     let Some(GenerationRow {
         gen,
+        harness,
         live,
         pid,
         proc_start,
@@ -1154,6 +1158,9 @@ fn live_generation_for_session(
     else {
         return Ok(None);
     };
+    if attested.is_some_and(|(kind, owner_pid)| kind != harness || owner_pid != pid) {
+        return Ok(None);
+    }
     let Some(current_boot) = boot_id_for_proc_root(proc_root) else {
         return Ok(None);
     };
@@ -1192,7 +1199,7 @@ pub fn active_keys_for_sessions_with_proc_root(
         if session_id.is_empty() {
             continue;
         }
-        let Some(gen) = live_generation_for_session(conn, proc_root, session_id)? else {
+        let Some(gen) = live_generation_for_session(conn, proc_root, session_id, None)? else {
             continue;
         };
         if stmt.exists(params![session_id, &gen])? {
@@ -1233,7 +1240,7 @@ pub fn stamp_record_for_sessions_with_proc_root(
         if session_id.is_empty() {
             continue;
         }
-        if let Some(gen) = live_generation_for_session(conn, proc_root, session_id)? {
+        if let Some(gen) = live_generation_for_session(conn, proc_root, session_id, None)? {
             rec_stmt.execute(params![record, session_id, gen])?;
         }
     }
@@ -1242,6 +1249,41 @@ pub fn stamp_record_for_sessions_with_proc_root(
         return Ok(0);
     }
     stamp(conn, record, &keys)
+}
+
+/// Records only the live generations of the actual local sender and resolved addressee.
+pub(crate) fn stamp_record_for_attested_parties<'a>(
+    conn: &Connection,
+    proc_root: &Path,
+    record: &str,
+    parties: impl IntoIterator<Item = Option<&'a crate::registry::Session>>,
+) -> rusqlite::Result<()> {
+    if stored_config(conn)?.is_none() {
+        return Ok(());
+    }
+    let mut keys = Vec::new();
+    for session in parties.into_iter().flatten() {
+        if session.pid <= 1 {
+            continue;
+        }
+        let Some(generation) = live_generation_for_session(
+            conn,
+            proc_root,
+            &session.session_id,
+            Some((&session.harness, session.pid)),
+        )?
+        else {
+            continue;
+        };
+        let key = Key::new(&session.session_id, generation);
+        conn.execute(
+            "INSERT OR IGNORE INTO public_party_generations(record,session_id,generation) VALUES (?1,?2,?3)",
+            params![record, key.session_id, key.generation],
+        )?;
+        keys.push(key);
+    }
+    stamp(conn, record, &keys)?;
+    Ok(())
 }
 
 /// Returns candidate `(session_id, generation)` keys for `record` and `sessions`: stamped keys

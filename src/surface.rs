@@ -3104,6 +3104,13 @@ async fn deliver_send(
         }
     };
 
+    let capture_on_local_resolution = matches!(&dest, Dest::Local);
+    let body_sender = match sender {
+        Sender::Session(session) => Some(session),
+        Sender::Anonymous(_) => None,
+    };
+    let proc_root = &state.agy_config.proc_root;
+
     // The record is written before anything is delivered, so a failure to write it fails
     // the send with nothing delivered; once delivered, its completion is bookkeeping that
     // cannot fail the send (a key settled `failed` would deliver it again).
@@ -3134,7 +3141,18 @@ async fn deliver_send(
             },
         )
         .map_err(db_err)?;
-        crate::message_body::capture(&tx, &message_id, text, now).map_err(db_err)?;
+        if !capture_on_local_resolution {
+            crate::message_body::capture_send(
+                &tx,
+                proc_root,
+                &message_id,
+                text,
+                now,
+                body_sender,
+                None,
+            )
+            .map_err(db_err)?;
+        }
         let held_downstream = attachments::list_rows(&tx, &message_id)?
             .first()
             .map(|r| r.downstream.clone())
@@ -3177,6 +3195,12 @@ async fn deliver_send(
                         &target.session().session_id,
                         target.recipient_harness(),
                     ).map_err(db_err)?;
+                    if capture_on_local_resolution {
+                        let local_addressee = (!target.is_parked()).then(|| target.session());
+                        crate::message_body::capture_send(
+                            &tx, proc_root, &message_id, text, now, body_sender, local_addressee,
+                        ).map_err(db_err)?;
+                    }
                     if awaits_reply {
                         crate::awaited_reply::open(&tx, &message_id).map_err(db_err)?;
                     }

@@ -22,6 +22,18 @@ CREATE TABLE IF NOT EXISTS message_bodies (
     truncated INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_message_bodies_created_at ON message_bodies(created_at);
+CREATE TRIGGER IF NOT EXISTS message_body_public_consent_deleted
+AFTER DELETE ON message_bodies
+BEGIN
+    DELETE FROM public_stamps WHERE record='body:' || OLD.message_id;
+    DELETE FROM public_party_generations WHERE record='body:' || OLD.message_id;
+END;
+CREATE TRIGGER IF NOT EXISTS message_body_public_consent_replaced
+AFTER UPDATE OF created_at, text, truncated ON message_bodies
+BEGIN
+    DELETE FROM public_stamps WHERE record='body:' || OLD.message_id;
+    DELETE FROM public_party_generations WHERE record='body:' || OLD.message_id;
+END;
 CREATE TABLE IF NOT EXISTS message_body_policy (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     retention_secs INTEGER NOT NULL
@@ -74,15 +86,51 @@ pub fn capture(
     text: &str,
     created_at: i64,
 ) -> rusqlite::Result<()> {
+    store(conn, message_id, text, created_at).map(|_| ())
+}
+
+pub(crate) fn capture_send(
+    conn: &Connection,
+    proc_root: &std::path::Path,
+    message_id: &str,
+    text: &str,
+    created_at: i64,
+    sender: Option<&crate::registry::Session>,
+    local_addressee: Option<&crate::registry::Session>,
+) -> rusqlite::Result<()> {
+    if store(conn, message_id, text, created_at)? {
+        crate::public_selection::stamp_record_for_attested_parties(
+            conn,
+            proc_root,
+            &format!("body:{message_id}"),
+            [sender, local_addressee],
+        )?;
+    }
+    Ok(())
+}
+
+fn store(
+    conn: &Connection,
+    message_id: &str,
+    text: &str,
+    created_at: i64,
+) -> rusqlite::Result<bool> {
     if retention(conn)?.is_none() {
-        return Ok(());
+        return Ok(false);
     }
     let (text, truncated) = truncate(text);
-    conn.execute(
-        "INSERT OR REPLACE INTO message_bodies(message_id, created_at, text, truncated) VALUES (?1, ?2, ?3, ?4)",
+    let inserted = conn.execute(
+        "INSERT INTO message_bodies(message_id, created_at, text, truncated) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(message_id) DO NOTHING",
         params![message_id, created_at, text, truncated],
-    )?;
-    Ok(())
+    )? != 0;
+    if !inserted {
+        // An earlier attempt's capture time or parties cannot authorize replacement bytes.
+        conn.execute(
+            "UPDATE message_bodies SET created_at=?2,text=?3,truncated=?4 WHERE message_id=?1",
+            params![message_id, created_at, text, truncated],
+        )?;
+    }
+    Ok(inserted)
 }
 
 /// Drops the body of a send that was not delivered, with its message record.
@@ -291,9 +339,7 @@ mod tests {
         assert_eq!(count(&conn), 1);
     }
 
-    /// Sends through the bus to `to`; "pi-msgbody" is a live pi session (this test process).
-    #[cfg(target_os = "linux")]
-    async fn send_through_the_bus(capture_on: bool, to: &str, text: &str) -> Connection {
+    fn body_bus(capture_on: bool) -> (tempfile::TempDir, std::sync::Arc<crate::http::AppState>) {
         use std::sync::{atomic::AtomicU64, Arc, Mutex};
         let conn = db();
         install(&conn, capture_on.then_some(DEFAULT_RETENTION_SECS)).unwrap();
@@ -321,6 +367,14 @@ mod tests {
             long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             fed_state: None,
         });
+        (dir, state)
+    }
+
+    /// Sends through the bus to `to`; "pi-msgbody" is a live pi session (this test process).
+    #[cfg(target_os = "linux")]
+    async fn send_through_the_bus(capture_on: bool, to: &str, text: &str) -> Connection {
+        use std::sync::Arc;
+        let (_dir, state) = body_bus(capture_on);
         let pid = std::process::id();
         let start =
             crate::process::starttime(std::path::Path::new(crate::process::LIVE_PROC_ROOT), pid)
@@ -377,6 +431,199 @@ mod tests {
         // A send that is not delivered leaves neither its record nor its body.
         let failed = send_through_the_bus(true, "nobody-here", "MSGBODY_SEND_BODY").await;
         assert_eq!(count(&failed), 0, "an undelivered send kept its body");
+    }
+
+    #[tokio::test]
+    async fn public_body_stamps_only_its_attested_parties_at_capture() {
+        use crate::{
+            public_selection::{self, Config, Harness, Key, Observation},
+            registry::{Session, SessionsQuery},
+            surface::{send, Sender},
+        };
+        const PUBLIC: &str = "11111111-1111-4111-8111-111111111111";
+        const PRIVATE: &str = "22222222-2222-4222-8222-222222222222";
+        const OTHER: &str = "33333333-3333-4333-8333-333333333333";
+
+        for capture_on in [true, false] {
+            let (dir, state) = body_bus(capture_on);
+            let shared = dir.path().join("shared");
+            let private = dir.path().join("private");
+            for root_dir in [&shared, &private] {
+                std::fs::create_dir(root_dir).unwrap();
+            }
+            let shared = shared.canonicalize().unwrap();
+            let private = private.canonicalize().unwrap();
+            let pid = std::process::id();
+            let proc_root = &state.agy_config.proc_root;
+            let start = crate::process::starttime(proc_root, pid).unwrap();
+            let boot = crate::process_identity::launch_boot_id().unwrap();
+            let mut config: Config = serde_json::from_value(serde_json::json!({
+                "public_roots":[shared],
+            }))
+            .unwrap();
+            let observations: Vec<_> = [PUBLIC, PRIVATE, OTHER]
+                .into_iter()
+                .map(|id| {
+                    state.agy_store.write().unwrap().insert(
+                        id.into(),
+                        crate::agy::AgySessionInfo::new(id.into(), pid, start.clone(), None),
+                    );
+                    Observation {
+                        harness: Harness::Agy,
+                        key: Key::new(id, "generation-1"),
+                        tuple: format!("fixture-{id}"),
+                        cwd: if id == PUBLIC {
+                            shared.clone()
+                        } else {
+                            private.clone()
+                        },
+                        name: id.into(),
+                        ancestors: vec![],
+                        position: None,
+                        pid: Some(pid),
+                        proc_start: Some(start.clone()),
+                        boot_id: Some(boot.clone()),
+                    }
+                })
+                .collect();
+            let now = crate::storage::now_epoch_secs();
+            public_selection::reconcile(&mut state.db.lock().unwrap(), &config, &observations, now)
+                .unwrap();
+            let sessions = crate::agy::list_agy_sessions(
+                &state.agy_config,
+                &state.agy_store,
+                &SessionsQuery::default(),
+            );
+            let caller = |id| -> Session {
+                sessions
+                    .iter()
+                    .find(|session| session.session_id == id)
+                    .unwrap()
+                    .clone()
+            };
+            let outbound = send(
+                &state,
+                &Sender::Session(caller(PUBLIC)),
+                PRIVATE,
+                "outbound",
+                None,
+            )
+            .await
+            .unwrap();
+            let inbound = send(
+                &state,
+                &Sender::Session(caller(PRIVATE)),
+                PUBLIC,
+                "inbound",
+                None,
+            )
+            .await
+            .unwrap();
+            let same_thread = send(
+                &state,
+                &Sender::Session(caller(PRIVATE)),
+                OTHER,
+                "private exchange",
+                None,
+            )
+            .await
+            .unwrap();
+            let mut stale_sender = caller(PUBLIC);
+            stale_sender.pid = pid.saturating_add(1);
+            let stale = send(
+                &state,
+                &Sender::Session(stale_sender),
+                PRIVATE,
+                "stale sender",
+                None,
+            )
+            .await
+            .unwrap();
+
+            let mut db = state.db.lock().unwrap();
+            db.execute(
+                "UPDATE messages SET thread_id=?1 WHERE id=?2",
+                params![outbound.message_id, same_thread.message_id],
+            )
+            .unwrap();
+            let record = |id: &str| format!("body:{id}");
+            let stamped = |db: &Connection, id: &str| -> Vec<String> {
+                db.prepare(
+                    "SELECT session_id FROM public_stamps WHERE record=?1 ORDER BY session_id",
+                )
+                .unwrap()
+                .query_map([record(id)], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+            };
+            for message in [&outbound, &inbound] {
+                assert_eq!(
+                    stamped(&db, &message.message_id),
+                    if capture_on { vec![PUBLIC] } else { vec![] }
+                );
+            }
+            for message in [&same_thread, &stale] {
+                assert!(stamped(&db, &message.message_id).is_empty());
+            }
+            let parties = public_selection::candidate_keys_for_parties(
+                &db,
+                &record(&inbound.message_id),
+                &[PUBLIC, PRIVATE, OTHER],
+            )
+            .unwrap();
+            assert_eq!(parties.len(), if capture_on { 2 } else { 0 });
+            assert!(!parties.contains(&Key::new(OTHER, "generation-1")));
+            if capture_on {
+                assert!(parties.contains(&Key::new(PUBLIC, "generation-1")));
+                assert!(parties.contains(&Key::new(PRIVATE, "generation-1")));
+            }
+            config.public_roots.push(private);
+            public_selection::reconcile(&mut db, &config, &observations, now + 1).unwrap();
+            assert!(stamped(&db, &same_thread.message_id).is_empty());
+            assert!(stamped(&db, &stale.message_id).is_empty());
+            public_selection::stamp(&db, "msg:imported-body", &[observations[0].key.clone()])
+                .unwrap();
+            capture(&db, "imported-body", "owner-only copy", now).unwrap();
+            assert!(stamped(&db, "imported-body").is_empty());
+            assert!(public_selection::candidate_keys_for_parties(
+                &db,
+                &record("imported-body"),
+                &[PUBLIC],
+            )
+            .unwrap()
+            .is_empty());
+            assert_eq!(count(&db), if capture_on { 5 } else { 0 });
+
+            // Deletion or replacement invalidates the old capture's proof.
+            forget(&db, &inbound.message_id).unwrap();
+            assert!(stamped(&db, &inbound.message_id).is_empty());
+            assert!(public_selection::candidate_keys_for_parties(
+                &db,
+                &record(&inbound.message_id),
+                &[PUBLIC, PRIVATE],
+            )
+            .unwrap()
+            .is_empty());
+            capture_send(
+                &db,
+                proc_root,
+                &outbound.message_id,
+                "replacement bytes",
+                now + 1,
+                Some(&caller(PUBLIC)),
+                Some(&caller(PRIVATE)),
+            )
+            .unwrap();
+            assert!(stamped(&db, &outbound.message_id).is_empty());
+            assert!(public_selection::candidate_keys_for_parties(
+                &db,
+                &record(&outbound.message_id),
+                &[PUBLIC, PRIVATE],
+            )
+            .unwrap()
+            .is_empty());
+        }
     }
 
     #[test]
