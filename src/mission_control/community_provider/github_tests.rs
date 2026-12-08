@@ -5,6 +5,7 @@ use axum::{Json, Router};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 struct Canaries {
     access: String,
@@ -34,6 +35,8 @@ struct Mock {
     organizations: Mutex<Vec<Value>>,
     requests: AtomicUsize,
     org_reads: AtomicUsize,
+    exchange_delay_ms: AtomicUsize,
+    user_reads: AtomicUsize,
 }
 
 async fn authorize(
@@ -86,6 +89,10 @@ async fn token(
     let reply = mock.token_reply.lock().unwrap().clone().unwrap_or_else(|| {
         json!({"access_token":mock.canaries.access,"refresh_token":mock.canaries.refresh,"token_type":"bearer"})
     });
+    tokio::time::sleep(Duration::from_millis(
+        mock.exchange_delay_ms.load(Ordering::SeqCst) as u64,
+    ))
+    .await;
     Ok(Json(reply))
 }
 
@@ -106,6 +113,11 @@ async fn user(
     headers: header::HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     bearer(&mock, &headers)?;
+    mock.user_reads.fetch_add(1, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(
+        mock.exchange_delay_ms.load(Ordering::SeqCst) as u64,
+    ))
+    .await;
     Ok(Json(mock.user.lock().unwrap().clone()))
 }
 
@@ -172,6 +184,8 @@ impl Fixture {
             organizations: Mutex::new(vec![json!({"id":9001,"login":"fixture-org"})]),
             requests: AtomicUsize::new(0),
             org_reads: AtomicUsize::new(0),
+            exchange_delay_ms: AtomicUsize::new(0),
+            user_reads: AtomicUsize::new(0),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -480,4 +494,39 @@ async fn u1o_rejects_invalid_identity_token_type_and_callback_issuer() {
     assert_eq!(f.mock.requests.load(Ordering::SeqCst), before);
     assert_eq!(f.login().await.0, StatusCode::OK);
     assert_eq!(f.mock.org_reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn u1o_exchange_deadline_spans_multiple_github_requests() {
+    let f = Fixture::new(false).await;
+    assert_eq!(f.login().await.0, StatusCode::OK);
+
+    // Each response fits its own 10 s HTTP deadline, but the exchange cannot wait for both.
+    f.mock.exchange_delay_ms.store(6_000, Ordering::SeqCst);
+    let (status, handle, _) = tokio::time::timeout(Duration::from_secs(20), f.login())
+        .await
+        .expect("mock callback did not settle");
+    assert_eq!(f.mock.requests.load(Ordering::SeqCst), 2);
+    assert_eq!(f.mock.user_reads.load(Ordering::SeqCst), 2);
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "exchange exceeded 10 s");
+    assert!(handle.is_none());
+}
+
+#[tokio::test]
+async fn u1o_github_response_cap_counts_body_bytes() {
+    let f = Fixture::new(false).await;
+    for (size, expected) in [
+        (64 * 1024, StatusCode::OK),
+        (64 * 1024 + 1, StatusCode::UNAUTHORIZED),
+    ] {
+        let mut user = json!({"id":42,"login":"fixture","padding":""});
+        let overhead = serde_json::to_vec(&user).unwrap().len();
+        user["padding"] = json!("x".repeat(size - overhead));
+        assert_eq!(serde_json::to_vec(&user).unwrap().len(), size);
+        *f.mock.user.lock().unwrap() = user;
+        let (status, handle, _) = f.login().await;
+        assert_eq!(status, expected, "response body of {size} bytes");
+        assert_eq!(handle.is_some(), expected == StatusCode::OK);
+    }
+    assert_eq!(f.mock.user_reads.load(Ordering::SeqCst), 2);
 }
