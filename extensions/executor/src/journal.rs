@@ -1109,13 +1109,15 @@ impl Journal {
                 truncated = true;
                 break;
             }
-            let (status, _) = crate::execution::journal_reports(
+            let (mut status, _) = crate::execution::journal_reports(
                 &tx,
                 &Target::Session {
                     session_id: session_id.clone(),
                 },
                 now,
             )?;
+            // The profile label belongs to the direct Status and Result replies.
+            status.trust_profile = None;
             let pre_launch_failure = crate::execution::pre_launch_failure(&tx, &session_id)?;
             let resolved_raw: String = tx
                 .query_row(

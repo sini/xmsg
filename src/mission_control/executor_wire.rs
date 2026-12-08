@@ -2030,14 +2030,16 @@ mod tests {
         assert_eq!(reply.list.as_ref().unwrap().sessions.len(), 1);
 
         let mut labelled: serde_json::Value = serde_json::from_str(raw).unwrap();
-        labelled["list"]["sessions"][0]["status"]["trust_profile"] = serde_json::json!("unsafe");
+        let mut status = labelled["list"]["sessions"][0]["status"].take();
+        status["trust_profile"] = serde_json::json!("unsafe");
+        labelled["status"] = status;
+        labelled["list"] = serde_json::Value::Null;
         let reply: ControlReply = serde_json::from_value(labelled.clone()).unwrap();
         assert!(matches!(
-            reply.list.unwrap().sessions[0].status.trust_profile,
+            reply.status.unwrap().trust_profile,
             Some(TrustProfile::Unsafe)
         ));
-        labelled["list"]["sessions"][0]["status"]["trust_profile"] =
-            serde_json::json!("unrecognized");
+        labelled["status"]["trust_profile"] = serde_json::json!("unrecognized");
         assert!(serde_json::from_value::<ControlReply>(labelled).is_err());
 
         let extra =
