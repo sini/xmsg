@@ -2108,7 +2108,19 @@ impl Registration {
             if let Some(delay) = abort_delay {
                 tokio::time::sleep(delay).await;
             }
-            let _ = socket.shutdown(Shutdown::Both);
+            let result = socket.shutdown(Shutdown::Both);
+            #[cfg(test)]
+            {
+                let now = Instant::now();
+                let us = if now >= change.cutoff {
+                    now.duration_since(change.cutoff).as_micros() as i128
+                } else {
+                    -(change.cutoff.duration_since(now).as_micros() as i128)
+                };
+                eprintln!("SP5_MEASURE shutdown_minus_cutoff_us={us} result={result:?}");
+            }
+            #[cfg(not(test))]
+            let _ = result;
         });
     }
 }
