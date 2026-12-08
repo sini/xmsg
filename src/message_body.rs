@@ -571,12 +571,6 @@ mod tests {
                 .unwrap()
                 .reg = registration;
 
-            let mut db = state.db.lock().unwrap();
-            db.execute(
-                "UPDATE messages SET thread_id=?1 WHERE id=?2",
-                params![outbound.message_id, same_thread.message_id],
-            )
-            .unwrap();
             let record = |id: &str| format!("body:{id}");
             let stamped = |db: &Connection, id: &str| -> Vec<String> {
                 db.prepare(
@@ -588,96 +582,103 @@ mod tests {
                 .collect::<rusqlite::Result<_>>()
                 .unwrap()
             };
-            for message in [&outbound, &inbound] {
-                assert_eq!(
-                    stamped(&db, &message.message_id),
-                    if capture_on { vec![PUBLIC] } else { vec![] }
-                );
-            }
-            for message in [&same_thread, &stale, &unresolved_generation] {
-                assert!(stamped(&db, &message.message_id).is_empty());
-            }
-            let parties = public_selection::candidate_keys_for_parties(
-                &db,
-                &record(&inbound.message_id),
-                &[PUBLIC, PRIVATE, OTHER],
-            )
-            .unwrap();
-            assert_eq!(parties.len(), if capture_on { 2 } else { 0 });
-            assert!(!parties.contains(&observations[2].key));
-            if capture_on {
-                assert!(parties.contains(&observations[0].key));
-                assert!(parties.contains(&observations[1].key));
-            }
-            config.public_roots.push(private);
-            public_selection::reconcile(&mut db, &config, &observations, now + 1).unwrap();
-            assert!(stamped(&db, &same_thread.message_id).is_empty());
-            assert!(stamped(&db, &stale.message_id).is_empty());
-            public_selection::stamp(&db, "msg:imported-body", &[observations[0].key.clone()])
+            {
+                let mut db = state.db.lock().unwrap();
+                db.execute(
+                    "UPDATE messages SET thread_id=?1 WHERE id=?2",
+                    params![outbound.message_id, same_thread.message_id],
+                )
                 .unwrap();
-            capture(&db, "imported-body", "owner-only copy", now).unwrap();
-            assert!(stamped(&db, "imported-body").is_empty());
-            assert!(public_selection::candidate_keys_for_parties(
-                &db,
-                &record("imported-body"),
-                &[PUBLIC],
-            )
-            .unwrap()
-            .is_empty());
-            // Plant a matching process witness to isolate the parked-route check.
-            let parked = crate::http::ResolvedTarget::Parked {
-                session: caller(PUBLIC),
-                expires_at: now + 60,
-            };
-            capture_send(
-                &db,
-                &state,
-                "parked-fixture",
-                "parked body",
-                now,
-                None,
-                Some(&parked),
-            )
-            .unwrap();
-            assert!(stamped(&db, "parked-fixture").is_empty());
-            assert!(public_selection::candidate_keys_for_parties(
-                &db,
-                &record("parked-fixture"),
-                &[PUBLIC]
-            )
-            .unwrap()
-            .is_empty());
-            assert_eq!(count(&db), if capture_on { 7 } else { 0 });
+                for message in [&outbound, &inbound] {
+                    assert_eq!(
+                        stamped(&db, &message.message_id),
+                        if capture_on { vec![PUBLIC] } else { vec![] }
+                    );
+                }
+                for message in [&same_thread, &stale, &unresolved_generation] {
+                    assert!(stamped(&db, &message.message_id).is_empty());
+                }
+                let parties = public_selection::candidate_keys_for_parties(
+                    &db,
+                    &record(&inbound.message_id),
+                    &[PUBLIC, PRIVATE, OTHER],
+                )
+                .unwrap();
+                assert_eq!(parties.len(), if capture_on { 2 } else { 0 });
+                assert!(!parties.contains(&observations[2].key));
+                if capture_on {
+                    assert!(parties.contains(&observations[0].key));
+                    assert!(parties.contains(&observations[1].key));
+                }
+                config.public_roots.push(private);
+                public_selection::reconcile(&mut db, &config, &observations, now + 1).unwrap();
+                assert!(stamped(&db, &same_thread.message_id).is_empty());
+                assert!(stamped(&db, &stale.message_id).is_empty());
+                public_selection::stamp(&db, "msg:imported-body", &[observations[0].key.clone()])
+                    .unwrap();
+                capture(&db, "imported-body", "owner-only copy", now).unwrap();
+                assert!(stamped(&db, "imported-body").is_empty());
+                assert!(public_selection::candidate_keys_for_parties(
+                    &db,
+                    &record("imported-body"),
+                    &[PUBLIC],
+                )
+                .unwrap()
+                .is_empty());
+                // Plant a matching process witness to isolate the parked-route check.
+                let parked = crate::http::ResolvedTarget::Parked {
+                    session: caller(PUBLIC),
+                    expires_at: now + 60,
+                };
+                capture_send(
+                    &db,
+                    &state,
+                    "parked-fixture",
+                    "parked body",
+                    now,
+                    None,
+                    Some(&parked),
+                )
+                .unwrap();
+                assert!(stamped(&db, "parked-fixture").is_empty());
+                assert!(public_selection::candidate_keys_for_parties(
+                    &db,
+                    &record("parked-fixture"),
+                    &[PUBLIC]
+                )
+                .unwrap()
+                .is_empty());
+                assert_eq!(count(&db), if capture_on { 7 } else { 0 });
 
-            // Deletion or replacement invalidates the old capture's proof.
-            forget(&db, &inbound.message_id).unwrap();
-            assert!(stamped(&db, &inbound.message_id).is_empty());
-            assert!(public_selection::candidate_keys_for_parties(
-                &db,
-                &record(&inbound.message_id),
-                &[PUBLIC, PRIVATE],
-            )
-            .unwrap()
-            .is_empty());
-            capture_send(
-                &db,
-                &state,
-                &outbound.message_id,
-                "replacement bytes",
-                now + 1,
-                Some(&caller(PUBLIC)),
-                Some(&crate::http::ResolvedTarget::Agy(caller(PRIVATE))),
-            )
-            .unwrap();
-            assert!(stamped(&db, &outbound.message_id).is_empty());
-            assert!(public_selection::candidate_keys_for_parties(
-                &db,
-                &record(&outbound.message_id),
-                &[PUBLIC, PRIVATE],
-            )
-            .unwrap()
-            .is_empty());
-            drop(db);
+                // Deletion or replacement invalidates the old capture's proof.
+                forget(&db, &inbound.message_id).unwrap();
+                assert!(stamped(&db, &inbound.message_id).is_empty());
+                assert!(public_selection::candidate_keys_for_parties(
+                    &db,
+                    &record(&inbound.message_id),
+                    &[PUBLIC, PRIVATE],
+                )
+                .unwrap()
+                .is_empty());
+                capture_send(
+                    &db,
+                    &state,
+                    &outbound.message_id,
+                    "replacement bytes",
+                    now + 1,
+                    Some(&caller(PUBLIC)),
+                    Some(&crate::http::ResolvedTarget::Agy(caller(PRIVATE))),
+                )
+                .unwrap();
+                assert!(stamped(&db, &outbound.message_id).is_empty());
+                assert!(public_selection::candidate_keys_for_parties(
+                    &db,
+                    &record(&outbound.message_id),
+                    &[PUBLIC, PRIVATE],
+                )
+                .unwrap()
+                .is_empty());
+            }
 
             if capture_on {
                 let id = send_after_cached_route_fails(
