@@ -21,7 +21,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 30 || 15 }}
+    timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 40 || 20 }}
     env:
       CARGO_BUILD_JOBS: 4
     steps:
