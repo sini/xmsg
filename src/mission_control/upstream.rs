@@ -840,7 +840,12 @@ impl PollSource {
         let mut node = Node {
             node: view.node,
             status,
-            delivery: Delivery::Delayed,
+            // A poll is live while its last success is fresh; `Healthy` already folds in `stale`.
+            delivery: if status == Status::Healthy {
+                Delivery::Live
+            } else {
+                Delivery::Delayed
+            },
             last_success_at: success_at.map(milliseconds),
             last_source_at: None,
             via_hub: view.origin_hub,
@@ -1011,11 +1016,21 @@ mod tests {
             backfill: false,
             last_activity: None,
         };
-        let delayed = poll_source.update(known.clone(), Some(1), false);
-        let live = Update {
+        let live = poll_source.update(known.clone(), Some(1), false);
+        assert_eq!(live.node.delivery, Delivery::Live, "a fresh poll is live");
+        assert_eq!(live.node.last_success_at, Some(1000));
+        let aged = PollSource::default().update(known.clone(), Some(1), true);
+        assert_eq!(
+            aged.node.delivery,
+            Delivery::Delayed,
+            "an aged poll is delayed"
+        );
+        assert_eq!(aged.node.status, Status::Stale);
+        assert_eq!(aged.node.last_success_at, Some(1000));
+        let delayed = Update {
             node: Node {
-                delivery: Delivery::Live,
-                ..delayed.node.clone()
+                delivery: Delivery::Delayed,
+                ..live.node.clone()
             },
             unreachable: false,
             events: Vec::new(),

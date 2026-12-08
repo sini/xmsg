@@ -231,6 +231,11 @@ When `xmsg serve --activity` is enabled, add `xmsg activity hook claude` beside
 `PermissionRequest`, and `Notification` (plus `PostToolUse` `*` with
 `--correlated` only if opt-in correlated mode is enabled).
 
+The hook attributes each event to the Claude Code process that owns the
+session: it walks its process ancestors to the one whose session file names
+its process start, as `xmsg register claude --hook` does, so a shell between
+Claude Code and the hook does not break the binding.
+
 - **Proven / degraded:** `SessionStart` yields `unknown(unreported)` unless
   proven ready; `Stop` with absent `background_tasks` yields `unknown(unreported)`.
 

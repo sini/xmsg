@@ -2,10 +2,10 @@
 """WR-8b live collector J5 acceptance gate for xmsg-tmjs.9.6.
 
 Exercises a real `xmsg observe-collector` binary with:
-- mTLS poll source (`delivery: "delayed"` poll seam) carrying hostile XSS strings;
+- mTLS poll source (delivery derived from poll freshness: a fresh poll is "live") carrying hostile XSS strings;
 - cross-site HTTPS OIDC IdP (`https://localhost:<port>`);
 - loopback HTTPS reverse proxy (`https://127.0.0.1:<port>`) forwarding HTTP + WebSocket;
-- Playwright/Chromium verifying WR-1, WR-2, WR-5 (Delayed, current §2.12),
+- Playwright/Chromium verifying WR-1, WR-2, WR-5 (Live for a freshly polled source),
   authenticated SSR/WS projection, and identical checked-in asset hashes;
 - `--engine webkit`: the cross-site login (callback -> /login/finish -> / -> WS) under WebKit,
   replacing a stale session cookie and serving a fresh tab.
@@ -497,7 +497,7 @@ def session_handoff(browser, proxy_origin: str, collector_log: Path) -> None:
     assert page.locator("form[action='/logout']").count() == 0, "a stale cookie must not authenticate"
     page.locator("a[href='/login']").click()
     try:
-        page.wait_for_selector("[data-connection-badge='Delayed']", timeout=15000)
+        page.wait_for_selector("[data-connection-badge='Live']", timeout=15000)
     except Exception as exc:
         raise RuntimeError(f"{exc}\nURL: {page.url}\nBODY:\n{page.inner_html('body')}\nCOLLECTOR_LOG:\n{collector_log.read_text()}") from exc
     assert urllib.parse.urlparse(page.url).path == "/", page.url
@@ -508,7 +508,7 @@ def session_handoff(browser, proxy_origin: str, collector_log: Path) -> None:
     assert "__Host-mc_handoff" not in jar, jar
     fresh = ctx.new_page()
     fresh.goto(f"{proxy_origin}/", wait_until="domcontentloaded")
-    fresh.wait_for_selector("[data-connection-badge='Delayed']", timeout=15000)
+    fresh.wait_for_selector("[data-connection-badge='Live']", timeout=15000)
     assert fresh.locator("form[action='/logout']").count() == 1
     # Sign out from the page the sign-in landed on, as a user does right after signing in.
     posted = []
@@ -725,9 +725,9 @@ def main() -> int:
                     page.on("response", on_resp)
                     page.locator("a[href='/login']").click()
 
-                    # WR-5 (Delayed): real observe-collector poll seam MUST show Delayed
+                    # WR-5: a freshly polled source is Live; Delayed means its last success is stale
                     try:
-                        page.wait_for_selector("[data-connection-badge='Delayed']", timeout=10000)
+                        page.wait_for_selector("[data-connection-badge='Live']", timeout=10000)
                     except Exception as exc:
                         raise RuntimeError(
                             f"{exc}\nBODY:\n{page.inner_html('body')}\nCOLLECTOR_LOG:\n{collector_log.read_text()}"
@@ -777,7 +777,7 @@ def main() -> int:
                     p2 = ctx_nocsp.new_page()
                     p2.goto(f"{proxy_origin}/", wait_until="domcontentloaded")
                     p2.locator("a[href='/login']").click()
-                    p2.wait_for_selector("[data-connection-badge='Delayed']", timeout=10000)
+                    p2.wait_for_selector("[data-connection-badge='Live']", timeout=10000)
                     assert p2.evaluate("() => window.__pwn === undefined"), "XSS executed under bypass_csp!"
                     # Fetch authenticated SSR HTML directly using the browser's __Host-mc_session cookie
                     cookies = ctx_nocsp.cookies(proxy_origin)
@@ -842,7 +842,7 @@ def main() -> int:
                             "css_path": auth_css,
                             "css_sha256": served_css_sha,
                             "source_snapshot_hits": src_state.snapshot_hits,
-                            "connection_badge": "Delayed",
+                            "connection_badge": "Live",
                             "ssr_escaped": True,
                             "bypass_csp_pwn_undefined": True,
                         }, indent=2) + "\n")

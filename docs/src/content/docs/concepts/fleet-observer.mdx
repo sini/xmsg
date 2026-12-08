@@ -72,7 +72,10 @@ endpoint omits the whole event, including its correlations.
 
 Labels are off by default. A label appears only when the grant has
 `observe_labels: true` **and** the request has `labels=true`. Even an explicit
-`observe_labels: false` field requires the `observe` right. On-demand reply
+`observe_labels: false` field requires the `observe` right. A Claude Code
+session's label is the session name Claude Code records, the same label
+`xmsg list` shows; Codex, Antigravity and pi sessions carry their registered
+labels. On-demand reply
 text (`observe_transcript: true`, also off by default and requiring `observe`)
 reads only existing `replies.text` directly from the holding node on demand
 (for relayed leaves, requiring `observe_transcript: true` on **both** the leaf's
@@ -110,6 +113,10 @@ when a validated ingest (including a healthy no-change empty page or unchanged
 snapshot) succeeded within the `15 s` monotonic freshness window; a TCP/TLS
 connection, `Pending`, or a busy store slot is not a success, and current
 authorization or scope masks always hide cached rows, gaps and last-success times.
+Mission Control reports a polled node as `live` while its last success is inside
+that window and `delayed` once it ages past it, and carries the node's
+last-success time so the view can show how long ago it updated. The connection
+badge reads `Delayed` only when an eligible node is delayed.
 
 The collector view also summarizes fleet coverage at the top
 (`N/M configured nodes reporting · K unreachable · J endpoint not found/unsupported or misconfigured`,

@@ -21,6 +21,31 @@ fn label(value: &str) -> String {
     value.chars().take(256).collect()
 }
 
+/// Claude session names by claimed address, joined as `xmsg list` joins them: a session file's
+/// `name` counts only for the claim whose pid and process start it matches.
+fn claude_labels(
+    connection: &rusqlite::Connection,
+    sessions_dirs: &[std::path::PathBuf],
+) -> std::collections::HashMap<String, String> {
+    let mut labels = std::collections::HashMap::new();
+    for entry in crate::registry::read_session_entries(sessions_dirs) {
+        let Some(name) = entry.name.as_deref() else {
+            continue;
+        };
+        if !crate::registry::validate_session_file_entry(&entry) {
+            continue;
+        }
+        let claims =
+            crate::claim::get_all_claims_for_id(connection, &entry.session_id).unwrap_or_default();
+        for claim in claims {
+            if claim.pid == entry.pid && claim.proc_start == entry.proc_start {
+                labels.insert(claim.address(), name.to_string());
+            }
+        }
+    }
+    labels
+}
+
 pub(crate) fn collect(state: &std::sync::Arc<FedState>) -> (Vec<SnapshotRecord>, bool) {
     let harnesses = crate::harnesses::for_db(&state.db);
     let mut records = Vec::new();
@@ -44,6 +69,7 @@ pub(crate) fn collect(state: &std::sync::Arc<FedState>) -> (Vec<SnapshotRecord>,
         Some(connection)
     });
     if let Some(connection) = connection.as_ref() {
+        let claude_labels = claude_labels(connection, &state.sessions_dirs);
         for (sql, kind, registration) in [
             (
                 "SELECT substr(id,1,513),substr(harness,1,33),last_live,NULL FROM instance_seen ORDER BY id LIMIT 201",
@@ -64,13 +90,19 @@ pub(crate) fn collect(state: &std::sync::Arc<FedState>) -> (Vec<SnapshotRecord>,
                     let source: String = row.get(1)?;
                     let context = project(connection, &id, &source, Surface::Observe);
                     let activity = crate::activity::runtime_snapshot_state(&state.db, &id);
+                    let stored: Option<String> = row.get(3)?;
+                    let label = stored.or_else(|| {
+                        (source == "claude")
+                            .then(|| claude_labels.get(&id).map(|name| label(name)))
+                            .flatten()
+                    });
                     records.push(SnapshotRecord {
                         id,
                         kind,
                         harness: harness(&harnesses, &source),
                         state: registration,
                         source_at: row.get(2)?,
-                        label: row.get(3)?,
+                        label,
                         context,
                         activity,
                     });

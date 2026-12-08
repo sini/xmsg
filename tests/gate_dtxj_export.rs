@@ -19,6 +19,8 @@ use xmsg::observe::{Config, Observation, Observer};
 const BODY_CANARY: &str = "DTXJ_BODY_CANARY_NOT_METADATA";
 const PATH_CANARY: &str = "/synthetic/dtxj/private/path";
 const LABEL_CANARY: &str = "DTXJ_LABEL_CANARY";
+const CLAUDE_LABEL_CANARY: &str = "DTXJ_CLAUDE_LABEL_CANARY";
+const CLAUDE_ID: &str = "11111111-1111-4111-8111-111111111111";
 
 struct Fixture {
     task: tokio::task::JoinHandle<()>,
@@ -73,7 +75,27 @@ impl Fixture {
             None,
         )
         .unwrap();
-        connection.execute("INSERT INTO instance_seen(id,harness,last_live) VALUES('11111111-1111-4111-8111-111111111111','claude',?1)",[xmsg::storage::now_epoch_secs()]).unwrap();
+        connection
+            .execute(
+                "INSERT INTO instance_seen(id,harness,last_live) VALUES(?1,'claude',?2)",
+                rusqlite::params![CLAUDE_ID, xmsg::storage::now_epoch_secs()],
+            )
+            .unwrap();
+        // The Claude label lives only in Claude Code's session file, under the claim it matches.
+        connection.execute("INSERT INTO instance_claims(id,pid,proc_start,suffix,created_at) VALUES(?1,4242,'777',1,1)",[CLAUDE_ID]).unwrap();
+        let sessions = directory.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        std::fs::write(
+            sessions.join("4242.json"),
+            json!({
+                "pid": 4242, "sessionId": CLAUDE_ID, "name": CLAUDE_LABEL_CANARY,
+                "cwd": PATH_CANARY, "status": "idle", "kind": "interactive",
+                "startedAt": 1_796_765_656_110_u64, "updatedAt": 1_796_765_656_110_u64,
+                "procStart": "777", "messagingSocketPath": "/synthetic/claude/4242.sock",
+            })
+            .to_string(),
+        )
+        .unwrap();
         connection.execute("INSERT INTO codex_roots(root_id,codex_home,owner_pid,owner_starttime,generation,label,cwd,registered_at) VALUES('22222222-2222-4222-8222-222222222222',?1,0,'synthetic',1,?2,?1,?3)",rusqlite::params![PATH_CANARY,LABEL_CANARY,xmsg::storage::now_epoch_secs()]).unwrap();
         let state = Arc::new(FedState {
             discovery: Default::default(),
@@ -84,7 +106,7 @@ impl Fixture {
             key_der: server.signing_key.serialize_der(),
             rate_limiter: Arc::new(RateLimiter::new(rate, 20)),
             db: Arc::new(Mutex::new(connection)),
-            sessions_dirs: vec![directory.path().join("must-not-scan")],
+            sessions_dirs: vec![directory.path().join("must-not-scan"), sessions],
             agy_config: xmsg::agy::AgyConfig {
                 presence_dir: directory.path().join("presence"),
                 proc_locks_path: directory.path().join("locks"),
@@ -381,7 +403,8 @@ async fn snapshot_is_cached_scoped_and_labels_need_both_opt_ins() {
         "stored registration metadata missing"
     );
     assert!(
-        !snapshot.to_string().contains(LABEL_CANARY),
+        !snapshot.to_string().contains(LABEL_CANARY)
+            && !snapshot.to_string().contains(CLAUDE_LABEL_CANARY),
         "labels leaked without peer opt-in"
     );
     fixture.configure(|config| {
@@ -390,7 +413,8 @@ async fn snapshot_is_cached_scoped_and_labels_need_both_opt_ins() {
     let (status, snapshot) = fixture.request("/fed/v2/observe/snapshot?v=2").await;
     assert_eq!(status, 200);
     assert!(
-        !snapshot.to_string().contains(LABEL_CANARY),
+        !snapshot.to_string().contains(LABEL_CANARY)
+            && !snapshot.to_string().contains(CLAUDE_LABEL_CANARY),
         "labels leaked without request opt-in"
     );
     let (status, snapshot) = fixture
@@ -400,6 +424,20 @@ async fn snapshot_is_cached_scoped_and_labels_need_both_opt_ins() {
     assert!(
         snapshot.to_string().contains(LABEL_CANARY),
         "explicit label opt-ins lost label"
+    );
+    let claude = snapshot["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|endpoint| {
+            endpoint["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with(CLAUDE_ID))
+        })
+        .expect("claude endpoint missing");
+    assert_eq!(
+        claude["label"], CLAUDE_LABEL_CANARY,
+        "the Claude session name, which `xmsg list` shows, was not exported"
     );
     assert!(
         !snapshot.to_string().contains(PATH_CANARY),

@@ -97,8 +97,17 @@ impl DbOwnerResolver {
                 identified_address: Some(entry.session_id.clone()),
             });
         };
-        if entry.pid == owner.pid && entry.started_at == owner.started_at {
-            if !crate::registry::is_pid_live(owner.pid, &owner.started_at.to_string()) {
+        // `procStart` is the process start token; `startedAt` is wall-clock milliseconds.
+        let owner_start = owner.started_at.to_string();
+        let live_root = std::path::Path::new(crate::process::LIVE_PROC_ROOT);
+        if entry.pid == owner.pid
+            && crate::process::claude_start_token_matches(
+                live_root,
+                &owner_start,
+                &entry.proc_start,
+            )
+        {
+            if !crate::registry::is_pid_live(owner.pid, &entry.proc_start) {
                 return Some(BindingOutcome::Unverified {
                     identified_address: Some(entry.session_id.clone()),
                 });

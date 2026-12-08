@@ -920,16 +920,20 @@ pub async fn run_agent_server_with_listener(
                     ..
                 } = frame
                 {
-                    match handle_codex_hook_frame(
-                        &state_clone,
-                        &peer,
-                        &event,
-                        label.as_deref(),
-                        &payload,
-                    )
-                    .await
-                    {
-                        Ok(outcome) => {
+                    let hook = match find_trusted_codex_owner_for_hook(&state_clone, &peer) {
+                        Ok(owner) => handle_codex_hook_frame_for_owner(
+                            &state_clone,
+                            owner.clone(),
+                            &event,
+                            label.as_deref(),
+                            &payload,
+                        )
+                        .await
+                        .map(|outcome| (outcome, owner)),
+                        Err(e) => Err(e),
+                    };
+                    match hook {
+                        Ok((outcome, owner)) => {
                             record_codex_executor_launch(&state_clone, &peer, &outcome.root_id, &payload);
                             if let Some(rt) = crate::activity::runtime_for_db(&state_clone.db) {
                                 if let Some(sid) = payload.get("session_id").and_then(|v| v.as_str()) {
@@ -940,38 +944,10 @@ pub async fn run_agent_server_with_listener(
                                     } else {
                                         crate::activity::BackgroundPresence::None
                                     };
-                                    let ev_name = match event.as_str() {
-                                        "UserPromptSubmit" => "user_prompt_submit",
-                                        "PreModelRequest" => "pre_model_request",
-                                        "Stop" => "stop",
-                                        "PermissionRequest" => "permission_request",
-                                        "Interrupt" => "interrupt",
-                                        "SessionStart" => "session_start",
-                                        _ => "",
-                                    };
-                                    if !ev_name.is_empty() {
-                                        let _ = rt.tx.try_send(crate::activity::ActivityFrame {
-                                            action: "activity".to_owned(),
-                                            schema_version: 1,
-                                            harness: crate::activity::ActivityHarness::Codex,
-                                            event: ev_name.to_owned(),
-                                            session: sid.to_owned(),
-                                            owner: peer.pid.map(|p| crate::activity::OwnerProof {
-                                                pid: p,
-                                                started_at: 0,
-                                            }),
-                                            native_seq: None,
-                                            event_id: None,
-                                            correlation: None,
-                                            block: if ev_name == "permission_request" {
-                                                Some(crate::activity::BlockKind::Permission)
-                                            } else {
-                                                None
-                                            },
-                                            background: bg,
-                                            wake: crate::activity::WakePresence::Absent,
-                                            failed: None,
-                                        });
+                                    if let Some(frame) =
+                                        codex_activity_frame(&event, sid, &owner, bg)
+                                    {
+                                        let _ = rt.tx.try_send(frame);
                                     }
                                 }
                             }
@@ -3390,6 +3366,46 @@ fn find_trusted_codex_owner_for_hook(
     )))
 }
 
+/// The activity frame for a codex hook event, owned by the codex process the trusted-owner walk
+/// found, so it binds against that root's recorded owner. `None` for events activity ignores.
+pub fn codex_activity_frame(
+    event: &str,
+    session: &str,
+    (owner_pid, owner_starttime): &(u32, String),
+    background: crate::activity::BackgroundPresence,
+) -> Option<crate::activity::ActivityFrame> {
+    let event = match event {
+        "UserPromptSubmit" => "user_prompt_submit",
+        "PreModelRequest" => "pre_model_request",
+        "Stop" => "stop",
+        "PermissionRequest" => "permission_request",
+        "Interrupt" => "interrupt",
+        "SessionStart" => "session_start",
+        _ => return None,
+    };
+    Some(crate::activity::ActivityFrame {
+        action: "activity".to_owned(),
+        schema_version: 1,
+        harness: crate::activity::ActivityHarness::Codex,
+        event: event.to_owned(),
+        session: session.to_owned(),
+        owner: owner_starttime
+            .parse()
+            .ok()
+            .map(|started_at| crate::activity::OwnerProof {
+                pid: *owner_pid,
+                started_at,
+            }),
+        native_seq: None,
+        event_id: None,
+        correlation: None,
+        block: (event == "permission_request").then_some(crate::activity::BlockKind::Permission),
+        background,
+        wake: crate::activity::WakePresence::Absent,
+        failed: None,
+    })
+}
+
 /// Handles `AgentFrame::CodexHook` on `agent.sock` (HA9-A.codex §2.1, §2.3, §2.5, §2.7).
 pub async fn handle_codex_hook_frame(
     state: &AppState,
@@ -3398,7 +3414,18 @@ pub async fn handle_codex_hook_frame(
     label: Option<&str>,
     raw_payload: &serde_json::Value,
 ) -> Result<CodexHookOutcome, AppError> {
-    let (owner_pid, owner_starttime) = find_trusted_codex_owner_for_hook(state, peer)?;
+    let owner = find_trusted_codex_owner_for_hook(state, peer)?;
+    handle_codex_hook_frame_for_owner(state, owner, event, label, raw_payload).await
+}
+
+/// [`handle_codex_hook_frame`] for an owner already found by the trusted-owner walk.
+async fn handle_codex_hook_frame_for_owner(
+    state: &AppState,
+    (owner_pid, owner_starttime): (u32, String),
+    event: &str,
+    label: Option<&str>,
+    raw_payload: &serde_json::Value,
+) -> Result<CodexHookOutcome, AppError> {
     let hook_payload: crate::codex::CodexHookPayload = serde_json::from_value(raw_payload.clone())
         .map_err(|e| AppError::BadRequest(format!("invalid codex hook payload: {e}")))?;
 
