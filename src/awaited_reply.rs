@@ -147,11 +147,7 @@ fn agy_assignment_eligible(
     db: &Connection,
     agy_store: &crate::agy::AgyStore,
     proc_root: &std::path::Path,
-    id: &str,
-    session_key: &str,
-    sender_harness: &str,
-    sender_id: &str,
-    base_after_ms: i64,
+    (id, session_key, sender_harness, sender_id, base_after_ms): (&str, &str, &str, &str, i64),
 ) -> Option<Assignment> {
     let sessions = agy_store.read().ok()?;
     let info = sessions.get(session_key).filter(|info| {
@@ -230,11 +226,13 @@ fn eligible(
             db,
             agy_store,
             proc_root,
-            &id,
-            &session_key,
-            &sender_harness,
-            &sender_id,
-            base_after_ms,
+            (
+                &id,
+                &session_key,
+                &sender_harness,
+                &sender_id,
+                base_after_ms,
+            ),
         ) {
             out.push(assignment);
         }
