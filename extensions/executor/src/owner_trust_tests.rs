@@ -147,6 +147,59 @@ fn a_dispatch_the_client_gave_up_on_is_admitted_and_its_replay_returns_the_recei
     assert_eq!(replay.dispatch.unwrap().session_id, "session-1");
 }
 
+#[test]
+fn journal_lock_contention_refuses_dispatch_before_admission() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = base();
+    let service = service(&configuration(&f, true));
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = root.path().join("lifecycle.sock");
+    let listener = crate::unix::bind_private_socket(&socket).unwrap();
+    let call = LifecycleCall {
+        request: ControlRequest::dispatch("checking-contention".into(), "brief".into()),
+        caller_context: None,
+    };
+    let journal = service.journal.lock().unwrap();
+    let refused = std::thread::scope(|scope| {
+        let handler = scope.spawn(|| {
+            let (stream, _) = listener.accept().unwrap();
+            // Separate the client and admission clocks as a scheduled serve would.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let _ = service.handle_lifecycle_connection(stream);
+        });
+        let reply = crate::approval_operator::lifecycle_request(&socket, &call);
+        handler.join().unwrap();
+        reply
+    });
+    let rows: (u32, u32) = journal
+        .db
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM admissions), (SELECT COUNT(*) FROM requests)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(rows, (0, 0), "refusal must precede a durable write");
+    assert_eq!(refused.unwrap_err(), ErrorCode::JournalBusy);
+    drop(journal);
+
+    let retry = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let (stream, _) = listener.accept().unwrap();
+            service.handle_lifecycle_connection(stream).unwrap();
+        });
+        crate::approval_operator::lifecycle_request(&socket, &call)
+    })
+    .unwrap();
+    assert!(!retry.replayed);
+    assert!(matches!(
+        retry.receipt.authorization,
+        Authorization::Allowed { .. }
+    ));
+    assert_eq!(retry.dispatch.unwrap().session_id, "session-1");
+}
+
 // A client that wrote its request and closed before serve reads (e.g. after a client timeout or
 // early disconnect) must still have its buffered request admitted, on macOS as well as Linux.
 #[test]
