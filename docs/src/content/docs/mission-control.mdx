@@ -505,6 +505,13 @@ Community observation is off by default. Turn it on in the collector's
 }
 ```
 
+The planned `message_body` read uses `public_messages` and returns only a
+capture timestamp, text, and a truncation flag. The collector requests a body
+on demand from the source and discards it if the public poll changes before
+release. The source and collector commit metadata-only audits before releasing
+content. Existing private messages do not gain consent when a session becomes
+public.
+
 The capabilities are a closed, read-only set; the owner can remove any of them
 but cannot add to them. A community session carries no permission, so it cannot
 send, command, approve, launch, pair a device, open a terminal or live view, or

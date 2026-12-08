@@ -1022,17 +1022,22 @@ async fn message_inner(
     log_peer: &mut Option<String>,
     log_message_id: &mut Option<String>,
 ) -> Result<Response, AppError> {
-    let admission = admit(&state, &request)?;
+    let admission = admit_peer(&state, &request)?;
     *log_peer = Some(admission.peer.clone());
+    query_shape(&request)?;
+    let Query(query) = Query::<crate::message_body::MessageQuery>::try_from_uri(request.uri())
+        .map_err(|_| bad_query())?;
+    query.validate().map_err(|_| bad_query())?;
+    let public = !query.audience.is_owner();
+    if public && !(admission.config.observe_transcript && admission.config.observe_public) {
+        return Err(public_body_denied());
+    }
     if !admission.config.observe_transcript {
         return Err(AppError::Denied(
             "transcript export is not enabled for this peer".into(),
         ));
     }
-    query_shape(&request)?;
-    let Query(query) = Query::<crate::message_body::MessageQuery>::try_from_uri(request.uri())
-        .map_err(|_| bad_query())?;
-    query.validate().map_err(|_| bad_query())?;
+    consume_rate(&state.fed, &admission.peer, public)?;
     *log_message_id = Some(query.message_id.clone());
     let scope = Scope::new(
         &state.fed.node_name,
@@ -1041,6 +1046,45 @@ async fn message_inner(
         false,
     )
     .map_err(|_| unavailable())?;
+    if public {
+        let _slot = state
+            .public_slots
+            .try_acquire_for(&state.fed)
+            .ok_or_else(|| AppError::RateLimited("public observation read busy".into()))?;
+        let reader = state.fed.clone();
+        let capture_scope = scope.clone();
+        let msg_id = query.message_id;
+        let captured = tokio::task::spawn_blocking(move || {
+            let db = reader.db.lock().map_err(|_| public_body_denied())?;
+            crate::message_body::capture_public(&db, &capture_scope, &msg_id)
+                .ok()
+                .flatten()
+                .ok_or_else(public_body_denied)
+        })
+        .await
+        .map_err(|_| public_body_denied())??;
+        #[cfg(any(test, feature = "test-hooks"))]
+        test_hooks::controls(&state.fed).before_emit.pause().await;
+        current(&state, &admission).map_err(|_| public_body_denied())?;
+        let reader = state.fed.clone();
+        let peer = admission.peer.clone();
+        let bytes = tokio::task::spawn_blocking(move || {
+            let db = reader.db.lock().map_err(|_| public_body_denied())?;
+            captured
+                .release(&db, &scope, &peer)
+                .ok()
+                .flatten()
+                .ok_or_else(public_body_denied)
+        })
+        .await
+        .map_err(|_| public_body_denied())??;
+        current(&state, &admission).map_err(|_| public_body_denied())?;
+        return Ok((
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            bytes,
+        )
+            .into_response());
+    }
     let slot = state
         .slots
         .clone()
@@ -1071,6 +1115,10 @@ async fn message_inner(
     let response = Json(payload).into_response();
     current(&state, &admission)?;
     Ok(response)
+}
+
+fn public_body_denied() -> AppError {
+    AppError::NotFound("not_found_or_denied".into())
 }
 
 async fn snapshot_inner(state: Arc<ExportState>, request: Request) -> Result<Response, AppError> {

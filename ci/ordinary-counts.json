@@ -6,6 +6,7 @@
       "darwin": 1935
     },
     "additions": [
+      {"tests": 1, "desc": "public message body source consent and audit test"},
       {"tests": 2, "desc": "public message body capture consent tests"},
       {"tests": 1, "desc": "collector authentication mode conflict test"},
       {"tests": 1, "desc": "Codex registration label precedence and collision test"},

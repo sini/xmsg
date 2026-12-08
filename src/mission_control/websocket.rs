@@ -263,7 +263,7 @@ async fn session(
     .filter(|name| {
         if community {
             (*name == "public_roster" && public_roster)
-                || (*name == "transcript" && public_messages)
+                || (matches!(*name, "transcript" | "message_body") && public_messages)
                 || (*name == "harness_transcript" && public_transcripts)
         } else {
             *name != "public_roster"
@@ -274,7 +274,11 @@ async fn session(
     .filter(|name| *name != "live_view" || live_view.is_some() || remote_live)
     .filter(|name| *name != "pane_view" || pane_config.is_some() || !remote_pane_nodes.is_empty())
     .filter(|name| *name != "transcript" || transcript)
-    .filter(|name| *name != "message_body" || super::authority::allows_message_body(&record, None))
+    .filter(|name| {
+        *name != "message_body"
+            || (community && public_messages)
+            || super::authority::allows_message_body(&record, None)
+    })
     .filter(|name| {
         *name != "harness_transcript"
             || (community && public_transcripts)
@@ -584,6 +588,16 @@ async fn session(
                                     };
                                     (id, node, session, result)
                                 });
+                            }
+                            Ok(ClientMessage::MessageBody { id, node, message_id, .. }) if community => {
+                                let refused = match send_public_message_body(
+                                    &mut socket, &writer, &issuer, &hub, &record, id, &node, &message_id,
+                                ).await {
+                                    Ok(()) => continue,
+                                    Err(WriteFailure::ScopeBeforeHandoff) => Code::NotFoundOrDenied,
+                                    Err(WriteFailure::Ended) => break,
+                                };
+                                if send_error(&mut socket, Some(id), refused, false).await.is_err() { break; }
                             }
                             Ok(request @ (ClientMessage::Transcript { .. } | ClientMessage::MessageBody { .. })) => {
                                 // Reply text and a captured message body share one authority path:
@@ -1278,6 +1292,97 @@ async fn send_pane(
             snapshot.remote.as_ref(),
         )
     })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_public_message_body(
+    socket: &mut Socket,
+    writer: &SessionWriter,
+    issuer: &Issuer,
+    hub: &ReadHub,
+    record: &Record,
+    id: u32,
+    node: &str,
+    message_id: &str,
+) -> Result<(), WriteFailure> {
+    use super::authority::CommunityCapability::PublicMessages;
+    let denied = WriteFailure::ScopeBeforeHandoff;
+    let entitled = |current: &Record| {
+        current.policy_generation == record.policy_generation
+            && issuer
+                .authority
+                .community_capabilities(current)
+                .contains(&PublicMessages)
+    };
+    if !issuer.authority.community_record_entitled(record)
+        || !entitled(record)
+        || issuer
+            .authority
+            .masked_nodes()
+            .map_or(true, |mask| mask.contains(node))
+        || hub
+            .budgets
+            .take_community_read(record, &issuer.config.community)
+            .is_err()
+    {
+        return Err(denied);
+    }
+    let poll = hub.public_poll.borrow().clone();
+    let source = poll
+        .nodes
+        .iter()
+        .find(|source| source.node == node && source.healthy)
+        .ok_or(denied)?;
+    if !source
+        .endpoints
+        .iter()
+        .any(|endpoint| endpoint.verdict.is_public())
+    {
+        return Err(denied);
+    }
+    let response = hub
+        .fetch_public_message_body(node, message_id)
+        .await
+        .ok_or(denied)?;
+    if !response.valid_for(node, message_id)
+        || !source
+            .endpoints
+            .iter()
+            .any(|endpoint| endpoint.key == response.witness && endpoint.verdict.is_public())
+    {
+        return Err(denied);
+    }
+    let payload = json!({
+        "v": 1,
+        "type": "message_body",
+        "re": id,
+        "node": node,
+        "message_id": message_id,
+        "body": response.body,
+    })
+    .to_string();
+    send_audited_frame(
+        socket,
+        writer,
+        &[node],
+        payload,
+        Some((hub, &poll)),
+        |state, bytes| {
+            let Ok(current) = state.community_record(&record.record_id) else {
+                return false;
+            };
+            entitled(&current)
+                && !state.node_masked(node)
+                && hub
+                    .budgets
+                    .charge_community_bytes(&current, bytes, &issuer.config.community)
+                    .is_ok()
+                && state
+                    .audit_community_read(&current, "message_body", node, message_id, bytes, "ok")
+                    .is_ok()
+        },
+    )
     .await
 }
 

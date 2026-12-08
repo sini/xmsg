@@ -134,12 +134,16 @@ async fn get_reply(
     audience: &str,
     mode: &str,
 ) -> (StatusCode, Vec<u8>) {
+    get_export(
+        fed,
+        format!("/fed/v2/observe/reply?v=2&message_id={message_id}&audience={audience}&private_counterparty={mode}"),
+    ).await
+}
+
+async fn get_export(fed: &Arc<FedState>, uri: String) -> (StatusCode, Vec<u8>) {
     let app = xmsg::fed::build_fed_router(fed.clone());
     let peers = fed.current_peers();
     let peer = peers.get_peer_config("collector").unwrap();
-    let uri = format!(
-        "/fed/v2/observe/reply?v=2&message_id={message_id}&audience={audience}&private_counterparty={mode}"
-    );
     let mut req = Request::builder()
         .method("GET")
         .uri(uri)
@@ -171,6 +175,95 @@ async fn get_reply(
         .unwrap()
         .to_vec();
     (status, body)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn u6p_public_body_requires_its_own_consent_and_source_audit() {
+    let (dir, fed, cfg) = setup_node("node-a", collector_peer(true, None));
+    let public = obs(&dir, "public-sender", "g1", "pub/proj");
+    {
+        let mut db = fed.db.lock().unwrap();
+        public_selection::reconcile(&mut db, &cfg, &[public.clone()], 100).unwrap();
+        xmsg::message_body::install(&db, Some(3600)).unwrap();
+        let now = xmsg::storage::now_epoch_secs();
+        for id in ["eligible", "owner-only"] {
+            record_msg(
+                &db,
+                id,
+                "public-sender@node-a",
+                "private@node-a",
+                "shared-thread",
+            );
+            xmsg::message_body::capture(&db, id, "SYNTHETIC_BODY", now).unwrap();
+        }
+        public_selection::stamp(&db, "body:eligible", std::slice::from_ref(&public.key)).unwrap();
+    }
+    async fn body(fed: &Arc<FedState>, id: &str) -> (StatusCode, Vec<u8>) {
+        get_export(
+            fed,
+            format!("/fed/v2/observe/message?v=2&message_id={id}&audience=public"),
+        )
+        .await
+    }
+    let (status, bytes) = body(&fed, "eligible").await;
+    assert_eq!(status, StatusCode::OK);
+    let frame: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(frame["body"]["text"], "SYNTHETIC_BODY");
+    assert_eq!(frame["witness"]["generation"], "g1");
+    let denied = body(&fed, "owner-only").await;
+    assert_eq!(denied.0, StatusCode::NOT_FOUND);
+    assert_eq!(denied, body(&fed, "missing").await);
+    {
+        let db = fed.db.lock().unwrap();
+        let audited: u32 = db.query_row(
+            "SELECT count FROM public_read_audit WHERE session_id='public-sender' AND generation='g1'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(audited, 1);
+        db.execute_batch(
+            "CREATE TRIGGER block_public_body_audit BEFORE INSERT ON public_read_audit
+             BEGIN SELECT RAISE(ABORT,'audit refused'); END;",
+        )
+        .unwrap();
+    }
+    assert_eq!(body(&fed, "eligible").await, denied);
+    fed.db
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER block_public_body_audit")
+        .unwrap();
+
+    let controls = xmsg::observe_fed::test_hooks::controls(&fed);
+    controls.before_emit.arm(1);
+    let revoke = async {
+        tokio::time::timeout(Duration::from_secs(4), controls.before_emit.wait_for(1))
+            .await
+            .unwrap();
+        {
+            let mut db = fed.db.lock().unwrap();
+            public_selection::write_override(
+                &mut db,
+                &public.key,
+                Source::Mc,
+                Action::Private,
+                Activation::Forward,
+                "op",
+                200,
+            )
+            .unwrap();
+            public_selection::reconcile(&mut db, &cfg, &[public], 201).unwrap();
+        }
+        controls.before_emit.release();
+    };
+    let (withdrawn, ()) = tokio::join!(body(&fed, "eligible"), revoke);
+    assert_eq!(withdrawn, denied);
+    let (owner_status, owner_bytes) = get_export(
+        &fed,
+        "/fed/v2/observe/message?v=2&message_id=eligible".into(),
+    )
+    .await;
+    assert_eq!(owner_status, StatusCode::OK);
+    assert_eq!(count_bytes(&owner_bytes, "SYNTHETIC_BODY"), 1);
 }
 
 #[tokio::test]

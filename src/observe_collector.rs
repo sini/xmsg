@@ -1351,6 +1351,14 @@ impl crate::mission_control::upstream::TranscriptFetcher for Client {
         Box::pin(self.reply_text(node, message_id, after))
     }
 
+    fn fetch_public_message_body<'a>(
+        &'a self,
+        node: &'a str,
+        message_id: &'a str,
+    ) -> crate::mission_control::upstream::PublicMessageBodyFuture<'a> {
+        Box::pin(self.public_message_body(node, message_id))
+    }
+
     fn fetch_public_replies<'a>(
         &'a self,
         node: &'a str,

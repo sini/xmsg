@@ -145,7 +145,7 @@ pub(super) fn decode_for_role_with_public(
         .and_then(Value::as_str)
         .ok_or_else(|| bad(reply))?
     {
-        "prepare" | "commit" | "lookup" | "history" | "pane_view" | "message_body" if viewer => {
+        "prepare" | "commit" | "lookup" | "history" | "pane_view" if viewer => {
             return Err(RequestError {
                 code: Code::Forbidden,
                 reply,
@@ -157,7 +157,7 @@ pub(super) fn decode_for_role_with_public(
                 reply,
             })
         }
-        "transcript" if viewer && !allow_public_transcript => {
+        "transcript" | "message_body" if viewer && !allow_public_transcript => {
             return Err(RequestError {
                 code: Code::Forbidden,
                 reply,

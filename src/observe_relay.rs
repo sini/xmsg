@@ -1447,6 +1447,23 @@ fn validate_dto(
             if !config.observe_transcript {
                 return Err(Failure::Denied);
             }
+            let query = message_query(&control.query)?;
+            if !query.audience.is_owner() {
+                if !config.observe_public {
+                    return Err(Failure::Denied);
+                }
+                let resp: crate::message_body::PublicMessageBodyResponse =
+                    serde_json::from_slice(body).map_err(|_| Failure::Invalid)?;
+                if !resp.valid_for(&node, &query.message_id) {
+                    return Err(Failure::Invalid);
+                }
+                if scope.has_targets()
+                    && (!scope.allows(&resp.endpoints.0) || !scope.allows(&resp.endpoints.1))
+                {
+                    return Err(Failure::Denied);
+                }
+                return Ok(());
+            }
             let resp: crate::message_body::ExportMessageBodyResponse =
                 serde_json::from_slice(body).map_err(|_| Failure::Invalid)?;
             if resp.node != node
@@ -2128,6 +2145,17 @@ fn leaf_current(
     Ok(())
 }
 
+fn message_query(query: &str) -> Result<crate::message_body::MessageQuery, Failure> {
+    let uri = format!("/?{query}")
+        .parse::<axum::http::Uri>()
+        .map_err(|_| Failure::Invalid)?;
+    let axum::extract::Query(query) =
+        axum::extract::Query::<crate::message_body::MessageQuery>::try_from_uri(&uri)
+            .map_err(|_| Failure::Invalid)?;
+    query.validate().map_err(|_| Failure::Invalid)?;
+    Ok(query)
+}
+
 fn control_is_public_read(control: &Control) -> bool {
     match control.read {
         Kind::Reply => {
@@ -2139,6 +2167,7 @@ fn control_is_public_read(control: &Control) -> bool {
         }
         Kind::HarnessTranscript => harness_query(&control.query)
             .is_ok_and(|q| q.audience == crate::observe_export::Audience::Public),
+        Kind::Message => message_query(&control.query).is_ok_and(|q| !q.audience.is_owner()),
         _ => false,
     }
 }
@@ -2477,6 +2506,24 @@ async fn leaf_read(
                         .map_err(|_| Failure::Invalid)?;
                 query.validate().map_err(|_| Failure::Invalid)?;
                 let db = source.db.lock().map_err(|_| Failure::Unreachable)?;
+                if !query.audience.is_owner() {
+                    if !leaf_admission.config.observe_public {
+                        return Err(Failure::Denied);
+                    }
+                    let held = crate::message_body::capture_public(&db, &scope, &query.message_id)
+                        .ok()
+                        .flatten()
+                        .ok_or(Failure::Denied)?;
+                    drop(db);
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    io_controls.before_emit.pause_blocking();
+                    let db = source.db.lock().map_err(|_| Failure::Denied)?;
+                    return held
+                        .release(&db, &scope, &leaf_admission.config.name)
+                        .ok()
+                        .flatten()
+                        .ok_or(Failure::Denied);
+                }
                 let route = format!("relay:{hub_identity}");
                 let payload = crate::message_body::export(
                     &db,
@@ -2622,6 +2669,38 @@ async fn post_answer(
         if current.is_err() {
             body.clear();
             status = "denied";
+        } else if control.read == Kind::Message && control_is_public_read(control) {
+            let Some(admission) = admission else {
+                return Err(Failure::Denied);
+            };
+            let scope = Scope::intersect_targets(
+                &fs.node_name,
+                &admission.config.name,
+                admission.config.targets.as_deref(),
+                admission.hub_targets.as_deref(),
+                false,
+            )
+            .map_err(|_| Failure::Denied)?;
+            let query = message_query(&control.query)?;
+            let source = fs.clone();
+            let response =
+                serde_json::from_slice::<crate::message_body::PublicMessageBodyResponse>(&body)
+                    .map_err(|_| Failure::Denied)?;
+            let releasable = tokio::task::spawn_blocking(move || {
+                let Ok(db) = source.db.lock() else {
+                    return false;
+                };
+                crate::message_body::capture_public(&db, &scope, &query.message_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|held| held.matches_response(&response))
+            })
+            .await
+            .unwrap_or(false);
+            if !releasable || leaf_current(fs, admission, control).is_err() {
+                body.clear();
+                status = "denied";
+            }
         }
     }
     let request = hyper::Request::post(format!("/fed/v2/observe/relay/answer/{}", control.id))

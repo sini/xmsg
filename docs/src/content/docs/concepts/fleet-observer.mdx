@@ -266,6 +266,11 @@ The planned public roster uses a field allowlist separate from the owner
 view. A node appears only while it has a visible public endpoint. A source
 withdrawal removes the endpoint and its event metadata on the next poll.
 
+Planned public message bodies require a source-side consent stamp from capture
+time and a still-public session generation at read time. Nodes must opt in to
+capture and grant the observer both `observe_public` and `observe_transcript`.
+Bodies from imported history and remote copies are unavailable.
+
 ### Attention and delivery
 
 The initial read-only session uses the collector's polled upstream.

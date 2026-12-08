@@ -31,6 +31,18 @@ pub(super) struct HistoryPageOutput {
     pub truncated: bool,
 }
 
+pub(crate) type PublicMessageBodyFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<
+                    crate::message_body::PublicMessageBodyResponse,
+                    crate::observe_collector_net::Error,
+                >,
+            > + Send
+            + 'a,
+    >,
+>;
+
 pub(crate) type MessageBodyFuture<'a> = std::pin::Pin<
     Box<
         dyn std::future::Future<
@@ -66,6 +78,14 @@ pub(crate) trait TranscriptFetcher: Send + Sync {
                 + 'a,
         >,
     >;
+
+    fn fetch_public_message_body<'a>(
+        &'a self,
+        _node: &'a str,
+        _message_id: &'a str,
+    ) -> PublicMessageBodyFuture<'a> {
+        Box::pin(async { Err(crate::observe_collector_net::Error::Configuration) })
+    }
 
     fn fetch_public_replies<'a>(
         &'a self,
@@ -516,6 +536,18 @@ impl ReadHub {
                 | crate::observe_collector_net::Error::Denied => Code::NotFoundOrDenied,
                 other => fetch_code(other),
             })
+    }
+
+    pub(super) async fn fetch_public_message_body(
+        &self,
+        node: &str,
+        message_id: &str,
+    ) -> Option<crate::message_body::PublicMessageBodyResponse> {
+        let fetcher = self.transcript_fetcher.lock().ok()?.clone()?;
+        fetcher
+            .fetch_public_message_body(node, message_id)
+            .await
+            .ok()
     }
 
     pub(super) async fn fetch_message_body(

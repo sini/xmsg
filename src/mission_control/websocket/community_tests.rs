@@ -328,7 +328,7 @@ async fn u3_rechecks_the_poll_after_projection_before_handoff() {
 }
 
 #[tokio::test]
-async fn u4a_community_ws_transcript_and_message_body_refusal() {
+async fn community_ws_projects_transcript_and_body() {
     use super::viewer_tests::{receive, send_json};
     use crate::mission_control::community_provider::tests as provider;
 
@@ -359,6 +359,35 @@ async fn u4a_community_ws_transcript_and_message_body_refusal() {
             >,
         > {
             Box::pin(async { Err(crate::observe_collector_net::Error::Denied) })
+        }
+
+        fn fetch_public_message_body<'a>(
+            &'a self,
+            node: &'a str,
+            message_id: &'a str,
+        ) -> crate::mission_control::upstream::PublicMessageBodyFuture<'a> {
+            Box::pin(async move {
+                use crate::message_body::{ExportMessageBody, PublicMessageBodyResponse};
+                use crate::public_selection::Key;
+                let session = match message_id {
+                    "m1" => "internal-public-id",
+                    "wrong-generation" => "private-id-canary",
+                    _ => return Err(crate::observe_collector_net::Error::Denied),
+                };
+                Ok(PublicMessageBodyResponse {
+                    v: 2,
+                    node: node.into(),
+                    message_id: message_id.into(),
+                    body: ExportMessageBody {
+                        created_at: 1700000000,
+                        text: "<b>public-body-canary</b>".into(),
+                        truncated: false,
+                    },
+                    witness: Key::new(session, "internal-generation"),
+                    consent_epoch: 1,
+                    endpoints: (session.into(), "private-id-canary".into()),
+                })
+            })
         }
 
         fn fetch_public_replies<'a>(
@@ -429,10 +458,14 @@ async fn u4a_community_ws_transcript_and_message_body_refusal() {
     let mut socket = connect(&fixture, &cookie).await.unwrap();
     send_json(
         &mut socket,
-        json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":["public_roster"]}),
+        json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":["public_roster","message_body"]}),
     )
     .await;
-    let _ = receive(&mut socket).await;
+    let hello = receive(&mut socket).await;
+    assert!(hello["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("message_body")));
 
     // 1. Public X7 transcript succeeds and carries only community fields.
     send_json(
@@ -447,14 +480,75 @@ async fn u4a_community_ws_transcript_and_message_body_refusal() {
     assert!(ok["replies"][0].get("replier_session_id").is_none());
     assert!(ok.get("endpoints").is_none());
 
-    // 2. MessageBody stays refused for Community even though it shares the X7 branch.
+    let request = |message_id| json!({"v":1,"type":"message_body","id":3,"node":"node-a","message_id":message_id});
+    send_json(&mut socket, request("m1")).await;
+    assert_eq!(
+        receive(&mut socket).await,
+        json!({
+            "v":1,"type":"message_body","re":3,"node":"node-a","message_id":"m1",
+            "body":{"created_at":1700000000,"text":"<b>public-body-canary</b>","truncated":false}
+        })
+    );
+
+    send_json(&mut socket, request("wrong-generation")).await;
+    let denied = super::viewer_tests::receive_text(&mut socket).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&denied).unwrap()["code"],
+        "not_found_or_denied"
+    );
+    send_json(&mut socket, request("missing")).await;
+    assert_eq!(super::viewer_tests::receive_text(&mut socket).await, denied);
+
+    {
+        let state = issuer.authority.locked().unwrap();
+        let (count, bytes): (i64, i64) = state
+            .conn
+            .query_row(
+                "SELECT count,bytes FROM community_reads WHERE path = 'message_body'
+             AND node = 'node-a' AND target = 'm1' AND outcome = 'ok'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(bytes > 0);
+        state
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER body_audit_failure BEFORE INSERT ON community_reads
+             BEGIN SELECT RAISE(ABORT, 'fault'); END;
+             CREATE TRIGGER body_audit_update_failure BEFORE UPDATE ON community_reads
+             BEGIN SELECT RAISE(ABORT, 'fault'); END;",
+            )
+            .unwrap();
+    }
+    send_json(&mut socket, request("m1")).await;
+    assert_eq!(super::viewer_tests::receive_text(&mut socket).await, denied);
+    issuer
+        .authority
+        .locked()
+        .unwrap()
+        .conn
+        .execute_batch("DROP TRIGGER body_audit_failure; DROP TRIGGER body_audit_update_failure;")
+        .unwrap();
+
+    let gate = issuer.authority.arm_projection_gate(true);
+    let mut socket = connect(&fixture, &cookie).await.unwrap();
     send_json(
         &mut socket,
-        json!({"v":1,"type":"message_body","id":3,"node":"node-a","message_id":"m1"}),
+        json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":["message_body"]}),
     )
     .await;
-    let denied_body = receive(&mut socket).await;
-    assert_eq!(denied_body["code"], "not_found_or_denied");
+    let _ = receive(&mut socket).await;
+    send_json(&mut socket, request("m1")).await;
+    tokio::time::timeout(Duration::from_secs(5), gate.ready.notified())
+        .await
+        .unwrap();
+    hub.public_poll.send_replace(Arc::new(
+        crate::mission_control::public_projection::Poll::default(),
+    ));
+    gate.release.notify_one();
+    assert_eq!(super::viewer_tests::receive_text(&mut socket).await, denied);
 
     // 3. HarnessTranscript stays refused for Community when PublicTranscripts is not enabled.
     send_json(

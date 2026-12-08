@@ -175,6 +175,8 @@ pub struct MessageQuery {
     #[serde(default)]
     pub v: u8,
     pub message_id: String,
+    #[serde(default)]
+    pub audience: crate::observe_export::Audience,
 }
 
 impl MessageQuery {
@@ -233,20 +235,7 @@ pub fn export(
         refuse("disabled");
         return Err(ReadError::Disabled);
     };
-    let stored = conn
-        .query_row(
-            "SELECT created_at, text, truncated FROM message_bodies WHERE message_id = ?1 AND created_at >= ?2",
-            params![message_id, cutoff(retention)],
-            |r| {
-                Ok(ExportMessageBody {
-                    created_at: r.get(0)?,
-                    text: r.get(1)?,
-                    truncated: r.get(2)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(|_| ReadError::Unavailable)?;
+    let stored = stored_body(conn, message_id, retention)?;
     let endpoints = crate::storage::get_message_endpoints(conn, message_id)
         .map_err(|_| ReadError::Unavailable)?
         .map(|(from, to)| {
@@ -276,6 +265,156 @@ pub fn export(
     };
     audit(conn, peer, route, message_id, disposition, bytes).map_err(|_| ReadError::Unavailable)?;
     Ok(response)
+}
+
+fn stored_body(
+    conn: &Connection,
+    message_id: &str,
+    retention: i64,
+) -> Result<Option<ExportMessageBody>, ReadError> {
+    conn
+        .query_row(
+            "SELECT created_at, text, truncated FROM message_bodies WHERE message_id = ?1 AND created_at >= ?2",
+            params![message_id, cutoff(retention)],
+            |r| {
+                Ok(ExportMessageBody {
+                    created_at: r.get(0)?,
+                    text: r.get(1)?,
+                    truncated: r.get(2)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| ReadError::Unavailable)
+}
+
+/// Authenticated source reply; the collector releases only `body` to the browser.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PublicMessageBodyResponse {
+    pub(crate) v: u8,
+    pub(crate) node: String,
+    pub(crate) message_id: String,
+    pub(crate) body: ExportMessageBody,
+    pub(crate) witness: crate::public_selection::Key,
+    pub(crate) consent_epoch: i64,
+    pub(crate) endpoints: (String, String),
+}
+
+impl PublicMessageBodyResponse {
+    pub(crate) fn valid_for(&self, node: &str, message_id: &str) -> bool {
+        self.v == 2
+            && self.node == node
+            && self.message_id == message_id
+            && self.body.text.len() <= MAX_MESSAGE_BODY_BYTES
+            && !self.witness.generation.is_empty()
+            && [&self.endpoints.0, &self.endpoints.1]
+                .into_iter()
+                .any(|endpoint| {
+                    crate::observe_export::local_party_id(endpoint, node)
+                        == Some(self.witness.session_id.as_str())
+                })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct PublicCapture {
+    response: PublicMessageBodyResponse,
+}
+
+pub(crate) fn capture_public(
+    conn: &Connection,
+    scope: &Scope,
+    message_id: &str,
+) -> rusqlite::Result<Option<PublicCapture>> {
+    use crate::{observe_export, public_selection, storage};
+
+    let Some(retention) = retention(conn)? else {
+        return Ok(None);
+    };
+    let Some(config) = public_selection::stored_config(conn)? else {
+        return Ok(None);
+    };
+    let Some(message) = storage::get_message(conn, message_id)? else {
+        return Ok(None);
+    };
+    if !matches!(
+        message.outcome.as_str(),
+        "accepted" | "delivered" | "queued"
+    ) {
+        return Ok(None);
+    }
+    let Some((from, to)) = storage::get_message_endpoints(conn, message_id)? else {
+        return Ok(None);
+    };
+    let endpoints = (
+        observe_export::normalize_message_endpoint(&from).to_owned(),
+        observe_export::normalize_message_endpoint(&to).to_owned(),
+    );
+    if scope.has_targets() && !(scope.allows(&endpoints.0) && scope.allows(&endpoints.1)) {
+        return Ok(None);
+    }
+    let local_parties: Vec<_> = [&endpoints.0, &endpoints.1]
+        .into_iter()
+        .filter_map(|endpoint| observe_export::local_party_id(endpoint, scope.node()))
+        .collect();
+    let record = format!("body:{message_id}");
+    let mut witnesses =
+        public_selection::candidate_keys_for_parties(conn, &record, &local_parties)?;
+    witnesses.sort_by(|a, b| (&a.session_id, &a.generation).cmp(&(&b.session_id, &b.generation)));
+    for witness in witnesses {
+        if !public_selection::releasable(conn, &config, &record, std::slice::from_ref(&witness))? {
+            continue;
+        }
+        let Some(body) =
+            stored_body(conn, message_id, retention).map_err(|_| rusqlite::Error::InvalidQuery)?
+        else {
+            return Ok(None);
+        };
+        return Ok(Some(PublicCapture {
+            response: PublicMessageBodyResponse {
+                v: 2,
+                node: scope.node().to_owned(),
+                message_id: message_id.to_owned(),
+                body,
+                witness,
+                consent_epoch: public_selection::epoch(conn)?,
+                endpoints,
+            },
+        }));
+    }
+    Ok(None)
+}
+
+impl PublicCapture {
+    pub(crate) fn matches_response(&self, response: &PublicMessageBodyResponse) -> bool {
+        self.response == *response
+    }
+
+    pub(crate) fn release(
+        self,
+        conn: &Connection,
+        scope: &Scope,
+        peer: &str,
+    ) -> rusqlite::Result<Option<Vec<u8>>> {
+        let tx = conn.unchecked_transaction()?;
+        if capture_public(&tx, scope, &self.response.message_id)?.as_ref() != Some(&self) {
+            return Ok(None);
+        }
+        let bytes =
+            serde_json::to_vec(&self.response).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        crate::public_selection::record_public_read(
+            &tx,
+            peer,
+            &self.response.witness.session_id,
+            &self.response.witness.generation,
+            "message_body_ok",
+            bytes.len(),
+            crate::storage::now_epoch_secs(),
+        )?;
+        tx.commit()?;
+        Ok(Some(bytes))
+    }
 }
 
 fn audit(

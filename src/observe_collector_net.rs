@@ -618,6 +618,30 @@ impl Client {
         node: &str,
         message_id: &str,
     ) -> Result<crate::message_body::ExportMessageBodyResponse, Error> {
+        let bytes = self.message_body_bytes(node, message_id, false).await?;
+        serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)
+    }
+
+    pub(crate) async fn public_message_body(
+        &self,
+        node: &str,
+        message_id: &str,
+    ) -> Result<crate::message_body::PublicMessageBodyResponse, Error> {
+        let bytes = self.message_body_bytes(node, message_id, true).await?;
+        let response: crate::message_body::PublicMessageBodyResponse =
+            serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)?;
+        response
+            .valid_for(node, message_id)
+            .then_some(response)
+            .ok_or(Error::Malformed)
+    }
+
+    async fn message_body_bytes(
+        &self,
+        node: &str,
+        message_id: &str,
+        public: bool,
+    ) -> Result<Vec<u8>, Error> {
         let index = self
             .sources
             .iter()
@@ -628,9 +652,11 @@ impl Client {
         url.query_pairs_mut()
             .append_pair("v", "2")
             .append_pair("message_id", message_id);
+        if public {
+            url.query_pairs_mut().append_pair("audience", "public");
+        }
         let path = format!("{}?{}", url.path(), url.query().unwrap_or_default());
-        let bytes = self.get_with_gate(index, path, false, None).await?;
-        serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)
+        self.get_with_gate(index, path, false, None).await
     }
 
     pub(crate) async fn harness_transcript(
