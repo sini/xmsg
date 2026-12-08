@@ -3,6 +3,48 @@ use sha2::{Digest, Sha256};
 
 use crate::{control::ErrorCode, execution::ExecutionIdentity, journal};
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NoticeLimits {
+    pub per_session: u32,
+    pub attempts: u32,
+    pub retention_days: u32,
+}
+
+impl Default for NoticeLimits {
+    fn default() -> Self {
+        Self {
+            per_session: 3,
+            attempts: 3,
+            retention_days: 7,
+        }
+    }
+}
+
+impl NoticeLimits {
+    pub(crate) fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+// n is the stall and s is the session at its current generation.
+const CURRENT: &str = "
+    ((n.reason='awaiting_approval' AND s.state IN ('awaiting_approval','needs_human')
+      AND EXISTS (SELECT 1 FROM native_pending p JOIN approvals a ON a.id=p.approval_id
+        WHERE p.session_id=n.session_id AND p.generation=n.generation
+          AND p.approval_id=n.event_key AND p.state='pending' AND a.consumed=0 AND a.expires_at>?1))
+     OR (n.reason='provider_refusal' AND s.state='background'
+      AND EXISTS (SELECT 1 FROM execution_events e
+        WHERE e.session_id=n.session_id AND e.generation=n.generation AND CAST(e.cursor AS TEXT)=n.event_key
+          AND json_extract(e.event,'$.native_event.stop_reason')='refusal'
+          AND e.cursor=(SELECT MAX(v.cursor) FROM execution_events v
+            WHERE v.session_id=n.session_id AND v.generation=n.generation
+              AND json_extract(v.event,'$.native_event.event')='prompt_finished')))
+     OR (n.reason='process_exit' AND s.state IN ('ended','stopped','failed')
+      AND NOT EXISTS (SELECT 1 FROM teammate_stalls newer
+        WHERE newer.session_id=n.session_id AND newer.generation=n.generation
+          AND newer.reason=n.reason AND newer.rowid>n.rowid)))";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
@@ -18,6 +60,8 @@ pub struct Stall {
     pub last_activity: i64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub notice_registration_refused: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notice_exhausted: bool,
 }
 
 impl Reason {
@@ -31,20 +75,58 @@ impl Reason {
 }
 
 pub(crate) fn initialize(db: &Connection) -> Result<(), ErrorCode> {
-    db.execute_batch(
+    let tx = db
+        .unchecked_transaction()
+        .map_err(journal::metadata_error)?;
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS teammate_stalls(
             id TEXT PRIMARY KEY, session_id TEXT NOT NULL, generation INTEGER NOT NULL,
             reason TEXT NOT NULL, last_activity INTEGER NOT NULL,
             lead TEXT, attempted INTEGER);
          CREATE INDEX IF NOT EXISTS teammate_stalls_session
             ON teammate_stalls(session_id,generation,reason);
-         CREATE INDEX IF NOT EXISTS teammate_stalls_pending
-            ON teammate_stalls(last_activity) WHERE lead IS NOT NULL AND attempted IS NULL;
          CREATE TABLE IF NOT EXISTS stall_notice_registration(
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), refused INTEGER NOT NULL);
-         INSERT OR IGNORE INTO stall_notice_registration VALUES(1,0);",
+         INSERT OR IGNORE INTO stall_notice_registration VALUES(1,0);
+         CREATE TABLE IF NOT EXISTS stall_notice_budget(
+            session_id TEXT PRIMARY KEY, started INTEGER NOT NULL);",
     )
-    .map_err(journal::metadata_error)
+    .map_err(journal::metadata_error)?;
+    let migrated: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('teammate_stalls') WHERE name='event_key')",
+        [], |row| row.get(0),
+    ).map_err(journal::metadata_error)?;
+    if !migrated {
+        tx.execute_batch(
+            "ALTER TABLE teammate_stalls ADD COLUMN event_key TEXT;
+             ALTER TABLE teammate_stalls ADD COLUMN recorded_at INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE teammate_stalls ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE teammate_stalls ADD COLUMN next_attempt INTEGER NOT NULL DEFAULT 0;
+             UPDATE teammate_stalls SET recorded_at=last_activity;
+             INSERT OR IGNORE INTO stall_notice_budget
+                SELECT session_id,count(*) FROM teammate_stalls WHERE attempted IS NOT NULL GROUP BY session_id;",
+        ).map_err(journal::metadata_error)?;
+    }
+    tx.commit().map_err(journal::metadata_error)
+}
+
+pub(crate) fn prune(db: &Connection, now: i64, session: Option<&str>) -> Result<(), ErrorCode> {
+    let cutoff = now.saturating_sub(
+        i64::from(journal::config(db)?.stall_notice_limits.retention_days) * 86_400,
+    );
+    db.execute(&format!(
+        "DELETE FROM teammate_stalls AS n WHERE n.recorded_at<?2 AND (?3 IS NULL OR n.session_id=?3)
+          AND (n.reason='process_exit' OR NOT EXISTS (
+            SELECT 1 FROM sessions s WHERE s.id=n.session_id AND s.generation=n.generation AND {CURRENT}
+          ))"
+    ), params![now, cutoff, session]).map_err(journal::metadata_error)?;
+    if session.is_none() {
+        db.execute(
+            "DELETE FROM stall_notice_budget AS b WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id=b.session_id)",
+            [],
+        ).map_err(journal::metadata_error)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn record(
@@ -53,6 +135,17 @@ pub(crate) fn record(
     reason: Reason,
     event: &str,
     last_activity: i64,
+) -> Result<(), ErrorCode> {
+    record_at(db, identity, reason, event, last_activity, last_activity)
+}
+
+fn record_at(
+    db: &Connection,
+    identity: &ExecutionIdentity,
+    reason: Reason,
+    event: &str,
+    last_activity: i64,
+    at: i64,
 ) -> Result<(), ErrorCode> {
     let team: String = db
         .query_row(
@@ -71,15 +164,30 @@ pub(crate) fn record(
         event,
     ))
     .map_err(|_| ErrorCode::Storage)?;
+    prune(db, at, Some(&identity.session_id))?;
     db.execute(
-        "INSERT OR IGNORE INTO teammate_stalls VALUES (?1,?2,?3,?4,?5,?6,NULL)",
+        "INSERT OR IGNORE INTO teammate_stalls(id,session_id,generation,reason,last_activity,lead,event_key,recorded_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
         params![
             hex::encode(Sha256::digest(key)),
             identity.session_id,
             i64::try_from(identity.generation).map_err(|_| ErrorCode::Storage)?,
             reason.code(),
             last_activity,
-            lead
+            lead,
+            event,
+            at,
+        ],
+    )
+    .map_err(journal::metadata_error)?;
+    db.execute(
+        "DELETE FROM teammate_stalls WHERE session_id=?1 AND generation=?2 AND reason=?3
+           AND rowid NOT IN (SELECT rowid FROM teammate_stalls WHERE session_id=?1 AND generation=?2
+             AND reason=?3 ORDER BY rowid DESC LIMIT 16)",
+        params![
+            identity.session_id,
+            i64::try_from(identity.generation).map_err(|_| ErrorCode::Storage)?,
+            reason.code()
         ],
     )
     .map_err(journal::metadata_error)?;
@@ -91,18 +199,39 @@ pub(crate) fn status(
     session: &str,
     generation: i64,
     reason: Reason,
+    now: i64,
 ) -> Result<Option<Stall>, ErrorCode> {
+    let policy = journal::config(db)?;
+    let leads = serde_json::to_string(&policy.stall_leads).map_err(|_| ErrorCode::Storage)?;
     db.query_row(
-        "SELECT last_activity, lead IS NOT NULL AND attempted IS NULL
-             AND (SELECT refused FROM stall_notice_registration WHERE singleton=1)
-         FROM teammate_stalls
-         WHERE session_id=?1 AND generation=?2 AND reason=?3 ORDER BY rowid DESC LIMIT 1",
-        params![session, generation, reason.code()],
+        &format!(
+            "SELECT n.last_activity,
+                    ({CURRENT}) AND l.value IS NOT NULL AND n.attempted IS NULL
+                        AND n.attempts<?5 AND (n.attempts>0 OR coalesce(b.started,0)<?7)
+                        AND (SELECT refused FROM stall_notice_registration WHERE singleton=1),
+                    ({CURRENT}) AND coalesce(n.attempted=0,n.attempts>=?5)
+               FROM teammate_stalls n
+               LEFT JOIN sessions s ON s.id=n.session_id AND s.generation=n.generation
+               LEFT JOIN json_each(?6) l ON l.key=s.team_id
+               LEFT JOIN stall_notice_budget b ON b.session_id=n.session_id
+              WHERE n.session_id=?2 AND n.generation=?3 AND n.reason=?4
+              ORDER BY ({CURRENT}) DESC,n.rowid DESC LIMIT 1"
+        ),
+        params![
+            now,
+            session,
+            generation,
+            reason.code(),
+            policy.stall_notice_limits.attempts,
+            leads,
+            policy.stall_notice_limits.per_session
+        ],
         |r| {
             Ok(Stall {
                 reason,
                 last_activity: r.get(0)?,
-                notice_registration_refused: r.get(1)?,
+                notice_registration_refused: r.get::<_, Option<bool>>(1)?.unwrap_or(false),
+                notice_exhausted: r.get::<_, Option<bool>>(2)?.unwrap_or(false),
             })
         },
     )
@@ -138,43 +267,131 @@ pub(crate) fn record_exit(
         .optional()
         .map_err(journal::metadata_error)?
         .flatten();
-    record(db, id, Reason::ProcessExit, "exit", at.unwrap_or(now))
+    record_at(db, id, Reason::ProcessExit, "exit", at.unwrap_or(now), now)
+}
+
+type Notice = (String, String, String, i64, String, i64, u32);
+
+fn next_notice(
+    db: &Connection,
+    policy: &crate::control::OwnerConfig,
+    now: i64,
+) -> Result<Option<Notice>, ErrorCode> {
+    let leads = serde_json::to_string(&policy.stall_leads).map_err(|_| ErrorCode::Storage)?;
+    db.query_row(
+        &format!(
+            "SELECT n.id,l.value,n.session_id,n.generation,n.reason,n.last_activity,n.attempts
+           FROM teammate_stalls n JOIN sessions s ON s.id=n.session_id AND s.generation=n.generation
+           JOIN json_each(?2) l ON l.key=s.team_id
+           LEFT JOIN stall_notice_budget b ON b.session_id=n.session_id
+          WHERE n.attempted IS NULL AND n.next_attempt<=?1 AND n.attempts<?3
+            AND (n.attempts>0 OR coalesce(b.started,0)<?4)
+            AND (n.reason<>'process_exit' OR n.recorded_at>=?5) AND {CURRENT}
+          ORDER BY n.next_attempt,n.rowid LIMIT 1",
+        ),
+        params![
+            now,
+            leads,
+            policy.stall_notice_limits.attempts,
+            policy.stall_notice_limits.per_session,
+            now.saturating_sub(i64::from(policy.stall_notice_limits.retention_days) * 86_400)
+        ],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        },
+    )
+    .optional()
+    .map_err(journal::metadata_error)
 }
 
 pub(crate) fn notify_one(
     service: &crate::control::ControlService,
     send: &mut impl FnMut(&str, &str, &str) -> bool,
 ) -> Result<(), ErrorCode> {
-    let notice = {
-        let journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
-        journal.db.query_row(
-            "SELECT n.id,n.lead,n.session_id,n.generation,n.reason,n.last_activity,s.team_id
-             FROM teammate_stalls n JOIN sessions s ON s.id=n.session_id
-             WHERE n.lead IS NOT NULL AND n.attempted IS NULL AND s.generation=n.generation ORDER BY n.last_activity,n.rowid LIMIT 1",
-            [],
-            |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
-                r.get::<_,i64>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?,r.get::<_,String>(6)?)),
-        ).optional().map_err(journal::metadata_error)?
-    };
-    let Some((key, lead, session, generation, reason, at, team)) = notice else {
+    notify_one_at(service, crate::runtime_process::unix_now()?, send)
+}
+
+pub(crate) fn notify_one_at(
+    service: &crate::control::ControlService,
+    now: i64,
+    send: &mut impl FnMut(&str, &str, &str) -> bool,
+) -> Result<(), ErrorCode> {
+    // Commit the attempt before submission so a crash cannot reset its retry count.
+    let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+    let tx = journal
+        .db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(journal::metadata_error)?;
+    let policy = journal::config(&tx)?;
+    let Some((id, lead, session, generation, reason, at, attempts)) =
+        next_notice(&tx, &policy, now)?
+    else {
         return Ok(());
     };
-    let allowed = {
-        let journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
-        journal::config(&journal.db)?.stall_leads.get(&team) == Some(&lead)
-    };
-    let sent = allowed && send(&lead, &format!(
-        "Executor attention: {session}#{generation} · {reason} · last activity {at}. See Mission Control."
-    ), &key);
-    let journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
-    journal
-        .db
-        .execute(
-            "UPDATE teammate_stalls SET attempted=?1 WHERE id=?2 AND attempted IS NULL",
-            params![sent, key],
+    if attempts == 0 {
+        tx.execute(
+            "INSERT INTO stall_notice_budget VALUES(?1,1)
+               ON CONFLICT(session_id) DO UPDATE SET started=started+1",
+            [&session],
         )
         .map_err(journal::metadata_error)?;
-    Ok(())
+    }
+    let attempt = attempts + 1;
+    let backoff = 5_i64 << attempts.min(5);
+    tx.execute(
+        "UPDATE teammate_stalls SET lead=?1,attempts=?2,next_attempt=?3 WHERE id=?4",
+        params![lead, attempt, now.saturating_add(backoff), id],
+    )
+    .map_err(journal::metadata_error)?;
+    tx.commit().map_err(journal::metadata_error)?;
+
+    // A separate runtime can adopt a newer on-disk policy. Fence that writer
+    // as well as in-process policy changes through the bounded SDK call.
+    let tx = journal
+        .db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(journal::metadata_error)?;
+    let policy = journal::config(&tx)?;
+    let leads = serde_json::to_string(&policy.stall_leads).map_err(|_| ErrorCode::Storage)?;
+    let current_lead: Option<String> = tx
+        .query_row(
+            &format!(
+                "SELECT l.value FROM teammate_stalls n
+           JOIN sessions s ON s.id=n.session_id AND s.generation=n.generation
+           JOIN json_each(?2) l ON l.key=s.team_id
+          WHERE n.id=?3 AND n.attempted IS NULL AND n.attempts<=?4 AND {CURRENT}"
+            ),
+            params![now, leads, id, policy.stall_notice_limits.attempts],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(journal::metadata_error)?;
+    let Some(lead) = current_lead else {
+        return Ok(());
+    };
+    let key = serde_json::to_vec(&("executor-stall-destination-v1", &id, &lead))
+        .map_err(|_| ErrorCode::Storage)?;
+    let sent = send(&lead, &format!(
+        "Executor attention: {session}#{generation} · {reason} · last activity {at}. See Mission Control."
+    ), &hex::encode(Sha256::digest(key)));
+    tx.execute(
+        "UPDATE teammate_stalls SET lead=?1,attempted=?2 WHERE id=?3",
+        params![
+            lead,
+            (sent || attempt >= policy.stall_notice_limits.attempts).then_some(sent),
+            id
+        ],
+    )
+    .map_err(journal::metadata_error)?;
+    tx.commit().map_err(journal::metadata_error)
 }
 
 pub(crate) fn run_notices(
@@ -206,18 +423,11 @@ pub(crate) fn run_notices(
             .lock()
             .ok()
             .and_then(|journal| {
-                journal
-                    .db
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM teammate_stalls n JOIN sessions s
-                 ON s.id=n.session_id AND s.generation=n.generation
-                 WHERE n.lead IS NOT NULL AND n.attempted IS NULL)",
-                        [],
-                        |r| r.get::<_, bool>(0),
-                    )
-                    .ok()
+                let policy = journal::config(&journal.db).ok()?;
+                let now = crate::runtime_process::unix_now().ok()?;
+                next_notice(&journal.db, &policy, now).ok().flatten()
             })
-            .unwrap_or(false);
+            .is_some();
         if !pending {
             std::thread::sleep(std::time::Duration::from_secs(1));
             continue;

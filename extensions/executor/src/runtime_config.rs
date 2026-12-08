@@ -1060,6 +1060,7 @@ mod tests {
             version: 1,
             control: OwnerConfig {
                 stall_leads: Default::default(),
+                stall_notice_limits: Default::default(),
                 approval: None,
                 revision: 1,
                 local_host: "local".into(),

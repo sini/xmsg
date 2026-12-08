@@ -906,8 +906,20 @@ pointer containing the session, generation, reason, and time. Add
 trust configuration, substituting the path to the executor binary. If the
 daemon refuses registration, the executor logs the refusal once, reports it
 in Status attention, and backs off before retrying. Teams without a
-lead still appear in Mission Control Requests. A failed notice attempt leaves
-the journaled status available there.
+lead still appear in Mission Control Requests. Each session can start at most `control.stall_notice_limits.per_session`
+distinct notices (default 3, range 1–256), across generations. A failed send
+retries only while its stall is current. Each attempt uses the lead
+currently configured for the team. A retry to the same lead reuses its
+idempotency key. Attempts back off from five seconds, doubling up to 160
+seconds. `control.stall_notice_limits.attempts` defaults to 3 (range 1–16)
+and includes the first attempt. After exhaustion, Status sets
+`notice_exhausted` in attention and Mission Control reports it in Requests.
+A distinct stall can still send if the session has budget.
+
+The executor prunes settled or ended stall rows after
+`control.stall_notice_limits.retention_days` (default 7, range 1–365).
+It keeps at most 16 rows per reason and generation so a flapping
+session also has bounded storage within the retention window.
 
 ### Status readiness
 

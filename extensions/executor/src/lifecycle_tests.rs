@@ -208,6 +208,7 @@ pub(crate) fn fixture_with_turn_budget_at(
     };
     let control = OwnerConfig {
         stall_leads: Default::default(),
+        stall_notice_limits: Default::default(),
         approval: None,
         revision: 1,
         local_host: "fixture-host".into(),
@@ -4209,6 +4210,7 @@ fn status_attention_follows_the_persisted_stop_reason() {
                 reason: crate::teammate_stall::Reason::ProviderRefusal,
                 last_activity: 103,
                 notice_registration_refused: false,
+                notice_exhausted: false,
             })
         );
         assert_eq!(

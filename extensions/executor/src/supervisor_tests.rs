@@ -312,6 +312,7 @@ fn fixture() -> Fixture {
     };
     let config = OwnerConfig {
         stall_leads: Default::default(),
+        stall_notice_limits: Default::default(),
         approval: None,
         revision: 1,
         local_host: "host-a".into(),
@@ -7287,7 +7288,7 @@ fn a_readopted_runtime_that_dies_is_settled_stopped_and_not_ready() {
     .0;
     assert_eq!(
         status.attention.stall.as_ref().unwrap().reason,
-        crate::teammate_stall::Reason::ProcessExit
+        crate::teammate_stall::Reason::ProcessExit,
     );
     let audited: i64 = service
         .journal
@@ -8170,7 +8171,7 @@ fn opening_a_launch_journal_prunes_legacy_and_other_boot_rows() {
 
 #[test]
 fn teammate_stall_notice_survives_restart_and_only_uses_the_configured_lead() {
-    use crate::teammate_stall::{notify_one, record, status, Reason};
+    use crate::teammate_stall::{notify_one_at, record, status, Reason};
     let mut f = fixture();
     admit(&f);
     let id = f
@@ -8185,14 +8186,14 @@ fn teammate_stall_notice_survives_restart_and_only_uses_the_configured_lead() {
         let j = f.service.journal.lock().unwrap();
         record(&j.db, &id, Reason::ProviderRefusal, "unmapped", 101).unwrap();
         assert_eq!(
-            status(&j.db, "session-1", 1, Reason::ProviderRefusal)
+            status(&j.db, "session-1", 1, Reason::ProviderRefusal, 101)
                 .unwrap()
                 .unwrap()
                 .last_activity,
             101
         );
     }
-    notify_one(&f.service, &mut |_, _, _| {
+    notify_one_at(&f.service, 102, &mut |_, _, _| {
         panic!("unmapped team sent a notice")
     })
     .unwrap();
@@ -8215,20 +8216,25 @@ fn teammate_stall_notice_survives_restart_and_only_uses_the_configured_lead() {
         .unwrap();
     {
         let j = f.service.journal.lock().unwrap();
-        record(&j.db, &id, Reason::AwaitingApproval, "selector-canary", 103).unwrap();
-        record(&j.db, &id, Reason::AwaitingApproval, "selector-canary", 104).unwrap();
+        record(&j.db, &id, Reason::ProcessExit, "selector-canary", 103).unwrap();
+        record(&j.db, &id, Reason::ProcessExit, "selector-canary", 104).unwrap();
+        j.db.execute(
+            "UPDATE sessions SET state='ended' WHERE id=?1",
+            [&id.session_id],
+        )
+        .unwrap();
     }
     let restarted = restarted_serve(&f);
     let mut sends = Vec::new();
-    notify_one(&restarted, &mut |lead, text, key| {
+    notify_one_at(&restarted, 105, &mut |lead, text, key| {
         sends.push(key.to_owned());
         assert_eq!(lead, "fixture-lead@fixture.node");
-        assert_eq!(text, "Executor attention: session-1#1 · awaiting_approval · last activity 103. See Mission Control.");
+        assert_eq!(text, "Executor attention: session-1#1 · process_exit · last activity 103. See Mission Control.");
         true
     }).unwrap();
     assert_eq!(sends.len(), 1);
     let restarted = restarted_serve(&f);
-    notify_one(&restarted, &mut |_, _, _| {
+    notify_one_at(&restarted, 105, &mut |_, _, _| {
         panic!("notice replayed after reopening")
     })
     .unwrap();
@@ -8247,7 +8253,7 @@ fn teammate_stall_notice_survives_restart_and_only_uses_the_configured_lead() {
             .execute("UPDATE sessions SET generation=2 WHERE id='session-1'", [])
             .unwrap();
     }
-    notify_one(&restarted, &mut |_, _, _| {
+    notify_one_at(&restarted, 105, &mut |_, _, _| {
         panic!("replaced generation sent a notice")
     })
     .unwrap();
@@ -8275,6 +8281,7 @@ fn teammate_exit_while_serve_is_down_is_reported_at_reconciliation() {
 fn stall_notice_worker_respects_daemon_executable_trust() {
     use std::sync::atomic::{AtomicBool, Ordering};
     for trusted in [true, false] {
+        let observed = crate::runtime_process::unix_now().unwrap();
         let mut f = fixture();
         f.config.revision = 2;
         f.config.stall_leads.insert(
@@ -8297,7 +8304,7 @@ fn stall_notice_worker_respects_daemon_executable_trust() {
         {
             let mut journal = f.service.journal.lock().unwrap();
             let id = journal.reserve_launch(1, 100).unwrap().identity;
-            journal.mark_exited(&id, 0, 101).unwrap();
+            journal.mark_exited(&id, 0, observed).unwrap();
         }
         let root = f.dir.path().canonicalize().unwrap();
         let bus_dir = root.join("stall-bus");
@@ -8369,7 +8376,9 @@ fn stall_notice_worker_respects_daemon_executable_trust() {
             let delivered = fs::read_to_string(&output).unwrap();
             assert!(delivered.contains("executor-stall-notices@"), "{delivered}");
             assert!(
-                delivered.contains("session-1#1 · process_exit · last activity 101"),
+                delivered.contains(&format!(
+                    "session-1#1 · process_exit · last activity {observed}"
+                )),
                 "{delivered}"
             );
         } else {
@@ -8396,7 +8405,8 @@ fn team_stall_exit_suppresses_planned_stop() {
         &journal.db,
         "session-1",
         1,
-        crate::teammate_stall::Reason::ProcessExit
+        crate::teammate_stall::Reason::ProcessExit,
+        104,
     )
     .unwrap()
     .is_none());
@@ -8445,7 +8455,7 @@ fn team_stall_distinguishes_events_and_rechecks_replaced_lead() {
     change(3, "new-lead@fixture.node");
     for _ in 0..2 {
         notify_one(&f.service, &mut |_, _, _| {
-            panic!("notice went to the replaced lead")
+            panic!("a settled approval emitted a notice")
         })
         .unwrap();
     }
@@ -8473,4 +8483,233 @@ fn stall_lead_configuration_requires_known_team_and_valid_address() {
             "{team} {lead:?}"
         );
     }
+}
+
+fn stall_notice_fixture(now: i64, lead: &str) -> (Fixture, ExecutionIdentity) {
+    let mut f = fixture();
+    admit(&f);
+    let id = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .reserve_launch(1, 100)
+        .unwrap()
+        .identity;
+    f.config.revision = 2;
+    f.config.stall_leads.insert("team-a".into(), lead.into());
+    f.service
+        .admin(
+            peer(),
+            OWNER,
+            crate::control::AdminCommand::ReplacePolicy {
+                request_id: "notice-policy".into(),
+                expected_revision: 1,
+                configuration: f.config.clone(),
+            },
+            now,
+        )
+        .unwrap();
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE sessions SET state='ended' WHERE id=?1",
+            [&id.session_id],
+        )
+        .unwrap();
+    (f, id)
+}
+
+#[test]
+fn stall_notice_prunes_old_ended_rows_and_caps_distinct_notices() {
+    use crate::teammate_stall::{notify_one, record, Reason};
+    let now = crate::runtime_process::unix_now().unwrap();
+    let (f, id) = stall_notice_fixture(now, "lead@fixture.node");
+    let mut sends = 0;
+    for time in [now - 8 * 86_400, now - 4, now - 3, now - 2, now - 1] {
+        {
+            let j = f.service.journal.lock().unwrap();
+            record(&j.db, &id, Reason::ProcessExit, &time.to_string(), time).unwrap();
+        }
+        notify_one(&f.service, &mut |_, _, _| {
+            sends += 1;
+            true
+        })
+        .unwrap();
+    }
+    let mut replacement = id;
+    replacement.generation = 2;
+    {
+        let j = f.service.journal.lock().unwrap();
+        j.db.execute(
+            "UPDATE sessions SET generation=2 WHERE id=?1",
+            [&replacement.session_id],
+        )
+        .unwrap();
+        record(&j.db, &replacement, Reason::ProcessExit, "replacement", now).unwrap();
+    }
+    notify_one(&f.service, &mut |_, _, _| {
+        panic!("generation change reset the session cap")
+    })
+    .unwrap();
+    let j = f.service.journal.lock().unwrap();
+    let retained: i64 =
+        j.db.query_row(
+            "SELECT count(*) FROM teammate_stalls WHERE last_activity=?1",
+            [now - 8 * 86_400],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!((retained, sends), (0, 3));
+}
+
+#[test]
+fn stall_notice_routes_to_the_current_lead_after_policy_replacement() {
+    use crate::teammate_stall::{notify_one, record, Reason};
+    let now = crate::runtime_process::unix_now().unwrap();
+    let (mut f, id) = stall_notice_fixture(now, "previous@fixture.node");
+    {
+        let j = f.service.journal.lock().unwrap();
+        record(&j.db, &id, Reason::ProcessExit, "exit", now).unwrap();
+    }
+    f.config.revision = 3;
+    f.config
+        .stall_leads
+        .insert("team-a".into(), "current@fixture.node".into());
+    f.service
+        .admin(
+            peer(),
+            OWNER,
+            crate::control::AdminCommand::ReplacePolicy {
+                request_id: "change-notice-lead".into(),
+                expected_revision: 2,
+                configuration: f.config.clone(),
+            },
+            now,
+        )
+        .unwrap();
+    let mut delivered = Vec::new();
+    notify_one(&f.service, &mut |lead, _, _| {
+        delivered.push(lead.to_owned());
+        true
+    })
+    .unwrap();
+    assert_eq!(delivered, ["current@fixture.node"]);
+}
+
+#[test]
+fn stall_notice_retry_changes_destination_and_exhaustion_leaves_room_for_a_distinct_stall() {
+    use crate::teammate_stall::{notify_one_at, record, status, Reason};
+    let now = crate::runtime_process::unix_now().unwrap();
+    let (mut f, id) = stall_notice_fixture(now, "first@fixture.node");
+    {
+        let j = f.service.journal.lock().unwrap();
+        record(&j.db, &id, Reason::ProcessExit, "first", now).unwrap();
+    }
+    let mut sends = Vec::new();
+    let mut collect = |lead: &str, _: &str, key: &str| {
+        sends.push((lead.to_owned(), key.to_owned()));
+        false
+    };
+    notify_one_at(&f.service, now, &mut collect).unwrap();
+    notify_one_at(&f.service, now + 4, &mut collect).unwrap();
+    notify_one_at(&f.service, now + 5, &mut collect).unwrap();
+    f.config.revision = 3;
+    f.config
+        .stall_leads
+        .insert("team-a".into(), "second@fixture.node".into());
+    f.service
+        .admin(
+            peer(),
+            OWNER,
+            crate::control::AdminCommand::ReplacePolicy {
+                request_id: "retry-new-lead".into(),
+                expected_revision: 2,
+                configuration: f.config.clone(),
+            },
+            now + 6,
+        )
+        .unwrap();
+    notify_one_at(&f.service, now + 14, &mut collect).unwrap();
+    notify_one_at(&f.service, now + 15, &mut collect).unwrap();
+    assert_eq!(sends.len(), 3);
+    assert_eq!(sends[0], sends[1], "same destination must reuse the key");
+    assert_eq!(sends[0].0, "first@fixture.node");
+    assert_eq!(sends[2].0, "second@fixture.node");
+    assert_ne!(sends[0].1, sends[2].1);
+    {
+        let j = f.service.journal.lock().unwrap();
+        assert!(
+            status(&j.db, &id.session_id, 1, Reason::ProcessExit, now + 15)
+                .unwrap()
+                .unwrap()
+                .notice_exhausted
+        );
+    }
+    notify_one_at(&f.service, now + 100, &mut |_, _, _| {
+        panic!("exhausted notice retried")
+    })
+    .unwrap();
+    {
+        let j = f.service.journal.lock().unwrap();
+        record(&j.db, &id, Reason::ProcessExit, "distinct", now + 101).unwrap();
+    }
+    let mut called = false;
+    notify_one_at(&f.service, now + 101, &mut |lead, _, _| {
+        assert_eq!(lead, "second@fixture.node");
+        called = true;
+        true
+    })
+    .unwrap();
+    assert!(called, "exhaustion blocked a distinct stall");
+}
+
+#[test]
+fn stall_notice_does_not_retry_a_settled_approval() {
+    use crate::teammate_stall::{notify_one_at, record, Reason};
+    let now = crate::runtime_process::unix_now().unwrap();
+    let (f, id) = stall_notice_fixture(now, "lead@fixture.node");
+    {
+        let j = f.service.journal.lock().unwrap();
+        j.db.execute(
+            "UPDATE sessions SET state='awaiting_approval' WHERE id=?1",
+            [&id.session_id],
+        )
+        .unwrap();
+        j.db.execute(
+            "INSERT INTO native_pending VALUES('p',?1,1,'epoch','turn','1','call','{}','pending')",
+            [&id.session_id],
+        )
+        .unwrap();
+        j.db.execute(
+            "INSERT INTO approvals VALUES('p',?1,1,'turn','digest','2',?2,'once',0)",
+            rusqlite::params![id.session_id, now + 20],
+        )
+        .unwrap();
+        record(&j.db, &id, Reason::AwaitingApproval, "p", now).unwrap();
+    }
+    let mut sent = false;
+    notify_one_at(&f.service, now, &mut |_, _, _| {
+        sent = true;
+        false
+    })
+    .unwrap();
+    assert!(sent);
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE native_pending SET state='decision_recorded' WHERE approval_id='p'",
+            [],
+        )
+        .unwrap();
+    notify_one_at(&f.service, now + 5, &mut |_, _, _| {
+        panic!("settled approval retried")
+    })
+    .unwrap();
 }

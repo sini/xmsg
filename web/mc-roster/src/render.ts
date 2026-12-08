@@ -917,6 +917,9 @@ export class RosterRenderer {
           if (stall?.notice_registration_refused) {
             requests.appendChild(el("li", undefined, `${nodeName} · ${sess.session_id}#${sess.generation} · lead notice registration refused`));
           }
+          if (stall?.notice_exhausted) {
+            requests.appendChild(el("li", undefined, `${nodeName} · ${sess.session_id}#${sess.generation} · lead notice retries exhausted`));
+          }
           if (stall && stall.reason !== "awaiting_approval") {
             const reason = stall.reason === "provider_refusal" ? "provider refusal" : "process exited";
             const row = el("li", undefined, `${nodeName} · ${sess.session_id}#${sess.generation} · ${reason}${lastActivity}`);

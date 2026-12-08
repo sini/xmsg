@@ -223,6 +223,7 @@ fn configuration(root: &Path, tmux: PinnedExecutable, quit_keys: Vec<String>) ->
         version: 1,
         control: OwnerConfig {
             stall_leads: Default::default(),
+            stall_notice_limits: Default::default(),
             approval: None,
             revision: 1,
             local_host: "fixture-host".into(),

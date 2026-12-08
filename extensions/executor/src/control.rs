@@ -102,6 +102,8 @@ pub struct DispatchTemplate {
     #[serde(default)]
     pub lifecycle_verbs: Vec<crate::protocol::Verb>,
 }
+pub use crate::teammate_stall::NoticeLimits as StallNoticeLimits;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnerConfig {
@@ -109,6 +111,8 @@ pub struct OwnerConfig {
     pub local_host: String,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub stall_leads: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "StallNoticeLimits::is_default")]
+    pub stall_notice_limits: StallNoticeLimits,
     pub grants: Vec<crate::auth::Grant>,
     pub profiles: Vec<OwnerProfile>,
     pub defaults: Vec<DispatchTemplate>,
@@ -126,6 +130,13 @@ impl OwnerConfig {
     }
 
     pub(crate) fn validate_config(&self, bridge_configured: bool) -> Result<(), String> {
+        let limits = &self.stall_notice_limits;
+        if !(1..=256).contains(&limits.per_session)
+            || !(1..=16).contains(&limits.attempts)
+            || !(1..=365).contains(&limits.retention_days)
+        {
+            return Err("control.stall_notice_limits: expected per_session 1–256, attempts 1–16, retention_days 1–365".into());
+        }
         for (team, lead) in &self.stall_leads {
             if !self.defaults.iter().any(|entry| &entry.team_id == team)
                 || lead.is_empty()

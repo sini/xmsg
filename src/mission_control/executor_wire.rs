@@ -737,6 +737,8 @@ pub(crate) struct Stall {
     pub last_activity: i64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub notice_registration_refused: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notice_exhausted: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
