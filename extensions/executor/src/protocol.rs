@@ -1027,8 +1027,9 @@ pub struct StatusReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupt: Option<InterruptStatus>,
     /// Ready for new work: `ready`, state background, no active turn and no open interrupt.
-    /// Distinct from `ready`, which is bus registration only.
-    #[serde(default)]
+    /// Distinct from `ready`, which is bus registration only. Absent when false, so a status
+    /// without it reads as not ready for work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ready_for_work: bool,
 }
 

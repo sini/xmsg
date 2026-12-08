@@ -1096,8 +1096,10 @@ The interrupt record and `ready_for_work` are planned and not yet released.
 while a turn is unknown after an interrupt, so it never means "ready for new
 work". `StatusReport` carries a separate `ready_for_work`, which is `true` only
 when `ready` is `true`, the state is `background`, no turn is active, and this
-generation has no open interrupt. An executor with no `bus` never reports
-`ready_for_work`.
+generation has no open interrupt; it is absent when `false`. An executor with no
+`bus` never reports `ready_for_work`. A Mission Control older than these fields
+reads a status that carries them as malformed, so Mission Control is updated
+before an executor that reports them.
 
 Each `interrupt` writes a durable record, and `StatusReport.interrupt` reads it
 back as `{ turn_id, state }` (absent when the generation has none). It survives
