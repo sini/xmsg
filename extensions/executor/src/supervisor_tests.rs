@@ -3419,6 +3419,18 @@ fn fixture_process_entrypoint() {
             stream.read_exact(&mut done).unwrap();
             sender.health().unwrap();
         });
+    } else if role == "replace-stop-crash" {
+        let configuration: crate::runtime_config::RuntimeConfig =
+            serde_json::from_str(&std::env::var("XMSG_REPLACE_CRASH_CONFIG").unwrap()).unwrap();
+        let service = ControlService::open(
+            &configuration.paths.journal,
+            xmsg::client::current_uid(),
+            configuration.control.clone(),
+            ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
+        )
+        .unwrap();
+        crate::operator::replace_once(&service, &configuration).unwrap();
+        panic!("replacement passed the crash barrier");
     } else if role == "stall-lead" {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -6870,6 +6882,131 @@ fn amendment_12_replace_stop_effect_row_and_redo_on_restart() {
         .unwrap();
     assert_eq!(gen_now, 2);
     cleanup_launched(&mut h);
+}
+
+pub(super) fn replace_stop_effect_barrier() {
+    if let Some(marker) = std::env::var_os("XMSG_REPLACE_CRASH_MARKER") {
+        fs::write(marker, []).unwrap();
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+#[test]
+fn amendment_12_redoes_stop_after_serve_crashes_with_running_generation() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let mut h = replace_harness(false);
+    let (pid, _prompt) = dispatch_and_wait_gen1(&mut h);
+    h.service
+        .lifecycle(peer(), replace_req("replace-crash", 1, None), h.now)
+        .unwrap();
+    let marker = h._f.dir.path().join("replace-stop-committed");
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--ignored",
+            "--exact",
+            "supervisor::tests::fixture_process_entrypoint",
+        ])
+        .env("XMSG_EXECUTOR_FIXTURE_ROLE", "replace-stop-crash")
+        .env(
+            "XMSG_REPLACE_CRASH_CONFIG",
+            serde_json::to_string(&h.configuration).unwrap(),
+        )
+        .env("XMSG_REPLACE_CRASH_MARKER", &marker)
+        .stdin(Stdio::null());
+    crate::proof_processes::configure(&mut command);
+    let mut serve = FixtureDaemon::new(command.spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "replace_stop effect was not committed"
+        );
+        assert!(serve.try_wait().unwrap().is_none(), "fixture serve exited");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let read_states = |service: &ControlService| {
+        let journal = service.journal.lock().unwrap();
+        journal
+            .db
+            .query_row(
+                "SELECT e.state,r.state,s.generation,
+                 (SELECT COUNT(*) FROM execution_effects f WHERE f.admission_id=r.admission_id AND f.operation='replace_stop' AND f.identity=e.identity)
+                 FROM replacements r JOIN executions e ON e.session_id=r.session_id AND e.generation=r.from_generation
+                 JOIN sessions s ON s.id=r.session_id WHERE r.admission_id=2",
+                [],
+                |row| Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                )),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        read_states(&h.service),
+        ("running".into(), "admitted".into(), 1, 1)
+    );
+    assert!(!super::owned_group_gone(pid, Duration::ZERO).unwrap());
+    serve.kill().unwrap();
+    assert_eq!(serve.wait().unwrap().signal(), Some(libc::SIGKILL));
+
+    let reopened = ControlService::open(
+        &h.configuration.paths.journal,
+        xmsg::client::current_uid(),
+        h.configuration.control.clone(),
+        ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
+    )
+    .unwrap()
+    .fixture_attributed("worker");
+    reopened.journal.lock().unwrap().runtime_policy =
+        h.service.journal.lock().unwrap().runtime_policy.clone();
+    let adopted = crate::supervisor::reconcile_on_start(
+        &h.configuration.paths.runtime_root,
+        &reopened,
+        h.now,
+    )
+    .unwrap();
+    assert_eq!(adopted.len(), 1);
+    assert_eq!(adopted[0].diagnostic_pid, Some(pid));
+    assert_eq!(adopted[0].state, ExecutionState::Running);
+    for _ in 0..2 {
+        crate::operator::replace_once(&reopened, &h.configuration).unwrap();
+    }
+    assert_eq!(
+        read_states(&reopened),
+        ("stopped".into(), "recorded".into(), 2, 1)
+    );
+    assert!(super::owned_group_gone(pid, Duration::ZERO).unwrap());
+
+    for _ in 0..2 {
+        crate::operator::dispatch_once_inner(
+            &reopened,
+            &h.configuration,
+            &mut h.launched,
+            Some(h.fixture.clone()),
+        )
+        .unwrap();
+    }
+    let (count, next_state) = {
+        let journal = reopened.journal.lock().unwrap();
+        let count: i64 = journal
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM executions WHERE session_id='session-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let next = journal.execution("session-1", 2).unwrap().unwrap();
+        (count, next.state)
+    };
+    cleanup_launched(&mut h);
+    assert_eq!((count, next_state), (2, ExecutionState::Running));
 }
 
 #[test]
