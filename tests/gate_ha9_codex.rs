@@ -10451,6 +10451,33 @@ fn macos_starttime_refuses_an_unreaped_zombie() {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
+    if observed.is_ok() {
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        // SAFETY: proc_pidinfo may write up to size bytes into the correctly sized buffer.
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if read <= 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            eprintln!("PROC_PIDTBSDINFO for unreaped child: result={read}, errno={errno:?}");
+        } else if read == size {
+            // SAFETY: the full struct was initialized by proc_pidinfo.
+            let info = unsafe { info.assume_init() };
+            eprintln!(
+                "PROC_PIDTBSDINFO for unreaped child: pbi_status={}",
+                info.pbi_status
+            );
+        } else {
+            eprintln!("PROC_PIDTBSDINFO for unreaped child: short read {read}/{size}");
+        }
+    }
     let captured = xmsg::process::starttime(Path::new(xmsg::process::LIVE_PROC_ROOT), pid);
     if observed.is_err() {
         let _ = child.kill();
