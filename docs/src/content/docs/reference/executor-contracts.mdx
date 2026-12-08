@@ -376,13 +376,14 @@ launched when it reaps the process, and one it re-adopted within about a second.
 The execution is recorded `stopped` once no member of its process group
 remains, so its session reads `stopped` and never `ready`. Members killed with
 the supervisor get up to a second to be gone; with members still left after that
-it is recorded `unknown`. The audit event names the exit, for example
+it is recorded `unknown`. The exit check leaves those members running.
+The audit event names the exit, for example
 `runtime_exited: exit status 1`, `runtime_exited: signal 9`, or plain
 `runtime_exited` for a re-adopted supervisor whose status this `serve` cannot
 read. A stop admitted after the supervisor died settles `stopped` the same way,
 instead of staying `unknown`. A graceful close still pending when the supervisor
-dies, claimed or not, ends as its stop fallback: Status reads `stopped` with
-`"close_fallback":"stop"`, and the close is never left waiting. Status never
+dies settles as its stop fallback, whether or not it was claimed. Status reports
+`"close_fallback":"stop"` alongside the `stopped` or `unknown` outcome. Status never
 reports a session `ready` once its supervisor has exited, even before `serve`
 records the exit.
 

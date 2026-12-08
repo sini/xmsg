@@ -459,6 +459,7 @@
   "supervisor::tests::a_permission_request_in_an_unknown_turn_is_cancelled_and_recorded",
   "supervisor::tests::a_permission_request_the_executor_cannot_park_is_cancelled_recorded_and_shown_in_status",
   "supervisor::tests::a_readopted_runtime_reads_not_ready_as_soon_as_it_dies",
+  "supervisor::tests::a_readopted_dead_leader_with_a_live_group_settles_unknown",
   "supervisor::tests::a_readopted_runtime_that_dies_is_settled_stopped_and_not_ready",
   "supervisor::tests::a_refusal_that_cannot_be_recorded_ends_the_session_loop",
   "supervisor::tests::a_refused_registration_is_named_in_status_and_never_falls_back_to_a_prefix",
