@@ -1254,18 +1254,30 @@ pub fn stamp_record_for_sessions_with_proc_root(
 /// Records only the live generations of the actual local sender and resolved addressee.
 pub(crate) fn stamp_record_for_attested_parties<'a>(
     conn: &Connection,
-    proc_root: &Path,
+    state: &crate::http::AppState,
     record: &str,
     parties: impl IntoIterator<Item = Option<&'a crate::registry::Session>>,
 ) -> rusqlite::Result<()> {
     if stored_config(conn)?.is_none() {
         return Ok(());
     }
+    let proc_root = &state.agy_config.proc_root;
     let mut keys = Vec::new();
     for session in parties.into_iter().flatten() {
         if session.pid <= 1 {
             continue;
         }
+        let Ok(start) = crate::process::starttime(proc_root, session.pid) else {
+            continue;
+        };
+        let Ok(Some(registration)) = crate::agent::lookup_current_reg(
+            state,
+            conn,
+            session,
+            Some((i64::from(session.pid), &start)),
+        ) else {
+            continue;
+        };
         let Some(generation) = live_generation_for_session(
             conn,
             proc_root,
@@ -1275,6 +1287,14 @@ pub(crate) fn stamp_record_for_attested_parties<'a>(
         else {
             continue;
         };
+        let registration = if session.harness == "codex" {
+            registration.strip_prefix("codex:").unwrap_or_default()
+        } else {
+            &registration
+        };
+        if generation != registration {
+            continue;
+        }
         let key = Key::new(&session.session_id, generation);
         conn.execute(
             "INSERT OR IGNORE INTO public_party_generations(record,session_id,generation) VALUES (?1,?2,?3)",
