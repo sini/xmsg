@@ -1187,6 +1187,12 @@ pub async fn run(args: Args) -> Result<(), Error> {
     let directory = args
         .state_dir
         .ok_or_else(|| Error::Configuration("--state-dir is required".into()))?;
+    {
+        let lookup = crate::install_paths::SystemHomeLookup;
+        let env = crate::install_paths::ResolveEnv::from_process(&lookup);
+        crate::install_paths::check_not_sealed_history_path(&directory, &env)
+            .map_err(|e| Error::Configuration(e.to_string()))?;
+    }
     let mut issuer_tasks = tokio::task::JoinSet::new();
     let issuer = if let Some(settings) = config.mission_control.take() {
         use crate::mission_control::{

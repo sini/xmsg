@@ -117,6 +117,7 @@
       {"tests": 2, "desc": "public observer U5b community_reads and public_read_audit before-release, coalescing, and pruning tests"},
       {"tests": 12, "desc": "public observer U5b community_reads and public_read_audit before-release, coalescing, and pruning tests"},
       {"tests": 1, "desc": "executor owner onboarding attention strict decode test"},
+      {"tests": 5, "desc": "state-only backup hot-journal, C2 schema catalog, multi-role lock, C3 pre-CA fence, and sealed-history import oracles"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

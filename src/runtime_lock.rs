@@ -60,6 +60,10 @@ pub enum RuntimeLockError {
     Install(#[from] InstallError),
     #[error("state lock {path} is already held by another live daemon")]
     StateLockHeld { path: PathBuf },
+    #[error("authority lock {path} is already held by a live collector")]
+    AuthorityLockHeld { path: PathBuf },
+    #[error("capture lease {path} is held by another opener or maintenance operation")]
+    CaptureLeaseHeld { path: PathBuf },
     #[error("endpoint lock {path} is already held by another owner")]
     EndpointLockHeld { path: PathBuf },
     #[error("runtime directory {path} lacks matching durable identity proof: {detail}")]
@@ -128,6 +132,234 @@ impl Drop for StateLock {
         unsafe {
             let _ = libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
         }
+    }
+}
+
+pub const CAPTURE_LEASE_DIR: &str = ".xmsg-capture";
+
+/// Non-blocking per-store lifecycle lease (`<parent>/.xmsg-capture/<sha256(basename)>.lock`).
+/// Ordinary openers take a shared lease only when the store is already enrolled; capture-lease
+/// enrollment and maintenance take an exclusive lease (F3: non-blocking `LOCK_NB`).
+#[derive(Debug)]
+pub struct CaptureLease {
+    _file: File,
+    pub path: PathBuf,
+}
+
+impl CaptureLease {
+    pub fn lease_path_for(store_path: &Path) -> Result<PathBuf, RuntimeLockError> {
+        use sha2::{Digest, Sha256};
+        let parent = store_path.parent().ok_or_else(|| RuntimeLockError::Io {
+            path: store_path.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::InvalidInput, "store path has no parent"),
+        })?;
+        let canon_parent = fs::canonicalize(parent).map_err(|source| RuntimeLockError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+        let base = store_path.file_name().ok_or_else(|| RuntimeLockError::Io {
+            path: store_path.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::InvalidInput, "store path has no filename"),
+        })?;
+        let digest = hex::encode(Sha256::digest(base.as_bytes()));
+        Ok(canon_parent
+            .join(CAPTURE_LEASE_DIR)
+            .join(format!("{digest}.lock")))
+    }
+
+    /// Acquires a shared lease if `store_path` is already enrolled (its lease file exists).
+    /// Returns `Ok(None)` for unenrolled stores.
+    pub fn try_acquire_shared_if_enrolled(
+        store_path: &Path,
+    ) -> Result<Option<Self>, RuntimeLockError> {
+        let Ok(path) = Self::lease_path_for(store_path) else {
+            return Ok(None);
+        };
+        if fs::symlink_metadata(&path).is_err() {
+            return Ok(None);
+        }
+        Self::open_and_flock(&path, false, false).map(Some)
+    }
+
+    /// Acquires an exclusive non-blocking lease, provisioning `<parent>/.xmsg-capture/`.
+    pub fn try_acquire_exclusive(store_path: &Path) -> Result<Self, RuntimeLockError> {
+        let path = Self::lease_path_for(store_path)?;
+        if let Some(dir) = path.parent() {
+            match fs::symlink_metadata(dir) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(InstallError::SymlinkNotAllowed {
+                            path: dir.to_path_buf(),
+                        }
+                        .into());
+                    }
+                    if !meta.is_dir() {
+                        return Err(InstallError::NotADirectory {
+                            path: dir.to_path_buf(),
+                        }
+                        .into());
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    DirBuilder::new()
+                        .mode(0o700)
+                        .create(dir)
+                        .map_err(|source| RuntimeLockError::Io {
+                            path: dir.to_path_buf(),
+                            source,
+                        })?;
+                }
+                Err(source) => {
+                    return Err(RuntimeLockError::Io {
+                        path: dir.to_path_buf(),
+                        source,
+                    });
+                }
+            }
+        }
+        Self::open_and_flock(&path, true, true)
+    }
+
+    fn open_and_flock(
+        path: &Path,
+        exclusive: bool,
+        create: bool,
+    ) -> Result<Self, RuntimeLockError> {
+        let mut opts = OpenOptions::new();
+        opts.read(true)
+            .write(exclusive)
+            .create(create)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let file = opts.open(path).map_err(|source| RuntimeLockError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let op = if exclusive {
+            libc::LOCK_EX | libc::LOCK_NB
+        } else {
+            libc::LOCK_SH | libc::LOCK_NB
+        };
+        let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                || err.raw_os_error() == Some(libc::EAGAIN)
+            {
+                return Err(RuntimeLockError::CaptureLeaseHeld {
+                    path: path.to_path_buf(),
+                });
+            }
+            return Err(RuntimeLockError::Io {
+                path: path.to_path_buf(),
+                source: err,
+            });
+        }
+        Ok(Self {
+            _file: file,
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+impl Drop for CaptureLease {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+/// Non-blocking guard over `authority.lock` in a collector directory (F3).
+#[derive(Debug)]
+pub struct AuthorityLockGuard {
+    _file: File,
+    pub path: PathBuf,
+}
+
+impl AuthorityLockGuard {
+    pub fn try_acquire(collector_dir: &Path) -> Result<Self, RuntimeLockError> {
+        let path = collector_dir.join("authority.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+            .map_err(|source| RuntimeLockError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                || err.raw_os_error() == Some(libc::EAGAIN)
+            {
+                return Err(RuntimeLockError::AuthorityLockHeld { path });
+            }
+            return Err(RuntimeLockError::Io { path, source: err });
+        }
+        Ok(Self { _file: file, path })
+    }
+}
+
+impl Drop for AuthorityLockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+/// Canonical multi-role non-blocking lock guard (F3):
+/// acquires `serve.lock` -> `authority.lock` -> collector `CaptureLease`, releasing already-taken
+/// locks in reverse order if any step refuses.
+#[derive(Debug)]
+pub struct MultiRoleLockGuard {
+    // Field order guarantees reverse drop order on early return or drop:
+    // collector_lease -> authority_lock -> state_lock.
+    pub state_lock: Option<StateLock>,
+    pub authority_lock: Option<AuthorityLockGuard>,
+    pub collector_lease: Option<CaptureLease>,
+}
+
+impl MultiRoleLockGuard {
+    pub fn try_acquire(
+        state_root: Option<&Path>,
+        collector_dir: Option<&Path>,
+    ) -> Result<Self, RuntimeLockError> {
+        let state_lock = match state_root {
+            Some(sr) => Some(StateLock::try_acquire(sr)?),
+            None => None,
+        };
+        let authority_lock = match collector_dir {
+            Some(cdir) => Some(AuthorityLockGuard::try_acquire(cdir)?),
+            None => None,
+        };
+        let collector_lease = match collector_dir {
+            Some(cdir) => Some(CaptureLease::try_acquire_exclusive(
+                &cdir.join("collector.sqlite"),
+            )?),
+            None => None,
+        };
+        Ok(Self {
+            state_lock,
+            authority_lock,
+            collector_lease,
+        })
+    }
+}
+
+impl Drop for MultiRoleLockGuard {
+    fn drop(&mut self) {
+        // Drop in reverse acquisition order: collector_lease -> authority_lock -> state_lock.
+        drop(self.collector_lease.take());
+        drop(self.authority_lock.take());
+        drop(self.state_lock.take());
     }
 }
 

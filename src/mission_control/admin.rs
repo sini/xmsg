@@ -532,6 +532,12 @@ async fn execute(
     operation: Operation,
     load_config: impl FnOnce() -> Result<AuthorityConfig, AuthorityError>,
 ) -> Result<(Reply, bool), AdminError> {
+    {
+        let lookup = crate::install_paths::SystemHomeLookup;
+        let env = crate::install_paths::ResolveEnv::from_process(&lookup);
+        crate::install_paths::check_not_sealed_history_path(directory, &env)
+            .map_err(|_| AdminError::Configuration)?;
+    }
     if matches!(operation, Operation::ApplyViewerPolicy {}) {
         return Ok((call_live(directory, &operation).await?, false));
     }
