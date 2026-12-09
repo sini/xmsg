@@ -92,8 +92,8 @@ pub enum BackupError {
     HotJournal(PathBuf),
     #[error("incompatible or unknown build revision: {0}")]
     IncompatibleBuild(String),
-    #[error("schema catalog mismatch for role '{role}': {fingerprint}")]
-    SchemaCatalogMismatch { role: String, fingerprint: String },
+    #[error("schema catalog mismatch for role '{role}': {detail}")]
+    SchemaCatalogMismatch { role: String, detail: String },
     #[error("sealed history unavailable: {0}")]
     HistoryUnavailable(String),
     #[error("sealed history is fenced: {0}")]
@@ -187,26 +187,92 @@ fn sha256_file(path: &Path) -> Result<(u64, String), BackupError> {
 /// Computes a deterministic schema fingerprint over `PRAGMA user_version` and `sqlite_master` DDL.
 pub fn schema_fingerprint(conn: &Connection) -> Result<String, BackupError> {
     let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    Ok(fingerprint_rows(user_version, &schema_rows(conn)?))
-}
-
-/// `sqlite_master` DDL keyed by (type, name); the map's order is the fingerprint's `ORDER BY`.
-type SchemaRows = BTreeMap<(String, String), String>;
-
-fn schema_rows(conn: &Connection) -> Result<SchemaRows, BackupError> {
-    let mut stmt =
-        conn.prepare("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL")?;
-    let rows = stmt.query_map([], |row| Ok(((row.get(0)?, row.get(1)?), row.get(2)?)))?;
-    Ok(rows.collect::<Result<_, _>>()?)
-}
-
-fn fingerprint_rows(user_version: i64, rows: &SchemaRows) -> String {
+    let mut stmt = conn.prepare(
+        "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name",
+    )?;
+    let mut rows = stmt.query([])?;
     let mut hasher = Sha256::new();
     hasher.update(format!("user_version:{user_version}\n").as_bytes());
-    for ((kind, name), sql) in rows {
+    while let Some(row) = rows.next()? {
+        let kind: String = row.get(0)?;
+        let name: String = row.get(1)?;
+        let sql: String = row.get(2)?;
         hasher.update(format!("{kind}:{name}:{sql}\n").as_bytes());
     }
-    hex::encode(hasher.finalize())
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Columns that fresh DDL no longer creates but that nodes created by an earlier build still
+/// carry, as `(table, column)`. The catalog ignores them; any other difference refuses.
+pub const LEGACY_COLUMNS: &[(&str, &str)] = &[("locator_metadata", "cwd")];
+
+/// C2 structural schema: `user_version`, every schema object, each table column's name, type,
+/// notnull, default and pk, and each index's columns, keyed so a difference names its item.
+/// Stored SQL text (CHECK, FOREIGN KEY, COLLATE, partial-index predicates) is not compared.
+pub type SchemaStructure = BTreeMap<String, String>;
+
+pub fn schema_structure(conn: &Connection) -> Result<SchemaStructure, BackupError> {
+    let mut out = SchemaStructure::new();
+    let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    out.insert("user_version".into(), user_version.to_string());
+    let objects: Vec<(String, String, String)> = conn
+        .prepare("SELECT type, name, tbl_name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    for (kind, name, table) in objects {
+        out.insert(format!("{kind} {name}"), format!("on {table}"));
+        if kind == "table" {
+            let columns: Vec<(String, String, i64, Option<String>, i64)> = conn
+                .prepare(
+                    "SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?1)",
+                )?
+                .query_map([&name], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            for (column, ty, notnull, default, pk) in columns {
+                if LEGACY_COLUMNS.contains(&(name.as_str(), column.as_str())) {
+                    continue;
+                }
+                out.insert(
+                    format!("column {name}.{column}"),
+                    format!(
+                        "type={} notnull={notnull} default={default:?} pk={pk}",
+                        ty.to_uppercase()
+                    ),
+                );
+            }
+        } else if kind == "index" {
+            let columns: Vec<String> = conn
+                .prepare("SELECT seqno, name, \"desc\", coll, key FROM pragma_index_xinfo(?1)")?
+                .query_map([&name], |r| {
+                    Ok(format!(
+                        "{}:{:?}:{}:{:?}:{}",
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, i64>(4)?
+                    ))
+                })?
+                .collect::<Result<_, _>>()?;
+            out.insert(format!("index {name} columns"), columns.join(","));
+        }
+    }
+    Ok(out)
+}
+
+/// Names the items where `actual` differs from `expected`.
+fn structure_diff(expected: &SchemaStructure, actual: &SchemaStructure) -> Vec<String> {
+    let keys: BTreeSet<&String> = expected.keys().chain(actual.keys()).collect();
+    keys.into_iter()
+        .filter_map(|k| match (expected.get(k), actual.get(k)) {
+            (Some(e), Some(a)) if e != a => Some(format!("{k}: expected {e}, found {a}")),
+            (Some(_), None) => Some(format!("missing {k}")),
+            (None, Some(_)) => Some(format!("unexpected {k}")),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Maps SQLite `SQLITE_READONLY_ROLLBACK` (extended code 776) from a read-only open/read
@@ -659,52 +725,16 @@ pub fn verify_backup_dir(dir: &Path) -> Result<BackupManifest, BackupError> {
     Ok(manifest)
 }
 
-/// Historical primary DDL reconstructed from main's history: a pool of `-- object N` CREATE
-/// statements and `-- variant <ids>` lines, one per DDL state a node can reach.
-const PRIMARY_HISTORY: &str = include_str!("backup_primary_history.sql");
-
-/// Parses [`PRIMARY_HISTORY`] into its object pool and each variant's object ids.
-pub(crate) fn primary_history() -> Result<(Vec<String>, Vec<Vec<usize>>), BackupError> {
-    let bad = |what: &str| BackupError::HistoryFenced(format!("primary schema history: {what}"));
-    let mut objects: Vec<String> = Vec::new();
-    let mut in_object = false;
-    let mut variants = Vec::new();
-    for line in PRIMARY_HISTORY.lines() {
-        if line.starts_with("-- object ") {
-            objects.push(String::new());
-            in_object = true;
-        } else if let Some(ids) = line.strip_prefix("-- variant ") {
-            in_object = false;
-            let ids = ids
-                .split_whitespace()
-                .map(|id| id.parse::<usize>().ok().filter(|i| *i < objects.len()))
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| bad("unknown object id"))?;
-            variants.push(ids);
-        } else if in_object {
-            let object = objects
-                .last_mut()
-                .ok_or_else(|| bad("orphan object line"))?;
-            object.push_str(line);
-            object.push('\n');
-        }
-    }
-    if variants.is_empty() {
-        return Err(bad("no variants"));
-    }
-    Ok((objects, variants))
-}
-
-/// C2/F1 compiled schema compatibility catalog: compatible build set + permitted per-role
-/// schema fingerprints generated on scratch databases (both fresh DDL and historical pre-migration DDL).
+/// C2 compiled schema compatibility catalog: the compatible build set and, per role, the
+/// permitted structures, each taken from this build's fresh schema on a scratch database.
 #[derive(Debug, Clone)]
 pub struct SchemaCatalog {
     pub compatible_builds: BTreeSet<String>,
-    pub variants: BTreeMap<String, BTreeSet<String>>,
+    pub variants: BTreeMap<String, Vec<SchemaStructure>>,
 }
 
 impl SchemaCatalog {
-    /// Builds the compiled catalog for this binary, generating fresh and migrated scratch variants.
+    /// Builds the compiled catalog for this binary from fresh scratch schemas.
     pub fn current() -> Result<Self, BackupError> {
         let mut compatible_builds = BTreeSet::new();
         if let Some(rev) = option_env!("XMSG_BUILD_REVISION") {
@@ -713,64 +743,24 @@ impl SchemaCatalog {
             }
         }
 
-        let mut primary_variants = BTreeSet::new();
-        // Fresh primary (with and without enrollment tables).
-        let mut fresh_rows = Vec::new();
+        let mut primary_variants = Vec::new();
+        // Fresh primary, with and without enrollment tables.
         for with_enroll in [false, true] {
             let conn = Connection::open_in_memory()?;
             crate::storage::init_db(&conn)?;
             if with_enroll {
                 conn.execute_batch(crate::enroll_ca::ENROLL_SCHEMA)?;
             }
-            primary_variants.insert(schema_fingerprint(&conn)?);
-            fresh_rows.push(schema_rows(&conn)?);
-        }
-        // F1: each historical object's own DDL, migrated forward by this build's `init_db`.
-        // `init_db` migrates an object from its own DDL alone, so a variant's fingerprint is the
-        // fresh rows with its migrated objects substituted.
-        let (objects, history) = primary_history()?;
-        let mut migrated = Vec::with_capacity(objects.len());
-        for object in &objects {
-            let conn = Connection::open_in_memory()?;
-            conn.execute_batch(&format!(
-                "PRAGMA user_version = {};\n{object}",
-                crate::storage::SCHEMA_VERSION
-            ))?;
-            let keys: Vec<_> = schema_rows(&conn)?
-                .into_keys()
-                .filter(|(_, name)| !name.starts_with("sqlite_"))
-                .collect();
-            crate::storage::init_db(&conn)?;
-            let mut rows = schema_rows(&conn)?;
-            migrated.push(
-                keys.into_iter()
-                    .filter_map(|k| rows.remove_entry(&k))
-                    .collect::<Vec<_>>(),
-            );
-        }
-        for ids in &history {
-            for fresh in &fresh_rows {
-                let mut rows = fresh.clone();
-                for (key, sql) in ids.iter().flat_map(|i| &migrated[*i]) {
-                    rows.insert(key.clone(), sql.clone());
-                }
-                primary_variants.insert(fingerprint_rows(crate::storage::SCHEMA_VERSION, &rows));
-            }
+            primary_variants.push(schema_structure(&conn)?);
         }
 
-        let mut observe_variants = BTreeSet::new();
-        {
-            let conn = Connection::open_in_memory()?;
-            conn.execute_batch(crate::observe::SCHEMA)?;
-            observe_variants.insert(schema_fingerprint(&conn)?);
-        }
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(crate::observe::SCHEMA)?;
+        let observe_variants = vec![schema_structure(&conn)?];
 
-        let mut collector_variants = BTreeSet::new();
-        {
-            let conn = Connection::open_in_memory()?;
-            crate::observe_collector_store::init_collector_schema_for_catalog(&conn)?;
-            collector_variants.insert(schema_fingerprint(&conn)?);
-        }
+        let conn = Connection::open_in_memory()?;
+        crate::observe_collector_store::init_collector_schema_for_catalog(&conn)?;
+        let collector_variants = vec![schema_structure(&conn)?];
 
         let mut variants = BTreeMap::new();
         variants.insert("primary".to_string(), primary_variants);
@@ -798,6 +788,7 @@ impl SchemaCatalog {
         Ok(())
     }
 
+    /// Checks the manifest's build revision, profile and roles.
     pub fn verify_manifest(&self, manifest: &BackupManifest) -> Result<(), BackupError> {
         self.verify_build_revision(&manifest.build_revision)?;
         if manifest.profile != BACKUP_PROFILE {
@@ -807,20 +798,38 @@ impl SchemaCatalog {
             )));
         }
         for store in &manifest.stores {
-            let Some(allowed) = self.variants.get(&store.role) else {
+            if !self.variants.contains_key(&store.role) {
                 return Err(BackupError::SchemaCatalogMismatch {
                     role: store.role.clone(),
-                    fingerprint: store.schema_fingerprint.clone(),
-                });
-            };
-            if !allowed.contains(&store.schema_fingerprint) {
-                return Err(BackupError::SchemaCatalogMismatch {
-                    role: store.role.clone(),
-                    fingerprint: store.schema_fingerprint.clone(),
+                    detail: "unknown role".into(),
                 });
             }
         }
         Ok(())
+    }
+
+    /// Requires `conn`'s structure to equal one of the role's permitted structures, naming the
+    /// differences from the closest one otherwise.
+    pub fn verify_schema(&self, role: &str, conn: &Connection) -> Result<(), BackupError> {
+        let mismatch = |detail: String| BackupError::SchemaCatalogMismatch {
+            role: role.to_string(),
+            detail,
+        };
+        let allowed = self
+            .variants
+            .get(role)
+            .ok_or_else(|| mismatch("unknown role".into()))?;
+        let actual = schema_structure(conn)?;
+        let closest = allowed
+            .iter()
+            .map(|expected| structure_diff(expected, &actual))
+            .min_by_key(Vec::len)
+            .ok_or_else(|| mismatch("no permitted structure".into()))?;
+        if closest.is_empty() {
+            Ok(())
+        } else {
+            Err(mismatch(closest.join("; ")))
+        }
     }
 }
 
@@ -831,6 +840,10 @@ pub fn verify_backup_for_history(
 ) -> Result<BackupManifest, BackupError> {
     let manifest = verify_backup_dir(dir)?;
     catalog.verify_manifest(&manifest)?;
+    for store in &manifest.stores {
+        let conn = open_readonly_no_init(&dir.join(&store.filename))?;
+        catalog.verify_schema(&store.role, &conn)?;
+    }
     Ok(manifest)
 }
 
@@ -1632,9 +1645,10 @@ pub mod history {
     /// objects its phase describes are in place, so resume can select it.
     fn check_adoptable(
         canon_root: &Path,
-        last: &Receipt,
+        chain: &[(Receipt, [u8; 32])],
         next: &Receipt,
     ) -> Result<(), BackupError> {
+        let last = &chain.last().expect("chain non-empty").0;
         let same_op = next.set_id == last.set_id
             && next.operation_id == last.operation_id
             && next.manifest_digest == last.manifest_digest
@@ -1654,6 +1668,20 @@ pub mod history {
             )));
         }
         let set_dir = canon_root.join("sets").join(&next.set_id);
+        // A new import names an uncommitted set the importer would have accepted: its own
+        // operation ID, and nothing yet in sets/ (the pending receipt precedes placement).
+        if next.phase == Phase::ImportPending
+            && (chain
+                .iter()
+                .any(|(r, _)| r.phase == Phase::Committed && r.set_id == next.set_id)
+                || fs::symlink_metadata(&set_dir).is_ok()
+                || next.operation_id != format!("import-{}", next.set_id))
+        {
+            return Err(BackupError::HistoryFenced(format!(
+                "import-pending receipt past selector for set '{}' is not one the importer writes",
+                next.set_id
+            )));
+        }
         match next.phase {
             Phase::SealedImportPending | Phase::Committed => check_placed(&set_dir, &next.members),
             Phase::RolledBack if fs::symlink_metadata(&set_dir).is_ok() => Err(
@@ -1672,7 +1700,7 @@ pub mod history {
         let mut last = chain.last().expect("chain non-empty").0.clone();
         // An intact next receipt with the selector on its predecessor: validate and adopt it.
         if let Some((next, digest)) = next {
-            check_adoptable(&canon_root, &last, &next)?;
+            check_adoptable(&canon_root, &chain, &next)?;
             sel = Selector {
                 root_id: sel.root_id,
                 sequence: next.sequence,
@@ -1781,38 +1809,5 @@ pub mod history {
             check_not_sealed_history_path(&expanded, env)?;
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The catalog composes historical fingerprints object by object; replaying whole variants
-    /// through `init_db` must land on the same fingerprints.
-    #[test]
-    fn composed_history_variants_match_full_replay() {
-        let catalog = SchemaCatalog::current().unwrap();
-        let primary = &catalog.variants["primary"];
-        let (objects, history) = primary_history().unwrap();
-        let mut checked = 0;
-        for ids in history.iter().step_by(37) {
-            let conn = Connection::open_in_memory().unwrap();
-            let mut sql = format!(
-                "PRAGMA user_version = {};\n",
-                crate::storage::SCHEMA_VERSION
-            );
-            for i in ids {
-                sql.push_str(&objects[*i]);
-            }
-            conn.execute_batch(&sql).unwrap();
-            crate::storage::init_db(&conn).unwrap();
-            assert!(
-                primary.contains(&schema_fingerprint(&conn).unwrap()),
-                "variant {ids:?} replayed whole is not in the catalog"
-            );
-            checked += 1;
-        }
-        assert!(checked > 50, "checked only {checked} variants");
     }
 }

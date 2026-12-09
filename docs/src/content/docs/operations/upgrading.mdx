@@ -73,9 +73,10 @@ When endpoints are unpinned, `serve` also probes legacy runtime sockets read-onl
 >
 > **Same build only.** `xmsg history import` accepts a backup only into the build revision that
 > captured it (the manifest's `build_revision` must equal the importing binary's). Import a set
-> before you upgrade, or keep the capturing build to import it later. The schema catalog admits
-> every primary schema a node can reach by upgrading through earlier main builds, so an upgraded
-> node's backup imports into that same build.
+> before you upgrade, or keep the capturing build to import it later. The schema check compares
+> structure (tables, columns with their type, notnull, default and primary key, and index columns)
+> with this build's fresh schema, ignoring a short list of legacy columns older nodes still carry,
+> so an upgraded node's backup imports into that same build.
 >
 > **Capture lease.** The capture lease currently fences only the collector cache: the collector
 > store refuses to open while the lease is held. The primary and observe openers and `xmsg backup`

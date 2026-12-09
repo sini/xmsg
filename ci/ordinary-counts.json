@@ -124,7 +124,7 @@
       {"tests": 3, "desc": "HA9-Claude real-worker awaited-reply over agent.sock and install upgrade/uninstall integration tests"},
       {"tests": 1, "desc": "activity_reason_matches_mc_roster_protocol contract test"},
       {"tests": 5, "desc": "state-only backup hot-journal, C2 schema catalog, multi-role lock, C3 pre-CA fence, and sealed-history import oracles"},
-      {"tests": 7, "desc": "state-only backup landing fixes: real upgraded-node schema catalog, enroll-ca sealed CA dir fence, manifest-checked members, and history ledger crash and resume cells"},
+      {"tests": 8, "desc": "state-only backup landing fixes: structural schema catalog on a real upgraded node and tampered schemas, enroll-ca sealed CA dir fence, manifest-checked members, history ledger crash, resume and crafted-receipt cells"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
