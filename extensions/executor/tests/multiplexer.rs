@@ -247,6 +247,7 @@ fn configuration(root: &Path, tmux: PinnedExecutable, quit_keys: Vec<String>) ->
                 typed_choices: false,
                 claude_settings_env: Default::default(),
                 claude_auto_without_bypass: false,
+                claude_session_mcp: false,
             }],
             defaults: vec![DispatchTemplate {
                 team_id: "team".into(),
@@ -1863,6 +1864,7 @@ fn exercise_multiplexer_brief(starter: bool) {
             register_socket,
             agent_socket: agent_socket.clone(),
             auto_input: false,
+            xmsg_executable: None,
         });
 
         configuration.programs[0].terminal.as_mut().unwrap().starter = starter;
@@ -2046,6 +2048,7 @@ fn multiplexer_starter_timeout_records_composer_phase() {
             register_socket: socket.with_file_name("register.sock"),
             agent_socket: socket.with_file_name("agent.sock"),
             auto_input: false,
+            xmsg_executable: None,
         });
     }) else {
         return;
@@ -2740,6 +2743,7 @@ fn demo_tmux_prints_and_closes_without_inheriting_a_token() {
             register_socket: cfg.paths.journal.with_file_name("register.sock"),
             agent_socket: cfg.paths.journal.with_file_name("agent.sock"),
             auto_input: false,
+            xmsg_executable: None,
         });
 
         let mut ungranted = cfg.control.defaults[0].clone();
@@ -2972,6 +2976,7 @@ fn demo_configuration_refuses_custom_launch_inputs() {
         register_socket: root.join("register.sock"),
         agent_socket: root.join("agent.sock"),
         auto_input: false,
+        xmsg_executable: None,
     });
     starter.programs[0].terminal.as_mut().unwrap().starter = true;
     assert!(starter.validate().is_err(), "starter accepted");

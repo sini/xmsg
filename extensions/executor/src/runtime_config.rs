@@ -26,7 +26,7 @@ const STARTUP_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 1_000..=600_000;
 pub const DEFAULT_ONBOARDING_TIMEOUT_MS: u64 = 30 * 60 * 1000;
 const ONBOARDING_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 1_000..=86_400_000;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PinnedExecutable {
     pub path: PathBuf,
@@ -597,9 +597,53 @@ impl RuntimeConfig {
         None
     }
 
+    fn claude_session_mcp_refusal(&self) -> Option<String> {
+        let enabled_profiles: std::collections::HashSet<&str> = self
+            .control
+            .profiles
+            .iter()
+            .filter(|p| p.claude_session_mcp)
+            .map(|p| p.id.as_str())
+            .collect();
+        if enabled_profiles.is_empty() {
+            return None;
+        }
+        let Some(bus) = &self.bus else {
+            return Some("claude_session_mcp requires a configured bus".into());
+        };
+        if bus.xmsg_executable.is_none() {
+            return Some("claude_session_mcp requires bus.xmsg_executable".into());
+        }
+        for d in &self.control.defaults {
+            if enabled_profiles.contains(d.profile_id.as_str())
+                && (d.resolved.harness != crate::protocol::Harness::Claude
+                    || d.resolved.environment.backend
+                        != crate::protocol::EnvironmentBackend::Headless)
+            {
+                return Some(format!(
+                    "team {} cannot enable claude_session_mcp: only supported for headless claude ACP profiles",
+                    d.team_id
+                ));
+            }
+        }
+        None
+    }
+
     /// What `check-config` adds to [`Self::validate`]: each configured multiplexer is present
     /// at its pinned path with its pinned bytes.
     pub fn check_multiplexers(&self) -> Result<(), String> {
+        if let Some(xmsg_exe) = self
+            .bus
+            .as_ref()
+            .and_then(|bus| bus.xmsg_executable.as_ref())
+        {
+            xmsg_exe.verify().map_err(|_| {
+                format!(
+                    "bus.xmsg_executable is unavailable: {} is missing, not executable or not the pinned sha256",
+                    xmsg_exe.path.display()
+                )
+            })?;
+        }
         for m in &self.multiplexers {
             m.executable.verify().map_err(|_| {
                 format!(
@@ -807,6 +851,9 @@ impl RuntimeConfig {
         }
         if let Some(reason) = self.multiplexer_refusal() {
             return Err(format!("multiplexers / control.defaults: {reason}"));
+        }
+        if let Some(reason) = self.claude_session_mcp_refusal() {
+            return Err(reason);
         }
         if self
             .startup_timeout_ms
@@ -1254,6 +1301,7 @@ mod tests {
             register_socket: path("register"),
             agent_socket: path("agent"),
             auto_input: false,
+            xmsg_executable: None,
         });
         assert_eq!(config.validate(), Ok(()));
         config.bus.as_mut().unwrap().agent_socket = PathBuf::from("relative");
@@ -1801,5 +1849,82 @@ mod tests {
         assert!(err.contains("claude_auto_without_bypass"), "{err}");
         config.control.profiles[0].claude_auto_without_bypass = false;
         assert_eq!(config.control.validate(), Ok(()));
+    }
+
+    #[test]
+    fn claude_session_mcp_default_off_and_config_refusals() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = minimal(root.path());
+        let ws_path = root.path().join("ws");
+        std::fs::create_dir_all(&ws_path).unwrap();
+        config.workspaces.push(WorkspaceConfig {
+            repo_id: "repo".into(),
+            destination_selector: "dest".into(),
+            repository: ws_path.clone(),
+            approved_root: ws_path,
+            base_revision: "a".repeat(40),
+        });
+        config.control.profiles = serde_json::from_value(serde_json::json!([
+            {
+                "id": "claude-profile",
+                "revision": "1",
+                "project": "repo",
+                "harness": "claude",
+                "environment": "claude-safe",
+                "mode": "safe",
+                "enabled": true,
+                "owner_selected": false
+            }
+        ]))
+        .unwrap();
+        let profile_json = serde_json::to_value(&config.control.profiles[0]).unwrap();
+        assert!(!config.control.profiles[0].claude_session_mcp);
+        assert!(profile_json.get("claude_session_mcp").is_none());
+
+        // Enabling claude_session_mcp without a bus is refused.
+        config.control.profiles[0].claude_session_mcp = true;
+        let err = config.validate_detailed().unwrap_err();
+        assert!(err.contains("requires a configured bus"), "got: {err}");
+
+        // Enabling claude_session_mcp with bus but without bus.xmsg_executable is refused.
+        config.bus = Some(crate::content::BusConfig {
+            node: "fixture".into(),
+            register_socket: root.path().join("register.sock"),
+            agent_socket: root.path().join("agent.sock"),
+            auto_input: false,
+            xmsg_executable: None,
+        });
+        let err = config.validate_detailed().unwrap_err();
+        assert!(err.contains("bus.xmsg_executable"), "got: {err}");
+
+        // Pinning bus.xmsg_executable validates cleanly, and check_multiplexers verifies it.
+        let fake_xmsg = root.path().join("xmsg");
+        std::fs::write(&fake_xmsg, b"#!/bin/sh\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_xmsg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let digest = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(std::fs::read(&fake_xmsg).unwrap()))
+        };
+        config.bus.as_mut().unwrap().xmsg_executable = Some(PinnedExecutable {
+            path: fake_xmsg.clone(),
+            sha256: digest,
+        });
+        assert_eq!(config.validate_detailed(), Ok(()));
+        assert_eq!(config.check_multiplexers(), Ok(()));
+
+        // Corrupting the pinned xmsg_executable is caught by check-config.
+        std::fs::write(&fake_xmsg, b"#!/bin/sh\nexit 1\n").unwrap();
+        let err = config.check_multiplexers().unwrap_err();
+        assert!(err.contains("bus.xmsg_executable"), "got: {err}");
+
+        // Non-Claude profiles refuse claude_session_mcp.
+        config.control.profiles[0].harness = crate::protocol::Harness::Codex;
+        let err = config.control.validate_config(true).unwrap_err();
+        assert!(err.contains("claude_session_mcp"), "got: {err}");
+
+        // XMSG_EXECUTOR_LAUNCH remains refused in launch_environment.pass_env.
+        config.launch_environment.pass_env = vec!["XMSG_EXECUTOR_LAUNCH".into()];
+        assert!(config.launch_environment.validate_config().is_err());
     }
 }

@@ -249,6 +249,7 @@ pub(crate) fn fixture_with_control(
             typed_choices: false,
             claude_settings_env: Default::default(),
             claude_auto_without_bypass: false,
+            claude_session_mcp: false,
         }],
         defaults: vec![DispatchTemplate {
             team_id: "team".into(),
@@ -277,6 +278,7 @@ pub(crate) fn fixture_with_control(
             register_socket: path("register"),
             agent_socket: path("agent"),
             auto_input: true,
+            xmsg_executable: None,
         }),
         launch_environment: Default::default(),
         version: 1,

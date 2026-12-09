@@ -1031,6 +1031,27 @@ pub struct StatusReport {
     /// without it reads as not ready for work.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ready_for_work: bool,
+    /// State of the §2.4a harness-owned `xmsg-session` address resolution, when active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_address: Option<HarnessAddressReport>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessAddressState {
+    Pending,
+    Resolved,
+    Refused,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessAddressReport {
+    pub state: HarnessAddressState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

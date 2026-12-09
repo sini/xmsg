@@ -653,6 +653,7 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
         attach: None,
         interrupt: None,
         ready_for_work: false,
+        harness_address: None,
     };
     let closed = serde_json::to_value(StatusReport {
         state: SessionState::Closed,

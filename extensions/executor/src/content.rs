@@ -40,6 +40,8 @@ pub struct BusConfig {
     pub agent_socket: PathBuf,
     #[serde(default)]
     pub auto_input: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xmsg_executable: Option<crate::runtime_config::PinnedExecutable>,
 }
 impl BusConfig {
     pub fn validate(&self) -> Result<(), ContentError> {

@@ -301,6 +301,45 @@ fn run_session(
         }
         crate::protocol::Harness::Agy | crate::protocol::Harness::Demo => {}
     }
+    let claude_session_mcp_launch = if selected.harness == crate::protocol::Harness::Claude
+        && configuration
+            .control
+            .profiles
+            .iter()
+            .any(|p| p.id == selected.environment.profile && p.enabled && p.claude_session_mcp)
+    {
+        let Some(bus) = &configuration.bus else {
+            return Err(ErrorCode::InvalidConfiguration.into());
+        };
+        let Some(xmsg_exe) = &bus.xmsg_executable else {
+            return Err(ErrorCode::InvalidConfiguration.into());
+        };
+        xmsg_exe
+            .verify()
+            .map_err(|_| ErrorCode::InvalidConfiguration)?;
+        let xmsg_cmd = xmsg_exe
+            .path
+            .to_str()
+            .ok_or(ErrorCode::InvalidConfiguration)?;
+        let agent_sock = bus
+            .agent_socket
+            .to_str()
+            .ok_or(ErrorCode::InvalidConfiguration)?;
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).map_err(|_| ErrorCode::Storage)?;
+        let nonce = hex::encode(bytes);
+        // Injected directly after launch_environment.apply so pass_env keeps refusing XMSG_EXECUTOR_*.
+        command.env("XMSG_EXECUTOR_LAUNCH", &nonce);
+        let descriptor = serde_json::json!({
+            "name": "xmsg-session",
+            "command": xmsg_cmd,
+            "args": ["mcp", "--agent-sock", agent_sock],
+            "env": []
+        });
+        Some((nonce, bus.clone(), descriptor))
+    } else {
+        None
+    };
     journal.validate_bootstrap(
         admission,
         &manifest.identity,
@@ -367,10 +406,13 @@ fn run_session(
         )?;
         finish_initialization(&mut reader, &mut driver, &id, &mut input, ready_by)?;
         let content = RuntimeContent::prepare(configuration, &manifest)?;
-        let mcp_servers = content
+        let mut mcp_servers = content
             .as_ref()
             .map(|content| vec![content.descriptor.clone()])
             .unwrap_or_default();
+        if let Some((_, _, descriptor)) = &claude_session_mcp_launch {
+            mcp_servers.push(descriptor.clone());
+        }
         let session = match load_native {
             Some(id) => crate::acp::Command::LoadSession {
                 native_session_id: id.clone(),
@@ -468,6 +510,21 @@ fn run_session(
         ),
     };
     journal.bind_native(&binding, unix_now()?)?;
+    let harness_resolver = if let Some((nonce, bus, _)) = claude_session_mcp_launch {
+        let resolver = HarnessSessionResolver::new(&bus, nonce)?;
+        journal.set_harness_address(
+            &manifest.identity,
+            crate::protocol::HarnessAddressState::Pending,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        Some(resolver)
+    } else {
+        None
+    };
     let listener = crate::unix::bind_private_socket(&manifest.socket)?;
     listener.set_nonblocking(true)?;
     let mut session = Session {
@@ -480,6 +537,7 @@ fn run_session(
         binding,
         expires,
         content: content.take(),
+        harness_resolver,
         #[cfg(test)]
         refresh_caller_fixtures: fixture_records.is_some(),
     };
@@ -637,6 +695,7 @@ fn run_session(
             session.expire_permissions()?;
         }
         session.start_content(authority_deadline)?;
+        session.refresh_harness_address(authority_deadline)?;
         session.record_dropped()?;
     }
 }
@@ -920,6 +979,7 @@ struct Session {
     binding: NativeBinding,
     expires: Instant,
     content: Option<RuntimeContent>,
+    harness_resolver: Option<HarnessSessionResolver>,
     /// Informational native events the journal was too busy to record; written as one bounded
     /// `observe_drops` row once the journal frees.
     observe_dropped: u64,
@@ -963,6 +1023,199 @@ pub(crate) struct RuntimeContent {
     recorded_refusal: Option<crate::protocol::RegistrationReport>,
     journal: std::path::PathBuf,
     descriptor: serde_json::Value,
+}
+
+const HARNESS_ADDRESS_NONE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedHarnessBinding {
+    address: String,
+    pid: u32,
+    start: u64,
+    boot: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HarnessResolution {
+    Pending,
+    Resolved(ResolvedHarnessBinding),
+    Refused(String),
+}
+
+struct HarnessSessionResolver {
+    options: xmsg::client::ClientOptions,
+    runtime: tokio::runtime::Runtime,
+    nonce: String,
+    started_at: Instant,
+    next_check: Instant,
+    resolution: HarnessResolution,
+}
+
+impl HarnessSessionResolver {
+    fn new(config: &crate::content::BusConfig, nonce: String) -> Result<Self, SupervisorError> {
+        let mut options = config
+            .client_options()
+            .map_err(|_| ErrorCode::InvalidConfiguration)?;
+        options.operation_timeout = Duration::from_millis(250);
+        let now = Instant::now();
+        Ok(Self {
+            options,
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?,
+            nonce,
+            started_at: now,
+            next_check: now,
+            resolution: HarnessResolution::Pending,
+        })
+    }
+
+    fn is_refused(&self) -> bool {
+        matches!(self.resolution, HarnessResolution::Refused(_))
+    }
+
+    fn record_fields(
+        &self,
+    ) -> (
+        crate::protocol::HarnessAddressState,
+        Option<&str>,
+        Option<u32>,
+        Option<u64>,
+        Option<&str>,
+        Option<&str>,
+    ) {
+        match &self.resolution {
+            HarnessResolution::Pending => (
+                crate::protocol::HarnessAddressState::Pending,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            HarnessResolution::Resolved(b) => (
+                crate::protocol::HarnessAddressState::Resolved,
+                Some(b.address.as_str()),
+                Some(b.pid),
+                Some(b.start),
+                Some(b.boot.as_str()),
+                None,
+            ),
+            HarnessResolution::Refused(reason) => (
+                crate::protocol::HarnessAddressState::Refused,
+                None,
+                None,
+                None,
+                None,
+                Some(reason.as_str()),
+            ),
+        }
+    }
+
+    fn evaluate_sweep(
+        &mut self,
+        descendants: &[(u32, Option<u64>)],
+        matches: Vec<(u32, Option<u64>, String)>,
+        boot: Option<&str>,
+        timed_out: bool,
+        live_start: impl Fn(u32) -> Option<u64>,
+    ) -> bool {
+        if matches!(self.resolution, HarnessResolution::Refused(_)) {
+            return false;
+        }
+        let next = if matches
+            .iter()
+            .any(|(pid, _, _)| !descendants.iter().any(|(d, _)| d == pid))
+        {
+            HarnessResolution::Refused("unrelated".into())
+        } else if matches.len() > 1 {
+            HarnessResolution::Refused("multiple".into())
+        } else if let Some((pid, start_at_sweep, address)) = matches.into_iter().next() {
+            let live = live_start(pid);
+            let Some(start) = start_at_sweep.filter(|s| live == Some(*s)) else {
+                self.resolution = HarnessResolution::Refused("stale".into());
+                return true;
+            };
+            let Some(boot) = boot else {
+                self.resolution = HarnessResolution::Refused("stale".into());
+                return true;
+            };
+            match &self.resolution {
+                HarnessResolution::Resolved(prev)
+                    if prev.pid != pid
+                        || prev.start != start
+                        || prev.boot != boot
+                        || prev.address != address =>
+                {
+                    HarnessResolution::Refused("changed".into())
+                }
+                HarnessResolution::Resolved(_) => return false,
+                HarnessResolution::Pending => HarnessResolution::Resolved(ResolvedHarnessBinding {
+                    address,
+                    pid,
+                    start,
+                    boot: boot.to_owned(),
+                }),
+                HarnessResolution::Refused(_) => return false,
+            }
+        } else {
+            match &self.resolution {
+                HarnessResolution::Resolved(prev) => {
+                    if live_start(prev.pid) != Some(prev.start) || boot != Some(prev.boot.as_str())
+                    {
+                        HarnessResolution::Refused("stale".into())
+                    } else {
+                        HarnessResolution::Refused("none".into())
+                    }
+                }
+                HarnessResolution::Pending if timed_out => {
+                    HarnessResolution::Refused("none".into())
+                }
+                HarnessResolution::Pending => return false,
+                HarnessResolution::Refused(_) => return false,
+            }
+        };
+        if next != self.resolution {
+            self.resolution = next;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn owned_descendants(root_pid: u32) -> Vec<(u32, Option<u64>)> {
+    let mut queue = std::collections::VecDeque::from([root_pid]);
+    let mut seen = std::collections::HashSet::from([root_pid]);
+    let mut out = Vec::new();
+    while let Some(pid) = queue.pop_front() {
+        out.push((pid, crate::supervisor::process_start(pid)));
+        if out.len() >= 256 {
+            break;
+        }
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+            continue;
+        };
+        for entry in tasks.flatten() {
+            let Ok(raw) = std::fs::read_to_string(entry.path().join("children")) else {
+                continue;
+            };
+            for token in raw.split_whitespace() {
+                if let Ok(child) = token.parse::<u32>() {
+                    if seen.insert(child) {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+fn owned_descendants(root_pid: u32) -> Vec<(u32, Option<u64>)> {
+    vec![(root_pid, crate::supervisor::process_start(root_pid))]
 }
 impl RuntimeContent {
     fn prepare(
@@ -1056,6 +1309,50 @@ impl Session {
             crate::content::start_content_service(content.config.clone(), binding, store, listener)
                 .map_err(|_| ErrorCode::Storage)?,
         );
+        Ok(())
+    }
+
+    fn refresh_harness_address(&mut self, deadline: Instant) -> Result<(), SupervisorError> {
+        let Some(resolver) = &mut self.harness_resolver else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        if now < resolver.next_check || resolver.is_refused() {
+            return Ok(());
+        }
+        resolver.next_check = now + Duration::from_secs(1);
+        let root_pid = self.backend.id();
+        let descendants = owned_descendants(root_pid);
+        let mut matches = Vec::new();
+        for &(pid, start) in &descendants {
+            if let Ok(Some(address)) =
+                resolver
+                    .runtime
+                    .block_on(xmsg::client::lookup_executor_launch(
+                        &resolver.options,
+                        &resolver.nonce,
+                        pid,
+                    ))
+            {
+                matches.push((pid, start, address));
+            }
+        }
+        let boot = crate::supervisor::boot_id();
+        let timed_out = now.duration_since(resolver.started_at) >= HARNESS_ADDRESS_NONE_TIMEOUT;
+        let changed = resolver.evaluate_sweep(
+            &descendants,
+            matches,
+            boot.as_deref(),
+            timed_out,
+            crate::supervisor::process_start,
+        );
+        if changed {
+            let identity = &self.binding.identity;
+            let (state, address, pid, start, boot_str, reason) = resolver.record_fields();
+            retry_metadata(&mut self.journal, deadline, |journal| {
+                journal.set_harness_address(identity, state, address, pid, start, boot_str, reason)
+            })?;
+        }
         Ok(())
     }
     fn draining_close(&self) -> bool {
@@ -2253,6 +2550,7 @@ mod tests {
                     journal: f.configuration.paths.journal.clone(),
                     descriptor: serde_json::Value::Null,
                 }),
+                harness_resolver: None,
                 refresh_caller_fixtures: false,
             };
             assert!(session.driver.approval_mode_observed());
@@ -2337,6 +2635,7 @@ mod tests {
                 binding: native,
                 expires: Instant::now() + Duration::from_secs(5),
                 content: None,
+                harness_resolver: None,
                 refresh_caller_fixtures: false,
             };
             let err = session
@@ -2395,6 +2694,7 @@ mod tests {
             binding: native,
             expires: Instant::now() + Duration::from_secs(5),
             content: None,
+            harness_resolver: None,
             refresh_caller_fixtures: false,
         };
         let big_note = Frame::Notification(crate::framing::Notification {
@@ -2481,6 +2781,7 @@ mod tests {
             binding: native,
             expires: Instant::now() + Duration::from_secs(30),
             content: None,
+            harness_resolver: None,
             refresh_caller_fixtures: false,
         }
     }
@@ -2861,5 +3162,109 @@ mod tests {
             matches!(err, SupervisorError::Journal(ErrorCode::ResourceLimit)),
             "content exhaustion must end generation, got {err:?}"
         );
+    }
+
+    #[test]
+    fn harness_address_resolver_accepts_unique_live_match_and_refuses_bad_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = crate::content::BusConfig {
+            node: "fixture".into(),
+            register_socket: dir.path().join("reg.sock"),
+            agent_socket: dir.path().join("agent.sock"),
+            auto_input: false,
+            xmsg_executable: None,
+        };
+        let mut r = HarnessSessionResolver::new(&bus, "a".repeat(32)).unwrap();
+        let desc = vec![(100, Some(50)), (101, Some(51))];
+        // Pending while no matches and not timed out.
+        assert!(
+            !r.evaluate_sweep(&desc, vec![], Some("boot-1"), false, |p| Some(
+                p as u64 - 50
+            ))
+        );
+        assert!(matches!(r.resolution, HarnessResolution::Pending));
+
+        // Unrelated pid refused.
+        let mut r_unrel = HarnessSessionResolver::new(&bus, "a".repeat(32)).unwrap();
+        assert!(r_unrel.evaluate_sweep(
+            &desc,
+            vec![(999, Some(10), "sess@node".into())],
+            Some("boot-1"),
+            false,
+            |_| Some(10),
+        ));
+        assert_eq!(
+            r_unrel.resolution,
+            HarnessResolution::Refused("unrelated".into())
+        );
+
+        // Multiple matches refused.
+        let mut r_mult = HarnessSessionResolver::new(&bus, "a".repeat(32)).unwrap();
+        assert!(r_mult.evaluate_sweep(
+            &desc,
+            vec![
+                (100, Some(50), "a@node".into()),
+                (101, Some(51), "b@node".into()),
+            ],
+            Some("boot-1"),
+            false,
+            |p| Some(p as u64 - 50),
+        ));
+        assert_eq!(
+            r_mult.resolution,
+            HarnessResolution::Refused("multiple".into())
+        );
+
+        // Stale pid start refused.
+        let mut r_stale = HarnessSessionResolver::new(&bus, "a".repeat(32)).unwrap();
+        assert!(r_stale.evaluate_sweep(
+            &desc,
+            vec![(100, Some(50), "a@node".into())],
+            Some("boot-1"),
+            false,
+            |_| Some(99),
+        ));
+        assert_eq!(
+            r_stale.resolution,
+            HarnessResolution::Refused("stale".into())
+        );
+
+        // Timeout with no matches refused as "none".
+        let mut r_none = HarnessSessionResolver::new(&bus, "a".repeat(32)).unwrap();
+        assert!(r_none.evaluate_sweep(&desc, vec![], Some("boot-1"), true, |_| None));
+        assert_eq!(r_none.resolution, HarnessResolution::Refused("none".into()));
+
+        // Unique live match resolves, stays resolved on identical sweep, and refuses "changed".
+        assert!(r.evaluate_sweep(
+            &desc,
+            vec![(101, Some(51), "sess@node".into())],
+            Some("boot-1"),
+            false,
+            |p| Some(p as u64 - 50),
+        ));
+        assert_eq!(
+            r.resolution,
+            HarnessResolution::Resolved(ResolvedHarnessBinding {
+                address: "sess@node".into(),
+                pid: 101,
+                start: 51,
+                boot: "boot-1".into(),
+            })
+        );
+        assert!(!r.evaluate_sweep(
+            &desc,
+            vec![(101, Some(51), "sess@node".into())],
+            Some("boot-1"),
+            false,
+            |p| Some(p as u64 - 50),
+        ));
+        assert!(r.evaluate_sweep(
+            &desc,
+            vec![(101, Some(51), "other@node".into())],
+            Some("boot-1"),
+            false,
+            |p| Some(p as u64 - 50),
+        ));
+        assert_eq!(r.resolution, HarnessResolution::Refused("changed".into()));
     }
 }

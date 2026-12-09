@@ -110,6 +110,7 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
       CREATE TABLE IF NOT EXISTS execution_terminals(session_id TEXT NOT NULL,generation INTEGER NOT NULL,record TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS execution_pane_bindings(session_id TEXT NOT NULL,generation INTEGER NOT NULL,record TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS bus_addresses(session_id TEXT NOT NULL,generation INTEGER NOT NULL,address TEXT NOT NULL,PRIMARY KEY(session_id,generation));
+      CREATE TABLE IF NOT EXISTS harness_addresses(session_id TEXT NOT NULL,generation INTEGER NOT NULL,address TEXT,pid INTEGER,start INTEGER,boot TEXT,state TEXT NOT NULL,reason TEXT,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS replacements(admission_id INTEGER PRIMARY KEY,session_id TEXT NOT NULL,from_generation INTEGER NOT NULL,reason TEXT NOT NULL,note TEXT,state TEXT NOT NULL,record TEXT,next_workspace TEXT,created_at INTEGER NOT NULL);
       CREATE UNIQUE INDEX IF NOT EXISTS replacements_active ON replacements(session_id) WHERE state IN('admitted','stopped');").map_err(storage)?;
     // A journal created before a column was recorded gains it in place.
@@ -352,6 +353,36 @@ pub(crate) fn journal_reports(
         )
         .map_err(storage)?
     };
+    let harness_address = if is_historical {
+        None
+    } else {
+        db.query_row(
+            "SELECT state,address,reason FROM harness_addresses WHERE session_id=?1 AND generation=?2",
+            params![session, integer(generation)?],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(storage)?
+        .and_then(|(state, addr, reason)| {
+            let state = match state.as_str() {
+                "pending" => crate::protocol::HarnessAddressState::Pending,
+                "resolved" => crate::protocol::HarnessAddressState::Resolved,
+                "refused" => crate::protocol::HarnessAddressState::Refused,
+                _ => return None,
+            };
+            Some(crate::protocol::HarnessAddressReport {
+                state,
+                address: addr,
+                reason,
+            })
+        })
+    };
     // A runtime that died is never reported ready, even before serve records its exit.
     let alive = pid
         .and_then(|pid| i32::try_from(pid).ok())
@@ -538,6 +569,7 @@ pub(crate) fn journal_reports(
             observe_drops,
             exit_cause,
             attach,
+            harness_address,
         },
         NormalizedResult {
             session_id: session.clone(),
@@ -1233,6 +1265,43 @@ impl Journal {
         }
         .map(drop)
         .map_err(journal::metadata_error)
+    }
+    pub(crate) fn set_harness_address(
+        &mut self,
+        id: &ExecutionIdentity,
+        state: crate::protocol::HarnessAddressState,
+        address: Option<&str>,
+        pid: Option<u32>,
+        start: Option<u64>,
+        boot: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<(), ErrorCode> {
+        let generation = integer(id.generation)?;
+        let identity = serde_json::to_string(id).map_err(storage)?;
+        let state_str = match state {
+            crate::protocol::HarnessAddressState::Pending => "pending",
+            crate::protocol::HarnessAddressState::Resolved => "resolved",
+            crate::protocol::HarnessAddressState::Refused => "refused",
+        };
+        let pid_i64 = pid.map(i64::from);
+        let start_i64 = start.map(integer).transpose()?;
+        self.db
+            .execute(
+                "INSERT INTO harness_addresses SELECT ?1,?2,?3,?4,?5,?6,?7,?8 WHERE EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?9) ON CONFLICT(session_id,generation) DO UPDATE SET address=excluded.address,pid=excluded.pid,start=excluded.start,boot=excluded.boot,state=excluded.state,reason=excluded.reason",
+                params![
+                    id.session_id,
+                    generation,
+                    address,
+                    pid_i64,
+                    start_i64,
+                    boot,
+                    state_str,
+                    reason,
+                    identity,
+                ],
+            )
+            .map(drop)
+            .map_err(journal::metadata_error)
     }
     /// Records the first-run screen holding this generation's starter back, or clears it.
     pub(crate) fn set_terminal_onboarding(

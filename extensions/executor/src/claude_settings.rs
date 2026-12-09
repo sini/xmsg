@@ -147,6 +147,7 @@ mod tests {
                 beads_dir_in_worktree,
             },
             claude_auto_without_bypass: false,
+            claude_session_mcp: false,
         }
     }
 

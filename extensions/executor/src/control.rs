@@ -119,6 +119,10 @@ pub struct OwnerProfile {
     /// Off by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub claude_auto_without_bypass: bool,
+    /// Register an `xmsg-session` ACP MCP server and resolve `harness_addresses` from owned descendants.
+    /// Off by default; only supported for headless Claude ACP profiles.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claude_session_mcp: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -236,6 +240,11 @@ impl OwnerConfig {
             {
                 return Err(format!(
                     "control.profiles[{index}].claude_auto_without_bypass: only supported for an owner-selected unsafe claude profile"
+                ));
+            }
+            if p.claude_session_mcp && p.harness != crate::protocol::Harness::Claude {
+                return Err(format!(
+                    "control.profiles[{index}].claude_session_mcp: only supported for claude profiles"
                 ));
             }
         }
