@@ -9598,7 +9598,7 @@ fn interrupted_replacement_with_an_unproved_stop_launches_nothing() {
 }
 
 #[test]
-fn beads_dir_in_worktree_acp_launch_overrides_global_pin_and_keeps_worktree_clean() {
+fn beads_dir_in_worktree_acp_launch_passes_settings_in_meta_and_keeps_worktree_clean() {
     use crate::runtime_config::{
         PinnedExecutable, ProgramConfig, RuntimeConfig, ServicePaths, WorkspaceConfig,
     };
@@ -9813,27 +9813,13 @@ fn beads_dir_in_worktree_acp_launch_overrides_global_pin_and_keeps_worktree_clea
                     settings_file.to_str().unwrap().to_string()
                 ))
             );
-            let global_json: serde_json::Value =
-                serde_json::from_slice(&fs::read(home.join(".claude/settings.json")).unwrap())
-                    .unwrap();
             let cli_json: serde_json::Value =
                 serde_json::from_slice(&fs::read(&settings_file).unwrap()).unwrap();
-            let mut effective_beads_dir = global_json["env"]["BEADS_DIR"]
-                .as_str()
-                .unwrap()
-                .to_string();
-            if let Some(override_val) = cli_json["env"]["BEADS_DIR"].as_str() {
-                effective_beads_dir = override_val.to_string();
-            }
             let expected_beads = canon_worktree.join(".beads").to_str().unwrap().to_string();
-            assert_eq!(effective_beads_dir, expected_beads);
-            let child_out = Command::new("sh")
-                .env("BEADS_DIR", &effective_beads_dir)
-                .args(["-c", "sh -c 'printf \"%s\" \"$BEADS_DIR\"'"])
-                .output()
-                .unwrap();
-            assert!(child_out.status.success());
-            assert_eq!(String::from_utf8_lossy(&child_out.stdout), expected_beads);
+            assert_eq!(
+                cli_json,
+                serde_json::json!({ "env": { "BEADS_DIR": expected_beads } })
+            );
         } else {
             assert!(!settings_file.exists());
             assert!(session_new_frame

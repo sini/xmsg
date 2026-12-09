@@ -1095,25 +1095,7 @@ impl SupervisorController {
                 .config
                 .root
                 .join(runtime_component(&session, generation));
-            let skip_dangerous_prompt = matches!(
-                lease.resolved.environment.backend,
-                crate::protocol::EnvironmentBackend::Multiplexer { .. }
-            ) && lease.resolved.profile.mode
-                == crate::capability::TrustProfile::Unsafe
-                && runtime_cfg
-                    .as_ref()
-                    .and_then(|c| c.program_for(&lease.resolved).ok())
-                    .is_some_and(|p| {
-                        p.terminal.as_ref().is_some_and(|t| {
-                            crate::multiplexer::terminal_trust::bypass_permissions(&t.arguments)
-                        })
-                    });
-            crate::claude_settings::prepare_for_launch(
-                &exec_dir,
-                workspace.path(),
-                is_replay,
-                skip_dangerous_prompt,
-            )?;
+            crate::claude_settings::prepare_for_launch(&exec_dir, workspace.path(), is_replay)?;
         }
         let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
         #[cfg(test)]

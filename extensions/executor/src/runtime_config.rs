@@ -576,12 +576,18 @@ impl RuntimeConfig {
                         && self.control.profiles.iter().any(|p| {
                             p.id == d.profile_id && p.claude_settings_env.beads_dir_in_worktree
                         })
-                        && t.arguments
+                        && (t
+                            .arguments
                             .iter()
-                            .any(|arg| arg == "--settings" || arg.starts_with("--settings=")) =>
+                            .any(|arg| arg == "--settings" || arg.starts_with("--settings="))
+                            || (d.resolved.profile.mode
+                                == crate::capability::TrustProfile::Unsafe
+                                && crate::multiplexer::terminal_trust::bypass_permissions(
+                                    &t.arguments,
+                                ))) =>
                 {
                     return Some(format!(
-                        "team {} cannot combine --settings with claude_settings_env.beads_dir_in_worktree",
+                        "team {} cannot combine --settings or unsafe bypass prompt suppression with claude_settings_env.beads_dir_in_worktree",
                         d.team_id
                     ));
                 }
@@ -1580,6 +1586,30 @@ mod tests {
         });
         let err = config.validate_detailed().unwrap_err();
         assert!(err.contains("beads_dir_in_worktree"), "got: {err}");
+        assert_eq!(config.validate(), Err(ErrorCode::InvalidConfiguration));
+
+        // F1: unsafe + bypass terminal launch also needs skipDangerousModePermissionPrompt,
+        // so check-config must refuse combining it with beads_dir_in_worktree.
+        config.owner_trust = true;
+        config.control.profiles[0].mode = crate::capability::TrustProfile::Unsafe;
+        config.control.profiles[0].owner_selected = true;
+        config.control.defaults[0].resolved.profile.mode = crate::capability::TrustProfile::Unsafe;
+        config.control.defaults[0]
+            .resolved
+            .profile
+            .owner_selection_required = true;
+        config.control.defaults[0].resolved.qualification.profile =
+            crate::capability::TrustProfile::Unsafe;
+        config.programs[0].terminal = Some(TerminalProgram {
+            arguments: vec!["--permission-mode".into(), "bypassPermissions".into()],
+            quit_keys: vec![],
+            starter: false,
+        });
+        let err_unsafe = config.validate_detailed().unwrap_err();
+        assert!(
+            err_unsafe.contains("beads_dir_in_worktree"),
+            "got: {err_unsafe}"
+        );
         assert_eq!(config.validate(), Err(ErrorCode::InvalidConfiguration));
     }
 }

@@ -530,11 +530,11 @@ mod tests {
     fn claude_beads_settings_passes_single_settings_flag_and_refuses_explicit_settings() {
         let fixture = tempfile::tempdir().unwrap();
         let settings_file = fixture.path().join("claude-beads-settings.json");
-        let mut args = vec!["--permission-mode".into(), "bypassPermissions".into()];
+        let mut args = vec!["--permission-mode".into(), "manual".into()];
         let mut env = home_env(fixture.path());
         let _guard = prepare(
             &Harness::Claude,
-            TrustProfile::Unsafe,
+            TrustProfile::Safe,
             Path::new("/fixture/worktree"),
             fixture.path(),
             Some(&settings_file),
@@ -555,16 +555,28 @@ mod tests {
         assert_eq!(args[0], "--settings");
         assert_eq!(args[1], settings_file.to_str().unwrap());
 
+        // F2: use a separate tempdir so claude-profile does not already exist,
+        // and assert the explicit --settings refusal specifically.
+        let conflict_dir = tempfile::tempdir().unwrap();
         let mut conflict = vec!["--settings".into(), "other.json".into()];
-        assert!(prepare(
+        let mut conflict_env = home_env(conflict_dir.path());
+        let err = prepare(
             &Harness::Claude,
             TrustProfile::Safe,
             Path::new("/fixture/worktree"),
-            fixture.path(),
+            conflict_dir.path(),
             Some(&settings_file),
             &mut conflict,
-            &mut env,
+            &mut conflict_env,
         )
-        .is_err());
+        .err()
+        .expect("explicit --settings must be refused");
+        assert!(
+            matches!(
+                err,
+                SupervisorError::Journal(ErrorCode::InvalidConfiguration)
+            ),
+            "expected InvalidConfiguration, got {err:?}"
+        );
     }
 }

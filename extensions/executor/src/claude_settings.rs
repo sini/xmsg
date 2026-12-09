@@ -29,13 +29,8 @@ fn verify_no_symlinks_or_alias(path: &Path) -> Result<(), SupervisorError> {
     Ok(())
 }
 
-/// Renders the exact single-key `env.BEADS_DIR` JSON (optionally combined with
-/// `skipDangerousModePermissionPrompt` when an unsafe terminal launch also sets it,
-/// so `--settings` is passed at most once).
-pub(crate) fn render_settings_bytes(
-    worktree: &Path,
-    skip_dangerous_prompt: bool,
-) -> Result<Vec<u8>, SupervisorError> {
+/// Renders the exact single-key `env.BEADS_DIR` JSON.
+pub(crate) fn render_settings_bytes(worktree: &Path) -> Result<Vec<u8>, SupervisorError> {
     let beads_dir = worktree.join(".beads");
     let beads_str = beads_dir.to_str().ok_or(ErrorCode::InvalidConfiguration)?;
     let mut obj = serde_json::Map::new();
@@ -45,12 +40,6 @@ pub(crate) fn render_settings_bytes(
         serde_json::Value::String(beads_str.into()),
     );
     obj.insert("env".into(), serde_json::Value::Object(env));
-    if skip_dangerous_prompt {
-        obj.insert(
-            "skipDangerousModePermissionPrompt".into(),
-            serde_json::Value::Bool(true),
-        );
-    }
     let mut bytes = serde_json::to_vec(&serde_json::Value::Object(obj))
         .map_err(|_| SupervisorError::Protocol)?;
     bytes.push(b'\n');
@@ -64,7 +53,6 @@ pub(crate) fn prepare_for_launch(
     exec_dir: &Path,
     worktree: &Path,
     is_replay: bool,
-    skip_dangerous_prompt: bool,
 ) -> Result<PathBuf, SupervisorError> {
     verify_no_symlinks_or_alias(exec_dir)?;
     verify_no_symlinks_or_alias(worktree)?;
@@ -78,7 +66,7 @@ pub(crate) fn prepare_for_launch(
         Err(e) => return Err(e.into()),
     }
 
-    let expected = render_settings_bytes(worktree, skip_dangerous_prompt)?;
+    let expected = render_settings_bytes(worktree)?;
     let target = exec_dir.join(CLAUDE_BEADS_SETTINGS_FILE);
 
     match fs::symlink_metadata(&target) {
@@ -193,7 +181,7 @@ mod tests {
         fs::set_permissions(&exec_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
         // Fresh launch writes private 0600 file with exact single env.BEADS_DIR key.
-        let path = prepare_for_launch(&exec_dir, &worktree, false, false).unwrap();
+        let path = prepare_for_launch(&exec_dir, &worktree, false).unwrap();
         assert_eq!(path, exec_dir.join(CLAUDE_BEADS_SETTINGS_FILE));
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -210,49 +198,41 @@ mod tests {
         assert!(!worktree.join(".claude").exists());
 
         // Replay is idempotent when bytes match.
-        let replay_path = prepare_for_launch(&exec_dir, &worktree, true, false).unwrap();
+        let replay_path = prepare_for_launch(&exec_dir, &worktree, true).unwrap();
         assert_eq!(replay_path, path);
 
         // Fresh launch fails closed if target file already exists.
-        assert!(prepare_for_launch(&exec_dir, &worktree, false, false).is_err());
+        assert!(prepare_for_launch(&exec_dir, &worktree, false).is_err());
 
-        // Replay fails closed if target bytes are tampered or permissions widened.
+        // F3: Replay fails closed when permissions are widened to 0644.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(prepare_for_launch(&exec_dir, &worktree, true).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Replay fails closed if target bytes are tampered.
         fs::write(&path, b"{}\n").unwrap();
-        assert!(prepare_for_launch(&exec_dir, &worktree, true, false).is_err());
+        assert!(prepare_for_launch(&exec_dir, &worktree, true).is_err());
         fs::remove_file(&path).unwrap();
-
-        // Combined single-file case includes skipDangerousModePermissionPrompt.
-        let combined = prepare_for_launch(&exec_dir, &worktree, false, true).unwrap();
-        let combined_json: serde_json::Value =
-            serde_json::from_slice(&fs::read(&combined).unwrap()).unwrap();
-        assert_eq!(
-            combined_json,
-            serde_json::json!({
-                "env": { "BEADS_DIR": worktree.join(".beads").to_str().unwrap() },
-                "skipDangerousModePermissionPrompt": true
-            })
-        );
-        fs::remove_file(&combined).unwrap();
 
         // Symlink on target fails closed.
         symlink("/tmp/other", &path).unwrap();
-        assert!(prepare_for_launch(&exec_dir, &worktree, false, false).is_err());
-        assert!(prepare_for_launch(&exec_dir, &worktree, true, false).is_err());
+        assert!(prepare_for_launch(&exec_dir, &worktree, false).is_err());
+        assert!(prepare_for_launch(&exec_dir, &worktree, true).is_err());
         fs::remove_file(&path).unwrap();
 
         // Symlink on worktree/.beads fails closed.
         symlink("/tmp/other-beads", worktree.join(".beads")).unwrap();
-        assert!(prepare_for_launch(&exec_dir, &worktree, false, false).is_err());
+        assert!(prepare_for_launch(&exec_dir, &worktree, false).is_err());
         fs::remove_file(worktree.join(".beads")).unwrap();
 
         // Symlink on exec_dir fails closed.
         let link_exec = canon_root.join("exec-link");
         symlink(&exec_dir, &link_exec).unwrap();
-        assert!(prepare_for_launch(&link_exec, &worktree, false, false).is_err());
+        assert!(prepare_for_launch(&link_exec, &worktree, false).is_err());
 
         // Write failure (read-only exec_dir) fails closed.
         fs::set_permissions(&exec_dir, fs::Permissions::from_mode(0o500)).unwrap();
-        let res = prepare_for_launch(&exec_dir, &worktree, false, false);
+        let res = prepare_for_launch(&exec_dir, &worktree, false);
         fs::set_permissions(&exec_dir, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(res.is_err());
     }

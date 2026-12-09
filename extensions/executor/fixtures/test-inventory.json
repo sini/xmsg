@@ -528,7 +528,7 @@
   "supervisor::tests::artemis_delegations_filtered_by_current_policy_on_replace",
   "supervisor::tests::asserted_spawn_lead_has_no_binding_or_inbox_delivery",
   "supervisor::tests::authenticated_event_cursor_reconnect_is_bounded_and_monotonic",
-  "supervisor::tests::beads_dir_in_worktree_acp_launch_overrides_global_pin_and_keeps_worktree_clean",
+  "supervisor::tests::beads_dir_in_worktree_acp_launch_passes_settings_in_meta_and_keeps_worktree_clean",
   "supervisor::tests::beads_dir_in_worktree_pre_spawn_failure_starts_no_harness",
   "supervisor::tests::broker_crash_after_spawn_reconciles_live_supervisor_without_relaunch",
   "supervisor::tests::broker_crash_before_spawn_recovers_reserved_lease_without_double_creation",

@@ -1158,20 +1158,19 @@ An owner Claude profile opts in with
 `claude_settings_env: { beads_dir_in_worktree: true }` (default `false`). When
 enabled, after worktree preparation and before the harness starts, the executor
 writes a private (`0600`) settings file in the execution directory containing
-only `env.BEADS_DIR = "<owned-worktree>/.beads"` (combined into the same file
-with `skipDangerousModePermissionPrompt` when an unsafe terminal launch also
-sets it). Nothing is written into the worktree or tracked checkout, and no
-caller-supplied paths or settings keys are accepted. On ACP launches
-(`claude-agent-acp`), the executor passes that file via
-`_meta.claudeCode.options.settings` on `session/new` / `session/load`; on
+only `env.BEADS_DIR = "<owned-worktree>/.beads"`. Nothing is written into the
+worktree or tracked checkout, and no caller-supplied paths or settings keys are
+accepted. On ACP launches (`claude-agent-acp`), the executor passes that file
+via `_meta.claudeCode.options.settings` on `session/new` / `session/load`; on
 terminal launches, it passes `--settings <file>` once (and `check-config`
-refuses profiles that combine it with an explicit `--settings` flag or a
+refuses profiles that combine it with an explicit `--settings` flag, an unsafe
+terminal launch that also requires `skipDangerousModePermissionPrompt`, or a
 non-Claude harness). Fleet measurements on Claude Code show that CLI
 `--settings` `env` overrides a global `~/.claude/settings.json` `env.BEADS_DIR`
 for the parent process, child shells, and Agent-tool subagents. Any symlink or
 path alias on the execution directory or worktree, an unexpected pre-existing
-settings file on a fresh launch, an unowned worktree, or a failed write fails
-closed before any harness starts.
+settings file on a fresh launch, or a failed write fails closed before any
+harness starts.
 
 ### Typed choices
 
