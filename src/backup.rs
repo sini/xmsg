@@ -187,19 +187,26 @@ fn sha256_file(path: &Path) -> Result<(u64, String), BackupError> {
 /// Computes a deterministic schema fingerprint over `PRAGMA user_version` and `sqlite_master` DDL.
 pub fn schema_fingerprint(conn: &Connection) -> Result<String, BackupError> {
     let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    let mut stmt = conn.prepare(
-        "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name",
-    )?;
-    let mut rows = stmt.query([])?;
+    Ok(fingerprint_rows(user_version, &schema_rows(conn)?))
+}
+
+/// `sqlite_master` DDL keyed by (type, name); the map's order is the fingerprint's `ORDER BY`.
+type SchemaRows = BTreeMap<(String, String), String>;
+
+fn schema_rows(conn: &Connection) -> Result<SchemaRows, BackupError> {
+    let mut stmt =
+        conn.prepare("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL")?;
+    let rows = stmt.query_map([], |row| Ok(((row.get(0)?, row.get(1)?), row.get(2)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn fingerprint_rows(user_version: i64, rows: &SchemaRows) -> String {
     let mut hasher = Sha256::new();
     hasher.update(format!("user_version:{user_version}\n").as_bytes());
-    while let Some(row) = rows.next()? {
-        let kind: String = row.get(0)?;
-        let name: String = row.get(1)?;
-        let sql: String = row.get(2)?;
+    for ((kind, name), sql) in rows {
         hasher.update(format!("{kind}:{name}:{sql}\n").as_bytes());
     }
-    Ok(hex::encode(hasher.finalize()))
+    hex::encode(hasher.finalize())
 }
 
 /// Maps SQLite `SQLITE_READONLY_ROLLBACK` (extended code 776) from a read-only open/read
@@ -652,6 +659,42 @@ pub fn verify_backup_dir(dir: &Path) -> Result<BackupManifest, BackupError> {
     Ok(manifest)
 }
 
+/// Historical primary DDL reconstructed from main's history: a pool of `-- object N` CREATE
+/// statements and `-- variant <ids>` lines, one per DDL state a node can reach.
+const PRIMARY_HISTORY: &str = include_str!("backup_primary_history.sql");
+
+/// Parses [`PRIMARY_HISTORY`] into its object pool and each variant's object ids.
+pub(crate) fn primary_history() -> Result<(Vec<String>, Vec<Vec<usize>>), BackupError> {
+    let bad = |what: &str| BackupError::HistoryFenced(format!("primary schema history: {what}"));
+    let mut objects: Vec<String> = Vec::new();
+    let mut in_object = false;
+    let mut variants = Vec::new();
+    for line in PRIMARY_HISTORY.lines() {
+        if line.starts_with("-- object ") {
+            objects.push(String::new());
+            in_object = true;
+        } else if let Some(ids) = line.strip_prefix("-- variant ") {
+            in_object = false;
+            let ids = ids
+                .split_whitespace()
+                .map(|id| id.parse::<usize>().ok().filter(|i| *i < objects.len()))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| bad("unknown object id"))?;
+            variants.push(ids);
+        } else if in_object {
+            let object = objects
+                .last_mut()
+                .ok_or_else(|| bad("orphan object line"))?;
+            object.push_str(line);
+            object.push('\n');
+        }
+    }
+    if variants.is_empty() {
+        return Err(bad("no variants"));
+    }
+    Ok((objects, variants))
+}
+
 /// C2/F1 compiled schema compatibility catalog: compatible build set + permitted per-role
 /// schema fingerprints generated on scratch databases (both fresh DDL and historical pre-migration DDL).
 #[derive(Debug, Clone)]
@@ -672,6 +715,7 @@ impl SchemaCatalog {
 
         let mut primary_variants = BTreeSet::new();
         // Fresh primary (with and without enrollment tables).
+        let mut fresh_rows = Vec::new();
         for with_enroll in [false, true] {
             let conn = Connection::open_in_memory()?;
             crate::storage::init_db(&conn)?;
@@ -679,29 +723,39 @@ impl SchemaCatalog {
                 conn.execute_batch(crate::enroll_ca::ENROLL_SCHEMA)?;
             }
             primary_variants.insert(schema_fingerprint(&conn)?);
+            fresh_rows.push(schema_rows(&conn)?);
         }
-        // Historical pre-53afbb89 primary DDL (peer_mailbox without `admitted`) migrated forward (F1).
-        for with_enroll in [false, true] {
+        // F1: each historical object's own DDL, migrated forward by this build's `init_db`.
+        // `init_db` migrates an object from its own DDL alone, so a variant's fingerprint is the
+        // fresh rows with its migrated objects substituted.
+        let (objects, history) = primary_history()?;
+        let mut migrated = Vec::with_capacity(objects.len());
+        for object in &objects {
             let conn = Connection::open_in_memory()?;
-            conn.execute_batch(
-                "PRAGMA user_version = 3;
-                 CREATE TABLE peer_mailbox (
-                    id TEXT PRIMARY KEY,
-                    peer TEXT NOT NULL,
-                    target_ref TEXT NOT NULL,
-                    created_at INTEGER NOT NULL,
-                    from_name TEXT NOT NULL,
-                    bytes INTEGER NOT NULL,
-                    body TEXT NOT NULL,
-                    envelope TEXT NOT NULL,
-                    origin TEXT NOT NULL
-                );",
-            )?;
+            conn.execute_batch(&format!(
+                "PRAGMA user_version = {};\n{object}",
+                crate::storage::SCHEMA_VERSION
+            ))?;
+            let keys: Vec<_> = schema_rows(&conn)?
+                .into_keys()
+                .filter(|(_, name)| !name.starts_with("sqlite_"))
+                .collect();
             crate::storage::init_db(&conn)?;
-            if with_enroll {
-                conn.execute_batch(crate::enroll_ca::ENROLL_SCHEMA)?;
+            let mut rows = schema_rows(&conn)?;
+            migrated.push(
+                keys.into_iter()
+                    .filter_map(|k| rows.remove_entry(&k))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        for ids in &history {
+            for fresh in &fresh_rows {
+                let mut rows = fresh.clone();
+                for (key, sql) in ids.iter().flat_map(|i| &migrated[*i]) {
+                    rows.insert(key.clone(), sql.clone());
+                }
+                primary_variants.insert(fingerprint_rows(crate::storage::SCHEMA_VERSION, &rows));
             }
-            primary_variants.insert(schema_fingerprint(&conn)?);
         }
 
         let mut observe_variants = BTreeSet::new();
@@ -1164,22 +1218,45 @@ pub mod history {
     }
 
     type ValidatedChain = (Selector, Vec<(Receipt, [u8; 32])>);
+    type ChainWithNext = (
+        Selector,
+        Vec<(Receipt, [u8; 32])>,
+        Option<(Receipt, [u8; 32])>,
+    );
 
-    fn validate_chain(marker_dir: &Path) -> Result<ValidatedChain, BackupError> {
+    /// Validates the selected chain and returns it with an intact, linked receipt published
+    /// past the selector (an interrupted transition), if one exists.
+    fn read_chain(marker_dir: &Path) -> Result<ChainWithNext, BackupError> {
         let deadline = Instant::now() + VALIDATION_DEADLINE;
         let sel_path = marker_dir.join("selector");
         check_regular_non_symlink(&sel_path)?;
         let sel = decode_selector(&fs::read(&sel_path)?)?;
         let mut total_bytes: usize = 0;
         let mut chain = Vec::new();
+        let mut next = None;
         let mut prev_digest = [0u8; 32];
-        for seq in 0..=sel.sequence {
+        for seq in 0..=sel.sequence + 1 {
             if Instant::now() > deadline || chain.len() >= MAX_RECEIPTS {
                 return Err(BackupError::HistoryFenced(
                     "receipt chain exceeded ceiling or deadline".into(),
                 ));
             }
             let rpath = marker_dir.join(receipt_filename(seq));
+            if seq > sel.sequence {
+                if prev_digest != sel.receipt_digest {
+                    return Err(BackupError::HistoryFenced(
+                        "selector digest does not match highest receipt".into(),
+                    ));
+                }
+                if fs::symlink_metadata(&rpath).is_err() {
+                    break;
+                }
+                if fs::symlink_metadata(marker_dir.join(receipt_filename(seq + 1))).is_ok() {
+                    return Err(BackupError::HistoryFenced(
+                        "more than one receipt present past selector".into(),
+                    ));
+                }
+            }
             check_regular_non_symlink(&rpath)?;
             let bytes = fs::read(&rpath)?;
             total_bytes = total_bytes.saturating_add(bytes.len());
@@ -1197,20 +1274,87 @@ pub mod history {
             }
             let digest: [u8; 32] = Sha256::digest(&bytes).into();
             prev_digest = digest;
-            chain.push((r, digest));
+            if seq > sel.sequence {
+                next = Some((r, digest));
+            } else {
+                chain.push((r, digest));
+            }
         }
-        if prev_digest != sel.receipt_digest {
+        Ok((sel, chain, next))
+    }
+
+    /// Validates the chain for readers and importers: an interrupted transition fences the root.
+    fn validate_chain(marker_dir: &Path) -> Result<ValidatedChain, BackupError> {
+        let (sel, chain, next) = read_chain(marker_dir)?;
+        if next.is_some() {
             return Err(BackupError::HistoryFenced(
-                "selector digest does not match highest receipt".into(),
-            ));
-        }
-        let next_path = marker_dir.join(receipt_filename(sel.sequence + 1));
-        if fs::symlink_metadata(&next_path).is_ok() {
-            return Err(BackupError::HistoryFenced(
-                "uncommitted next receipt present past selector".into(),
+                "uncommitted next receipt present past selector; run `xmsg history resume`".into(),
             ));
         }
         Ok((sel, chain))
+    }
+
+    /// A durable step of a history publication, reported to the import hook.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum HistoryStep {
+        /// The next receipt is published; the selector still names its predecessor.
+        ReceiptPublished(Phase),
+        /// The selector names the receipt for this phase.
+        SelectorUpdated(Phase),
+        /// Every member is placed and synced under `sets/<set_id>/`.
+        MembersPlaced,
+    }
+
+    type StepHook<'a> = &'a mut dyn FnMut(HistoryStep) -> Result<(), BackupError>;
+
+    fn is_pending(phase: Phase) -> bool {
+        matches!(
+            phase,
+            Phase::ImportPending | Phase::SealedImportPending | Phase::RollbackPending
+        )
+    }
+
+    /// Publishes `template` at `phase` as the next receipt, then moves the selector to it.
+    fn advance(
+        marker_dir: &Path,
+        sel: &mut Selector,
+        template: &Receipt,
+        phase: Phase,
+        hook: StepHook<'_>,
+    ) -> Result<Receipt, BackupError> {
+        let rec = Receipt {
+            root_id: sel.root_id,
+            sequence: sel.sequence + 1,
+            predecessor_digest: sel.receipt_digest,
+            phase,
+            ..template.clone()
+        };
+        let digest = write_receipt_no_replace(marker_dir, &rec)?;
+        hook(HistoryStep::ReceiptPublished(phase))?;
+        *sel = Selector {
+            root_id: sel.root_id,
+            sequence: rec.sequence,
+            receipt_digest: digest,
+        };
+        update_selector(marker_dir, sel)?;
+        hook(HistoryStep::SelectorUpdated(phase))?;
+        Ok(rec)
+    }
+
+    /// Checks every member in `set_dir` against the receipt's size and digest.
+    fn check_placed(set_dir: &Path, members: &[ReceiptMember]) -> Result<(), BackupError> {
+        for m in members {
+            let p = set_dir.join(&m.basename);
+            check_regular_non_symlink(&p)?;
+            let (size, sha_hex) = sha256_file(&p)?;
+            if size != m.size_bytes || sha_hex != hex::encode(m.digest) {
+                return Err(BackupError::HistoryFenced(format!(
+                    "sealed member '{}' does not match its receipt",
+                    m.basename
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Initializes an empty sealed-history root inside the reserved namespace.
@@ -1278,6 +1422,20 @@ pub mod history {
         catalog: &SchemaCatalog,
         env: &ResolveEnv<'_>,
     ) -> Result<BackupManifest, BackupError> {
+        import_backup_to_history_with(root, backup_dir, set_id, catalog, env, &mut |_| Ok(()))
+    }
+
+    /// [`import_backup_to_history`], reporting each durable step to `hook`. An `Err` from the
+    /// hook stops the import where it stands, as a crash at that step would.
+    #[doc(hidden)]
+    pub fn import_backup_to_history_with(
+        root: &Path,
+        backup_dir: &Path,
+        set_id: &str,
+        catalog: &SchemaCatalog,
+        env: &ResolveEnv<'_>,
+        hook: StepHook<'_>,
+    ) -> Result<BackupManifest, BackupError> {
         if set_id.is_empty()
             || set_id.contains('/')
             || set_id.contains('\\')
@@ -1295,6 +1453,13 @@ pub mod history {
         }
         let _lock = acquire_history_lock(&marker_dir, true)?;
         let (mut sel, chain) = validate_chain(&marker_dir)?;
+        let last = &chain.last().expect("chain non-empty").0;
+        if is_pending(last.phase) {
+            return Err(BackupError::HistoryFenced(format!(
+                "publication of set '{}' was interrupted; run `xmsg history resume` first",
+                last.set_id
+            )));
+        }
 
         let committed_sets: BTreeSet<&str> = chain
             .iter()
@@ -1320,16 +1485,63 @@ pub mod history {
         if fs::symlink_metadata(&set_dir).is_ok() {
             return Err(BackupError::DestinationExists(set_dir));
         }
-        fs::create_dir(&set_dir)?;
-        set_private_dir_perms(&set_dir)?;
 
+        // The member map comes from the verified manifest; the bytes sealed must match it.
         let mut members = Vec::new();
         for store in &manifest.stores {
-            let sealed_name = sealed_basename(&store.role)?;
+            let digest: [u8; 32] = hex::decode(&store.sha256)
+                .ok()
+                .and_then(|d| d.try_into().ok())
+                .ok_or_else(|| {
+                    BackupError::InvalidSet(backup_dir.to_path_buf(), "bad member sha256".into())
+                })?;
+            members.push(ReceiptMember {
+                role: store.role.clone(),
+                basename: sealed_basename(&store.role)?.to_string(),
+                size_bytes: store.size_bytes,
+                digest,
+            });
+        }
+        members.sort_by(|a, b| a.role.cmp(&b.role).then(a.basename.cmp(&b.basename)));
+
+        let prior_set_id = chain
+            .iter()
+            .rev()
+            .find(|(r, _)| r.phase == Phase::Committed)
+            .map(|(r, _)| r.set_id.clone());
+        let intent = Receipt {
+            root_id: sel.root_id,
+            sequence: 0,
+            predecessor_digest: [0u8; 32],
+            operation_id: format!("import-{set_id}"),
+            set_id: set_id.to_string(),
+            phase: Phase::ImportPending,
+            manifest_digest,
+            members: members.clone(),
+            prior_set_id,
+        };
+        // r3 Stage 3: the complete set map is durable before any member becomes visible.
+        advance(&marker_dir, &mut sel, &intent, Phase::ImportPending, hook)?;
+
+        fs::create_dir(&set_dir)?;
+        set_private_dir_perms(&set_dir)?;
+        for store in &manifest.stores {
+            let member = members
+                .iter()
+                .find(|m| m.role == store.role)
+                .expect("member map built from these stores");
             let src_file = backup_dir.join(&store.filename);
-            let dst_file = set_dir.join(sealed_name);
             let bytes = fs::read(&src_file)?;
             let digest: [u8; 32] = Sha256::digest(&bytes).into();
+            if bytes.len() as u64 != member.size_bytes || digest != member.digest {
+                return Err(BackupError::InvalidSet(
+                    src_file,
+                    "member bytes do not match the verified manifest; nothing was sealed, run \
+                     `xmsg history resume` to roll the publication back"
+                        .into(),
+                ));
+            }
+            let dst_file = set_dir.join(&member.basename);
             let mut f = open_private_new_file(&dst_file)?;
             f.write_all(&bytes)?;
             f.sync_all()?;
@@ -1338,14 +1550,7 @@ pub mod history {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&dst_file, fs::Permissions::from_mode(0o400))?;
             }
-            members.push(ReceiptMember {
-                role: store.role.clone(),
-                basename: sealed_name.to_string(),
-                size_bytes: bytes.len() as u64,
-                digest,
-            });
         }
-        members.sort_by(|a, b| a.role.cmp(&b.role).then(a.basename.cmp(&b.basename)));
         sync_dir(&set_dir)?;
         #[cfg(unix)]
         {
@@ -1353,38 +1558,17 @@ pub mod history {
             fs::set_permissions(&set_dir, fs::Permissions::from_mode(0o500))?;
         }
         sync_dir(&canon_root.join("sets"))?;
+        hook(HistoryStep::MembersPlaced)?;
 
-        let prior_set_id = chain
-            .iter()
-            .rev()
-            .find(|(r, _)| r.phase == Phase::Committed)
-            .map(|(r, _)| r.set_id.clone());
-
-        for phase in [
-            Phase::ImportPending,
+        check_placed(&set_dir, &members)?;
+        advance(
+            &marker_dir,
+            &mut sel,
+            &intent,
             Phase::SealedImportPending,
-            Phase::Committed,
-        ] {
-            let next_seq = sel.sequence + 1;
-            let rec = Receipt {
-                root_id: sel.root_id,
-                sequence: next_seq,
-                predecessor_digest: sel.receipt_digest,
-                operation_id: format!("import-{set_id}"),
-                set_id: set_id.to_string(),
-                phase,
-                manifest_digest,
-                members: members.clone(),
-                prior_set_id: prior_set_id.clone(),
-            };
-            let dig = write_receipt_no_replace(&marker_dir, &rec)?;
-            sel = Selector {
-                root_id: sel.root_id,
-                sequence: next_seq,
-                receipt_digest: dig,
-            };
-            update_selector(&marker_dir, &sel)?;
-        }
+            hook,
+        )?;
+        advance(&marker_dir, &mut sel, &intent, Phase::Committed, hook)?;
 
         Ok(manifest)
     }
@@ -1444,44 +1628,95 @@ pub mod history {
         })
     }
 
+    /// Checks that `next`, published past the selector, legally follows `last` and that the
+    /// objects its phase describes are in place, so resume can select it.
+    fn check_adoptable(
+        canon_root: &Path,
+        last: &Receipt,
+        next: &Receipt,
+    ) -> Result<(), BackupError> {
+        let same_op = next.set_id == last.set_id
+            && next.operation_id == last.operation_id
+            && next.manifest_digest == last.manifest_digest
+            && next.members == last.members
+            && next.prior_set_id == last.prior_set_id;
+        let legal = match (last.phase, next.phase) {
+            (Phase::Initial | Phase::Committed | Phase::RolledBack, Phase::ImportPending) => true,
+            (Phase::ImportPending, Phase::SealedImportPending | Phase::RollbackPending)
+            | (Phase::SealedImportPending, Phase::Committed | Phase::RollbackPending)
+            | (Phase::RollbackPending, Phase::RolledBack) => same_op,
+            _ => false,
+        };
+        if !legal {
+            return Err(BackupError::HistoryFenced(format!(
+                "receipt past selector ({:?} after {:?}) is not a legal successor",
+                next.phase, last.phase
+            )));
+        }
+        let set_dir = canon_root.join("sets").join(&next.set_id);
+        match next.phase {
+            Phase::SealedImportPending | Phase::Committed => check_placed(&set_dir, &next.members),
+            Phase::RolledBack if fs::symlink_metadata(&set_dir).is_ok() => Err(
+                BackupError::HistoryFenced("rolled-back set is still in sets/".into()),
+            ),
+            _ => Ok(()),
+        }
+    }
+
     /// Resumes or rolls back an interrupted history publication.
     pub fn resume_history(root: &Path, env: &ResolveEnv<'_>) -> Result<Phase, BackupError> {
         let canon_root = ensure_root_in_namespace(root, env)?;
         let marker_dir = canon_root.join(SEALED_HISTORY_MARKER);
         let _lock = acquire_history_lock(&marker_dir, true)?;
-        let (mut sel, chain) = validate_chain(&marker_dir)?;
-        let last = &chain.last().expect("chain non-empty").0;
-        if matches!(
-            last.phase,
-            Phase::ImportPending | Phase::SealedImportPending | Phase::RollbackPending
-        ) {
-            for phase in [Phase::RollbackPending, Phase::RolledBack] {
-                if last.phase == Phase::RollbackPending && phase == Phase::RollbackPending {
-                    continue;
-                }
-                let next_seq = sel.sequence + 1;
-                let rec = Receipt {
-                    root_id: sel.root_id,
-                    sequence: next_seq,
-                    predecessor_digest: sel.receipt_digest,
-                    operation_id: last.operation_id.clone(),
-                    set_id: last.set_id.clone(),
-                    phase,
-                    manifest_digest: last.manifest_digest,
-                    members: last.members.clone(),
-                    prior_set_id: last.prior_set_id.clone(),
-                };
-                let dig = write_receipt_no_replace(&marker_dir, &rec)?;
-                sel = Selector {
-                    root_id: sel.root_id,
-                    sequence: next_seq,
-                    receipt_digest: dig,
-                };
-                update_selector(&marker_dir, &sel)?;
-            }
-            return Ok(Phase::RolledBack);
+        let (mut sel, chain, next) = read_chain(&marker_dir)?;
+        let mut last = chain.last().expect("chain non-empty").0.clone();
+        // An intact next receipt with the selector on its predecessor: validate and adopt it.
+        if let Some((next, digest)) = next {
+            check_adoptable(&canon_root, &last, &next)?;
+            sel = Selector {
+                root_id: sel.root_id,
+                sequence: next.sequence,
+                receipt_digest: digest,
+            };
+            update_selector(&marker_dir, &sel)?;
+            last = next;
         }
-        Ok(last.phase)
+        if !is_pending(last.phase) {
+            return Ok(last.phase);
+        }
+        let nop: StepHook<'_> = &mut |_| Ok(());
+        let rollback_seq = if last.phase == Phase::RollbackPending {
+            last.sequence
+        } else {
+            advance(&marker_dir, &mut sel, &last, Phase::RollbackPending, nop)?.sequence
+        };
+        // Move the uncommitted objects out of sets/ into retained scratch before RolledBack.
+        let sets = canon_root.join("sets");
+        let set_dir = sets.join(&last.set_id);
+        if let Ok(meta) = fs::symlink_metadata(&set_dir) {
+            if !meta.is_dir() {
+                return Err(BackupError::HistoryFenced(format!(
+                    "{} is not a directory",
+                    set_dir.display()
+                )));
+            }
+            let retained = canon_root.join("rolled-back");
+            if fs::symlink_metadata(&retained).is_err() {
+                fs::create_dir(&retained)?;
+                set_private_dir_perms(&retained)?;
+            }
+            let dest = retained.join(format!("{}.{rollback_seq}", last.set_id));
+            if fs::symlink_metadata(&dest).is_ok() {
+                return Err(BackupError::DestinationExists(dest));
+            }
+            // Moving a directory to a new parent needs write permission on it.
+            set_private_dir_perms(&set_dir)?;
+            fs::rename(&set_dir, &dest)?;
+            sync_dir(&retained)?;
+            sync_dir(&sets)?;
+        }
+        advance(&marker_dir, &mut sel, &last, Phase::RolledBack, nop)?;
+        Ok(Phase::RolledBack)
     }
 
     /// Enrolls a source store's `CaptureLease` using canonical non-blocking multi-role lock order
@@ -1546,5 +1781,38 @@ pub mod history {
             check_not_sealed_history_path(&expanded, env)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The catalog composes historical fingerprints object by object; replaying whole variants
+    /// through `init_db` must land on the same fingerprints.
+    #[test]
+    fn composed_history_variants_match_full_replay() {
+        let catalog = SchemaCatalog::current().unwrap();
+        let primary = &catalog.variants["primary"];
+        let (objects, history) = primary_history().unwrap();
+        let mut checked = 0;
+        for ids in history.iter().step_by(37) {
+            let conn = Connection::open_in_memory().unwrap();
+            let mut sql = format!(
+                "PRAGMA user_version = {};\n",
+                crate::storage::SCHEMA_VERSION
+            );
+            for i in ids {
+                sql.push_str(&objects[*i]);
+            }
+            conn.execute_batch(&sql).unwrap();
+            crate::storage::init_db(&conn).unwrap();
+            assert!(
+                primary.contains(&schema_fingerprint(&conn).unwrap()),
+                "variant {ids:?} replayed whole is not in the catalog"
+            );
+            checked += 1;
+        }
+        assert!(checked > 50, "checked only {checked} variants");
     }
 }

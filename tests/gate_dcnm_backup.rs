@@ -540,7 +540,8 @@ mod history_oracles {
     use sha2::{Digest, Sha256};
     use xmsg::backup::history::{
         check_raw_paths_not_sealed, enroll_source_capture_lease, import_backup_to_history,
-        init_history_root, inspect_history,
+        import_backup_to_history_with, init_history_root, inspect_history, resume_history,
+        HistoryStep, Phase,
     };
     use xmsg::backup::{
         backup_to_dir, schema_fingerprint, verify_backup_for_history, BackupError, BackupManifest,
@@ -649,23 +650,10 @@ mod history_oracles {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("xmsg.db");
         {
-            // Pre-53afbb89 historical peer_mailbox DDL (without `admitted`), migrated forward.
+            // A real node's historical DDL (peer_mailbox from before 53afbb89 among others),
+            // migrated forward.
             let c = Connection::open(&db_path).unwrap();
-            c.execute_batch(
-                "PRAGMA user_version = 3;
-                 CREATE TABLE peer_mailbox (
-                    id TEXT PRIMARY KEY,
-                    peer TEXT NOT NULL,
-                    target_ref TEXT NOT NULL,
-                    created_at INTEGER NOT NULL,
-                    from_name TEXT NOT NULL,
-                    bytes INTEGER NOT NULL,
-                    body TEXT NOT NULL,
-                    envelope TEXT NOT NULL,
-                    origin TEXT NOT NULL
-                );",
-            )
-            .unwrap();
+            c.execute_batch(UPGRADED_NODE_SCHEMA).unwrap();
             xmsg::storage::init_db(&c).unwrap();
         }
 
@@ -873,5 +861,336 @@ mod history_oracles {
             fs::metadata(&sealed_file).unwrap().permissions().mode() & 0o777,
             0o400
         );
+    }
+
+    /// Schema only (DDL and user_version, no rows) of a deployed node's primary database that an
+    /// earlier main build created and later builds upgraded in place.
+    const UPGRADED_NODE_SCHEMA: &str = include_str!("fixtures/primary-schema-upgraded-node.sql");
+
+    #[test]
+    fn p1_real_upgraded_node_schema_is_in_catalog() {
+        let primary = SchemaCatalog::current().unwrap().variants["primary"].clone();
+        let fresh = Connection::open_in_memory().unwrap();
+        xmsg::storage::init_db(&fresh).unwrap();
+        assert!(
+            primary.contains(&schema_fingerprint(&fresh).unwrap()),
+            "control: a fresh primary must be in the catalog"
+        );
+
+        // Upgrading the real node to this build is this build's `init_db` on its schema.
+        let node = Connection::open_in_memory().unwrap();
+        node.execute_batch(UPGRADED_NODE_SCHEMA).unwrap();
+        xmsg::storage::init_db(&node).unwrap();
+        let ddl = |c: &Connection| -> std::collections::BTreeMap<String, String> {
+            c.prepare("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let (a, b) = (ddl(&fresh), ddl(&node));
+        let differ: Vec<_> = a
+            .keys()
+            .chain(b.keys())
+            .filter(|k| a.get(*k) != b.get(*k))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        // Positive control that the fixture is a migrated node, not a fresh one.
+        assert!(
+            differ.len() >= 8,
+            "fixture differs from fresh only in {differ:?}"
+        );
+        assert!(
+            primary.contains(&schema_fingerprint(&node).unwrap()),
+            "real upgraded node refused by SchemaCatalog; objects differing from fresh: {differ:?}"
+        );
+    }
+
+    fn sealed_root_with_ca_dir() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let lookup = FixtureHomeLookup(Some(home.clone()));
+        let env = test_env(Some(&home), &lookup);
+        let root = home.join(".local/share/xmsg/sealed-history/node-1");
+        init_history_root(&root, &env).unwrap();
+        let ca = root.join("ca");
+        fs::create_dir_all(&ca).unwrap();
+        fs::set_permissions(&ca, fs::Permissions::from_mode(0o700)).unwrap();
+        (dir, home, ca)
+    }
+
+    fn file_names(dir: &Path) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn p2_offline_enroll_ca_refuses_a_sealed_history_ca_dir() {
+        let bin = env!("CARGO_BIN_EXE_xmsg");
+        // (a) init must not write root material into a sealed-history root.
+        let (_dir, home, ca) = sealed_root_with_ca_dir();
+        let out = Command::new(bin)
+            .env_clear()
+            .env("HOME", &home)
+            .args(["enroll-ca", "--enroll-ca-dir", ca.to_str().unwrap(), "init"])
+            .output()
+            .unwrap();
+        assert!(
+            file_names(&ca).is_empty(),
+            "enroll-ca init wrote {:?} into a sealed-history root (status {:?})",
+            file_names(&ca),
+            out.status.code()
+        );
+        assert!(!out.status.success());
+
+        // (b) bind and unbind must refuse a sealed CA dir before the CA or the database opens.
+        for action in [
+            &["bind", "alice", "provider", "sub"][..],
+            &["unbind", "alice"][..],
+        ] {
+            let (dir, home, ca) = sealed_root_with_ca_dir();
+            let outside = dir.path().join("outside-ca");
+            let init = Command::new(bin)
+                .env_clear()
+                .env("HOME", &home)
+                .args([
+                    "enroll-ca",
+                    "--enroll-ca-dir",
+                    outside.to_str().unwrap(),
+                    "init",
+                ])
+                .output()
+                .unwrap();
+            assert!(init.status.success(), "control: init outside the root");
+            for f in ["root.crt", "root.key"] {
+                fs::copy(outside.join(f), ca.join(f)).unwrap();
+            }
+            let before = file_names(&ca);
+            let state = dir.path().join("state");
+            fs::create_dir_all(&state).unwrap();
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+            let db = state.join("xmsg.db");
+            let policy = dir.path().join("policy.json");
+            fs::write(&policy, "{}").unwrap();
+            let out = Command::new(bin)
+                .env_clear()
+                .env("HOME", &home)
+                .args([
+                    "enroll-ca",
+                    "--enroll-ca-dir",
+                    ca.to_str().unwrap(),
+                    "--enroll-policy",
+                    policy.to_str().unwrap(),
+                    "--db-path",
+                    db.to_str().unwrap(),
+                ])
+                .args(action)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && stderr.contains("sealed-history"),
+                "{action:?} with a sealed CA dir: status {:?}, stderr {stderr}",
+                out.status.code()
+            );
+            assert!(
+                !db.exists(),
+                "{action:?} opened the database before refusing"
+            );
+            assert_eq!(file_names(&ca), before);
+        }
+    }
+
+    /// A compatible backup and an initialized history root under a fixture home.
+    struct Ledger {
+        _dir: tempfile::TempDir,
+        home: std::path::PathBuf,
+        backup: std::path::PathBuf,
+        root: std::path::PathBuf,
+        catalog: SchemaCatalog,
+    }
+
+    impl Ledger {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            let state = dir.path().join("state");
+            fs::create_dir_all(&home).unwrap();
+            fs::create_dir_all(&state).unwrap();
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+            let db = state.join("xmsg.db");
+            xmsg::storage::init_db(&Connection::open(&db).unwrap()).unwrap();
+            let backup = dir.path().join("bak");
+            let mut manifest = backup_to_dir(&db, None, &backup).unwrap();
+            manifest.build_revision = "rev-ledger".to_string();
+            resign_manifest(&backup, &manifest);
+            let root = home.join(".local/share/xmsg/sealed-history/node-1");
+            let lookup = FixtureHomeLookup(Some(home.clone()));
+            init_history_root(&root, &test_env(Some(&home), &lookup)).unwrap();
+            let catalog = SchemaCatalog::current()
+                .unwrap()
+                .with_compatible_build("rev-ledger");
+            Self {
+                _dir: dir,
+                home,
+                backup,
+                root,
+                catalog,
+            }
+        }
+
+        fn import(
+            &self,
+            set_id: &str,
+            hook: &mut dyn FnMut(HistoryStep) -> Result<(), BackupError>,
+        ) -> Result<BackupManifest, BackupError> {
+            let lookup = FixtureHomeLookup(Some(self.home.clone()));
+            let env = test_env(Some(&self.home), &lookup);
+            import_backup_to_history_with(
+                &self.root,
+                &self.backup,
+                set_id,
+                &self.catalog,
+                &env,
+                hook,
+            )
+        }
+
+        /// Imports, stopping as a crash would right after `at`.
+        fn crash_at(&self, set_id: &str, at: HistoryStep) {
+            let err = self
+                .import(set_id, &mut |step| {
+                    if step == at {
+                        Err(BackupError::HistoryFenced("simulated crash".into()))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap_err();
+            assert!(err.to_string().contains("simulated crash"), "{err}");
+        }
+
+        fn resume(&self) -> Result<Phase, BackupError> {
+            let lookup = FixtureHomeLookup(Some(self.home.clone()));
+            resume_history(&self.root, &test_env(Some(&self.home), &lookup))
+        }
+
+        fn inspect(&self, set_id: &str) -> Result<usize, BackupError> {
+            let lookup = FixtureHomeLookup(Some(self.home.clone()));
+            inspect_history(&self.root, set_id, &test_env(Some(&self.home), &lookup))
+                .map(|s| s.members.len())
+        }
+
+        fn primary_file(&self) -> std::path::PathBuf {
+            let name = fs::read_dir(&self.backup)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .find(|n| n.starts_with("primary"))
+                .unwrap();
+            self.backup.join(name)
+        }
+    }
+
+    #[test]
+    fn l3_member_swapped_after_verify_is_refused_before_sealing() {
+        let l = Ledger::new();
+        let member = l.primary_file();
+        let err = l
+            .import("set-1", &mut |step| {
+                if step == HistoryStep::SelectorUpdated(Phase::ImportPending) {
+                    // Swap the verified member for different bytes before the importer reads it.
+                    fs::set_permissions(&member, fs::Permissions::from_mode(0o600)).unwrap();
+                    let mut bytes = fs::read(&member).unwrap();
+                    let last = bytes.len() - 1;
+                    bytes[last] ^= 0xff;
+                    fs::write(&member, bytes).unwrap();
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, BackupError::InvalidSet(_, ref why) if why.contains("do not match")),
+            "{err:?}"
+        );
+        assert!(!l.root.join("sets/set-1/primary.history").exists());
+        assert!(l.inspect("set-1").is_err());
+        assert_eq!(l.resume().unwrap(), Phase::RolledBack);
+    }
+
+    #[test]
+    fn l4a_crash_after_placement_leaves_a_pending_set_resume_releases() {
+        let l = Ledger::new();
+        l.crash_at("set-1", HistoryStep::MembersPlaced);
+        assert!(
+            l.inspect("set-1").is_err(),
+            "a pending set is not inspectable"
+        );
+        // The interrupted publication is recorded, so the set ID is not blocked forever.
+        assert!(matches!(
+            l.import("set-1", &mut |_| Ok(())),
+            Err(BackupError::HistoryFenced(_))
+        ));
+        assert_eq!(l.resume().unwrap(), Phase::RolledBack);
+        l.import("set-1", &mut |_| Ok(())).unwrap();
+        assert_eq!(l.inspect("set-1").unwrap(), 1);
+    }
+
+    #[test]
+    fn l4b_resume_moves_the_objects_its_rollback_describes() {
+        let l = Ledger::new();
+        l.crash_at("set-1", HistoryStep::MembersPlaced);
+        let placed = fs::read(l.root.join("sets/set-1/primary.history")).unwrap();
+        assert_eq!(l.resume().unwrap(), Phase::RolledBack);
+        assert!(
+            !l.root.join("sets/set-1").exists(),
+            "rolled-back set left in sets/"
+        );
+        let retained: Vec<_> = fs::read_dir(l.root.join("rolled-back"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(
+            fs::read(retained[0].join("primary.history")).unwrap(),
+            placed
+        );
+        // Resume is idempotent once rolled back.
+        assert_eq!(l.resume().unwrap(), Phase::RolledBack);
+    }
+
+    #[test]
+    fn l4c_next_receipt_with_old_selector_is_repaired_by_resume() {
+        // Committed receipt published, selector still on the sealed receipt: adopt it.
+        let l = Ledger::new();
+        l.crash_at("set-1", HistoryStep::ReceiptPublished(Phase::Committed));
+        assert!(
+            l.inspect("set-1").is_err(),
+            "an interrupted transition fences readers"
+        );
+        assert_eq!(l.resume().unwrap(), Phase::Committed);
+        assert_eq!(l.inspect("set-1").unwrap(), 1);
+
+        // Import-pending receipt published, selector on the prior head: adopt, then roll back.
+        let l = Ledger::new();
+        l.crash_at("set-1", HistoryStep::ReceiptPublished(Phase::ImportPending));
+        assert_eq!(l.resume().unwrap(), Phase::RolledBack);
+        l.import("set-1", &mut |_| Ok(())).unwrap();
+        assert_eq!(l.inspect("set-1").unwrap(), 1);
+
+        // A committed receipt whose sealed member no longer matches is not adopted.
+        let l = Ledger::new();
+        l.crash_at("set-1", HistoryStep::ReceiptPublished(Phase::Committed));
+        let sealed = l.root.join("sets/set-1");
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_file(sealed.join("primary.history")).unwrap();
+        assert!(l.resume().is_err());
+        assert!(l.inspect("set-1").is_err());
     }
 }

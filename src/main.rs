@@ -928,6 +928,15 @@ fn main_from_args(
             let directory = args
                 .ca_dir
                 .ok_or("--enroll-ca-dir is required for init/list/bind/unbind")?;
+            // C3: refuse a sealed-history CA dir before initialize_ca_dir or EnrollCa::open.
+            {
+                let lookup = xmsg::install_paths::SystemHomeLookup;
+                let resolve_env = xmsg::install_paths::ResolveEnv::from_process(&lookup);
+                xmsg::backup::history::check_raw_paths_not_sealed(
+                    &[Some(&directory)],
+                    &resolve_env,
+                )?;
+            }
             if matches!(args.action, EnrollCaAction::Init) {
                 let pem = xmsg::enroll_ca::initialize_ca_dir(&directory, now)?;
                 use rustls::pki_types::pem::PemObject;

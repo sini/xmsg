@@ -121,6 +121,7 @@
       {"tests": 3, "desc": "activity owner binding against Claude-format session files, the Claude hook ancestor walk, and codex owner frames"},
       {"tests": 2, "desc": "agy proc registration excludes the lock holder's own environ (holder vs child, holder only)"},
       {"tests": 5, "desc": "state-only backup hot-journal, C2 schema catalog, multi-role lock, C3 pre-CA fence, and sealed-history import oracles"},
+      {"tests": 7, "desc": "state-only backup landing fixes: real upgraded-node schema catalog, enroll-ca sealed CA dir fence, manifest-checked members, and history ledger crash and resume cells"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

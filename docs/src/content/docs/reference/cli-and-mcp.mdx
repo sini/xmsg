@@ -531,9 +531,12 @@ symlinks, group/world-readable modes, and hot rollback journals (`SQLITE_READONL
 | Command | Effect |
 |---|---|
 | `xmsg history init <root>` | Initialize an empty sealed-history root inside the reserved namespace with an `XHST` ledger. |
-| `xmsg history import <root> --from <backup-dir> --set-id <id>` | Verify a local backup set against the compiled C2 schema catalog and seal it read-only (`0400`) without touching active paths. |
+| `xmsg history import <root> --from <backup-dir> --set-id <id>` | Verify a local backup set against the compiled C2 schema catalog, record the import-pending receipt with the member map, then seal each member read-only (`0400`) after checking its bytes against the manifest's `sha256` and size, without touching active paths. Same build only: the set's `build_revision` must equal this binary's. Refuses while an earlier publication is interrupted. |
 | `xmsg history inspect <root> --set-id <id>` | Validate the full `XHST` receipt chain and open committed sealed members read-only (`?immutable=1`). |
-| `xmsg history resume <root>` | Complete or roll back an interrupted history publication. |
+| `xmsg history resume <root>` | Repair an interrupted publication: adopt a complete receipt published past the selector once its phase and objects check out, then roll back any still-pending set by moving its objects to `<root>/rolled-back/<set-id>.<seq>` before recording it rolled back. The set ID can then be imported again. |
+
+The capture lease currently fences only the collector cache (`collector.sqlite`); the primary and
+observe stores and `xmsg backup` take no lease.
 
 ## MCP server tools (`xmsg mcp`)
 
