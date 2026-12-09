@@ -488,3 +488,229 @@ fn claude_install_upgrade_preserves_user_hooks_reinstall_is_noop_and_uninstall_r
     );
     assert!(settings_uninstalled["hooks"].get("StopFailure").is_none());
 }
+
+#[tokio::test]
+async fn claude_out_of_process_stop_hook_delivers_and_stays_under_1s() {
+    let dir = tempfile::tempdir().unwrap();
+    let sid = "55555555-5555-4555-8555-555555555555";
+    let lead_sid = "lead-svc-oop";
+    let (state, agent_sock, _) = setup_claude_env(dir.path(), sid);
+
+    let proc_start = xmsg::process::starttime(
+        std::path::Path::new(xmsg::process::LIVE_PROC_ROOT),
+        std::process::id(),
+    )
+    .unwrap();
+    state.svc_store.write().unwrap().insert(
+        lead_sid.to_string(),
+        xmsg::svc::SvcSessionInfo {
+            session_id: lead_sid.to_string(),
+            name: lead_sid.to_string(),
+            pid: std::process::id(),
+            starttime: proc_start,
+            cwd: dir.path().to_str().unwrap().to_string(),
+            registered_at: 1,
+            token: 1,
+            liveness: None,
+        },
+    );
+
+    let proj_dir = dir.path().join("claude-proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let jsonl = serde_json::json!({
+        "type": "assistant",
+        "sessionId": sid,
+        "message": {
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "Out-of-process hook summary" }]
+        }
+    })
+    .to_string();
+    std::fs::write(proj_dir.join(format!("{sid}.jsonl")), jsonl).unwrap();
+    xmsg::harness_transcript::install(
+        &state.db,
+        xmsg::harness_transcript::Config {
+            codex: false,
+            claude_projects: std::collections::BTreeMap::from([(
+                dir.path().to_path_buf(),
+                proj_dir,
+            )]),
+            claude_project_roots: Default::default(),
+            agy_conversations: None,
+        },
+    );
+
+    {
+        let db = state.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO messages
+                 (id, created_at, session_id, from_name, bytes, outcome, recipient_harness,
+                  return_harness, return_session_id, thread_id)
+             VALUES ('brief-claude-oop', 1, ?1, 'lead-svc@node', 1, 'delivered', 'claude', 'svc', ?2, 'brief-claude-oop')",
+            rusqlite::params![sid, lead_sid],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO awaited_replies (message_id, opened_at_ms, delivered_at_ms, closed)
+             VALUES ('brief-claude-oop', 1, 1, 0)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let listener = UnixListener::bind(&agent_sock).unwrap();
+    let server_state = state.clone();
+    let server = tokio::spawn(async move {
+        let _ = xmsg::agent::run_agent_server_with_listener(listener, server_state, unsafe {
+            libc::geteuid()
+        })
+        .await;
+    });
+
+    let bin = env!("CARGO_BIN_EXE_xmsg");
+    let payload = serde_json::json!({
+        "hook_event_name": "Stop",
+        "session_id": sid,
+        "stop_hook_active": false,
+        "background_tasks": [],
+        "session_crons": []
+    })
+    .to_string();
+    let sock_arg = agent_sock.to_string_lossy().into_owned();
+    let t0 = Instant::now();
+    let output = tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut child = std::process::Command::new(bin)
+            .args(["register", "claude", "--hook", "--sock", &sock_arg])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        output.status.success(),
+        "out-of-process hook exited {:?}: stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "out-of-process Stop hook took {:?} (expected < 1s)",
+        elapsed
+    );
+
+    let worker_state = state.clone();
+    let worker = tokio::spawn(async move {
+        xmsg::awaited_reply::run_with_release_hook_for_test(
+            worker_state,
+            Duration::from_millis(50),
+            |_| {},
+        )
+        .await;
+    });
+
+    let mut delivered_bodies = Vec::new();
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let db = state.db.lock().unwrap();
+        let mut stmt = db
+            .prepare("SELECT text FROM svc_pending_messages WHERE session_id = ?1")
+            .unwrap();
+        let bodies: Vec<String> = stmt
+            .query_map([lead_sid], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        if !bodies.is_empty() {
+            delivered_bodies = bodies;
+            break;
+        }
+    }
+    assert_eq!(
+        delivered_bodies.len(),
+        1,
+        "expected awaited-reply notice from out-of-process hook, got {delivered_bodies:?}"
+    );
+    assert!(delivered_bodies[0].contains("brief-claude-oop"));
+
+    worker.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn claude_hook_never_acking_server_is_bounded_at_500ms() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(
+        dir.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let sock_path = dir.path().join("agent.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    // Accept and read the frame, then hold the socket open without acking.
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        if let Ok((stream, _)) = listener.accept().await {
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    });
+
+    let bin = env!("CARGO_BIN_EXE_xmsg");
+    let payload = serde_json::json!({
+        "hook_event_name": "Stop",
+        "session_id": "66666666-6666-4666-8666-666666666666",
+        "stop_hook_active": false,
+        "background_tasks": [],
+        "session_crons": []
+    })
+    .to_string();
+    let sock_arg = sock_path.to_string_lossy().into_owned();
+    let t0 = Instant::now();
+    let output = tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut child = std::process::Command::new(bin)
+            .args(["register", "claude", "--hook", "--sock", &sock_arg])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        output.status.success(),
+        "hook exited {:?} against silent server",
+        output.status.code()
+    );
+    assert!(
+        elapsed <= Duration::from_millis(750),
+        "hook against never-acking server took {:?} (must be bounded at <= 500ms + process overhead)",
+        elapsed
+    );
+
+    server.abort();
+}
