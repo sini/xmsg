@@ -955,27 +955,47 @@ fn typed_choice_journal_holds_no_question_label_or_answer_text() {
         String::from_utf8_lossy(&wire).contains(&canary),
         "the answer never reached the wire"
     );
-    let count = |sql: &str| -> i64 {
-        f.service
-            .journal
-            .lock()
-            .unwrap()
+    // Sweep every column of every journal table. The token belongs only in the `choose`
+    // admission's payload, which is also the sweep's positive control.
+    let journal = f.service.journal.lock().unwrap();
+    let names = |sql: &str| -> Vec<String> {
+        journal
             .db
-            .query_row(sql, [format!("%{canary}%")], |r| r.get(0))
+            .prepare(sql)
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
             .unwrap()
     };
-    // Positive control: the instrument finds the token where it is meant to be, the admission.
-    assert_eq!(
-        count("SELECT COUNT(*) FROM admissions WHERE payload LIKE ?1"),
-        1
+    let tables = names("SELECT name FROM sqlite_master WHERE type='table'");
+    assert!(
+        tables.len() > 10,
+        "the sweep found too few tables: {tables:?}"
     );
-    for table in [
-        "SELECT COUNT(*) FROM native_choices WHERE record LIKE ?1 OR choice_id LIKE ?1",
-        "SELECT COUNT(*) FROM execution_events WHERE event LIKE ?1",
-        "SELECT COUNT(*) FROM replacements WHERE COALESCE(record,'')||COALESCE(note,'') LIKE ?1",
-    ] {
-        assert_eq!(count(table), 0, "{table}");
+    let mut hits = Vec::new();
+    for table in &tables {
+        for column in names(&format!("SELECT name FROM pragma_table_info('{table}')")) {
+            let found: i64 = journal
+                .db
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*) FROM \"{table}\" WHERE CAST(\"{column}\" AS TEXT) LIKE ?1"
+                    ),
+                    [format!("%{canary}%")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if found > 0 {
+                hits.push(format!("{table}.{column}={found}"));
+            }
+        }
     }
+    assert_eq!(
+        hits,
+        ["admissions.payload=1"],
+        "question, label or answer text outside the choose admission"
+    );
 }
 
 #[test]
