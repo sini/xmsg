@@ -122,6 +122,7 @@
       {"tests": 2, "desc": "agy proc registration excludes the lock holder's own environ (holder vs child, holder only)"},
       {"tests": 3, "desc": "awaited-reply Claude root Stop/StopFailure/UserPromptSubmit boundary and install upgrade tests"},
       {"tests": 3, "desc": "HA9-Claude real-worker awaited-reply over agent.sock and install upgrade/uninstall integration tests"},
+      {"tests": 1, "desc": "activity_reason_matches_mc_roster_protocol contract test"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
