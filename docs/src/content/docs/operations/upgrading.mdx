@@ -70,6 +70,17 @@ When endpoints are unpinned, `serve` also probes legacy runtime sockets read-onl
 > A state-only snapshot excludes `authority.sqlite`, `enroll/`, `peers.json`, `leaf_keys`,
 > `install/claude`, `staging-cache`, and `executor` state, so it cannot serve as the complete
 > directory backup, identity transfer, or rollback bundle for the stopped-state move above.
+>
+> **Same build only.** `xmsg history import` accepts a backup only into the build revision that
+> captured it (the manifest's `build_revision` must equal the importing binary's). Import a set
+> before you upgrade, or keep the capturing build to import it later. The schema catalog admits
+> every primary schema a node can reach by upgrading through earlier main builds, so an upgraded
+> node's backup imports into that same build.
+>
+> **Capture lease.** The capture lease currently fences only the collector cache: the collector
+> store refuses to open while the lease is held. The primary and observe openers and `xmsg backup`
+> itself take no lease. Nothing under history-only restore replaces an active store, so nothing yet
+> depends on that lease.
 
 ## Moving state safely while the daemon is stopped
 

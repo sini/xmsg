@@ -1,0 +1,2458 @@
+-- Historical primary-database DDL, reconstructed from main's git history. A node keeps the
+-- CREATE text of the first build it ran that defined each object, so every DDL state a node
+-- can reach by running any increasing sequence of main builds (schema 3, including nodes the
+-- v0 migration carried forward) appears below as one variant: this build's fresh DDL with
+-- the listed objects replaced. `SchemaCatalog::current` migrates each object with this
+-- build's `init_db` and admits each variant's resulting fingerprint. When a change alters a
+-- primary CREATE text, add the old text's reachable states here.
+-- object 0
+CREATE TABLE codex_roots (
+            root_id TEXT PRIMARY KEY,
+            codex_home TEXT NOT NULL,
+            owner_pid INTEGER NOT NULL,
+            owner_starttime TEXT NOT NULL,
+            generation INTEGER NOT NULL,
+            label TEXT NOT NULL,
+            cwd TEXT,
+            registered_at INTEGER NOT NULL,
+            revoked INTEGER NOT NULL DEFAULT 0
+        );
+-- object 1
+CREATE TABLE fork_notices (
+            id TEXT NOT NULL,
+            pid1 INTEGER NOT NULL,
+            proc_start1 TEXT NOT NULL,
+            pid2 INTEGER NOT NULL,
+            proc_start2 TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (id, pid1, proc_start1, pid2, proc_start2)
+        );
+-- object 2
+CREATE TABLE idempotency_keys (
+            principal TEXT NOT NULL,
+            key TEXT NOT NULL,
+            body TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            from_name TEXT NOT NULL,
+            bytes INTEGER NOT NULL,
+            outcome TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (principal, key)
+        );
+-- object 3
+CREATE TABLE instance_seen (
+            id TEXT PRIMARY KEY,
+            harness TEXT NOT NULL,
+            last_live INTEGER NOT NULL
+        );
+-- object 4
+CREATE TABLE locator_metadata (
+            address TEXT PRIMARY KEY,
+            harness TEXT NOT NULL,
+            native_id TEXT NOT NULL,
+            env TEXT,
+            cwd TEXT
+        );
+-- object 5
+CREATE TABLE outbound (
+            id TEXT PRIMARY KEY,
+            peer TEXT NOT NULL,
+            target_ref TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            resolved INTEGER NOT NULL DEFAULT 0
+        );
+-- object 6
+CREATE TABLE pairing_intents (
+    intent_id BLOB PRIMARY KEY CHECK (length(intent_id) = 16),
+    grant_id BLOB NOT NULL UNIQUE CHECK (length(grant_id) = 16),
+    peer_id BLOB NOT NULL CHECK (length(peer_id) = 32),
+    profile TEXT NOT NULL,
+    exposure BLOB NOT NULL,
+    grant_not_after INTEGER,
+    revision INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    replaces BLOB,
+    state TEXT NOT NULL CHECK (state IN ('open', 'consumed', 'cancelled')),
+    created_at INTEGER NOT NULL
+);
+-- object 7
+CREATE TABLE peer_mailbox (
+            id TEXT PRIMARY KEY,
+            peer TEXT NOT NULL,
+            target_ref TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            from_name TEXT NOT NULL,
+            bytes INTEGER NOT NULL,
+            body TEXT NOT NULL,
+            envelope TEXT NOT NULL,
+            origin TEXT NOT NULL
+        );
+-- object 8
+CREATE TABLE public_generations (
+    session_id TEXT NOT NULL, generation TEXT NOT NULL, harness TEXT NOT NULL,
+    tuple TEXT NOT NULL, cwd TEXT NOT NULL, name TEXT NOT NULL, ancestors TEXT NOT NULL,
+    launch_profiles TEXT NOT NULL DEFAULT '[]', launch_join TEXT NOT NULL,
+    latched INTEGER NOT NULL DEFAULT 0, recorded_at INTEGER NOT NULL,
+    PRIMARY KEY(session_id, generation)
+);
+-- object 9
+CREATE TABLE public_policy (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    epoch INTEGER NOT NULL, config_digest TEXT NOT NULL
+);
+-- object 10
+CREATE TABLE reply_idempotency_keys (
+            principal TEXT NOT NULL,
+            key TEXT NOT NULL,
+            in_reply_to TEXT NOT NULL,
+            body TEXT NOT NULL,
+            reply_id TEXT NOT NULL,
+            state TEXT NOT NULL,
+            seq INTEGER,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (principal, key)
+        );
+-- object 11
+CREATE TABLE session_activity (
+    address TEXT PRIMARY KEY,
+    harness TEXT NOT NULL,
+    incarnation INTEGER NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0,
+    owner_pid INTEGER,
+    owner_started_at INTEGER,
+    state TEXT NOT NULL,
+    block TEXT,
+    reason TEXT,
+    open_correlations TEXT NOT NULL,
+    last_native_seq INTEGER,
+    last_event_id TEXT,
+    last_payload_digest TEXT,
+    changed_at INTEGER NOT NULL,
+    fresh_at INTEGER NOT NULL,
+    ended_at INTEGER
+);
+-- object 12
+CREATE TABLE session_activity_meta (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    state_epoch TEXT NOT NULL,
+    revision INTEGER NOT NULL
+);
+-- object 13
+CREATE TABLE subagents (
+            parent      TEXT NOT NULL,
+            agent_id    TEXT NOT NULL,
+            name        TEXT,
+            agent_type  TEXT,
+            tool_use_id TEXT,
+            bound_at    INTEGER NOT NULL,
+            turn_pid    INTEGER,
+            turn_start  TEXT,
+            PRIMARY KEY (parent, agent_id)
+        );
+-- object 14
+CREATE TABLE svc_pending_messages (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            from_name TEXT NOT NULL,
+            bytes INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            envelope TEXT NOT NULL,
+            delivered_at INTEGER,
+            origin TEXT NOT NULL,
+            in_reply_to TEXT
+        );
+-- object 15
+CREATE TABLE public_generations (
+    session_id TEXT NOT NULL, generation TEXT NOT NULL, harness TEXT NOT NULL,
+    tuple TEXT NOT NULL, cwd TEXT NOT NULL, name TEXT NOT NULL, ancestors TEXT NOT NULL,
+    launch_profiles TEXT NOT NULL DEFAULT '[]', launch_join TEXT NOT NULL,
+    latched INTEGER NOT NULL DEFAULT 0, recorded_at INTEGER NOT NULL,
+    live INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(session_id, generation)
+);
+-- object 16
+CREATE TABLE public_generations (
+    session_id TEXT NOT NULL, generation TEXT NOT NULL, harness TEXT NOT NULL,
+    tuple TEXT NOT NULL, cwd TEXT NOT NULL, name TEXT NOT NULL, ancestors TEXT NOT NULL,
+    launch_profiles TEXT NOT NULL DEFAULT '[]', launch_join TEXT NOT NULL,
+    latched INTEGER NOT NULL DEFAULT 0, recorded_at INTEGER NOT NULL,
+    live INTEGER NOT NULL DEFAULT 0,
+    pid INTEGER, proc_start TEXT, boot_id TEXT,
+    PRIMARY KEY(session_id, generation)
+);
+-- object 17
+CREATE TABLE idempotency_keys (
+            principal TEXT NOT NULL,
+            key TEXT NOT NULL,
+            body TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            from_name TEXT NOT NULL,
+            bytes INTEGER NOT NULL,
+            outcome TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            to_ref TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (principal, key)
+        );
+-- object 18
+CREATE TABLE codex_roots (
+            root_id TEXT PRIMARY KEY,
+            codex_home TEXT NOT NULL,
+            owner_pid INTEGER NOT NULL,
+            owner_starttime TEXT NOT NULL,
+            generation INTEGER NOT NULL,
+            label TEXT NOT NULL,
+            cwd TEXT,
+            registered_at INTEGER NOT NULL,
+            rollout_dev INTEGER NOT NULL DEFAULT 0,
+            rollout_ino INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1,
+            revoked INTEGER NOT NULL DEFAULT 0
+        );
+-- variant 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14
+-- variant 0 1 2 3 4 5 6 7 8 9 10 13 14
+-- variant 0 1 2 3 4 5 6 7 8 10 11 12 13 14
+-- variant 0 1 2 3 4 5 6 7 8 10 13 14
+-- variant 0 1 2 3 4 5 6 7 15 10 11 12 13 14
+-- variant 0 1 2 3 4 5 6 7 15 10 13 14
+-- variant 0 1 2 3 4 5 6 7 16 10 11 12 13 14
+-- variant 0 1 2 3 4 5 6 7 16 10 13 14
+-- variant 0 1 2 3 4 5 6 7 10 11 12 13 14
+-- variant 0 1 2 3 4 5 6 7 10 13 14
+-- variant 0 1 2 3 4 5 7 8 9 10 11 12 13 14
+-- variant 0 1 2 3 4 5 7 8 9 10 13 14
+-- variant 0 1 2 3 4 5 7 8 10 11 12 13 14
+-- variant 0 1 2 3 4 5 7 8 10 13 14
+-- variant 0 1 2 3 4 5 7 15 10 11 12 13 14
+-- variant 0 1 2 3 4 5 7 15 10 13 14
+-- variant 0 1 2 3 4 5 7 16 10 11 12 13 14
+-- variant 0 1 2 3 4 5 7 16 10 13 14
+-- variant 0 1 2 3 4 5 7 10 11 12 13 14
+-- variant 0 1 2 3 4 5 7 10 13 14
+-- variant 0 1 2 3 5 6 7 8 9 10 11 12 13 14
+-- variant 0 1 2 3 5 6 7 8 9 10 13 14
+-- variant 0 1 2 3 5 6 7 8 10 11 12 13 14
+-- variant 0 1 2 3 5 6 7 8 10 13 14
+-- variant 0 1 2 3 5 6 7 15 10 11 12 13 14
+-- variant 0 1 2 3 5 6 7 15 10 13 14
+-- variant 0 1 2 3 5 6 7 16 10 11 12 13 14
+-- variant 0 1 2 3 5 6 7 16 10 13 14
+-- variant 0 1 2 3 5 6 7 10 11 12 13 14
+-- variant 0 1 2 3 5 6 7 10 13 14
+-- variant 0 1 2 3 5 7 8 9 10 11 12 13 14
+-- variant 0 1 2 3 5 7 8 9 10 13 14
+-- variant 0 1 2 3 5 7 8 10 11 12 13 14
+-- variant 0 1 2 3 5 7 8 10 13 14
+-- variant 0 1 2 3 5 7 15 10 11 12 13 14
+-- variant 0 1 2 3 5 7 15 10 13 14
+-- variant 0 1 2 3 5 7 16 10 11 12 13 14
+-- variant 0 1 2 3 5 7 16 10 13 14
+-- variant 0 1 2 3 5 7 10 11 12 13 14
+-- variant 0 1 2 3 5 7 10 13 14
+-- variant 0 1 17 3 4 5 6 7 8 9 10 11 12 13 14
+-- variant 0 1 17 3 4 5 6 7 8 9 10 13 14
+-- variant 0 1 17 3 4 5 6 7 8 10 11 12 13 14
+-- variant 0 1 17 3 4 5 6 7 8 10 13 14
+-- variant 0 1 17 3 4 5 6 7 15 10 11 12 13 14
+-- variant 0 1 17 3 4 5 6 7 15 10 13 14
+-- variant 0 1 17 3 4 5 6 7 16 10 11 12 13 14
+-- variant 0 1 17 3 4 5 6 7 16 10 13 14
+-- variant 0 1 17 3 4 5 6 7 10 11 12 13 14
+-- variant 0 1 17 3 4 5 6 7 10 13 14
+-- variant 0 1 17 3 4 5 7 8 9 10 11 12 13 14
+-- variant 0 1 17 3 4 5 7 8 9 10 13 14
+-- variant 0 1 17 3 4 5 7 8 10 11 12 13 14
+-- variant 0 1 17 3 4 5 7 8 10 13 14
+-- variant 0 1 17 3 4 5 7 15 10 11 12 13 14
+-- variant 0 1 17 3 4 5 7 15 10 13 14
+-- variant 0 1 17 3 4 5 7 16 10 11 12 13 14
+-- variant 0 1 17 3 4 5 7 16 10 13 14
+-- variant 0 1 17 3 4 5 7 10 11 12 13 14
+-- variant 0 1 17 3 4 5 7 10 13 14
+-- variant 0 1 17 3 4 6 7 8 9 10 11 12 13 14
+-- variant 0 1 17 3 4 6 7 8 9 10 13 14
+-- variant 0 1 17 3 4 6 7 8 10 11 12 13 14
+-- variant 0 1 17 3 4 6 7 8 10 13 14
+-- variant 0 1 17 3 4 6 7 15 10 11 12 13 14
+-- variant 0 1 17 3 4 6 7 15 10 13 14
+-- variant 0 1 17 3 4 6 7 16 10 11 12 13 14
+-- variant 0 1 17 3 4 6 7 16 10 13 14
+-- variant 0 1 17 3 4 6 7 10 11 12 13 14
+-- variant 0 1 17 3 4 6 7 10 13 14
+-- variant 0 1 17 3 4 7 8 9 10 11 12 13 14
+-- variant 0 1 17 3 4 7 8 9 10 13 14
+-- variant 0 1 17 3 4 7 8 10 11 12 13 14
+-- variant 0 1 17 3 4 7 8 10 13 14
+-- variant 0 1 17 3 4 7 15 10 11 12 13 14
+-- variant 0 1 17 3 4 7 15 10 13 14
+-- variant 0 1 17 3 4 7 16 10 11 12 13 14
+-- variant 0 1 17 3 4 7 16 10 13 14
+-- variant 0 1 17 3 4 7 10 11 12 13 14
+-- variant 0 1 17 3 4 7 10 13 14
+-- variant 0 1 17 3 5 6 7 8 9 10 11 12 13 14
+-- variant 0 1 17 3 5 6 7 8 9 10 13 14
+-- variant 0 1 17 3 5 6 7 8 10 11 12 13 14
+-- variant 0 1 17 3 5 6 7 8 10 13 14
+-- variant 0 1 17 3 5 6 7 15 10 11 12 13 14
+-- variant 0 1 17 3 5 6 7 15 10 13 14
+-- variant 0 1 17 3 5 6 7 16 10 11 12 13 14
+-- variant 0 1 17 3 5 6 7 16 10 13 14
+-- variant 0 1 17 3 5 6 7 10 11 12 13 14
+-- variant 0 1 17 3 5 6 7 10 13 14
+-- variant 0 1 17 3 5 7 8 9 10 11 12 13 14
+-- variant 0 1 17 3 5 7 8 9 10 13 14
+-- variant 0 1 17 3 5 7 8 10 11 12 13 14
+-- variant 0 1 17 3 5 7 8 10 13 14
+-- variant 0 1 17 3 5 7 15 10 11 12 13 14
+-- variant 0 1 17 3 5 7 15 10 13 14
+-- variant 0 1 17 3 5 7 16 10 11 12 13 14
+-- variant 0 1 17 3 5 7 16 10 13 14
+-- variant 0 1 17 3 5 7 10 11 12 13 14
+-- variant 0 1 17 3 5 7 10 13 14
+-- variant 0 1 17 3 6 7 8 9 10 11 12 13 14
+-- variant 0 1 17 3 6 7 8 9 10 13 14
+-- variant 0 1 17 3 6 7 8 10 11 12 13 14
+-- variant 0 1 17 3 6 7 8 10 13 14
+-- variant 0 1 17 3 6 7 15 10 11 12 13 14
+-- variant 0 1 17 3 6 7 15 10 13 14
+-- variant 0 1 17 3 6 7 16 10 11 12 13 14
+-- variant 0 1 17 3 6 7 16 10 13 14
+-- variant 0 1 17 3 6 7 10 11 12 13 14
+-- variant 0 1 17 3 6 7 10 13 14
+-- variant 0 1 17 3 7 8 9 10 11 12 13 14
+-- variant 0 1 17 3 7 8 9 10 13 14
+-- variant 0 1 17 3 7 8 10 11 12 13 14
+-- variant 0 1 17 3 7 8 10 13 14
+-- variant 0 1 17 3 7 15 10 11 12 13 14
+-- variant 0 1 17 3 7 15 10 13 14
+-- variant 0 1 17 3 7 16 10 11 12 13 14
+-- variant 0 1 17 3 7 16 10 13 14
+-- variant 0 1 17 3 7 10 11 12 13 14
+-- variant 0 1 17 3 7 10 13 14
+-- variant 0 1 17 4 6 7 8 9 10 11 12 13 14
+-- variant 0 1 17 4 6 7 8 9 10 13 14
+-- variant 0 1 17 4 6 7 8 10 11 12 13 14
+-- variant 0 1 17 4 6 7 8 10 13 14
+-- variant 0 1 17 4 6 7 15 10 11 12 13 14
+-- variant 0 1 17 4 6 7 15 10 13 14
+-- variant 0 1 17 4 6 7 16 10 11 12 13 14
+-- variant 0 1 17 4 6 7 16 10 13 14
+-- variant 0 1 17 4 6 7 10 11 12 13 14
+-- variant 0 1 17 4 6 7 10 13 14
+-- variant 0 1 17 4 7 8 9 10 11 12 13 14
+-- variant 0 1 17 4 7 8 9 10 13 14
+-- variant 0 1 17 4 7 8 10 11 12 13 14
+-- variant 0 1 17 4 7 8 10 13 14
+-- variant 0 1 17 4 7 15 10 11 12 13 14
+-- variant 0 1 17 4 7 15 10 13 14
+-- variant 0 1 17 4 7 16 10 11 12 13 14
+-- variant 0 1 17 4 7 16 10 13 14
+-- variant 0 1 17 4 7 10 11 12 13 14
+-- variant 0 1 17 4 7 10 13 14
+-- variant 0 1 17 6 7 8 9 10 11 12 13 14
+-- variant 0 1 17 6 7 8 9 10 13 14
+-- variant 0 1 17 6 7 8 10 11 12 13 14
+-- variant 0 1 17 6 7 8 10 13 14
+-- variant 0 1 17 6 7 15 10 11 12 13 14
+-- variant 0 1 17 6 7 15 10 13 14
+-- variant 0 1 17 6 7 16 10 11 12 13 14
+-- variant 0 1 17 6 7 16 10 13 14
+-- variant 0 1 17 6 7 10 11 12 13 14
+-- variant 0 1 17 6 7 10 13 14
+-- variant 0 1 17 7 8 9 10 11 12 13 14
+-- variant 0 1 17 7 8 9 10 13 14
+-- variant 0 1 17 7 8 10 11 12 13 14
+-- variant 0 1 17 7 8 10 13 14
+-- variant 0 1 17 7 15 10 11 12 13 14
+-- variant 0 1 17 7 15 10 13 14
+-- variant 0 1 17 7 16 10 11 12 13 14
+-- variant 0 1 17 7 16 10 13 14
+-- variant 0 1 17 7 10 11 12 13 14
+-- variant 0 1 17 7 10 13 14
+-- variant 0 2 3 4 5 6 7 8 9 10 11 12 13 14
+-- variant 0 2 3 4 5 6 7 8 9 10 13 14
+-- variant 0 2 3 4 5 6 7 8 10 11 12 13 14
+-- variant 0 2 3 4 5 6 7 8 10 13 14
+-- variant 0 2 3 4 5 6 7 15 10 11 12 13 14
+-- variant 0 2 3 4 5 6 7 15 10 13 14
+-- variant 0 2 3 4 5 6 7 16 10 11 12 13 14
+-- variant 0 2 3 4 5 6 7 16 10 13 14
+-- variant 0 2 3 4 5 6 7 10 11 12 13 14
+-- variant 0 2 3 4 5 6 7 10 13 14
+-- variant 0 2 3 4 5 7 8 9 10 11 12 13 14
+-- variant 0 2 3 4 5 7 8 9 10 13 14
+-- variant 0 2 3 4 5 7 8 10 11 12 13 14
+-- variant 0 2 3 4 5 7 8 10 13 14
+-- variant 0 2 3 4 5 7 15 10 11 12 13 14
+-- variant 0 2 3 4 5 7 15 10 13 14
+-- variant 0 2 3 4 5 7 16 10 11 12 13 14
+-- variant 0 2 3 4 5 7 16 10 13 14
+-- variant 0 2 3 4 5 7 10 11 12 13 14
+-- variant 0 2 3 4 5 7 10 13 14
+-- variant 0 2 3 5 6 7 8 9 10 11 12 13 14
+-- variant 0 2 3 5 6 7 8 9 10 13 14
+-- variant 0 2 3 5 6 7 8 10 11 12 13 14
+-- variant 0 2 3 5 6 7 8 10 13 14
+-- variant 0 2 3 5 6 7 15 10 11 12 13 14
+-- variant 0 2 3 5 6 7 15 10 13 14
+-- variant 0 2 3 5 6 7 16 10 11 12 13 14
+-- variant 0 2 3 5 6 7 16 10 13 14
+-- variant 0 2 3 5 6 7 10 11 12 13 14
+-- variant 0 2 3 5 6 7 10 13 14
+-- variant 0 2 3 5 7 8 9 10 11 12 13 14
+-- variant 0 2 3 5 7 8 9 10 13 14
+-- variant 0 2 3 5 7 8 10 11 12 13 14
+-- variant 0 2 3 5 7 8 10 13 14
+-- variant 0 2 3 5 7 15 10 11 12 13 14
+-- variant 0 2 3 5 7 15 10 13 14
+-- variant 0 2 3 5 7 16 10 11 12 13 14
+-- variant 0 2 3 5 7 16 10 13 14
+-- variant 0 2 3 5 7 10 11 12 13 14
+-- variant 0 2 3 5 7 10 13 14
+-- variant 0 17 3 4 5 6 7 8 9 10 11 12 13 14
+-- variant 0 17 3 4 5 6 7 8 9 10 13 14
+-- variant 0 17 3 4 5 6 7 8 10 11 12 13 14
+-- variant 0 17 3 4 5 6 7 8 10 13 14
+-- variant 0 17 3 4 5 6 7 15 10 11 12 13 14
+-- variant 0 17 3 4 5 6 7 15 10 13 14
+-- variant 0 17 3 4 5 6 7 16 10 11 12 13 14
+-- variant 0 17 3 4 5 6 7 16 10 13 14
+-- variant 0 17 3 4 5 6 7 10 11 12 13 14
+-- variant 0 17 3 4 5 6 7 10 13 14
+-- variant 0 17 3 4 5 7 8 9 10 11 12 13 14
+-- variant 0 17 3 4 5 7 8 9 10 13 14
+-- variant 0 17 3 4 5 7 8 10 11 12 13 14
+-- variant 0 17 3 4 5 7 8 10 13 14
+-- variant 0 17 3 4 5 7 15 10 11 12 13 14
+-- variant 0 17 3 4 5 7 15 10 13 14
+-- variant 0 17 3 4 5 7 16 10 11 12 13 14
+-- variant 0 17 3 4 5 7 16 10 13 14
+-- variant 0 17 3 4 5 7 10 11 12 13 14
+-- variant 0 17 3 4 5 7 10 13 14
+-- variant 0 17 3 4 6 7 8 9 10 11 12 13 14
+-- variant 0 17 3 4 6 7 8 9 10 13 14
+-- variant 0 17 3 4 6 7 8 10 11 12 13 14
+-- variant 0 17 3 4 6 7 8 10 13 14
+-- variant 0 17 3 4 6 7 15 10 11 12 13 14
+-- variant 0 17 3 4 6 7 15 10 13 14
+-- variant 0 17 3 4 6 7 16 10 11 12 13 14
+-- variant 0 17 3 4 6 7 16 10 13 14
+-- variant 0 17 3 4 6 7 10 11 12 13 14
+-- variant 0 17 3 4 6 7 10 13 14
+-- variant 0 17 3 4 7 8 9 10 11 12 13 14
+-- variant 0 17 3 4 7 8 9 10 13 14
+-- variant 0 17 3 4 7 8 10 11 12 13 14
+-- variant 0 17 3 4 7 8 10 13 14
+-- variant 0 17 3 4 7 15 10 11 12 13 14
+-- variant 0 17 3 4 7 15 10 13 14
+-- variant 0 17 3 4 7 16 10 11 12 13 14
+-- variant 0 17 3 4 7 16 10 13 14
+-- variant 0 17 3 4 7 10 11 12 13 14
+-- variant 0 17 3 4 7 10 13 14
+-- variant 0 17 3 5 6 7 8 9 10 11 12 13 14
+-- variant 0 17 3 5 6 7 8 9 10 13 14
+-- variant 0 17 3 5 6 7 8 10 11 12 13 14
+-- variant 0 17 3 5 6 7 8 10 13 14
+-- variant 0 17 3 5 6 7 15 10 11 12 13 14
+-- variant 0 17 3 5 6 7 15 10 13 14
+-- variant 0 17 3 5 6 7 16 10 11 12 13 14
+-- variant 0 17 3 5 6 7 16 10 13 14
+-- variant 0 17 3 5 6 7 10 11 12 13 14
+-- variant 0 17 3 5 6 7 10 13 14
+-- variant 0 17 3 5 7 8 9 10 11 12 13 14
+-- variant 0 17 3 5 7 8 9 10 13 14
+-- variant 0 17 3 5 7 8 10 11 12 13 14
+-- variant 0 17 3 5 7 8 10 13 14
+-- variant 0 17 3 5 7 15 10 11 12 13 14
+-- variant 0 17 3 5 7 15 10 13 14
+-- variant 0 17 3 5 7 16 10 11 12 13 14
+-- variant 0 17 3 5 7 16 10 13 14
+-- variant 0 17 3 5 7 10 11 12 13 14
+-- variant 0 17 3 5 7 10 13 14
+-- variant 0 17 3 6 7 8 9 10 11 12 13 14
+-- variant 0 17 3 6 7 8 9 10 13 14
+-- variant 0 17 3 6 7 8 10 11 12 13 14
+-- variant 0 17 3 6 7 8 10 13 14
+-- variant 0 17 3 6 7 15 10 11 12 13 14
+-- variant 0 17 3 6 7 15 10 13 14
+-- variant 0 17 3 6 7 16 10 11 12 13 14
+-- variant 0 17 3 6 7 16 10 13 14
+-- variant 0 17 3 6 7 10 11 12 13 14
+-- variant 0 17 3 6 7 10 13 14
+-- variant 0 17 3 7 8 9 10 11 12 13 14
+-- variant 0 17 3 7 8 9 10 13 14
+-- variant 0 17 3 7 8 10 11 12 13 14
+-- variant 0 17 3 7 8 10 13 14
+-- variant 0 17 3 7 15 10 11 12 13 14
+-- variant 0 17 3 7 15 10 13 14
+-- variant 0 17 3 7 16 10 11 12 13 14
+-- variant 0 17 3 7 16 10 13 14
+-- variant 0 17 3 7 10 11 12 13 14
+-- variant 0 17 3 7 10 13 14
+-- variant 0 17 4 6 7 8 9 10 11 12 13 14
+-- variant 0 17 4 6 7 8 9 10 13 14
+-- variant 0 17 4 6 7 8 10 11 12 13 14
+-- variant 0 17 4 6 7 8 10 13 14
+-- variant 0 17 4 6 7 15 10 11 12 13 14
+-- variant 0 17 4 6 7 15 10 13 14
+-- variant 0 17 4 6 7 16 10 11 12 13 14
+-- variant 0 17 4 6 7 16 10 13 14
+-- variant 0 17 4 6 7 10 11 12 13 14
+-- variant 0 17 4 6 7 10 13 14
+-- variant 0 17 4 7 8 9 10 11 12 13 14
+-- variant 0 17 4 7 8 9 10 13 14
+-- variant 0 17 4 7 8 10 11 12 13 14
+-- variant 0 17 4 7 8 10 13 14
+-- variant 0 17 4 7 15 10 11 12 13 14
+-- variant 0 17 4 7 15 10 13 14
+-- variant 0 17 4 7 16 10 11 12 13 14
+-- variant 0 17 4 7 16 10 13 14
+-- variant 0 17 4 7 10 11 12 13 14
+-- variant 0 17 4 7 10 13 14
+-- variant 0 17 6 7 8 9 10 11 12 13 14
+-- variant 0 17 6 7 8 9 10 13 14
+-- variant 0 17 6 7 8 10 11 12 13 14
+-- variant 0 17 6 7 8 10 13 14
+-- variant 0 17 6 7 15 10 11 12 13 14
+-- variant 0 17 6 7 15 10 13 14
+-- variant 0 17 6 7 16 10 11 12 13 14
+-- variant 0 17 6 7 16 10 13 14
+-- variant 0 17 6 7 10 11 12 13 14
+-- variant 0 17 6 7 10 13 14
+-- variant 0 17 7 8 9 10 11 12 13 14
+-- variant 0 17 7 8 9 10 13 14
+-- variant 0 17 7 8 10 11 12 13 14
+-- variant 0 17 7 8 10 13 14
+-- variant 0 17 7 15 10 11 12 13 14
+-- variant 0 17 7 15 10 13 14
+-- variant 0 17 7 16 10 11 12 13 14
+-- variant 0 17 7 16 10 13 14
+-- variant 0 17 7 10 11 12 13 14
+-- variant 0 17 7 10 13 14
+-- variant 18 1 2 3 4 5 6 7 8 9 10 11 12 13 14
+-- variant 18 1 2 3 4 5 6 7 8 9 10 11 12 14
+-- variant 18 1 2 3 4 5 6 7 8 9 10 13 14
+-- variant 18 1 2 3 4 5 6 7 8 9 10 14
+-- variant 18 1 2 3 4 5 6 7 8 9 11 12 14
+-- variant 18 1 2 3 4 5 6 7 8 9 14
+-- variant 18 1 2 3 4 5 6 7 8 10 11 12 13 14
+-- variant 18 1 2 3 4 5 6 7 8 10 11 12 14
+-- variant 18 1 2 3 4 5 6 7 8 10 13 14
+-- variant 18 1 2 3 4 5 6 7 8 10 14
+-- variant 18 1 2 3 4 5 6 7 8 11 12 14
+-- variant 18 1 2 3 4 5 6 7 8 14
+-- variant 18 1 2 3 4 5 6 7 15 10 11 12 13 14
+-- variant 18 1 2 3 4 5 6 7 15 10 11 12 14
+-- variant 18 1 2 3 4 5 6 7 15 10 13 14
+-- variant 18 1 2 3 4 5 6 7 15 10 14
+-- variant 18 1 2 3 4 5 6 7 15 11 12 14
+-- variant 18 1 2 3 4 5 6 7 15 14
+-- variant 18 1 2 3 4 5 6 7 16 10 11 12 13 14
+-- variant 18 1 2 3 4 5 6 7 16 10 11 12 14
+-- variant 18 1 2 3 4 5 6 7 16 10 13 14
+-- variant 18 1 2 3 4 5 6 7 16 10 14
+-- variant 18 1 2 3 4 5 6 7 16 11 12 14
+-- variant 18 1 2 3 4 5 6 7 16 14
+-- variant 18 1 2 3 4 5 6 7 10 11 12 13 14
+-- variant 18 1 2 3 4 5 6 7 10 11 12 14
+-- variant 18 1 2 3 4 5 6 7 10 13 14
+-- variant 18 1 2 3 4 5 6 7 10 14
+-- variant 18 1 2 3 4 5 6 7 11 12 14
+-- variant 18 1 2 3 4 5 6 7 14
+-- variant 18 1 2 3 4 5 7 8 9 10 11 12 13 14
+-- variant 18 1 2 3 4 5 7 8 9 10 11 12 14
+-- variant 18 1 2 3 4 5 7 8 9 10 13 14
+-- variant 18 1 2 3 4 5 7 8 9 10 14
+-- variant 18 1 2 3 4 5 7 8 9 11 12 14
+-- variant 18 1 2 3 4 5 7 8 9 14
+-- variant 18 1 2 3 4 5 7 8 10 11 12 13 14
+-- variant 18 1 2 3 4 5 7 8 10 11 12 14
+-- variant 18 1 2 3 4 5 7 8 10 13 14
+-- variant 18 1 2 3 4 5 7 8 10 14
+-- variant 18 1 2 3 4 5 7 8 11 12 14
+-- variant 18 1 2 3 4 5 7 8 14
+-- variant 18 1 2 3 4 5 7 15 10 11 12 13 14
+-- variant 18 1 2 3 4 5 7 15 10 11 12 14
+-- variant 18 1 2 3 4 5 7 15 10 13 14
+-- variant 18 1 2 3 4 5 7 15 10 14
+-- variant 18 1 2 3 4 5 7 15 11 12 14
+-- variant 18 1 2 3 4 5 7 15 14
+-- variant 18 1 2 3 4 5 7 16 10 11 12 13 14
+-- variant 18 1 2 3 4 5 7 16 10 11 12 14
+-- variant 18 1 2 3 4 5 7 16 10 13 14
+-- variant 18 1 2 3 4 5 7 16 10 14
+-- variant 18 1 2 3 4 5 7 16 11 12 14
+-- variant 18 1 2 3 4 5 7 16 14
+-- variant 18 1 2 3 4 5 7 10 11 12 13 14
+-- variant 18 1 2 3 4 5 7 10 11 12 14
+-- variant 18 1 2 3 4 5 7 10 13 14
+-- variant 18 1 2 3 4 5 7 10 14
+-- variant 18 1 2 3 4 5 7 11 12 14
+-- variant 18 1 2 3 4 5 7 14
+-- variant 18 1 2 3 5 6 7 8 9 10 11 12 13 14
+-- variant 18 1 2 3 5 6 7 8 9 10 11 12 14
+-- variant 18 1 2 3 5 6 7 8 9 10 13 14
+-- variant 18 1 2 3 5 6 7 8 9 10 14
+-- variant 18 1 2 3 5 6 7 8 9 11 12 14
+-- variant 18 1 2 3 5 6 7 8 9 14
+-- variant 18 1 2 3 5 6 7 8 10 11 12 13 14
+-- variant 18 1 2 3 5 6 7 8 10 11 12 14
+-- variant 18 1 2 3 5 6 7 8 10 13 14
+-- variant 18 1 2 3 5 6 7 8 10 14
+-- variant 18 1 2 3 5 6 7 8 11 12 14
+-- variant 18 1 2 3 5 6 7 8 14
+-- variant 18 1 2 3 5 6 7 15 10 11 12 13 14
+-- variant 18 1 2 3 5 6 7 15 10 11 12 14
+-- variant 18 1 2 3 5 6 7 15 10 13 14
+-- variant 18 1 2 3 5 6 7 15 10 14
+-- variant 18 1 2 3 5 6 7 15 11 12 14
+-- variant 18 1 2 3 5 6 7 15 14
+-- variant 18 1 2 3 5 6 7 16 10 11 12 13 14
+-- variant 18 1 2 3 5 6 7 16 10 11 12 14
+-- variant 18 1 2 3 5 6 7 16 10 13 14
+-- variant 18 1 2 3 5 6 7 16 10 14
+-- variant 18 1 2 3 5 6 7 16 11 12 14
+-- variant 18 1 2 3 5 6 7 16 14
+-- variant 18 1 2 3 5 6 7 10 11 12 13 14
+-- variant 18 1 2 3 5 6 7 10 11 12 14
+-- variant 18 1 2 3 5 6 7 10 13 14
+-- variant 18 1 2 3 5 6 7 10 14
+-- variant 18 1 2 3 5 6 7 11 12 14
+-- variant 18 1 2 3 5 6 7 14
+-- variant 18 1 2 3 5 7 8 9 10 11 12 13 14
+-- variant 18 1 2 3 5 7 8 9 10 11 12 14
+-- variant 18 1 2 3 5 7 8 9 10 13 14
+-- variant 18 1 2 3 5 7 8 9 10 14
+-- variant 18 1 2 3 5 7 8 9 11 12 14
+-- variant 18 1 2 3 5 7 8 9 14
+-- variant 18 1 2 3 5 7 8 10 11 12 13 14
+-- variant 18 1 2 3 5 7 8 10 11 12 14
+-- variant 18 1 2 3 5 7 8 10 13 14
+-- variant 18 1 2 3 5 7 8 10 14
+-- variant 18 1 2 3 5 7 8 11 12 14
+-- variant 18 1 2 3 5 7 8 14
+-- variant 18 1 2 3 5 7 15 10 11 12 13 14
+-- variant 18 1 2 3 5 7 15 10 11 12 14
+-- variant 18 1 2 3 5 7 15 10 13 14
+-- variant 18 1 2 3 5 7 15 10 14
+-- variant 18 1 2 3 5 7 15 11 12 14
+-- variant 18 1 2 3 5 7 15 14
+-- variant 18 1 2 3 5 7 16 10 11 12 13 14
+-- variant 18 1 2 3 5 7 16 10 11 12 14
+-- variant 18 1 2 3 5 7 16 10 13 14
+-- variant 18 1 2 3 5 7 16 10 14
+-- variant 18 1 2 3 5 7 16 11 12 14
+-- variant 18 1 2 3 5 7 16 14
+-- variant 18 1 2 3 5 7 10 11 12 13 14
+-- variant 18 1 2 3 5 7 10 11 12 14
+-- variant 18 1 2 3 5 7 10 13 14
+-- variant 18 1 2 3 5 7 10 14
+-- variant 18 1 2 3 5 7 11 12 14
+-- variant 18 1 2 3 5 7 14
+-- variant 18 1 17 3 4 5 6 7 8 9 10 11 12 13 14
+-- variant 18 1 17 3 4 5 6 7 8 9 10 11 12 14
+-- variant 18 1 17 3 4 5 6 7 8 9 10 13 14
+-- variant 18 1 17 3 4 5 6 7 8 9 10 14
+-- variant 18 1 17 3 4 5 6 7 8 10 11 12 13 14
+-- variant 18 1 17 3 4 5 6 7 8 10 11 12 14
+-- variant 18 1 17 3 4 5 6 7 8 10 13 14
+-- variant 18 1 17 3 4 5 6 7 8 10 14
+-- variant 18 1 17 3 4 5 6 7 15 10 11 12 13 14
+-- variant 18 1 17 3 4 5 6 7 15 10 11 12 14
+-- variant 18 1 17 3 4 5 6 7 15 10 13 14
+-- variant 18 1 17 3 4 5 6 7 15 10 14
+-- variant 18 1 17 3 4 5 6 7 16 10 11 12 13 14
+-- variant 18 1 17 3 4 5 6 7 16 10 11 12 14
+-- variant 18 1 17 3 4 5 6 7 16 10 13 14
+-- variant 18 1 17 3 4 5 6 7 16 10 14
+-- variant 18 1 17 3 4 5 6 7 10 11 12 13 14
+-- variant 18 1 17 3 4 5 6 7 10 11 12 14
+-- variant 18 1 17 3 4 5 6 7 10 13 14
+-- variant 18 1 17 3 4 5 6 7 10 14
+-- variant 18 1 17 3 4 5 7 8 9 10 11 12 13 14
+-- variant 18 1 17 3 4 5 7 8 9 10 11 12 14
+-- variant 18 1 17 3 4 5 7 8 9 10 13 14
+-- variant 18 1 17 3 4 5 7 8 9 10 14
+-- variant 18 1 17 3 4 5 7 8 10 11 12 13 14
+-- variant 18 1 17 3 4 5 7 8 10 11 12 14
+-- variant 18 1 17 3 4 5 7 8 10 13 14
+-- variant 18 1 17 3 4 5 7 8 10 14
+-- variant 18 1 17 3 4 5 7 15 10 11 12 13 14
+-- variant 18 1 17 3 4 5 7 15 10 11 12 14
+-- variant 18 1 17 3 4 5 7 15 10 13 14
+-- variant 18 1 17 3 4 5 7 15 10 14
+-- variant 18 1 17 3 4 5 7 16 10 11 12 13 14
+-- variant 18 1 17 3 4 5 7 16 10 11 12 14
+-- variant 18 1 17 3 4 5 7 16 10 13 14
+-- variant 18 1 17 3 4 5 7 16 10 14
+-- variant 18 1 17 3 4 5 7 10 11 12 13 14
+-- variant 18 1 17 3 4 5 7 10 11 12 14
+-- variant 18 1 17 3 4 5 7 10 13 14
+-- variant 18 1 17 3 4 5 7 10 14
+-- variant 18 1 17 3 4 6 7 8 9 10 11 12 13 14
+-- variant 18 1 17 3 4 6 7 8 9 10 11 12 14
+-- variant 18 1 17 3 4 6 7 8 9 10 13 14
+-- variant 18 1 17 3 4 6 7 8 9 10 14
+-- variant 18 1 17 3 4 6 7 8 10 11 12 13 14
+-- variant 18 1 17 3 4 6 7 8 10 11 12 14
+-- variant 18 1 17 3 4 6 7 8 10 13 14
+-- variant 18 1 17 3 4 6 7 8 10 14
+-- variant 18 1 17 3 4 6 7 15 10 11 12 13 14
+-- variant 18 1 17 3 4 6 7 15 10 11 12 14
+-- variant 18 1 17 3 4 6 7 15 10 13 14
+-- variant 18 1 17 3 4 6 7 15 10 14
+-- variant 18 1 17 3 4 6 7 16 10 11 12 13 14
+-- variant 18 1 17 3 4 6 7 16 10 11 12 14
+-- variant 18 1 17 3 4 6 7 16 10 13 14
+-- variant 18 1 17 3 4 6 7 16 10 14
+-- variant 18 1 17 3 4 6 7 10 11 12 13 14
+-- variant 18 1 17 3 4 6 7 10 11 12 14
+-- variant 18 1 17 3 4 6 7 10 13 14
+-- variant 18 1 17 3 4 6 7 10 14
+-- variant 18 1 17 3 4 7 8 9 10 11 12 13 14
+-- variant 18 1 17 3 4 7 8 9 10 11 12 14
+-- variant 18 1 17 3 4 7 8 9 10 13 14
+-- variant 18 1 17 3 4 7 8 9 10 14
+-- variant 18 1 17 3 4 7 8 10 11 12 13 14
+-- variant 18 1 17 3 4 7 8 10 11 12 14
+-- variant 18 1 17 3 4 7 8 10 13 14
+-- variant 18 1 17 3 4 7 8 10 14
+-- variant 18 1 17 3 4 7 15 10 11 12 13 14
+-- variant 18 1 17 3 4 7 15 10 11 12 14
+-- variant 18 1 17 3 4 7 15 10 13 14
+-- variant 18 1 17 3 4 7 15 10 14
+-- variant 18 1 17 3 4 7 16 10 11 12 13 14
+-- variant 18 1 17 3 4 7 16 10 11 12 14
+-- variant 18 1 17 3 4 7 16 10 13 14
+-- variant 18 1 17 3 4 7 16 10 14
+-- variant 18 1 17 3 4 7 10 11 12 13 14
+-- variant 18 1 17 3 4 7 10 11 12 14
+-- variant 18 1 17 3 4 7 10 13 14
+-- variant 18 1 17 3 4 7 10 14
+-- variant 18 1 17 3 5 6 7 8 9 10 11 12 13 14
+-- variant 18 1 17 3 5 6 7 8 9 10 11 12 14
+-- variant 18 1 17 3 5 6 7 8 9 10 13 14
+-- variant 18 1 17 3 5 6 7 8 9 10 14
+-- variant 18 1 17 3 5 6 7 8 10 11 12 13 14
+-- variant 18 1 17 3 5 6 7 8 10 11 12 14
+-- variant 18 1 17 3 5 6 7 8 10 13 14
+-- variant 18 1 17 3 5 6 7 8 10 14
+-- variant 18 1 17 3 5 6 7 15 10 11 12 13 14
+-- variant 18 1 17 3 5 6 7 15 10 11 12 14
+-- variant 18 1 17 3 5 6 7 15 10 13 14
+-- variant 18 1 17 3 5 6 7 15 10 14
+-- variant 18 1 17 3 5 6 7 16 10 11 12 13 14
+-- variant 18 1 17 3 5 6 7 16 10 11 12 14
+-- variant 18 1 17 3 5 6 7 16 10 13 14
+-- variant 18 1 17 3 5 6 7 16 10 14
+-- variant 18 1 17 3 5 6 7 10 11 12 13 14
+-- variant 18 1 17 3 5 6 7 10 11 12 14
+-- variant 18 1 17 3 5 6 7 10 13 14
+-- variant 18 1 17 3 5 6 7 10 14
+-- variant 18 1 17 3 5 7 8 9 10 11 12 13 14
+-- variant 18 1 17 3 5 7 8 9 10 11 12 14
+-- variant 18 1 17 3 5 7 8 9 10 13 14
+-- variant 18 1 17 3 5 7 8 9 10 14
+-- variant 18 1 17 3 5 7 8 10 11 12 13 14
+-- variant 18 1 17 3 5 7 8 10 11 12 14
+-- variant 18 1 17 3 5 7 8 10 13 14
+-- variant 18 1 17 3 5 7 8 10 14
+-- variant 18 1 17 3 5 7 15 10 11 12 13 14
+-- variant 18 1 17 3 5 7 15 10 11 12 14
+-- variant 18 1 17 3 5 7 15 10 13 14
+-- variant 18 1 17 3 5 7 15 10 14
+-- variant 18 1 17 3 5 7 16 10 11 12 13 14
+-- variant 18 1 17 3 5 7 16 10 11 12 14
+-- variant 18 1 17 3 5 7 16 10 13 14
+-- variant 18 1 17 3 5 7 16 10 14
+-- variant 18 1 17 3 5 7 10 11 12 13 14
+-- variant 18 1 17 3 5 7 10 11 12 14
+-- variant 18 1 17 3 5 7 10 13 14
+-- variant 18 1 17 3 5 7 10 14
+-- variant 18 1 17 3 6 7 8 9 10 11 12 13 14
+-- variant 18 1 17 3 6 7 8 9 10 11 12 14
+-- variant 18 1 17 3 6 7 8 9 10 13 14
+-- variant 18 1 17 3 6 7 8 9 10 14
+-- variant 18 1 17 3 6 7 8 10 11 12 13 14
+-- variant 18 1 17 3 6 7 8 10 11 12 14
+-- variant 18 1 17 3 6 7 8 10 13 14
+-- variant 18 1 17 3 6 7 8 10 14
+-- variant 18 1 17 3 6 7 15 10 11 12 13 14
+-- variant 18 1 17 3 6 7 15 10 11 12 14
+-- variant 18 1 17 3 6 7 15 10 13 14
+-- variant 18 1 17 3 6 7 15 10 14
+-- variant 18 1 17 3 6 7 16 10 11 12 13 14
+-- variant 18 1 17 3 6 7 16 10 11 12 14
+-- variant 18 1 17 3 6 7 16 10 13 14
+-- variant 18 1 17 3 6 7 16 10 14
+-- variant 18 1 17 3 6 7 10 11 12 13 14
+-- variant 18 1 17 3 6 7 10 11 12 14
+-- variant 18 1 17 3 6 7 10 13 14
+-- variant 18 1 17 3 6 7 10 14
+-- variant 18 1 17 3 7 8 9 10 11 12 13 14
+-- variant 18 1 17 3 7 8 9 10 11 12 14
+-- variant 18 1 17 3 7 8 9 10 13 14
+-- variant 18 1 17 3 7 8 9 10 14
+-- variant 18 1 17 3 7 8 10 11 12 13 14
+-- variant 18 1 17 3 7 8 10 11 12 14
+-- variant 18 1 17 3 7 8 10 13 14
+-- variant 18 1 17 3 7 8 10 14
+-- variant 18 1 17 3 7 15 10 11 12 13 14
+-- variant 18 1 17 3 7 15 10 11 12 14
+-- variant 18 1 17 3 7 15 10 13 14
+-- variant 18 1 17 3 7 15 10 14
+-- variant 18 1 17 3 7 16 10 11 12 13 14
+-- variant 18 1 17 3 7 16 10 11 12 14
+-- variant 18 1 17 3 7 16 10 13 14
+-- variant 18 1 17 3 7 16 10 14
+-- variant 18 1 17 3 7 10 11 12 13 14
+-- variant 18 1 17 3 7 10 11 12 14
+-- variant 18 1 17 3 7 10 13 14
+-- variant 18 1 17 3 7 10 14
+-- variant 18 1 17 4 6 7 8 9 10 11 12 13 14
+-- variant 18 1 17 4 6 7 8 9 10 11 12 14
+-- variant 18 1 17 4 6 7 8 9 10 13 14
+-- variant 18 1 17 4 6 7 8 9 10 14
+-- variant 18 1 17 4 6 7 8 10 11 12 13 14
+-- variant 18 1 17 4 6 7 8 10 11 12 14
+-- variant 18 1 17 4 6 7 8 10 13 14
+-- variant 18 1 17 4 6 7 8 10 14
+-- variant 18 1 17 4 6 7 15 10 11 12 13 14
+-- variant 18 1 17 4 6 7 15 10 11 12 14
+-- variant 18 1 17 4 6 7 15 10 13 14
+-- variant 18 1 17 4 6 7 15 10 14
+-- variant 18 1 17 4 6 7 16 10 11 12 13 14
+-- variant 18 1 17 4 6 7 16 10 11 12 14
+-- variant 18 1 17 4 6 7 16 10 13 14
+-- variant 18 1 17 4 6 7 16 10 14
+-- variant 18 1 17 4 6 7 10 11 12 13 14
+-- variant 18 1 17 4 6 7 10 11 12 14
+-- variant 18 1 17 4 6 7 10 13 14
+-- variant 18 1 17 4 6 7 10 14
+-- variant 18 1 17 4 7 8 9 10 11 12 13 14
+-- variant 18 1 17 4 7 8 9 10 11 12 14
+-- variant 18 1 17 4 7 8 9 10 13 14
+-- variant 18 1 17 4 7 8 9 10 14
+-- variant 18 1 17 4 7 8 10 11 12 13 14
+-- variant 18 1 17 4 7 8 10 11 12 14
+-- variant 18 1 17 4 7 8 10 13 14
+-- variant 18 1 17 4 7 8 10 14
+-- variant 18 1 17 4 7 15 10 11 12 13 14
+-- variant 18 1 17 4 7 15 10 11 12 14
+-- variant 18 1 17 4 7 15 10 13 14
+-- variant 18 1 17 4 7 15 10 14
+-- variant 18 1 17 4 7 16 10 11 12 13 14
+-- variant 18 1 17 4 7 16 10 11 12 14
+-- variant 18 1 17 4 7 16 10 13 14
+-- variant 18 1 17 4 7 16 10 14
+-- variant 18 1 17 4 7 10 11 12 13 14
+-- variant 18 1 17 4 7 10 11 12 14
+-- variant 18 1 17 4 7 10 13 14
+-- variant 18 1 17 4 7 10 14
+-- variant 18 1 17 6 7 8 9 10 11 12 13 14
+-- variant 18 1 17 6 7 8 9 10 11 12 14
+-- variant 18 1 17 6 7 8 9 10 13 14
+-- variant 18 1 17 6 7 8 9 10 14
+-- variant 18 1 17 6 7 8 10 11 12 13 14
+-- variant 18 1 17 6 7 8 10 11 12 14
+-- variant 18 1 17 6 7 8 10 13 14
+-- variant 18 1 17 6 7 8 10 14
+-- variant 18 1 17 6 7 15 10 11 12 13 14
+-- variant 18 1 17 6 7 15 10 11 12 14
+-- variant 18 1 17 6 7 15 10 13 14
+-- variant 18 1 17 6 7 15 10 14
+-- variant 18 1 17 6 7 16 10 11 12 13 14
+-- variant 18 1 17 6 7 16 10 11 12 14
+-- variant 18 1 17 6 7 16 10 13 14
+-- variant 18 1 17 6 7 16 10 14
+-- variant 18 1 17 6 7 10 11 12 13 14
+-- variant 18 1 17 6 7 10 11 12 14
+-- variant 18 1 17 6 7 10 13 14
+-- variant 18 1 17 6 7 10 14
+-- variant 18 1 17 7 8 9 10 11 12 13 14
+-- variant 18 1 17 7 8 9 10 11 12 14
+-- variant 18 1 17 7 8 9 10 13 14
+-- variant 18 1 17 7 8 9 10 14
+-- variant 18 1 17 7 8 10 11 12 13 14
+-- variant 18 1 17 7 8 10 11 12 14
+-- variant 18 1 17 7 8 10 13 14
+-- variant 18 1 17 7 8 10 14
+-- variant 18 1 17 7 15 10 11 12 13 14
+-- variant 18 1 17 7 15 10 11 12 14
+-- variant 18 1 17 7 15 10 13 14
+-- variant 18 1 17 7 15 10 14
+-- variant 18 1 17 7 16 10 11 12 13 14
+-- variant 18 1 17 7 16 10 11 12 14
+-- variant 18 1 17 7 16 10 13 14
+-- variant 18 1 17 7 16 10 14
+-- variant 18 1 17 7 10 11 12 13 14
+-- variant 18 1 17 7 10 11 12 14
+-- variant 18 1 17 7 10 13 14
+-- variant 18 1 17 7 10 14
+-- variant 18 1 3 4 6 7 8 9 11 12 14
+-- variant 18 1 3 4 6 7 8 9 14
+-- variant 18 1 3 4 6 7 8 11 12 14
+-- variant 18 1 3 4 6 7 8 14
+-- variant 18 1 3 4 6 7 15 11 12 14
+-- variant 18 1 3 4 6 7 15 14
+-- variant 18 1 3 4 6 7 16 11 12 14
+-- variant 18 1 3 4 6 7 16 14
+-- variant 18 1 3 4 6 7 11 12 14
+-- variant 18 1 3 4 6 7 14
+-- variant 18 1 3 4 7 8 9 11 12 14
+-- variant 18 1 3 4 7 8 9 14
+-- variant 18 1 3 4 7 8 11 12 14
+-- variant 18 1 3 4 7 8 14
+-- variant 18 1 3 4 7 15 11 12 14
+-- variant 18 1 3 4 7 15 14
+-- variant 18 1 3 4 7 16 11 12 14
+-- variant 18 1 3 4 7 16 14
+-- variant 18 1 3 4 7 11 12 14
+-- variant 18 1 3 4 7 14
+-- variant 18 1 3 6 7 8 9 11 12 14
+-- variant 18 1 3 6 7 8 9 14
+-- variant 18 1 3 6 7 8 11 12 14
+-- variant 18 1 3 6 7 8 14
+-- variant 18 1 3 6 7 15 11 12 14
+-- variant 18 1 3 6 7 15 14
+-- variant 18 1 3 6 7 16 11 12 14
+-- variant 18 1 3 6 7 16 14
+-- variant 18 1 3 6 7 11 12 14
+-- variant 18 1 3 6 7 14
+-- variant 18 1 3 7 8 9 11 12 14
+-- variant 18 1 3 7 8 9 14
+-- variant 18 1 3 7 8 11 12 14
+-- variant 18 1 3 7 8 14
+-- variant 18 1 3 7 15 11 12 14
+-- variant 18 1 3 7 15 14
+-- variant 18 1 3 7 16 11 12 14
+-- variant 18 1 3 7 16 14
+-- variant 18 1 3 7 11 12 14
+-- variant 18 1 3 7 14
+-- variant 18 1 4 6 7 8 9 11 12 14
+-- variant 18 1 4 6 7 8 9 14
+-- variant 18 1 4 6 7 8 11 12 14
+-- variant 18 1 4 6 7 8 14
+-- variant 18 1 4 6 7 15 11 12 14
+-- variant 18 1 4 6 7 15 14
+-- variant 18 1 4 6 7 16 11 12 14
+-- variant 18 1 4 6 7 16 14
+-- variant 18 1 4 6 7 11 12 14
+-- variant 18 1 4 6 7 14
+-- variant 18 1 4 7 8 9 11 12 14
+-- variant 18 1 4 7 8 9 14
+-- variant 18 1 4 7 8 11 12 14
+-- variant 18 1 4 7 8 14
+-- variant 18 1 4 7 15 11 12 14
+-- variant 18 1 4 7 15 14
+-- variant 18 1 4 7 16 11 12 14
+-- variant 18 1 4 7 16 14
+-- variant 18 1 4 7 11 12 14
+-- variant 18 1 4 7 14
+-- variant 18 1 6 7 8 9 11 12 14
+-- variant 18 1 6 7 8 9 14
+-- variant 18 1 6 7 8 11 12 14
+-- variant 18 1 6 7 8 14
+-- variant 18 1 6 7 15 11 12 14
+-- variant 18 1 6 7 15 14
+-- variant 18 1 6 7 16 11 12 14
+-- variant 18 1 6 7 16 14
+-- variant 18 1 6 7 11 12 14
+-- variant 18 1 6 7 14
+-- variant 18 1 7 8 9 11 12 14
+-- variant 18 1 7 8 9 14
+-- variant 18 1 7 8 11 12 14
+-- variant 18 1 7 8 14
+-- variant 18 1 7 15 11 12 14
+-- variant 18 1 7 15 14
+-- variant 18 1 7 16 11 12 14
+-- variant 18 1 7 16 14
+-- variant 18 1 7 11 12 14
+-- variant 18 1 7 14
+-- variant 18 2 3 4 5 6 7 8 9 10 11 12 13 14
+-- variant 18 2 3 4 5 6 7 8 9 10 11 12 14
+-- variant 18 2 3 4 5 6 7 8 9 10 13 14
+-- variant 18 2 3 4 5 6 7 8 9 10 14
+-- variant 18 2 3 4 5 6 7 8 9 11 12 14
+-- variant 18 2 3 4 5 6 7 8 9 14
+-- variant 18 2 3 4 5 6 7 8 10 11 12 13 14
+-- variant 18 2 3 4 5 6 7 8 10 11 12 14
+-- variant 18 2 3 4 5 6 7 8 10 13 14
+-- variant 18 2 3 4 5 6 7 8 10 14
+-- variant 18 2 3 4 5 6 7 8 11 12 14
+-- variant 18 2 3 4 5 6 7 8 14
+-- variant 18 2 3 4 5 6 7 15 10 11 12 13 14
+-- variant 18 2 3 4 5 6 7 15 10 11 12 14
+-- variant 18 2 3 4 5 6 7 15 10 13 14
+-- variant 18 2 3 4 5 6 7 15 10 14
+-- variant 18 2 3 4 5 6 7 15 11 12 14
+-- variant 18 2 3 4 5 6 7 15 14
+-- variant 18 2 3 4 5 6 7 16 10 11 12 13 14
+-- variant 18 2 3 4 5 6 7 16 10 11 12 14
+-- variant 18 2 3 4 5 6 7 16 10 13 14
+-- variant 18 2 3 4 5 6 7 16 10 14
+-- variant 18 2 3 4 5 6 7 16 11 12 14
+-- variant 18 2 3 4 5 6 7 16 14
+-- variant 18 2 3 4 5 6 7 10 11 12 13 14
+-- variant 18 2 3 4 5 6 7 10 11 12 14
+-- variant 18 2 3 4 5 6 7 10 13 14
+-- variant 18 2 3 4 5 6 7 10 14
+-- variant 18 2 3 4 5 6 7 11 12 14
+-- variant 18 2 3 4 5 6 7 14
+-- variant 18 2 3 4 5 7 8 9 10 11 12 13 14
+-- variant 18 2 3 4 5 7 8 9 10 11 12 14
+-- variant 18 2 3 4 5 7 8 9 10 13 14
+-- variant 18 2 3 4 5 7 8 9 10 14
+-- variant 18 2 3 4 5 7 8 9 11 12 14
+-- variant 18 2 3 4 5 7 8 9 14
+-- variant 18 2 3 4 5 7 8 10 11 12 13 14
+-- variant 18 2 3 4 5 7 8 10 11 12 14
+-- variant 18 2 3 4 5 7 8 10 13 14
+-- variant 18 2 3 4 5 7 8 10 14
+-- variant 18 2 3 4 5 7 8 11 12 14
+-- variant 18 2 3 4 5 7 8 14
+-- variant 18 2 3 4 5 7 15 10 11 12 13 14
+-- variant 18 2 3 4 5 7 15 10 11 12 14
+-- variant 18 2 3 4 5 7 15 10 13 14
+-- variant 18 2 3 4 5 7 15 10 14
+-- variant 18 2 3 4 5 7 15 11 12 14
+-- variant 18 2 3 4 5 7 15 14
+-- variant 18 2 3 4 5 7 16 10 11 12 13 14
+-- variant 18 2 3 4 5 7 16 10 11 12 14
+-- variant 18 2 3 4 5 7 16 10 13 14
+-- variant 18 2 3 4 5 7 16 10 14
+-- variant 18 2 3 4 5 7 16 11 12 14
+-- variant 18 2 3 4 5 7 16 14
+-- variant 18 2 3 4 5 7 10 11 12 13 14
+-- variant 18 2 3 4 5 7 10 11 12 14
+-- variant 18 2 3 4 5 7 10 13 14
+-- variant 18 2 3 4 5 7 10 14
+-- variant 18 2 3 4 5 7 11 12 14
+-- variant 18 2 3 4 5 7 14
+-- variant 18 2 3 5 6 7 8 9 10 11 12 13 14
+-- variant 18 2 3 5 6 7 8 9 10 11 12 14
+-- variant 18 2 3 5 6 7 8 9 10 13 14
+-- variant 18 2 3 5 6 7 8 9 10 14
+-- variant 18 2 3 5 6 7 8 9 11 12 14
+-- variant 18 2 3 5 6 7 8 9 14
+-- variant 18 2 3 5 6 7 8 10 11 12 13 14
+-- variant 18 2 3 5 6 7 8 10 11 12 14
+-- variant 18 2 3 5 6 7 8 10 13 14
+-- variant 18 2 3 5 6 7 8 10 14
+-- variant 18 2 3 5 6 7 8 11 12 14
+-- variant 18 2 3 5 6 7 8 14
+-- variant 18 2 3 5 6 7 15 10 11 12 13 14
+-- variant 18 2 3 5 6 7 15 10 11 12 14
+-- variant 18 2 3 5 6 7 15 10 13 14
+-- variant 18 2 3 5 6 7 15 10 14
+-- variant 18 2 3 5 6 7 15 11 12 14
+-- variant 18 2 3 5 6 7 15 14
+-- variant 18 2 3 5 6 7 16 10 11 12 13 14
+-- variant 18 2 3 5 6 7 16 10 11 12 14
+-- variant 18 2 3 5 6 7 16 10 13 14
+-- variant 18 2 3 5 6 7 16 10 14
+-- variant 18 2 3 5 6 7 16 11 12 14
+-- variant 18 2 3 5 6 7 16 14
+-- variant 18 2 3 5 6 7 10 11 12 13 14
+-- variant 18 2 3 5 6 7 10 11 12 14
+-- variant 18 2 3 5 6 7 10 13 14
+-- variant 18 2 3 5 6 7 10 14
+-- variant 18 2 3 5 6 7 11 12 14
+-- variant 18 2 3 5 6 7 14
+-- variant 18 2 3 5 7 8 9 10 11 12 13 14
+-- variant 18 2 3 5 7 8 9 10 11 12 14
+-- variant 18 2 3 5 7 8 9 10 13 14
+-- variant 18 2 3 5 7 8 9 10 14
+-- variant 18 2 3 5 7 8 9 11 12 14
+-- variant 18 2 3 5 7 8 9 14
+-- variant 18 2 3 5 7 8 10 11 12 13 14
+-- variant 18 2 3 5 7 8 10 11 12 14
+-- variant 18 2 3 5 7 8 10 13 14
+-- variant 18 2 3 5 7 8 10 14
+-- variant 18 2 3 5 7 8 11 12 14
+-- variant 18 2 3 5 7 8 14
+-- variant 18 2 3 5 7 15 10 11 12 13 14
+-- variant 18 2 3 5 7 15 10 11 12 14
+-- variant 18 2 3 5 7 15 10 13 14
+-- variant 18 2 3 5 7 15 10 14
+-- variant 18 2 3 5 7 15 11 12 14
+-- variant 18 2 3 5 7 15 14
+-- variant 18 2 3 5 7 16 10 11 12 13 14
+-- variant 18 2 3 5 7 16 10 11 12 14
+-- variant 18 2 3 5 7 16 10 13 14
+-- variant 18 2 3 5 7 16 10 14
+-- variant 18 2 3 5 7 16 11 12 14
+-- variant 18 2 3 5 7 16 14
+-- variant 18 2 3 5 7 10 11 12 13 14
+-- variant 18 2 3 5 7 10 11 12 14
+-- variant 18 2 3 5 7 10 13 14
+-- variant 18 2 3 5 7 10 14
+-- variant 18 2 3 5 7 11 12 14
+-- variant 18 2 3 5 7 14
+-- variant 18 17 3 4 5 6 7 8 9 10 11 12 13 14
+-- variant 18 17 3 4 5 6 7 8 9 10 11 12 14
+-- variant 18 17 3 4 5 6 7 8 9 10 13 14
+-- variant 18 17 3 4 5 6 7 8 9 10 14
+-- variant 18 17 3 4 5 6 7 8 10 11 12 13 14
+-- variant 18 17 3 4 5 6 7 8 10 11 12 14
+-- variant 18 17 3 4 5 6 7 8 10 13 14
+-- variant 18 17 3 4 5 6 7 8 10 14
+-- variant 18 17 3 4 5 6 7 15 10 11 12 13 14
+-- variant 18 17 3 4 5 6 7 15 10 11 12 14
+-- variant 18 17 3 4 5 6 7 15 10 13 14
+-- variant 18 17 3 4 5 6 7 15 10 14
+-- variant 18 17 3 4 5 6 7 16 10 11 12 13 14
+-- variant 18 17 3 4 5 6 7 16 10 11 12 14
+-- variant 18 17 3 4 5 6 7 16 10 13 14
+-- variant 18 17 3 4 5 6 7 16 10 14
+-- variant 18 17 3 4 5 6 7 10 11 12 13 14
+-- variant 18 17 3 4 5 6 7 10 11 12 14
+-- variant 18 17 3 4 5 6 7 10 13 14
+-- variant 18 17 3 4 5 6 7 10 14
+-- variant 18 17 3 4 5 7 8 9 10 11 12 13 14
+-- variant 18 17 3 4 5 7 8 9 10 11 12 14
+-- variant 18 17 3 4 5 7 8 9 10 13 14
+-- variant 18 17 3 4 5 7 8 9 10 14
+-- variant 18 17 3 4 5 7 8 10 11 12 13 14
+-- variant 18 17 3 4 5 7 8 10 11 12 14
+-- variant 18 17 3 4 5 7 8 10 13 14
+-- variant 18 17 3 4 5 7 8 10 14
+-- variant 18 17 3 4 5 7 15 10 11 12 13 14
+-- variant 18 17 3 4 5 7 15 10 11 12 14
+-- variant 18 17 3 4 5 7 15 10 13 14
+-- variant 18 17 3 4 5 7 15 10 14
+-- variant 18 17 3 4 5 7 16 10 11 12 13 14
+-- variant 18 17 3 4 5 7 16 10 11 12 14
+-- variant 18 17 3 4 5 7 16 10 13 14
+-- variant 18 17 3 4 5 7 16 10 14
+-- variant 18 17 3 4 5 7 10 11 12 13 14
+-- variant 18 17 3 4 5 7 10 11 12 14
+-- variant 18 17 3 4 5 7 10 13 14
+-- variant 18 17 3 4 5 7 10 14
+-- variant 18 17 3 4 6 7 8 9 10 11 12 13 14
+-- variant 18 17 3 4 6 7 8 9 10 11 12 14
+-- variant 18 17 3 4 6 7 8 9 10 13 14
+-- variant 18 17 3 4 6 7 8 9 10 14
+-- variant 18 17 3 4 6 7 8 10 11 12 13 14
+-- variant 18 17 3 4 6 7 8 10 11 12 14
+-- variant 18 17 3 4 6 7 8 10 13 14
+-- variant 18 17 3 4 6 7 8 10 14
+-- variant 18 17 3 4 6 7 15 10 11 12 13 14
+-- variant 18 17 3 4 6 7 15 10 11 12 14
+-- variant 18 17 3 4 6 7 15 10 13 14
+-- variant 18 17 3 4 6 7 15 10 14
+-- variant 18 17 3 4 6 7 16 10 11 12 13 14
+-- variant 18 17 3 4 6 7 16 10 11 12 14
+-- variant 18 17 3 4 6 7 16 10 13 14
+-- variant 18 17 3 4 6 7 16 10 14
+-- variant 18 17 3 4 6 7 10 11 12 13 14
+-- variant 18 17 3 4 6 7 10 11 12 14
+-- variant 18 17 3 4 6 7 10 13 14
+-- variant 18 17 3 4 6 7 10 14
+-- variant 18 17 3 4 7 8 9 10 11 12 13 14
+-- variant 18 17 3 4 7 8 9 10 11 12 14
+-- variant 18 17 3 4 7 8 9 10 13 14
+-- variant 18 17 3 4 7 8 9 10 14
+-- variant 18 17 3 4 7 8 10 11 12 13 14
+-- variant 18 17 3 4 7 8 10 11 12 14
+-- variant 18 17 3 4 7 8 10 13 14
+-- variant 18 17 3 4 7 8 10 14
+-- variant 18 17 3 4 7 15 10 11 12 13 14
+-- variant 18 17 3 4 7 15 10 11 12 14
+-- variant 18 17 3 4 7 15 10 13 14
+-- variant 18 17 3 4 7 15 10 14
+-- variant 18 17 3 4 7 16 10 11 12 13 14
+-- variant 18 17 3 4 7 16 10 11 12 14
+-- variant 18 17 3 4 7 16 10 13 14
+-- variant 18 17 3 4 7 16 10 14
+-- variant 18 17 3 4 7 10 11 12 13 14
+-- variant 18 17 3 4 7 10 11 12 14
+-- variant 18 17 3 4 7 10 13 14
+-- variant 18 17 3 4 7 10 14
+-- variant 18 17 3 5 6 7 8 9 10 11 12 13 14
+-- variant 18 17 3 5 6 7 8 9 10 11 12 14
+-- variant 18 17 3 5 6 7 8 9 10 13 14
+-- variant 18 17 3 5 6 7 8 9 10 14
+-- variant 18 17 3 5 6 7 8 10 11 12 13 14
+-- variant 18 17 3 5 6 7 8 10 11 12 14
+-- variant 18 17 3 5 6 7 8 10 13 14
+-- variant 18 17 3 5 6 7 8 10 14
+-- variant 18 17 3 5 6 7 15 10 11 12 13 14
+-- variant 18 17 3 5 6 7 15 10 11 12 14
+-- variant 18 17 3 5 6 7 15 10 13 14
+-- variant 18 17 3 5 6 7 15 10 14
+-- variant 18 17 3 5 6 7 16 10 11 12 13 14
+-- variant 18 17 3 5 6 7 16 10 11 12 14
+-- variant 18 17 3 5 6 7 16 10 13 14
+-- variant 18 17 3 5 6 7 16 10 14
+-- variant 18 17 3 5 6 7 10 11 12 13 14
+-- variant 18 17 3 5 6 7 10 11 12 14
+-- variant 18 17 3 5 6 7 10 13 14
+-- variant 18 17 3 5 6 7 10 14
+-- variant 18 17 3 5 7 8 9 10 11 12 13 14
+-- variant 18 17 3 5 7 8 9 10 11 12 14
+-- variant 18 17 3 5 7 8 9 10 13 14
+-- variant 18 17 3 5 7 8 9 10 14
+-- variant 18 17 3 5 7 8 10 11 12 13 14
+-- variant 18 17 3 5 7 8 10 11 12 14
+-- variant 18 17 3 5 7 8 10 13 14
+-- variant 18 17 3 5 7 8 10 14
+-- variant 18 17 3 5 7 15 10 11 12 13 14
+-- variant 18 17 3 5 7 15 10 11 12 14
+-- variant 18 17 3 5 7 15 10 13 14
+-- variant 18 17 3 5 7 15 10 14
+-- variant 18 17 3 5 7 16 10 11 12 13 14
+-- variant 18 17 3 5 7 16 10 11 12 14
+-- variant 18 17 3 5 7 16 10 13 14
+-- variant 18 17 3 5 7 16 10 14
+-- variant 18 17 3 5 7 10 11 12 13 14
+-- variant 18 17 3 5 7 10 11 12 14
+-- variant 18 17 3 5 7 10 13 14
+-- variant 18 17 3 5 7 10 14
+-- variant 18 17 3 6 7 8 9 10 11 12 13 14
+-- variant 18 17 3 6 7 8 9 10 11 12 14
+-- variant 18 17 3 6 7 8 9 10 13 14
+-- variant 18 17 3 6 7 8 9 10 14
+-- variant 18 17 3 6 7 8 10 11 12 13 14
+-- variant 18 17 3 6 7 8 10 11 12 14
+-- variant 18 17 3 6 7 8 10 13 14
+-- variant 18 17 3 6 7 8 10 14
+-- variant 18 17 3 6 7 15 10 11 12 13 14
+-- variant 18 17 3 6 7 15 10 11 12 14
+-- variant 18 17 3 6 7 15 10 13 14
+-- variant 18 17 3 6 7 15 10 14
+-- variant 18 17 3 6 7 16 10 11 12 13 14
+-- variant 18 17 3 6 7 16 10 11 12 14
+-- variant 18 17 3 6 7 16 10 13 14
+-- variant 18 17 3 6 7 16 10 14
+-- variant 18 17 3 6 7 10 11 12 13 14
+-- variant 18 17 3 6 7 10 11 12 14
+-- variant 18 17 3 6 7 10 13 14
+-- variant 18 17 3 6 7 10 14
+-- variant 18 17 3 7 8 9 10 11 12 13 14
+-- variant 18 17 3 7 8 9 10 11 12 14
+-- variant 18 17 3 7 8 9 10 13 14
+-- variant 18 17 3 7 8 9 10 14
+-- variant 18 17 3 7 8 10 11 12 13 14
+-- variant 18 17 3 7 8 10 11 12 14
+-- variant 18 17 3 7 8 10 13 14
+-- variant 18 17 3 7 8 10 14
+-- variant 18 17 3 7 15 10 11 12 13 14
+-- variant 18 17 3 7 15 10 11 12 14
+-- variant 18 17 3 7 15 10 13 14
+-- variant 18 17 3 7 15 10 14
+-- variant 18 17 3 7 16 10 11 12 13 14
+-- variant 18 17 3 7 16 10 11 12 14
+-- variant 18 17 3 7 16 10 13 14
+-- variant 18 17 3 7 16 10 14
+-- variant 18 17 3 7 10 11 12 13 14
+-- variant 18 17 3 7 10 11 12 14
+-- variant 18 17 3 7 10 13 14
+-- variant 18 17 3 7 10 14
+-- variant 18 17 4 6 7 8 9 10 11 12 13 14
+-- variant 18 17 4 6 7 8 9 10 11 12 14
+-- variant 18 17 4 6 7 8 9 10 13 14
+-- variant 18 17 4 6 7 8 9 10 14
+-- variant 18 17 4 6 7 8 10 11 12 13 14
+-- variant 18 17 4 6 7 8 10 11 12 14
+-- variant 18 17 4 6 7 8 10 13 14
+-- variant 18 17 4 6 7 8 10 14
+-- variant 18 17 4 6 7 15 10 11 12 13 14
+-- variant 18 17 4 6 7 15 10 11 12 14
+-- variant 18 17 4 6 7 15 10 13 14
+-- variant 18 17 4 6 7 15 10 14
+-- variant 18 17 4 6 7 16 10 11 12 13 14
+-- variant 18 17 4 6 7 16 10 11 12 14
+-- variant 18 17 4 6 7 16 10 13 14
+-- variant 18 17 4 6 7 16 10 14
+-- variant 18 17 4 6 7 10 11 12 13 14
+-- variant 18 17 4 6 7 10 11 12 14
+-- variant 18 17 4 6 7 10 13 14
+-- variant 18 17 4 6 7 10 14
+-- variant 18 17 4 7 8 9 10 11 12 13 14
+-- variant 18 17 4 7 8 9 10 11 12 14
+-- variant 18 17 4 7 8 9 10 13 14
+-- variant 18 17 4 7 8 9 10 14
+-- variant 18 17 4 7 8 10 11 12 13 14
+-- variant 18 17 4 7 8 10 11 12 14
+-- variant 18 17 4 7 8 10 13 14
+-- variant 18 17 4 7 8 10 14
+-- variant 18 17 4 7 15 10 11 12 13 14
+-- variant 18 17 4 7 15 10 11 12 14
+-- variant 18 17 4 7 15 10 13 14
+-- variant 18 17 4 7 15 10 14
+-- variant 18 17 4 7 16 10 11 12 13 14
+-- variant 18 17 4 7 16 10 11 12 14
+-- variant 18 17 4 7 16 10 13 14
+-- variant 18 17 4 7 16 10 14
+-- variant 18 17 4 7 10 11 12 13 14
+-- variant 18 17 4 7 10 11 12 14
+-- variant 18 17 4 7 10 13 14
+-- variant 18 17 4 7 10 14
+-- variant 18 17 6 7 8 9 10 11 12 13 14
+-- variant 18 17 6 7 8 9 10 11 12 14
+-- variant 18 17 6 7 8 9 10 13 14
+-- variant 18 17 6 7 8 9 10 14
+-- variant 18 17 6 7 8 10 11 12 13 14
+-- variant 18 17 6 7 8 10 11 12 14
+-- variant 18 17 6 7 8 10 13 14
+-- variant 18 17 6 7 8 10 14
+-- variant 18 17 6 7 15 10 11 12 13 14
+-- variant 18 17 6 7 15 10 11 12 14
+-- variant 18 17 6 7 15 10 13 14
+-- variant 18 17 6 7 15 10 14
+-- variant 18 17 6 7 16 10 11 12 13 14
+-- variant 18 17 6 7 16 10 11 12 14
+-- variant 18 17 6 7 16 10 13 14
+-- variant 18 17 6 7 16 10 14
+-- variant 18 17 6 7 10 11 12 13 14
+-- variant 18 17 6 7 10 11 12 14
+-- variant 18 17 6 7 10 13 14
+-- variant 18 17 6 7 10 14
+-- variant 18 17 7 8 9 10 11 12 13 14
+-- variant 18 17 7 8 9 10 11 12 14
+-- variant 18 17 7 8 9 10 13 14
+-- variant 18 17 7 8 9 10 14
+-- variant 18 17 7 8 10 11 12 13 14
+-- variant 18 17 7 8 10 11 12 14
+-- variant 18 17 7 8 10 13 14
+-- variant 18 17 7 8 10 14
+-- variant 18 17 7 15 10 11 12 13 14
+-- variant 18 17 7 15 10 11 12 14
+-- variant 18 17 7 15 10 13 14
+-- variant 18 17 7 15 10 14
+-- variant 18 17 7 16 10 11 12 13 14
+-- variant 18 17 7 16 10 11 12 14
+-- variant 18 17 7 16 10 13 14
+-- variant 18 17 7 16 10 14
+-- variant 18 17 7 10 11 12 13 14
+-- variant 18 17 7 10 11 12 14
+-- variant 18 17 7 10 13 14
+-- variant 18 17 7 10 14
+-- variant 18 3 4 6 7 8 9 11 12 14
+-- variant 18 3 4 6 7 8 9 14
+-- variant 18 3 4 6 7 8 11 12 14
+-- variant 18 3 4 6 7 8 14
+-- variant 18 3 4 6 7 15 11 12 14
+-- variant 18 3 4 6 7 15 14
+-- variant 18 3 4 6 7 16 11 12 14
+-- variant 18 3 4 6 7 16 14
+-- variant 18 3 4 6 7 11 12 14
+-- variant 18 3 4 6 7 14
+-- variant 18 3 4 7 8 9 11 12 14
+-- variant 18 3 4 7 8 9 14
+-- variant 18 3 4 7 8 11 12 14
+-- variant 18 3 4 7 8 14
+-- variant 18 3 4 7 15 11 12 14
+-- variant 18 3 4 7 15 14
+-- variant 18 3 4 7 16 11 12 14
+-- variant 18 3 4 7 16 14
+-- variant 18 3 4 7 11 12 14
+-- variant 18 3 4 7 14
+-- variant 18 3 6 7 8 9 11 12 14
+-- variant 18 3 6 7 8 9 14
+-- variant 18 3 6 7 8 11 12 14
+-- variant 18 3 6 7 8 14
+-- variant 18 3 6 7 15 11 12 14
+-- variant 18 3 6 7 15 14
+-- variant 18 3 6 7 16 11 12 14
+-- variant 18 3 6 7 16 14
+-- variant 18 3 6 7 11 12 14
+-- variant 18 3 6 7 14
+-- variant 18 3 7 8 9 11 12 14
+-- variant 18 3 7 8 9 14
+-- variant 18 3 7 8 11 12 14
+-- variant 18 3 7 8 14
+-- variant 18 3 7 15 11 12 14
+-- variant 18 3 7 15 14
+-- variant 18 3 7 16 11 12 14
+-- variant 18 3 7 16 14
+-- variant 18 3 7 11 12 14
+-- variant 18 3 7 14
+-- variant 18 4 6 7 8 9 11 12 14
+-- variant 18 4 6 7 8 9 14
+-- variant 18 4 6 7 8 11 12 14
+-- variant 18 4 6 7 8 14
+-- variant 18 4 6 7 15 11 12 14
+-- variant 18 4 6 7 15 14
+-- variant 18 4 6 7 16 11 12 14
+-- variant 18 4 6 7 16 14
+-- variant 18 4 6 7 11 12 14
+-- variant 18 4 6 7 14
+-- variant 18 4 7 8 9 11 12 14
+-- variant 18 4 7 8 9 14
+-- variant 18 4 7 8 11 12 14
+-- variant 18 4 7 8 14
+-- variant 18 4 7 15 11 12 14
+-- variant 18 4 7 15 14
+-- variant 18 4 7 16 11 12 14
+-- variant 18 4 7 16 14
+-- variant 18 4 7 11 12 14
+-- variant 18 4 7 14
+-- variant 18 6 7 8 9 11 12 14
+-- variant 18 6 7 8 9 14
+-- variant 18 6 7 8 11 12 14
+-- variant 18 6 7 8 14
+-- variant 18 6 7 15 11 12 14
+-- variant 18 6 7 15 14
+-- variant 18 6 7 16 11 12 14
+-- variant 18 6 7 16 14
+-- variant 18 6 7 11 12 14
+-- variant 18 6 7 14
+-- variant 18 7 8 9 11 12 14
+-- variant 18 7 8 9 14
+-- variant 18 7 8 11 12 14
+-- variant 18 7 8 14
+-- variant 18 7 15 11 12 14
+-- variant 18 7 15 14
+-- variant 18 7 16 11 12 14
+-- variant 18 7 16 14
+-- variant 18 7 11 12 14
+-- variant 18 7 14
+-- variant 1 2 3 4 5 6 7 8 9 10 11 12 13 14
+-- variant 1 2 3 4 5 6 7 8 9 10 11 12 14
+-- variant 1 2 3 4 5 6 7 8 9 10 13 14
+-- variant 1 2 3 4 5 6 7 8 9 10 14
+-- variant 1 2 3 4 5 6 7 8 9 11 12 14
+-- variant 1 2 3 4 5 6 7 8 9 14
+-- variant 1 2 3 4 5 6 7 8 10 11 12 13 14
+-- variant 1 2 3 4 5 6 7 8 10 11 12 14
+-- variant 1 2 3 4 5 6 7 8 10 13 14
+-- variant 1 2 3 4 5 6 7 8 10 14
+-- variant 1 2 3 4 5 6 7 8 11 12 14
+-- variant 1 2 3 4 5 6 7 8 14
+-- variant 1 2 3 4 5 6 7 15 10 11 12 13 14
+-- variant 1 2 3 4 5 6 7 15 10 11 12 14
+-- variant 1 2 3 4 5 6 7 15 10 13 14
+-- variant 1 2 3 4 5 6 7 15 10 14
+-- variant 1 2 3 4 5 6 7 15 11 12 14
+-- variant 1 2 3 4 5 6 7 15 14
+-- variant 1 2 3 4 5 6 7 16 10 11 12 13 14
+-- variant 1 2 3 4 5 6 7 16 10 11 12 14
+-- variant 1 2 3 4 5 6 7 16 10 13 14
+-- variant 1 2 3 4 5 6 7 16 10 14
+-- variant 1 2 3 4 5 6 7 16 11 12 14
+-- variant 1 2 3 4 5 6 7 16 14
+-- variant 1 2 3 4 5 6 7 10 11 12 13 14
+-- variant 1 2 3 4 5 6 7 10 11 12 14
+-- variant 1 2 3 4 5 6 7 10 13 14
+-- variant 1 2 3 4 5 6 7 10 14
+-- variant 1 2 3 4 5 6 7 11 12 14
+-- variant 1 2 3 4 5 6 7 14
+-- variant 1 2 3 4 5 7 8 9 10 11 12 13 14
+-- variant 1 2 3 4 5 7 8 9 10 11 12 14
+-- variant 1 2 3 4 5 7 8 9 10 13 14
+-- variant 1 2 3 4 5 7 8 9 10 14
+-- variant 1 2 3 4 5 7 8 9 11 12 14
+-- variant 1 2 3 4 5 7 8 9 14
+-- variant 1 2 3 4 5 7 8 10 11 12 13 14
+-- variant 1 2 3 4 5 7 8 10 11 12 14
+-- variant 1 2 3 4 5 7 8 10 13 14
+-- variant 1 2 3 4 5 7 8 10 14
+-- variant 1 2 3 4 5 7 8 11 12 14
+-- variant 1 2 3 4 5 7 8 14
+-- variant 1 2 3 4 5 7 15 10 11 12 13 14
+-- variant 1 2 3 4 5 7 15 10 11 12 14
+-- variant 1 2 3 4 5 7 15 10 13 14
+-- variant 1 2 3 4 5 7 15 10 14
+-- variant 1 2 3 4 5 7 15 11 12 14
+-- variant 1 2 3 4 5 7 15 14
+-- variant 1 2 3 4 5 7 16 10 11 12 13 14
+-- variant 1 2 3 4 5 7 16 10 11 12 14
+-- variant 1 2 3 4 5 7 16 10 13 14
+-- variant 1 2 3 4 5 7 16 10 14
+-- variant 1 2 3 4 5 7 16 11 12 14
+-- variant 1 2 3 4 5 7 16 14
+-- variant 1 2 3 4 5 7 10 11 12 13 14
+-- variant 1 2 3 4 5 7 10 11 12 14
+-- variant 1 2 3 4 5 7 10 13 14
+-- variant 1 2 3 4 5 7 10 14
+-- variant 1 2 3 4 5 7 11 12 14
+-- variant 1 2 3 4 5 7 14
+-- variant 1 2 3 5 6 7 8 9 10 11 12 13 14
+-- variant 1 2 3 5 6 7 8 9 10 11 12 14
+-- variant 1 2 3 5 6 7 8 9 10 13 14
+-- variant 1 2 3 5 6 7 8 9 10 14
+-- variant 1 2 3 5 6 7 8 9 11 12 14
+-- variant 1 2 3 5 6 7 8 9 14
+-- variant 1 2 3 5 6 7 8 10 11 12 13 14
+-- variant 1 2 3 5 6 7 8 10 11 12 14
+-- variant 1 2 3 5 6 7 8 10 13 14
+-- variant 1 2 3 5 6 7 8 10 14
+-- variant 1 2 3 5 6 7 8 11 12 14
+-- variant 1 2 3 5 6 7 8 14
+-- variant 1 2 3 5 6 7 15 10 11 12 13 14
+-- variant 1 2 3 5 6 7 15 10 11 12 14
+-- variant 1 2 3 5 6 7 15 10 13 14
+-- variant 1 2 3 5 6 7 15 10 14
+-- variant 1 2 3 5 6 7 15 11 12 14
+-- variant 1 2 3 5 6 7 15 14
+-- variant 1 2 3 5 6 7 16 10 11 12 13 14
+-- variant 1 2 3 5 6 7 16 10 11 12 14
+-- variant 1 2 3 5 6 7 16 10 13 14
+-- variant 1 2 3 5 6 7 16 10 14
+-- variant 1 2 3 5 6 7 16 11 12 14
+-- variant 1 2 3 5 6 7 16 14
+-- variant 1 2 3 5 6 7 10 11 12 13 14
+-- variant 1 2 3 5 6 7 10 11 12 14
+-- variant 1 2 3 5 6 7 10 13 14
+-- variant 1 2 3 5 6 7 10 14
+-- variant 1 2 3 5 6 7 11 12 14
+-- variant 1 2 3 5 6 7 14
+-- variant 1 2 3 5 7 8 9 10 11 12 13 14
+-- variant 1 2 3 5 7 8 9 10 11 12 14
+-- variant 1 2 3 5 7 8 9 10 13 14
+-- variant 1 2 3 5 7 8 9 10 14
+-- variant 1 2 3 5 7 8 9 11 12 14
+-- variant 1 2 3 5 7 8 9 14
+-- variant 1 2 3 5 7 8 10 11 12 13 14
+-- variant 1 2 3 5 7 8 10 11 12 14
+-- variant 1 2 3 5 7 8 10 13 14
+-- variant 1 2 3 5 7 8 10 14
+-- variant 1 2 3 5 7 8 11 12 14
+-- variant 1 2 3 5 7 8 14
+-- variant 1 2 3 5 7 15 10 11 12 13 14
+-- variant 1 2 3 5 7 15 10 11 12 14
+-- variant 1 2 3 5 7 15 10 13 14
+-- variant 1 2 3 5 7 15 10 14
+-- variant 1 2 3 5 7 15 11 12 14
+-- variant 1 2 3 5 7 15 14
+-- variant 1 2 3 5 7 16 10 11 12 13 14
+-- variant 1 2 3 5 7 16 10 11 12 14
+-- variant 1 2 3 5 7 16 10 13 14
+-- variant 1 2 3 5 7 16 10 14
+-- variant 1 2 3 5 7 16 11 12 14
+-- variant 1 2 3 5 7 16 14
+-- variant 1 2 3 5 7 10 11 12 13 14
+-- variant 1 2 3 5 7 10 11 12 14
+-- variant 1 2 3 5 7 10 13 14
+-- variant 1 2 3 5 7 10 14
+-- variant 1 2 3 5 7 11 12 14
+-- variant 1 2 3 5 7 14
+-- variant 1 17 3 4 5 6 7 8 9 10 11 12 13 14
+-- variant 1 17 3 4 5 6 7 8 9 10 11 12 14
+-- variant 1 17 3 4 5 6 7 8 9 10 13 14
+-- variant 1 17 3 4 5 6 7 8 9 10 14
+-- variant 1 17 3 4 5 6 7 8 10 11 12 13 14
+-- variant 1 17 3 4 5 6 7 8 10 11 12 14
+-- variant 1 17 3 4 5 6 7 8 10 13 14
+-- variant 1 17 3 4 5 6 7 8 10 14
+-- variant 1 17 3 4 5 6 7 15 10 11 12 13 14
+-- variant 1 17 3 4 5 6 7 15 10 11 12 14
+-- variant 1 17 3 4 5 6 7 15 10 13 14
+-- variant 1 17 3 4 5 6 7 15 10 14
+-- variant 1 17 3 4 5 6 7 16 10 11 12 13 14
+-- variant 1 17 3 4 5 6 7 16 10 11 12 14
+-- variant 1 17 3 4 5 6 7 16 10 13 14
+-- variant 1 17 3 4 5 6 7 16 10 14
+-- variant 1 17 3 4 5 6 7 10 11 12 13 14
+-- variant 1 17 3 4 5 6 7 10 11 12 14
+-- variant 1 17 3 4 5 6 7 10 13 14
+-- variant 1 17 3 4 5 6 7 10 14
+-- variant 1 17 3 4 5 7 8 9 10 11 12 13 14
+-- variant 1 17 3 4 5 7 8 9 10 11 12 14
+-- variant 1 17 3 4 5 7 8 9 10 13 14
+-- variant 1 17 3 4 5 7 8 9 10 14
+-- variant 1 17 3 4 5 7 8 10 11 12 13 14
+-- variant 1 17 3 4 5 7 8 10 11 12 14
+-- variant 1 17 3 4 5 7 8 10 13 14
+-- variant 1 17 3 4 5 7 8 10 14
+-- variant 1 17 3 4 5 7 15 10 11 12 13 14
+-- variant 1 17 3 4 5 7 15 10 11 12 14
+-- variant 1 17 3 4 5 7 15 10 13 14
+-- variant 1 17 3 4 5 7 15 10 14
+-- variant 1 17 3 4 5 7 16 10 11 12 13 14
+-- variant 1 17 3 4 5 7 16 10 11 12 14
+-- variant 1 17 3 4 5 7 16 10 13 14
+-- variant 1 17 3 4 5 7 16 10 14
+-- variant 1 17 3 4 5 7 10 11 12 13 14
+-- variant 1 17 3 4 5 7 10 11 12 14
+-- variant 1 17 3 4 5 7 10 13 14
+-- variant 1 17 3 4 5 7 10 14
+-- variant 1 17 3 4 6 7 8 9 10 11 12 13 14
+-- variant 1 17 3 4 6 7 8 9 10 11 12 14
+-- variant 1 17 3 4 6 7 8 9 10 13 14
+-- variant 1 17 3 4 6 7 8 9 10 14
+-- variant 1 17 3 4 6 7 8 10 11 12 13 14
+-- variant 1 17 3 4 6 7 8 10 11 12 14
+-- variant 1 17 3 4 6 7 8 10 13 14
+-- variant 1 17 3 4 6 7 8 10 14
+-- variant 1 17 3 4 6 7 15 10 11 12 13 14
+-- variant 1 17 3 4 6 7 15 10 11 12 14
+-- variant 1 17 3 4 6 7 15 10 13 14
+-- variant 1 17 3 4 6 7 15 10 14
+-- variant 1 17 3 4 6 7 16 10 11 12 13 14
+-- variant 1 17 3 4 6 7 16 10 11 12 14
+-- variant 1 17 3 4 6 7 16 10 13 14
+-- variant 1 17 3 4 6 7 16 10 14
+-- variant 1 17 3 4 6 7 10 11 12 13 14
+-- variant 1 17 3 4 6 7 10 11 12 14
+-- variant 1 17 3 4 6 7 10 13 14
+-- variant 1 17 3 4 6 7 10 14
+-- variant 1 17 3 4 7 8 9 10 11 12 13 14
+-- variant 1 17 3 4 7 8 9 10 11 12 14
+-- variant 1 17 3 4 7 8 9 10 13 14
+-- variant 1 17 3 4 7 8 9 10 14
+-- variant 1 17 3 4 7 8 10 11 12 13 14
+-- variant 1 17 3 4 7 8 10 11 12 14
+-- variant 1 17 3 4 7 8 10 13 14
+-- variant 1 17 3 4 7 8 10 14
+-- variant 1 17 3 4 7 15 10 11 12 13 14
+-- variant 1 17 3 4 7 15 10 11 12 14
+-- variant 1 17 3 4 7 15 10 13 14
+-- variant 1 17 3 4 7 15 10 14
+-- variant 1 17 3 4 7 16 10 11 12 13 14
+-- variant 1 17 3 4 7 16 10 11 12 14
+-- variant 1 17 3 4 7 16 10 13 14
+-- variant 1 17 3 4 7 16 10 14
+-- variant 1 17 3 4 7 10 11 12 13 14
+-- variant 1 17 3 4 7 10 11 12 14
+-- variant 1 17 3 4 7 10 13 14
+-- variant 1 17 3 4 7 10 14
+-- variant 1 17 3 5 6 7 8 9 10 11 12 13 14
+-- variant 1 17 3 5 6 7 8 9 10 11 12 14
+-- variant 1 17 3 5 6 7 8 9 10 13 14
+-- variant 1 17 3 5 6 7 8 9 10 14
+-- variant 1 17 3 5 6 7 8 10 11 12 13 14
+-- variant 1 17 3 5 6 7 8 10 11 12 14
+-- variant 1 17 3 5 6 7 8 10 13 14
+-- variant 1 17 3 5 6 7 8 10 14
+-- variant 1 17 3 5 6 7 15 10 11 12 13 14
+-- variant 1 17 3 5 6 7 15 10 11 12 14
+-- variant 1 17 3 5 6 7 15 10 13 14
+-- variant 1 17 3 5 6 7 15 10 14
+-- variant 1 17 3 5 6 7 16 10 11 12 13 14
+-- variant 1 17 3 5 6 7 16 10 11 12 14
+-- variant 1 17 3 5 6 7 16 10 13 14
+-- variant 1 17 3 5 6 7 16 10 14
+-- variant 1 17 3 5 6 7 10 11 12 13 14
+-- variant 1 17 3 5 6 7 10 11 12 14
+-- variant 1 17 3 5 6 7 10 13 14
+-- variant 1 17 3 5 6 7 10 14
+-- variant 1 17 3 5 7 8 9 10 11 12 13 14
+-- variant 1 17 3 5 7 8 9 10 11 12 14
+-- variant 1 17 3 5 7 8 9 10 13 14
+-- variant 1 17 3 5 7 8 9 10 14
+-- variant 1 17 3 5 7 8 10 11 12 13 14
+-- variant 1 17 3 5 7 8 10 11 12 14
+-- variant 1 17 3 5 7 8 10 13 14
+-- variant 1 17 3 5 7 8 10 14
+-- variant 1 17 3 5 7 15 10 11 12 13 14
+-- variant 1 17 3 5 7 15 10 11 12 14
+-- variant 1 17 3 5 7 15 10 13 14
+-- variant 1 17 3 5 7 15 10 14
+-- variant 1 17 3 5 7 16 10 11 12 13 14
+-- variant 1 17 3 5 7 16 10 11 12 14
+-- variant 1 17 3 5 7 16 10 13 14
+-- variant 1 17 3 5 7 16 10 14
+-- variant 1 17 3 5 7 10 11 12 13 14
+-- variant 1 17 3 5 7 10 11 12 14
+-- variant 1 17 3 5 7 10 13 14
+-- variant 1 17 3 5 7 10 14
+-- variant 1 17 3 6 7 8 9 10 11 12 13 14
+-- variant 1 17 3 6 7 8 9 10 11 12 14
+-- variant 1 17 3 6 7 8 9 10 13 14
+-- variant 1 17 3 6 7 8 9 10 14
+-- variant 1 17 3 6 7 8 10 11 12 13 14
+-- variant 1 17 3 6 7 8 10 11 12 14
+-- variant 1 17 3 6 7 8 10 13 14
+-- variant 1 17 3 6 7 8 10 14
+-- variant 1 17 3 6 7 15 10 11 12 13 14
+-- variant 1 17 3 6 7 15 10 11 12 14
+-- variant 1 17 3 6 7 15 10 13 14
+-- variant 1 17 3 6 7 15 10 14
+-- variant 1 17 3 6 7 16 10 11 12 13 14
+-- variant 1 17 3 6 7 16 10 11 12 14
+-- variant 1 17 3 6 7 16 10 13 14
+-- variant 1 17 3 6 7 16 10 14
+-- variant 1 17 3 6 7 10 11 12 13 14
+-- variant 1 17 3 6 7 10 11 12 14
+-- variant 1 17 3 6 7 10 13 14
+-- variant 1 17 3 6 7 10 14
+-- variant 1 17 3 7 8 9 10 11 12 13 14
+-- variant 1 17 3 7 8 9 10 11 12 14
+-- variant 1 17 3 7 8 9 10 13 14
+-- variant 1 17 3 7 8 9 10 14
+-- variant 1 17 3 7 8 10 11 12 13 14
+-- variant 1 17 3 7 8 10 11 12 14
+-- variant 1 17 3 7 8 10 13 14
+-- variant 1 17 3 7 8 10 14
+-- variant 1 17 3 7 15 10 11 12 13 14
+-- variant 1 17 3 7 15 10 11 12 14
+-- variant 1 17 3 7 15 10 13 14
+-- variant 1 17 3 7 15 10 14
+-- variant 1 17 3 7 16 10 11 12 13 14
+-- variant 1 17 3 7 16 10 11 12 14
+-- variant 1 17 3 7 16 10 13 14
+-- variant 1 17 3 7 16 10 14
+-- variant 1 17 3 7 10 11 12 13 14
+-- variant 1 17 3 7 10 11 12 14
+-- variant 1 17 3 7 10 13 14
+-- variant 1 17 3 7 10 14
+-- variant 1 17 4 6 7 8 9 10 11 12 13 14
+-- variant 1 17 4 6 7 8 9 10 11 12 14
+-- variant 1 17 4 6 7 8 9 10 13 14
+-- variant 1 17 4 6 7 8 9 10 14
+-- variant 1 17 4 6 7 8 10 11 12 13 14
+-- variant 1 17 4 6 7 8 10 11 12 14
+-- variant 1 17 4 6 7 8 10 13 14
+-- variant 1 17 4 6 7 8 10 14
+-- variant 1 17 4 6 7 15 10 11 12 13 14
+-- variant 1 17 4 6 7 15 10 11 12 14
+-- variant 1 17 4 6 7 15 10 13 14
+-- variant 1 17 4 6 7 15 10 14
+-- variant 1 17 4 6 7 16 10 11 12 13 14
+-- variant 1 17 4 6 7 16 10 11 12 14
+-- variant 1 17 4 6 7 16 10 13 14
+-- variant 1 17 4 6 7 16 10 14
+-- variant 1 17 4 6 7 10 11 12 13 14
+-- variant 1 17 4 6 7 10 11 12 14
+-- variant 1 17 4 6 7 10 13 14
+-- variant 1 17 4 6 7 10 14
+-- variant 1 17 4 7 8 9 10 11 12 13 14
+-- variant 1 17 4 7 8 9 10 11 12 14
+-- variant 1 17 4 7 8 9 10 13 14
+-- variant 1 17 4 7 8 9 10 14
+-- variant 1 17 4 7 8 10 11 12 13 14
+-- variant 1 17 4 7 8 10 11 12 14
+-- variant 1 17 4 7 8 10 13 14
+-- variant 1 17 4 7 8 10 14
+-- variant 1 17 4 7 15 10 11 12 13 14
+-- variant 1 17 4 7 15 10 11 12 14
+-- variant 1 17 4 7 15 10 13 14
+-- variant 1 17 4 7 15 10 14
+-- variant 1 17 4 7 16 10 11 12 13 14
+-- variant 1 17 4 7 16 10 11 12 14
+-- variant 1 17 4 7 16 10 13 14
+-- variant 1 17 4 7 16 10 14
+-- variant 1 17 4 7 10 11 12 13 14
+-- variant 1 17 4 7 10 11 12 14
+-- variant 1 17 4 7 10 13 14
+-- variant 1 17 4 7 10 14
+-- variant 1 17 6 7 8 9 10 11 12 13 14
+-- variant 1 17 6 7 8 9 10 11 12 14
+-- variant 1 17 6 7 8 9 10 13 14
+-- variant 1 17 6 7 8 9 10 14
+-- variant 1 17 6 7 8 10 11 12 13 14
+-- variant 1 17 6 7 8 10 11 12 14
+-- variant 1 17 6 7 8 10 13 14
+-- variant 1 17 6 7 8 10 14
+-- variant 1 17 6 7 15 10 11 12 13 14
+-- variant 1 17 6 7 15 10 11 12 14
+-- variant 1 17 6 7 15 10 13 14
+-- variant 1 17 6 7 15 10 14
+-- variant 1 17 6 7 16 10 11 12 13 14
+-- variant 1 17 6 7 16 10 11 12 14
+-- variant 1 17 6 7 16 10 13 14
+-- variant 1 17 6 7 16 10 14
+-- variant 1 17 6 7 10 11 12 13 14
+-- variant 1 17 6 7 10 11 12 14
+-- variant 1 17 6 7 10 13 14
+-- variant 1 17 6 7 10 14
+-- variant 1 17 7 8 9 10 11 12 13 14
+-- variant 1 17 7 8 9 10 11 12 14
+-- variant 1 17 7 8 9 10 13 14
+-- variant 1 17 7 8 9 10 14
+-- variant 1 17 7 8 10 11 12 13 14
+-- variant 1 17 7 8 10 11 12 14
+-- variant 1 17 7 8 10 13 14
+-- variant 1 17 7 8 10 14
+-- variant 1 17 7 15 10 11 12 13 14
+-- variant 1 17 7 15 10 11 12 14
+-- variant 1 17 7 15 10 13 14
+-- variant 1 17 7 15 10 14
+-- variant 1 17 7 16 10 11 12 13 14
+-- variant 1 17 7 16 10 11 12 14
+-- variant 1 17 7 16 10 13 14
+-- variant 1 17 7 16 10 14
+-- variant 1 17 7 10 11 12 13 14
+-- variant 1 17 7 10 11 12 14
+-- variant 1 17 7 10 13 14
+-- variant 1 17 7 10 14
+-- variant 1 3 4 6 7 8 9 11 12 14
+-- variant 1 3 4 6 7 8 9 14
+-- variant 1 3 4 6 7 8 11 12 14
+-- variant 1 3 4 6 7 8 14
+-- variant 1 3 4 6 7 15 11 12 14
+-- variant 1 3 4 6 7 15 14
+-- variant 1 3 4 6 7 16 11 12 14
+-- variant 1 3 4 6 7 16 14
+-- variant 1 3 4 6 7 11 12 14
+-- variant 1 3 4 6 7 14
+-- variant 1 3 4 6 8 9 11 12 14
+-- variant 1 3 4 6 8 9 14
+-- variant 1 3 4 6 8 11 12 14
+-- variant 1 3 4 6 8 14
+-- variant 1 3 4 6 15 11 12 14
+-- variant 1 3 4 6 15 14
+-- variant 1 3 4 6 16 11 12 14
+-- variant 1 3 4 6 16 14
+-- variant 1 3 4 6 11 12 14
+-- variant 1 3 4 6 14
+-- variant 1 3 4 7 8 9 11 12 14
+-- variant 1 3 4 7 8 9 14
+-- variant 1 3 4 7 8 11 12 14
+-- variant 1 3 4 7 8 14
+-- variant 1 3 4 7 15 11 12 14
+-- variant 1 3 4 7 15 14
+-- variant 1 3 4 7 16 11 12 14
+-- variant 1 3 4 7 16 14
+-- variant 1 3 4 7 11 12 14
+-- variant 1 3 4 7 14
+-- variant 1 3 4 8 9 11 12 14
+-- variant 1 3 4 8 9 14
+-- variant 1 3 4 8 11 12 14
+-- variant 1 3 4 8 14
+-- variant 1 3 4 15 11 12 14
+-- variant 1 3 4 15 14
+-- variant 1 3 4 16 11 12 14
+-- variant 1 3 4 16 14
+-- variant 1 3 4 11 12 14
+-- variant 1 3 4 14
+-- variant 1 3 6 7 8 9 11 12 14
+-- variant 1 3 6 7 8 9 14
+-- variant 1 3 6 7 8 11 12 14
+-- variant 1 3 6 7 8 14
+-- variant 1 3 6 7 15 11 12 14
+-- variant 1 3 6 7 15 14
+-- variant 1 3 6 7 16 11 12 14
+-- variant 1 3 6 7 16 14
+-- variant 1 3 6 7 11 12 14
+-- variant 1 3 6 7 14
+-- variant 1 3 6 8 9 11 12 14
+-- variant 1 3 6 8 9 14
+-- variant 1 3 6 8 11 12 14
+-- variant 1 3 6 8 14
+-- variant 1 3 6 15 11 12 14
+-- variant 1 3 6 15 14
+-- variant 1 3 6 16 11 12 14
+-- variant 1 3 6 16 14
+-- variant 1 3 6 11 12 14
+-- variant 1 3 6 14
+-- variant 1 3 7 8 9 11 12 14
+-- variant 1 3 7 8 9 14
+-- variant 1 3 7 8 11 12 14
+-- variant 1 3 7 8 14
+-- variant 1 3 7 15 11 12 14
+-- variant 1 3 7 15 14
+-- variant 1 3 7 16 11 12 14
+-- variant 1 3 7 16 14
+-- variant 1 3 7 11 12 14
+-- variant 1 3 7 14
+-- variant 1 3 8 9 11 12 14
+-- variant 1 3 8 9 14
+-- variant 1 3 8 11 12 14
+-- variant 1 3 8 14
+-- variant 1 3 15 11 12 14
+-- variant 1 3 15 14
+-- variant 1 3 16 11 12 14
+-- variant 1 3 16 14
+-- variant 1 3 11 12 14
+-- variant 1 3 14
+-- variant 1 4 6 7 8 9 11 12 14
+-- variant 1 4 6 7 8 9 14
+-- variant 1 4 6 7 8 11 12 14
+-- variant 1 4 6 7 8 14
+-- variant 1 4 6 7 15 11 12 14
+-- variant 1 4 6 7 15 14
+-- variant 1 4 6 7 16 11 12 14
+-- variant 1 4 6 7 16 14
+-- variant 1 4 6 7 11 12 14
+-- variant 1 4 6 7 14
+-- variant 1 4 6 8 9 11 12 14
+-- variant 1 4 6 8 9 14
+-- variant 1 4 6 8 11 12 14
+-- variant 1 4 6 8 14
+-- variant 1 4 6 15 11 12 14
+-- variant 1 4 6 15 14
+-- variant 1 4 6 16 11 12 14
+-- variant 1 4 6 16 14
+-- variant 1 4 6 11 12 14
+-- variant 1 4 6 14
+-- variant 1 4 7 8 9 11 12 14
+-- variant 1 4 7 8 9 14
+-- variant 1 4 7 8 11 12 14
+-- variant 1 4 7 8 14
+-- variant 1 4 7 15 11 12 14
+-- variant 1 4 7 15 14
+-- variant 1 4 7 16 11 12 14
+-- variant 1 4 7 16 14
+-- variant 1 4 7 11 12 14
+-- variant 1 4 7 14
+-- variant 1 4 8 9 11 12 14
+-- variant 1 4 8 9 14
+-- variant 1 4 8 11 12 14
+-- variant 1 4 8 14
+-- variant 1 4 15 11 12 14
+-- variant 1 4 15 14
+-- variant 1 4 16 11 12 14
+-- variant 1 4 16 14
+-- variant 1 4 11 12 14
+-- variant 1 4 14
+-- variant 1 6 7 8 9 11 12 14
+-- variant 1 6 7 8 9 14
+-- variant 1 6 7 8 11 12 14
+-- variant 1 6 7 8 14
+-- variant 1 6 7 15 11 12 14
+-- variant 1 6 7 15 14
+-- variant 1 6 7 16 11 12 14
+-- variant 1 6 7 16 14
+-- variant 1 6 7 11 12 14
+-- variant 1 6 7 14
+-- variant 1 6 8 9 11 12 14
+-- variant 1 6 8 9 14
+-- variant 1 6 8 11 12 14
+-- variant 1 6 8 14
+-- variant 1 6 15 11 12 14
+-- variant 1 6 15 14
+-- variant 1 6 16 11 12 14
+-- variant 1 6 16 14
+-- variant 1 6 11 12 14
+-- variant 1 6 14
+-- variant 1 7 8 9 11 12 14
+-- variant 1 7 8 9 14
+-- variant 1 7 8 11 12 14
+-- variant 1 7 8 14
+-- variant 1 7 15 11 12 14
+-- variant 1 7 15 14
+-- variant 1 7 16 11 12 14
+-- variant 1 7 16 14
+-- variant 1 7 11 12 14
+-- variant 1 7 14
+-- variant 1 8 9 11 12 14
+-- variant 1 8 9 14
+-- variant 1 8 11 12 14
+-- variant 1 8 14
+-- variant 1 15 11 12 14
+-- variant 1 15 14
+-- variant 1 16 11 12 14
+-- variant 1 16 14
+-- variant 1 11 12 14
+-- variant 1 14
+-- variant 2 3 4 5 6 7 8 9 10 11 12 13 14
+-- variant 2 3 4 5 6 7 8 9 10 11 12 14
+-- variant 2 3 4 5 6 7 8 9 10 13 14
+-- variant 2 3 4 5 6 7 8 9 10 14
+-- variant 2 3 4 5 6 7 8 9 11 12 14
+-- variant 2 3 4 5 6 7 8 9 14
+-- variant 2 3 4 5 6 7 8 10 11 12 13 14
+-- variant 2 3 4 5 6 7 8 10 11 12 14
+-- variant 2 3 4 5 6 7 8 10 13 14
+-- variant 2 3 4 5 6 7 8 10 14
+-- variant 2 3 4 5 6 7 8 11 12 14
+-- variant 2 3 4 5 6 7 8 14
+-- variant 2 3 4 5 6 7 15 10 11 12 13 14
+-- variant 2 3 4 5 6 7 15 10 11 12 14
+-- variant 2 3 4 5 6 7 15 10 13 14
+-- variant 2 3 4 5 6 7 15 10 14
+-- variant 2 3 4 5 6 7 15 11 12 14
+-- variant 2 3 4 5 6 7 15 14
+-- variant 2 3 4 5 6 7 16 10 11 12 13 14
+-- variant 2 3 4 5 6 7 16 10 11 12 14
+-- variant 2 3 4 5 6 7 16 10 13 14
+-- variant 2 3 4 5 6 7 16 10 14
+-- variant 2 3 4 5 6 7 16 11 12 14
+-- variant 2 3 4 5 6 7 16 14
+-- variant 2 3 4 5 6 7 10 11 12 13 14
+-- variant 2 3 4 5 6 7 10 11 12 14
+-- variant 2 3 4 5 6 7 10 13 14
+-- variant 2 3 4 5 6 7 10 14
+-- variant 2 3 4 5 6 7 11 12 14
+-- variant 2 3 4 5 6 7 14
+-- variant 2 3 4 5 7 8 9 10 11 12 13 14
+-- variant 2 3 4 5 7 8 9 10 11 12 14
+-- variant 2 3 4 5 7 8 9 10 13 14
+-- variant 2 3 4 5 7 8 9 10 14
+-- variant 2 3 4 5 7 8 9 11 12 14
+-- variant 2 3 4 5 7 8 9 14
+-- variant 2 3 4 5 7 8 10 11 12 13 14
+-- variant 2 3 4 5 7 8 10 11 12 14
+-- variant 2 3 4 5 7 8 10 13 14
+-- variant 2 3 4 5 7 8 10 14
+-- variant 2 3 4 5 7 8 11 12 14
+-- variant 2 3 4 5 7 8 14
+-- variant 2 3 4 5 7 15 10 11 12 13 14
+-- variant 2 3 4 5 7 15 10 11 12 14
+-- variant 2 3 4 5 7 15 10 13 14
+-- variant 2 3 4 5 7 15 10 14
+-- variant 2 3 4 5 7 15 11 12 14
+-- variant 2 3 4 5 7 15 14
+-- variant 2 3 4 5 7 16 10 11 12 13 14
+-- variant 2 3 4 5 7 16 10 11 12 14
+-- variant 2 3 4 5 7 16 10 13 14
+-- variant 2 3 4 5 7 16 10 14
+-- variant 2 3 4 5 7 16 11 12 14
+-- variant 2 3 4 5 7 16 14
+-- variant 2 3 4 5 7 10 11 12 13 14
+-- variant 2 3 4 5 7 10 11 12 14
+-- variant 2 3 4 5 7 10 13 14
+-- variant 2 3 4 5 7 10 14
+-- variant 2 3 4 5 7 11 12 14
+-- variant 2 3 4 5 7 14
+-- variant 2 3 5 6 7 8 9 10 11 12 13 14
+-- variant 2 3 5 6 7 8 9 10 11 12 14
+-- variant 2 3 5 6 7 8 9 10 13 14
+-- variant 2 3 5 6 7 8 9 10 14
+-- variant 2 3 5 6 7 8 9 11 12 14
+-- variant 2 3 5 6 7 8 9 14
+-- variant 2 3 5 6 7 8 10 11 12 13 14
+-- variant 2 3 5 6 7 8 10 11 12 14
+-- variant 2 3 5 6 7 8 10 13 14
+-- variant 2 3 5 6 7 8 10 14
+-- variant 2 3 5 6 7 8 11 12 14
+-- variant 2 3 5 6 7 8 14
+-- variant 2 3 5 6 7 15 10 11 12 13 14
+-- variant 2 3 5 6 7 15 10 11 12 14
+-- variant 2 3 5 6 7 15 10 13 14
+-- variant 2 3 5 6 7 15 10 14
+-- variant 2 3 5 6 7 15 11 12 14
+-- variant 2 3 5 6 7 15 14
+-- variant 2 3 5 6 7 16 10 11 12 13 14
+-- variant 2 3 5 6 7 16 10 11 12 14
+-- variant 2 3 5 6 7 16 10 13 14
+-- variant 2 3 5 6 7 16 10 14
+-- variant 2 3 5 6 7 16 11 12 14
+-- variant 2 3 5 6 7 16 14
+-- variant 2 3 5 6 7 10 11 12 13 14
+-- variant 2 3 5 6 7 10 11 12 14
+-- variant 2 3 5 6 7 10 13 14
+-- variant 2 3 5 6 7 10 14
+-- variant 2 3 5 6 7 11 12 14
+-- variant 2 3 5 6 7 14
+-- variant 2 3 5 7 8 9 10 11 12 13 14
+-- variant 2 3 5 7 8 9 10 11 12 14
+-- variant 2 3 5 7 8 9 10 13 14
+-- variant 2 3 5 7 8 9 10 14
+-- variant 2 3 5 7 8 9 11 12 14
+-- variant 2 3 5 7 8 9 14
+-- variant 2 3 5 7 8 10 11 12 13 14
+-- variant 2 3 5 7 8 10 11 12 14
+-- variant 2 3 5 7 8 10 13 14
+-- variant 2 3 5 7 8 10 14
+-- variant 2 3 5 7 8 11 12 14
+-- variant 2 3 5 7 8 14
+-- variant 2 3 5 7 15 10 11 12 13 14
+-- variant 2 3 5 7 15 10 11 12 14
+-- variant 2 3 5 7 15 10 13 14
+-- variant 2 3 5 7 15 10 14
+-- variant 2 3 5 7 15 11 12 14
+-- variant 2 3 5 7 15 14
+-- variant 2 3 5 7 16 10 11 12 13 14
+-- variant 2 3 5 7 16 10 11 12 14
+-- variant 2 3 5 7 16 10 13 14
+-- variant 2 3 5 7 16 10 14
+-- variant 2 3 5 7 16 11 12 14
+-- variant 2 3 5 7 16 14
+-- variant 2 3 5 7 10 11 12 13 14
+-- variant 2 3 5 7 10 11 12 14
+-- variant 2 3 5 7 10 13 14
+-- variant 2 3 5 7 10 14
+-- variant 2 3 5 7 11 12 14
+-- variant 2 3 5 7 14
+-- variant 17 3 4 5 6 7 8 9 10 11 12 13 14
+-- variant 17 3 4 5 6 7 8 9 10 11 12 14
+-- variant 17 3 4 5 6 7 8 9 10 13 14
+-- variant 17 3 4 5 6 7 8 9 10 14
+-- variant 17 3 4 5 6 7 8 10 11 12 13 14
+-- variant 17 3 4 5 6 7 8 10 11 12 14
+-- variant 17 3 4 5 6 7 8 10 13 14
+-- variant 17 3 4 5 6 7 8 10 14
+-- variant 17 3 4 5 6 7 15 10 11 12 13 14
+-- variant 17 3 4 5 6 7 15 10 11 12 14
+-- variant 17 3 4 5 6 7 15 10 13 14
+-- variant 17 3 4 5 6 7 15 10 14
+-- variant 17 3 4 5 6 7 16 10 11 12 13 14
+-- variant 17 3 4 5 6 7 16 10 11 12 14
+-- variant 17 3 4 5 6 7 16 10 13 14
+-- variant 17 3 4 5 6 7 16 10 14
+-- variant 17 3 4 5 6 7 10 11 12 13 14
+-- variant 17 3 4 5 6 7 10 11 12 14
+-- variant 17 3 4 5 6 7 10 13 14
+-- variant 17 3 4 5 6 7 10 14
+-- variant 17 3 4 5 7 8 9 10 11 12 13 14
+-- variant 17 3 4 5 7 8 9 10 11 12 14
+-- variant 17 3 4 5 7 8 9 10 13 14
+-- variant 17 3 4 5 7 8 9 10 14
+-- variant 17 3 4 5 7 8 10 11 12 13 14
+-- variant 17 3 4 5 7 8 10 11 12 14
+-- variant 17 3 4 5 7 8 10 13 14
+-- variant 17 3 4 5 7 8 10 14
+-- variant 17 3 4 5 7 15 10 11 12 13 14
+-- variant 17 3 4 5 7 15 10 11 12 14
+-- variant 17 3 4 5 7 15 10 13 14
+-- variant 17 3 4 5 7 15 10 14
+-- variant 17 3 4 5 7 16 10 11 12 13 14
+-- variant 17 3 4 5 7 16 10 11 12 14
+-- variant 17 3 4 5 7 16 10 13 14
+-- variant 17 3 4 5 7 16 10 14
+-- variant 17 3 4 5 7 10 11 12 13 14
+-- variant 17 3 4 5 7 10 11 12 14
+-- variant 17 3 4 5 7 10 13 14
+-- variant 17 3 4 5 7 10 14
+-- variant 17 3 4 6 7 8 9 10 11 12 13 14
+-- variant 17 3 4 6 7 8 9 10 11 12 14
+-- variant 17 3 4 6 7 8 9 10 13 14
+-- variant 17 3 4 6 7 8 9 10 14
+-- variant 17 3 4 6 7 8 10 11 12 13 14
+-- variant 17 3 4 6 7 8 10 11 12 14
+-- variant 17 3 4 6 7 8 10 13 14
+-- variant 17 3 4 6 7 8 10 14
+-- variant 17 3 4 6 7 15 10 11 12 13 14
+-- variant 17 3 4 6 7 15 10 11 12 14
+-- variant 17 3 4 6 7 15 10 13 14
+-- variant 17 3 4 6 7 15 10 14
+-- variant 17 3 4 6 7 16 10 11 12 13 14
+-- variant 17 3 4 6 7 16 10 11 12 14
+-- variant 17 3 4 6 7 16 10 13 14
+-- variant 17 3 4 6 7 16 10 14
+-- variant 17 3 4 6 7 10 11 12 13 14
+-- variant 17 3 4 6 7 10 11 12 14
+-- variant 17 3 4 6 7 10 13 14
+-- variant 17 3 4 6 7 10 14
+-- variant 17 3 4 7 8 9 10 11 12 13 14
+-- variant 17 3 4 7 8 9 10 11 12 14
+-- variant 17 3 4 7 8 9 10 13 14
+-- variant 17 3 4 7 8 9 10 14
+-- variant 17 3 4 7 8 10 11 12 13 14
+-- variant 17 3 4 7 8 10 11 12 14
+-- variant 17 3 4 7 8 10 13 14
+-- variant 17 3 4 7 8 10 14
+-- variant 17 3 4 7 15 10 11 12 13 14
+-- variant 17 3 4 7 15 10 11 12 14
+-- variant 17 3 4 7 15 10 13 14
+-- variant 17 3 4 7 15 10 14
+-- variant 17 3 4 7 16 10 11 12 13 14
+-- variant 17 3 4 7 16 10 11 12 14
+-- variant 17 3 4 7 16 10 13 14
+-- variant 17 3 4 7 16 10 14
+-- variant 17 3 4 7 10 11 12 13 14
+-- variant 17 3 4 7 10 11 12 14
+-- variant 17 3 4 7 10 13 14
+-- variant 17 3 4 7 10 14
+-- variant 17 3 5 6 7 8 9 10 11 12 13 14
+-- variant 17 3 5 6 7 8 9 10 11 12 14
+-- variant 17 3 5 6 7 8 9 10 13 14
+-- variant 17 3 5 6 7 8 9 10 14
+-- variant 17 3 5 6 7 8 10 11 12 13 14
+-- variant 17 3 5 6 7 8 10 11 12 14
+-- variant 17 3 5 6 7 8 10 13 14
+-- variant 17 3 5 6 7 8 10 14
+-- variant 17 3 5 6 7 15 10 11 12 13 14
+-- variant 17 3 5 6 7 15 10 11 12 14
+-- variant 17 3 5 6 7 15 10 13 14
+-- variant 17 3 5 6 7 15 10 14
+-- variant 17 3 5 6 7 16 10 11 12 13 14
+-- variant 17 3 5 6 7 16 10 11 12 14
+-- variant 17 3 5 6 7 16 10 13 14
+-- variant 17 3 5 6 7 16 10 14
+-- variant 17 3 5 6 7 10 11 12 13 14
+-- variant 17 3 5 6 7 10 11 12 14
+-- variant 17 3 5 6 7 10 13 14
+-- variant 17 3 5 6 7 10 14
+-- variant 17 3 5 7 8 9 10 11 12 13 14
+-- variant 17 3 5 7 8 9 10 11 12 14
+-- variant 17 3 5 7 8 9 10 13 14
+-- variant 17 3 5 7 8 9 10 14
+-- variant 17 3 5 7 8 10 11 12 13 14
+-- variant 17 3 5 7 8 10 11 12 14
+-- variant 17 3 5 7 8 10 13 14
+-- variant 17 3 5 7 8 10 14
+-- variant 17 3 5 7 15 10 11 12 13 14
+-- variant 17 3 5 7 15 10 11 12 14
+-- variant 17 3 5 7 15 10 13 14
+-- variant 17 3 5 7 15 10 14
+-- variant 17 3 5 7 16 10 11 12 13 14
+-- variant 17 3 5 7 16 10 11 12 14
+-- variant 17 3 5 7 16 10 13 14
+-- variant 17 3 5 7 16 10 14
+-- variant 17 3 5 7 10 11 12 13 14
+-- variant 17 3 5 7 10 11 12 14
+-- variant 17 3 5 7 10 13 14
+-- variant 17 3 5 7 10 14
+-- variant 17 3 6 7 8 9 10 11 12 13 14
+-- variant 17 3 6 7 8 9 10 11 12 14
+-- variant 17 3 6 7 8 9 10 13 14
+-- variant 17 3 6 7 8 9 10 14
+-- variant 17 3 6 7 8 10 11 12 13 14
+-- variant 17 3 6 7 8 10 11 12 14
+-- variant 17 3 6 7 8 10 13 14
+-- variant 17 3 6 7 8 10 14
+-- variant 17 3 6 7 15 10 11 12 13 14
+-- variant 17 3 6 7 15 10 11 12 14
+-- variant 17 3 6 7 15 10 13 14
+-- variant 17 3 6 7 15 10 14
+-- variant 17 3 6 7 16 10 11 12 13 14
+-- variant 17 3 6 7 16 10 11 12 14
+-- variant 17 3 6 7 16 10 13 14
+-- variant 17 3 6 7 16 10 14
+-- variant 17 3 6 7 10 11 12 13 14
+-- variant 17 3 6 7 10 11 12 14
+-- variant 17 3 6 7 10 13 14
+-- variant 17 3 6 7 10 14
+-- variant 17 3 7 8 9 10 11 12 13 14
+-- variant 17 3 7 8 9 10 11 12 14
+-- variant 17 3 7 8 9 10 13 14
+-- variant 17 3 7 8 9 10 14
+-- variant 17 3 7 8 10 11 12 13 14
+-- variant 17 3 7 8 10 11 12 14
+-- variant 17 3 7 8 10 13 14
+-- variant 17 3 7 8 10 14
+-- variant 17 3 7 15 10 11 12 13 14
+-- variant 17 3 7 15 10 11 12 14
+-- variant 17 3 7 15 10 13 14
+-- variant 17 3 7 15 10 14
+-- variant 17 3 7 16 10 11 12 13 14
+-- variant 17 3 7 16 10 11 12 14
+-- variant 17 3 7 16 10 13 14
+-- variant 17 3 7 16 10 14
+-- variant 17 3 7 10 11 12 13 14
+-- variant 17 3 7 10 11 12 14
+-- variant 17 3 7 10 13 14
+-- variant 17 3 7 10 14
+-- variant 17 4 6 7 8 9 10 11 12 13 14
+-- variant 17 4 6 7 8 9 10 11 12 14
+-- variant 17 4 6 7 8 9 10 13 14
+-- variant 17 4 6 7 8 9 10 14
+-- variant 17 4 6 7 8 10 11 12 13 14
+-- variant 17 4 6 7 8 10 11 12 14
+-- variant 17 4 6 7 8 10 13 14
+-- variant 17 4 6 7 8 10 14
+-- variant 17 4 6 7 15 10 11 12 13 14
+-- variant 17 4 6 7 15 10 11 12 14
+-- variant 17 4 6 7 15 10 13 14
+-- variant 17 4 6 7 15 10 14
+-- variant 17 4 6 7 16 10 11 12 13 14
+-- variant 17 4 6 7 16 10 11 12 14
+-- variant 17 4 6 7 16 10 13 14
+-- variant 17 4 6 7 16 10 14
+-- variant 17 4 6 7 10 11 12 13 14
+-- variant 17 4 6 7 10 11 12 14
+-- variant 17 4 6 7 10 13 14
+-- variant 17 4 6 7 10 14
+-- variant 17 4 7 8 9 10 11 12 13 14
+-- variant 17 4 7 8 9 10 11 12 14
+-- variant 17 4 7 8 9 10 13 14
+-- variant 17 4 7 8 9 10 14
+-- variant 17 4 7 8 10 11 12 13 14
+-- variant 17 4 7 8 10 11 12 14
+-- variant 17 4 7 8 10 13 14
+-- variant 17 4 7 8 10 14
+-- variant 17 4 7 15 10 11 12 13 14
+-- variant 17 4 7 15 10 11 12 14
+-- variant 17 4 7 15 10 13 14
+-- variant 17 4 7 15 10 14
+-- variant 17 4 7 16 10 11 12 13 14
+-- variant 17 4 7 16 10 11 12 14
+-- variant 17 4 7 16 10 13 14
+-- variant 17 4 7 16 10 14
+-- variant 17 4 7 10 11 12 13 14
+-- variant 17 4 7 10 11 12 14
+-- variant 17 4 7 10 13 14
+-- variant 17 4 7 10 14
+-- variant 17 6 7 8 9 10 11 12 13 14
+-- variant 17 6 7 8 9 10 11 12 14
+-- variant 17 6 7 8 9 10 13 14
+-- variant 17 6 7 8 9 10 14
+-- variant 17 6 7 8 10 11 12 13 14
+-- variant 17 6 7 8 10 11 12 14
+-- variant 17 6 7 8 10 13 14
+-- variant 17 6 7 8 10 14
+-- variant 17 6 7 15 10 11 12 13 14
+-- variant 17 6 7 15 10 11 12 14
+-- variant 17 6 7 15 10 13 14
+-- variant 17 6 7 15 10 14
+-- variant 17 6 7 16 10 11 12 13 14
+-- variant 17 6 7 16 10 11 12 14
+-- variant 17 6 7 16 10 13 14
+-- variant 17 6 7 16 10 14
+-- variant 17 6 7 10 11 12 13 14
+-- variant 17 6 7 10 11 12 14
+-- variant 17 6 7 10 13 14
+-- variant 17 6 7 10 14
+-- variant 17 7 8 9 10 11 12 13 14
+-- variant 17 7 8 9 10 11 12 14
+-- variant 17 7 8 9 10 13 14
+-- variant 17 7 8 9 10 14
+-- variant 17 7 8 10 11 12 13 14
+-- variant 17 7 8 10 11 12 14
+-- variant 17 7 8 10 13 14
+-- variant 17 7 8 10 14
+-- variant 17 7 15 10 11 12 13 14
+-- variant 17 7 15 10 11 12 14
+-- variant 17 7 15 10 13 14
+-- variant 17 7 15 10 14
+-- variant 17 7 16 10 11 12 13 14
+-- variant 17 7 16 10 11 12 14
+-- variant 17 7 16 10 13 14
+-- variant 17 7 16 10 14
+-- variant 17 7 10 11 12 13 14
+-- variant 17 7 10 11 12 14
+-- variant 17 7 10 13 14
+-- variant 17 7 10 14
+-- variant 3 4 6 7 8 9 11 12 14
+-- variant 3 4 6 7 8 9 14
+-- variant 3 4 6 7 8 11 12 14
+-- variant 3 4 6 7 8 14
+-- variant 3 4 6 7 15 11 12 14
+-- variant 3 4 6 7 15 14
+-- variant 3 4 6 7 16 11 12 14
+-- variant 3 4 6 7 16 14
+-- variant 3 4 6 7 11 12 14
+-- variant 3 4 6 7 14
+-- variant 3 4 6 8 9 11 12 14
+-- variant 3 4 6 8 9 14
+-- variant 3 4 6 8 11 12 14
+-- variant 3 4 6 8 14
+-- variant 3 4 6 15 11 12 14
+-- variant 3 4 6 15 14
+-- variant 3 4 6 16 11 12 14
+-- variant 3 4 6 16 14
+-- variant 3 4 6 11 12 14
+-- variant 3 4 6 14
+-- variant 3 4 7 8 9 11 12 14
+-- variant 3 4 7 8 9 14
+-- variant 3 4 7 8 11 12 14
+-- variant 3 4 7 8 14
+-- variant 3 4 7 15 11 12 14
+-- variant 3 4 7 15 14
+-- variant 3 4 7 16 11 12 14
+-- variant 3 4 7 16 14
+-- variant 3 4 7 11 12 14
+-- variant 3 4 7 14
+-- variant 3 4 8 9 11 12 14
+-- variant 3 4 8 9 14
+-- variant 3 4 8 11 12 14
+-- variant 3 4 8 14
+-- variant 3 4 15 11 12 14
+-- variant 3 4 15 14
+-- variant 3 4 16 11 12 14
+-- variant 3 4 16 14
+-- variant 3 4 11 12 14
+-- variant 3 4 14
+-- variant 3 6 7 8 9 11 12 14
+-- variant 3 6 7 8 9 14
+-- variant 3 6 7 8 11 12 14
+-- variant 3 6 7 8 14
+-- variant 3 6 7 15 11 12 14
+-- variant 3 6 7 15 14
+-- variant 3 6 7 16 11 12 14
+-- variant 3 6 7 16 14
+-- variant 3 6 7 11 12 14
+-- variant 3 6 7 14
+-- variant 3 6 8 9 11 12 14
+-- variant 3 6 8 9 14
+-- variant 3 6 8 11 12 14
+-- variant 3 6 8 14
+-- variant 3 6 15 11 12 14
+-- variant 3 6 15 14
+-- variant 3 6 16 11 12 14
+-- variant 3 6 16 14
+-- variant 3 6 11 12 14
+-- variant 3 6 14
+-- variant 3 7 8 9 11 12 14
+-- variant 3 7 8 9 14
+-- variant 3 7 8 11 12 14
+-- variant 3 7 8 14
+-- variant 3 7 15 11 12 14
+-- variant 3 7 15 14
+-- variant 3 7 16 11 12 14
+-- variant 3 7 16 14
+-- variant 3 7 11 12 14
+-- variant 3 7 14
+-- variant 3 8 9 11 12 14
+-- variant 3 8 9 14
+-- variant 3 8 11 12 14
+-- variant 3 8 14
+-- variant 3 15 11 12 14
+-- variant 3 15 14
+-- variant 3 16 11 12 14
+-- variant 3 16 14
+-- variant 3 11 12 14
+-- variant 3 14
+-- variant 4 6 7 8 9 11 12 14
+-- variant 4 6 7 8 9 14
+-- variant 4 6 7 8 11 12 14
+-- variant 4 6 7 8 14
+-- variant 4 6 7 15 11 12 14
+-- variant 4 6 7 15 14
+-- variant 4 6 7 16 11 12 14
+-- variant 4 6 7 16 14
+-- variant 4 6 7 11 12 14
+-- variant 4 6 7 14
+-- variant 4 6 8 9 11 12 14
+-- variant 4 6 8 9 14
+-- variant 4 6 8 11 12 14
+-- variant 4 6 8 14
+-- variant 4 6 15 11 12 14
+-- variant 4 6 15 14
+-- variant 4 6 16 11 12 14
+-- variant 4 6 16 14
+-- variant 4 6 11 12 14
+-- variant 4 6 14
+-- variant 4 7 8 9 11 12 14
+-- variant 4 7 8 9 14
+-- variant 4 7 8 11 12 14
+-- variant 4 7 8 14
+-- variant 4 7 15 11 12 14
+-- variant 4 7 15 14
+-- variant 4 7 16 11 12 14
+-- variant 4 7 16 14
+-- variant 4 7 11 12 14
+-- variant 4 7 14
+-- variant 4 8 9 11 12 14
+-- variant 4 8 9 14
+-- variant 4 8 11 12 14
+-- variant 4 8 14
+-- variant 4 15 11 12 14
+-- variant 4 15 14
+-- variant 4 16 11 12 14
+-- variant 4 16 14
+-- variant 4 11 12 14
+-- variant 4 14
+-- variant 6 7 8 9 11 12 14
+-- variant 6 7 8 9 14
+-- variant 6 7 8 11 12 14
+-- variant 6 7 8 14
+-- variant 6 7 15 11 12 14
+-- variant 6 7 15 14
+-- variant 6 7 16 11 12 14
+-- variant 6 7 16 14
+-- variant 6 7 11 12 14
+-- variant 6 7 14
+-- variant 6 8 9 11 12 14
+-- variant 6 8 9 14
+-- variant 6 8 11 12 14
+-- variant 6 8 14
+-- variant 6 15 11 12 14
+-- variant 6 15 14
+-- variant 6 16 11 12 14
+-- variant 6 16 14
+-- variant 6 11 12 14
+-- variant 6 14
+-- variant 7 8 9 11 12 14
+-- variant 7 8 9 14
+-- variant 7 8 11 12 14
+-- variant 7 8 14
+-- variant 7 15 11 12 14
+-- variant 7 15 14
+-- variant 7 16 11 12 14
+-- variant 7 16 14
+-- variant 7 11 12 14
+-- variant 7 14
+-- variant 8
+-- variant 8 9
+-- variant 8 9 11 12 14
+-- variant 8 9 14
+-- variant 8 11 12 14
+-- variant 8 14
+-- variant 15
+-- variant 15 11 12 14
+-- variant 15 14
+-- variant 16
+-- variant 16 11 12 14
+-- variant 16 14
+-- variant 11 12 14
+-- variant 14

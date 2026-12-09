@@ -320,8 +320,9 @@ impl Drop for AuthorityLockGuard {
 /// locks in reverse order if any step refuses.
 #[derive(Debug)]
 pub struct MultiRoleLockGuard {
-    // Field order guarantees reverse drop order on early return or drop:
-    // collector_lease -> authority_lock -> state_lock.
+    // Rust drops fields in declaration order, so the explicit `Drop` below releases
+    // collector_lease -> authority_lock -> state_lock. On an early return in `try_acquire`,
+    // the already-taken locals drop in reverse declaration order.
     pub state_lock: Option<StateLock>,
     pub authority_lock: Option<AuthorityLockGuard>,
     pub collector_lease: Option<CaptureLease>,
