@@ -1038,7 +1038,8 @@ unreadable stored report is left out of status rather than failing it.
 | Admitted, launching | `starting` | `false` | `null` |
 | Running, not yet registered on the bus | `working` | `false` | `null` |
 | Running and registered | `working` (or the turn's state) | `true` | `team_…` address |
-| Registered, after an interrupt whose turn is unknown | `unknown` or `working` | `true` (`ready_for_work: false`) | `team_…` address |
+| Registered, after an interrupt whose turn is unknown | `unknown` | `false` (`ready_for_work: false`) | `team_…` address |
+| The same, after serve re-adopts the live supervisor | `working` | `true` (`ready_for_work: false`) | `team_…` address |
 | Running while the bus reconnects | `working` (or the turn's state) | `false` | `null` |
 | Running without a configured bus | `working` (or the turn's state) | `false` | `null` |
 | Running, registration refused | `working` (or the turn's state) | `false` | `null`, with `registration` |
@@ -1088,9 +1089,13 @@ carries the `replacement` record (`repo_identity`, `worktree`, `base_revision`,
 
 The interrupt record and `ready_for_work` are planned and not yet released.
 
-`ready` says only that the teammate is registered on the bus. It stays `true`
-while a turn is unknown after an interrupt, so it never means "ready for new
-work". `StatusReport` carries a separate `ready_for_work`, which is `true` only
+`ready` says only that the teammate is registered on the bus, so it never
+means "ready for new work". After an interrupt leaves the turn unknown, `ready`
+reads `false`, because the execution is marked unknown. It reads `true` again
+once serve re-adopts the still-live supervisor, while `ready_for_work` stays
+`false` throughout. After that re-adoption, a protocol-cancelled session's
+`state` reads `working`. A viewer that shows Unknown or Recover after an
+interrupt must take that from `interrupt`, not from `state`. `StatusReport` carries a separate `ready_for_work`, which is `true` only
 when `ready` is `true`, the state is `background`, no turn is active, and this
 generation has no open interrupt; it is absent when `false`. An executor with no
 `bus` never reports `ready_for_work`.

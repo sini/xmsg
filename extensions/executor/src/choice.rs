@@ -228,6 +228,7 @@ impl Journal {
         }
         let generation = i64::try_from(native.identity.generation).map_err(storage)?;
         let (state, active): (String, Option<String>) = tx
+            // A second guard: after a generation bump the live-turn check below also refuses.
             .query_row(
                 "SELECT state,active_turn FROM sessions WHERE id=?1 AND generation=?2",
                 params![native.identity.session_id, generation],
