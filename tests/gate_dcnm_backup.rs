@@ -781,6 +781,7 @@ mod history_oracles {
         fs::create_dir_all(&marked_ca_dir).unwrap();
         fs::set_permissions(&marked_ca_dir, fs::Permissions::from_mode(0o700)).unwrap();
         let out = Command::new(bin)
+            .env("HOME", &home)
             .args([
                 "serve",
                 "--listen",
