@@ -869,43 +869,69 @@ mod history_oracles {
 
     #[test]
     fn p1_real_upgraded_node_schema_is_in_catalog() {
-        let primary = SchemaCatalog::current().unwrap().variants["primary"].clone();
+        let catalog = SchemaCatalog::current().unwrap();
         let fresh = Connection::open_in_memory().unwrap();
         xmsg::storage::init_db(&fresh).unwrap();
-        assert!(
-            primary.contains(&schema_fingerprint(&fresh).unwrap()),
-            "control: a fresh primary must be in the catalog"
-        );
+        catalog.verify_schema("primary", &fresh).unwrap();
 
         // Upgrading the real node to this build is this build's `init_db` on its schema.
         let node = Connection::open_in_memory().unwrap();
         node.execute_batch(UPGRADED_NODE_SCHEMA).unwrap();
         xmsg::storage::init_db(&node).unwrap();
-        let ddl = |c: &Connection| -> std::collections::BTreeMap<String, String> {
-            c.prepare("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL")
-                .unwrap()
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-                .unwrap()
-                .map(Result::unwrap)
-                .collect()
-        };
-        let (a, b) = (ddl(&fresh), ddl(&node));
-        let differ: Vec<_> = a
-            .keys()
-            .chain(b.keys())
-            .filter(|k| a.get(*k) != b.get(*k))
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        // Positive control that the fixture is a migrated node, not a fresh one.
-        assert!(
-            differ.len() >= 8,
-            "fixture differs from fresh only in {differ:?}"
+        // Positive control that the fixture is a migrated node: its stored SQL differs from fresh.
+        assert_ne!(
+            schema_fingerprint(&node).unwrap(),
+            schema_fingerprint(&fresh).unwrap()
         );
-        assert!(
-            primary.contains(&schema_fingerprint(&node).unwrap()),
-            "real upgraded node refused by SchemaCatalog; objects differing from fresh: {differ:?}"
-        );
+        catalog.verify_schema("primary", &node).unwrap();
+    }
+
+    fn fresh_primary_with(sql: &str) -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        xmsg::storage::init_db(&c).unwrap();
+        c.execute_batch(sql).unwrap();
+        c
+    }
+
+    #[test]
+    fn q3_structural_catalog_refuses_tampered_primary_schemas() {
+        let catalog = SchemaCatalog::current().unwrap();
+        for (arm, sql, named) in [
+            (
+                "extra table",
+                "CREATE TABLE unexpected_extra(x INTEGER)",
+                "table unexpected_extra",
+            ),
+            (
+                "extra column",
+                "ALTER TABLE pairing_grants ADD COLUMN smuggled TEXT",
+                "column pairing_grants.smuggled",
+            ),
+            (
+                "dropped column",
+                "ALTER TABLE session_activity_meta DROP COLUMN revision",
+                "column session_activity_meta.revision",
+            ),
+            (
+                "dropped index",
+                "DROP INDEX executor_forward_audit_class_at",
+                "index executor_forward_audit_class_at",
+            ),
+            (
+                "index on other columns",
+                "DROP INDEX executor_forward_audit_class_at;
+                 CREATE INDEX executor_forward_audit_class_at ON executor_forward_audit(at, class);",
+                "index executor_forward_audit_class_at columns",
+            ),
+        ] {
+            let err = catalog
+                .verify_schema("primary", &fresh_primary_with(sql))
+                .unwrap_err();
+            assert!(
+                matches!(&err, BackupError::SchemaCatalogMismatch { detail, .. } if detail.contains(named)),
+                "{arm}: {err}"
+            );
+        }
     }
 
     fn sealed_root_with_ca_dir() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
@@ -1192,5 +1218,57 @@ mod history_oracles {
         fs::remove_file(sealed.join("primary.history")).unwrap();
         assert!(l.resume().is_err());
         assert!(l.inspect("set-1").is_err());
+    }
+
+    /// Publishes a linked receipt past the selector: `phase`, `operation_id` and `set_id` as
+    /// given, with no members, as only a writer inside the marker directory could.
+    fn craft_next_receipt(root: &Path, phase: u8, operation_id: &str, set_id: &str) {
+        let put = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u32).to_be_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        let marker = root.join(SEALED_HISTORY_MARKER);
+        let sel = fs::read(marker.join("selector")).unwrap();
+        let seq = u64::from_be_bytes(sel[22..30].try_into().unwrap());
+        let mut r = b"XHST\x02\x01".to_vec();
+        r.extend_from_slice(&sel[6..22]);
+        r.extend_from_slice(&(seq + 1).to_be_bytes());
+        r.extend_from_slice(&sel[30..62]);
+        put(&mut r, operation_id);
+        put(&mut r, set_id);
+        r.push(phase);
+        r.extend_from_slice(&[0u8; 32]);
+        r.extend_from_slice(&0u32.to_be_bytes());
+        r.push(0);
+        let path = marker.join(format!("{:020}.receipt", seq + 1));
+        fs::write(&path, &r).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn v1_crafted_import_pending_for_a_committed_set_is_not_adopted() {
+        let l = Ledger::new();
+        l.import("set-1", &mut |_| Ok(())).unwrap();
+        assert_eq!(l.inspect("set-1").unwrap(), 1, "control: set-1 committed");
+        craft_next_receipt(&l.root, Phase::ImportPending as u8, "import-set-1", "set-1");
+        assert!(
+            l.resume().is_err(),
+            "receipt naming a committed set adopted"
+        );
+        assert!(l.root.join("sets/set-1/primary.history").exists());
+        assert!(!l.root.join("rolled-back").exists());
+
+        // A pending import for a set that is not committed, with the importer's operation ID,
+        // is still adopted and rolled back (positive control for the same crafted shape).
+        let l = Ledger::new();
+        l.import("set-1", &mut |_| Ok(())).unwrap();
+        craft_next_receipt(&l.root, Phase::ImportPending as u8, "import-set-2", "set-2");
+        assert_eq!(l.resume().unwrap(), Phase::RolledBack);
+        assert_eq!(l.inspect("set-1").unwrap(), 1);
+
+        // A foreign operation ID is refused.
+        let l = Ledger::new();
+        craft_next_receipt(&l.root, Phase::ImportPending as u8, "other-op", "set-3");
+        assert!(l.resume().is_err());
     }
 }
