@@ -1097,9 +1097,24 @@ while a turn is unknown after an interrupt, so it never means "ready for new
 work". `StatusReport` carries a separate `ready_for_work`, which is `true` only
 when `ready` is `true`, the state is `background`, no turn is active, and this
 generation has no open interrupt; it is absent when `false`. An executor with no
-`bus` never reports `ready_for_work`. A Mission Control older than these fields
-reads a status that carries them as malformed, so Mission Control is updated
-before an executor that reports them.
+`bus` never reports `ready_for_work`.
+
+**Rollout order.** These fields are new on the status wire, and they don't
+depend on the `typed_choices` flag. An idle executor that is ready for work
+reports `ready_for_work: true` with no interrupt at all, and any interrupt
+reports `interrupt`. Status readers decode strictly, so a reader older than the
+fields refuses such a status, and the node becomes unreadable to it. Deploy the
+readers first: Mission Control and the observe collector share one decoder,
+which accepts the fields. Only then deploy any executor that emits them. Keep the
+tolerant reader through any rollback while a new executor might still emit the
+fields.
+
+| Reader | Executor | Result |
+|---|---|---|
+| New | Older (fields absent) | Accepted, read as not ready for work |
+| New | New, idle and ready, typed choices off | Accepted |
+| New | New, interrupted | Accepted |
+| Older | New, idle and ready | Refused: the expected negative the rollout order avoids |
 
 Each `interrupt` writes a durable record, and `StatusReport.interrupt` reads it
 back as `{ turn_id, state }` (absent when the generation has none). It survives

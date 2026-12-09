@@ -2089,6 +2089,54 @@ mod tests {
         }
     }
 
+    /// Reader x executor rollout for the executor's interrupt record and `ready_for_work`.
+    fn executor_status_rollout_matrix(raw: &str) {
+        let row = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut reply: serde_json::Value = serde_json::from_str(raw).unwrap();
+            edit(&mut reply["list"]["sessions"][0]["status"]);
+            serde_json::from_value::<ControlReply>(reply)
+        };
+        // (1) This reader, an executor that predates the fields.
+        let old_executor = row(&|status| {
+            assert!(status.get("ready_for_work").is_none() && status.get("interrupt").is_none());
+        });
+        assert!(
+            old_executor.is_ok_and(|reply| !reply.list.unwrap().sessions[0].status.ready_for_work),
+            "a status without the new fields was refused or read as ready for work"
+        );
+        // (2) This reader, a new idle executor ready for work, typed choices off.
+        let idle = row(&|status| {
+            status["state"] = serde_json::json!("background");
+            status["ready"] = serde_json::json!(true);
+            status["address"] = serde_json::json!("team_a@node");
+            status["ready_for_work"] = serde_json::json!(true);
+        });
+        assert!(
+            idle.is_ok_and(|reply| reply.list.unwrap().sessions[0].status.ready_for_work),
+            "an idle new executor's ready_for_work made the list unreadable or was lost"
+        );
+        // (3) This reader, an interrupted row from a new executor.
+        let interrupted = row(&|status| {
+            status["state"] = serde_json::json!("unknown");
+            status["interrupt"] =
+                serde_json::json!({"turn_id":"turn-2","state":"protocol_cancelled"});
+        });
+        assert!(
+            interrupted.is_ok(),
+            "an executor's interrupt record made the list unreadable"
+        );
+        // (4) Expected negative: a strict reader refuses a status field it does not know, which
+        // is what a reader older than these fields does with a new executor's ready_for_work.
+        // Readers deploy before any executor that emits them.
+        let unknown_to_reader = row(&|status| {
+            status["ready_for_work_next"] = serde_json::json!(true);
+        });
+        assert!(
+            unknown_to_reader.is_err(),
+            "the strict status decoder accepted a field it does not know"
+        );
+    }
+
     #[test]
     fn lc10_executor_lifecycle_vectors_and_socket_decode() {
         let raw = include_str!("../../tests/vectors/executor-lifecycle/v1/list_reply.json");
@@ -2153,14 +2201,7 @@ mod tests {
             Ok(Some(3)),
             "a session's dropped-observation count made the list unreadable or was lost"
         );
-        let mut interrupted: serde_json::Value = serde_json::from_str(raw).unwrap();
-        let status = &mut interrupted["list"]["sessions"][0]["status"];
-        status["interrupt"] = serde_json::json!({"turn_id":"turn-2","state":"protocol_cancelled"});
-        status["ready_for_work"] = serde_json::json!(false);
-        assert!(
-            serde_json::from_value::<ControlReply>(interrupted).is_ok(),
-            "an executor's interrupt record or ready_for_work made the list unreadable"
-        );
+        executor_status_rollout_matrix(raw);
 
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().canonicalize().unwrap().join("lifecycle.sock");
