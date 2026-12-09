@@ -917,7 +917,7 @@ pub async fn run_agent_server_with_listener(
                                                 ))
                                             .then_some(crate::activity::OwnerProof {
                                                 pid,
-                                                started_at: entry.started_at,
+                                                started_at: st.parse::<u64>().unwrap_or(0),
                                             })
                                         })
                                     });
@@ -3126,8 +3126,12 @@ pub fn run_claude_hook(input: &str, agent_sock: Option<&Path>) -> Result<String,
                 false,
                 None,
             ) {
-                if let Ok(val) = serde_json::to_value(&frame) {
-                    send_lifecycle_frame(&val);
+                if let Ok(sock) = resolve_sock() {
+                    let _ = crate::activity::hook::send_frame_with_deadline(
+                        &sock,
+                        &frame,
+                        std::time::Instant::now() + std::time::Duration::from_millis(500),
+                    );
                 }
             }
             Ok("{}".to_string())

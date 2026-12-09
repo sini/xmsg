@@ -227,6 +227,11 @@ path = "tests/gate_ha9_agy.rs"
 required-features = ["daemon"]
 
 [[test]]
+name = "gate_ha9_claude"
+path = "tests/gate_ha9_claude.rs"
+required-features = ["daemon"]
+
+[[test]]
 name = "gate_ha9_codex"
 path = "tests/gate_ha9_codex.rs"
 required-features = ["daemon"]

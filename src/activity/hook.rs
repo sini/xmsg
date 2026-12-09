@@ -159,7 +159,10 @@ fn normalize_claude(v: &Value, correlated: bool) -> Option<ActivityFrame> {
                     )
                 })
             });
-            let stop_hook_active_ok = v.get("stop_hook_active").is_none_or(Value::is_boolean);
+            // P2: `stop_hook_active: true` means a stop hook is driving continuation; fail closed.
+            let stop_hook_active_ok = v
+                .get("stop_hook_active")
+                .is_none_or(|val| val == &Value::Bool(false));
             if known_stop_fields && stop_hook_active_ok {
                 if let Some(tasks) = v.get("background_tasks").and_then(Value::as_array) {
                     let active = tasks.iter().any(|t| {

@@ -775,14 +775,14 @@ export const FEATURES: Record<string, FeatureEntry> = {
 	},
 	'xmsg.awaited-reply': {
 		id: 'xmsg.awaited-reply',
-		title: 'Awaited-reply stall and errored-turn notices (Codex and Antigravity)',
+		title: 'Awaited-reply stall and errored-turn notices (Codex, Antigravity, and Claude Code)',
 		owner: 'sini',
 		evidence: [
 			{ path: 'src/awaited_reply.rs', anchor: 'pub async fn run' },
 			{ path: 'src/surface.rs', anchor: 'pub(crate) fn release_awaited' },
 		],
 		plannedSince: '2026-12-08',
-		note: 'Opt-in awaits_reply tracking, release_awaited close, and sender-only stall/error notices for unmanaged Codex roots and registered Antigravity sessions.',
+		note: 'Opt-in awaits_reply tracking, release_awaited close, and sender-only stall/error notices for unmanaged Codex roots, registered Antigravity sessions, and unmanaged Claude Code roots.',
 	},
 };
 

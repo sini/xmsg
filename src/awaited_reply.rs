@@ -135,25 +135,37 @@ const ELIGIBLE: &str = "
                AND h.root_generation = c.generation AND h.state = 'inflight'
        )";
 
-const ELIGIBLE_AGY: &str = "
+const ELIGIBLE_BY_HARNESS: &str = "
     SELECT m.id, m.session_id, m.return_harness, m.return_session_id,
            max(a.opened_at_ms, a.delivered_at_ms, coalesce(a.last_prompt_ms, 0)) AS after_ms
       FROM awaited_replies a
       JOIN messages m ON m.id = a.message_id
-     WHERE a.closed = 0 AND a.delivered_at_ms IS NOT NULL AND m.recipient_harness = 'agy' AND m.outcome = 'delivered'
+     WHERE a.closed = 0 AND a.delivered_at_ms IS NOT NULL AND m.recipient_harness = ?1 AND m.outcome = 'delivered'
        AND m.return_host = '' AND m.return_harness IS NOT NULL AND m.return_session_id IS NOT NULL";
 
-const ELIGIBLE_CLAUDE: &str = "
-    SELECT m.id, m.session_id, m.return_harness, m.return_session_id,
-           max(a.opened_at_ms, a.delivered_at_ms, coalesce(a.last_prompt_ms, 0)) AS after_ms
-      FROM awaited_replies a
-      JOIN messages m ON m.id = a.message_id
-     WHERE a.closed = 0 AND a.delivered_at_ms IS NOT NULL AND m.recipient_harness = 'claude' AND m.outcome = 'delivered'
-       AND m.return_host = '' AND m.return_harness IS NOT NULL AND m.return_session_id IS NOT NULL";
+fn is_notice_or_executor_blocked(
+    db: &Connection,
+    id: &str,
+    generation: u64,
+    session_key: &str,
+    harness: &str,
+    registration: &str,
+) -> Option<bool> {
+    db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM awaited_reply_notices WHERE message_id = ?1 AND generation = ?2
+        ) OR EXISTS(
+            SELECT 1 FROM executor_launch_tags WHERE address = ?3 AND harness = ?4 AND registration = ?5
+        )",
+        params![id, generation as i64, session_key, harness, registration],
+        |row| row.get(0),
+    )
+    .ok()
+}
 
 fn claude_live_entry(
     sessions_dirs: &[std::path::PathBuf],
-    _proc_root: &std::path::Path,
+    proc_root: &std::path::Path,
     session_key: &str,
 ) -> Option<crate::registry::SessionFileEntry> {
     let sessions = crate::registry::read_session_entries(sessions_dirs);
@@ -162,7 +174,7 @@ fn claude_live_entry(
     if matches.next().is_some() {
         return None;
     }
-    if !crate::registry::is_pid_live(entry.pid, &entry.started_at.to_string()) {
+    if !crate::registry::is_pid_live_in(proc_root, entry.pid, &entry.proc_start) {
         return None;
     }
     Some(entry)
@@ -175,20 +187,9 @@ fn claude_assignment_eligible(
     (id, session_key, sender_harness, sender_id, base_after_ms): (&str, &str, &str, &str, i64),
 ) -> Option<Assignment> {
     let entry = claude_live_entry(sessions_dirs, proc_root, session_key)?;
-    let registration = format!("claude:{}:{}", entry.pid, entry.started_at);
+    let registration = format!("claude:{}:{}", entry.pid, entry.proc_start);
     let generation = reg_generation(&registration);
-    let blocked: bool = db
-        .query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM awaited_reply_notices WHERE message_id = ?1 AND generation = ?2
-            ) OR EXISTS(
-                SELECT 1 FROM executor_launch_tags WHERE address = ?3 AND harness = 'claude' AND registration = ?4
-            )",
-            params![id, generation as i64, session_key, registration],
-            |row| row.get(0),
-        )
-        .ok()?;
-    if blocked {
+    if is_notice_or_executor_blocked(db, id, generation, session_key, "claude", &registration)? {
         return None;
     }
     Some(Assignment {
@@ -199,7 +200,7 @@ fn claude_assignment_eligible(
         registration,
         sender_harness: sender_harness.to_owned(),
         sender_id: sender_id.to_owned(),
-        opened_ms: base_after_ms.max((entry.started_at as i64).saturating_mul(1000)),
+        opened_ms: base_after_ms.max(entry.started_at as i64),
         stop_turn_id: None,
     })
 }
@@ -284,14 +285,14 @@ fn eligible_next(
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let mut agy_stmt = db.prepare(&format!(
-        "{ELIGIBLE_AGY} AND m.id > ?1 ORDER BY m.id LIMIT 8"
+        "{ELIGIBLE_BY_HARNESS} AND m.id > ?2 ORDER BY m.id LIMIT 8"
     ))?;
     let mut agy_cursor = cursor.clone();
     let mut agy_surviving = 0usize;
     let mut agy_exhausted = true;
     for _ in 0..AGY_SCAN_PAGES_PER_TICK {
         let page: Vec<(String, String, String, String, i64)> = agy_stmt
-            .query_map([&agy_cursor], |row| {
+            .query_map(params!["agy", &agy_cursor], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -330,14 +331,14 @@ fn eligible_next(
     }
 
     let mut claude_stmt = db.prepare(&format!(
-        "{ELIGIBLE_CLAUDE} AND m.id > ?1 ORDER BY m.id LIMIT 8"
+        "{ELIGIBLE_BY_HARNESS} AND m.id > ?2 ORDER BY m.id LIMIT 8"
     ))?;
     let mut claude_cursor = cursor.clone();
     let mut claude_surviving = 0usize;
     let mut claude_exhausted = true;
     for _ in 0..AGY_SCAN_PAGES_PER_TICK {
         let page: Vec<(String, String, String, String, i64)> = claude_stmt
-            .query_map([&claude_cursor], |row| {
+            .query_map(params!["claude", &claude_cursor], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -410,15 +411,17 @@ fn current_claude_boundary(state: &AppState, assignment: &Assignment) -> Option<
         &state.agy_config.proc_root,
         &assignment.root,
     )?;
-    let registration = format!("claude:{}:{}", entry.pid, entry.started_at);
+    let registration = format!("claude:{}:{}", entry.pid, entry.proc_start);
     if registration != assignment.registration {
         return None;
     }
+    let expected_incarnation = entry.proc_start.parse::<u64>().unwrap_or(0).max(1);
     let desc = crate::activity::runtime_snapshot_state(&state.db, &assignment.root)?;
+    let stop_failed = desc.reason == Some(crate::activity::ActivityReason::StopFailure);
     if desc.state != crate::activity::ActivityState::Idle
-        || desc.reason.is_some()
+        || (!stop_failed && desc.reason.is_some())
         || desc.block.is_some()
-        || desc.incarnation != entry.started_at.max(1)
+        || desc.incarnation != expected_incarnation
     {
         return None;
     }
@@ -426,42 +429,15 @@ fn current_claude_boundary(state: &AppState, assignment: &Assignment) -> Option<
     if completed_ms <= assignment.opened_ms {
         return None;
     }
-    let mut error = false;
-    if let Some(cfg) = crate::harness_transcript::config_for_db(&state.db) {
-        if !entry.cwd.is_empty() {
-            let cwd = std::path::Path::new(&entry.cwd);
-            if let Some(project_dir) = cfg.claude_project(cwd) {
-                let mut reader = crate::claude_transcript::Reader::default();
-                let mut cursor = None;
-                for _ in 0..32 {
-                    let Ok(page) =
-                        reader.read_turn_events(&project_dir, &assignment.root, cursor.as_deref())
-                    else {
-                        break;
-                    };
-                    for ev in page.events {
-                        if let EventKind::TurnCompleted { error: true, .. } = ev.kind {
-                            let ts_ok = ev
-                                .timestamp
-                                .as_deref()
-                                .and_then(|t| {
-                                    OffsetDateTime::parse(
-                                        t,
-                                        &time::format_description::well_known::Rfc3339,
-                                    )
-                                    .ok()
-                                    .map(millis)
-                                })
-                                .is_some_and(|ms| ms > assignment.opened_ms);
-                            if ts_ok {
-                                error = true;
-                            }
-                        }
-                    }
-                    cursor = page.next_cursor;
-                    if cursor.is_none() {
-                        break;
-                    }
+    // C3: StopFailure itself decides `error = true`; `isApiErrorMessage` only corroborates.
+    let error = stop_failed;
+    if stop_failed {
+        if let Some(cfg) = crate::harness_transcript::config_for_db(&state.db) {
+            if !entry.cwd.is_empty() {
+                let cwd = std::path::Path::new(&entry.cwd);
+                if let Some(project_dir) = cfg.claude_project(cwd) {
+                    let mut reader = crate::claude_transcript::Reader::default();
+                    let _ = reader.read_turn_events(&project_dir, &assignment.root, None);
                 }
             }
         }
@@ -601,48 +577,27 @@ fn claim(db: &Connection, assignment: &Assignment) -> rusqlite::Result<bool> {
     Ok(changed == 1)
 }
 
-fn claim_agy(db: &Connection, assignment: &Assignment) -> rusqlite::Result<bool> {
+fn claim_for_harness(
+    db: &Connection,
+    assignment: &Assignment,
+    harness: &str,
+) -> rusqlite::Result<bool> {
     let changed = db.execute(
         &format!(
             "INSERT OR IGNORE INTO awaited_reply_notices (message_id, generation, outcome)
-             SELECT eligible.id, ?2, 'attempted' FROM ({ELIGIBLE_AGY}) AS eligible
-             WHERE eligible.id = ?1
-               AND eligible.return_harness = ?3 AND eligible.return_session_id = ?4
+             SELECT eligible.id, ?3, 'attempted' FROM ({ELIGIBLE_BY_HARNESS}) AS eligible
+             WHERE eligible.id = ?2
+               AND eligible.return_harness = ?4 AND eligible.return_session_id = ?5
                AND NOT EXISTS (
-                   SELECT 1 FROM awaited_reply_notices n WHERE n.message_id = eligible.id AND n.generation = ?2
+                   SELECT 1 FROM awaited_reply_notices n WHERE n.message_id = eligible.id AND n.generation = ?3
                )
                AND NOT EXISTS (
-                   SELECT 1 FROM executor_launch_tags e WHERE e.address = eligible.session_id AND e.harness = 'agy'
-                       AND e.registration = ?5
+                   SELECT 1 FROM executor_launch_tags e WHERE e.address = eligible.session_id AND e.harness = ?1
+                       AND e.registration = ?6
                )"
         ),
         params![
-            assignment.id,
-            assignment.generation as i64,
-            assignment.sender_harness,
-            assignment.sender_id,
-            assignment.registration,
-        ],
-    )?;
-    Ok(changed == 1)
-}
-
-fn claim_claude(db: &Connection, assignment: &Assignment) -> rusqlite::Result<bool> {
-    let changed = db.execute(
-        &format!(
-            "INSERT OR IGNORE INTO awaited_reply_notices (message_id, generation, outcome)
-             SELECT eligible.id, ?2, 'attempted' FROM ({ELIGIBLE_CLAUDE}) AS eligible
-             WHERE eligible.id = ?1
-               AND eligible.return_harness = ?3 AND eligible.return_session_id = ?4
-               AND NOT EXISTS (
-                   SELECT 1 FROM awaited_reply_notices n WHERE n.message_id = eligible.id AND n.generation = ?2
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM executor_launch_tags e WHERE e.address = eligible.session_id AND e.harness = 'claude'
-                       AND e.registration = ?5
-               )"
-        ),
-        params![
+            harness,
             assignment.id,
             assignment.generation as i64,
             assignment.sender_harness,
@@ -689,7 +644,7 @@ fn try_claim(state: &AppState, assignment: &Assignment) -> bool {
             let Ok(db) = state.db.try_lock() else {
                 return false;
             };
-            claim_agy(&db, assignment).unwrap_or(false)
+            claim_for_harness(&db, assignment, "agy").unwrap_or(false)
         }
         "claude" => {
             if claude_live_entry(
@@ -698,14 +653,14 @@ fn try_claim(state: &AppState, assignment: &Assignment) -> bool {
                 &assignment.root,
             )
             .is_none_or(|entry| {
-                format!("claude:{}:{}", entry.pid, entry.started_at) != assignment.registration
+                format!("claude:{}:{}", entry.pid, entry.proc_start) != assignment.registration
             }) {
                 return false;
             }
             let Ok(db) = state.db.try_lock() else {
                 return false;
             };
-            claim_claude(&db, assignment).unwrap_or(false)
+            claim_for_harness(&db, assignment, "claude").unwrap_or(false)
         }
         _ => false,
     }
@@ -1047,6 +1002,9 @@ mod tests {
         let session_file = sessions_dir.join(format!("{pid}.json"));
         let cwd = sessions_dir.to_path_buf();
         let sock_path = sessions_dir.join("claude.sock");
+        // Real Claude Code session files store `startedAt` in wall-clock epoch ms and
+        // `procStart` in process start ticks (distinct from ms).
+        let started_at_ms = (crate::storage::now_epoch_secs() - 10).max(1) as u64 * 1000;
         std::fs::write(
             &session_file,
             serde_json::to_vec(&serde_json::json!({
@@ -1054,8 +1012,8 @@ mod tests {
                 "sessionId": session_id,
                 "cwd": cwd.to_str().unwrap(),
                 "status": "idle",
-                "startedAt": started_at,
-                "updatedAt": started_at,
+                "startedAt": started_at_ms,
+                "updatedAt": started_at_ms,
                 "procStart": started_at.to_string(),
                 "messagingSocketPath": sock_path.to_str().unwrap(),
                 "kind": "interactive",
@@ -1177,6 +1135,25 @@ mod tests {
         )
         .unwrap();
         ingest_claude(&state, &rt, &resolver, &f_absent);
+        assert!(current_claude_boundary(&state, &assignment).is_none());
+
+        // P2: stop_hook_active: true -> fail closed (no notice; stop hook is driving continuation)
+        let f_hook_active = crate::activity::hook::normalize_hook_payload(
+            crate::activity::ActivityHarness::Claude,
+            serde_json::json!({
+                "hook_event_name": "Stop",
+                "session_id": sid,
+                "stop_hook_active": true,
+                "background_tasks": [],
+                "session_crons": []
+            })
+            .to_string()
+            .as_bytes(),
+            false,
+            Some(owner),
+        )
+        .unwrap();
+        ingest_claude(&state, &rt, &resolver, &f_hook_active);
         assert!(current_claude_boundary(&state, &assignment).is_none());
 
         // Active background task -> fail closed (None)

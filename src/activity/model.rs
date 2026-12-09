@@ -83,6 +83,7 @@ pub enum ActivityReason {
     RegistryUnavailable,
     Unreported,
     IncarnationEnded,
+    StopFailure,
 }
 
 impl ActivityReason {
@@ -98,6 +99,7 @@ impl ActivityReason {
             Self::RegistryUnavailable => "registry_unavailable",
             Self::Unreported => "unreported",
             Self::IncarnationEnded => "incarnation_ended",
+            Self::StopFailure => "stop_failure",
         }
     }
 
@@ -113,6 +115,7 @@ impl ActivityReason {
             "registry_unavailable" => Some(Self::RegistryUnavailable),
             "unreported" => Some(Self::Unreported),
             "incarnation_ended" => Some(Self::IncarnationEnded),
+            "stop_failure" => Some(Self::StopFailure),
             _ => None,
         }
     }

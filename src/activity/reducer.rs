@@ -592,7 +592,7 @@ impl ActivityEngine {
                 }
                 "stop_failure" => {
                     row.open_correlations.clear();
-                    Some((ActivityState::Idle, None, None))
+                    Some((ActivityState::Idle, None, Some(ActivityReason::StopFailure)))
                 }
                 "session_start" => {
                     row.open_correlations.clear();
