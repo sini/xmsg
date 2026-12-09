@@ -932,6 +932,7 @@ pub async fn run_agent_server_with_listener(
                         if let Some(rt) = crate::activity::runtime_for_db(&state_clone.db) {
                             let _ = rt.tx.try_send(act_frame);
                         }
+                        let _ = writer.write_all(b"{\"ok\":true}\n").await;
                         continue;
                     }
                 }

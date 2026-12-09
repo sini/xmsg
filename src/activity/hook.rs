@@ -1,5 +1,4 @@
-use std::io::Write;
-use std::os::fd::AsRawFd;
+use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -390,8 +389,17 @@ pub fn send_frame_with_deadline(
         return false;
     }
     let _ = stream.flush();
-    let _ = stream.as_raw_fd();
-    true
+    // Wait for the server's attestation ack with a short bound (<= 500 ms) so
+    // the socket and process stay alive until peer_cred and ancestry
+    // attestation complete, without stalling if the server is wedged.
+    let now3 = Instant::now();
+    if now3 >= deadline {
+        return false;
+    }
+    let ack_timeout = (deadline - now3).min(Duration::from_millis(500));
+    let _ = stream.set_read_timeout(Some(ack_timeout));
+    let mut ack_buf = [0u8; 64];
+    matches!(stream.read(&mut ack_buf), Ok(n) if n > 0)
 }
 
 pub fn run_activity_hook(
