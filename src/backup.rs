@@ -1158,7 +1158,23 @@ pub mod history {
         Ok(canon_root)
     }
 
-    fn acquire_history_lock(marker_dir: &Path, exclusive: bool) -> Result<File, BackupError> {
+    struct HistoryLock(#[allow(dead_code)] File);
+
+    #[cfg(unix)]
+    impl Drop for HistoryLock {
+        fn drop(&mut self) {
+            // Unlock the open file description before closing the fd so a concurrent pre-exec fork()
+            // cannot keep the flock held past drop().
+            unsafe {
+                let _ = libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+
+    fn acquire_history_lock(
+        marker_dir: &Path,
+        exclusive: bool,
+    ) -> Result<HistoryLock, BackupError> {
         let lock_path = marker_dir.join("history.lock");
         let mut opts = OpenOptions::new();
         opts.read(true).write(exclusive).create(exclusive);
@@ -1178,10 +1194,17 @@ pub mod history {
             };
             let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
             if rc != 0 {
-                return Err(BackupError::LockHeld(lock_path.display().to_string()));
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                    || err.raw_os_error() == Some(libc::EAGAIN)
+                {
+                    return Err(BackupError::LockHeld(lock_path.display().to_string()));
+                }
+                return Err(BackupError::Io(err));
             }
         }
-        Ok(file)
+        Ok(HistoryLock(file))
     }
 
     fn write_receipt_no_replace(
