@@ -263,12 +263,12 @@
     "linux": {
       "failed": 0,
       "ignored": 14,
-      "summaries": 134
+      "summaries": 135
     },
     "darwin": {
       "failed": 0,
       "ignored": 14,
-      "summaries": 134
+      "summaries": 135
     }
   }
 }
