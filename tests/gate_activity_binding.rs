@@ -165,13 +165,27 @@ fn claude_hook_owner_is_the_session_ancestor_past_a_non_exec_shell() {
             Err(e) => panic!("accept: {e}"),
         }
     };
-    stream.set_nonblocking(false).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).unwrap();
-    let frame: ActivityFrame = serde_json::from_str(&line).unwrap();
+    // Darwin refuses setsockopt (EINVAL) once the hook has exited and closed its end, so the
+    // read is bounded by polling a non-blocking stream rather than by SO_RCVTIMEO.
+    stream.set_nonblocking(true).unwrap();
+    let deadline = StdInstant::now() + Duration::from_secs(10);
+    let mut reader = BufReader::new(stream);
+    let mut line = Vec::new();
+    while !line.ends_with(b"\n") {
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    StdInstant::now() < deadline,
+                    "the hook sent no complete frame"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("read: {e}"),
+        }
+    }
+    let frame: ActivityFrame = serde_json::from_slice(&line).unwrap();
     let owner = frame.owner.expect("the hook sent no owner");
     assert_eq!(
         owner.pid, me,

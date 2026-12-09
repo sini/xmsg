@@ -591,7 +591,9 @@ mod tests {
     #[test]
     fn existing_claude_install_upgrades_cleanly_with_stop_and_prompt_hooks() {
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
+        // The resolver plans under the canonical home; a macOS tempdir sits under `/var -> private/var`.
+        let canonical_home = dir.path().canonicalize().unwrap();
+        let home = canonical_home.as_path();
         let claude_dir = home.join(".claude");
         std::fs::create_dir_all(&claude_dir).unwrap();
         let settings_path = claude_dir.join("settings.json");
