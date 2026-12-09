@@ -193,7 +193,7 @@
     "id": "runtime-idle-steer-prompt-fallback",
     "file": "extensions/executor/src/acp/transport.rs",
     "needle": "            } => {\n                self.turn_matches(&native_session_id, &turn_id)?;\n                if !self.mode_observed",
-    "replacement": "            } => {\n                if self.turn_matches(&native_session_id, &turn_id).is_err() {\n                    return self.begin(Command::Prompt { native_session_id, turn_id, text });\n                }\n                if !self.mode_observed",
+    "replacement": "            } => {\n                if self.turn_matches(&native_session_id, &turn_id).is_err() {\n                    return self.begin_frames(Command::Prompt { native_session_id, turn_id, text });\n                }\n                if !self.mode_observed",
     "test": "strict_steer_refuses_idle_and_sends_only_the_no_new_turn_extension",
     "test_module": "acp::tests",
     "test_file": "extensions/executor/src/acp/tests.rs",
