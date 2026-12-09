@@ -10,6 +10,15 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const SUPERVISOR_PROTOCOL_VERSION: u16 = 2;
 
+pub(crate) struct HarnessAddressUpdate<'a> {
+    pub(crate) state: crate::protocol::HarnessAddressState,
+    pub(crate) address: Option<&'a str>,
+    pub(crate) pid: Option<u32>,
+    pub(crate) start: Option<u64>,
+    pub(crate) boot: Option<&'a str>,
+    pub(crate) reason: Option<&'a str>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionIdentity {
@@ -1269,34 +1278,29 @@ impl Journal {
     pub(crate) fn set_harness_address(
         &mut self,
         id: &ExecutionIdentity,
-        state: crate::protocol::HarnessAddressState,
-        address: Option<&str>,
-        pid: Option<u32>,
-        start: Option<u64>,
-        boot: Option<&str>,
-        reason: Option<&str>,
+        update: &HarnessAddressUpdate<'_>,
     ) -> Result<(), ErrorCode> {
         let generation = integer(id.generation)?;
         let identity = serde_json::to_string(id).map_err(storage)?;
-        let state_str = match state {
+        let state_str = match update.state {
             crate::protocol::HarnessAddressState::Pending => "pending",
             crate::protocol::HarnessAddressState::Resolved => "resolved",
             crate::protocol::HarnessAddressState::Refused => "refused",
         };
-        let pid_i64 = pid.map(i64::from);
-        let start_i64 = start.map(integer).transpose()?;
+        let pid_i64 = update.pid.map(i64::from);
+        let start_i64 = update.start.map(integer).transpose()?;
         self.db
             .execute(
                 "INSERT INTO harness_addresses SELECT ?1,?2,?3,?4,?5,?6,?7,?8 WHERE EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?9) ON CONFLICT(session_id,generation) DO UPDATE SET address=excluded.address,pid=excluded.pid,start=excluded.start,boot=excluded.boot,state=excluded.state,reason=excluded.reason",
                 params![
                     id.session_id,
                     generation,
-                    address,
+                    update.address,
                     pid_i64,
                     start_i64,
-                    boot,
+                    update.boot,
                     state_str,
-                    reason,
+                    update.reason,
                     identity,
                 ],
             )

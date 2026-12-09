@@ -514,12 +514,14 @@ fn run_session(
         let resolver = HarnessSessionResolver::new(&bus, nonce)?;
         journal.set_harness_address(
             &manifest.identity,
-            crate::protocol::HarnessAddressState::Pending,
-            None,
-            None,
-            None,
-            None,
-            None,
+            &crate::execution::HarnessAddressUpdate {
+                state: crate::protocol::HarnessAddressState::Pending,
+                address: None,
+                pid: None,
+                start: None,
+                boot: None,
+                reason: None,
+            },
         )?;
         Some(resolver)
     } else {
@@ -1074,41 +1076,32 @@ impl HarnessSessionResolver {
         matches!(self.resolution, HarnessResolution::Refused(_))
     }
 
-    fn record_fields(
-        &self,
-    ) -> (
-        crate::protocol::HarnessAddressState,
-        Option<&str>,
-        Option<u32>,
-        Option<u64>,
-        Option<&str>,
-        Option<&str>,
-    ) {
+    fn record_fields(&self) -> crate::execution::HarnessAddressUpdate<'_> {
         match &self.resolution {
-            HarnessResolution::Pending => (
-                crate::protocol::HarnessAddressState::Pending,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
-            HarnessResolution::Resolved(b) => (
-                crate::protocol::HarnessAddressState::Resolved,
-                Some(b.address.as_str()),
-                Some(b.pid),
-                Some(b.start),
-                Some(b.boot.as_str()),
-                None,
-            ),
-            HarnessResolution::Refused(reason) => (
-                crate::protocol::HarnessAddressState::Refused,
-                None,
-                None,
-                None,
-                None,
-                Some(reason.as_str()),
-            ),
+            HarnessResolution::Pending => crate::execution::HarnessAddressUpdate {
+                state: crate::protocol::HarnessAddressState::Pending,
+                address: None,
+                pid: None,
+                start: None,
+                boot: None,
+                reason: None,
+            },
+            HarnessResolution::Resolved(b) => crate::execution::HarnessAddressUpdate {
+                state: crate::protocol::HarnessAddressState::Resolved,
+                address: Some(b.address.as_str()),
+                pid: Some(b.pid),
+                start: Some(b.start),
+                boot: Some(b.boot.as_str()),
+                reason: None,
+            },
+            HarnessResolution::Refused(reason) => crate::execution::HarnessAddressUpdate {
+                state: crate::protocol::HarnessAddressState::Refused,
+                address: None,
+                pid: None,
+                start: None,
+                boot: None,
+                reason: Some(reason.as_str()),
+            },
         }
     }
 
@@ -1348,9 +1341,9 @@ impl Session {
         );
         if changed {
             let identity = &self.binding.identity;
-            let (state, address, pid, start, boot_str, reason) = resolver.record_fields();
+            let update = resolver.record_fields();
             retry_metadata(&mut self.journal, deadline, |journal| {
-                journal.set_harness_address(identity, state, address, pid, start, boot_str, reason)
+                journal.set_harness_address(identity, &update)
             })?;
         }
         Ok(())
