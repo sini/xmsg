@@ -247,6 +247,7 @@ pub(crate) fn fixture_with_control(
             enabled: true,
             owner_selected: false,
             typed_choices: false,
+            claude_settings_env: Default::default(),
         }],
         defaults: vec![DispatchTemplate {
             team_id: "team".into(),

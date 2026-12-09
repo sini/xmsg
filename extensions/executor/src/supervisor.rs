@@ -1049,7 +1049,72 @@ impl SupervisorController {
             .lock()
             .map_err(|_| ErrorCode::Storage)?
             .reserve_launch(admission_id, clock()?)?;
-        let workspace = self.prepare_workspace(service, &lease, clock)?;
+        let (workspace, is_replay) = self.prepare_workspace(service, &lease, clock)?;
+        let (active_control, runtime_cfg) = {
+            use rusqlite::OptionalExtension;
+            let journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+            let body: Option<String> = journal
+                .db
+                .query_row(
+                    "SELECT body FROM configuration WHERE singleton=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|_| ErrorCode::Storage)?;
+            let active_control: Option<crate::control::OwnerConfig> = body
+                .map(|b| serde_json::from_str(&b))
+                .transpose()
+                .map_err(|_| ErrorCode::Storage)?;
+            let cfg = journal
+                .runtime_policy
+                .as_ref()
+                .map(|p| p.configuration.clone());
+            (active_control, cfg)
+        };
+        let runtime_cfg = runtime_cfg.or_else(|| match &program.backend {
+            crate::runtime_process::Backend::Acp { configuration, .. } => {
+                Some((**configuration).clone())
+            }
+            #[cfg(test)]
+            crate::runtime_process::Backend::Fixture { .. } => None,
+        });
+        let beads_dir_in_worktree = lease.resolved.harness == crate::protocol::Harness::Claude
+            && active_control
+                .as_ref()
+                .or(runtime_cfg.as_ref().map(|c| &c.control))
+                .is_some_and(|control| {
+                    control.profiles.iter().any(|p| {
+                        p.id == lease.resolved.environment.profile
+                            && p.enabled
+                            && p.claude_settings_env.beads_dir_in_worktree
+                    })
+                });
+        if beads_dir_in_worktree {
+            let exec_dir = self
+                .config
+                .root
+                .join(runtime_component(&session, generation));
+            let skip_dangerous_prompt = matches!(
+                lease.resolved.environment.backend,
+                crate::protocol::EnvironmentBackend::Multiplexer { .. }
+            ) && lease.resolved.profile.mode
+                == crate::capability::TrustProfile::Unsafe
+                && runtime_cfg
+                    .as_ref()
+                    .and_then(|c| c.program_for(&lease.resolved).ok())
+                    .is_some_and(|p| {
+                        p.terminal.as_ref().is_some_and(|t| {
+                            crate::multiplexer::terminal_trust::bypass_permissions(&t.arguments)
+                        })
+                    });
+            crate::claude_settings::prepare_for_launch(
+                &exec_dir,
+                workspace.path(),
+                is_replay,
+                skip_dangerous_prompt,
+            )?;
+        }
         let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
         #[cfg(test)]
         self.fixture_pause("before_spawn", 0)?;
@@ -1178,7 +1243,7 @@ impl SupervisorController {
         service: &ControlService,
         lease: &LaunchLease,
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
-    ) -> Result<PreparedWorkspace, SupervisorError> {
+    ) -> Result<(PreparedWorkspace, bool), SupervisorError> {
         let stored: Option<String> = service
             .journal
             .lock()
@@ -1197,10 +1262,10 @@ impl SupervisorController {
         if let Some(stored) = stored {
             let identity: OwnedWorkspaceIdentity =
                 serde_json::from_str(&stored).map_err(|_| SupervisorError::Protocol)?;
-            return Ok(PreparedWorkspace::recover(
-                &self.config.workspace,
-                identity,
-            )?);
+            return Ok((
+                PreparedWorkspace::recover(&self.config.workspace, identity)?,
+                true,
+            ));
         }
         let plan = WorkspacePlan::prepare(
             &self.config.workspace,
@@ -1236,7 +1301,7 @@ impl SupervisorController {
         let metadata:Vec<_>=workspace.contexts().iter().map(|c|serde_json::json!({"reference":c.reference,"sha256":c.sha256,"bytes":c.bytes.len()})).collect();
         service.journal.lock().map_err(|_|ErrorCode::Storage)?.db.execute("UPDATE execution_events SET event=?1 WHERE session_id=?2 AND generation=?3 AND cursor=0",rusqlite::params![serde_json::to_string(&serde_json::json!({"kind":"workspace_prepared","contexts":metadata})).map_err(|_|SupervisorError::Protocol)?,lease.identity.session_id,i64::try_from(lease.identity.generation).map_err(|_|ErrorCode::InvalidConfiguration)?]).map_err(|_|ErrorCode::Storage)?;
         service.journal.lock().map_err(|_|ErrorCode::Storage)?.db.execute("UPDATE executions SET workspace=?1 WHERE session_id=?2 AND generation=?3 AND state='reserved'",rusqlite::params![serde_json::to_string(workspace.identity()).map_err(|_|SupervisorError::Protocol)?,lease.identity.session_id,i64::try_from(lease.identity.generation).map_err(|_|ErrorCode::InvalidConfiguration)?]).map_err(|_|ErrorCode::Storage)?;
-        Ok(workspace)
+        Ok((workspace, false))
     }
     pub(crate) fn reconcile(
         &self,

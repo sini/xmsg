@@ -1992,3 +1992,29 @@ fn typed_choice_withdrawal_and_cancel_answer_each_request_once_in_either_order()
         "the withdrawn choice was answered again"
     );
 }
+
+#[test]
+fn claude_acp_session_params_forwards_settings_file_when_set() {
+    let default_adapter = Adapter::for_pin(&pin(Harness::Claude)).unwrap();
+    let default_params = default_adapter.session_params(None, "/wt", &[]);
+    assert!(
+        default_params
+            .pointer("/_meta/claudeCode/options/settings")
+            .is_none(),
+        "default-off must omit _meta.claudeCode.options.settings: {default_params}"
+    );
+
+    let enabled_adapter = Adapter::for_pin(&pin(Harness::Claude))
+        .unwrap()
+        .owner_trust(Some("auto".into()), "claude-sonnet-4-5")
+        .claude_settings_file(Some("/exec/claude-beads-settings.json".into()));
+    let enabled_params = enabled_adapter.session_params(None, "/wt", &[]);
+    assert_eq!(
+        enabled_params.pointer("/_meta/claudeCode/options/settings"),
+        Some(&json!("/exec/claude-beads-settings.json"))
+    );
+    assert_eq!(
+        enabled_params.pointer("/_meta/claudeCode/options/allowDangerouslySkipPermissions"),
+        Some(&json!(true))
+    );
+}

@@ -53,6 +53,7 @@ pub struct Adapter {
     owner_mode: Option<String>,
     declared_model: Option<String>,
     typed_choices: bool,
+    claude_settings_file: Option<String>,
 }
 impl Adapter {
     pub fn for_pin(pin: &HarnessPin) -> Result<Self, Error> {
@@ -92,6 +93,7 @@ impl Adapter {
             owner_mode: None,
             declared_model: None,
             typed_choices: false,
+            claude_settings_file: None,
         })
     }
     /// Owner trust. An owner-selected UNSAFE profile passes its configured native mode, with
@@ -107,6 +109,11 @@ impl Adapter {
     /// The owner profile's `typed_choices` flag: advertise form elicitation and route it.
     pub fn typed_choices(mut self, enabled: bool) -> Self {
         self.typed_choices = enabled;
+        self
+    }
+    /// Private per-launch Claude settings file path passed via `_meta.claudeCode.options.settings`.
+    pub fn claude_settings_file(mut self, path: Option<String>) -> Self {
+        self.claude_settings_file = path;
         self
     }
     pub fn typed_choices_enabled(&self) -> bool {
@@ -140,7 +147,10 @@ impl Adapter {
             params["sessionId"] = json!(session);
         }
         if self.harness == Harness::Claude {
-            params["_meta"] = claude::session_meta(self.owner_mode.is_some());
+            params["_meta"] = claude::session_meta(
+                self.owner_mode.is_some(),
+                self.claude_settings_file.as_deref(),
+            );
         }
         params
     }

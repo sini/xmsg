@@ -28,6 +28,7 @@ pub(super) fn prepare(
     trust: TrustProfile,
     workspace: &Path,
     runtime: &Path,
+    claude_settings_file: Option<&Path>,
     arguments: &mut Vec<String>,
     environment: &mut Vec<(OsString, OsString)>,
 ) -> Result<Option<ClaudeProfile>, SupervisorError> {
@@ -49,7 +50,14 @@ pub(super) fn prepare(
             );
             Ok(None)
         }
-        Harness::Claude => prepare_claude(trust, workspace, runtime, arguments, environment),
+        Harness::Claude => prepare_claude(
+            trust,
+            workspace,
+            runtime,
+            claude_settings_file,
+            arguments,
+            environment,
+        ),
         Harness::Agy | Harness::Demo => Ok(None),
     }
 }
@@ -64,6 +72,7 @@ fn prepare_claude(
     trust: TrustProfile,
     workspace: &Path,
     runtime: &Path,
+    claude_settings_file: Option<&Path>,
     arguments: &mut Vec<String>,
     environment: &mut Vec<(OsString, OsString)>,
 ) -> Result<Option<ClaudeProfile>, SupervisorError> {
@@ -115,8 +124,21 @@ fn prepare_claude(
     }
 
     // An owner-selected bypass launch has already passed the executor's unsafe-launch gate.
-    // Keep an explicit owner settings file authoritative if the template supplied one.
-    if trust == TrustProfile::Unsafe
+    // When `claude_settings_file` is active, it already carries `skipDangerousModePermissionPrompt`
+    // when needed so `--settings` is passed at most once. Otherwise keep an explicit owner
+    // settings file authoritative if the template supplied one.
+    if let Some(settings_path) = claude_settings_file {
+        if arguments
+            .iter()
+            .any(|arg| arg == "--settings" || arg.starts_with("--settings="))
+        {
+            return Err(ErrorCode::InvalidConfiguration.into());
+        }
+        let path_str = settings_path
+            .to_str()
+            .ok_or(ErrorCode::InvalidConfiguration)?;
+        arguments.splice(0..0, ["--settings".into(), path_str.into()]);
+    } else if trust == TrustProfile::Unsafe
         && bypass_permissions(arguments)
         && !arguments
             .iter()
@@ -168,7 +190,7 @@ fn prepare_claude(
     Ok(Some(profile))
 }
 
-fn bypass_permissions(arguments: &[String]) -> bool {
+pub(crate) fn bypass_permissions(arguments: &[String]) -> bool {
     arguments.iter().any(|arg| {
         matches!(
             arg.as_str(),
@@ -256,6 +278,7 @@ mod tests {
             TrustProfile::Safe,
             workspace,
             fixture.path(),
+            None,
             &mut args,
             &mut env
         )
@@ -270,6 +293,7 @@ mod tests {
             TrustProfile::Safe,
             Path::new("/fixture/sibling"),
             fixture.path(),
+            None,
             &mut sibling,
             &mut env,
         )
@@ -327,6 +351,7 @@ mod tests {
             TrustProfile::Safe,
             target,
             fixture.path(),
+            None,
             &mut args,
             &mut env,
         )
@@ -439,6 +464,7 @@ mod tests {
             TrustProfile::Safe,
             &worktree,
             &root,
+            None,
             &mut Vec::new(),
             &mut env,
         )
@@ -483,6 +509,7 @@ mod tests {
                 trust,
                 Path::new("/fixture/worktree"),
                 fixture.path(),
+                None,
                 &mut args,
                 &mut env,
             )
@@ -497,5 +524,47 @@ mod tests {
                 .windows(2)
                 .any(|pair| pair[0] == "--permission-mode" && pair[1] == mode));
         }
+    }
+
+    #[test]
+    fn claude_beads_settings_passes_single_settings_flag_and_refuses_explicit_settings() {
+        let fixture = tempfile::tempdir().unwrap();
+        let settings_file = fixture.path().join("claude-beads-settings.json");
+        let mut args = vec!["--permission-mode".into(), "bypassPermissions".into()];
+        let mut env = home_env(fixture.path());
+        let _guard = prepare(
+            &Harness::Claude,
+            TrustProfile::Unsafe,
+            Path::new("/fixture/worktree"),
+            fixture.path(),
+            Some(&settings_file),
+            &mut args,
+            &mut env,
+        )
+        .unwrap()
+        .unwrap();
+        let settings_flags: Vec<_> = args
+            .iter()
+            .filter(|a| *a == "--settings" || a.starts_with("--settings="))
+            .collect();
+        assert_eq!(
+            settings_flags.len(),
+            1,
+            "must pass --settings once: {args:?}"
+        );
+        assert_eq!(args[0], "--settings");
+        assert_eq!(args[1], settings_file.to_str().unwrap());
+
+        let mut conflict = vec!["--settings".into(), "other.json".into()];
+        assert!(prepare(
+            &Harness::Claude,
+            TrustProfile::Safe,
+            Path::new("/fixture/worktree"),
+            fixture.path(),
+            Some(&settings_file),
+            &mut conflict,
+            &mut env,
+        )
+        .is_err());
     }
 }

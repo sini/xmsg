@@ -571,6 +571,20 @@ impl RuntimeConfig {
                         d.team_id
                     ));
                 }
+                Some(t)
+                    if d.resolved.harness == crate::protocol::Harness::Claude
+                        && self.control.profiles.iter().any(|p| {
+                            p.id == d.profile_id && p.claude_settings_env.beads_dir_in_worktree
+                        })
+                        && t.arguments
+                            .iter()
+                            .any(|arg| arg == "--settings" || arg.starts_with("--settings=")) =>
+                {
+                    return Some(format!(
+                        "team {} cannot combine --settings with claude_settings_env.beads_dir_in_worktree",
+                        d.team_id
+                    ));
+                }
                 Some(_) => {}
             }
         }
@@ -1475,5 +1489,97 @@ mod tests {
         config.programs[0].arguments = vec!["acp".into(), "--dangerously-skip-permissions".into()];
         config.control.defaults = vec![default_team];
         assert_eq!(config.validate_detailed(), Ok(()));
+    }
+
+    #[test]
+    fn check_config_refuses_explicit_settings_combined_with_beads_dir_in_worktree() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = minimal(root.path());
+        let ws_path = root.path().join("ws");
+        std::fs::create_dir_all(&ws_path).unwrap();
+        config.workspaces.push(WorkspaceConfig {
+            repo_id: "repo".into(),
+            destination_selector: "dest".into(),
+            repository: ws_path.clone(),
+            approved_root: ws_path,
+            base_revision: "a".repeat(40),
+        });
+        config.control.profiles = serde_json::from_value(serde_json::json!([
+            {
+                "id": "claude-beads-profile",
+                "revision": "1",
+                "project": "repo",
+                "harness": "claude",
+                "environment": "claude-tmux",
+                "mode": "safe",
+                "enabled": true,
+                "owner_selected": false,
+                "claude_settings_env": { "beads_dir_in_worktree": true }
+            }
+        ]))
+        .unwrap();
+        let default_team: crate::control::DispatchTemplate = serde_json::from_value(serde_json::json!({
+            "team_id": "claude-team",
+            "profile_id": "claude-beads-profile",
+            "lifecycle_verbs": ["stop", "status", "result"],
+            "resolved": {
+                "harness": "claude",
+                "model": config.programs[0].model,
+                "environment": {
+                    "id": "claude-tmux",
+                    "executor": "local",
+                    "host": "local",
+                    "project": "repo",
+                    "profile": "claude-beads-profile",
+                    "backend": { "multiplexer": { "adapter": "tmux" } }
+                },
+                "profile": {
+                    "mode": "safe",
+                    "owner_selection_required": false,
+                    "protections": {
+                        "hard_denials": {"state": "unknown", "reason": "unproven"},
+                        "approval_checkpoints": {"state": "unknown", "reason": "unproven"}
+                    }
+                },
+                "qualification": {
+                    "pin_id": config.programs[0].pin_id,
+                    "adapter_version": "0.108.0",
+                    "runtime_version": "2.1.327",
+                    "protocol_version": 1,
+                    "profile": "safe",
+                    "native_mode": config.programs[0].native_mode,
+                    "review_mode": "approval_channel_only",
+                    "protocol_schema": "1",
+                    "model": config.programs[0].model,
+                    "effective_config_digest": "sha256:test"
+                },
+                "workspace": {
+                    "repo_identity": "repo",
+                    "destination_selector": "dest",
+                    "base_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "context_refs": []
+                },
+                "required_capabilities": [],
+                "budget": {"worker_slots": 1, "reviewer_slots": 0, "max_wall_ms": 60000, "max_content_bytes": 65536, "max_prompt_turns": 1}
+            }
+        }))
+        .unwrap();
+        config.control.defaults = vec![default_team];
+        config.multiplexers = vec![MultiplexerConfig {
+            adapter: crate::protocol::MultiplexerKind::Tmux,
+            observe_pane: false,
+            executable: config.programs[0].adapter.clone(),
+            socket: None,
+            session_prefix: "xmsg".into(),
+            systemd_run: None,
+        }];
+        config.programs[0].terminal = Some(TerminalProgram {
+            arguments: vec!["--settings".into(), "explicit.json".into()],
+            quit_keys: vec![],
+            starter: false,
+        });
+        let err = config.validate_detailed().unwrap_err();
+        assert!(err.contains("beads_dir_in_worktree"), "got: {err}");
+        assert_eq!(config.validate(), Err(ErrorCode::InvalidConfiguration));
     }
 }

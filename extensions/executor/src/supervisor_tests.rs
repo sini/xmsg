@@ -372,6 +372,7 @@ fn fixture() -> Fixture {
             enabled: true,
             owner_selected: false,
             typed_choices: false,
+            claude_settings_env: Default::default(),
         }],
         defaults: vec![DispatchTemplate {
             team_id: "team-a".into(),
@@ -9594,4 +9595,314 @@ fn interrupted_replacement_with_an_unproved_stop_launches_nothing() {
         .unwrap();
     assert_eq!((gen2, interrupt1.as_str()), (0, "protocol_cancelled"));
     cleanup_launched(&mut h);
+}
+
+#[test]
+fn beads_dir_in_worktree_acp_launch_overrides_global_pin_and_keeps_worktree_clean() {
+    use crate::runtime_config::{
+        PinnedExecutable, ProgramConfig, RuntimeConfig, ServicePaths, WorkspaceConfig,
+    };
+    use sha2::{Digest, Sha256};
+
+    for enabled in [true, false] {
+        let f = fixture();
+        let mut runtime = fake_runtime(&f);
+        let python = runtime
+            .fixture
+            .as_ref()
+            .unwrap()
+            .python
+            .canonicalize()
+            .unwrap();
+        let pinned = PinnedExecutable {
+            sha256: hex::encode(Sha256::digest(fs::read(&python).unwrap())),
+            path: python,
+        };
+        let pin = crate::capability::builtin_pins()
+            .unwrap()
+            .pins
+            .remove(0)
+            .pin;
+        let trace = f.dir.path().join("native-wire.jsonl");
+        let barrier_path = f.dir.path().join("prompt-barrier");
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake_runtime_acp.py");
+        let home = f.dir.path().join("home");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(
+            home.join(".claude/settings.json"),
+            r#"{"env":{"BEADS_DIR":"/global/nix/beads-dir"}}"#,
+        )
+        .unwrap();
+
+        let mut config = f.config.clone();
+        config.profiles[0].claude_settings_env.beads_dir_in_worktree = enabled;
+        let resolved = &mut config.defaults[0].resolved;
+        resolved.harness = pin.harness.clone();
+        resolved.qualification.pin_id = pin.id.clone();
+        resolved.qualification.adapter_version = pin.adapter_version.clone();
+        resolved.qualification.runtime_version = pin.runtime_version.clone();
+        resolved.qualification.native_mode = "default".into();
+        let model = resolved.model.clone();
+        let workspace = resolved.workspace.clone();
+        let root = f.dir.path();
+        let mut configuration = RuntimeConfig {
+            owner_trust: false,
+            startup_timeout_ms: None,
+            onboarding_timeout_ms: None,
+            remote_request_max_age_secs: None,
+            remote_clock_skew_secs: None,
+            multiplexers: vec![],
+            bus: None,
+            version: 1,
+            control: config,
+            paths: ServicePaths {
+                journal: root.join("real-acp-journal.db"),
+                lifecycle_socket: root.join("lifecycle"),
+                owner_socket: root.join("owner"),
+                approval_socket: root.join("approval.sock"),
+                attribution_socket: root.join("attribution"),
+                runtime_root: runtime.root.clone(),
+                owner_credential_file: root.join("owner-proof"),
+                approval_credential_file: root.join("approval-proof"),
+            },
+            programs: vec![ProgramConfig {
+                modes: Default::default(),
+                pin_id: pin.id.clone(),
+                adapter: pinned.clone(),
+                native: pinned.clone(),
+                arguments: vec![
+                    script.to_string_lossy().into_owned(),
+                    trace.to_string_lossy().into_owned(),
+                    barrier_path.to_string_lossy().into_owned(),
+                ],
+                native_mode: "default".into(),
+                model,
+                native_model_id: "fake-model".into(),
+                terminal: None,
+            }],
+            workspaces: vec![WorkspaceConfig {
+                repo_id: workspace.repo_identity,
+                repository: root.join("repo"),
+                approved_root: root.join("worktrees"),
+                base_revision: workspace.base_revision,
+                destination_selector: workspace.destination_selector,
+            }],
+            launch_environment: crate::launch_environment::LaunchEnvironment {
+                search_path: vec![std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                    .find(|directory| directory.join("git").is_file())
+                    .unwrap()],
+                account_home: None,
+                pass_env: Vec::new(),
+            },
+        };
+        let digest = configuration
+            .effective_digest(&configuration.control.defaults[0].resolved)
+            .unwrap();
+        configuration.control.defaults[0]
+            .resolved
+            .qualification
+            .effective_config_digest = digest;
+        let executor = Arc::new(
+            crate::runtime_config::ExecutableArtifact::observe(&std::env::current_exe().unwrap())
+                .unwrap(),
+        );
+        let (host, kernel) = crate::runtime_policy::runtime_envelope().unwrap();
+        let now = crate::runtime_process::unix_now().unwrap();
+        let pinned_sha256 = pinned.sha256.clone();
+        let record = crate::eligibility::AdapterQualification {
+            key: configuration.control.defaults[0]
+                .resolved
+                .qualification
+                .clone(),
+            adapter_sha256: pinned_sha256.clone(),
+            native_sha256: pinned_sha256,
+            executor_sha256: executor.sha256.clone(),
+            capabilities: vec![
+                crate::capability::Capability::StrictSteer,
+                crate::capability::Capability::Reconnect,
+            ],
+            host,
+            uid: xmsg::client::current_uid(),
+            operating_system: std::env::consts::OS.into(),
+            architecture: std::env::consts::ARCH.into(),
+            kernel,
+            policy_revision: 1,
+            expires_at: now + 60,
+            revoked: false,
+        };
+        let service = ControlService::open(
+            &configuration.paths.journal,
+            xmsg::client::current_uid(),
+            configuration.control.clone(),
+            ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
+        )
+        .unwrap()
+        .fixture_attributed("worker");
+        service.journal.lock().unwrap().runtime_policy =
+            Some(Arc::new(crate::runtime_policy::RuntimePolicy::fixture(
+                configuration.clone(),
+                vec![record],
+                executor,
+            )));
+        runtime.fixture.as_mut().unwrap().acp_configuration = Some(configuration.clone());
+        let expected_fds: Vec<i32> = Vec::new();
+        fs::write(
+            root.join("native-wire.fd-expected"),
+            serde_json::to_vec(&expected_fds).unwrap(),
+        )
+        .unwrap();
+
+        let admit = service
+            .lifecycle(
+                peer(),
+                ControlRequest::dispatch("req-beads".into(), "brief".into()),
+                now,
+            )
+            .unwrap();
+        assert!(admit.dispatch.is_some());
+
+        let mut launched = Vec::new();
+        SupervisorController::new(runtime.clone())
+            .start_admitted_tracked(&service, 1, &|| Ok(now), &mut launched)
+            .unwrap();
+        assert_eq!(launched.len(), 1);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let session_new_frame = loop {
+            if let Ok(raw) = fs::read_to_string(&trace) {
+                if let Some(found) = raw.lines().find_map(|line| {
+                    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+                    (v["method"] == "session/new").then_some(v)
+                }) {
+                    break found;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for session/new"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+
+        let exec_dir = runtime.root.join(runtime_component("session-1", 1));
+        let settings_file = exec_dir.join("claude-beads-settings.json");
+        let worktree = PathBuf::from(session_new_frame["params"]["cwd"].as_str().unwrap());
+        let canon_worktree = fs::canonicalize(&worktree).unwrap();
+
+        // Source repo and worktree stay clean; nothing written to .claude/settings.local.json.
+        for dir in [root.join("repo"), worktree.clone()] {
+            let st = Command::new("git")
+                .args(["-C", dir.to_str().unwrap(), "status", "--porcelain"])
+                .output()
+                .unwrap();
+            assert!(st.status.success());
+            assert!(
+                st.stdout.is_empty(),
+                "dirty git status in {}: {}",
+                dir.display(),
+                String::from_utf8_lossy(&st.stdout)
+            );
+        }
+        assert!(!worktree.join(".claude/settings.local.json").exists());
+
+        if enabled {
+            assert_eq!(
+                session_new_frame.pointer("/params/_meta/claudeCode/options/settings"),
+                Some(&serde_json::Value::String(
+                    settings_file.to_str().unwrap().to_string()
+                ))
+            );
+            let global_json: serde_json::Value =
+                serde_json::from_slice(&fs::read(home.join(".claude/settings.json")).unwrap())
+                    .unwrap();
+            let cli_json: serde_json::Value =
+                serde_json::from_slice(&fs::read(&settings_file).unwrap()).unwrap();
+            let mut effective_beads_dir = global_json["env"]["BEADS_DIR"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            if let Some(override_val) = cli_json["env"]["BEADS_DIR"].as_str() {
+                effective_beads_dir = override_val.to_string();
+            }
+            let expected_beads = canon_worktree.join(".beads").to_str().unwrap().to_string();
+            assert_eq!(effective_beads_dir, expected_beads);
+            let child_out = Command::new("sh")
+                .env("BEADS_DIR", &effective_beads_dir)
+                .args(["-c", "sh -c 'printf \"%s\" \"$BEADS_DIR\"'"])
+                .output()
+                .unwrap();
+            assert!(child_out.status.success());
+            assert_eq!(String::from_utf8_lossy(&child_out.stdout), expected_beads);
+        } else {
+            assert!(!settings_file.exists());
+            assert!(session_new_frame
+                .pointer("/params/_meta/claudeCode/options/settings")
+                .is_none());
+        }
+
+        for pid in launched {
+            unsafe {
+                let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[test]
+fn beads_dir_in_worktree_pre_spawn_failure_starts_no_harness() {
+    let f = fixture();
+    let runtime = fake_runtime(&f);
+    let mut config = f.config.clone();
+    config.profiles[0].claude_settings_env.beads_dir_in_worktree = true;
+    let service = ControlService::open(
+        &f.dir.path().join("fail-closed-journal.db"),
+        xmsg::client::current_uid(),
+        config,
+        ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
+    )
+    .unwrap()
+    .fixture_attributed("worker");
+    service
+        .lifecycle(
+            peer(),
+            ControlRequest::dispatch("req-fail-closed".into(), "brief".into()),
+            100,
+        )
+        .unwrap();
+
+    // Plant an unexpected pre-existing target file in exec_dir before launch_once.
+    let exec_dir = runtime.root.join(runtime_component("session-1", 1));
+    fs::create_dir_all(&exec_dir).unwrap();
+    fs::set_permissions(&exec_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(exec_dir.join("claude-beads-settings.json"), b"unexpected\n").unwrap();
+
+    let mut launched = Vec::new();
+    let err = SupervisorController::new(runtime)
+        .start_admitted_tracked(&service, 1, &|| Ok(101), &mut launched)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SupervisorError::Journal(ErrorCode::InvalidConfiguration)
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        launched.is_empty(),
+        "must start no harness on pre-spawn failure"
+    );
+
+    let state: String = service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT state FROM executions WHERE session_id='session-1' AND generation=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "reserved");
 }

@@ -9,6 +9,7 @@ mod caller_admission;
 mod caller_policy;
 pub mod capability;
 mod choice;
+mod claude_settings;
 #[allow(dead_code)]
 mod content_delivery;
 #[allow(dead_code)]

@@ -266,6 +266,7 @@ fn run_session(
             kind: adapter,
             harness: selected.harness,
             profile: selected.profile.mode,
+            profile_id: &selected.environment.profile,
             admission,
             startup,
             expires,
@@ -333,7 +334,23 @@ fn run_session(
             .find(|p| p.pin.id == selected.qualification.pin_id)
             .ok_or(ErrorCode::NotSupported)?
             .pin;
-        let adapter = launch_adapter(&pin, configuration, &selected, &program)?;
+        let claude_settings_file = if selected.harness == crate::protocol::Harness::Claude
+            && configuration.control.profiles.iter().any(|p| {
+                p.id == selected.environment.profile
+                    && p.enabled
+                    && p.claude_settings_env.beads_dir_in_worktree
+            }) {
+            let path = crate::claude_settings::verify_existing(&directory)?;
+            let path_str = path
+                .to_str()
+                .ok_or(ErrorCode::InvalidConfiguration)?
+                .to_owned();
+            Some(path_str)
+        } else {
+            None
+        };
+        let adapter = launch_adapter(&pin, configuration, &selected, &program)?
+            .claude_settings_file(claude_settings_file);
         let model_declared = adapter.declared_model().is_some();
         let mut driver = Driver::new(adapter);
         marker.phase = StartupPhase::Initialize;

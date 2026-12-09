@@ -84,6 +84,17 @@ pub enum ErrorCode {
     #[error("outcome_unknown")]
     OutcomeUnknown,
 }
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaudeSettingsEnv {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub beads_dir_in_worktree: bool,
+}
+impl ClaudeSettingsEnv {
+    pub fn is_default(&self) -> bool {
+        !self.beads_dir_in_worktree
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnerProfile {
@@ -98,6 +109,10 @@ pub struct OwnerProfile {
     /// Advertise ACP form elicitation and route typed choices to `choose`. Off by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub typed_choices: bool,
+    /// Render a private per-launch Claude settings file with `env.BEADS_DIR = <worktree>/.beads`.
+    /// Off by default.
+    #[serde(default, skip_serializing_if = "ClaudeSettingsEnv::is_default")]
+    pub claude_settings_env: ClaudeSettingsEnv,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -201,6 +216,13 @@ impl OwnerConfig {
             if p.mode == TrustProfile::Unsafe && !p.owner_selected {
                 return Err(format!(
                     "control.profiles[{index}].owner_selected: must be true for an unsafe profile"
+                ));
+            }
+            if p.claude_settings_env.beads_dir_in_worktree
+                && p.harness != crate::protocol::Harness::Claude
+            {
+                return Err(format!(
+                    "control.profiles[{index}].claude_settings_env.beads_dir_in_worktree: only supported for claude profiles"
                 ));
             }
         }

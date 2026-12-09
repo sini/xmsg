@@ -43,7 +43,7 @@ const JOURNAL_ROUND: Duration = Duration::from_millis(200);
 const JOURNAL_ATTEMPT: Duration = Duration::from_millis(100);
 const TERMINAL_INPUT_BOUND: Duration = Duration::from_millis(750);
 #[path = "terminal_trust.rs"]
-mod terminal_trust;
+pub(crate) mod terminal_trust;
 
 const STARTER_PROMPT: &str = "Reply with only READY. Do not use tools.";
 /// How long a stop waits for the pane's process group after each signal.
@@ -720,6 +720,7 @@ pub(crate) struct Launch<'a> {
     pub(crate) kind: MultiplexerKind,
     pub(crate) harness: Harness,
     pub(crate) profile: crate::capability::TrustProfile,
+    pub(crate) profile_id: &'a str,
     pub(crate) admission: i64,
     pub(crate) startup: UnixStream,
     pub(crate) expires: Instant,
@@ -737,6 +738,7 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         kind,
         harness,
         profile,
+        profile_id,
         admission,
         mut startup,
         expires,
@@ -801,11 +803,22 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         environment.push(("XMSG_EXECUTOR_LAUNCH".into(), bus.nonce.clone().into()));
     }
     let mut arguments = terminal.arguments.clone();
+    let beads_settings =
+        if harness == Harness::Claude
+            && configuration.control.profiles.iter().any(|p| {
+                p.id == profile_id && p.enabled && p.claude_settings_env.beads_dir_in_worktree
+            })
+        {
+            Some(crate::claude_settings::verify_existing(directory)?)
+        } else {
+            None
+        };
     let _claude_profile = terminal_trust::prepare(
         &harness,
         profile,
         &manifest.workspace,
         directory,
+        beads_settings.as_deref(),
         &mut arguments,
         &mut environment,
     )?;

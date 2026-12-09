@@ -98,6 +98,7 @@ fn config(grants: Vec<Grant>) -> OwnerConfig {
             enabled: true,
             owner_selected: false,
             typed_choices: false,
+            claude_settings_env: Default::default(),
         }],
         defaults: vec![],
     }
