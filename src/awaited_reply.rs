@@ -416,10 +416,10 @@ fn current_claude_boundary(state: &AppState, assignment: &Assignment) -> Option<
         return None;
     }
     let expected_incarnation = entry.proc_start.parse::<u64>().unwrap_or(0).max(1);
-    let desc = crate::activity::runtime_snapshot_state(&state.db, &assignment.root)?;
-    let stop_failed = desc.reason == Some(crate::activity::ActivityReason::StopFailure);
+    let (desc, stop_failed) =
+        crate::activity::runtime_snapshot_state_with_stop_failure(&state.db, &assignment.root)?;
     if desc.state != crate::activity::ActivityState::Idle
-        || (!stop_failed && desc.reason.is_some())
+        || desc.reason.is_some()
         || desc.block.is_some()
         || desc.incarnation != expected_incarnation
     {
@@ -429,22 +429,9 @@ fn current_claude_boundary(state: &AppState, assignment: &Assignment) -> Option<
     if completed_ms <= assignment.opened_ms {
         return None;
     }
-    // C3: StopFailure itself decides `error = true`; `isApiErrorMessage` only corroborates.
-    let error = stop_failed;
-    if stop_failed {
-        if let Some(cfg) = crate::harness_transcript::config_for_db(&state.db) {
-            if !entry.cwd.is_empty() {
-                let cwd = std::path::Path::new(&entry.cwd);
-                if let Some(project_dir) = cfg.claude_project(cwd) {
-                    let mut reader = crate::claude_transcript::Reader::default();
-                    let _ = reader.read_turn_events(&project_dir, &assignment.root, None);
-                }
-            }
-        }
-    }
     Some(Boundary {
         completed_ms,
-        error,
+        error: stop_failed,
     })
 }
 

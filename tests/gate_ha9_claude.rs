@@ -15,6 +15,8 @@ fn setup_claude_env(
     dir: &std::path::Path,
     session_id: &str,
 ) -> (Arc<AppState>, std::path::PathBuf, std::path::PathBuf) {
+    // Q1: call_agent_sock rejects dirs wider than 0700 without waiting 5 s.
+    std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     let mut db = Connection::open_in_memory().unwrap();
     storage::init_db(&db).unwrap();
 
@@ -138,6 +140,37 @@ async fn claude_worker_delivers_notice_once_over_real_agent_sock_and_real_ms_ses
             liveness: None,
         },
     );
+    // Q2: plant real secrets in message_bodies and an isApiErrorMessage transcript record.
+    let proj_dir = dir.path().join("claude-proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let jsonl = format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "type": "user",
+            "sessionId": sid,
+            "message": {"role": "user", "content": "hi"}
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "sessionId": sid,
+            "isApiErrorMessage": true,
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "CANARY-CLAUDE-API-ERR-SECRET"}]}
+        })
+    );
+    std::fs::write(proj_dir.join(format!("{sid}.jsonl")), jsonl).unwrap();
+    xmsg::harness_transcript::install(
+        &state.db,
+        xmsg::harness_transcript::Config {
+            codex: false,
+            claude_projects: std::collections::BTreeMap::from([(
+                dir.path().to_path_buf(),
+                proj_dir,
+            )]),
+            claude_project_roots: Default::default(),
+            agy_conversations: None,
+        },
+    );
+
     {
         let db = state.db.lock().unwrap();
         db.execute(
@@ -146,6 +179,12 @@ async fn claude_worker_delivers_notice_once_over_real_agent_sock_and_real_ms_ses
                   return_harness, return_session_id, thread_id)
              VALUES ('brief-claude-1', 1, ?1, 'lead-svc@node', 1, 'delivered', 'claude', 'svc', ?2, 'brief-claude-1')",
             rusqlite::params![sid, lead_sid],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO message_bodies (message_id, created_at, text, truncated)
+             VALUES ('brief-claude-1', 1, 'CANARY-BRIEF-SECRET', 0)",
+            [],
         )
         .unwrap();
         db.execute(
@@ -316,11 +355,11 @@ async fn claude_subagent_stop_and_stop_failure_and_prompt_clear_over_agent_sock(
     .unwrap();
     assert!(t0.elapsed() < Duration::from_secs(2));
     tokio::time::sleep(Duration::from_millis(80)).await;
-    let desc = xmsg::activity::runtime_snapshot_state(&state.db, sid).unwrap();
-    assert_eq!(
-        desc.reason,
-        Some(xmsg::activity::ActivityReason::StopFailure)
-    );
+    let (desc, stop_failed) =
+        xmsg::activity::runtime_snapshot_state_with_stop_failure(&state.db, sid).unwrap();
+    assert_eq!(desc.state, xmsg::activity::ActivityState::Idle);
+    assert_eq!(desc.reason, None);
+    assert!(stop_failed);
 
     // UserPromptSubmit over real agent.sock updates `last_prompt_ms` via `note_prompt` (M7).
     let before_prompt: Option<i64> = state

@@ -206,6 +206,17 @@ pub fn runtime_snapshot_state(
     guard.descriptor_for(address)
 }
 
+pub fn runtime_snapshot_state_with_stop_failure(
+    db: &Arc<Mutex<Connection>>,
+    address: &str,
+) -> Option<(ActivityDescriptor, bool)> {
+    let rt = runtime_for_db(db)?;
+    let guard = rt.engine.lock().ok()?;
+    let desc = guard.descriptor_for(address)?;
+    let stop_failed = guard.is_stop_failure(address);
+    Some((desc, stop_failed))
+}
+
 pub fn runtime_snapshot_activity(db: &Arc<Mutex<Connection>>) -> SnapshotActivity {
     let Some(rt) = runtime_for_db(db) else {
         return SnapshotActivity {

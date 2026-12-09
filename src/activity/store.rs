@@ -49,6 +49,8 @@ pub struct StoredActivityRow {
     pub fresh_at: i64,
     pub ended_at: Option<i64>,
     pub revision: u64,
+    /// Internal-only marker for Claude `StopFailure` (never exported in `activity.reason`).
+    pub stop_failed: bool,
 }
 
 impl StoredActivityRow {
@@ -206,6 +208,7 @@ pub fn load_all(conn: &Connection) -> rusqlite::Result<(String, u64, Vec<StoredA
             fresh_at,
             ended_at,
             revision: row_rev.max(0) as u64,
+            stop_failed: false,
         });
     }
     Ok((epoch, rev, rows))

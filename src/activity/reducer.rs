@@ -237,6 +237,10 @@ impl ActivityEngine {
             .map(|r| r.to_descriptor(&self.state_epoch))
     }
 
+    pub fn is_stop_failure(&self, address: &str) -> bool {
+        self.enabled && self.rows.get(address).is_some_and(|r| r.stop_failed)
+    }
+
     pub fn reset_store(&mut self, conn: &mut Connection) -> rusqlite::Result<()> {
         let epoch = reset_meta(conn)?;
         self.state_epoch = epoch;
@@ -410,6 +414,7 @@ impl ActivityEngine {
             fresh_at: now_secs,
             ended_at: None,
             revision: self.revision,
+            stop_failed: false,
         });
 
         let is_new_row = !self.rows.contains_key(&address);
@@ -495,6 +500,7 @@ impl ActivityEngine {
                 fresh_at: now_secs,
                 ended_at: None,
                 revision: self.revision,
+                stop_failed: false,
             });
         let is_new = !self.rows.contains_key(address);
         if !is_new && row.state == ActivityState::Unknown && row.reason == Some(reason) {
@@ -543,6 +549,7 @@ impl ActivityEngine {
         match frame.harness {
             ActivityHarness::Claude => match frame.event.as_str() {
                 "user_prompt_submit" => {
+                    row.stop_failed = false;
                     if !self.proofs.correlated_mode {
                         row.open_correlations.clear();
                     }
@@ -556,6 +563,7 @@ impl ActivityEngine {
                     Some((ActivityState::Working, None, None))
                 }
                 "stop" => {
+                    row.stop_failed = false;
                     if !self.proofs.correlated_mode {
                         row.open_correlations.clear();
                     }
@@ -591,10 +599,12 @@ impl ActivityEngine {
                     }
                 }
                 "stop_failure" => {
+                    row.stop_failed = true;
                     row.open_correlations.clear();
-                    Some((ActivityState::Idle, None, Some(ActivityReason::StopFailure)))
+                    Some((ActivityState::Idle, None, None))
                 }
                 "session_start" => {
+                    row.stop_failed = false;
                     row.open_correlations.clear();
                     row.ended_at = None;
                     if self.proofs.claude_session_start_ready {
@@ -608,6 +618,7 @@ impl ActivityEngine {
                     }
                 }
                 "session_end" => {
+                    row.stop_failed = false;
                     row.open_correlations.clear();
                     row.ended_at = Some(now_secs);
                     Some((

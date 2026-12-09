@@ -83,10 +83,22 @@ pub enum ActivityReason {
     RegistryUnavailable,
     Unreported,
     IncarnationEnded,
-    StopFailure,
 }
 
 impl ActivityReason {
+    pub const ALL: &[Self] = &[
+        Self::Background,
+        Self::ScheduledWake,
+        Self::Aged,
+        Self::Restarted,
+        Self::Contradictory,
+        Self::Unverified,
+        Self::EvidenceLost,
+        Self::RegistryUnavailable,
+        Self::Unreported,
+        Self::IncarnationEnded,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Background => "background",
@@ -99,7 +111,6 @@ impl ActivityReason {
             Self::RegistryUnavailable => "registry_unavailable",
             Self::Unreported => "unreported",
             Self::IncarnationEnded => "incarnation_ended",
-            Self::StopFailure => "stop_failure",
         }
     }
 
@@ -115,7 +126,6 @@ impl ActivityReason {
             "registry_unavailable" => Some(Self::RegistryUnavailable),
             "unreported" => Some(Self::Unreported),
             "incarnation_ended" => Some(Self::IncarnationEnded),
-            "stop_failure" => Some(Self::StopFailure),
             _ => None,
         }
     }
@@ -247,4 +257,29 @@ pub struct ActivityFrame {
     pub wake: WakePresence,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ActivityReason;
+
+    #[test]
+    fn activity_reason_matches_mc_roster_protocol() {
+        let ts = include_str!("../../web/mc-roster/src/protocol.ts");
+        let start = ts
+            .find("const ACTIVITY_REASON = new Set([")
+            .expect("ACTIVITY_REASON set missing in protocol.ts");
+        let end = ts[start..]
+            .find("]);")
+            .expect("ACTIVITY_REASON terminator missing in protocol.ts");
+        let block = &ts[start..start + end];
+        for reason in ActivityReason::ALL {
+            let quoted = format!("\"{}\"", reason.as_str());
+            assert!(
+                block.contains(&quoted),
+                "ActivityReason::{} ({quoted}) missing from web/mc-roster/src/protocol.ts ACTIVITY_REASON",
+                reason.as_str()
+            );
+        }
+    }
 }

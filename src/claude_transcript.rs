@@ -68,58 +68,6 @@ impl Reader {
             |row| project(row, session_id).map(Record::Events),
         )
     }
-
-    pub(crate) fn read_turn_events(
-        &mut self,
-        project_dir: &Path,
-        session_id: &str,
-        cursor: Option<&str>,
-    ) -> Result<Page, ReadError> {
-        if project_dir.as_os_str().as_bytes().len() > PROJECT_PATH_BYTES
-            || !crate::claim::is_uuid_shaped(session_id)
-        {
-            return Err(ReadError::Unavailable);
-        }
-        self.pager.read_from(
-            "turn_events",
-            (project_dir.to_owned(), session_id.to_owned()),
-            cursor,
-            0,
-            |_| {
-                open_verified(project_dir, session_id)
-                    .map(|(file, binding)| (Source::File(file), binding))
-            },
-            |binding| {
-                if open_verified(project_dir, session_id)?.1 != *binding {
-                    return Err(ReadError::Changed);
-                }
-                Ok(())
-            },
-            |row| project_turn_event(row, session_id).map(Record::Events),
-        )
-    }
-}
-
-fn project_turn_event(row: &Value, session_id: &str) -> Result<Vec<Event>, ReadError> {
-    if row["isSidechain"] == true || row["isMeta"] == true || row["isCompactSummary"] == true {
-        return Ok(Vec::new());
-    }
-    if message_role(row).is_none() {
-        return Ok(Vec::new());
-    }
-    if row["sessionId"].as_str() != Some(session_id) {
-        return Err(ReadError::Unavailable);
-    }
-    if row["isApiErrorMessage"] == true {
-        return Ok(vec![event(
-            row,
-            EventKind::TurnCompleted {
-                error: true,
-                turn_id: None,
-            },
-        )]);
-    }
-    Ok(Vec::new())
 }
 
 pub(crate) fn current_byte_len(project_dir: &Path, session_id: &str) -> Option<u64> {
