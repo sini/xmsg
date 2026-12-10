@@ -372,6 +372,7 @@ pub enum Verb {
     Pane,
     Choose,
     VerifyHandoff,
+    Lookup,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -391,6 +392,7 @@ pub enum Action {
     Events(EventsArgs),
     Choose(ChooseArgs),
     VerifyHandoff(VerifyHandoffArgs),
+    Lookup(LookupArgs),
 }
 
 impl Action {
@@ -410,6 +412,7 @@ impl Action {
             Self::Events(_) => Verb::Events,
             Self::Choose(_) => Verb::Choose,
             Self::VerifyHandoff(_) => Verb::VerifyHandoff,
+            Self::Lookup(_) => Verb::Lookup,
         }
     }
     fn args(&self) -> Result<Box<serde_json::value::RawValue>, serde_json::Error> {
@@ -430,8 +433,15 @@ impl Action {
             Self::Events(a) => serde_json::value::to_raw_value(a),
             Self::Choose(a) => serde_json::value::to_raw_value(a),
             Self::VerifyHandoff(a) => serde_json::value::to_raw_value(a),
+            Self::Lookup(a) => serde_json::value::to_raw_value(a),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LookupArgs {
+    pub request_id: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -691,6 +701,12 @@ impl ControlRequest {
                     return Err(ContractError::Target);
                 }
             }
+            Action::Lookup(a) => {
+                if self.target.is_some() {
+                    return Err(ContractError::Target);
+                }
+                token(&a.request_id, "request_id")?;
+            }
         }
         if let Action::Choose(a) = &self.action {
             token(&a.choice_id, "choice_id")?;
@@ -790,6 +806,9 @@ impl<'de> Deserialize<'de> for ControlRequest {
             }
             Verb::VerifyHandoff => {
                 Action::VerifyHandoff(serde_json::from_str(r.args.get()).map_err(D::Error::custom)?)
+            }
+            Verb::Lookup => {
+                Action::Lookup(serde_json::from_str(r.args.get()).map_err(D::Error::custom)?)
             }
             Verb::Pane => return Err(D::Error::custom("pane requires a dedicated frame")),
         };

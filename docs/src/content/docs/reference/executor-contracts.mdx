@@ -1282,6 +1282,22 @@ the successor `Execution { session_id, generation }`:
   records an immutable `ControlReply.handoff_receipt`. Replaying the same
   `(principal, request_id)` and input returns the stored receipt unchanged.
 
+### Read-only request lookup (`lookup`)
+
+Read-only request lookup (`lookup`) is planned and not yet released.
+
+An owner or attested caller looks up a previously recorded request without
+triggering new admission or launch by sending `verb: "lookup"` with no
+`target` and `args: { request_id }`:
+
+- If `(principal, request_id)` exists in the `requests` table, the executor
+  returns the stored `ControlReply` with `replayed: true` and `historical: true`
+  through the same hydration path as `replay`, without writing any rows.
+- If `(principal, request_id)` is absent, the executor returns `not_found` and
+  writes nothing.
+- Grant-exempt under `owner_trust`, like `status` and `result`; refused after
+  `disable_runtime` (`profile_denied`).
+
 ### Typed choices
 
 Typed choices are planned and not yet released. The `typed_choice` capability

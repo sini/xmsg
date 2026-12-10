@@ -330,6 +330,20 @@ impl Journal {
         }
         .map_err(|_| ErrorCode::CallerScopeUnproven)
     }
+    pub(crate) fn lookup_attested(
+        &mut self,
+        principal: &str,
+        target_request_id: &str,
+    ) -> Result<ControlReply, ErrorCode> {
+        let tx = self.db.transaction().map_err(metadata_error)?;
+        if runtime_disabled(&tx)? {
+            return Err(ErrorCode::ProfileDenied);
+        }
+        let Some((_, reply)) = replay_stored(&tx, principal, target_request_id)? else {
+            return Err(ErrorCode::NotFound);
+        };
+        Ok(reply)
+    }
     #[allow(clippy::too_many_arguments)]
     fn admit_clock(
         &mut self,
@@ -341,6 +355,9 @@ impl Journal {
         attested_principal: Option<&crate::auth::TrustedPrincipal>,
         lead_address: Option<&str>,
     ) -> Result<ControlReply, ErrorCode> {
+        if let Action::Lookup(args) = &request.action {
+            return self.lookup_attested(principal, &args.request_id);
+        }
         let runtime_policy = self.runtime_policy.clone();
         let tx = self
             .db
@@ -1653,12 +1670,11 @@ pub(crate) fn config(tx: &rusqlite::Connection) -> Result<OwnerConfig, ErrorCode
         .map_err(storage)?;
     serde_json::from_str(&body).map_err(storage)
 }
-pub(crate) fn replay(
+fn replay_stored(
     tx: &Transaction<'_>,
     principal: &str,
     id: &str,
-    input: &str,
-) -> Result<Option<ControlReply>, ErrorCode> {
+) -> Result<Option<(String, ControlReply)>, ErrorCode> {
     let row: Option<(String, String)> = tx
         .query_row(
             "SELECT input_digest,reply FROM requests WHERE principal=?1 AND request_id=?2",
@@ -1670,9 +1686,6 @@ pub(crate) fn replay(
     match row {
         None => Ok(None),
         Some((prior, body)) => {
-            if prior != input {
-                return Err(ErrorCode::RequestConflict);
-            }
             let mut reply: ControlReply = serde_json::from_str(&body).map_err(storage)?;
             let reconnect:Option<String>=tx.query_row("SELECT n.command FROM admissions a JOIN native_operations n ON n.admission_id=a.id WHERE a.principal=?1 AND a.request_id=?2 AND a.verb='\"resume\"' AND n.state IN('reconnected','reconnect_unknown')",params![principal,id],|r|r.get(0)).optional().map_err(storage)?;
             if let Some(raw) = reconnect {
@@ -1692,6 +1705,22 @@ pub(crate) fn replay(
             }
             reply.replayed = true;
             reply.historical = true;
+            Ok(Some((prior, reply)))
+        }
+    }
+}
+pub(crate) fn replay(
+    tx: &Transaction<'_>,
+    principal: &str,
+    id: &str,
+    input: &str,
+) -> Result<Option<ControlReply>, ErrorCode> {
+    match replay_stored(tx, principal, id)? {
+        None => Ok(None),
+        Some((prior, reply)) => {
+            if prior != input {
+                return Err(ErrorCode::RequestConflict);
+            }
             Ok(Some(reply))
         }
     }

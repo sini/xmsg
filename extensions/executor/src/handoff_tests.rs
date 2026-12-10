@@ -1523,3 +1523,109 @@ fn a16_old_bus_config_without_list_socket_still_parses() {
     .unwrap();
     assert!(bus.list_socket.is_none());
 }
+
+#[test]
+fn lookup_returns_admitted_dispatch_read_only_refuses_missing_with_not_found_and_preserves_replay_conflict(
+) {
+    let (_f, _c, service) = setup_service(None, None);
+
+    let mut dispatch_req = ControlRequest::dispatch("disp-1".into(), "original brief".into());
+    dispatch_req.target = Some(Target::Team {
+        team_id: _c.control.defaults[0].team_id.clone(),
+    });
+    let dispatched = send_verify(&service, dispatch_req).unwrap();
+    let expected_dispatch = dispatched.dispatch.clone().unwrap();
+
+    let sessions_before: i64 = service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    let execs_before: i64 = service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row("SELECT COUNT(*) FROM executions", [], |r| r.get(0))
+        .unwrap();
+
+    // Cell 1: lookup of an admitted dispatch returns the stored reply with replayed/historical and 0 new rows.
+    let lookup_req = ControlRequest {
+        version: 1,
+        request_id: "lookup-call-1".into(),
+        target: None,
+        action: Action::Lookup(crate::protocol::LookupArgs {
+            request_id: "disp-1".into(),
+        }),
+        deadline: None,
+    };
+    let looked_up = send_verify(&service, lookup_req).unwrap();
+    assert!(looked_up.replayed);
+    assert!(looked_up.historical);
+    let got_dispatch = looked_up.dispatch.unwrap();
+    assert_eq!(got_dispatch.session_id, expected_dispatch.session_id);
+    assert_eq!(
+        got_dispatch.resolved.environment.backend,
+        expected_dispatch.resolved.environment.backend
+    );
+    assert_eq!(
+        got_dispatch.resolved.harness,
+        expected_dispatch.resolved.harness
+    );
+    assert_eq!(
+        got_dispatch.resolved.qualification.pin_id,
+        expected_dispatch.resolved.qualification.pin_id
+    );
+
+    let sessions_after: i64 = service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    let execs_after: i64 = service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row("SELECT COUNT(*) FROM executions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sessions_after, sessions_before);
+    assert_eq!(execs_after, execs_before);
+
+    // Cell 2: lookup of a missing request_id returns NotFound and writes 0 rows.
+    let missing_req = ControlRequest {
+        version: 1,
+        request_id: "lookup-call-2".into(),
+        target: None,
+        action: Action::Lookup(crate::protocol::LookupArgs {
+            request_id: "disp-typo".into(),
+        }),
+        deadline: None,
+    };
+    assert_eq!(
+        send_verify(&service, missing_req).unwrap_err(),
+        ErrorCode::NotFound
+    );
+    let sessions_after_missing: i64 = service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sessions_after_missing, sessions_before);
+
+    // Cell 3: dispatch replay with mismatched input still returns RequestConflict.
+    let mut mismatched = ControlRequest::dispatch("disp-1".into(), "changed brief".into());
+    mismatched.target = Some(Target::Team {
+        team_id: _c.control.defaults[0].team_id.clone(),
+    });
+    assert_eq!(
+        send_verify(&service, mismatched).unwrap_err(),
+        ErrorCode::RequestConflict
+    );
+}
