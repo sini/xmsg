@@ -388,6 +388,8 @@ struct ExecIdentityRow {
     boot: Option<String>,
 }
 
+// The pids are read only by the Linux lineage check.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum IdentityCheck {
     Row1Unrecorded,
     Row2DifferentBoot,
