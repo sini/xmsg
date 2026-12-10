@@ -1127,9 +1127,11 @@ The interrupt record and `ready_for_work` are planned and not yet released.
 means "ready for new work". After an interrupt leaves the turn unknown, `ready`
 reads `false`, because the execution is marked unknown. It reads `true` again
 once serve re-adopts the still-live supervisor, while `ready_for_work` stays
-`false` throughout. After that re-adoption, a protocol-cancelled session's
-`state` reads `working`. A viewer that shows Unknown or Recover after an
-interrupt must take that from `interrupt`, not from `state`. `StatusReport` carries a separate `ready_for_work`, which is `true` only
+`false` throughout. An open interrupt outranks the session label: while one is
+open, `state` and `attention.state` read `unknown` (with the remaining work
+below), even after a re-adoption has marked the session running, until the
+interrupt closes (`turn_finished` or `replaced`) or the execution ends.
+`StatusReport` carries a separate `ready_for_work`, which is `true` only
 when `ready` is `true`, the state is `background`, no turn is active, and this
 generation has no open interrupt; it is absent when `false`. An executor with no
 `bus` never reports `ready_for_work`.
@@ -1401,9 +1403,15 @@ same request id) returns the recorded receipt and writes nothing.
 An expired choice, a choice the journal cannot record, and a withdrawn choice
 are each answered `{"action":"cancel"}`. The journal keeps a choice's metadata
 only: ids, binding, state, select names and sha256 digests of the request,
-options and answer. The message, labels and answer values stay with the live
-runtime, and the `choose` admission keeps the request as every control request
-does.
+options and answer. The message and labels stay with the live runtime. The
+`choose` admission holds the picked values only while the choice is in flight
+(recorded, or its frame being written), including across a restart. Once the
+choice is answered, withdrawn, expired, cancelled by an interrupt, ended with
+its turn or lost with its transport, the admission's `answers` are emptied in
+the same transaction and the overwritten bytes are zeroed (planned, with typed
+choices). The request's replay digest stays, so an exact retry still returns
+the recorded receipt and a changed request under the same id is still refused
+`request_conflict`.
 
 ### Live events read
 

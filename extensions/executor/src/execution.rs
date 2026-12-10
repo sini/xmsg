@@ -303,6 +303,13 @@ pub(crate) fn journal_reports(
         })
         .transpose()?;
     let interrupt_open = interrupt.as_ref().is_some_and(|i| i.state.open());
+    // An open interrupt outranks the label a readopt or a late event left (running, working,
+    // background, awaiting approval): only an ended execution reads otherwise.
+    let state = if interrupt_open && !matches!(state.as_str(), "failed" | "ended" | "stopped") {
+        "unknown".to_owned()
+    } else {
+        state
+    };
     let (status, outcome, summary, remaining) = match state.as_str() {
         "admitted" | "reserved" | "spawn_intent" => (
             SessionState::Starting,

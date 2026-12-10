@@ -3,7 +3,8 @@
 //! Separate from approvals by construction: its own table and ids, never `approvals` or
 //! `native_pending`, so a choice can never satisfy `prepare_decision` nor an approval a choice.
 //! The journal keeps metadata only (ids, binding, state, select names and sha256 digests); the
-//! message, labels and answer values stay in the live driver and the `choose` admission.
+//! message and labels stay in the live driver. The `choose` admission holds the answer values
+//! only while the choice is in flight; once it settles they are emptied (`native_choices_scrub`).
 
 use crate::{
     acp::{form, Driver, Event},
@@ -39,9 +40,24 @@ pub(crate) struct ChoiceRecord {
     pub(crate) decision_admission: Option<i64>,
 }
 
+/// Choice states in which the `choose` admission's answers are still needed to write the frame.
+const IN_FLIGHT: &str = "'pending','decision_recorded','response_submitting'";
+
 pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS native_choices(choice_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,generation INTEGER NOT NULL,transport_epoch TEXT NOT NULL,turn_id TEXT NOT NULL,native_request_id TEXT NOT NULL,record TEXT NOT NULL,state TEXT NOT NULL,UNIQUE(session_id,generation,transport_epoch,turn_id,native_request_id));")
-        .map_err(|_| ErrorCode::Storage)
+        .map_err(|_| ErrorCode::Storage)?;
+    // Metadata only once a choice settles: every move out of the in-flight states, at any site,
+    // empties the `choose` admission's answers in the same transaction. The replay digest
+    // (`requests.input_digest`) and the choice row's answer digest stay. The second statement
+    // scrubs choices a journal settled before this trigger existed.
+    let scrub = "UPDATE admissions SET payload=json_set(payload,'$.args.answers',json('{}')) WHERE verb='\"choose\"'";
+    db.execute_batch(&format!(
+        "CREATE TRIGGER IF NOT EXISTS native_choices_scrub AFTER UPDATE OF state ON native_choices
+           WHEN NEW.state NOT IN({IN_FLIGHT}) AND json_extract(NEW.record,'$.decision_admission') IS NOT NULL
+           BEGIN {scrub} AND id=json_extract(NEW.record,'$.decision_admission'); END;
+         {scrub} AND id IN(SELECT json_extract(record,'$.decision_admission') FROM native_choices WHERE state NOT IN({IN_FLIGHT}));"
+    ))
+    .map_err(|_| ErrorCode::Storage)
 }
 
 fn storage(_: impl std::fmt::Display) -> ErrorCode {
