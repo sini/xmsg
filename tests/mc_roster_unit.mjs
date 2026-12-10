@@ -1364,3 +1364,49 @@ test("interrupt: the enable rule, readiness labels from the executor's own lists
   assert.throws(() => decode({ interrupt: { turn_id: "turn-2", state: "cancelled" } }), DecodeError);
   assert.throws(() => decode({ interrupt: { turn_id: "turn-2", state: "requested", at: 1 } }), DecodeError);
 });
+
+test("restart: the enable rule and review matching for replace{interrupted}", async () => {
+  const { restartReason, reviewMatches } = await import("../web/mc-roster/src/commands.ts");
+  const { decodeServerMessage } = await import("../web/mc-roster/src/protocol.ts");
+  const healthy = {
+    session_id: "session-1", generation: 1, team_id: "team-a", harness: "codex",
+    repo_identity: "r", base_revision: "a".repeat(40), state: "working",
+    attention: { state: "working", not_supported: [], refused_permissions: 0 },
+    ready: true, address: "worker@local", observed_at: 1,
+  };
+  assert.equal(restartReason(healthy, true, false), "Restart is offered only after an interrupt.");
+  assert.equal(restartReason({ ...healthy, interrupt: { turn_id: "t", state: "turn_finished" } }, true, false),
+    "Restart is offered only after an interrupt.");
+  assert.equal(restartReason({ ...healthy, interrupt: { turn_id: "t", state: "replaced" } }, true, false),
+    "Restart is offered only after an interrupt.");
+  assert.equal(restartReason({ ...healthy, interrupt: { turn_id: "t", state: "future_state" } }, true, false),
+    "Restart is offered only after an interrupt.");
+  for (const state of ["requested", "protocol_cancelled", "stop_unqualified", "prompt_failed", "transport_lost"]) {
+    assert.equal(restartReason({ ...healthy, interrupt: { turn_id: "t", state } }, true, false), null, state);
+  }
+  assert.equal(restartReason(undefined, true, false), "Not executor-managed: Mission Control cannot restart this session.");
+  assert.equal(restartReason({ ...healthy, state: "stopped", interrupt: { turn_id: "t", state: "protocol_cancelled" } }, true, false),
+    "This execution has already ended.");
+  assert.equal(restartReason({ ...healthy, backend: "tmux", interrupt: { turn_id: "t", state: "protocol_cancelled" } }, true, false),
+    "Terminal-backed session: restart is not supported.");
+  assert.equal(restartReason({ ...healthy, interrupt: { turn_id: "t", state: "protocol_cancelled" } }, false, false),
+    "Restart is not enabled for this node.");
+  assert.equal(restartReason({ ...healthy, interrupt: { turn_id: "t", state: "protocol_cancelled" } }, true, true),
+    "Another command is in progress.");
+
+  const request = {
+    verb: "replace",
+    target: { node: "local", selector: { kind: "execution", session_id: "session-1", generation: 1 } },
+    params: { reason: "interrupted" },
+  };
+  const prepared = (params) => ({
+    presentation: { verb: "replace", node: "local", selector: request.target.selector, params },
+  });
+  assert.equal(reviewMatches(request, prepared([{ name: "reason", value: "interrupted" }])), true);
+  assert.equal(reviewMatches(request, prepared([{ name: "reason", value: "operator" }])), false);
+  const decoded = decodeServerMessage(JSON.stringify({
+    v: 1, type: "prepared", re: 1, request_id: "0".repeat(32), intent: "i", expires_at: 9999999999999, digest: "d",
+    presentation: { verb: "replace", node: "local", selector: request.target.selector, params: [{ name: "reason", value: "interrupted" }] },
+  }), undefined, true);
+  assert.equal(decoded.presentation.verb, "replace");
+});

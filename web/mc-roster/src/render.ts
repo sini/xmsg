@@ -1,5 +1,5 @@
 import { TrafficGraphRenderer, TRAFFIC_WINDOW_MS, trafficRows, trafficWindowLabel, type TrafficSelection } from "./traffic-graph.ts";
-import { executorCommandEnabled, interruptReason, reviewText, workReadiness } from "./commands.ts";
+import { executorCommandEnabled, interruptReason, restartReason, reviewText, workReadiness } from "./commands.ts";
 import type { CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import {
   type LiveState,
@@ -614,17 +614,22 @@ export class RosterRenderer {
 
     box.appendChild(el("h4", undefined, "Actions"));
     const actions = el("div", "mc-actions");
-    const action = (label: string, reason: string | null, run?: () => void) => {
+    const action = (label: string, reason: string | null, run?: () => void, helper?: string) => {
       const wrap = el("div", "mc-action");
       const b = el("button", "mc-btn", label);
       b.type = "button";
       b.dataset.action = label;
-      if (reason !== null || !run) {
-        b.disabled = true;
-        const why = el("span", "mc-action-reason", reason ?? "");
-        why.id = `mc-why-${label.replace(/[^a-z]/gi, "").toLowerCase()}`;
-        b.setAttribute("aria-describedby", why.id);
-        wrap.append(b, why);
+      const noteText = reason !== null || !run ? (reason ?? "") : helper;
+      if (noteText !== undefined) {
+        const note = el("span", "mc-action-reason", noteText);
+        note.id = `mc-why-${label.replace(/[^a-z]/gi, "").toLowerCase()}`;
+        b.setAttribute("aria-describedby", note.id);
+        if (reason !== null || !run) {
+          b.disabled = true;
+        } else {
+          b.addEventListener("click", run);
+        }
+        wrap.append(b, note);
       } else {
         b.addEventListener("click", run);
         wrap.appendChild(b);
@@ -649,6 +654,12 @@ export class RosterRenderer {
       } },
       params: {},
     }) : undefined);
+    const restartWhy = restartReason(executor, executorCommandEnabled(store, agent.node, "replace"), Boolean(cb.command));
+    action("Restart", restartWhy, executor ? () => cb.onPrepare({
+      verb: "replace",
+      target: { node: agent.node, selector: { kind: "execution", session_id: executor.session_id, generation: executor.generation } },
+      params: { reason: "interrupted" },
+    }) : undefined, "starts a new generation; the conversation does not resume");
     action("Resume", "Not supported by the executor.");
     const fleet = el("button", "mc-btn", "Open in Fleet view");
     fleet.type = "button";
@@ -2069,7 +2080,7 @@ export class RosterRenderer {
 
   private renderCommand(command: CommandState, canCommit: boolean, serverNowMs: number, cb: RenderCallbacks): HTMLElement {
     const box = el("section", "mc-command");
-    const verb = command.request.verb === "dispatch" ? "Launch" : command.request.verb === "interrupt" ? "Interrupt" : "Stop";
+    const verb = command.request.verb === "dispatch" ? "Launch" : command.request.verb === "interrupt" ? "Interrupt" : command.request.verb === "replace" ? "Restart" : "Stop";
     box.setAttribute("aria-label", `${verb} command`);
     if (command.stage === "preparing" || command.stage === "committing") {
       box.appendChild(el("p", undefined, command.stage === "preparing" ? "Preparing command…" : "Waiting for receipt…"));
