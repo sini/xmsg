@@ -479,7 +479,10 @@ validated declared harness names (`[a-z][a-z0-9_-]{0,31}`, <Status id="xmsg.harn
 or `unknown` (adding declared harness names to the observation snapshot wire enum is a breaking
 wire change; upgrade daemon, clients, and `observe-collector` together);
 states are `registered`, `released`, `seen` or `unknown`. These are cached facts,
-not current process liveness. Labels are at most 256 UTF-8 bytes and require
+not current process liveness. A Claude session with an unreleased claim is `registered`;
+one whose claim was released is `seen`. When two sources describe one endpoint with the
+same kind and harness, a `registered` row supersedes a `seen` or `released` one and a
+present label is kept; any other conflict reports `unknown` with no label. Labels are at most 256 UTF-8 bytes and require
 both opt-ins. This implementation always reports a successful cached snapshot as
 `partial`, even when `truncated` is false: filesystem-only registrations cannot
 be enumerated from the cache.

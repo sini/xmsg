@@ -36,11 +36,20 @@ impl PostAuthFixture {
     }
 
     fn with_connection(connection: rusqlite::Connection) -> Self {
+        Self::with_options(connection, Vec::new(), false)
+    }
+
+    fn with_options(
+        connection: rusqlite::Connection,
+        sessions_dirs: Vec<std::path::PathBuf>,
+        observe_labels: bool,
+    ) -> Self {
         let pin = format!("sha256:{}", "a".repeat(64));
         let peers = Arc::new(
             PeersMap::load_from_json(
                 &json!({"collector": {
-                    "address":"127.0.0.1:1", "pin":pin, "allow":["observe"]
+                    "address":"127.0.0.1:1", "pin":pin, "allow":["observe"],
+                    "observe_labels": observe_labels
                 }})
                 .to_string(),
             )
@@ -56,7 +65,7 @@ impl PostAuthFixture {
             key_der: Vec::new(),
             rate_limiter: Arc::new(RateLimiter::new(60, 20)),
             db: Arc::new(Mutex::new(connection)),
-            sessions_dirs: Vec::new(),
+            sessions_dirs,
             agy_config: crate::agy::AgyConfig {
                 presence_dir: "/synthetic-unused/presence".into(),
                 proc_locks_path: "/synthetic-unused/locks".into(),
@@ -336,4 +345,120 @@ async fn observe_snapshot_publishes_and_masks_live_session_context() {
     }
     let (_, page) = fixture.snapshot("?v=2").await;
     assert!(endpoint(page).get("context").is_none());
+}
+
+const LIVE_CLAUDE: &str = "00000000-cccc-4111-8111-111111111111";
+
+/// A Claude session with a live claim and a named session file, on a fixture whose collector
+/// grant does or does not carry `observe_labels`.
+fn live_claude_fixture(
+    temp: &tempfile::TempDir,
+    released: bool,
+    observe_labels: bool,
+) -> PostAuthFixture {
+    let sessions = temp.path().join("sessions");
+    std::fs::create_dir(&sessions).unwrap();
+    std::fs::write(
+        sessions.join("4242.json"),
+        json!({
+            "pid": 4242, "sessionId": LIVE_CLAUDE, "name": "synthetic-live",
+            "cwd": "/synthetic", "status": "busy", "kind": "interactive",
+            "startedAt": 1, "updatedAt": 1, "procStart": "fixture-start",
+            "messagingSocketPath": temp.path().join("msg").join("4242.sock")
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let fixture = PostAuthFixture::with_options(
+        rusqlite::Connection::open(temp.path().join("observe.sqlite")).unwrap(),
+        vec![sessions],
+        observe_labels,
+    );
+    {
+        let db = fixture.state.db.lock().unwrap();
+        let now = crate::storage::now_epoch_secs();
+        db.execute(
+            "INSERT INTO instance_claims VALUES (?1,4242,'fixture-start',1,?2,?3)",
+            rusqlite::params![LIVE_CLAUDE, released as i64, now],
+        )
+        .unwrap();
+        if released {
+            crate::storage::mark_live(&db, LIVE_CLAUDE, "claude", now).unwrap();
+        }
+    }
+    fixture
+}
+
+fn endpoint(page: &Value, id: &str) -> Option<Value> {
+    page["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|endpoint| endpoint["id"] == format!("{id}@post-auth.node"))
+        .cloned()
+}
+
+#[tokio::test]
+async fn live_claude_claim_exports_registered_and_labelled() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = live_claude_fixture(&temp, false, true);
+    let (status, page) = fixture.snapshot("?v=2&labels=true").await;
+    assert_eq!(status, 200);
+    let row = endpoint(&page, LIVE_CLAUDE).expect("live claim missing from snapshot");
+    assert_eq!(row["state"], "registered");
+    assert_eq!(row["harness"], "claude");
+    assert_eq!(row["label"], "synthetic-live");
+}
+
+#[tokio::test]
+async fn live_claude_label_needs_observe_labels() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = live_claude_fixture(&temp, false, false);
+    for query in ["?v=2&labels=true", "?v=2"] {
+        let (status, page) = fixture.snapshot(query).await;
+        assert_eq!(status, 200);
+        let row = endpoint(&page, LIVE_CLAUDE).expect("live claim missing from snapshot");
+        assert_eq!(row["state"], "registered");
+        assert!(
+            row.get("label").is_none(),
+            "label leaked without observe_labels"
+        );
+    }
+}
+
+#[tokio::test]
+async fn released_claude_claim_exports_seen() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = live_claude_fixture(&temp, true, true);
+    let (status, page) = fixture.snapshot("?v=2&labels=true").await;
+    assert_eq!(status, 200);
+    let row = endpoint(&page, LIVE_CLAUDE).expect("released session missing from snapshot");
+    assert_eq!(row["state"], "seen");
+    assert_eq!(row["harness"], "claude");
+}
+
+#[tokio::test]
+async fn live_agy_row_keeps_state_and_label() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = PostAuthFixture::with_options(
+        rusqlite::Connection::open(temp.path().join("observe.sqlite")).unwrap(),
+        Vec::new(),
+        true,
+    );
+    let id = "00000000-dddd-4111-8111-111111111111";
+    fixture.state.agy_store.write().unwrap().insert(
+        id.into(),
+        crate::agy::AgySessionInfo::new(id.into(), 0, "fixture".into(), None)
+            .with_label(Some("synthetic-agy")),
+    );
+    {
+        let db = fixture.state.db.lock().unwrap();
+        crate::storage::mark_live(&db, id, "agy", crate::storage::now_epoch_secs()).unwrap();
+    }
+    let (status, page) = fixture.snapshot("?v=2&labels=true").await;
+    assert_eq!(status, 200);
+    let row = endpoint(&page, id).expect("agy row missing from snapshot");
+    assert_eq!(row["state"], "registered");
+    assert_eq!(row["harness"], "agy");
+    assert_eq!(row["label"], "synthetic-agy");
 }
