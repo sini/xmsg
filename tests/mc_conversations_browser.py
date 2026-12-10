@@ -414,6 +414,42 @@ def cell_actions(browser, origin, fx):
         context.close()
 
 
+def cell_interrupt(browser, origin, fx):
+    saved = (EXECUTOR["commands"], EXECUTOR["sessions"])
+    EXECUTOR["commands"] = ["stop", "interrupt"]
+    EXECUTOR["sessions"] = saved[1] + [{
+        "session_id": "ops-session", "generation": 2, "team_id": "ops", "harness": "claude",
+        "repo_identity": "example/fleet", "base_revision": "b" * 40, "state": "working",
+        "attention": {"state": "working", "stop_reason": None, "not_supported": [], "refused_permissions": 0},
+        "ready": True, "address": OPS, "observed_at": NOW_MS - 1000, "turn_id": "turn-7",
+    }]
+    context, page = open_page(browser, origin, fx)
+    try:
+        agent_button(page, "nix-config-b5").click()
+        interrupt = page.locator("[data-action='Interrupt turn']")
+        expect(interrupt).to_be_disabled()
+        expect(page.locator("#" + interrupt.get_attribute("aria-describedby"))).to_contain_text("Terminal-backed session")
+        resume = page.locator("[data-action='Resume']")
+        expect(resume).to_be_disabled()
+        expect(page.locator("#" + resume.get_attribute("aria-describedby"))).to_have_text("Not supported by the executor.")
+        agent_button(page, "fleet-ops-e2").click()
+        expect(page.locator("[data-work-readiness]")).to_have_text("Not ready for work")
+        expect(interrupt).to_be_enabled()
+        before = len(fx.frames)
+        interrupt.click()
+        expect(page.get_by_role("button", name="Confirm interrupt")).to_be_visible()
+        sent = fx.frames[before:]
+        prepared = [f for f in sent if f.get("type") == "prepare"]
+        assert prepared and prepared[0]["verb"] == "interrupt", sent
+        assert prepared[0]["target"]["selector"] == {
+            "kind": "turn", "session_id": "ops-session", "generation": 2, "turn_id": "turn-7"}, prepared[0]
+        assert not [f for f in sent if f.get("type") == "commit"], "an interrupt committed before its confirmation"
+        assert not page.errors, page.errors
+    finally:
+        context.close()
+        EXECUTOR["commands"], EXECUTOR["sessions"] = saved
+
+
 def cell_chronology(browser, origin, fx):
     context, page = open_page(browser, origin, fx)
     try:
@@ -678,6 +714,7 @@ CELLS = [
     ("three status signals are distinct and consistent", cell_signals),
     ("each empty state has its explanation", cell_empty_states),
     ("disabled actions show a reason", cell_actions),
+    ("interrupt: offered only on a headless turn, prepared without a commit, resume unsupported", cell_interrupt),
     ("reduced motion disables animation", cell_motion),
     ("messages are in order and the history cutoff agrees with them", cell_chronology),
     ("tablet touch: the detail is a drawer that opens and closes", cell_drawer_touch),

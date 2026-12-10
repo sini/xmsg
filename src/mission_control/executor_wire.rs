@@ -242,7 +242,7 @@ impl ExecutorConfig {
         }
         let mut seen = std::collections::BTreeSet::new();
         for verb in &self.commands {
-            if !matches!(verb.as_str(), "dispatch" | "stop" | "decide") {
+            if !matches!(verb.as_str(), "dispatch" | "stop" | "interrupt" | "decide") {
                 return Err(format!(
                     "mission_control.executor.commands contains unsupported verb '{verb}'"
                 ));
@@ -385,6 +385,34 @@ pub(crate) struct ExecutorSessionRow {
     pub startup_failure: Option<ExecutorStartupFailure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replacement: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupt: Option<InterruptStatus>,
+    /// The executor's readiness for new work; never derived from `ready` or `state`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ready_for_work: bool,
+}
+
+/// The executor's interrupt record for a generation's last interrupt.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InterruptStatus {
+    pub turn_id: String,
+    pub state: InterruptState,
+}
+
+/// Closed like `SessionState`: an executor adds a value only after its readers know it.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum InterruptState {
+    Requested,
+    ProtocolCancelled,
+    TurnFinished,
+    StopUnqualified,
+    PromptFailed,
+    TransportLost,
+    Replaced,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -711,10 +739,10 @@ pub(crate) struct StatusReport {
     pub exit_cause: Option<String>,
     #[serde(default)]
     pub attach: Option<TerminalAttach>,
-    /// An executor's interrupt record; accepted so it cannot make the node unreadable, not shown.
+    /// The executor's interrupt record, copied to the row.
     #[serde(default)]
-    pub interrupt: Option<serde_json::Value>,
-    /// Readiness for new work, distinct from bus `ready`; accepted, not shown in the row yet.
+    pub interrupt: Option<InterruptStatus>,
+    /// Readiness for new work, distinct from bus `ready`; absent reads as not ready.
     #[serde(default)]
     pub ready_for_work: bool,
 }
@@ -991,6 +1019,12 @@ impl ExecutorPoller {
                             pre_launch_failure,
                             startup_failure: item.status.startup_failure,
                             replacement: item.status.replacement,
+                            turn_id: item.status.turn_id.map(|s| bound_str(&s)),
+                            interrupt: item.status.interrupt.map(|i| InterruptStatus {
+                                turn_id: bound_str(&i.turn_id),
+                                state: i.state,
+                            }),
+                            ready_for_work: item.status.ready_for_work,
                         });
                     }
                     let mut templates = Vec::new();
@@ -1351,6 +1385,11 @@ pub(super) enum ExecutorAction<'a> {
         generation: u64,
         graceful: bool,
     },
+    Interrupt {
+        session_id: &'a str,
+        generation: u64,
+        turn_id: &'a str,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -1402,6 +1441,7 @@ enum LifecycleVerb<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         mode: Option<&'static str>,
     },
+    Interrupt {},
 }
 
 #[derive(Serialize)]
@@ -1483,6 +1523,18 @@ where
             LifecycleVerb::Stop {
                 mode: graceful.then_some("graceful"),
             },
+        ),
+        ExecutorAction::Interrupt {
+            session_id,
+            generation,
+            turn_id,
+        } => (
+            LifecycleTarget::Turn {
+                session_id: session_id.into(),
+                generation,
+                turn_id: turn_id.into(),
+            },
+            LifecycleVerb::Interrupt {},
         ),
     };
     let dispatch = matches!(action, LifecycleVerb::Dispatch { .. });
@@ -1622,7 +1674,7 @@ pub(super) fn is_attestation_refusal(code: &str) -> bool {
 fn executor_refusal(code: String, durable_denial: bool) -> ExecutorOutcome {
     match code.as_str() {
         "human_required" => refused("executor_refused", Some("approval_channel_required".into())),
-        "stale_generation" => refused("target_changed", None),
+        "stale_generation" | "stale_turn" => refused("target_changed", None),
         code if is_attestation_refusal(code) => refused("unattested", None),
         "grant_denied"
         | "not_found_or_denied"
@@ -1678,7 +1730,8 @@ fn classify(
                 ) if !policy_revision.is_empty()
                     && !admission_id.is_empty()
                     && *generation > 0
-                    && !matches!(target, LifecycleTarget::Execution { generation: expected, .. } if expected != generation) =>
+                    && !matches!(target, LifecycleTarget::Execution { generation: expected, .. }
+                        | LifecycleTarget::Turn { generation: expected, .. } if expected != generation) =>
                 {
                     let session_id = result.dispatch.map(|dispatch| dispatch.session_id);
                     if dispatch != session_id.is_some()
@@ -2662,5 +2715,167 @@ mod tests {
             elapsed >= Duration::from_millis(100) && elapsed < Duration::from_secs(1),
             "unexpected deadline wait: {elapsed:?}"
         );
+    }
+
+    // A1: the local switch admits interrupt and still refuses any other verb; a remote node keeps
+    // refusing it with the remote executors' message.
+    #[test]
+    fn lc_interrupt_switch_admits_interrupt_locally_only() {
+        let local = |verb: &str| {
+            ExecutorConfig {
+                lifecycle_socket: "/run/xmsg/lifecycle.sock".into(),
+                node: "fixture.node".into(),
+                observe: true,
+                commands: vec![verb.into()],
+                poll_ms: 5000,
+                approval_socket: None,
+                approval_credential_file: None,
+            }
+            .validate(None)
+        };
+        assert_eq!(local("interrupt"), Ok(()));
+        assert_eq!(local("stop"), Ok(()));
+        assert_eq!(
+            local("resume"),
+            Err("mission_control.executor.commands contains unsupported verb 'resume'".into())
+        );
+        let remote: RemoteExecutorConfig = serde_json::from_value(serde_json::json!({
+            "node":"other.node","observe":true,"commands":["interrupt"],
+            "actor":{"iss":"https://issuer.example.test","sub":"collector"}
+        }))
+        .unwrap();
+        assert_eq!(
+            remote.validate(true),
+            Err("mission_control.remote_executors node 'other.node': commands require observe and support only dispatch, stop or decide".into())
+        );
+    }
+
+    fn interrupt_row(vector: &str, request_id: &str) -> ExecutorSessionRow {
+        let reply: ControlReply = serde_json::from_str(vector).unwrap();
+        let mut poller = ExecutorPoller::new("fixture.node".into(), "/run/x.sock".into());
+        let mut view = poller.view(request_id, Ok(WireReply::Ok { result: reply }), 1);
+        assert_eq!(view.available, ExecutorAvailability::Ok);
+        view.sessions.remove(0)
+    }
+
+    // A3: the row carries the executor's turn, interrupt record and readiness for work, from
+    // executor-produced lists; readiness never comes from bus `ready`.
+    #[test]
+    fn lc_interrupt_row_copies_turn_interrupt_and_ready_for_work() {
+        let active = interrupt_row(
+            include_str!("../../tests/vectors/executor-lifecycle/v1/list_reply_active_turn.json"),
+            "vec-list-active",
+        );
+        assert!(active.ready, "the active-turn vector must be bus-ready");
+        assert_eq!(active.turn_id.as_deref(), Some("turn-2"));
+        assert_eq!((active.interrupt, active.ready_for_work), (None, false));
+        let interrupted = interrupt_row(
+            include_str!("../../tests/vectors/executor-lifecycle/v1/list_reply_interrupted.json"),
+            "vec-list-interrupted",
+        );
+        assert_eq!(interrupted.turn_id.as_deref(), Some("turn-2"));
+        assert_eq!(
+            interrupted.interrupt,
+            Some(InterruptStatus {
+                turn_id: "turn-2".into(),
+                state: InterruptState::ProtocolCancelled
+            })
+        );
+        assert!(!interrupted.ready_for_work);
+        let idle = interrupt_row(
+            include_str!("../../tests/vectors/executor-lifecycle/v1/list_reply_idle.json"),
+            "vec-list-idle",
+        );
+        assert_eq!((idle.interrupt, idle.ready_for_work), (None, true));
+        let wire = serde_json::to_value(&interrupted).unwrap();
+        assert_eq!(
+            wire["interrupt"],
+            serde_json::json!({"turn_id":"turn-2","state":"protocol_cancelled"})
+        );
+        assert!(wire.get("ready_for_work").is_none());
+    }
+
+    // A6: interrupt outcomes, from the executor's own receipts where it writes one.
+    #[tokio::test]
+    async fn lc_interrupt_outcomes_follow_the_executor_receipt() {
+        let interrupt = || ExecutorAction::Interrupt {
+            session_id: "session-1",
+            generation: 1,
+            turn_id: "turn-1",
+        };
+        let stale = include_str!(
+            "../../tests/vectors/executor-lifecycle/v1/interrupt_stale_turn_reply.json"
+        );
+        let (outcome, call) = command_roundtrip("vec-interrupt-stale", interrupt(), stale).await;
+        assert_eq!(outcome, refused("target_changed", None));
+        assert_eq!(call["request"]["verb"], "interrupt");
+        assert_eq!(call["request"]["args"], serde_json::json!({}));
+        assert_eq!(
+            call["request"]["target"],
+            serde_json::json!({"kind":"turn","session_id":"session-1","generation":1,"turn_id":"turn-1"})
+        );
+        for (code, expected) in [
+            (
+                "not_supported",
+                refused("executor_refused", Some("not_supported".into())),
+            ),
+            (
+                "grant_denied",
+                refused("executor_refused", Some("grant_denied".into())),
+            ),
+        ] {
+            let denied = stale.replace("\"stale_turn\"", &format!("\"{code}\""));
+            assert_ne!(denied, stale);
+            assert_eq!(
+                command_roundtrip("vec-interrupt-stale", interrupt(), &denied)
+                    .await
+                    .0,
+                expected
+            );
+        }
+        for (reply, expected) in [
+            (
+                "{\"status\":\"error\",\"code\":\"stale_turn\"}\n",
+                refused("target_changed", None),
+            ),
+            ("", ExecutorOutcome::EffectUnknown),
+        ] {
+            assert_eq!(
+                command_roundtrip("mc-1", interrupt(), reply).await.0,
+                expected
+            );
+        }
+        let admitted =
+            include_str!("../../tests/vectors/executor-lifecycle/v1/interrupt_admitted_reply.json");
+        let (outcome, _) = command_roundtrip(
+            "vec-interrupt-ok",
+            ExecutorAction::Interrupt {
+                session_id: "session-1",
+                generation: 1,
+                turn_id: "turn-2",
+            },
+            admitted,
+        )
+        .await;
+        let ExecutorOutcome::Admitted {
+            receipt,
+            session_id: None,
+        } = outcome
+        else {
+            panic!("expected an admitted interrupt, got {outcome:?}");
+        };
+        assert_eq!(receipt["admission"]["state"], "durable");
+        // An admission for another generation is not this interrupt's.
+        let (outcome, _) = command_roundtrip(
+            "vec-interrupt-ok",
+            ExecutorAction::Interrupt {
+                session_id: "session-1",
+                generation: 1,
+                turn_id: "turn-2",
+            },
+            &admitted.replace("\"generation\":1}", "\"generation\":2}"),
+        )
+        .await;
+        assert_eq!(outcome, ExecutorOutcome::EffectUnknown);
     }
 }

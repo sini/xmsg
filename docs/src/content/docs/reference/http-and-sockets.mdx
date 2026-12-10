@@ -1000,6 +1000,19 @@ Mission Control includes that executor ID in its command audit. A prepare
 against an unavailable or stale executor view returns `unavailable` before
 creating an intent, so the client can retry with the same request ID.
 
+The `interrupt` verb is planned and not yet released. It takes a `turn`
+selector, `{"kind":"turn","session_id":S,"generation":G,"turn_id":T}`, and
+empty parameters; any other selector or parameter is `bad_message`, and `stop`
+never takes a `turn` selector. Prepare and commit both bind the selector to the
+collector's current row: a different generation or turn is a `refused`
+receipt with `target_changed`, and a terminal-backed or failed-launch row is
+`not_found_or_denied`. The `executor` scope's session rows carry the
+executor's `turn_id`, its `interrupt` record (`turn_id` and `state`) and
+`ready_for_work`, each omitted when absent or false. An admitted interrupt
+means the executor recorded it as `requested`; the scope reports what became
+of it. An executor `stale_turn` denial becomes `target_changed`, like
+`stale_generation`.
+
 #### Planned browser send
 
 <Status id="mission-control.browser-send" />

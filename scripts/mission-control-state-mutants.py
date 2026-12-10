@@ -61,6 +61,7 @@ AGE_CHECK = """                if requested < at.saturating_sub(self.config.requ
                         PreparedRequest::Send(s) => Some(StoredCommandRequest::Send(s)),
                         PreparedRequest::Dispatch(s) => Some(StoredCommandRequest::Dispatch(s)),
                         PreparedRequest::Stop(s) => Some(StoredCommandRequest::Stop(s)),
+                        PreparedRequest::Interrupt(s) => Some(StoredCommandRequest::Interrupt(s)),
                         PreparedRequest::Decide(_) => None,
                     };
                     return refused(
