@@ -953,7 +953,7 @@ A `status` reply's `StatusReport` carries `attention`, derived from the journal:
 |---|---|
 | `state` | `awaiting_approval` (a parked request is still pending and unexpired), `turn_ended`, `context_exhausted` (stop reason `max_tokens`), `working` (starting or in a turn, including after a person decided the parked request), `ended` (stopped, ended or failed before launch) or `unknown` (no evidence, including a `cancelled` stop, an ended turn with no journaled stop reason, and a parked request that expired) |
 | `stop_reason` | The ACP `stopReason` of the session's last ended turn, for `turn_ended` and `context_exhausted`; otherwise `null` |
-| `not_supported` | Always `["awaiting_answer", "scheduled_wake"]`, and the executor schedules no wakes. A typed ACP choice (`elicitation/create`) that a profile lets park is not an `awaiting_answer` signal: once it is left unanswered past `input_wait_secs`, it reports as `stall.reason` `awaiting_choice` (planned). The wire value is unchanged |
+| `not_supported` | Always `["awaiting_answer", "scheduled_wake"]`, and the executor schedules no wakes. A typed ACP choice (`elicitation/create`) that a profile lets park is not an `awaiting_answer` signal: once it is left unanswered past `input_wait_secs`, it reports as `stall.reason` `awaiting_choice` <Status id="teams.idle-choice-stalls" />. The wire value is unchanged |
 | `refused_permissions` | How many native permission requests this generation answered with Cancel instead of parking |
 | `last_refused_permission` | The latest of those: `turn_id`, `tool_call_id`, `reason` (the executor error code, `turn_not_live` or `expired`) and `observed_at`; otherwise `null` |
 | `last_decision` | The newest decision recorded for this generation: `approval_id`, `decision` (`allow_once` or `deny`), `decider` ([who decided](#who-decided)) and `decided_at` (`null` for a decision recorded before that time was kept); otherwise `null` |
@@ -971,7 +971,7 @@ unexpected process exit. The executor journals the reason with the last activity
 time. A tool permission denial alone is separate from an ACP refusal. Planned
 stops and graceful closes leave no process-exit alert.
 
-Two more reasons are planned for headless (ACP) teammates. tmux-mode teammates have
+Two more reasons are planned for headless (ACP) teammates <Status id="teams.idle-choice-stalls" />. tmux-mode teammates have
 no turn events, so neither applies to them:
 
 - `idle_unfinished`: a turn ended with a stop reason other than `refusal` or

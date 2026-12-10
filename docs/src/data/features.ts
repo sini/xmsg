@@ -98,6 +98,16 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		evidence: [{ path: 'extensions/executor/src/protocol.rs', anchor: 'pub struct GracefulStopArgs' }],
 		plannedSince: '2026-12-05',
 	},
+	'teams.idle-choice-stalls': {
+		id: 'teams.idle-choice-stalls',
+		title: 'Idle and waiting-on-input teammate stalls',
+		owner: 'sini',
+		evidence: [
+			{ path: 'extensions/executor/src/teammate_stall.rs', anchor: 'IdleUnfinished,' },
+			{ path: 'src/mission_control/executor_wire.rs', anchor: 'Unrecognized,' },
+		],
+		plannedSince: '2026-12-10',
+	},
 	'teams.attribution-bridge': {
 		id: 'teams.attribution-bridge',
 		title: 'Default-unqualified local executor caller attribution',

@@ -3,6 +3,8 @@ title: Run a teammate from an agent
 description: Spawn a local Codex teammate, monitor its executor status, and collect its result from xmsg MCP.
 ---
 
+import Status from '../../../components/Status.astro';
+
 Use this workflow from an orchestrator agent's ordinary xmsg MCP connection.
 The owner needs an executor running with [owner trust](/reference/executor-contracts/#owner-trust)
 and a configured Codex team template. The examples use `codex-review`. Use
@@ -62,8 +64,8 @@ the reason and `last_activity`:
 | `provider_refusal` | Tell the owner the provider refused. Use the recorded reason to decide whether the assignment needs review. |
 | `awaiting_approval` | Surface the pending request to the owner through the configured approval channel. |
 | `process_exit` | Check the final status and result before deciding how to recover. |
-| `idle_unfinished` (planned) | The teammate's turn ended and it has sat idle past the bound with its unit unsettled. Check Status and `result`; send the next unit or `stop` the generation. |
-| `awaiting_choice` (planned) | The teammate parked a typed choice that nobody has answered past the bound. Answer it with `choose`, or tell the owner it needs a human. |
+| `idle_unfinished` <Status id="teams.idle-choice-stalls" /> | The teammate's turn ended and it has sat idle past the bound with its unit unsettled. Check Status and `result`; send the next unit or `stop` the generation. |
+| `awaiting_choice` <Status id="teams.idle-choice-stalls" /> | The teammate parked a typed choice that nobody has answered past the bound. Answer it with `choose`, or tell the owner it needs a human. |
 | `notice_exhausted: true` | The lead notice exhausted its delivery attempts. Read the stall from Status or Mission Control Requests and follow up directly. |
 
 With `lead: "self"`, the executor sends a stall notice to the calling xmsg
