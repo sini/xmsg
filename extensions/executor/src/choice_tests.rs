@@ -1998,3 +1998,589 @@ fn interrupt_replies_and_lists_match_real_wire_vectors() {
         include_str!("../../../tests/vectors/executor-lifecycle/v1/list_reply_idle.json"),
     );
 }
+
+/// The standard choice fixture with the profile flag on and the configuration edited first.
+fn choice_fixture_with(edit: &mut dyn FnMut(&mut crate::control::OwnerConfig)) -> Fixture {
+    let mut f = fixture_with_control(false, i64::MAX, Some(16), None, None, &mut |control| {
+        control.profiles[0].typed_choices = true;
+        edit(control);
+    });
+    f.driver.fixture_typed_choices();
+    let id = queue(&f);
+    assert!(submit(&mut f, id, EPOCH).0.unwrap());
+    f
+}
+fn canary() -> String {
+    let mut random = [0u8; 12];
+    getrandom::fill(&mut random).unwrap();
+    format!("canary{}", hex::encode(random))
+}
+/// Claude's `one_question` with the message and the first option's value and title carrying
+/// `token`; its free-text companion `question_0_custom` stays.
+fn canary_question(token: &str) -> Value {
+    let mut params = case(CLAUDE, "one_question");
+    params["message"] = json!(format!("{token} question"));
+    params["requestedSchema"]["properties"]["question_0"]["oneOf"][0] =
+        json!({"const": format!("{token} label"), "title": format!("{token} label")});
+    params
+}
+
+// K3: `status` names the parked choice by id, binding and select shapes, and carries no message
+// or label; once the answer is delivered `last_choice` reads `response_submitted`.
+#[test]
+fn mc_choose_status_summary_is_metadata_only_and_last_choice_follows_delivery() {
+    let token = canary();
+    let mut f = choice_fixture(true, true);
+    assert_eq!(status(&f).attention.pending_choice, None);
+    let record = park(&mut f, 90, canary_question(&token));
+    let report = status(&f);
+    let summary = report
+        .attention
+        .pending_choice
+        .clone()
+        .expect("no pending_choice");
+    assert_eq!(
+        (
+            summary.choice_id.as_str(),
+            summary.turn_id.as_str(),
+            summary.expires_at,
+            summary.request_digest.as_str(),
+            summary.policy_revision.as_str(),
+            &summary.selects
+        ),
+        (
+            record.choice_id.as_str(),
+            "turn-2",
+            record.expires_at,
+            record.request_digest.as_str(),
+            record.policy_revision.to_string().as_str(),
+            &record.selects
+        )
+    );
+    assert_eq!(report.last_choice, None);
+    // Positive control: the live driver holds the canary the status must not.
+    let view = serde_json::to_string(&f.driver.choice_view(&record.request_id).unwrap()).unwrap();
+    assert_eq!(view.matches(&token).count(), 3, "{view}");
+    let wire = serde_json::to_string(&report).unwrap();
+    assert_eq!(
+        wire.matches(&token).count(),
+        0,
+        "status carries a label: {wire}"
+    );
+    assert_eq!(
+        choose(
+            &f,
+            choose_request(
+                "k3",
+                &record,
+                answers(&[("question_0", &[&format!("{token} label")])])
+            ),
+            103
+        ),
+        None
+    );
+    let recorded = status(&f);
+    assert_eq!(recorded.attention.pending_choice, None);
+    assert_eq!(
+        recorded.last_choice,
+        Some(crate::protocol::LastChoice {
+            choice_id: record.choice_id.clone(),
+            state: "decision_recorded".into()
+        })
+    );
+    let (sent, _) = write_choice(&mut f, &record.choice_id, 103);
+    sent.unwrap();
+    assert_eq!(
+        status(&f).last_choice,
+        Some(crate::protocol::LastChoice {
+            choice_id: record.choice_id,
+            state: "response_submitted".into()
+        })
+    );
+}
+
+// K4: `choose` takes both of interrupt's grant routes. A `node_sessions` grant loads, admits
+// `choose` and still refuses `dispatch`; a template's `lifecycle_verbs` loads and admits it on
+// the session the template dispatched.
+#[test]
+fn mc_choose_node_sessions_and_lifecycle_verbs_grants_admit_choose() {
+    let mut f = choice_fixture(true, false);
+    let record = park(&mut f, 91, case(CLAUDE, "one_question"));
+    let pick = || answers(&[("question_0", &["Alpha 1"])]);
+    assert_eq!(
+        choose(&f, choose_request("ungranted", &record, pick()), 103).as_deref(),
+        Some("grant_denied")
+    );
+    let mut f = choice_fixture_with(&mut |control| {
+        control.grants.push(Grant {
+            principal: "worker".into(),
+            verb: Verb::Choose,
+            target: GrantTarget::NodeSessions {},
+        });
+    });
+    let record = park(&mut f, 89, case(CLAUDE, "one_question"));
+    // The grant alone, held by nobody else: it covers `choose` on any session, never `dispatch`.
+    let mut only = f.configuration.control.clone();
+    only.grants = vec![Grant {
+        principal: "holder".into(),
+        verb: Verb::Choose,
+        target: GrantTarget::NodeSessions {},
+    }];
+    assert_eq!(only.validate_config(false), Ok(()));
+    {
+        let mut journal = f.service.journal.lock().unwrap();
+        let tx = journal.db.transaction().unwrap();
+        let grant = |verb, target: &Target| {
+            crate::journal::has_current_grant(&tx, &only, "holder", verb, target).unwrap()
+        };
+        let turn = Target::Turn {
+            session_id: "any-session".into(),
+            generation: 3,
+            turn_id: "t".into(),
+        };
+        let team = Target::Team {
+            team_id: "team".into(),
+        };
+        assert!(grant(Verb::Choose, &turn));
+        assert!(!grant(Verb::Dispatch, &team));
+        assert!(!grant(Verb::Replace, &turn));
+    }
+    assert_eq!(
+        choose(&f, choose_request("node", &record, pick()), 103),
+        None
+    );
+    assert_eq!(state(&f, &record.choice_id), "decision_recorded");
+
+    let mut delegated = choice_fixture_with(&mut |control| {
+        control.defaults[0].lifecycle_verbs.push(Verb::Choose);
+    });
+    assert_eq!(
+        delegated.configuration.control.validate_config(false),
+        Ok(())
+    );
+    let record = park(&mut delegated, 92, case(CLAUDE, "one_question"));
+    assert_eq!(
+        choose(
+            &delegated,
+            choose_request("delegated", &record, pick()),
+            103
+        ),
+        None
+    );
+    assert_eq!(state(&delegated, &record.choice_id), "decision_recorded");
+}
+
+fn choice_read_request(id: &str, record: &ChoiceRecord) -> ControlRequest {
+    ControlRequest {
+        version: 1,
+        request_id: id.into(),
+        target: Some(Target::Turn {
+            session_id: "session-1".into(),
+            generation: 1,
+            turn_id: record.turn_id.clone(),
+        }),
+        action: Action::Choice(crate::protocol::ChoiceArgs {
+            choice_id: record.choice_id.clone(),
+        }),
+        deadline: None,
+    }
+}
+fn read_choice(
+    f: &Fixture,
+    id: &str,
+    record: &ChoiceRecord,
+    at: i64,
+) -> Result<ControlReply, String> {
+    f.service
+        .lifecycle(peer(), choice_read_request(id, record), at)
+        .map_err(|code| code.to_string())
+}
+/// The fixture's supervisor socket, bound and private, as the runtime binds it.
+fn supervisor_listener(f: &Fixture) -> (std::os::unix::net::UnixListener, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let socket =
+        crate::supervisor::supervisor_socket(&f.configuration.paths.runtime_root, "session-1", 1);
+    let parent = socket.parent().unwrap();
+    std::fs::create_dir_all(parent).unwrap();
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _ = std::fs::remove_file(&socket);
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    (listener, socket)
+}
+/// One connection within 5 s, so a read that never connects cannot hang the test.
+fn accept_within(
+    listener: &std::os::unix::net::UnixListener,
+) -> Option<std::os::unix::net::UnixStream> {
+    listener.set_nonblocking(true).unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < until {
+        if let Ok((stream, _)) = listener.accept() {
+            stream.set_nonblocking(false).unwrap();
+            return Some(stream);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    None
+}
+/// Serves one supervisor connection with the runtime's `ReadChoice` answer, from `driver` and the
+/// journal file under `f`, for the runtime bound as `binding`.
+fn serve_once(
+    listener: &std::os::unix::net::UnixListener,
+    f: &Fixture,
+    driver: &Driver,
+    binding: &NativeBinding,
+) {
+    let Some(mut stream) = accept_within(listener) else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let request: crate::supervisor::SupervisorRequest =
+        crate::supervisor::read_frame_until(&stream, deadline).unwrap();
+    let journal = Journal::open_existing(&f.configuration.paths.journal).unwrap();
+    answer_read_choice(&journal, driver, binding, &request, &mut stream, deadline).unwrap();
+}
+fn journal_rows(f: &Fixture) -> (i64, i64, i64) {
+    let journal = f.service.journal.lock().unwrap();
+    let count = |table: &str| -> i64 {
+        journal
+            .db
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    };
+    (count("requests"), count("admissions"), count("audit"))
+}
+
+// K5: the `choice` read returns the live runtime's form (message, every select and option, no
+// free-text property) and writes nothing; it needs the caller's current `choose` grant, and a
+// settled, withdrawn, expired or interrupted choice reads the code `choose` gets, with no content.
+#[test]
+fn mc_choose_choice_read_serves_the_live_form_and_writes_nothing() {
+    let token = canary();
+    let mut f = choice_fixture(true, true);
+    let record = park(&mut f, 93, canary_question(&token));
+    let binding = native(&f);
+    let (listener, _socket) = supervisor_listener(&f);
+    let before = journal_rows(&f);
+    let reply = std::thread::scope(|scope| {
+        scope.spawn(|| serve_once(&listener, &f, &f.driver, &binding));
+        read_choice(&f, "read-1", &record, 103)
+    })
+    .unwrap();
+    assert_eq!(journal_rows(&f), before, "the read wrote a journal row");
+    let view = reply.choice.clone().expect("no choice in the reply");
+    let form = f.driver.choice_view(&record.request_id).unwrap();
+    assert_eq!(
+        (
+            view.choice_id.as_str(),
+            view.expires_at,
+            &view.message,
+            &view.selects
+        ),
+        (
+            record.choice_id.as_str(),
+            record.expires_at,
+            &form.message,
+            &form.selects
+        )
+    );
+    assert!(view.message.contains(&token));
+    assert!(view.selects[0]
+        .options
+        .iter()
+        .any(|o| o.title.contains(&token)));
+    let wire = serde_json::to_string(&reply).unwrap();
+    assert!(!wire.contains("question_0_custom"), "{wire}");
+    assert_eq!(
+        reply.receipt.admission,
+        crate::protocol::Admission::NotAdmitted
+    );
+
+    // Without a current `choose` grant: refused before any runtime I/O.
+    let mut ungranted = choice_fixture(true, false);
+    let record = park(&mut ungranted, 93, canary_question(&token));
+    assert_eq!(
+        read_choice(&ungranted, "read-ungranted", &record, 103)
+            .err()
+            .as_deref(),
+        Some("grant_denied")
+    );
+}
+
+/// The read of a choice past `pending` gets the code `choose` gets at that moment, no content.
+#[test]
+fn mc_choose_choice_read_refuses_settled_choices_with_the_choose_code() {
+    let pick = |_: &ChoiceRecord| answers(&[("question_0", &["Alpha 1"])]);
+    let same = |f: &Fixture, record: &ChoiceRecord, label: &str, at: i64, expected: &str| {
+        let read = read_choice(f, &format!("read-{label}"), record, at);
+        let answer = choose(
+            f,
+            choose_request(&format!("choose-{label}"), record, pick(record)),
+            at,
+        );
+        assert_eq!(
+            read.as_ref().err().map(String::as_str),
+            Some(expected),
+            "{label}"
+        );
+        assert_eq!(answer.as_deref(), Some(expected), "{label}");
+    };
+    // Answered.
+    let mut f = choice_fixture(true, true);
+    let record = park(&mut f, 94, case(CLAUDE, "one_question"));
+    assert_eq!(
+        choose(&f, choose_request("answer", &record, pick(&record)), 103),
+        None
+    );
+    same(&f, &record, "answered", 103, "already_consumed");
+    // Withdrawn.
+    let mut f = choice_fixture(true, true);
+    let record = park(&mut f, 95, case(CLAUDE, "one_question"));
+    let bound = native(&f);
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .withdraw_choice(&bound, &RequestId::Number(95))
+        .unwrap();
+    same(&f, &record, "withdrawn", 103, "choice_withdrawn");
+    // Expired by the sweep, and past its deadline while still pending.
+    let mut f = choice_fixture(true, true);
+    let record = park(&mut f, 96, case(CLAUDE, "one_question"));
+    let pending_expired = read_choice(&f, "read-late", &record, record.expires_at);
+    let choose_expired = choose(
+        &f,
+        choose_request("choose-late", &record, pick(&record)),
+        record.expires_at,
+    );
+    assert_eq!(
+        pending_expired.as_ref().err().cloned(),
+        choose_expired,
+        "a pending row past its deadline"
+    );
+    assert!(pending_expired.is_err());
+    let bound = native(&f);
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .expire_native_choices(&bound, record.expires_at)
+        .unwrap();
+    same(&f, &record, "expired", 103, "already_consumed");
+    // Interrupted.
+    let mut f = choice_fixture(true, true);
+    let record = park(&mut f, 97, case(CLAUDE, "one_question"));
+    interrupt(&mut f);
+    same(&f, &record, "interrupted", 103, "stale_turn");
+}
+
+// K5 (C1, C2): the runtime answers only for the row's own question. A runtime whose driver holds
+// a different question under the same native id, a new transport epoch, an absent or dead
+// runtime, a runtime that closes without answering and one that never answers all read
+// `not_found` with no content.
+#[test]
+fn mc_choose_choice_read_is_not_found_unless_the_live_runtime_holds_that_question() {
+    let mut f = choice_fixture(true, true);
+    let record = park(&mut f, 98, case(CLAUDE, "one_question"));
+    let binding = native(&f);
+    // Another question under the same native id, in another driver (RED 2's restarted driver).
+    let mut other = choice_fixture(true, true);
+    let moved = park(&mut other, 98, case(CODEX, "four_questions"));
+    assert_eq!(moved.request_id, record.request_id);
+    assert_ne!(moved.request_digest, record.request_digest);
+    let (listener, socket) = supervisor_listener(&f);
+    let not_found = Some("not_found");
+    let read = std::thread::scope(|scope| {
+        scope.spawn(|| serve_once(&listener, &f, &other.driver, &binding));
+        read_choice(&f, "read-moved", &record, 103)
+    });
+    assert_eq!(
+        read.as_ref().err().map(String::as_str),
+        not_found,
+        "{read:?}"
+    );
+    // The same driver behind a new transport epoch.
+    let mut restarted = binding.clone();
+    restarted.transport_epoch = "epoch-2".into();
+    let read = std::thread::scope(|scope| {
+        scope.spawn(|| serve_once(&listener, &f, &f.driver, &restarted));
+        read_choice(&f, "read-epoch", &record, 103)
+    });
+    assert_eq!(
+        read.as_ref().err().map(String::as_str),
+        not_found,
+        "{read:?}"
+    );
+    // Control in the same run: the right driver and epoch answer.
+    let read = std::thread::scope(|scope| {
+        scope.spawn(|| serve_once(&listener, &f, &f.driver, &binding));
+        read_choice(&f, "read-control", &record, 103)
+    });
+    assert!(read.is_ok_and(|reply| reply.choice.is_some()));
+    // A runtime that reads the request and closes (an older runtime that cannot decode it).
+    let read = std::thread::scope(|scope| {
+        scope.spawn(|| drop(accept_within(&listener)));
+        read_choice(&f, "read-eof", &record, 103)
+    });
+    assert_eq!(
+        read.as_ref().err().map(String::as_str),
+        not_found,
+        "{read:?}"
+    );
+    // A runtime that never answers: the read gives up at its deadline.
+    let started = std::time::Instant::now();
+    let read = std::thread::scope(|scope| {
+        let held = scope.spawn(|| accept_within(&listener));
+        let read = read_choice(&f, "read-silent", &record, 103);
+        drop(held.join());
+        read
+    });
+    assert_eq!(
+        read.as_ref().err().map(String::as_str),
+        not_found,
+        "{read:?}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(6));
+    // A dead runtime: the socket file remains and nobody listens.
+    drop(listener);
+    let read = read_choice(&f, "read-dead", &record, 103);
+    assert_eq!(
+        read.as_ref().err().map(String::as_str),
+        not_found,
+        "{read:?}"
+    );
+    // No runtime at all.
+    std::fs::remove_file(&socket).unwrap();
+    let read = read_choice(&f, "read-absent", &record, 103);
+    assert_eq!(
+        read.as_ref().err().map(String::as_str),
+        not_found,
+        "{read:?}"
+    );
+}
+
+// The executor-produced replies Mission Control maps (K9): `choose` refused withdrawn, consumed
+// and stale-turn, and the admitted `choose`.
+#[test]
+fn choose_replies_match_real_wire_vectors() {
+    let wire = |r: ControlReply| {
+        serde_json::to_string(&crate::unix::WireReply::Ok { result: r }).unwrap() + "\n"
+    };
+    let reply =
+        |f: &Fixture, request: ControlRequest| f.service.lifecycle(peer(), request, 103).unwrap();
+    let pick = answers(&[("question_0", &["Alpha 1"])]);
+    let list = |f: &Fixture, id: &str| {
+        let reply = f
+            .service
+            .lifecycle(
+                peer(),
+                ControlRequest {
+                    version: 1,
+                    request_id: id.into(),
+                    target: None,
+                    action: Action::List(crate::protocol::ListArgs { max_sessions: 64 }),
+                    deadline: None,
+                },
+                105,
+            )
+            .unwrap();
+        let status = reply.list.as_ref().unwrap().sessions[0].status.clone();
+        (serde_json::to_string_pretty(&reply).unwrap() + "\n", status)
+    };
+    let mut f = choice_fixture(true, true);
+    let policy = f.service.journal.lock().unwrap().runtime_policy.clone();
+    crate::lifecycle::tests::stabilize_wire_template(&f);
+    f.service.journal.lock().unwrap().runtime_policy = policy;
+    register_bus(&f);
+    let mut record = park(&mut f, 99, case(CLAUDE, "one_question"));
+    // A fixed choice id, so the list bytes are stable.
+    record.choice_id = "c".repeat(32);
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE native_choices SET choice_id=?1,record=json_set(record,'$.choice_id',?1)",
+            [&record.choice_id],
+        )
+        .unwrap();
+    let (pending, row) = list(&f, "vec-list-pending-choice");
+    assert_eq!(
+        row.attention
+            .pending_choice
+            .as_ref()
+            .map(|p| p.choice_id.as_str()),
+        Some(record.choice_id.as_str())
+    );
+    pinned(
+        "list_reply_pending_choice.json",
+        &pending,
+        include_str!("../../../tests/vectors/executor-lifecycle/v1/list_reply_pending_choice.json"),
+    );
+    let stale = {
+        let mut request = choose_request("vec-choose-stale", &record, pick.clone());
+        request.target = Some(Target::Turn {
+            session_id: "session-1".into(),
+            generation: 1,
+            turn_id: "turn-1".into(),
+        });
+        reply(&f, request)
+    };
+    assert_eq!(denial(&stale).as_deref(), Some("stale_turn"));
+    pinned(
+        "choose_stale_turn_reply.json",
+        &wire(stale),
+        include_str!("../../../tests/vectors/executor-lifecycle/v1/choose_stale_turn_reply.json"),
+    );
+    let admitted = reply(&f, choose_request("vec-choose-ok", &record, pick.clone()));
+    assert_eq!(denial(&admitted), None);
+    pinned(
+        "choose_admitted_reply.json",
+        &wire(admitted),
+        include_str!("../../../tests/vectors/executor-lifecycle/v1/choose_admitted_reply.json"),
+    );
+    let (sent, _) = write_choice(&mut f, &record.choice_id, 103);
+    sent.unwrap();
+    let (answered, row) = list(&f, "vec-list-choice-answered");
+    assert_eq!(
+        row.last_choice,
+        Some(crate::protocol::LastChoice {
+            choice_id: record.choice_id.clone(),
+            state: "response_submitted".into()
+        })
+    );
+    pinned(
+        "list_reply_choice_answered.json",
+        &answered,
+        include_str!(
+            "../../../tests/vectors/executor-lifecycle/v1/list_reply_choice_answered.json"
+        ),
+    );
+    let consumed = reply(
+        &f,
+        choose_request("vec-choose-consumed", &record, pick.clone()),
+    );
+    assert_eq!(denial(&consumed).as_deref(), Some("already_consumed"));
+    pinned(
+        "choose_consumed_reply.json",
+        &wire(consumed),
+        include_str!("../../../tests/vectors/executor-lifecycle/v1/choose_consumed_reply.json"),
+    );
+    let mut w = choice_fixture(true, true);
+    let record = park(&mut w, 100, case(CLAUDE, "one_question"));
+    let bound = native(&w);
+    w.service
+        .journal
+        .lock()
+        .unwrap()
+        .withdraw_choice(&bound, &RequestId::Number(100))
+        .unwrap();
+    let withdrawn = reply(&w, choose_request("vec-choose-withdrawn", &record, pick));
+    assert_eq!(denial(&withdrawn).as_deref(), Some("choice_withdrawn"));
+    pinned(
+        "choose_withdrawn_reply.json",
+        &wire(withdrawn),
+        include_str!("../../../tests/vectors/executor-lifecycle/v1/choose_withdrawn_reply.json"),
+    );
+}

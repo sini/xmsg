@@ -265,7 +265,7 @@ pub(super) fn transition(
         | (Submitting, Admitted | Refused | EffectUnknown) => {}
         _ => return Ok(false),
     }
-    Ok(conn.execute(
+    let changed = conn.execute(
         "UPDATE command_reservations
          SET state = ?, code = ?, at = ?, held_at = ?, pending_hold = 0
          WHERE principal = ? AND request_id = ? AND state = ?",
@@ -278,7 +278,42 @@ pub(super) fn transition(
             request_id,
             change.from.as_str(),
         ],
-    )? == 1)
+    )? == 1;
+    if changed && matches!(change.to, Admitted | Refused | EffectUnknown) {
+        scrub_choice_answers(conn, Some((principal, request_id)))?;
+    }
+    Ok(changed)
+}
+
+/// A settled `choose` keeps metadata only: its picked values leave the reservation and its
+/// consumed intent in the transaction that writes the final state. Its digests cover
+/// `answer_digest`, never the values, so replay is unchanged. `None` scrubs every settled row.
+/// The store runs with `secure_delete`, so the freed pages that held the values are zeroed.
+fn scrub_choice_answers(conn: &Connection, request: Option<(&str, &str)>) -> Result<()> {
+    let (principal, request_id) = request.unzip();
+    conn.execute(
+        "UPDATE command_reservations
+         SET request_json = json_remove(request_json, '$.executor.params.answers')
+         WHERE state IN ('admitted', 'refused', 'effect_unknown')
+           AND json_extract(request_json, '$.verb') = 'choose'
+           AND json_type(request_json, '$.executor.params.answers') IS NOT NULL
+           AND (?1 IS NULL OR (principal = ?1 AND request_id = ?2))",
+        params![principal, request_id],
+    )?;
+    conn.execute(
+        "UPDATE command_intents
+         SET request_json = json_remove(request_json, '$.executor.params.answers')
+         WHERE consumed = 1
+           AND json_extract(request_json, '$.verb') = 'choose'
+           AND json_type(request_json, '$.executor.params.answers') IS NOT NULL
+           AND EXISTS (SELECT 1 FROM command_reservations r
+                       WHERE r.principal = command_intents.principal
+                         AND r.request_id = command_intents.request_id
+                         AND r.state IN ('admitted', 'refused', 'effect_unknown'))
+           AND (?1 IS NULL OR (principal = ?1 AND request_id = ?2))",
+        params![principal, request_id],
+    )?;
+    Ok(())
 }
 
 fn count(row: &Row<'_>) -> Result<usize> {
@@ -345,6 +380,7 @@ pub(super) fn recover(conn: &mut Connection, now: i64) -> Result<Recovery> {
         "UPDATE command_reservations SET state = 'effect_unknown', at = ? WHERE state = 'submitting'",
         [now],
     )?;
+    scrub_choice_answers(&tx, None)?;
     tx.commit()?;
     Ok(Recovery {
         reserved,

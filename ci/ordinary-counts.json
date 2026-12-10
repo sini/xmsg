@@ -137,6 +137,7 @@
       {"tests": 6, "desc": "Mission Control turn interrupt switch, decode, row, outcome, binding and entitlement cells"},
       {"tests": 5, "desc": "Mission Control restart after interrupt decode, switch, outcome, open-interrupt binding and entitlement cells"},
       {"tests": 8, "desc": "Mission Control remote interrupt and restart switch, node right, node-refusal outcome, decide refusal, mTLS outcome, revalidation and attribution cells"},
+      {"tests": 10, "desc": "Mission Control typed-choice switch, decode, row, outcome, binding, submit, entitlement, read, projection and at-rest cells"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

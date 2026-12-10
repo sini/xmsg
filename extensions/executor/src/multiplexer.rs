@@ -1210,6 +1210,9 @@ fn control(
     }
     | SupervisorRequest::SubmitDecision {
         identity: asked, ..
+    }
+    | SupervisorRequest::ReadChoice {
+        identity: asked, ..
     }) = &request;
     if asked != identity {
         return Err(SupervisorError::Protocol);
@@ -1230,9 +1233,9 @@ fn control(
         }
         SupervisorRequest::Attach { .. } => false,
         // No ACP prompt or approval reaches a TUI; the owner types and answers in the pane.
-        SupervisorRequest::SubmitNative { .. } | SupervisorRequest::SubmitDecision { .. } => {
-            return Err(ErrorCode::NotSupported.into())
-        }
+        SupervisorRequest::SubmitNative { .. }
+        | SupervisorRequest::SubmitDecision { .. }
+        | SupervisorRequest::ReadChoice { .. } => return Err(ErrorCode::NotSupported.into()),
     };
     // A stop has happened whether or not its caller is still there to read the reply.
     let replied = crate::supervisor::frame_until(&mut stream, &reply, deadline);

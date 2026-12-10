@@ -1,10 +1,10 @@
 import { PublicOverridePanel } from "./public-override.ts";
 import { endpointSelection as agentSelection, executorSelection, sessionPanel, type TreeSelection } from "./session-panel.ts";
-import { executorCommandEnabled, reviewMatches } from "./commands.ts";
-import type { CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
+import { choiceAnswers, choiceKey, choiceSubmitReady, executorCommandEnabled, reviewMatches } from "./commands.ts";
+import type { ChoiceUi, CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import { CLIENT_DEFAULTS, RosterStore, transcriptKey } from "./projection.ts";
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "./protocol.ts";
-import type { HarnessPage, ServerMessage } from "./protocol.ts";
+import type { ExecutorSessionRow, HarnessPage, ServerMessage } from "./protocol.ts";
 import { RosterRenderer } from "./render.ts";
 import type { Agent, SendView } from "./conversations.ts";
 import { executorTargets, hostGroup } from "./tree.ts";
@@ -95,6 +95,10 @@ class MissionControlClient {
     string,
     { key: string; choice: "approve" | "deny" }
   >();
+  /** Requests answers to typed choices, and the frames and requests that belong to them. */
+  private readonly choices = new Map<string, ChoiceUi>();
+  private readonly choiceFrames = new Map<number, string>();
+  private readonly choiceRequests = new Map<string, string>();
 
   constructor(liveRoot: HTMLElement, ssrRoot: HTMLElement | null) {
     this.viewer = liveRoot.dataset.viewer === "true";
@@ -299,6 +303,17 @@ class MissionControlClient {
       },
       onDecideExecutor: (nodeName, sessionId, generation, choice, toolLabel, expiresAt, approvalRef) =>
         this.decideExecutorApproval(nodeName, sessionId, generation, choice, toolLabel, expiresAt, approvalRef),
+      choices: this.choices,
+      onChoice: this.viewer ? undefined : {
+        open: (node, row) => this.openChoice(node, row),
+        pick: (key, select, value, on) => this.pickChoice(key, select, value, on),
+        submit: (key) => this.submitChoice(key),
+        confirm: (key) => this.confirmChoice(key),
+        dismiss: (key) => {
+          if (this.choices.get(key)?.stage !== "committing") this.choices.delete(key);
+          this.renderNow();
+        },
+      },
       onLoadHistory: () => {
         if (this.store.historyCursor) {
           this.requestHistoryPage(this.store.historyCursor);
@@ -802,6 +817,103 @@ class MissionControlClient {
     return false;
   }
 
+  /** Reads a parked choice's form; the reply is rendered and kept only for this answer. */
+  private openChoice(node: string, row: ExecutorSessionRow): void {
+    const pending = row.pending_choice;
+    if (this.viewer || !pending || !row.turn_id || !this.store.wsOpen || !this.store.capabilities.includes("commands")) return;
+    const key = choiceKey(node, row.session_id, row.generation, pending.choice_id);
+    const existing = this.choices.get(key)?.stage;
+    if (existing && !["unavailable", "closed", "error"].includes(existing)) return;
+    const correlation = this.nextId++;
+    const target = {
+      node, session_id: row.session_id, generation: row.generation, turn_id: row.turn_id, choice_id: pending.choice_id,
+    };
+    this.choices.set(key, { ...target, stage: "reading", correlation });
+    this.choiceFrames.set(correlation, key);
+    this.sendJson({ v: 1, type: "choice_view", id: correlation, ...target });
+    this.renderNow();
+  }
+
+  private pickChoice(key: string, select: string, value: string, on: boolean): void {
+    const ui = this.choices.get(key);
+    if (ui?.stage !== "form") return;
+    const multi = ui.form.selects.find((s) => s.name === select)?.multi ?? false;
+    const current = ui.picks[select] ?? [];
+    const next = multi ? (on ? [...current.filter((v) => v !== value), value] : current.filter((v) => v !== value))
+      : (on ? [value] : []);
+    this.choices.set(key, { ...ui, picks: { ...ui.picks, [select]: next } });
+    this.renderNow();
+  }
+
+  /** Prepares the answer; nothing is committed until the confirm click. */
+  private submitChoice(key: string): void {
+    const ui = this.choices.get(key);
+    if (ui?.stage !== "form" || !choiceSubmitReady(ui.form, ui.picks) || !this.store.wsOpen) return;
+    const requestId = this.randomRequestId();
+    const correlation = this.nextId++;
+    const frame = {
+      v: 1, type: "prepare", id: correlation, request_id: requestId,
+      requested_at: Math.floor(this.store.nowServerMs(Date.now())), verb: "choose",
+      target: { node: ui.node, selector: { kind: "turn", session_id: ui.session_id, generation: ui.generation, turn_id: ui.turn_id } },
+      params: { choice_id: ui.choice_id, answers: choiceAnswers(ui.form, ui.picks) },
+    };
+    if (utf8ByteLength(JSON.stringify(frame)) > this.maxClientMessageBytes) {
+      this.choices.set(key, { ...ui, stage: "error", message: "The answer exceeds the server's message limit." });
+    } else {
+      this.choices.set(key, { ...ui, stage: "preparing", requestId, correlation });
+      this.choiceFrames.set(correlation, key);
+      this.sendJson(frame);
+    }
+    this.renderNow();
+  }
+
+  private confirmChoice(key: string): void {
+    const ui = this.choices.get(key);
+    if (ui?.stage !== "review" || !this.store.wsOpen) return;
+    if (this.store.nowServerMs(Date.now()) >= ui.prepared.expires_at) return;
+    const correlation = this.nextId++;
+    this.choices.set(key, { ...ui, stage: "committing", correlation });
+    this.choiceFrames.set(correlation, key);
+    this.choiceRequests.set(ui.requestId, key);
+    this.sendJson({
+      v: 1, type: "commit", id: correlation, request_id: ui.requestId,
+      intent: ui.prepared.intent, digest: ui.prepared.digest,
+    });
+    this.renderNow();
+  }
+
+  private receiveChoice(msg: ServerMessage): boolean {
+    const byFrame = "re" in msg && msg.re !== undefined ? this.choiceFrames.get(msg.re) : undefined;
+    const key = byFrame ?? (msg.type === "receipt" ? this.choiceRequests.get(msg.request_id) : undefined);
+    const ui = key === undefined ? undefined : this.choices.get(key);
+    if (key === undefined || !ui) return false;
+    if ("re" in msg && msg.re !== undefined) this.choiceFrames.delete(msg.re);
+    if (msg.type === "choice_view" && ui.stage === "reading" && msg.choice_id === ui.choice_id) {
+      this.choices.set(key, msg.outcome === "pending" && msg.choice
+        ? { ...ui, stage: "form", form: msg.choice, picks: {} }
+        : msg.outcome === "closed" ? { ...ui, stage: "closed", code: msg.code ?? "closed" }
+        : { ...ui, stage: "unavailable" });
+    } else if (msg.type === "prepared" && ui.stage === "preparing" && msg.request_id === ui.requestId) {
+      const p = msg.presentation;
+      const selector = p.selector as { kind?: unknown; session_id?: unknown; generation?: unknown; turn_id?: unknown };
+      const matches = p.verb === "choose" && p.node === ui.node && selector.kind === "turn" &&
+        selector.session_id === ui.session_id && selector.generation === ui.generation && selector.turn_id === ui.turn_id;
+      this.choices.set(key, matches
+        ? { ...ui, stage: "review", prepared: msg }
+        : { ...ui, stage: "error", message: "The prepared answer did not match your choice." });
+    } else if (msg.type === "receipt" && (ui.stage === "committing" || ui.stage === "receipt") &&
+        msg.request_id === ui.requestId) {
+      this.choices.set(key, { ...ui, stage: "receipt", receipt: msg });
+    } else if (msg.type === "error") {
+      this.choices.set(key, ui.stage === "reading" ? { ...ui, stage: "unavailable" }
+        : { ...ui, stage: "error", message: `Command request error: ${msg.code}` });
+    } else {
+      return false;
+    }
+    this.renderNow();
+    return true;
+  }
+
   private prepareCommand(request: ExecutorCommand): void {
     if (this.viewer || this.command || !executorCommandEnabled(this.store, request.target.node, request.verb)) return;
     const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
@@ -1006,6 +1118,7 @@ class MissionControlClient {
         }
         if (this.receivePane(msg)) return;
         if (this.receiveSend(msg)) return;
+        if (this.receiveChoice(msg)) return;
         const detailBefore = this.store.selectedDetailSub;
         if (msg.type === "prepared" && msg.re !== undefined) {
           const pending = this.pendingCommands.get(msg.re);

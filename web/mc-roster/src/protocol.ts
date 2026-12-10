@@ -299,7 +299,7 @@ const ERROR_CODE = new Set([
   "unavailable",
   "internal",
 ]);
-const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "replace", "decide"]);
+const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "replace", "choose", "decide"]);
 const INTERRUPT_STATES = new Set(["requested", "protocol_cancelled", "turn_finished", "stop_unqualified", "prompt_failed", "transport_lost", "replaced"] as const);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const COMMAND_TRANSPORT_PHASES = new Set(["connecting", "sent"]);
@@ -512,6 +512,24 @@ export interface ExecutorSessionRow {
   turn_id?: string;
   interrupt?: ExecutorInterrupt;
   ready_for_work?: boolean;
+  /** A parked typed choice, shown only to a record that may answer it: id, expiry, question count. */
+  pending_choice?: { choice_id: string; expires_at: number; selects: number };
+  /** The newest settled typed choice and what became of it. */
+  last_choice?: { choice_id: string; state: string };
+}
+
+/** A parked choice's live form, read on demand and never kept. Free-text properties are absent. */
+export interface ChoiceForm {
+  choice_id: string;
+  expires_at: number;
+  message: string;
+  selects: {
+    name: string;
+    title: string | null;
+    multi: boolean;
+    required: boolean;
+    options: { value: string; title: string }[];
+  }[];
 }
 
 export type InterruptState = typeof INTERRUPT_STATES extends Set<infer State> ? State : never;
@@ -534,7 +552,7 @@ export interface ExecutorTemplateRow {
   profile_id?: string;
 }
 
-export type ExecutorVerb = "dispatch" | "stop" | "interrupt" | "replace" | "decide";
+export type ExecutorVerb = "dispatch" | "stop" | "interrupt" | "replace" | "choose" | "decide";
 
 export interface ExecutorView {
   node: string;
@@ -726,6 +744,19 @@ export type ServerMessage =
   | { v: 1; type: "tick"; server_at: number }
   | { v: 1; type: "harness_transcript"; re: number; node: string; session: string; page: HarnessPage }
   | { v: 1; type: "pane_view"; re: number; node: string; session_id: string; generation: number; text: string; truncated: boolean }
+  | {
+      v: 1;
+      type: "choice_view";
+      re: number;
+      node: string;
+      session_id: string;
+      generation: number;
+      turn_id: string;
+      choice_id: string;
+      outcome: "pending" | "closed" | "unavailable";
+      code?: string;
+      choice?: ChoiceForm;
+    }
   | {
       v: 1;
       type: "live_rows";
@@ -1090,6 +1121,8 @@ function decodeExecutorView(raw: unknown): ExecutorView {
         "turn_id",
         "interrupt",
         "ready_for_work",
+        "pending_choice",
+        "last_choice",
       ]),
     );
     const att = asObject(
@@ -1192,6 +1225,21 @@ function decodeExecutorView(raw: unknown): ExecutorView {
       };
     }
     if (s.ready_for_work !== undefined) row.ready_for_work = asBool(s.ready_for_work, "executor.session.ready_for_work");
+    if (s.pending_choice !== undefined) {
+      const pending = asObject(s.pending_choice, "executor.session.pending_choice", new Set(["choice_id", "expires_at", "selects"]));
+      row.pending_choice = {
+        choice_id: asString(pending.choice_id, "executor.session.pending_choice.choice_id"),
+        expires_at: asInt(pending.expires_at, "executor.session.pending_choice.expires_at", 0),
+        selects: asInt(pending.selects, "executor.session.pending_choice.selects", 1, 4),
+      };
+    }
+    if (s.last_choice !== undefined) {
+      const last = asObject(s.last_choice, "executor.session.last_choice", new Set(["choice_id", "state"]));
+      row.last_choice = {
+        choice_id: asString(last.choice_id, "executor.session.last_choice.choice_id"),
+        state: asString(last.state, "executor.session.last_choice.state"),
+      };
+    }
     return row;
   });
   const templates = asArray(o.templates, "executor.templates").map(decodeExecutorTemplate);
@@ -1373,18 +1421,19 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
       if (!commands) throw new DecodeError("unsolicited prepared command");
       asObject(o, "prepared", new Set(["v", "type", "re", "request_id", "intent", "expires_at", "digest", "presentation"]));
       if ((o.presentation as { verb?: unknown } | null)?.verb === "send") return decodePreparedSend(o);
-      const p = asObject(o.presentation, "prepared.presentation", new Set(["verb", "node", "selector", "params", "template", "attention"]));
+      const p = asObject(o.presentation, "prepared.presentation", new Set(["verb", "node", "selector", "params", "template", "attention", "expires_at"]));
       const verb = asEnum<ExecutorVerb>(p.verb, EXECUTOR_VERBS, "prepared.presentation.verb");
+      const turn = verb === "interrupt" || verb === "choose";
       const selector = asObject(p.selector, "prepared.presentation.selector", new Set(
         verb === "dispatch" ? ["kind", "team_id"]
-          : verb === "interrupt" ? ["kind", "session_id", "generation", "turn_id"]
+          : turn ? ["kind", "session_id", "generation", "turn_id"]
           : ["kind", "session_id", "generation"],
       ));
       if (verb === "dispatch") {
         if (selector.kind !== "team") throw new DecodeError("prepared dispatch requires team selector");
         asString(selector.team_id, "prepared.selector.team_id");
-      } else if (verb === "interrupt") {
-        if (selector.kind !== "turn") throw new DecodeError("prepared interrupt requires turn selector");
+      } else if (turn) {
+        if (selector.kind !== "turn") throw new DecodeError(`prepared ${verb} requires turn selector`);
         asString(selector.session_id, "prepared.selector.session_id");
         asInt(selector.generation, "prepared.selector.generation", 1);
         asString(selector.turn_id, "prepared.selector.turn_id");
@@ -1447,6 +1496,52 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         node: asString(o.node, "harness transcript.node"),
         session: asString(o.session, "harness transcript.session"),
         page: decodeHarnessPage(o.page),
+      };
+    }
+    case "choice_view": {
+      if (!commands) throw new DecodeError("unsolicited choice view");
+      asObject(o, "choice_view", new Set(["v", "type", "re", "node", "session_id", "generation", "turn_id", "choice_id", "outcome", "code", "choice"]));
+      const outcome = asEnum(o.outcome, new Set(["pending", "closed", "unavailable"] as const), "choice_view.outcome");
+      let choice: ChoiceForm | undefined;
+      if (outcome === "pending") {
+        const c = asObject(o.choice, "choice_view.choice", new Set(["choice_id", "expires_at", "message", "selects"]));
+        const selects = asArray(c.selects, "choice_view.choice.selects");
+        if (selects.length < 1 || selects.length > 4) throw new DecodeError("choice_view.choice.selects bound");
+        choice = {
+          choice_id: asString(c.choice_id, "choice_view.choice.choice_id"),
+          expires_at: asInt(c.expires_at, "choice_view.choice.expires_at", 0),
+          message: asString(c.message, "choice_view.choice.message"),
+          selects: selects.map((raw) => {
+            const select = asObject(raw, "choice_view select", new Set(["name", "title", "multi", "required", "options"]));
+            const options = asArray(select.options, "choice_view select.options");
+            if (options.length < 1 || options.length > 16) throw new DecodeError("choice_view select.options bound");
+            return {
+              name: asString(select.name, "choice_view select.name"),
+              title: select.title === null ? null : asString(select.title, "choice_view select.title"),
+              multi: asBool(select.multi, "choice_view select.multi"),
+              required: asBool(select.required, "choice_view select.required"),
+              options: options.map((option) => {
+                const item = asObject(option, "choice_view option", new Set(["value", "title"]));
+                return { value: asString(item.value, "choice_view option.value"), title: asString(item.title, "choice_view option.title") };
+              }),
+            };
+          }),
+        };
+      } else if (o.choice !== undefined) {
+        throw new DecodeError("choice_view carries a form only while pending");
+      }
+      return {
+        v: 1,
+        type: "choice_view",
+        re: asInt(o.re, "choice_view.re", 1),
+        node: asString(o.node, "choice_view.node"),
+        session_id: asString(o.session_id, "choice_view.session_id"),
+        generation: asInt(o.generation, "choice_view.generation", 1),
+        turn_id: asString(o.turn_id, "choice_view.turn_id"),
+        choice_id: asString(o.choice_id, "choice_view.choice_id"),
+        outcome,
+        ...(o.code === undefined ? {} : { code: asString(o.code, "choice_view.code") }),
+        ...(choice === undefined ? {} : { choice }),
       };
     }
     case "pane_view": {
