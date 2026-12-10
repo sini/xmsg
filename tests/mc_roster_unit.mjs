@@ -1342,10 +1342,26 @@ test("browser send: the receipt message and the send presentation decode strictl
 });
 
 test("workspace: agents group by host then node in roster order; a selection resolves only to a visible agent", async () => {
-  const { groupWorkspaces, needsHuman, workspaceAgent } = await import("../web/mc-roster/src/workspace.ts");
-  const by = (status) => ({ id: status, status: { status } });
-  assert.deepEqual(needsHuman(["needs_human", "background", "offline", "unknown", "running", "idle"].map(by)).map((x) => x.id),
-    ["needs_human"]);
+  const { blockerOf, groupWorkspaces, needOf, workspaceAgent } = await import("../web/mc-roster/src/workspace.ts");
+  // Only a live reading of a person-shaped wait is a blocker; a decision needs an executor approval reference.
+  const empty = { capabilities: ["executor", "commands"], executors: new Map(), attention: new Map() };
+  const at = (status, label = status) => ({ node: "n", id: "a@n", status: { status, label } });
+  for (const status of ["background", "idle", "running", "unknown"]) assert.equal(blockerOf(empty, at(status), false, 0), null);
+  const stale = { ...empty, attention: new Map([["x", { node: "n", endpoint: "a@n", kind: "blocked_input", since: 5 }]]) };
+  assert.equal(blockerOf(stale, at("offline", "stale"), false, 0), null);
+  assert.deepEqual(blockerOf(stale, at("needs_human", "needs input"), false, 0), { what: "input request", since: 5, decide: undefined });
+  const approval = (ref) => ({ ...empty, executors: new Map([["n", { available: { state: "ok" }, sessions: [{
+    session_id: "s", generation: 4, address: "a@n",
+    attention: { state: "awaiting_approval", pending_approval: { tool_label: "Bash", expires_at: 10, ...(ref ? { approval_ref: ref } : {}) } },
+  }] }]]) });
+  assert.deepEqual(blockerOf(approval("r"), at("running"), false, 0).decide, { session: "s", generation: 4 });
+  assert.equal(blockerOf(approval(null), at("running"), false, 0).decide, undefined);
+  assert.equal(blockerOf(approval("r"), at("running"), false, 20_000).decide, undefined);
+  assert.equal(blockerOf(approval("r"), at("running"), true, 0), null);
+  assert.deepEqual(needOf(at("offline", "stale"), null, false), { need: "lost", text: "Lost contact" });
+  assert.deepEqual(needOf(at("background"), null, false), { need: "background", text: "Waiting on background work" });
+  assert.equal(needOf(at("needs_human"), { what: "input request" }, false).need, "answer");
+  assert.equal(needOf(at("needs_human"), { what: "input request" }, true).need, "waiting");
   const a = (node, id, host) => ({ node, id, host, name: id });
   // Insertion order is neither host nor node order, so both sorts are exercised.
   const agents = [a("alice.ws", "w1@alice.ws", "ws"), a("bob.box", "c1@bob.box", "box"),
