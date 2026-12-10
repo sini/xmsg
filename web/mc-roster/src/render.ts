@@ -16,6 +16,7 @@ import { advertisedEndpoint, endpointSelection, executorSelection, sessionPanel 
 import type { TreeSelection } from "./session-panel.ts";
 import type { ChannelMessageRow, ChannelRow } from "./projection.ts";
 import type { EndpointEntry, ExecutorSessionRow, ExecutorView, HarnessPage, HarnessText, NodeView } from "./protocol.ts";
+import { STALL_LABELS } from "./protocol.ts";
 import { ConversationsView, statusDot, type Agent, type SendView } from "./conversations.ts";
 import type { RouteSelection, View } from "./route.ts";
 import {
@@ -1207,7 +1208,7 @@ export class RosterRenderer {
             requests.appendChild(el("li", undefined, `${nodeName} · ${sess.session_id}#${sess.generation} · lead notice retries exhausted`));
           }
           if (stall && stall.reason !== "awaiting_approval") {
-            const reason = stall.reason === "provider_refusal" ? "provider refusal" : "process exited";
+            const reason = STALL_LABELS[stall.reason];
             const row = el("li", undefined, `${nodeName} · ${sess.session_id}#${sess.generation} · ${reason}${lastActivity}`);
             row.setAttribute("data-executor-stall", `${nodeName}:${sess.session_id}:${sess.generation}`);
             row.appendChild(this.sessionLink(nodeName, selection, cb, ["stall", selection.key]));

@@ -846,6 +846,11 @@ pub(crate) enum StallReason {
     ProviderRefusal,
     AwaitingApproval,
     ProcessExit,
+    IdleUnfinished,
+    AwaitingChoice,
+    /// A reason added after this build; it renders as "needs attention" instead of refusing the list.
+    #[serde(other)]
+    Unrecognized,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -2085,6 +2090,41 @@ mod tests {
             assert!(
                 serde_json::from_value::<ControlReply>(changed).is_err(),
                 "blocked.{field} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn stall_reasons_parse_and_a_later_reason_keeps_the_list() {
+        let raw = include_str!(
+            "../../tests/vectors/executor-lifecycle/v1/list_reply_owner_onboarding.json"
+        );
+        for (wire, reason) in [
+            ("process_exit", StallReason::ProcessExit),
+            ("idle_unfinished", StallReason::IdleUnfinished),
+            ("awaiting_choice", StallReason::AwaitingChoice),
+            (
+                "waiting_on_a_reason_from_the_future",
+                StallReason::Unrecognized,
+            ),
+        ] {
+            let mut changed: serde_json::Value = serde_json::from_str(raw).unwrap();
+            changed["list"]["sessions"][0]["status"]["attention"]["stall"] =
+                serde_json::json!({"reason": wire, "last_activity": 1});
+            let sessions = serde_json::from_value::<ControlReply>(changed)
+                .unwrap_or_else(|error| panic!("stall reason {wire} refused the list: {error}"))
+                .list
+                .unwrap()
+                .sessions;
+            assert!(!sessions.is_empty());
+            assert_eq!(
+                sessions[0]
+                    .status
+                    .attention
+                    .stall
+                    .as_ref()
+                    .map(|stall| stall.reason),
+                Some(reason)
             );
         }
     }

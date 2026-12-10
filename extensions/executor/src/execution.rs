@@ -688,6 +688,12 @@ fn attention(
     let stall_reason = match (&attention_state, stop_reason.as_deref()) {
         (AttentionState::AwaitingApproval, _) => Some(Reason::AwaitingApproval),
         (AttentionState::TurnEnded, Some("refusal")) => Some(Reason::ProviderRefusal),
+        (AttentionState::TurnEnded | AttentionState::ContextExhausted, Some(stop))
+            if stop != "cancelled" =>
+        {
+            Some(Reason::IdleUnfinished)
+        }
+        (AttentionState::Working, _) => Some(Reason::AwaitingChoice),
         (AttentionState::Ended, _) => Some(Reason::ProcessExit),
         _ => None,
     };

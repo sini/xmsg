@@ -456,12 +456,27 @@ export interface ExecutorAttention {
   pending_approval?: ExecutorPendingApproval;
   blocked?: ExecutorAttentionBlock | null;
   stall?: {
-    reason: "provider_refusal" | "awaiting_approval" | "process_exit";
+    reason: ExecutorStallReason;
     last_activity: number;
     notice_registration_refused?: boolean;
     notice_exhausted?: boolean;
   };
 }
+
+export type ExecutorStallReason =
+  "provider_refusal" | "awaiting_approval" | "process_exit" | "idle_unfinished" | "awaiting_choice" | "unrecognized";
+const STALL_REASONS = new Set([
+  "provider_refusal", "awaiting_approval", "process_exit", "idle_unfinished", "awaiting_choice", "unrecognized",
+] as const);
+/** Requests-row labels. The executor wire maps any reason this build does not know to `unrecognized`. */
+export const STALL_LABELS: Record<ExecutorStallReason, string> = {
+  provider_refusal: "provider refusal",
+  awaiting_approval: "needs approval",
+  process_exit: "process exited",
+  idle_unfinished: "idle with unfinished work",
+  awaiting_choice: "needs a human: choice",
+  unrecognized: "needs attention",
+};
 
 export type ExecutorBackend = "headless" | "tmux";
 
@@ -1079,7 +1094,7 @@ function decodeExecutorView(raw: unknown): ExecutorView {
     if (att.stall !== undefined) {
       const stall = asObject(att.stall, "executor.session.attention.stall", new Set(["reason", "last_activity", "notice_registration_refused", "notice_exhausted"]));
       attention.stall = {
-        reason: asEnum(stall.reason, new Set(["provider_refusal", "awaiting_approval", "process_exit"] as const), "executor.session.attention.stall.reason"),
+        reason: asEnum<ExecutorStallReason>(stall.reason, STALL_REASONS, "executor.session.attention.stall.reason"),
         last_activity: asInt(stall.last_activity, "executor.session.attention.stall.last_activity", 0),
       };
       if (stall.notice_registration_refused !== undefined) {

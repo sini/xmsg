@@ -361,6 +361,14 @@ impl Journal {
                             &format!("{cursor}"),
                             at,
                         )?;
+                    } else if stop_reason != "cancelled" {
+                        crate::teammate_stall::record(
+                            &tx,
+                            &native.identity,
+                            crate::teammate_stall::Reason::IdleUnfinished,
+                            &format!("{cursor}"),
+                            at,
+                        )?;
                     }
                     tx.execute("UPDATE sessions SET active_turn=NULL,state='background' WHERE id=?1 AND generation=?2 AND active_turn=?3",params![native.identity.session_id,generation,turn_id]).map_err(storage)?;
                 } else {
