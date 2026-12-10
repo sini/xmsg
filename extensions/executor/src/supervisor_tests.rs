@@ -10579,7 +10579,7 @@ fn stall_notice_budget_is_kept_per_reason() {
     use crate::teammate_stall::{notify_one_at, record, Reason};
     let now = crate::runtime_process::unix_now().unwrap();
     let (f, id) = stall_notice_fixture(now, "lead@fixture.node");
-    let mut sends = |at: i64| {
+    let sends = |at: i64| {
         let mut count = 0;
         notify_one_at(&f.service, at, &mut |_, _, _| {
             count += 1;
