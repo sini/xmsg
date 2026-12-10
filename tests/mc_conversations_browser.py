@@ -451,14 +451,15 @@ def cell_interrupt(browser, origin, fx):
 
 
 def cell_restart(browser, origin, fx):
-    saved = EXECUTOR["commands"], EXECUTOR["sessions"]
+    saved = (EXECUTOR["commands"], EXECUTOR["sessions"])
     EXECUTOR["commands"] = ["stop", "interrupt", "replace"]
-    EXECUTOR["sessions"] = [{
-        "session_id": "ops-session", "generation": 2, "turn_id": "turn-7", "team_id": "t",
-        "harness": "codex", "repo_identity": "repo", "base_revision": "0" * 40, "state": "working",
+    base_row = {
+        "session_id": "ops-session", "generation": 2, "turn_id": "turn-7", "team_id": "ops",
+        "harness": "claude", "repo_identity": "example/fleet", "base_revision": "b" * 40, "state": "working",
         "attention": {"state": "working", "stop_reason": None, "not_supported": [], "refused_permissions": 0},
-        "ready": True, "address": "fleet-ops-e2@node-1", "observed_at": NOW,
-    }]
+        "ready": True, "address": OPS, "observed_at": NOW_MS - 1000,
+    }
+    EXECUTOR["sessions"] = saved[1] + [base_row]
     context, page = open_page(browser, origin, fx)
     try:
         agent_button(page, "fleet-ops-e2").click()
@@ -466,8 +467,8 @@ def cell_restart(browser, origin, fx):
         expect(restart).to_be_disabled()
         expect(page.locator("#" + restart.get_attribute("aria-describedby"))).to_contain_text("offered only after an interrupt")
 
-        EXECUTOR["sessions"] = [{
-            **EXECUTOR["sessions"][0],
+        EXECUTOR["sessions"] = saved[1] + [{
+            **base_row,
             "interrupt": {"turn_id": "turn-7", "state": "protocol_cancelled"},
             "ready_for_work": False,
         }]
