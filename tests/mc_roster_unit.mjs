@@ -1265,3 +1265,15 @@ test("conversation delivery: replied beats delivered, failures name their outcom
   assert.deepEqual(deliveryOf(row([stage("delivered", 1), stage("push_failed", 2)]), []), { state: "failed", detail: "push failed" });
   assert.equal(deliveryOf(row([]), []).state, "sent");
 });
+
+test("status vocabulary: an executor held at an owner onboarding screen needs a human", async () => {
+  const { executorStatus } = await import("../web/mc-roster/src/status.ts");
+  const row = {
+    session_id: "s", generation: 1, team_id: "t", harness: "agy", repo_identity: "r", base_revision: "a".repeat(40),
+    state: "starting", ready: false, address: null, observed_at: 5,
+    attention: { state: "unknown", stop_reason: null, not_supported: [], refused_permissions: 0,
+      blocked: { reason: "owner_onboarding_required", screen: "terms" } },
+  };
+  assert.deepEqual(executorStatus(row, true), { status: "needs_human", label: "Needs owner: agy terms screen", verifiedAt: 5 });
+  assert.equal(executorStatus({ ...row, attention: { ...row.attention, blocked: undefined } }, true).status, "running");
+});
