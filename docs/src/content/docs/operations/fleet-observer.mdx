@@ -558,8 +558,13 @@ commands until it verifies an allowed executor observation.
 
 <Status id="mission-control.browser-send" />
 
-To let Mission Control send a message to an observed Claude conversation from the browser,
-point the collector at the daemon's HTTP socket on its own host:
+To let Mission Control send a message to an observed Claude conversation from the browser, set
+`mission_control.send` to exactly one transport. Without it, the collector refuses a send at
+prepare with `unavailable` and does not offer `send` in its hello. A `send` with both transports,
+or with neither, is refused when the configuration is read. See
+[browser send](/mission-control/#planned-browser-send) for who can send and what it reaches.
+
+On a host, point the collector at the daemon's HTTP socket:
 
 ```json
 {
@@ -569,11 +574,42 @@ point the collector at the daemon's HTTP socket on its own host:
 }
 ```
 
-`mission_control.send` is optional and accepts only `http_socket`. Without it, the collector refuses a
-send at prepare with `unavailable` and does not offer `send` in its hello. Run the collector as the
-daemon's user, as a user service rather than from inside an agent session: the daemon attributes an
-untraced local caller as anonymous, and the collector sends as `mission-control`. See
-[browser send](/mission-control/#planned-browser-send) for who can send and what it reaches.
+Run the collector as the daemon's user, as a user service rather than from inside an agent session:
+the daemon attributes an untraced local caller as anonymous, and the collector sends as
+`mission-control`.
+
+<Status id="mission-control.send-leaf" />
+
+In a pod, use the embedded leaf instead. The collector runs an xmsg leaf in its own process, as the
+service `mission-control`, with its own fleet identity:
+
+```json
+{
+  "send": {
+    "leaf": {
+      "cert": "/etc/xmsg-collector/mission-control-leaf/tls.crt",
+      "key": "/etc/xmsg-collector/mission-control-leaf/tls.key",
+      "peers_file": "/etc/xmsg-collector/mission-control-peers/peers.json",
+      "state_dir": "/var/lib/xmsg/collector/leaf",
+      "runtime_dir": "/run/xmsg-leaf"
+    }
+  }
+}
+```
+
+- `cert` and `key` are the leaf's federation identity, and `peers_file` names its hub, as for any
+  [leaf](/operations/helm-and-kubernetes/#leaf-sidecar). The hub's peers file admits the leaf with
+  `leaf: true` and `send`, `reply` and `forward`.
+- `state_dir` holds the leaf's database, including its reply mailbox and idempotency keys. Keep it on
+  persistent storage. `runtime_dir` holds only its lock files: the embedded leaf binds no socket.
+- The collector starts the leaf without waiting for it, and keeps serving if it fails. While the
+  leaf is starting, has failed or has stopped, the collector does not offer `send`, and a send is
+  refused with `executor_unreachable`. The collector's log names the reason.
+- The embedded leaf registers no signal handler. `SIGTERM` stops the collector, which stops the leaf
+  and waits for it to drain.
+- `send.leaf` is for a collector in a pod. On a host where the user's xmsg daemon runs, the leaf finds
+  that daemon's sockets in `$XDG_RUNTIME_DIR/xmsg` and refuses to start, so send is unavailable. Keep
+  `http_socket` there.
 
 ### Upstream re-validation
 

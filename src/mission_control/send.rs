@@ -1,5 +1,6 @@
-//! Plane-A send: Mission Control posts one message to the same-UID daemon's `http.sock`, addressed
-//! to a conversation the collector currently observes.
+//! Plane-A send: Mission Control posts one message, addressed to a conversation the collector
+//! currently observes, either through its embedded xmsg leaf (in process, no socket) or to the
+//! same-UID daemon's `http.sock`.
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -13,12 +14,39 @@ use super::protocol::{Node, Status};
 use crate::activity::model::{ActivityReason, ActivityState};
 use crate::observe_export::Harness;
 
-/// `mission_control.send`: where a plane-A send is posted.
+/// `mission_control.send`: where a plane-A send is posted. Exactly one transport.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum SendConfig {
+    /// An xmsg leaf embedded in the collector process, as the fixed service `mission-control`.
+    Leaf(LeafSendConfig),
+    /// The same-UID daemon's `http.sock`.
+    HttpSocket(PathBuf),
+}
+
+/// The embedded leaf's federation identity and storage.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct SendConfig {
-    /// The same-UID daemon's `http.sock`.
-    pub http_socket: PathBuf,
+pub struct LeafSendConfig {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    pub peers_file: PathBuf,
+    pub state_dir: PathBuf,
+    pub runtime_dir: PathBuf,
+}
+
+/// The embedded leaf's router while it runs; `None` while it starts, or after it failed or exited.
+pub type LeafRouter = std::sync::Arc<std::sync::RwLock<Option<axum::Router>>>;
+
+/// The fixed principal the embedded leaf attributes every send to.
+pub const LEAF_PRINCIPAL: &str = "svc:mission-control";
+
+/// The largest JSON-encoded send text: below the leaf's and the daemon's default `max_body`
+/// (64 KiB) with room for the envelope and the federation hop, so no honest send is refused 413.
+pub(super) const MAX_TEXT_JSON_BYTES: usize = 32 * 1024;
+
+pub(super) fn text_fits(text: &str) -> bool {
+    serde_json::to_string(text).is_ok_and(|encoded| encoded.len() <= MAX_TEXT_JSON_BYTES)
 }
 
 /// The fixed sender label. It is display only: the audit row is the attribution of record.
@@ -147,7 +175,41 @@ pub(super) fn post(socket: &Path, to: &str, text: &str, key: &str) -> SendOutcom
             break;
         }
     }
-    answer(&response)
+    answer_raw(&response)
+}
+
+/// One `POST /v1/messages` through the embedded leaf's router, in process. The body carries no
+/// `from`: the leaf attributes the sender to its own principal.
+pub(super) async fn post_leaf(
+    router: axum::Router,
+    to: &str,
+    text: &str,
+    key: &str,
+) -> SendOutcome {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let body = serde_json::json!({"to": to, "text": text, "idempotency_key": key}).to_string();
+    let Ok(request) = axum::http::Request::post("/v1/messages")
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(body))
+    else {
+        return SendOutcome::Refused("executor_unreachable");
+    };
+    // The router runs the leaf's handler; a panic in it is an unknown effect, never a refusal.
+    let answered = tokio::spawn(async move {
+        let Ok(response) = router.oneshot(request).await;
+        let status = response.status().as_u16();
+        let body = http_body_util::Limited::new(response.into_body(), MAX_RESPONSE_BYTES)
+            .collect()
+            .await
+            .map(|body| body.to_bytes());
+        (status, body)
+    })
+    .await;
+    match answered {
+        Ok((status, Ok(body))) => answer(Some(status), &body),
+        _ => SendOutcome::EffectUnknown,
+    }
 }
 
 fn split(response: &[u8]) -> Option<(&str, &[u8])> {
@@ -172,7 +234,7 @@ fn complete(response: &[u8]) -> bool {
         .is_some_and(|(head, body)| content_length(head).is_some_and(|n| body.len() >= n))
 }
 
-fn answer(response: &[u8]) -> SendOutcome {
+fn answer_raw(response: &[u8]) -> SendOutcome {
     let Some((head, body)) = split(response) else {
         return SendOutcome::EffectUnknown;
     };
@@ -182,6 +244,13 @@ fn answer(response: &[u8]) -> SendOutcome {
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok());
     let body = content_length(head).map_or(body, |n| &body[..n.min(body.len())]);
+    answer(status, body)
+}
+
+/// The settlement of one answered send. Only the refusals a leaf or daemon makes before storing
+/// (and the hub refusals the leaf maps to them) are `refused`; any other 4xx, a 413 included, can
+/// follow a stored message and is `effect_unknown`.
+fn answer(status: Option<u16>, body: &[u8]) -> SendOutcome {
     match status {
         Some(202) => serde_json::from_slice::<crate::client::wire::SendResult>(body).map_or(
             SendOutcome::EffectUnknown,
@@ -190,7 +259,7 @@ fn answer(response: &[u8]) -> SendOutcome {
                 address: sent.address,
             },
         ),
-        Some(400..=499) => SendOutcome::Refused("denied"),
+        Some(400 | 403 | 404 | 409 | 410 | 429) => SendOutcome::Refused("denied"),
         _ => SendOutcome::EffectUnknown,
     }
 }
@@ -322,21 +391,39 @@ mod tests {
     fn post_reads_the_daemon_answer() {
         let ok = b"HTTP/1.1 202 Accepted\r\ncontent-length: 57\r\n\r\n{\"message_id\":\"m1\",\"address\":\"a@n\",\"outcome\":\"delivered\"}";
         assert_eq!(
-            answer(ok),
+            answer_raw(ok),
             SendOutcome::Admitted {
                 id: "m1".into(),
                 address: "a@n".into()
             }
         );
         assert_eq!(
-            answer(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 2\r\n\r\n{}"),
+            answer_raw(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 2\r\n\r\n{}"),
             SendOutcome::Refused("denied")
         );
         assert_eq!(
-            answer(b"HTTP/1.1 500 Oops\r\ncontent-length: 2\r\n\r\n{}"),
+            answer_raw(b"HTTP/1.1 500 Oops\r\ncontent-length: 2\r\n\r\n{}"),
             SendOutcome::EffectUnknown
         );
-        assert_eq!(answer(b"HTTP/1.1 202"), SendOutcome::EffectUnknown);
+        assert_eq!(answer_raw(b"HTTP/1.1 202"), SendOutcome::EffectUnknown);
+        for refused in [400, 403, 404, 409, 410, 429] {
+            assert_eq!(
+                answer(Some(refused), b"{}"),
+                SendOutcome::Refused("denied"),
+                "{refused}"
+            );
+        }
+        // A 413 can follow a stored message (a lost response body), so no unlisted 4xx refuses.
+        for unknown in [401, 405, 408, 411, 413, 415, 422, 499] {
+            assert_eq!(
+                answer(Some(unknown), b"{}"),
+                SendOutcome::EffectUnknown,
+                "{unknown}"
+            );
+        }
+        assert!(text_fits(&"x".repeat(MAX_TEXT_JSON_BYTES - 2)));
+        assert!(!text_fits(&"x".repeat(MAX_TEXT_JSON_BYTES - 1)));
+        assert!(!text_fits(&"\u{1}".repeat(MAX_TEXT_JSON_BYTES / 6 + 1)));
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
             post(&dir.path().join("absent.sock"), "a@n", "t", "k"),

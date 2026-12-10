@@ -103,6 +103,11 @@ spec:
             - {{ $state }}
             - --listen
             - 0.0.0.0:9428
+          # The embedded leaf (mission_control.send.leaf) keeps its runtime directory here; the
+          # root filesystem is read-only.
+          env:
+            - name: XDG_RUNTIME_DIR
+              value: /run
           securityContext:
             {{- toYaml $hardened | nindent 12 }}
           resources:
@@ -128,12 +133,17 @@ spec:
             periodSeconds: 20
             initialDelaySeconds: 30
           volumeMounts:
+            - name: runtime
+              mountPath: /run
             - name: state
               mountPath: /var/lib/xmsg
             - name: keys
               mountPath: {{ $keys }}
               readOnly: true
       volumes:
+        - name: runtime
+          emptyDir:
+            medium: Memory
         - name: keys
           emptyDir:
             medium: Memory

@@ -267,9 +267,9 @@ async fn s2_community_record_is_never_offered_send() {
     let directory = tempfile::tempdir().unwrap();
     let mut settings = config(&oidc.issuer());
     settings.community.enable = true;
-    settings.send = Some(send::SendConfig {
-        http_socket: directory.path().join("http.sock"),
-    });
+    settings.send = Some(send::SendConfig::HttpSocket(
+        directory.path().join("http.sock"),
+    ));
     let issuer = issuer_with_config(&oidc, &directory, false, settings).await;
     issuer
         .authority
