@@ -532,10 +532,14 @@ async fn live_plugin_contention_reuses_fresh_cache() {
     );
     let _guard = fixture.state.db.lock().unwrap();
     let (records, partial) = crate::observe_snapshot::collect(&fixture.state);
-    assert!(partial);
     assert!(
         records.iter().any(|record| record.id == LIVE_PLUGIN),
         "contended snapshot dropped fresh cached plugin session"
+    );
+    // A8: rows served from a fresh cache of the last good read leave the snapshot available.
+    assert!(
+        !partial,
+        "a fresh cache under contention was reported partial"
     );
 }
 
@@ -553,7 +557,11 @@ async fn live_plugin_contention_drops_expired_cache() {
     let after =
         now + crate::observe_snapshot::PLUGIN_CACHE_MAX_AGE + std::time::Duration::from_millis(1);
     let (records, partial) = crate::observe_snapshot::collect_at(&fixture.state, after);
-    assert!(partial);
+    // A8: an expired cache under contention leaves the plugin rows and the database unread.
+    assert!(
+        partial,
+        "an expired cache under contention was reported complete"
+    );
     assert!(
         !records.iter().any(|record| record.id == LIVE_PLUGIN),
         "contended snapshot kept expired cached plugin session"
@@ -593,4 +601,267 @@ async fn live_plugin_unregistered_disappears_on_next_good_read() {
         !records.iter().any(|record| record.id == LIVE_PLUGIN),
         "unregistered plugin session reappeared from stale cache on contention"
     );
+}
+
+// ---- Snapshot availability: `available` only when every inventory source was read whole ----
+//
+// These cells use a file database: the in-memory fixture has no path, so it is `partial` before
+// any other term is consulted and cannot tell whether a later term fired.
+
+fn file_fixture(temp: &tempfile::TempDir, sessions: Vec<std::path::PathBuf>) -> PostAuthFixture {
+    PostAuthFixture::with_options(
+        rusqlite::Connection::open(temp.path().join("observe.sqlite")).unwrap(),
+        sessions,
+        true,
+    )
+}
+
+/// `collect` on another thread, so a lock this thread holds is busy for it.
+fn collect_elsewhere(state: &Arc<FedState>) -> (usize, bool) {
+    let state = state.clone();
+    let (records, partial) = std::thread::spawn(move || crate::observe_snapshot::collect(&state))
+        .join()
+        .unwrap();
+    (records.len(), partial)
+}
+
+#[tokio::test]
+async fn sa1_every_source_read_exports_available() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = live_claude_fixture(&temp, false, true);
+    let (status, page) = fixture.snapshot("?v=2").await;
+    assert_eq!(status, 200);
+    assert!(
+        endpoint(&page, LIVE_CLAUDE).is_some(),
+        "control: live claim present"
+    );
+    assert_eq!(
+        page["available"], "available",
+        "complete read exported as {}",
+        page["available"]
+    );
+}
+
+#[tokio::test]
+async fn sa2_unclaimed_session_file_is_partial() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = live_claude_fixture(&temp, false, true);
+    fixture
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM instance_claims", [])
+        .unwrap();
+    let (_, partial) = crate::observe_snapshot::collect(&fixture.state);
+    assert!(
+        partial,
+        "a session file with no claim was reported complete"
+    );
+}
+
+#[tokio::test]
+async fn sa2b_released_claim_session_file_is_partial() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = live_claude_fixture(&temp, false, true);
+    let changed = fixture
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE instance_claims SET released=1", [])
+        .unwrap();
+    assert_eq!(changed, 1, "control: the claim was released");
+    let (_, partial) = crate::observe_snapshot::collect(&fixture.state);
+    assert!(
+        partial,
+        "a session file whose claim is released was reported complete"
+    );
+}
+
+#[tokio::test]
+async fn sa3_source_cap_hit_is_partial() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = file_fixture(&temp, Vec::new());
+    {
+        let db = fixture.state.db.lock().unwrap();
+        for index in 0..250 {
+            let id = format!("{index:08x}-eeee-4111-8111-111111111111");
+            crate::storage::mark_live(&db, &id, "claude", 1).unwrap();
+        }
+    }
+    let (records, partial) = crate::observe_snapshot::collect(&fixture.state);
+    assert_eq!(records.len(), 201, "control: source read up to its cap");
+    assert!(partial, "a capped source was reported complete");
+}
+
+#[tokio::test]
+async fn sa3_plugin_sessions_cap_hit_is_partial() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = file_fixture(&temp, Vec::new());
+    {
+        let db = fixture.state.db.lock().unwrap();
+        for index in 0..250 {
+            db.execute(
+                "INSERT INTO plugin_sessions (address, conn, harness, session, registered_at, pid, reg) VALUES (?1, 'conn-1', 'hermes', ?2, ?3, 4243, '')",
+                rusqlite::params![
+                    format!("{index:08x}-ffff-4111-8111-111111111111"),
+                    format!("synthetic-plugin-{index}"),
+                    index
+                ],
+            )
+            .unwrap();
+        }
+    }
+    let (records, partial) = crate::observe_snapshot::collect(&fixture.state);
+    assert_eq!(
+        records.len(),
+        201,
+        "control: plugin source read up to its cap"
+    );
+    assert!(partial, "a capped plugin source was reported complete");
+}
+
+#[tokio::test]
+async fn sa4_primary_lock_busy_is_partial() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = file_fixture(&temp, Vec::new());
+    let _guard = fixture.state.db.lock().unwrap();
+    let (_, partial) = collect_elsewhere(&fixture.state);
+    assert!(partial, "a busy primary lock was reported complete");
+}
+
+#[tokio::test]
+async fn sa4b_database_without_path_is_partial() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = PostAuthFixture::with_options(
+        rusqlite::Connection::open_in_memory().unwrap(),
+        vec![temp.path().join("absent-sessions")],
+        true,
+    );
+    let (_, partial) = crate::observe_snapshot::collect(&fixture.state);
+    assert!(partial, "a database without a path was reported complete");
+}
+
+#[tokio::test]
+async fn sa5_empty_node_is_available() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = file_fixture(&temp, vec![temp.path().join("absent-sessions")]);
+    let (_, partial) = crate::observe_snapshot::collect(&fixture.state);
+    assert!(!partial, "an empty, fully read node was reported partial");
+}
+
+#[tokio::test]
+async fn sa6_unreadable_sessions_dir_is_partial() {
+    let temp = tempfile::tempdir().unwrap();
+    let not_a_dir = temp.path().join("sessions-file");
+    std::fs::write(&not_a_dir, "x").unwrap();
+    let fixture = file_fixture(&temp, vec![not_a_dir]);
+    let (_, partial) = crate::observe_snapshot::collect(&fixture.state);
+    assert!(
+        partial,
+        "an unreadable sessions directory was reported complete"
+    );
+}
+
+#[tokio::test]
+async fn sa7_busy_store_is_partial_per_store() {
+    for cache in [Cache::Svc, Cache::Agy, Cache::Pi] {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = file_fixture(&temp, Vec::new());
+        let (_, control) = collect_elsewhere(&fixture.state);
+        assert!(
+            !control,
+            "control: the {} fixture reads complete when idle",
+            cache.name()
+        );
+        let partial = match cache {
+            Cache::Svc => {
+                let _guard = fixture.state.svc_store.write().unwrap();
+                collect_elsewhere(&fixture.state).1
+            }
+            Cache::Agy => {
+                let _guard = fixture.state.agy_store.sessions.write().unwrap();
+                collect_elsewhere(&fixture.state).1
+            }
+            Cache::Pi => {
+                let _guard = fixture.state.pi_store.write().unwrap();
+                collect_elsewhere(&fixture.state).1
+            }
+        };
+        assert!(
+            partial,
+            "a busy {} store was reported complete",
+            cache.name()
+        );
+    }
+}
+
+#[tokio::test]
+async fn sa8_store_cap_hit_is_partial_per_store() {
+    for cache in [Cache::Svc, Cache::Agy, Cache::Pi] {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = file_fixture(&temp, Vec::new());
+        fixture.populate(cache);
+        let (records, partial) = crate::observe_snapshot::collect(&fixture.state);
+        assert_eq!(
+            records.len(),
+            201,
+            "control: {} store read up to its cap",
+            cache.name()
+        );
+        assert!(
+            partial,
+            "a capped {} store was reported complete",
+            cache.name()
+        );
+    }
+}
+
+#[tokio::test]
+async fn sa9_unreadable_session_file_is_partial() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = live_claude_fixture(&temp, false, true);
+    // `read_to_string` fails on a directory (EISDIR) after the listing has named it.
+    std::fs::create_dir(temp.path().join("sessions").join("4343.json")).unwrap();
+    let (_, partial) = crate::observe_snapshot::collect(&fixture.state);
+    assert!(
+        partial,
+        "a session file that could not be read was reported complete"
+    );
+}
+
+#[tokio::test]
+async fn sa9b_non_xmsg_session_file_stays_available() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = live_claude_fixture(&temp, false, true);
+    // A plain Claude session (no messaging socket) is outside xmsg, not an omission.
+    std::fs::write(
+        temp.path().join("sessions").join("4343.json"),
+        json!({"pid": 4343, "sessionId": "00000000-9999-4111-8111-111111111111"}).to_string(),
+    )
+    .unwrap();
+    let (_, partial) = crate::observe_snapshot::collect(&fixture.state);
+    assert!(
+        !partial,
+        "a session file outside xmsg was counted as an omission"
+    );
+}
+
+#[tokio::test]
+async fn sa10_sql_source_error_is_partial() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = file_fixture(&temp, Vec::new());
+    let (_, control) = crate::observe_snapshot::collect(&fixture.state);
+    assert!(
+        !control,
+        "control: the fixture reads complete when the database is free"
+    );
+    // An exclusive lock held by another connection makes the read-only SQL sources fail after
+    // their short busy timeout, while the primary mutex stays free.
+    let writer = rusqlite::Connection::open(temp.path().join("observe.sqlite")).unwrap();
+    writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let (_, partial) = crate::observe_snapshot::collect(&fixture.state);
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert!(partial, "a failed SQL source was reported complete");
 }

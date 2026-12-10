@@ -105,7 +105,10 @@ no guarantee about content today.
 
 Cached snapshot registration states are not current process liveness. Unknown,
 partial, unavailable, stale, denied and reset states must remain visible rather
-than becoming an empty healthy node. Shapes distinguish cached nodes, sessions and services; those colors do not imply
+than becoming an empty healthy node. A snapshot's `available` value says whether the node
+could list every endpoint it holds; `partial` means a session may be missing from the list
+([what `partial` means](/reference/http-and-sockets/)), so an empty list from that node is not
+evidence that nothing is there. Shapes distinguish cached nodes, sessions and services; those colors do not imply
 process health. Source time and collector receipt age stay separate.
 
 Collector freshness (<Status id="fleet-observer.collector" />) outranks cached status. A node is only `healthy`

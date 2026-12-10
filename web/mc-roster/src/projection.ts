@@ -600,6 +600,9 @@ export class RosterStore {
             existing.last_source_at = d.last_source_at as number | undefined;
             existing.via_hub = d.via_hub as string | undefined;
             existing.history_hidden = hidden;
+            // Absent means the node no longer vouches for its inventory, so it must not linger.
+            if (d.inventory === undefined) delete existing.inventory;
+            else existing.inventory = d.inventory as "complete" | "partial";
             if (hidden || nextStatus === "removed_retained") {
               this.invalidateNode(nodeName);
             }

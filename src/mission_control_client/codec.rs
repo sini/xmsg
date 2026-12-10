@@ -146,6 +146,13 @@ pub enum Authority {
     Incomplete,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Inventory {
+    Complete,
+    Partial,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
@@ -163,6 +170,8 @@ pub struct Node {
     pub last_activity_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity_authority: Option<Authority>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inventory: Option<Inventory>,
     pub endpoints: Vec<Endpoint>,
     pub endpoints_truncated: bool,
     pub exchanges: Vec<Exchange>,
@@ -232,6 +241,8 @@ pub enum Delta {
         #[serde(skip_serializing_if = "Option::is_none")]
         via_hub: Option<String>,
         history_hidden: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        inventory: Option<Inventory>,
     },
     EndpointUpserted {
         node: String,

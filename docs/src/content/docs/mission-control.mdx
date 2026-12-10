@@ -131,6 +131,19 @@ the full readings:
 - **Sessions**: how many sessions are running, awaiting background work, idle, need a human, or are
   offline or stale.
 
+Each node in the fleet view carries an `inventory` reading (<Status id="mission-control.node-inventory" />):
+`complete` when the node's last snapshot listed every session it holds, `partial` when a session may
+be missing, and absent while the node has no snapshot. It updates as each snapshot arrives, so an open
+page follows it. A `partial` inventory also raises a coverage-gap attention item.
+
+The Sessions reading and the Workspace will say **No verified requests**
+(<Status id="mission-control.inventory-wording" />), not that nobody needs a human, unless every node in view has a `complete` inventory. Denied, retired and hidden nodes
+are outside that rule; a node that is loading, revalidating, unsupported, out of storage, healthy or
+stale counts, and holds the rule open until its inventory is `complete`. During a rollout, a node on
+an older xmsg reports `partial`, so the page reads **No verified requests** until every node is
+upgraded. Requests that executors report (approvals) are a separate signal and are not covered by a
+node's inventory.
+
 Every view uses the same session states. Each state carries the time it was last verified, so a
 stale session shows the time it was last seen.
 

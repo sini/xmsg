@@ -407,6 +407,7 @@ impl View {
                 status,
                 last_source_at,
                 history_hidden,
+                inventory,
                 ..
             } => {
                 if let Some(view) = self.nodes.get_mut(&node) {
@@ -414,6 +415,7 @@ impl View {
                     view.status = status;
                     view.last_source_at = last_source_at;
                     view.history_hidden = history_hidden;
+                    view.inventory = inventory;
                     if history_hidden {
                         view.endpoints.clear();
                         view.exchanges.clear();
@@ -716,6 +718,7 @@ mod tests {
             history_hidden: false,
             last_activity_at: None,
             activity_authority: None,
+            inventory: None,
             endpoints: Vec::new(),
             endpoints_truncated: false,
             exchanges: Vec::new(),
@@ -791,6 +794,7 @@ mod tests {
             history_hidden: false,
             last_activity_at: None,
             activity_authority: None,
+            inventory: None,
             endpoints: Vec::new(),
             endpoints_truncated: false,
             exchanges: Vec::new(),

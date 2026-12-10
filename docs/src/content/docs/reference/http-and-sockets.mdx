@@ -484,9 +484,34 @@ live registered plugin session is `registered`;
 a Claude session whose claim was released is `seen`. When two sources describe one endpoint with the
 same kind and harness, a `registered` row supersedes a `seen` or `released` one and a
 present label is kept; any other conflict reports `unknown` with no label. Labels are at most 256 UTF-8 bytes and require
-both opt-ins. This implementation always reports a successful cached snapshot as
-`partial`, even when `truncated` is false: filesystem-only registrations cannot
-be enumerated from the cache.
+both opt-ins.
+
+A node reports `available` (<Status id="xmsg.snapshot-availability" />) only when it can vouch
+that the snapshot lists every instance and service endpoint it holds. It reports `partial` when an
+omission is known or cannot be ruled out:
+
+- the bus database was busy (the snapshot never waits for it) and no good read from the last
+  60 seconds is cached, or the database has no file path or could not be opened read-only. Within
+  those 60 seconds a busy database is read through the cached path and plugin-session rows, and
+  the snapshot can still be `available`;
+- a database query failed, or any source (stored rows, live Claude claims, plugin sessions, or the
+  service, Antigravity or Pi registries) filled its 201-row bound;
+- an in-memory registry was busy;
+- a sessions directory exists but could not be listed, or a session `.json` file in it could not be
+  read;
+- a valid Claude session file has no live claim with the same process. Claims are created by the
+  claim scan that `xmsg list` runs; the snapshot never runs it, so a session not yet scanned is
+  reported as a possible omission rather than silently left out;
+- an identifier failed canonicalisation, two sources conflicted, or the page was truncated.
+
+A missing sessions directory counts as empty, and a session file without the xmsg fields
+(`messagingSocketPath`, `procStart`) is a Claude session outside xmsg, not an omission. Several
+things are outside the claim and never make a snapshot `partial`: endpoints withheld by the
+collector's target scope, subagents, and Antigravity processes that hold a presence lock without
+registering. A registration whose process has exited stays `registered` until the next claim scan;
+that is an over-report, not an omission. The node logs its reasons at `debug` level; the wire
+carries only the enum. `unavailable` is never emitted by the exporter. A node running an older
+xmsg reports `partial` for every successful snapshot.
 
 Both routes reject request bodies, unknown query fields and unsupported versions.
 Queries are at most 1 KiB. The export handler has a five-second response-preparation

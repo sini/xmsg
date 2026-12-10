@@ -67,6 +67,11 @@ When nothing is waiting, the Workspace view chooses its words carefully:
   reason: `3 sessions are not reporting, so a request there would not show`, or
   `no sessions are visible to you`.
 
+A node can also miss a session entirely: its last snapshot may say it could not list every session
+(<Status id="mission-control.inventory-wording" />). Until each node in view lists every session,
+the reading stays **No verified requests**, with a reason such as `node-b could not list every
+session, so a request there would not show`. Denied, retired and hidden nodes don't count.
+
 A session that stops reporting may be waiting for you. Mission Control only knows what nodes report,
 so it won't call a silent session "not waiting". When you see **No verified requests**, check the
 banner's **Node reports** reading for the host that went quiet.

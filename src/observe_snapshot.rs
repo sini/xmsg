@@ -15,34 +15,41 @@ struct PluginSessionRow {
     stored: Option<String>,
 }
 
+#[derive(Clone)]
 struct CachedPluginRows {
+    database: Option<std::path::PathBuf>,
     rows: Vec<PluginSessionRow>,
     read_at: std::time::Instant,
 }
 
-/// Cached `plugin_sessions` rows reused across momentary `state.db` lock contention.
+/// The last good primary-lock read (the database path and the `plugin_sessions` rows), reused
+/// across momentary `state.db` lock contention.
 #[derive(Default)]
 pub struct PluginSnapshotCache(std::sync::Mutex<Option<CachedPluginRows>>);
 
 impl PluginSnapshotCache {
-    fn store(&self, rows: &[PluginSessionRow], read_at: std::time::Instant) {
+    fn store(
+        &self,
+        database: &Option<std::path::PathBuf>,
+        rows: &[PluginSessionRow],
+        read_at: std::time::Instant,
+    ) {
         if let Ok(mut guard) = self.0.lock() {
             *guard = Some(CachedPluginRows {
+                database: database.clone(),
                 rows: rows.to_vec(),
                 read_at,
             });
         }
     }
 
-    fn load_fresh(&self, now: std::time::Instant) -> Vec<PluginSessionRow> {
-        let Ok(guard) = self.0.lock() else {
-            return Vec::new();
-        };
+    /// The cached read if it is at most [`PLUGIN_CACHE_MAX_AGE`] old, else `None`.
+    fn load_fresh(&self, now: std::time::Instant) -> Option<CachedPluginRows> {
+        let guard = self.0.lock().ok()?;
         guard
             .as_ref()
             .filter(|cached| now.saturating_duration_since(cached.read_at) <= PLUGIN_CACHE_MAX_AGE)
-            .map(|cached| cached.rows.clone())
-            .unwrap_or_default()
+            .cloned()
     }
 }
 
@@ -65,27 +72,49 @@ fn label(value: &str) -> String {
 
 /// Claude session names by claimed address, joined as `xmsg list` joins them: a session file's
 /// `name` counts only for the claim whose pid and process start it matches.
+///
+/// Also returns whether the Claude inventory may be missing a session: a session file could not
+/// be read, a claim lookup failed, or a valid session file has no live claim. Claims are minted by
+/// a claim scan, which this read-only path never runs.
 fn claude_labels(
     connection: &rusqlite::Connection,
     sessions_dirs: &[std::path::PathBuf],
-) -> std::collections::HashMap<String, String> {
+) -> (std::collections::HashMap<String, String>, bool) {
     let mut labels = std::collections::HashMap::new();
-    for entry in crate::registry::read_session_entries(sessions_dirs) {
-        let Some(name) = entry.name.as_deref() else {
-            continue;
-        };
+    let (entries, mut incomplete) = crate::registry::read_session_entries_flagged(sessions_dirs);
+    for entry in entries {
         if !crate::registry::validate_session_file_entry(&entry) {
             continue;
         }
-        let claims =
-            crate::claim::get_all_claims_for_id(connection, &entry.session_id).unwrap_or_default();
+        let Ok(claims) = crate::claim::get_all_claims_for_id(connection, &entry.session_id) else {
+            incomplete = true;
+            continue;
+        };
+        let mut live = false;
         for claim in claims {
             if claim.pid == entry.pid && claim.proc_start == entry.proc_start {
-                labels.insert(claim.address(), name.to_string());
+                live |= !claim.released;
+                if let Some(name) = entry.name.as_deref() {
+                    labels.insert(claim.address(), name.to_string());
+                }
             }
         }
+        incomplete |= !live;
     }
-    labels
+    (labels, incomplete)
+}
+
+/// Records why a snapshot is `partial`. The snapshot starts complete and each source adds its own
+/// term, so a source that never reports reads as an omission only if it adds one.
+#[derive(Default)]
+struct Omissions(Vec<&'static str>);
+
+impl Omissions {
+    fn note(&mut self, omitted: bool, reason: &'static str) {
+        if omitted {
+            self.0.push(reason);
+        }
+    }
 }
 
 pub(crate) fn collect(state: &std::sync::Arc<FedState>) -> (Vec<SnapshotRecord>, bool) {
@@ -98,17 +127,16 @@ pub(crate) fn collect_at(
 ) -> (Vec<SnapshotRecord>, bool) {
     let harnesses = crate::harnesses::for_db(&state.db);
     let mut records = Vec::new();
-    // A cached catalog cannot enumerate filesystem-only registrations.
-    let mut partial = true;
-    let database = state.db.try_lock().ok().and_then(|connection| {
-        connection
-            .path()
-            .filter(|name| !name.is_empty())
-            .map(std::path::PathBuf::from)
-    });
-    // Drop the `state.db` guard before `runtime_snapshot_state` re-locks it for activity reads.
-    let plugin_rows = match state.db.try_lock() {
+    let mut omitted = Omissions::default();
+    // One acquisition serves the database path and the connection-local plugin table: a busy lock
+    // leaves both unread, and the missing connection below reports it. Drop the `state.db` guard
+    // before `runtime_snapshot_state` re-locks it for activity reads.
+    let (database, plugin_rows) = match state.db.try_lock() {
         Ok(db) => {
+            let database = db
+                .path()
+                .filter(|name| !name.is_empty())
+                .map(std::path::PathBuf::from);
             let result = (|| -> rusqlite::Result<Vec<PluginSessionRow>> {
                 let mut statement = db.prepare(
                     "SELECT substr(address,1,513),substr(harness,1,33),registered_at,substr(session,1,257) FROM plugin_sessions ORDER BY registered_at DESC LIMIT 201",
@@ -127,20 +155,27 @@ pub(crate) fn collect_at(
             })();
             match result {
                 Ok(rows) => {
-                    state.plugin_snapshot_cache.store(&rows, now);
-                    rows
+                    state.plugin_snapshot_cache.store(&database, &rows, now);
+                    (database, rows)
                 }
                 Err(_) => {
-                    partial = true;
-                    Vec::new()
+                    omitted.note(true, "plugin_sessions query failed");
+                    (database, Vec::new())
                 }
             }
         }
-        Err(_) => {
-            partial = true;
-            state.plugin_snapshot_cache.load_fresh(now)
-        }
+        // A fresh cache of the last good read stands in for both, so momentary contention does
+        // not make the snapshot partial; with no fresh cache the missing connection reports it.
+        Err(_) => state
+            .plugin_snapshot_cache
+            .load_fresh(now)
+            .map(|cached| (cached.database, cached.rows))
+            .unwrap_or_default(),
     };
+    omitted.note(
+        plugin_rows.len() >= SOURCE_ROWS,
+        "plugin_sessions filled its bound",
+    );
     let connection = database.and_then(|database| {
         let connection = rusqlite::Connection::open_with_flags(
             database,
@@ -152,8 +187,16 @@ pub(crate) fn collect_at(
             .ok()?;
         Some(connection)
     });
+    omitted.note(
+        connection.is_none(),
+        "primary database busy, without a path, or not readable",
+    );
     if let Some(connection) = connection.as_ref() {
-        let claude_labels = claude_labels(connection, &state.sessions_dirs);
+        let (claude_labels, unclaimed) = claude_labels(connection, &state.sessions_dirs);
+        omitted.note(
+            unclaimed,
+            "a Claude session file has no live claim or could not be read",
+        );
         for (sql, kind, registration) in [
             (
                 "SELECT substr(id,1,513),substr(harness,1,33),last_live,NULL FROM instance_seen ORDER BY id LIMIT 201",
@@ -174,7 +217,9 @@ pub(crate) fn collect_at(
             let result = (|| -> rusqlite::Result<()> {
                 let mut statement = connection.prepare(sql)?;
                 let mut rows = statement.query([])?;
+                let mut read = 0;
                 while let Some(row) = rows.next()? {
+                    read += 1;
                     let id: String = row.get(0)?;
                     let source: String = row.get(1)?;
                     let context = project(connection, &id, &source, Surface::Observe);
@@ -196,9 +241,10 @@ pub(crate) fn collect_at(
                         activity,
                     });
                 }
+                omitted.note(read >= SOURCE_ROWS, "a SQL source filled its bound");
                 Ok(())
             })();
-            partial |= result.is_err();
+            omitted.note(result.is_err(), "a SQL source query failed");
         }
     }
     for PluginSessionRow {
@@ -223,7 +269,13 @@ pub(crate) fn collect_at(
             activity,
         });
     }
-    if let Ok(store) = state.svc_store.try_read() {
+    let store = state.svc_store.try_read();
+    omitted.note(store.is_err(), "svc store busy");
+    omitted.note(
+        store.as_ref().is_ok_and(|store| store.len() > SOURCE_ROWS),
+        "svc store over its bound",
+    );
+    if let Ok(store) = store {
         for value in store.values().take(SOURCE_ROWS) {
             records.push(SnapshotRecord {
                 id: value.name.clone(),
@@ -237,7 +289,13 @@ pub(crate) fn collect_at(
             });
         }
     }
-    if let Ok(store) = state.agy_store.try_read() {
+    let store = state.agy_store.try_read();
+    omitted.note(store.is_err(), "agy store busy");
+    omitted.note(
+        store.as_ref().is_ok_and(|store| store.len() > SOURCE_ROWS),
+        "agy store over its bound",
+    );
+    if let Ok(store) = store {
         for value in store.values().take(SOURCE_ROWS) {
             records.push(SnapshotRecord {
                 id: value.conversation_id.clone(),
@@ -256,7 +314,13 @@ pub(crate) fn collect_at(
             });
         }
     }
-    if let Ok(store) = state.pi_store.try_read() {
+    let store = state.pi_store.try_read();
+    omitted.note(store.is_err(), "pi store busy");
+    omitted.note(
+        store.as_ref().is_ok_and(|store| store.len() > SOURCE_ROWS),
+        "pi store over its bound",
+    );
+    if let Ok(store) = store {
         for value in store.values().take(SOURCE_ROWS) {
             records.push(SnapshotRecord {
                 id: value.session_id.clone(),
@@ -276,5 +340,8 @@ pub(crate) fn collect_at(
     crate::observe_fed::test_hooks::controls(state)
         .snapshot_candidates
         .store(records.len(), std::sync::atomic::Ordering::SeqCst);
-    (records, partial)
+    if !omitted.0.is_empty() {
+        tracing::debug!(reasons = ?omitted.0, "observe snapshot is partial");
+    }
+    (records, !omitted.0.is_empty())
 }

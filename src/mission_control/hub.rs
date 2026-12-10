@@ -140,6 +140,7 @@ impl Hub {
         node.source_gaps.clear();
         node.endpoints_truncated = false;
         node.activity_authority = None;
+        node.inventory = None;
         let (status_since, coverage_since) = self.condition_since(&node, false, at);
         let items = super::attention::derive(
             &node,
