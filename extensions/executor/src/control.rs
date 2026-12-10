@@ -274,6 +274,11 @@ impl OwnerConfig {
             {
                 return Err(format!("control.defaults[{template}].resolved: host, project, harness, environment or trust profile does not match"));
             }
+            if p.claude_auto_without_bypass
+                && d.resolved.environment.backend != crate::protocol::EnvironmentBackend::Headless
+            {
+                return Err(format!("control.defaults[{template}].resolved.environment.backend: claude_auto_without_bypass needs a headless ACP launch"));
+            }
             d.resolved.profile.validate_metadata().map_err(|reason| {
                 format!("control.defaults[{template}].resolved.profile: {reason}")
             })?;

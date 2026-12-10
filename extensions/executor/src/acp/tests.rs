@@ -2112,37 +2112,76 @@ fn claude_auto_without_bypass_refuses_a_bypass_mode_catalog_before_any_prompt() 
 }
 
 #[test]
-fn claude_auto_without_bypass_refuses_an_accept_edits_readback() {
-    let set_auto = |driver: &mut Driver| {
+fn claude_auto_without_bypass_refuses_a_readback_other_than_auto() {
+    let set_mode = |driver: &mut Driver, mode_id: &str| {
         let mode = request(
             driver
                 .begin(Command::SetMode {
                     native_session_id: "native".into(),
-                    mode_id: "auto".into(),
+                    mode_id: mode_id.into(),
                 })
                 .unwrap(),
         );
         driver.observe(reply(mode.id, json!({}))).unwrap();
     };
-    // After set_mode: a model without Auto reads back acceptEdits.
+    // Refused means the mode is not observed and no prompt can start.
+    let refused = |driver: &mut Driver, case: &str| {
+        assert!(!driver.approval_mode_observed(), "{case}");
+        assert!(
+            matches!(
+                driver.begin(Command::Prompt {
+                    native_session_id: "native".into(),
+                    turn_id: "turn-1".into(),
+                    text: "must not start".into(),
+                }),
+                Err(Error::Mode)
+            ),
+            "{case}"
+        );
+    };
+    // `acceptEdits` (a model without Auto) and `default` (an approval mode Claude admits, so
+    // only the requested == observed check can refuse it), after set_mode and after set_model.
+    for readback in ["acceptEdits", "default"] {
+        let mut driver = start_session(initialized_with(auto_without_bypass(true)));
+        set_mode(&mut driver, "auto");
+        driver.observe(mode_update(readback)).unwrap();
+        assert!(
+            !driver.approval_mode_observed(),
+            "{readback} after set_mode"
+        );
+        select_model(&mut driver, "opus", readback);
+        refused(&mut driver, &format!("{readback} after set_mode"));
+
+        let mut driver = start_session(initialized_with(auto_without_bypass(true)));
+        set_mode(&mut driver, "auto");
+        driver.observe(mode_update("auto")).unwrap();
+        assert!(driver.approval_mode_observed());
+        select_model(&mut driver, "opus", readback);
+        refused(&mut driver, &format!("{readback} after set_model"));
+    }
+    // `acceptEdits` is not an approval mode for this profile, so it cannot even be requested.
     let mut driver = start_session(initialized_with(auto_without_bypass(true)));
-    set_auto(&mut driver);
-    driver.observe(mode_update("acceptEdits")).unwrap();
-    assert!(!driver.approval_mode_observed());
-    // After set_model: auto was observed, then the model change reads back acceptEdits.
-    let mut driver = start_session(initialized_with(auto_without_bypass(true)));
-    set_auto(&mut driver);
-    driver.observe(mode_update("auto")).unwrap();
-    assert!(driver.approval_mode_observed());
-    select_model(&mut driver, "opus", "acceptEdits");
-    assert!(!driver.approval_mode_observed());
+    assert!(matches!(
+        driver.begin(Command::SetMode {
+            native_session_id: "native".into(),
+            mode_id: "acceptEdits".into(),
+        }),
+        Err(Error::Mode)
+    ));
     // Control: auto read back after both steps is observed.
     let mut driver = start_session(initialized_with(auto_without_bypass(true)));
-    set_auto(&mut driver);
+    set_mode(&mut driver, "auto");
     driver.observe(mode_update("auto")).unwrap();
     select_model(&mut driver, "opus", "auto");
     assert!(driver.approval_mode_observed());
     assert_eq!(driver.observed_model_id(), Some("opus"));
+    assert!(driver
+        .begin(Command::Prompt {
+            native_session_id: "native".into(),
+            turn_id: "turn-1".into(),
+            text: "control".into(),
+        })
+        .is_ok());
 }
 
 #[test]

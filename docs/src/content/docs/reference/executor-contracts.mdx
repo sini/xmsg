@@ -1202,9 +1202,13 @@ stands in for an argument check. A zero-provider readback on `claude-agent-acp`
 reads back after both steps, the catalog has no `bypassPermissions`, the CLI
 gets no dangerous flag, and `set_mode bypassPermissions` is refused (`-32602`).
 
-`check-config` refuses the option on a SAFE profile, a non-Claude harness, a
-multiplexer (terminal) launch, a program whose `native_mode` is not `auto`, or
-program arguments that name a dangerous-skip flag or `bypassPermissions`.
+The owner policy check refuses the option on a SAFE profile, a non-Claude
+harness, or a default template with a multiplexer (terminal) backend. That check
+runs both in `check-config` and when an owner replaces the policy. `check-config`
+also refuses a program whose `native_mode` is not `auto`, or program arguments
+that name a dangerous-skip flag or `bypassPermissions`. At launch, the executor
+refuses any launch with the option that is not an owner-trusted UNSAFE `auto`
+launch.
 
 ### Typed choices
 
