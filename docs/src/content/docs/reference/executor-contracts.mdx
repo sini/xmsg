@@ -1059,8 +1059,8 @@ When an execution's context is spent (`context_exhausted`) or an operator reques
 a fresh generation, `replace` targets `Target::Execution { session_id, generation: N }`
 with `reason` (`context_exhausted`, `operator` or `interrupted`) and an optional `note`
 (`<= MAX_TEXT_BYTES`). `replace` is never automatic; a caller issues it explicitly.
-A `Team` grant for `replace` authorizes nothing (`replace` requires an `Execution`
-or `Session` grant, or template delegation).
+A `Team` grant for `replace` authorizes nothing (`replace` requires a `Session`
+or `NodeSessions` grant, or template delegation, plus `Dispatch` on the team at launch).
 Only one active replacement is allowed per session at a time, and an explicitly
 admitted `stop` on the same generation cancels a pending replacement.
 
@@ -1087,7 +1087,7 @@ admitted `stop` on the same generation cancels a pending replacement.
 `launch_unknown`, or `cancelled`. `NormalizedResult` for generation `N + 1`
 carries the `replacement` record (`repo_identity`, `worktree`, `base_revision`,
 `result_revision`, `dirty`, `task`, `last_result`, `last_stop_reason`, `reason`,
-`note`, `from_generation`, `to_generation`, `recorded_at`).
+`note`, `from_generation`, `to_generation`, `prior_generation` (planned), `recorded_at`).
 
 ### Interrupt record and readiness for work
 

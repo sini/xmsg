@@ -1000,6 +1000,8 @@ pub struct ReplacementRecord {
     pub note: Option<String>,
     pub from_generation: u64,
     pub to_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_generation: Option<u64>,
     pub recorded_at: i64,
 }
 

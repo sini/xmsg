@@ -216,6 +216,18 @@ pub(crate) fn pre_launch_failure(
     .transpose()
 }
 
+/// Deserializes a stored replacement record, lifting any legacy nested prior record into
+/// `prior_generation` and stripping the nested `last_result.replacement` field.
+fn normalize_replacement_record(
+    raw: &str,
+) -> Result<crate::protocol::ReplacementRecord, ErrorCode> {
+    let mut rec: crate::protocol::ReplacementRecord = serde_json::from_str(raw).map_err(storage)?;
+    if let Some(prior) = rec.last_result.replacement.take() {
+        rec.prior_generation.get_or_insert(prior.from_generation);
+    }
+    Ok(rec)
+}
+
 pub(crate) fn journal_reports(
     db: &rusqlite::Connection,
     target: &Target,
@@ -507,12 +519,7 @@ pub(crate) fn journal_reports(
             .optional()
             .map_err(storage)?;
         raw.flatten()
-            .map(|r| {
-                let mut rec: crate::protocol::ReplacementRecord =
-                    serde_json::from_str(&r).map_err(storage)?;
-                rec.last_result.replacement = None;
-                Ok(rec)
-            })
+            .map(|r| normalize_replacement_record(&r))
             .transpose()?
     } else {
         None
@@ -527,12 +534,7 @@ pub(crate) fn journal_reports(
             .optional()
             .map_err(storage)?;
         raw.flatten()
-            .map(|r| {
-                let mut rec: crate::protocol::ReplacementRecord =
-                    serde_json::from_str(&r).map_err(storage)?;
-                rec.last_result.replacement = None;
-                Ok(rec)
-            })
+            .map(|r| normalize_replacement_record(&r))
             .transpose()?
     };
     let dispatch: Option<String> = db

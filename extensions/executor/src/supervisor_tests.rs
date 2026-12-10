@@ -5946,6 +5946,18 @@ fn replacement_records_do_not_nest_across_generations() {
         crate::protocol::Authorization::Allowed { .. }
     ));
     let _prompt2 = serve_until_replacement_prompt(&mut h, "gen2 prompt");
+    let res2 = read_result(
+        &h,
+        Target::Execution {
+            session_id: "session-1".into(),
+            generation: 2,
+        },
+        "result-2",
+    );
+    let rec1 = res2.replacement.expect("gen2 result.replacement missing");
+    assert_eq!(rec1.from_generation, 1);
+    assert_eq!(rec1.to_generation, 2);
+    assert_eq!(rec1.prior_generation, None);
 
     // Gen 2 -> Gen 3
     let rep2 = h
@@ -5973,11 +5985,95 @@ fn replacement_records_do_not_nest_across_generations() {
     let rec2 = res3.replacement.expect("gen3 result.replacement missing");
     assert_eq!(rec2.from_generation, 2);
     assert_eq!(rec2.to_generation, 3);
+    assert_eq!(rec2.prior_generation, Some(1));
     assert_eq!(rec2.last_result.generation, 2);
     assert!(
         rec2.last_result.replacement.is_none(),
         "replacement record must not nest prior replacement records"
     );
+    let stored_raw: String = h
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT record FROM replacements WHERE session_id='session-1' AND from_generation=2",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let stored_val: serde_json::Value = serde_json::from_str(&stored_raw).unwrap();
+    assert_eq!(stored_val["prior_generation"], serde_json::json!(1));
+    assert!(stored_val["last_result"].get("replacement").is_none());
+
+    cleanup_launched(&mut h);
+}
+
+#[test]
+fn replacement_record_reads_legacy_nested_rows_as_prior_generation_pointer() {
+    let mut h = replace_harness(true);
+    let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
+
+    h.service
+        .lifecycle(
+            peer(),
+            replace_req("replace-1", 1, Some("gen1-spent")),
+            h.now,
+        )
+        .unwrap();
+    let _prompt2 = serve_until_replacement_prompt(&mut h, "gen2 prompt");
+    let rec1 = read_result(
+        &h,
+        Target::Execution {
+            session_id: "session-1".into(),
+            generation: 2,
+        },
+        "result-2-legacy",
+    )
+    .replacement
+    .expect("gen2 result.replacement missing");
+
+    h.service
+        .lifecycle(
+            peer(),
+            replace_req("replace-2", 2, Some("gen2-spent")),
+            h.now,
+        )
+        .unwrap();
+    let _prompt3 = serve_until_replacement_prompt(&mut h, "gen3 prompt");
+    {
+        let j = h.service.journal.lock().unwrap();
+        let raw2: String = j
+            .db
+            .query_row(
+                "SELECT record FROM replacements WHERE session_id='session-1' AND from_generation=2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut legacy: crate::protocol::ReplacementRecord = serde_json::from_str(&raw2).unwrap();
+        legacy.prior_generation = None;
+        legacy.last_result.replacement = Some(rec1);
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        j.db.execute(
+            "UPDATE replacements SET record=?1 WHERE session_id='session-1' AND from_generation=2",
+            [&legacy_json],
+        )
+        .unwrap();
+    }
+
+    let res3 = read_result(
+        &h,
+        Target::Execution {
+            session_id: "session-1".into(),
+            generation: 3,
+        },
+        "result-3-legacy",
+    );
+    let rec2 = res3.replacement.expect("gen3 result.replacement missing");
+    assert_eq!(rec2.prior_generation, Some(1));
+    assert!(rec2.last_result.replacement.is_none());
 
     cleanup_launched(&mut h);
 }

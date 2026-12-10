@@ -754,8 +754,8 @@ fn replace_once_inner(
         },
         now,
     )?;
-    // Strip any prior generation's replacement record so records stay O(1) across replacements.
-    last_result.replacement = None;
+    // Store only a prior-generation pointer so replacement records stay O(1) across generations.
+    let prior_generation = last_result.replacement.take().map(|r| r.from_generation);
     let record = crate::protocol::ReplacementRecord {
         repo_identity: facts.repo_identity,
         worktree: facts.worktree,
@@ -777,6 +777,7 @@ fn replace_once_inner(
         note,
         from_generation: from_gen,
         to_generation: to_gen,
+        prior_generation,
         recorded_at: now,
     };
     let record_json = serde_json::to_string(&record).map_err(|_| ErrorCode::Storage)?;
