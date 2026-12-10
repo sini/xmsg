@@ -94,6 +94,8 @@ h1, h2, h3, h4, th {
 }
 
 .mc-views {
+  flex-wrap: wrap;
+  gap: 0.5rem;
   margin-bottom: 1rem;
 }
 
@@ -723,19 +725,21 @@ main:has(.mc-convo) .mc-views { margin-bottom: 0.6rem; }
 main:has(.mc-ws) { max-width: 96rem; padding-block: 0.75rem; }
 main:has(.mc-ws) .mc-shell-bar { padding-bottom: 0.4rem; margin-bottom: 0.6rem; }
 main:has(.mc-ws) .mc-shell-bar h1 { margin: 0; font-size: 1.15rem; }
-main:has(.mc-ws) .mc-views { margin-bottom: 0.6rem; }
+main:has(.mc-ws) .mc-views { margin-bottom: 0.5rem; }
 .mc-ws {
   display: grid;
   grid-template-columns: minmax(13rem, 16rem) minmax(0, 1fr);
   grid-template-areas: "bar bar" "rail main";
-  gap: 0.75rem 1rem;
+  gap: 0.6rem 1rem;
   align-items: start;
 }
-.mc-ws-bar { grid-area: bar; display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
+.mc-ws-bar { grid-area: bar; display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.6rem; min-width: 0; }
+.mc-ws-hosts { display: flex; gap: 0.4rem; min-width: 0; overflow-x: auto; scrollbar-width: thin; }
 .mc-ws-rail { grid-area: rail; display: grid; gap: 0.3rem; position: sticky; top: 1rem; min-width: 0; }
-.mc-ws-main { grid-area: main; min-width: 0; display: grid; gap: 0.6rem; }
-.mc-ws-host {
+.mc-ws-main { grid-area: main; min-width: 0; display: grid; gap: 0.5rem; }
+.mc-ws-host, .mc-ws-needs, .mc-ws-picker {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 0.4rem;
   min-height: 2.75rem;
@@ -747,15 +751,23 @@ main:has(.mc-ws) .mc-views { margin-bottom: 0.6rem; }
   font: inherit;
   cursor: pointer;
 }
+.mc-ws-picker { display: none; }
 .mc-ws-host[aria-pressed="true"] {
   border-color: color-mix(in srgb, var(--sl-color-accent) 55%, transparent);
   background: color-mix(in srgb, var(--sl-color-accent) 10%, var(--sl-color-gray-7));
   color: var(--sl-color-white);
 }
-.mc-ws-host:focus-visible, .mc-ws-tab:focus-visible { outline: 2px solid var(--sl-color-accent); outline-offset: 1px; }
+.mc-ws-needs {
+  border-color: var(--sl-color-orange);
+  color: var(--sl-color-orange);
+  font-weight: 600;
+}
+.mc-ws-needs[aria-pressed="true"] { background: color-mix(in srgb, var(--sl-color-orange) 16%, var(--sl-color-gray-7)); }
+.mc-ws-needs-none { font-size: 0.85rem; color: var(--sl-color-gray-3); }
+.mc-ws-host:focus-visible, .mc-ws-tab:focus-visible, .mc-ws-needs:focus-visible, .mc-ws-picker:focus-visible,
+.mc-ws-request:focus-visible, .mc-ws-request:focus { outline: 2px solid var(--sl-color-accent); outline-offset: 2px; }
 .mc-ws-host-name { font-weight: 600; }
 .mc-ws-host-count { font-size: 0.78rem; color: var(--sl-color-gray-3); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-.mc-ws-host-needs { font-size: 0.78rem; color: var(--sl-color-orange); }
 .mc-ws-work { margin: 0 0 0 auto; display: inline-flex; align-items: center; gap: 0.45rem; font-size: 0.85rem; color: var(--sl-color-gray-2); }
 .mc-ws-pulse { width: 0.6rem; height: 0.6rem; border-radius: 50%; background: var(--sl-color-gray-4); }
 .mc-ws-pulse-on { background: var(--sl-color-blue); }
@@ -766,6 +778,7 @@ main:has(.mc-ws) .mc-views { margin-bottom: 0.6rem; }
   0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--sl-color-blue) 55%, transparent); }
   50% { box-shadow: 0 0 0 5px transparent; }
 }
+.mc-ws-filter-note { margin: 0; font-size: 0.8rem; color: var(--sl-color-orange); }
 .mc-ws-group .mc-rail-head { margin-top: 0.4rem; }
 .mc-ws-node { margin: 0.2rem 0 0; color: var(--sl-color-gray-3); overflow-wrap: anywhere; }
 .mc-ws-agent { padding-block: 0.4rem; }
@@ -777,12 +790,16 @@ main:has(.mc-ws) .mc-views { margin-bottom: 0.6rem; }
   font-size: 0.72rem;
   color: var(--sl-color-gray-2);
 }
+/* The strip scrolls; a visible scrollbar says there is more. */
 .mc-ws-tabs {
+  position: relative;
   display: flex;
   gap: 0.25rem;
   overflow-x: auto;
+  padding-bottom: 2px;
   border-bottom: 1px solid var(--sl-color-gray-5);
   scrollbar-width: thin;
+  scrollbar-color: var(--sl-color-gray-4) transparent;
 }
 .mc-ws-tabwrap { display: inline-flex; align-items: stretch; flex: none; border: 1px solid transparent; border-bottom: 0; border-radius: 8px 8px 0 0; }
 .mc-ws-tabwrap-current {
@@ -801,28 +818,76 @@ main:has(.mc-ws) .mc-views { margin-bottom: 0.6rem; }
   color: var(--sl-color-gray-2);
   font: inherit;
   cursor: pointer;
+  white-space: nowrap;
 }
 .mc-ws-tab[aria-selected="true"] { color: var(--sl-color-white); font-weight: 600; }
 .mc-ws-tab-close { padding: 0 0.5rem; min-width: 2.75rem; justify-content: center; color: var(--sl-color-gray-3); }
 .mc-ws-tabs-empty { padding: 0.6rem 0; font-size: 0.85rem; }
 .mc-ws-pane {
   display: grid;
-  gap: 0.8rem;
-  padding: 1rem;
+  gap: 0.55rem;
+  padding: 0.8rem 1rem;
   border: 1px solid var(--sl-color-gray-5);
   border-radius: 10px;
   background: var(--sl-color-gray-7);
 }
-.mc-ws-pane-head h2 { margin: 0; font-size: 1.25rem; letter-spacing: -0.01em; overflow-wrap: anywhere; }
-.mc-ws-pane-head p { margin: 0.2rem 0 0; }
-.mc-ws-section { margin: 0 0 0.4rem; font-size: 0.75rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--sl-color-gray-3); }
-.mc-ws-requests .mc-btn, .mc-ws-attach .mc-btn { margin-top: 0.4rem; }
-.mc-ws-fallback { margin: 0; }
+.mc-ws-pane-head { display: grid; gap: 0.15rem; }
+.mc-ws-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.3rem 0.6rem; }
+.mc-ws-title .mc-dot { align-self: center; }
+.mc-ws-title h2 { margin: 0; font-size: 1.2rem; letter-spacing: -0.01em; overflow-wrap: anywhere; }
+.mc-ws-state { display: flex; flex-wrap: wrap; gap: 0.2rem 0.9rem; margin: 0; }
+.mc-ws-last, .mc-ws-task { color: var(--sl-color-gray-2); }
+.mc-ws-last { font-style: italic; }
+.mc-ws-task[data-task="unknown"], .mc-ws-task[data-task="hidden"] { color: var(--sl-color-gray-3); }
+.mc-ws-context { margin: 0; font-size: 0.85rem; overflow-wrap: anywhere; }
+/* The one human-attention surface in the pane. */
+.mc-ws-request {
+  display: grid;
+  gap: 0.2rem;
+  padding: 0.6rem 0.8rem;
+  border: 1px solid var(--sl-color-orange);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--sl-color-orange) 10%, var(--sl-color-black));
+}
+.mc-ws-request p { margin: 0; }
+.mc-ws-request-what { color: var(--sl-color-orange); font-weight: 700; }
+.mc-ws-request-when, .mc-ws-request-how { font-size: 0.85rem; color: var(--sl-color-gray-2); }
+.mc-ws-request .mc-btn { justify-self: start; min-height: 2.75rem; }
+.mc-ws-attach { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem 1rem; font-size: 0.85rem; }
+.mc-ws-fallback { margin: 0; color: var(--sl-color-gray-3); }
+.mc-ws-caps summary { cursor: pointer; color: var(--sl-color-gray-3); }
+.mc-ws-caps[open] { flex-basis: 100%; }
+/* History and relay placeholders are quiet text, never boxes that read like a request. */
+.mc-ws-thread .mc-timeline { padding: 0.6rem; }
+.mc-ws-thread .mc-empty-state {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 0.82rem;
+  color: var(--sl-color-gray-3);
+}
 @media (max-width: 75rem) {
   .mc-ws-rail { position: static; }
 }
-/* Phone width: the rail is a horizontal strip above the pane. */
-@media (max-width: 44rem) {
-  .mc-ws { grid-template-columns: minmax(0, 1fr); grid-template-areas: "bar" "rail" "main"; }
+/* Portrait tablet and phone: a 44px session picker replaces the rail, the pane takes the width. */
+@media (max-width: 51.25rem) {
+  .mc-ws { grid-template-columns: minmax(0, 1fr); grid-template-areas: "bar" "picker" "rail" "main"; }
+  .mc-ws-hosts { flex: 1 1 auto; }
+  .mc-ws-picker { grid-area: picker; display: flex; width: 100%; text-align: start; }
+  .mc-ws-picker-name { font-weight: 600; color: var(--sl-color-white); }
+  .mc-ws-picker-caret { margin-inline-start: auto; color: var(--sl-color-gray-3); }
+  .mc-ws-rail { display: none; }
+  .mc-ws-picker-open .mc-ws-rail {
+    display: grid;
+    padding: 0.5rem;
+    border: 1px solid var(--sl-color-gray-5);
+    border-radius: 8px;
+    background: var(--sl-color-black);
+  }
+  .mc-ws-pane { padding: 0.7rem; }
+}
+@media (max-width: 30rem) {
+  main:has(.mc-ws) { padding-inline: 0.6rem; }
+  .mc-ws-hosts { flex-basis: 100%; }
   .mc-ws-work { margin-left: 0; }
 }

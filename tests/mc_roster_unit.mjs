@@ -1342,7 +1342,10 @@ test("browser send: the receipt message and the send presentation decode strictl
 });
 
 test("workspace: agents group by host then node in roster order; a selection resolves only to a visible agent", async () => {
-  const { groupWorkspaces, workspaceAgent } = await import("../web/mc-roster/src/workspace.ts");
+  const { groupWorkspaces, needsHuman, workspaceAgent } = await import("../web/mc-roster/src/workspace.ts");
+  const by = (status) => ({ id: status, status: { status } });
+  assert.deepEqual(needsHuman(["needs_human", "background", "offline", "unknown", "running", "idle"].map(by)).map((x) => x.id),
+    ["needs_human"]);
   const a = (node, id, host) => ({ node, id, host, name: id });
   // Insertion order is neither host nor node order, so both sorts are exercised.
   const agents = [a("alice.ws", "w1@alice.ws", "ws"), a("bob.box", "c1@bob.box", "box"),
