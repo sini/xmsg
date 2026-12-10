@@ -336,9 +336,6 @@ impl Journal {
         target_request_id: &str,
     ) -> Result<ControlReply, ErrorCode> {
         let tx = self.db.transaction().map_err(metadata_error)?;
-        if runtime_disabled(&tx)? {
-            return Err(ErrorCode::ProfileDenied);
-        }
         let Some((_, reply)) = replay_stored(&tx, principal, target_request_id)? else {
             return Err(ErrorCode::NotFound);
         };

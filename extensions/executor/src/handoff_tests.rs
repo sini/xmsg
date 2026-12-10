@@ -1536,20 +1536,26 @@ fn lookup_returns_admitted_dispatch_read_only_refuses_missing_with_not_found_and
     let dispatched = send_verify(&service, dispatch_req).unwrap();
     let expected_dispatch = dispatched.dispatch.clone().unwrap();
 
-    let sessions_before: i64 = service
-        .journal
-        .lock()
-        .unwrap()
-        .db
-        .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
-        .unwrap();
-    let execs_before: i64 = service
-        .journal
-        .lock()
-        .unwrap()
-        .db
-        .query_row("SELECT COUNT(*) FROM executions", [], |r| r.get(0))
-        .unwrap();
+    let table_counts = || -> (i64, i64, i64, i64, i64) {
+        let j = service.journal.lock().unwrap();
+        let reqs: i64 =
+            j.db.query_row("SELECT COUNT(*) FROM requests", [], |r| r.get(0))
+                .unwrap();
+        let adms: i64 =
+            j.db.query_row("SELECT COUNT(*) FROM admissions", [], |r| r.get(0))
+                .unwrap();
+        let auds: i64 =
+            j.db.query_row("SELECT COUNT(*) FROM audit", [], |r| r.get(0))
+                .unwrap();
+        let sess: i64 =
+            j.db.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+                .unwrap();
+        let execs: i64 =
+            j.db.query_row("SELECT COUNT(*) FROM executions", [], |r| r.get(0))
+                .unwrap();
+        (reqs, adms, auds, sess, execs)
+    };
+    let counts_before = table_counts();
 
     // Cell 1: lookup of an admitted dispatch returns the stored reply with replayed/historical and 0 new rows.
     let lookup_req = ControlRequest {
@@ -1561,7 +1567,7 @@ fn lookup_returns_admitted_dispatch_read_only_refuses_missing_with_not_found_and
         }),
         deadline: None,
     };
-    let looked_up = send_verify(&service, lookup_req).unwrap();
+    let looked_up = send_verify(&service, lookup_req.clone()).unwrap();
     assert!(looked_up.replayed);
     assert!(looked_up.historical);
     let got_dispatch = looked_up.dispatch.unwrap();
@@ -1578,23 +1584,7 @@ fn lookup_returns_admitted_dispatch_read_only_refuses_missing_with_not_found_and
         got_dispatch.resolved.qualification.pin_id,
         expected_dispatch.resolved.qualification.pin_id
     );
-
-    let sessions_after: i64 = service
-        .journal
-        .lock()
-        .unwrap()
-        .db
-        .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
-        .unwrap();
-    let execs_after: i64 = service
-        .journal
-        .lock()
-        .unwrap()
-        .db
-        .query_row("SELECT COUNT(*) FROM executions", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(sessions_after, sessions_before);
-    assert_eq!(execs_after, execs_before);
+    assert_eq!(table_counts(), counts_before);
 
     // Cell 2: lookup of a missing request_id returns NotFound and writes 0 rows.
     let missing_req = ControlRequest {
@@ -1610,14 +1600,32 @@ fn lookup_returns_admitted_dispatch_read_only_refuses_missing_with_not_found_and
         send_verify(&service, missing_req).unwrap_err(),
         ErrorCode::NotFound
     );
-    let sessions_after_missing: i64 = service
+    assert_eq!(table_counts(), counts_before);
+
+    // L2: lookup remains available after disable_runtime because it is read-only.
+    service
         .journal
         .lock()
         .unwrap()
         .db
-        .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+        .execute(
+            "UPDATE runtime_control SET disabled=1 WHERE singleton=1",
+            [],
+        )
         .unwrap();
-    assert_eq!(sessions_after_missing, sessions_before);
+    let after_disable = send_verify(&service, lookup_req).unwrap();
+    assert!(after_disable.replayed);
+    assert_eq!(table_counts(), counts_before);
+    service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE runtime_control SET disabled=0 WHERE singleton=1",
+            [],
+        )
+        .unwrap();
 
     // Cell 3: dispatch replay with mismatched input still returns RequestConflict.
     let mut mismatched = ControlRequest::dispatch("disp-1".into(), "changed brief".into());
@@ -1628,4 +1636,424 @@ fn lookup_returns_admitted_dispatch_read_only_refuses_missing_with_not_found_and
         send_verify(&service, mismatched).unwrap_err(),
         ErrorCode::RequestConflict
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a12_dead_leader_with_live_group_member_fails_group_alive() {
+    struct GroupGuard(i32);
+    impl Drop for GroupGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(-self.0, libc::SIGKILL);
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let succ_addr = "inst-succ@node-local";
+    let daemon = FakeDaemon::start(tmp.path(), move |_| {
+        (200, list_ok_json(succ_addr, "node-local"))
+    });
+    let (_f, c, service) = setup_service(Some(daemon.socket_path.clone()), Some("chain-alpha"));
+    let self_pid = std::process::id();
+    let self_start = process_start(self_pid).unwrap();
+    let boot = boot_id().unwrap();
+
+    let mut leader_cmd = Command::new("sh");
+    leader_cmd
+        .args(["-c", "sleep 60 >/dev/null 2>&1 </dev/null &"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    unsafe {
+        leader_cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    let mut leader_child = leader_cmd.spawn().unwrap();
+    let leader_pid = leader_child.id();
+    let leader_start = process_start(leader_pid).unwrap();
+    let _group_guard = GroupGuard(leader_pid as i32);
+    let _ = leader_child.wait().unwrap();
+    assert!(
+        process_start(leader_pid).is_none(),
+        "leader must be dead and reaped (row 3)"
+    );
+
+    seed_session(
+        &service,
+        &c,
+        "n-row3-alive",
+        1,
+        &c.control.defaults[0].team_id,
+        "repo-1",
+        "dest-1",
+        BASE_A,
+        "stopped",
+        "ended",
+        Some(leader_pid),
+        Some(leader_start),
+        Some(&boot),
+        false,
+    );
+    seed_session(
+        &service,
+        &c,
+        "n1-row3-alive",
+        1,
+        &c.control.defaults[0].team_id,
+        "repo-1",
+        "dest-1",
+        BASE_B,
+        "running",
+        "background",
+        Some(self_pid),
+        Some(self_start),
+        Some(&boot),
+        false,
+    );
+    seed_harness_address(
+        &service,
+        "n1-row3-alive",
+        1,
+        "resolved",
+        Some(succ_addr),
+        Some(self_pid),
+        Some(self_start),
+        Some(&boot),
+        None,
+    );
+
+    let r = send_verify(
+        &service,
+        verify_req(
+            "req-f2",
+            "h-f2",
+            ("n-row3-alive", 1),
+            ("n1-row3-alive", 1),
+            BASE_B,
+            VerifyHandoffPhase::AfterExit,
+        ),
+    )
+    .unwrap()
+    .handoff_receipt
+    .unwrap();
+    assert_eq!(r.verdict, HandoffVerdict::Fail);
+    assert_eq!(r.identity_row, Some(3));
+    assert_eq!(r.failed_check.as_deref(), Some("group_alive"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn f1_real_scratch_daemon_listing_verifies_pass_mismatch_and_two_holders() {
+    use sha2::{Digest, Sha256};
+
+    struct DaemonGuard(Child);
+    impl Drop for DaemonGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let binary = PathBuf::from(
+        std::env::var_os("XMSG_EXECUTOR_FIXTURE_DAEMON")
+            .expect("required scratch daemon missing: run extensions/executor/scripts/check.sh"),
+    );
+    let expected = std::env::var("XMSG_EXECUTOR_FIXTURE_DAEMON_SHA256")
+        .expect("required candidate daemon provenance digest missing");
+    assert_eq!(
+        hex::encode(Sha256::digest(std::fs::read(&binary).unwrap())),
+        expected,
+        "candidate scratch daemon digest mismatch"
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    let bus_dir = root.path().join("bus");
+    std::fs::create_dir(&bus_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&bus_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let register_sock = bus_dir.join("register.sock");
+    let agent_sock = bus_dir.join("agent.sock");
+    let http_sock = bus_dir.join("http.sock");
+    let exe = std::env::current_exe().unwrap();
+
+    let mut daemon = DaemonGuard(
+        Command::new(&binary)
+            .env_clear()
+            .env("HOME", root.path())
+            .env("XDG_RUNTIME_DIR", &bus_dir)
+            .args(["serve", "--db-path"])
+            .arg(root.path().join("bus.db"))
+            .arg("--sessions-dir")
+            .arg(root.path().join("bus-sessions"))
+            .arg("--http-sock")
+            .arg(&http_sock)
+            .arg("--register-sock")
+            .arg(&register_sock)
+            .arg("--agent-sock")
+            .arg(&agent_sock)
+            .arg("--svc-exe")
+            .arg(format!("svc-one={}", exe.display()))
+            .arg("--svc-exe")
+            .arg(format!("svc-two={}", exe.display()))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while UnixStream::connect(&register_sock).is_err()
+        || UnixStream::connect(&agent_sock).is_err()
+        || UnixStream::connect(&http_sock).is_err()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "scratch daemon readiness bound"
+        );
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "scratch daemon exited"
+        );
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let sessions_dir = root.path().join("bus-sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let claude_sh = root.path().join("claude");
+    std::os::unix::fs::symlink("/bin/sh", &claude_sh).unwrap();
+
+    let spawn_tagged_holder = |_label: &str, conv_id: &str| -> (DaemonGuard, String) {
+        let mut child = Command::new(&claude_sh)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", root.path())
+            .env("XDG_RUNTIME_DIR", &bus_dir)
+            .env("CONV_ID", conv_id)
+            .env("XMSG_BIN", &binary)
+            .env("AGT_SOCK", &agent_sock)
+            .args([
+                "-c",
+                "read _go && { printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"claude-code\",\"version\":\"1.0\"}}}'; printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}'; printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list\",\"arguments\":{}}}'; printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"tag\",\"arguments\":{\"add\":\"chain-alpha\"}}}'; } | \"$XMSG_BIN\" mcp --agent-sock \"$AGT_SOCK\" && exec sleep 60",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start = process_start(pid).unwrap().to_string();
+        let entry = json!({
+            "pid": pid,
+            "sessionId": conv_id,
+            "cwd": "/",
+            "status": "idle",
+            "kind": "interactive",
+            "startedAt": 1700000000000u64,
+            "updatedAt": 1700000000000u64,
+            "procStart": start,
+            "messagingSocketPath": bus_dir.join(format!("session-{pid}.sock")).to_string_lossy(),
+        });
+        std::fs::write(
+            sessions_dir.join(format!("{pid}.json")),
+            serde_json::to_vec(&entry).unwrap(),
+        )
+        .unwrap();
+        let _ = crate::handoff::query_daemon_list(&http_sock, "chain-alpha", "local", 100);
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(b"go\n").unwrap();
+        }
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut addr = None;
+        for _ in 0..4 {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                if v.get("id").and_then(|i| i.as_i64()) == Some(3) {
+                    let text = v
+                        .pointer("/result/content/0/text")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or_else(|| panic!("unexpected mcp tag reply: {v}"));
+                    let parsed: serde_json::Value = serde_json::from_str(text)
+                        .unwrap_or_else(|e| panic!("mcp tag text not json ({e}): {text}"));
+                    addr = parsed
+                        .get("address")
+                        .and_then(|a| a.as_str())
+                        .map(str::to_owned);
+                    break;
+                }
+            }
+        }
+        (DaemonGuard(child), addr.expect("mcp tag address"))
+    };
+
+    let (_h1, addr1) = spawn_tagged_holder("inst-one", "00000000-0000-4000-8000-000000000001");
+    let node = addr1.split_once('@').unwrap().1.to_owned();
+
+    let (_f, mut cfg, _svc) = setup_service(Some(http_sock.clone()), Some("chain-alpha"));
+    if let Some(ref mut bus) = cfg.bus {
+        bus.node = node.clone();
+        bus.register_socket = register_sock.clone();
+        bus.agent_socket = agent_sock.clone();
+    }
+    cfg.paths.journal = cfg.paths.journal.with_file_name("handoff-f1-journal");
+    let service = ControlService::open_owner_trust(
+        &cfg.paths.journal,
+        xmsg::client::current_uid(),
+        cfg.control.clone(),
+        ProvisionedCredentials::from_bytes(OWNER_PROOF, APPROVAL_PROOF).unwrap(),
+    )
+    .unwrap()
+    .with_runtime_configuration(cfg.clone())
+    .unwrap();
+
+    let self_pid = std::process::id();
+    let self_start = process_start(self_pid).unwrap();
+    let boot = boot_id().unwrap();
+    let (dead_pid, dead_start) = spawn_and_reap_pid();
+
+    seed_session(
+        &service,
+        &cfg,
+        "n-real-1",
+        1,
+        &cfg.control.defaults[0].team_id,
+        "repo-1",
+        "dest-1",
+        BASE_A,
+        "stopped",
+        "ended",
+        Some(dead_pid),
+        Some(dead_start),
+        Some(&boot),
+        false,
+    );
+    seed_session(
+        &service,
+        &cfg,
+        "n1-real-1",
+        1,
+        &cfg.control.defaults[0].team_id,
+        "repo-1",
+        "dest-1",
+        BASE_B,
+        "running",
+        "background",
+        Some(self_pid),
+        Some(self_start),
+        Some(&boot),
+        false,
+    );
+    seed_harness_address(
+        &service,
+        "n1-real-1",
+        1,
+        "resolved",
+        Some(&addr1),
+        Some(self_pid),
+        Some(self_start),
+        Some(&boot),
+        None,
+    );
+
+    // 1. total == 1, local node, byte-equal address -> Pass against real xmsg serve!
+    let pass = send_verify(
+        &service,
+        verify_req(
+            "req-f1-pass",
+            "h-f1-pass",
+            ("n-real-1", 1),
+            ("n1-real-1", 1),
+            BASE_B,
+            VerifyHandoffPhase::AfterExit,
+        ),
+    )
+    .unwrap()
+    .handoff_receipt
+    .unwrap();
+    assert_eq!(pass.verdict, HandoffVerdict::Pass);
+    assert_eq!(pass.list_total, Some(1));
+    assert_eq!(pass.list_truncated, Some(false));
+    assert!(pass.list_coverage.as_ref().unwrap().complete);
+    assert_eq!(pass.list_entry.as_ref().unwrap().address, addr1);
+    assert_eq!(pass.list_entry.as_ref().unwrap().node, node);
+
+    // 2. Different harness_addresses address -> tag_mismatch against real xmsg serve!
+    let wrong_addr = format!("wrong-inst@{node}");
+    seed_harness_address(
+        &service,
+        "n1-real-1",
+        1,
+        "resolved",
+        Some(&wrong_addr),
+        Some(self_pid),
+        Some(self_start),
+        Some(&boot),
+        None,
+    );
+    let mismatch = send_verify(
+        &service,
+        verify_req(
+            "req-f1-mis",
+            "h-f1-mis",
+            ("n-real-1", 1),
+            ("n1-real-1", 1),
+            BASE_B,
+            VerifyHandoffPhase::AfterExit,
+        ),
+    )
+    .unwrap()
+    .handoff_receipt
+    .unwrap();
+    assert_eq!(mismatch.verdict, HandoffVerdict::Fail);
+    assert_eq!(mismatch.failed_check.as_deref(), Some("tag_mismatch"));
+
+    // 3. Register second holder with chain-alpha -> total == 2 -> tag_holders against real xmsg serve!
+    seed_harness_address(
+        &service,
+        "n1-real-1",
+        1,
+        "resolved",
+        Some(&addr1),
+        Some(self_pid),
+        Some(self_start),
+        Some(&boot),
+        None,
+    );
+    let (_h2, _addr2) = spawn_tagged_holder("inst-two", "00000000-0000-4000-8000-000000000002");
+
+    let two = send_verify(
+        &service,
+        verify_req(
+            "req-f1-two",
+            "h-f1-two",
+            ("n-real-1", 1),
+            ("n1-real-1", 1),
+            BASE_B,
+            VerifyHandoffPhase::AfterExit,
+        ),
+    )
+    .unwrap()
+    .handoff_receipt
+    .unwrap();
+    assert_eq!(two.verdict, HandoffVerdict::Fail);
+    assert_eq!(two.failed_check.as_deref(), Some("tag_holders"));
+    assert_eq!(two.list_total, Some(2));
 }
