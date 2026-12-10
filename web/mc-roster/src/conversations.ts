@@ -168,7 +168,7 @@ export interface ConversationCallbacks {
   onSend?: (agent: Agent, text: string) => void;
 }
 
-function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
+export function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
   if (className) node.className = className;
   if (text !== undefined) node.textContent = text;
@@ -280,13 +280,8 @@ export class ConversationsView {
         : "Not visible to you: this agent is not on a node your grant shows, or the node masks its history."));
     } else {
       main.appendChild(this.renderTimeline(store, rows, allRows, byId, agent, cb));
-      if (!cb.viewer && agent && cb.canSend && cb.onSend && sendable(agent)) {
-        main.appendChild(this.renderComposer(agent, allRows, cb));
-      } else if (!cb.viewer && hasDetail) {
-        const note = el("p", "mc-readonly-note", "Read-only: sending from Mission Control is not available yet.");
-        note.dataset.composer = "";
-        main.appendChild(note);
-      }
+      const composer = this.composerFor(agent, allRows, cb, hasDetail);
+      if (composer) main.appendChild(composer);
     }
     shell.appendChild(main);
 
@@ -312,6 +307,18 @@ export class ConversationsView {
     this.primed = store.historyLoaded;
     for (const r of allRows) this.newestSeen = Math.max(this.newestSeen, r.first_at);
     return shell;
+  }
+
+  /**
+   * The one send gate every view uses: the composer for an owner at a sendable agent when the
+   * server offered `send`, a read-only note for any other owner selection, nothing for a viewer.
+   */
+  composerFor(agent: Agent | undefined, allRows: ChannelMessageRow[], cb: ConversationCallbacks, selected: boolean): HTMLElement | null {
+    if (!cb.viewer && agent && cb.canSend && cb.onSend && sendable(agent)) return this.renderComposer(agent, allRows, cb);
+    if (cb.viewer || !selected) return null;
+    const note = el("p", "mc-readonly-note", "Read-only: sending from Mission Control is not available yet.");
+    note.dataset.composer = "";
+    return note;
   }
 
   /** "Message to this conversation": sending, then the server's receipt, then the reply. */
@@ -451,7 +458,7 @@ export class ConversationsView {
     return rail;
   }
 
-  private renderTimeline(
+  renderTimeline(
     store: RosterStore, rows: ChannelMessageRow[], allRows: ChannelMessageRow[], byId: Map<string, Agent>,
     agent: Agent | undefined, cb: ConversationCallbacks,
   ): HTMLElement {

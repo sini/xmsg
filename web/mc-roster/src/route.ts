@@ -3,12 +3,13 @@
  * it keys on session identity (node, session, generation), never on a terminal pane or mux id.
  *
  *   #/conversations                               #/fleet/agent/<node>/<endpoint id>
+ *   #/workspace/agent/<node>/<endpoint id>        (every view takes the same selection forms)
  *   #/conversations/thread/<thread key>           #/fleet/session/<node>/<session id>/<generation>
  *
  * `#live/<node>/<session>/<generation>` (the live-view deep link) is parsed by main.ts, not here.
  */
 
-export type View = "conversations" | "roster" | "channel" | "graph" | "requests";
+export type View = "conversations" | "workspace" | "roster" | "channel" | "graph" | "requests";
 
 export type RouteSelection =
   | { kind: "agent"; node: string; id: string }
@@ -21,7 +22,7 @@ export interface Route {
 }
 
 const SLUG: Record<View, string> = {
-  conversations: "conversations", roster: "fleet", channel: "channel", graph: "graph", requests: "requests",
+  conversations: "conversations", workspace: "workspace", roster: "fleet", channel: "channel", graph: "graph", requests: "requests",
 };
 const BY_SLUG = new Map(Object.entries(SLUG).map(([view, slug]) => [slug, view as View]));
 const SEGMENT_MAX = 512;

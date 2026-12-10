@@ -1249,9 +1249,14 @@ test("shared route: views and session-identity selections round-trip; live links
     { view: "conversations", selection: { kind: "thread", thread: "t:a/b c" } },
     { view: "roster", selection: { kind: "agent", node: "alice.box", id: "7f3c@alice.box" } },
     { view: "requests", selection: { kind: "session", node: "n1", session: "s-1", generation: 3 } },
+    { view: "workspace", selection: { kind: "agent", node: "alice.box", id: "7f3c@alice.box" } },
   ];
   for (const route of cases) assert.deepEqual(parseRoute(formatRoute(route)), route);
   assert.equal(formatRoute(cases[2]), "#/fleet/agent/alice.box/7f3c%40alice.box");
+  assert.equal(formatRoute(cases[4]), "#/workspace/agent/alice.box/7f3c%40alice.box");
+  assert.deepEqual(parseRoute("#/workspace"), { view: "workspace", selection: null });
+  assert.equal(parseRoute("#/workspaces"), null);
+  assert.deepEqual(parseRoute("#/workspace/agent/n"), { view: "workspace", selection: null });
   assert.equal(parseRoute("#live/n/s/1"), null);
   assert.equal(parseRoute(""), null);
   assert.equal(parseRoute("#/nope"), null);
@@ -1334,4 +1339,27 @@ test("browser send: the receipt message and the send presentation decode strictl
   ]) {
     assert.throws(() => decodeServerMessage(JSON.stringify({ ...prepared, presentation }), 262144, true), DecodeError);
   }
+});
+
+test("workspace: agents group by host then node in roster order; a selection resolves only to a visible agent", async () => {
+  const { groupWorkspaces, workspaceAgent } = await import("../web/mc-roster/src/workspace.ts");
+  const a = (node, id, host) => ({ node, id, host, name: id });
+  // Insertion order is neither host nor node order, so both sorts are exercised.
+  const agents = [a("alice.ws", "w1@alice.ws", "ws"), a("bob.box", "c1@bob.box", "box"),
+    a("alice.box", "b1@alice.box", "box"), a("alice.box", "b2@alice.box", "box")];
+  assert.deepEqual(groupWorkspaces(agents).map((g) => [g.host, g.nodes.map((n) => [n.node, n.agents.map((x) => x.id)])]), [
+    ["box", [["alice.box", ["b1@alice.box", "b2@alice.box"]], ["bob.box", ["c1@bob.box"]]]],
+    ["ws", [["alice.ws", ["w1@alice.ws"]]]],
+  ]);
+  const store = { executors: new Map([["alice.box", { sessions: [
+    { session_id: "s", generation: 2, address: "b2@alice.box" },
+    { session_id: "s", generation: 1, address: "b1@alice.box" },
+  ] }]]) };
+  assert.equal(workspaceAgent(store, agents, { kind: "agent", node: "alice.box", id: "b1@alice.box" }, false), agents[2]);
+  assert.equal(workspaceAgent(store, agents, { kind: "agent", node: "alice.ws", id: "b1@alice.box" }, false), undefined);
+  assert.equal(workspaceAgent(store, agents, { kind: "session", node: "alice.box", session: "s", generation: 2 }, false), agents[3]);
+  assert.equal(workspaceAgent(store, agents, { kind: "session", node: "alice.box", session: "s", generation: 3 }, false), undefined);
+  assert.equal(workspaceAgent(store, agents, { kind: "session", node: "alice.box", session: "s", generation: 2 }, true), undefined);
+  assert.equal(workspaceAgent(store, agents, { kind: "thread", thread: "t:x" }, false), undefined);
+  assert.equal(workspaceAgent(store, agents, null, false), undefined);
 });

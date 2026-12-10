@@ -146,7 +146,7 @@ class MissionControlClient {
     }
     const route = parseRoute(window.location.hash);
     if (!route) return;
-    const allowed: View[] = this.viewer ? ["roster", "requests"] : ["conversations", "roster", "channel", "graph", "requests"];
+    const allowed: View[] = this.viewer ? ["roster", "workspace", "requests"] : ["conversations", "workspace", "roster", "channel", "graph", "requests"];
     if (allowed.includes(route.view)) this.view = route.view;
     this.pendingRoute = route;
     this.applyPendingRoute();
