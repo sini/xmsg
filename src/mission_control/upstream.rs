@@ -1228,6 +1228,11 @@ mod tests {
             "a partial inventory raised no coverage gap"
         );
         hub.hide("laptop", false, 1000, now).unwrap();
+        assert_eq!(
+            hub.nodes_ref()["laptop"].inventory,
+            None,
+            "hide kept the inventory"
+        );
         assert_eq!(hub.snapshot(&projection).nodes[0].inventory, None);
     }
 }
