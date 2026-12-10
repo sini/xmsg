@@ -1084,7 +1084,7 @@ most 16 options, so the answer can be recovered by guessing.
 
 <Status id="mission-control.browser-send" />
 
-With `mission_control.send.http_socket` set, `prepare` also accepts the `send`
+With `mission_control.send` set (`leaf` or `http_socket`), `prepare` also accepts the `send`
 verb for a conversation the collector observes:
 
 ```json
@@ -1103,7 +1103,8 @@ activity that is not `unknown` for `contradictory`, `unverified`,
 `registry_unavailable`, `incarnation_ended` or `evidence_lost`. Any other target
 is `not_found_or_denied` with no intent. A matching endpoint whose
 `state_epoch` or `incarnation` differs is a `refused` receipt with
-`target_changed`. Without `send.http_socket`, prepare returns `unavailable`.
+`target_changed`. A `text` whose JSON encoding is over 32 KiB is `bad_message`. Without
+`send`, prepare returns `unavailable`.
 
 The hello offers `send` (with `commands`) to a record that could send. It is a
 display hint only. A commit returns `effect_unknown` while the post is in

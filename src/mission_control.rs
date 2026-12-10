@@ -53,6 +53,7 @@ pub mod public_projection;
 #[allow(dead_code, reason = "Mission Control transport integration")]
 mod request;
 mod send;
+pub use send::{LeafRouter, LeafSendConfig, LEAF_PRINCIPAL};
 pub(crate) mod stream;
 pub(crate) mod transport;
 #[allow(
@@ -207,7 +208,8 @@ pub struct Config {
     /// Executors on other nodes, reached through each node's federation listener.
     #[serde(default)]
     pub remote_executors: Vec<executor_wire::RemoteExecutorConfig>,
-    /// Browser send: the same-UID daemon's `http.sock` a plane-A message is posted to.
+    /// Browser send: the embedded leaf, or the same-UID daemon's `http.sock`, a plane-A message is
+    /// posted through.
     #[serde(default)]
     pub(crate) send: Option<send::SendConfig>,
     #[serde(default)]
@@ -938,6 +940,12 @@ impl Issuer {
     /// The node records a browser send binds against: the same hub the projection reads.
     pub(crate) fn set_send_view(&self, hub: Arc<upstream::ReadHub>) {
         self.commands.set_send_view(hub);
+    }
+
+    /// The embedded leaf to start, and the slot its router is published in, when browser send goes
+    /// through it.
+    pub(crate) fn send_leaf(&self) -> Option<(send::LeafSendConfig, send::LeafRouter)> {
+        self.commands.send_leaf()
     }
 
     pub(crate) fn observe_executor(&self, view: &mut executor_wire::ExecutorView) {

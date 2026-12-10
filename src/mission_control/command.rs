@@ -99,6 +99,7 @@ pub(super) struct Commands {
     transport_phases: Arc<Mutex<HashMap<String, watch::Sender<TransportPhase>>>>,
     approval_channel: Option<ApprovalChannelConfig>,
     send: Option<plane_a::SendConfig>,
+    leaf: plane_a::LeafRouter,
     send_view: std::sync::OnceLock<Arc<super::upstream::ReadHub>>,
     #[cfg(test)]
     before_decide_handoff: Mutex<
@@ -273,6 +274,7 @@ impl Commands {
             transport_phases: Arc::default(),
             approval_channel: None,
             send: None,
+            leaf: plane_a::LeafRouter::default(),
             send_view: std::sync::OnceLock::new(),
             #[cfg(test)]
             before_decide_handoff: Mutex::default(),
@@ -419,8 +421,26 @@ impl Commands {
         let _ = self.send_view.set(hub);
     }
 
-    pub(super) fn send_configured(&self) -> bool {
-        self.send.is_some()
+    /// The embedded leaf's configuration and the slot its router is published in, when send goes
+    /// through the leaf.
+    pub(super) fn send_leaf(&self) -> Option<(plane_a::LeafSendConfig, plane_a::LeafRouter)> {
+        match &self.send {
+            Some(plane_a::SendConfig::Leaf(config)) => Some((config.clone(), self.leaf.clone())),
+            _ => None,
+        }
+    }
+
+    fn leaf_router(&self) -> Option<axum::Router> {
+        self.leaf.read().ok().and_then(|router| router.clone())
+    }
+
+    /// A submitter that can take a send now: the daemon socket, or an embedded leaf that is up.
+    pub(super) fn send_ready(&self) -> bool {
+        match &self.send {
+            Some(plane_a::SendConfig::HttpSocket(_)) => true,
+            Some(plane_a::SendConfig::Leaf(_)) => self.leaf_router().is_some(),
+            None => false,
+        }
     }
 
     fn send_available(&self) -> bool {
@@ -1581,6 +1601,9 @@ impl Issuer {
                             if !self.commands.send_available() {
                                 return Err(Refusal::UNAVAILABLE);
                             }
+                            if !plane_a::text_fits(&send.params.text) {
+                                return Err(Refusal::INVALID);
+                            }
                             let to = match self.commands.binding(&send.target) {
                                 Ok(to) => to,
                                 Err(code @ "target_changed") => {
@@ -2208,13 +2231,19 @@ impl Issuer {
             let outcome = match (to, issuer.commands.send.as_ref()) {
                 (Err(code), _) => SendOutcome::Refused(code),
                 (Ok(_), None) => SendOutcome::Refused("unattested"),
-                (Ok(to), Some(config)) => {
-                    let socket = config.http_socket.clone();
+                (Ok(to), Some(plane_a::SendConfig::HttpSocket(socket))) => {
+                    let socket = socket.clone();
                     let (text, key) = (send.params.text.clone(), key.clone());
                     tokio::task::spawn_blocking(move || plane_a::post(&socket, &to, &text, &key))
                         .await
                         .unwrap_or(SendOutcome::EffectUnknown)
                 }
+                // Starting, failed or exited: nothing is called.
+                (Ok(to), Some(plane_a::SendConfig::Leaf(_))) => match issuer.commands.leaf_router()
+                {
+                    None => SendOutcome::Refused("executor_unreachable"),
+                    Some(router) => plane_a::post_leaf(router, &to, &send.params.text, &key).await,
+                },
             };
             issuer.settle_send(row, request, key, outcome);
         });
@@ -2530,9 +2559,7 @@ impl Issuer {
 
     /// UX only: the hello `send` capability. Authority stays with `command_entitled`.
     pub(super) fn advertises_send(&self, record: &Record) -> bool {
-        if !self.commands.send_configured()
-            || matches!(record.class, Class::Viewer | Class::Community)
-        {
+        if !self.commands.send_ready() || matches!(record.class, Class::Viewer | Class::Community) {
             return false;
         }
         let scoped = |scope: &[Scope]| {

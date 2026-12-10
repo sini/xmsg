@@ -174,8 +174,12 @@ async fn start_collector(directory: &Path, config: &Path, state: &Path) -> (Coll
     let address = reservation.local_addr().unwrap();
     drop(reservation);
     let stderr = directory.join("collector.stderr");
+    // A private runtime directory, as the chart's `/run`: never the host's, where a daemon may run.
+    let runtime = directory.join("xdg-runtime");
+    fs::create_dir_all(&runtime).unwrap();
     let mut collector = Collector(
         spawn::command(BIN)
+            .env("XDG_RUNTIME_DIR", &runtime)
             .args(["observe-collector", "--config"])
             .arg(config)
             .arg("--state-dir")
@@ -184,7 +188,7 @@ async fn start_collector(directory: &Path, config: &Path, state: &Path) -> (Coll
             .arg(address.to_string())
             .env("SSL_CERT_FILE", directory.join("fixture.pem"))
             .env("NO_PROXY", "*")
-            .stdout(Stdio::null())
+            .stdout(fs::File::create(directory.join("collector.stdout")).unwrap())
             .stderr(fs::File::create(&stderr).unwrap())
             .spawn()
             .unwrap(),
@@ -384,6 +388,7 @@ fn http_child_entry() {
 struct Daemon {
     sessions: PathBuf,
     http_sock: PathBuf,
+    db: PathBuf,
     child: Child,
 }
 
@@ -395,8 +400,9 @@ impl Drop for Daemon {
 }
 
 impl Daemon {
-    /// `xmsg serve` whose node name is the one its federation certificate derives.
-    fn start(dir: &Path, cert: &Path, key: &Path) -> Self {
+    /// `xmsg serve` whose node name is the one its federation certificate derives; with `fed`, also
+    /// a federation hub on that 127.0.0.1 port admitting its peers file.
+    fn start_with(dir: &Path, cert: &Path, key: &Path, fed: Option<(u16, &Path)>) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let run = dir.join("run");
         let sessions = dir.join("sessions");
@@ -405,6 +411,14 @@ impl Daemon {
             fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let http_sock = run.join("http.sock");
+        let fed: Vec<std::ffi::OsString> = fed.map_or_else(Vec::new, |(port, peers)| {
+            vec![
+                "--fed-listen".into(),
+                format!("127.0.0.1:{port}").into(),
+                "--peers-file".into(),
+                peers.into(),
+            ]
+        });
         let mut child = spawn::command(BIN)
             .scrub_agy_env()
             .env("XDG_RUNTIME_DIR", &run)
@@ -424,6 +438,7 @@ impl Daemon {
             .arg(cert)
             .arg("--fed-key")
             .arg(key)
+            .args(fed)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -433,6 +448,7 @@ impl Daemon {
                 return Self {
                     sessions,
                     http_sock,
+                    db: dir.join("xmsg.db"),
                     child,
                 };
             }
@@ -788,9 +804,9 @@ impl Export {
 }
 
 struct Send {
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
     _provider: Provider,
-    _collector: Collector,
+    collector: Running,
     address: SocketAddr,
     config: PathBuf,
     state: PathBuf,
@@ -800,6 +816,59 @@ struct Send {
     export: Export,
     counted: Counted,
     client: reqwest::Client,
+    /// The embedded leaf's state and runtime directories, and its node (`send.leaf` wires).
+    leaf_state: PathBuf,
+    leaf_runtime: PathBuf,
+    leaf_node: String,
+}
+
+/// How the fixture's collector is wired for browser send.
+enum Wire {
+    /// `send.http_socket`, through the counting pass-through (browser-send r1).
+    Socket,
+    /// `send.leaf`, the scratch daemon its hub.
+    Leaf,
+    /// `send.leaf` with a certificate path that does not exist: the leaf never starts.
+    LeafCertMissing,
+    /// `send.leaf` whose hub (by the daemon's identity) is at `address` instead of the daemon;
+    /// the fixture publishes its directory (where the hub identity is written) in the slot.
+    LeafHub(SocketAddr, Arc<std::sync::OnceLock<PathBuf>>),
+    /// `send.leaf`, the collector running in this process with its leaf started by `starter`.
+    InProcess(xmsg::observe_collector::LeafStarter),
+}
+
+/// The collector under test: the shipped binary, or (L4b) `run_with` in this process.
+enum Running {
+    Child(Collector),
+    Task { _task: AbortTask },
+}
+
+impl Running {
+    fn child(&mut self) -> &mut Child {
+        match self {
+            Self::Child(collector) => &mut collector.0,
+            Self::Task { .. } => panic!("the in-process collector has no child"),
+        }
+    }
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// The embedded leaf's federation identity: its certificate files, pin and node name.
+fn leaf_identity(dir: &Path) -> (PathBuf, PathBuf, String, String) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let (pem, key) = (dir.join("leaf.pem"), dir.join("leaf.key"));
+    fs::write(&pem, cert.cert.pem()).unwrap();
+    fs::write(&key, cert.signing_key.serialize_pem()).unwrap();
+    let pin = xmsg::fed::spki_sha256_from_der(cert.cert.der()).unwrap();
+    let node = xmsg::node::node_name_from_pin(&pin).unwrap();
+    (pem, key, pin, node)
 }
 
 fn seed_viewer(state: &Path) -> String {
@@ -824,29 +893,82 @@ fn seed_viewer(state: &Path) -> String {
 
 impl Send {
     async fn start() -> Self {
+        Self::start_with(Wire::Socket).await
+    }
+
+    async fn start_with(wire: Wire) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let provider = Provider::start(directory.path()).await;
         let export = Export::start(directory.path()).await;
+        if let Wire::LeafHub(_, slot) = &wire {
+            let _ = slot.set(directory.path().to_owned());
+        }
         let node = export.node.clone();
-        let daemon = Daemon::start(
+        let (leaf_cert, leaf_key, leaf_pin, leaf_node) = leaf_identity(directory.path());
+        let hub_port = free_port();
+        let hub_peers = directory.path().join("hub-peers.json");
+        // The hub's grant to the leaf, as the fleet renders it for a relaying hub.
+        fs::write(
+            &hub_peers,
+            json!({leaf_node.clone():{"address":"127.0.0.1:9","pin":leaf_pin,"leaf":true,
+                "allow":["send","reply","forward"]}})
+            .to_string(),
+        )
+        .unwrap();
+        let daemon = Daemon::start_with(
             &directory.path().join("daemon"),
             &directory.path().join("node.pem"),
             &directory.path().join("node.key"),
+            (!matches!(wire, Wire::Socket)).then_some((hub_port, hub_peers.as_path())),
         );
         let counted = counted(directory.path(), daemon.http_sock.clone());
+        let hub_address = match &wire {
+            Wire::LeafHub(address, _) => *address,
+            _ => SocketAddr::from(([127, 0, 0, 1], hub_port)),
+        };
+        let leaf_peers = directory.path().join("leaf-peers.json");
+        fs::write(
+            &leaf_peers,
+            json!({node.clone():{"address":hub_address.to_string(),"pin":export.pin,
+                "allow":["send","reply"]}})
+            .to_string(),
+        )
+        .unwrap();
+        let (leaf_state, leaf_runtime) = (
+            directory.path().join("leaf-state"),
+            directory.path().join("leaf-run"),
+        );
+        let send = match &wire {
+            Wire::Socket => json!({"http_socket":counted.path}),
+            _ => json!({"leaf":{
+                "cert": if matches!(wire, Wire::LeafCertMissing) {
+                    directory.path().join("absent.pem")
+                } else {
+                    leaf_cert
+                },
+                "key":leaf_key,"peers_file":leaf_peers,
+                "state_dir":leaf_state,"runtime_dir":leaf_runtime
+            }}),
+        };
+        let mut mission_control = json!({
+            "public_origin":"https://collector.fixture.invalid",
+            "issuer":provider.issuer,"client_id":"fixture-web","native_client_id":"fixture-native",
+            "redirect_uri":"https://collector.fixture.invalid/login/callback",
+            "allowlist":["owner@fixture.invalid"],
+            "send":send
+        });
+        if !matches!(wire, Wire::Socket) {
+            // Read limits above the send text cap, so that the cap is what refuses a long text.
+            mission_control["session_limits"] =
+                json!({"max_client_message_bytes":131072,"max_string_bytes":131072});
+        }
         let config = directory.path().join("collector.json");
         fs::write(
             &config,
             json!({
                 "client_cert":"client.pem","client_key":"client.key","observe_poll_ms":1000,
                 "sources":[{"node":node,"address":export.address.to_string(),"pin":export.pin,"labels":true}],
-                "mission_control":{
-                    "public_origin":"https://collector.fixture.invalid",
-                    "issuer":provider.issuer,"client_id":"fixture-web","native_client_id":"fixture-native",
-                    "redirect_uri":"https://collector.fixture.invalid/login/callback",
-                    "allowlist":["owner@fixture.invalid"],
-                    "send":{"http_socket":counted.path}
-                }
+                "mission_control":mission_control
             })
             .to_string(),
         )
@@ -857,17 +979,55 @@ impl Send {
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
         let handle = seed_native_session(&config, &state, &provider.issuer);
         let viewer = seed_viewer(&state);
-        let (collector, address) = start_collector(directory.path(), &config, &state).await;
+        let up = matches!(wire, Wire::Leaf | Wire::LeafHub(..));
+        let (collector, address) = match wire {
+            Wire::InProcess(starter) => {
+                start_collector_in_process(directory.path(), &config, &state, starter).await
+            }
+            _ => {
+                let (collector, address) = start_collector(directory.path(), &config, &state).await;
+                (Running::Child(collector), address)
+            }
+        };
         export.polled(2).await;
+        if up {
+            // The leaf starts without holding up the collector: wait until it is up, then until
+            // send is offered.
+            let log = directory.path().join("collector.stdout");
+            timeout(Duration::from_secs(20), async {
+                while !fs::read_to_string(&log)
+                    .unwrap_or_default()
+                    .contains("embedded leaf ready")
+                {
+                    sleep(Duration::from_millis(100)).await;
+                }
+                let credential = (header::AUTHORIZATION, format!("Bearer {handle}"));
+                while !offers_send(address, credential.clone()).await {
+                    sleep(Duration::from_millis(500)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the embedded leaf never came up: {}{}",
+                    fs::read_to_string(&log).unwrap_or_default(),
+                    fs::read_to_string(directory.path().join("collector.stderr"))
+                        .unwrap_or_default()
+                )
+            });
+        }
         Self {
+            leaf_state,
+            leaf_runtime,
+            leaf_node,
             client: reqwest::Client::builder()
                 .no_proxy()
                 .timeout(DEADLINE)
                 .build()
                 .unwrap(),
-            _directory: directory,
+            directory,
             _provider: provider,
-            _collector: collector,
+            collector,
             address,
             config,
             state,
@@ -1515,4 +1675,854 @@ async fn s9_rebind_and_reuse_cannot_take_the_address() {
         "S9c: {all:?}"
     );
     assert_eq!(send.counted.count.load(Ordering::SeqCst), 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Browser send through Mission Control's embedded leaf (`mission_control.send.leaf`). Harness: the
+// scratch daemon is also the leaf's hub (a federation listener whose peers admit the leaf identity
+// with `leaf: true` and `send reply forward`); the collector runs the leaf in its own process and
+// calls the leaf's router in process.
+// ---------------------------------------------------------------------------------------------
+
+/// Whether hello offers the owner `send`.
+async fn offers_send(address: SocketAddr, credential: (header::HeaderName, String)) -> bool {
+    let (mut socket, hello) = ws_hello(address, credential, false).await;
+    let _ = socket.close(None).await;
+    hello["capabilities"]
+        .as_array()
+        .is_some_and(|capabilities| capabilities.contains(&json!("send")))
+}
+
+/// `observe_collector::run_with` in this process, its leaf started by `starter`. The collector
+/// reads its OIDC trust from `SSL_CERT_FILE`; this is the binary's one in-process collector.
+async fn start_collector_in_process(
+    directory: &Path,
+    config: &Path,
+    state: &Path,
+    starter: xmsg::observe_collector::LeafStarter,
+) -> (Running, SocketAddr) {
+    std::env::set_var("SSL_CERT_FILE", directory.join("fixture.pem"));
+    let address = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let args = xmsg::observe_collector::Args {
+        config: Some(config.to_owned()),
+        state_dir: Some(state.to_owned()),
+        action: None,
+        listen: address,
+    };
+    let task = tokio::spawn(async move {
+        if let Err(error) = xmsg::observe_collector::run_with(args, Some(starter)).await {
+            panic!("in-process collector stopped: {error}");
+        }
+    });
+    timeout(DEADLINE, async {
+        while TcpStream::connect(address).await.is_err() {
+            assert!(!task.is_finished(), "in-process collector exited");
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("wait for the in-process collector");
+    (
+        Running::Task {
+            _task: AbortTask(task),
+        },
+        address,
+    )
+}
+
+impl Send {
+    fn owner(&self) -> (header::HeaderName, String) {
+        (header::AUTHORIZATION, format!("Bearer {}", self.handle))
+    }
+
+    /// Messages the hub has stored: every send that reached it.
+    fn hub_messages(&self) -> i64 {
+        rusqlite::Connection::open(&self.daemon.db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn settlements(&self, request_id: &str) -> Vec<Value> {
+        self.audit()
+            .into_iter()
+            .filter(|row| row["action"] == "command_settle" && row["request_id"] == request_id)
+            .collect()
+    }
+
+    /// An owner prepares and commits a send to `X`; returns the receipt once its settlement row is
+    /// written (unlike `settled`, this also returns a final `effect_unknown`).
+    async fn commit_to_x(&self, request_id: &str) -> Value {
+        let (status, prepared) = self
+            .prepare(&self.handle, request_id, &self.target(X, INCARNATION))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{prepared}");
+        assert_eq!(prepared["type"], "prepared", "{prepared}");
+        let (status, committed) = self.commit(&self.handle, &prepared).await;
+        assert_eq!(status, StatusCode::OK, "{committed}");
+        for _ in 0..300 {
+            if !self.settlements(request_id).is_empty() {
+                let (status, receipt) = self.lookup(&self.handle, request_id).await;
+                assert_eq!(status, StatusCode::OK, "{receipt}");
+                return receipt;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{request_id} never settled");
+    }
+
+    /// A Claude fake on the hub presenting `X`, delivered to the returned inbox.
+    async fn claim_x(&self) -> (http_child::FakeParent, Inbox) {
+        let recipient = http_child::FakeParent::spawn("http_child_entry");
+        let inbox = inbox();
+        self.daemon
+            .claude("target", recipient.pid(), X, &inbox.sock);
+        self.daemon
+            .wait_recipient(&format!("{X}@{}", self.export.node))
+            .await;
+        (recipient, inbox)
+    }
+
+    fn collector_log(&self) -> String {
+        ["collector.stdout", "collector.stderr"]
+            .iter()
+            .map(|f| fs::read_to_string(self.directory.path().join(f)).unwrap_or_default())
+            .collect()
+    }
+}
+
+/// L1 + L2: an owner sends through the embedded leaf. The hub delivers it to the conversation, once;
+/// the receipt is `admitted` with the hub's `message.id`; the recipient sees the service
+/// `mission-control@<leaf node>`, not `anon`, and nothing of the owner. No `http.sock` is used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l1_l2_owner_send_through_the_embedded_leaf() {
+    let send = Send::start_with(Wire::Leaf).await;
+    let (_recipient, inbox) = send.claim_x().await;
+    let node = send.export.node.clone();
+
+    let receipt = send.send_to_x(REQUEST_ID, "Check the task status.").await;
+    assert_eq!(receipt["outcome"], "admitted", "L1: {receipt}");
+    let message_id = receipt["message"]["id"]
+        .as_str()
+        .expect("L1: message.id")
+        .to_owned();
+    assert_eq!(
+        receipt["message"]["address"],
+        format!("{X}@{node}"),
+        "L1: {receipt}"
+    );
+    assert_eq!(send.hub_messages(), 1, "L1: one hub delivery");
+    assert_eq!(
+        send.counted.count.load(Ordering::SeqCst),
+        0,
+        "L1: http.sock"
+    );
+    let (status, message) = send
+        .daemon
+        .http("GET", &format!("/v1/messages/{message_id}"), None)
+        .await;
+    assert_eq!(status, 200, "{message}");
+    assert_eq!(message["sessionId"], X, "L1: delivered to the conversation");
+
+    let from = message["fromName"].as_str().unwrap_or_default();
+    assert!(
+        from.starts_with(&format!("mission-control@{}", send.leaf_node)) && !from.contains("anon"),
+        "L2: {message}"
+    );
+    let rendered = message.to_string() + &inbox.lines.lock().unwrap().concat();
+    for leaked in ["fixture-owner", "owner@fixture.invalid", "fixture-native"] {
+        assert!(
+            !rendered.contains(leaked),
+            "L2: {leaked} reached the recipient"
+        );
+    }
+}
+
+/// Every JSON object under `value` whose `message_id` is `id`.
+fn events_for<'a>(value: &'a Value, id: &str, out: &mut Vec<&'a Value>) {
+    match value {
+        Value::Object(map) => {
+            if map.get("message_id").and_then(Value::as_str) == Some(id) {
+                out.push(value);
+            }
+            map.values().for_each(|v| events_for(v, id, out));
+        }
+        Value::Array(items) => items.iter().for_each(|v| events_for(v, id, out)),
+        _ => {}
+    }
+}
+
+/// L3: the recipient replies. The hub queues the reply in the leaf's mailbox and the embedded
+/// leaf's pull stores it; Mission Control's timeline carries the node's reply event joined to the
+/// receipt's message by `reply_id`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l3_reply_is_stored_at_the_leaf_and_joined_by_reply_id() {
+    let send = Send::start_with(Wire::Leaf).await;
+    let (recipient, _inbox) = send.claim_x().await;
+    let node = send.export.node.clone();
+    let receipt = send.send_to_x(REQUEST_ID, "Check the task status.").await;
+    assert_eq!(receipt["outcome"], "admitted", "{receipt}");
+    let message_id = receipt["message"]["id"].as_str().unwrap().to_owned();
+
+    let (status, reply) = recipient
+        .request(
+            &http_child::Via::Unix(send.daemon.http_sock.clone()),
+            "POST",
+            &format!("/v1/messages/{message_id}/replies"),
+            Some(&json!({"text":"Status: green."})),
+        )
+        .await;
+    assert!(status < 300, "L3 reply leg: {status} {reply}");
+    let stored = timeout(Duration::from_secs(20), async {
+        loop {
+            let replies = rusqlite::Connection::open(send.leaf_state.join("xmsg.db"))
+                .ok()
+                .and_then(|db| xmsg::storage::get_all_replies(&db, &message_id).ok())
+                .unwrap_or_default();
+            if !replies.is_empty() {
+                return replies;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("L3: the reply was never stored at the leaf");
+    assert_eq!(stored[0].text, "Status: green.", "L3");
+
+    // The node's export reports the reply; the timeline joins it by `reply_id`.
+    let seq: i64 = rusqlite::Connection::open(&send.daemon.db)
+        .unwrap()
+        .query_row(
+            "SELECT seq FROM replies WHERE message_id = ?1",
+            [&message_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let now = xmsg::storage::now_epoch_secs();
+    send.export.push(ExportEvent {
+        sequence: 0,
+        source_at: Some(now),
+        observed_at: now,
+        persisted_at: now,
+        kind: EventKind::ReplyRecorded,
+        from: Some(format!("{X}@{node}")),
+        to: Some(format!("mission-control@{}", send.leaf_node)),
+        message_id: Some(message_id.clone()),
+        reply_id: Some(seq),
+        thread_id: Some(message_id.clone()),
+        outcome: None,
+        reason: None,
+        available: Availability::NotRecorded,
+        activity: None,
+    });
+    send.export.polled(2).await;
+    let snapshot: Value = send
+        .client
+        .get(format!(
+            "http://{}/v1/mission-control/snapshot/node/{node}",
+            send.address
+        ))
+        .bearer_auth(&send.handle)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut events = Vec::new();
+    events_for(&snapshot, &message_id, &mut events);
+    assert!(
+        events.iter().any(|event| event["reply_id"] == json!(seq)),
+        "L3: no event joins reply {seq} to {message_id}: {events:?}"
+    );
+}
+
+/// L4(a): the leaf cannot start (its certificate is missing). The collector keeps serving, hello
+/// omits `send`, and a committed send settles `refused{executor_unreachable}`, reaching no hub.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l4a_leaf_that_cannot_start_refuses_executor_unreachable() {
+    let send = Send::start_with(Wire::LeafCertMissing).await;
+    timeout(Duration::from_secs(20), async {
+        while !send.collector_log().contains("embedded leaf did not start") {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("L4a: the leaf did not fail: {}", send.collector_log()));
+    let healthz = send
+        .client
+        .get(format!("http://{}/healthz", send.address))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(healthz.status(), StatusCode::OK, "L4a: /healthz");
+    assert!(
+        !offers_send(send.address, send.owner()).await,
+        "L4a: hello offered send"
+    );
+    let receipt = send.commit_to_x(REQUEST_ID).await;
+    assert_eq!(receipt["outcome"], "refused", "L4a: {receipt}");
+    assert_eq!(receipt["code"], "executor_unreachable", "L4a: {receipt}");
+    assert_eq!(send.hub_messages(), 0, "L4a: hub requests");
+}
+
+/// A leaf stand-in for the in-process collector: it comes up when `release` fires, answers every
+/// send 202, and exits when `exit` fires.
+fn fake_leaf(
+    release: tokio::sync::oneshot::Receiver<()>,
+    exit: tokio::sync::oneshot::Receiver<()>,
+    calls: Arc<AtomicUsize>,
+) -> xmsg::observe_collector::LeafStarter {
+    Box::new(move |_config, _shutdown| {
+        Box::pin(async move {
+            let _ = release.await;
+            let router = axum::Router::new().route(
+                "/v1/messages",
+                axum::routing::post(move |body: String| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let to = serde_json::from_str::<Value>(&body).unwrap()["to"].clone();
+                    async move {
+                        (
+                            axum::http::StatusCode::ACCEPTED,
+                            axum::Json(
+                                json!({"message_id":"leaf-message","address":to,"outcome":"delivered"}),
+                            ),
+                        )
+                    }
+                }),
+            );
+            Ok(xmsg::observe_collector::LeafRunning {
+                router,
+                exited: Box::pin(async move {
+                    let _ = exit.await;
+                }),
+            })
+        })
+    })
+}
+
+/// L4(b) and the starting window: while the leaf starts, and after it exits, hello omits `send`
+/// and a send settles `refused{executor_unreachable}` without calling it; while it is up, the
+/// same send is admitted. The collector keeps serving throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l4b_leaf_starting_or_exited_refuses_executor_unreachable() {
+    let (release, released) = tokio::sync::oneshot::channel();
+    let (exit, exited) = tokio::sync::oneshot::channel();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let send = Send::start_with(Wire::InProcess(fake_leaf(released, exited, calls.clone()))).await;
+
+    assert!(
+        !offers_send(send.address, send.owner()).await,
+        "L4b starting: hello offered send"
+    );
+    let receipt = send.commit_to_x("4b000000000000000000000000000001").await;
+    assert_eq!(
+        receipt["code"], "executor_unreachable",
+        "L4b starting: {receipt}"
+    );
+
+    release.send(()).unwrap();
+    timeout(DEADLINE, async {
+        while !offers_send(send.address, send.owner()).await {
+            sleep(Duration::from_millis(1000)).await;
+        }
+    })
+    .await
+    .expect("positive control: send is offered once the leaf is up");
+    let receipt = send.commit_to_x("4b000000000000000000000000000002").await;
+    assert_eq!(
+        receipt["outcome"], "admitted",
+        "positive control: {receipt}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    exit.send(()).unwrap();
+    timeout(DEADLINE, async {
+        while offers_send(send.address, send.owner()).await {
+            sleep(Duration::from_millis(1000)).await;
+        }
+    })
+    .await
+    .expect("L4b exited: hello still offers send");
+    let receipt = send.commit_to_x("4b000000000000000000000000000003").await;
+    assert_eq!(receipt["outcome"], "refused", "L4b exited: {receipt}");
+    assert_eq!(
+        receipt["code"], "executor_unreachable",
+        "L4b exited: {receipt}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "L4b: the exited leaf was called"
+    );
+    let healthz = send
+        .client
+        .get(format!("http://{}/healthz", send.address))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(healthz.status(), StatusCode::OK, "L4b: /healthz");
+}
+
+/// L5 (with Fix 2's prepare cap): (c) a text whose JSON encoding passes the 32 KiB cap is refused
+/// at prepare with no intent, while one under it prepares; (a) the hub stops after the leaf
+/// starts, so the leaf cannot say whether it stored the message: the send settles
+/// `effect_unknown`, once, and is never sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l5_hub_down_settles_effect_unknown_once() {
+    let mut send = Send::start_with(Wire::Leaf).await;
+    let (_recipient, _inbox) = send.claim_x().await;
+
+    let (status, prepared) = send
+        .post(
+            &send.handle,
+            "prepare",
+            &Send::prepare_body(
+                "5c00000000000000000000000000000a",
+                &send.target(X, INCARNATION),
+                &"x".repeat(30 * 1024),
+            ),
+        )
+        .await;
+    assert_eq!(
+        prepared["type"], "prepared",
+        "positive control: {status} {prepared}"
+    );
+
+    let (status, refused) = send
+        .post(
+            &send.handle,
+            "prepare",
+            &Send::prepare_body(
+                REQUEST_B,
+                &send.target(X, INCARNATION),
+                &"x".repeat(40 * 1024),
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "L5c: {refused}");
+    assert!(refused.get("intent").is_none(), "L5c: {refused}");
+
+    let _ = send.daemon.child.kill();
+    let _ = send.daemon.child.wait();
+    let receipt = send.commit_to_x(REQUEST_ID).await;
+    assert_eq!(receipt["outcome"], "effect_unknown", "L5a: {receipt}");
+    sleep(Duration::from_secs(2)).await;
+    let rows = send.settlements(REQUEST_ID);
+    assert_eq!(rows.len(), 1, "L5a: one settlement: {rows:?}");
+    assert_eq!(rows[0]["outcome"], "effect_unknown", "L5a: {rows:?}");
+    // Retained for the drop guard: the daemon is already reaped.
+    let _ = &mut send;
+}
+
+/// A hub that answers every request with a 2xx status and then drops the connection mid-body, as
+/// a hub that stored the message but lost its response would. Counts the sends it saw.
+struct MidBodyHub {
+    address: SocketAddr,
+    directory: Arc<std::sync::OnceLock<PathBuf>>,
+    posts: Arc<AtomicUsize>,
+    _task: AbortTask,
+}
+
+async fn mid_body_hub() -> MidBodyHub {
+    use rustls::pki_types::pem::PemObject;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let directory = Arc::new(std::sync::OnceLock::<PathBuf>::new());
+    let posts = Arc::new(AtomicUsize::new(0));
+    let (dir, seen) = (directory.clone(), posts.clone());
+    let task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let (dir, seen) = (dir.clone(), seen.clone());
+            tokio::spawn(async move {
+                let Some(dir) = dir.get() else { return };
+                let certs = rustls::pki_types::CertificateDer::pem_file_iter(dir.join("node.pem"))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                let key =
+                    rustls::pki_types::PrivateKeyDer::from_pem_file(dir.join("node.key")).unwrap();
+                let tls = rustls::ServerConfig::builder()
+                    .with_no_client_auth()
+                    .with_single_cert(certs, key)
+                    .unwrap();
+                let Ok(mut stream) = tokio_rustls::TlsAcceptor::from(Arc::new(tls))
+                    .accept(tcp)
+                    .await
+                else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => request.extend_from_slice(&buffer[..n]),
+                    }
+                }
+                if request.starts_with(b"POST /fed/v2/messages") {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 4096\r\n\r\n{\"id\":\"",
+                    )
+                    .await;
+                let _ = stream.flush().await;
+                // Dropped without close_notify: the body ends early.
+            });
+        }
+    });
+    MidBodyHub {
+        address,
+        directory,
+        posts,
+        _task: AbortTask(task),
+    }
+}
+
+/// L5(b) (Fix 2): the hub answers 2xx and resets mid-body. The leaf cannot read the answer; the
+/// hub may have stored the message, so the send settles `effect_unknown`, never `refused`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l5b_hub_reset_mid_body_settles_effect_unknown() {
+    let hub = mid_body_hub().await;
+    let send = Send::start_with(Wire::LeafHub(hub.address, hub.directory.clone())).await;
+    let receipt = send.commit_to_x(REQUEST_ID).await;
+    assert!(
+        hub.posts.load(Ordering::SeqCst) >= 1,
+        "positive control: the send reached the hub: {receipt}"
+    );
+    assert_eq!(receipt["outcome"], "effect_unknown", "L5b: {receipt}");
+    assert_eq!(send.settlements(REQUEST_ID).len(), 1, "L5b: one settlement");
+}
+
+/// L6: browser-send S3 (a record revoked, and a node masked, between prepare and commit) and S4
+/// (a moved pair), over the leaf: refused as there, and nothing reaches the hub.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l6_revoked_masked_or_moved_never_reach_the_hub() {
+    let send = Send::start_with(Wire::Leaf).await;
+    let (_recipient, _inbox) = send.claim_x().await;
+    let node = send.export.node.clone();
+    let endpoint = format!("{X}@{node}");
+    let target = send.target(X, INCARNATION);
+
+    let mut moved = target.clone();
+    moved["state_epoch"] = json!("f".repeat(32));
+    let (status, refused) = send
+        .prepare(&send.handle, "6000000000000000000000000000000a", &moved)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(refused["code"], "target_changed", "L6/S4: {refused}");
+    assert!(refused.get("intent").is_none(), "L6/S4: {refused}");
+
+    let machine = send.admin(&[
+        "mint",
+        "machine",
+        "--owner",
+        "fixture-owner",
+        "--name",
+        "sender",
+        "--scope",
+        &json!({"kind":"session","node":node,"endpoint":endpoint}).to_string(),
+        "--rate",
+        "5",
+        "--permission",
+        "send",
+    ]);
+    let (status, prepared) = send.prepare(&machine, REQUEST_ID, &target).await;
+    assert_eq!(status, StatusCode::OK, "L6/S3: {prepared}");
+    let listed: Value = serde_json::from_str(&send.admin(&["list"])).unwrap();
+    let record = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["class"] == "machine")
+        .expect("machine record")["record_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    send.admin(&["revoke", &record]);
+    let (status, refused) = send.commit(&machine, &prepared).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "L6/S3 revoked: {refused}");
+
+    let (status, prepared) = send.prepare(&send.handle, REQUEST_B, &target).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "L6/S3: the owner prepares: {prepared}"
+    );
+    send.export.deny.store(true, Ordering::SeqCst);
+    send.export.polled(2).await;
+    let _ = send.commit(&send.handle, &prepared).await;
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(send.hub_messages(), 0, "L6: hub requests");
+    assert!(
+        send.settlements(REQUEST_B)
+            .iter()
+            .all(|row| row["outcome"] != "admitted"),
+        "L6/S3 masked: admitted"
+    );
+}
+
+/// L7: `mission_control.send` is exactly one transport. `leaf` and `http_socket` together, or
+/// neither, are refused at parse; each alone parses and the collector serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l7_send_takes_exactly_one_transport() {
+    let directory = tempfile::tempdir().unwrap();
+    let provider = Provider::start(directory.path()).await;
+    let leaf = json!({"cert":"absent.pem","key":"absent.key","peers_file":"absent.json",
+        "state_dir":directory.path().join("leaf"),"runtime_dir":directory.path().join("run")});
+    for (n, (arm, send, accepted)) in [
+        ("leaf alone", json!({"leaf":leaf}), true),
+        (
+            "http_socket alone",
+            json!({"http_socket":"/nonexistent/http.sock"}),
+            true,
+        ),
+        (
+            "both",
+            json!({"leaf":leaf,"http_socket":"/nonexistent/http.sock"}),
+            false,
+        ),
+        ("neither", json!({}), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let config = directory.path().join(format!("collector-{n}.json"));
+        fs::write(
+            &config,
+            json!({
+                "client_cert":"fixture.pem","client_key":"fixture.key",
+                "sources":[{"node":"fixture.node","outbound_only":true}],
+                "mission_control":{
+                    "public_origin":"https://collector.fixture.invalid",
+                    "issuer":provider.issuer,"client_id":"fixture-web","native_client_id":"fixture-native",
+                    "redirect_uri":"https://collector.fixture.invalid/login/callback",
+                    "allowlist":["owner@fixture.invalid"],
+                    "send":send
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let state = directory.path().join(format!("state-{n}"));
+        fs::create_dir(&state).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        if accepted {
+            let (_collector, address) = start_collector(directory.path(), &config, &state).await;
+            let healthz = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .get(format!("http://{address}/healthz"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(healthz.status(), StatusCode::OK, "L7 {arm}");
+        } else {
+            let stderr = directory.path().join(format!("refused-{n}.stderr"));
+            let mut child = Collector(
+                spawn::command(BIN)
+                    .args(["observe-collector", "--config"])
+                    .arg(&config)
+                    .arg("--state-dir")
+                    .arg(&state)
+                    .arg("--listen")
+                    .arg(format!("127.0.0.1:{}", free_port()))
+                    .env("SSL_CERT_FILE", directory.path().join("fixture.pem"))
+                    .stdout(Stdio::null())
+                    .stderr(fs::File::create(&stderr).unwrap())
+                    .spawn()
+                    .unwrap(),
+            );
+            let status = timeout(DEADLINE, async {
+                loop {
+                    if let Some(status) = child.0.try_wait().unwrap() {
+                        return status;
+                    }
+                    sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("L7 {arm}: the collector accepted the configuration"));
+            let stderr = fs::read_to_string(&stderr).unwrap();
+            assert!(
+                !status.success() && stderr.contains("invalid collector configuration"),
+                "L7 {arm}: {status} {stderr}"
+            );
+        }
+    }
+}
+
+/// The listening sockets `pid` holds: TCP ports and Unix socket paths (Linux `/proc`).
+#[cfg(target_os = "linux")]
+fn listeners(pid: u32) -> (Vec<u16>, Vec<String>) {
+    let inodes: std::collections::HashSet<String> = fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .filter_map(|fd| fs::read_link(fd.ok()?.path()).ok())
+        .filter_map(|link| {
+            let link = link.to_string_lossy().into_owned();
+            Some(link.strip_prefix("socket:[")?.strip_suffix(']')?.to_owned())
+        })
+        .collect();
+    let mut tcp = Vec::new();
+    for table in ["tcp", "tcp6"] {
+        let text = fs::read_to_string(format!("/proc/{pid}/net/{table}")).unwrap();
+        for line in text.lines().skip(1) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.get(3) == Some(&"0A") && inodes.contains(fields[9]) {
+                let port = fields[1].rsplit(':').next().unwrap();
+                tcp.push(u16::from_str_radix(port, 16).unwrap());
+            }
+        }
+    }
+    let mut unix = Vec::new();
+    let text = fs::read_to_string(format!("/proc/{pid}/net/unix")).unwrap();
+    for line in text.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let listening = u32::from_str_radix(fields[3], 16).unwrap() & 0x0001_0000 != 0;
+        if listening && inodes.contains(fields[6]) {
+            unix.push(fields.get(7).unwrap_or(&"").to_string());
+        }
+    }
+    (tcp, unix)
+}
+
+/// L9 (Fix 3): the embedded leaf exposes no socket. With `send.leaf` up, the collector's only TCP
+/// listener is `--listen`, it listens on no `http.sock`, `agent.sock` or `register.sock`, and the
+/// leaf's runtime directory holds no socket. The instrument sees all three on the hub daemon.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l9_the_embedded_leaf_exposes_no_listener() {
+    use std::os::unix::fs::FileTypeExt;
+    let mut send = Send::start_with(Wire::Leaf).await;
+    // A socket is bound under a temporary name and renamed into place, so `/proc` reports the
+    // bind-time name: match by directory, not by final name.
+    let hub_run = send
+        .daemon
+        .http_sock
+        .parent()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let (hub_tcp, hub_unix) = listeners(send.daemon.child.id());
+    assert_eq!(
+        hub_unix
+            .iter()
+            .filter(|path| path.starts_with(&hub_run))
+            .count(),
+        3,
+        "positive control: the hub's http, agent and register sockets: {hub_unix:?}"
+    );
+    assert!(
+        !hub_tcp.is_empty(),
+        "positive control: the hub's federation listener"
+    );
+
+    let (tcp, unix) = listeners(send.collector.child().id());
+    assert_eq!(tcp, vec![send.address.port()], "L9: TCP listeners");
+    let runtime = send.leaf_runtime.to_string_lossy().into_owned();
+    assert!(
+        !unix.iter().any(|path| path.starts_with(&runtime)),
+        "L9: the collector listens in the leaf's runtime directory: {unix:?}"
+    );
+    let sockets: Vec<_> = fs::read_dir(&send.leaf_runtime)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_socket()))
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        sockets.is_empty(),
+        "L9: sockets in the leaf runtime dir: {sockets:?}"
+    );
+}
+
+/// The signals `pid` catches (Linux `SigCgt`).
+#[cfg(target_os = "linux")]
+fn caught(pid: u32) -> u64 {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let mask = status
+        .lines()
+        .find_map(|line| line.strip_prefix("SigCgt:"))
+        .unwrap()
+        .trim();
+    u64::from_str_radix(mask, 16).unwrap()
+}
+
+/// L10 (Fix 1): the embedded leaf registers no signal handler, so the collector catches exactly
+/// the signals a collector without a leaf catches; SIGTERM stops the collector and its leaf, and
+/// the process exits 0 within the drain bound.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l10_sigterm_stops_the_collector_and_its_leaf() {
+    let mut send = Send::start_with(Wire::Leaf).await;
+    let control_dir = send.directory.path().join("control");
+    fs::create_dir(&control_dir).unwrap();
+    fs::copy(
+        send.directory.path().join("fixture.pem"),
+        control_dir.join("fixture.pem"),
+    )
+    .unwrap();
+    let mut config: Value =
+        serde_json::from_str(&fs::read_to_string(&send.config).unwrap()).unwrap();
+    config["mission_control"]
+        .as_object_mut()
+        .unwrap()
+        .remove("send");
+    for key in ["client_cert", "client_key"] {
+        let file = config[key].as_str().unwrap().to_owned();
+        fs::copy(send.directory.path().join(&file), control_dir.join(&file)).unwrap();
+    }
+    let control_config = control_dir.join("collector.json");
+    fs::write(&control_config, config.to_string()).unwrap();
+    let control_state = control_dir.join("state");
+    fs::create_dir(&control_state).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&control_state, fs::Permissions::from_mode(0o700)).unwrap();
+    let (mut control, _) = start_collector(&control_dir, &control_config, &control_state).await;
+
+    let (with_leaf, without) = (caught(send.collector.child().id()), caught(control.0.id()));
+    let bit = |signal: i32| 1u64 << (signal - 1);
+    assert_ne!(
+        without & bit(libc::SIGTERM),
+        0,
+        "positive control: SIGTERM caught"
+    );
+    assert_eq!(
+        with_leaf, without,
+        "L10: the embedded leaf changed the caught signals ({with_leaf:#x} vs {without:#x})"
+    );
+    let _ = control.0.kill();
+
+    let pid = send.collector.child().id();
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
+    let status = timeout(Duration::from_secs(12), async {
+        loop {
+            if let Some(status) = send.collector.child().try_wait().unwrap() {
+                return status;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "L10: the collector outlived SIGTERM: {}",
+            send.collector_log()
+        )
+    });
+    assert!(status.success(), "L10: {status}: {}", send.collector_log());
+    assert!(
+        send.collector_log().contains("starting graceful drain"),
+        "L10: the leaf did not drain: {}",
+        send.collector_log()
+    );
 }

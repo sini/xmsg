@@ -139,6 +139,8 @@
       {"tests": 8, "desc": "Mission Control remote interrupt and restart switch, node right, node-refusal outcome, decide refusal, mTLS outcome, revalidation and attribution cells"},
       {"tests": 10, "desc": "Mission Control typed-choice switch, decode, row, outcome, binding, submit, entitlement, read, projection and at-rest cells"},
       {"tests": 4, "desc": "send body availability observation tests"},
+      {"tests": 8, "desc": "Mission Control embedded leaf send cells (L1-L7)"},
+      {"tests": 2, "desc": "Mission Control embedded leaf listener and signal cells (L9, L10)", "platforms": ["linux"]},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
