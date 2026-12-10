@@ -172,6 +172,8 @@ export class RosterRenderer {
   private signalsOpen = false;
   /** Set when a conversation selection changes, so focus lands on the rail entry that is now current. */
   private focusCurrentRail = false;
+  /** Set when the Workspace opens a decision: focus that request's Approve once Requests renders. */
+  private focusDecision: string | null = null;
   private treeFocus: string | null = null;
   private typeahead = "";
   private typedAt = 0;
@@ -294,6 +296,12 @@ export class RosterRenderer {
             this.view = view;
             cb.onSelectView(view);
           },
+          onOpenDecision: (node, session, generation) => {
+            this.focusDecision = `${node}:${session}:${generation}`;
+            cb.onSelectTree(node, executorSelection(node, session, generation));
+            this.view = "requests";
+            cb.onSelectView("requests");
+          },
         }));
       } else {
       const shell = el("div", "mc-tree-shell");
@@ -370,6 +378,13 @@ export class RosterRenderer {
         .find((e) => e.dataset[keep] === keepValue)?.focus({ preventScroll: true });
     }
     if (keepSignals) this.liveRoot.querySelector<HTMLElement>(".mc-signals-line")?.focus({ preventScroll: true });
+    if (this.focusDecision && this.view === "requests") {
+      const row = Array.from(this.liveRoot.querySelectorAll<HTMLElement>("[data-executor-request]"))
+        .find((r) => r.dataset.executorRequest === this.focusDecision);
+      this.focusDecision = null;
+      row?.scrollIntoView({ block: "center" });
+      (row?.querySelector<HTMLElement>("[data-decide-action='approve']") ?? row)?.focus({ preventScroll: true });
+    }
     if (this.focusCurrentRail) {
       this.focusCurrentRail = false;
       this.liveRoot.querySelector<HTMLElement>(".mc-convo-rail [aria-current='true'], .mc-ws-rail [aria-current='true']")?.focus({ preventScroll: true });
@@ -1239,6 +1254,10 @@ export class RosterRenderer {
             `${nodeName} · ${sess.session_id}#${sess.generation} · needs approval (${toolLabel}) · ${expiryText}${lastActivity}`,
           );
           row.setAttribute("data-executor-request", `${nodeName}:${sess.session_id}:${sess.generation}`);
+          // The request the Workspace opened is marked, so it reads as the one being decided.
+          const routed = cb.routeSelection;
+          if (routed?.kind === "session" && routed.node === nodeName && routed.session === sess.session_id &&
+              routed.generation === sess.generation) row.classList.add("mc-request-selected");
           row.appendChild(this.sessionLink(nodeName, selection, cb, ["approval", selection.key]));
           const detail = el("button", "mc-btn mc-btn-small", "Node detail");
           detail.type = "button";
@@ -1260,6 +1279,7 @@ export class RosterRenderer {
             const approveBtn = el("button", "mc-btn mc-btn-small", "Approve");
             approveBtn.type = "button";
             approveBtn.setAttribute("data-decide-action", "approve");
+            approveBtn.dataset.action = `Approve ${decideKey}`;
             approveBtn.disabled = busy;
             approveBtn.addEventListener("click", () => {
               onDecide(nodeName, sess.session_id, sess.generation, "approve", pa.tool_label, pa.expires_at, approvalRef);
@@ -1268,6 +1288,7 @@ export class RosterRenderer {
             const denyBtn = el("button", "mc-btn mc-btn-small", "Deny");
             denyBtn.type = "button";
             denyBtn.setAttribute("data-decide-action", "deny");
+            denyBtn.dataset.action = `Deny ${decideKey}`;
             denyBtn.disabled = busy;
             denyBtn.addEventListener("click", () => {
               onDecide(nodeName, sess.session_id, sess.generation, "deny", pa.tool_label, pa.expires_at, approvalRef);

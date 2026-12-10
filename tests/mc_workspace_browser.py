@@ -39,14 +39,22 @@ def nodes():
 
 convo.nodes = nodes
 
-# An approval Mission Control can decide: the executor on the buildbox holds one for fleet-ops-e2.
-DECIDABLE = {**convo.EXECUTOR, "sessions": [*convo.EXECUTOR["sessions"], {
-    "session_id": "ops-session", "generation": 1, "team_id": "ops", "harness": "claude",
-    "repo_identity": "example/ops", "base_revision": "b" * 40, "state": "awaiting_approval",
-    "attention": {"state": "awaiting_approval", "stop_reason": None, "not_supported": [], "refused_permissions": 0,
-                  "pending_approval": {"tool_label": "Bash", "expires_at": NOW + 300, "approval_ref": "ar-1"}},
-    "ready": True, "address": OPS, "observed_at": NOW_MS - 1000, "backend": "tmux",
-}]}
+
+def with_approval(ref):
+    """The buildbox executor holding an approval for fleet-ops-e2: decidable here only with a reference."""
+    pending = {"tool_label": "Bash", "expires_at": NOW + 300, **({"approval_ref": ref} if ref else {})}
+    return {**convo.EXECUTOR, "sessions": [*convo.EXECUTOR["sessions"], {
+        "session_id": "ops-session", "generation": 1, "team_id": "ops", "harness": "claude",
+        "repo_identity": "example/ops", "base_revision": "b" * 40, "state": "awaiting_approval",
+        "attention": {"state": "awaiting_approval", "stop_reason": None, "not_supported": [], "refused_permissions": 0,
+                      "pending_approval": pending},
+        "ready": True, "address": OPS, "observed_at": NOW_MS - 1000, "backend": "tmux",
+    }]}
+
+
+DECIDABLE = with_approval("ar-1")
+UNAVAILABLE = with_approval(None)
+OPS_DECISION = f"{BOX}:ops-session:1"
 
 
 class WorkspaceFixture(Fixture):
@@ -68,6 +76,19 @@ class WorkspaceFixture(Fixture):
             super().reply(conn, msg)
         finally:
             convo.ws_send_text = send
+
+
+class executor:
+    """Serve a different synthetic executor snapshot for the length of a `with` block."""
+
+    def __init__(self, snapshot):
+        self.snapshot = snapshot
+
+    def __enter__(self):
+        self.saved, convo.EXECUTOR = convo.EXECUTOR, self.snapshot
+
+    def __exit__(self, *_):
+        convo.EXECUTOR = self.saved
 
 
 def key(node, eid):
@@ -105,7 +126,6 @@ def cell_shared_selection(browser, origin, fx):
         agent(page, WS1, ORCH).click()
         pane_is(page, WS1, ORCH)
         assert f"#/workspace/agent/{WS1}/" in page.url, page.url
-        # Switching view keeps the selection, both ways, and a reload restores it.
         page.locator("[data-mc-view='conversations']").click()
         expect(page.locator(".mc-convo-main")).to_have_attribute("data-timeline-for", pane_for(WS1, ORCH))
         assert f"#/conversations/agent/{WS1}/" in page.url, page.url
@@ -114,7 +134,6 @@ def cell_shared_selection(browser, origin, fx):
         pane_is(page, BOX, OPS)
         page.reload(wait_until="domcontentloaded")
         pane_is(page, BOX, OPS)
-        # Existing deep links keep working.
         page.goto(f"{origin}/#/fleet/agent/{BOX}/{BUILD}", wait_until="domcontentloaded")
         expect(page.locator("[data-session-panel='endpoint'] h2")).to_have_text("nix-config-b5")
         page.locator("[data-mc-view='workspace']").click()
@@ -123,6 +142,44 @@ def cell_shared_selection(browser, origin, fx):
             text = page.locator(sel).inner_text()
             assert not UUID_RE.search(text), f"UUID visible in {sel}: {text[:400]}"
         assert not page.errors, page.errors
+    finally:
+        context.close()
+
+
+def cell_host_kept(browser, origin, fx):
+    """The host workspace and the session survive a round trip through another view."""
+    context, page = open_page(browser, origin)
+    try:
+        page.locator(".mc-ws-host[data-workspace='buildbox']").click()
+        agent(page, BOX, BUILD).click()
+        page.locator("[data-mc-view='conversations']").click()
+        expect(page.locator(".mc-convo-main")).to_have_attribute("data-timeline-for", pane_for(BOX, BUILD))
+        page.locator("[data-mc-view='workspace']").click()
+        expect(page.locator(".mc-ws-host[data-workspace='buildbox']")).to_have_attribute("aria-pressed", "true")
+        expect(page.locator(".mc-ws-rail [data-ws-agent]")).to_have_count(2)
+        pane_is(page, BOX, BUILD)
+    finally:
+        context.close()
+
+
+def cell_needs_in_list(browser, origin, fx):
+    """Each row says what the session needs, in plain words, with how fresh that is."""
+    context, page = open_page(browser, origin)
+    try:
+        want = {
+            (WS1, ORCH): ("working", "Working"),
+            (BOX, BUILD): ("background", "Waiting on background work"),
+            (WS1, REVIEW): ("idle", "Idle"),
+            (BOX, OPS): ("answer", "Still open: permission request"),
+            (LAP, TRAVEL): ("lost", "Lost contact"),
+            (WS1, SILENT): ("unknown", "No activity reported"),
+        }
+        for (node, eid), (need, text) in want.items():
+            row = agent(page, node, eid)
+            expect(row).to_have_attribute("data-need", need)
+            expect(row.locator(".mc-ws-need")).to_have_text(re.compile("^" + re.escape(text) + r"( · \d+[smh])?$"))
+        expect(page.locator("[data-fleet-freshness]")).to_have_text(
+            re.compile(r"^8 sessions on 3 hosts · newest report \d+s ago · 2 lost contact$"))
     finally:
         context.close()
 
@@ -150,7 +207,6 @@ def cell_states(browser, origin, fx):
         work = page.locator("[data-background-work]")
         expect(work).to_have_attribute("data-background-work", "1")
         expect(work).to_have_text("1 running · 1 awaiting background work")
-        # Task context is shown when reported and called unknown when not, never inferred.
         agent(page, WS1, ORCH).click()
         expect(page.locator("[data-task]")).to_have_text("Task: Conversations preview")
         agent(page, WS1, REVIEW).click()
@@ -159,18 +215,18 @@ def cell_states(browser, origin, fx):
         context.close()
 
 
-def cell_stale_never_attention(browser, origin, fx):
-    """A stale session whose last report was blocked is not attention; its last report is shown apart."""
+def cell_not_blockers(browser, origin, fx):
+    """Idle, background work and lost contact are never blockers; a stale session's last report is shown apart."""
     context, page = open_page(browser, origin, f"#/workspace/agent/{LAP}/{TRAVEL}")
     try:
         pane_is(page, LAP, TRAVEL)
         expect(page.locator("[data-needs-jump]")).to_have_attribute("data-needs-jump", "1")
-        expect(agent(page, LAP, TRAVEL)).to_have_attribute("data-session-status", "offline")
+        expect(page.locator(".mc-ws-row-blocked")).to_have_count(1)
         expect(page.locator(".mc-ws-pane [data-request-card]")).to_have_count(0)
         expect(page.locator("[data-last-observed]")).to_have_text("last observed needs input")
-        # Background work is not attention either.
-        agent(page, BOX, BUILD).click()
-        expect(page.locator(".mc-ws-pane [data-request-card]")).to_have_count(0)
+        for node, eid in ((BOX, BUILD), (WS1, REVIEW), (WS1, ORCH), (WS1, SILENT)):
+            agent(page, node, eid).click()
+            expect(page.locator(".mc-ws-pane [data-request-card]")).to_have_count(0)
     finally:
         context.close()
 
@@ -185,6 +241,7 @@ def cell_needs_jump(browser, origin, fx):
         expect(jump).to_have_attribute("aria-pressed", "true")
         pane_is(page, BOX, OPS)
         expect(page.locator(".mc-ws-rail [data-ws-agent]")).to_have_count(1)
+        expect(page.locator("[data-fleet-freshness]")).to_contain_text("Showing 1 of 8 sessions")
         page.wait_for_timeout(1200)  # focus survives the once-a-second re-render
         assert page.evaluate("document.activeElement.dataset.requestCard") == "", "focus is not on the request card"
         page.locator("[data-needs-jump]").click()
@@ -193,51 +250,68 @@ def cell_needs_jump(browser, origin, fx):
         context.close()
 
 
-def cell_request_card(browser, origin, fx):
-    """One amber card; it offers Requests only when Mission Control can decide the item."""
-    context, page = open_page(browser, origin, f"#/workspace/agent/{BOX}/{OPS}")
-    try:
-        card = page.locator(".mc-ws-pane [data-request-card]")
-        expect(card).to_have_count(1)
-        expect(card).to_contain_text("Needs permission")
-        expect(card).to_contain_text(re.compile(r"since \d\d:\d\d UTC \(2m ago\) · verified 2m ago"))
-        expect(card.locator("[data-request-cta]")).to_have_attribute("data-request-cta", "none")
-        expect(page.locator(".mc-ws-thread .mc-request-banner")).to_have_count(0)
-        agent(page, WS1, ORCH).click()
-        expect(page.locator(".mc-ws-pane [data-request-card]")).to_have_count(0)
-        expect(page.locator(".mc-ws-pane")).not_to_contain_text("Waiting on a person")
-    finally:
-        context.close()
-    convo.EXECUTOR, saved = DECIDABLE, convo.EXECUTOR
-    context, page = open_page(browser, origin, f"#/workspace/agent/{BOX}/{OPS}")
-    try:
-        cta = page.locator(".mc-ws-pane [data-request-cta='requests']")
-        expect(cta).to_have_text("Open Requests")
-        cta.focus()
-        page.keyboard.press("Enter")
-        expect(page.locator("[data-mc-view='requests']")).to_have_attribute("aria-pressed", "true")
-    finally:
-        convo.EXECUTOR = saved
-        context.close()
+def cell_decide_one_click(browser, origin, fx):
+    """An approval this browser can decide is one click from the list into its Requests row."""
+    with executor(DECIDABLE):
+        context, page = open_page(browser, origin)
+        try:
+            expect(agent(page, BOX, OPS)).to_have_attribute("data-need", "decide")
+            expect(agent(page, BOX, OPS).locator(".mc-ws-need")).to_contain_text("Needs your decision: approval for Bash")
+            decide = page.locator(f"[data-row-decide='{key(BOX, OPS)}']")
+            decide.focus()
+            page.keyboard.press("Enter")
+            expect(page.locator("[data-mc-view='requests']")).to_have_attribute("aria-pressed", "true")
+            row = page.locator(f"[data-executor-request='{OPS_DECISION}']")
+            expect(row).to_have_class(re.compile(r"\bmc-request-selected\b"))
+            page.wait_for_timeout(1200)  # focus survives the once-a-second re-render
+            assert page.evaluate("document.activeElement.dataset.decideAction") == "approve", "focus is not on Approve"
+            # Back in the Workspace, the executor selection still names the same session.
+            page.locator("[data-mc-view='workspace']").click()
+            pane_is(page, BOX, OPS)
+            expect(page.locator(".mc-ws-pane [data-request-cta]")).to_have_attribute("data-request-cta", "decide")
+        finally:
+            context.close()
 
 
-def cell_read_only_fallback(browser, origin, fx):
+def cell_answer_in_session(browser, origin, fx):
+    """With no decision surface, the row and card say the request is still open and is answered in the session."""
+    for snapshot in (convo.EXECUTOR, UNAVAILABLE):
+        with executor(snapshot):
+            context, page = open_page(browser, origin, f"#/workspace/agent/{BOX}/{OPS}")
+            try:
+                expect(page.locator(f"[data-row-decide='{key(BOX, OPS)}']")).to_have_count(0)
+                expect(page.locator(f"[data-row-answer='{key(BOX, OPS)}']")).to_have_text("Answer in the session (still open)")
+                card = page.locator(".mc-ws-pane [data-request-card]")
+                expect(card).to_have_count(1)
+                expect(card.locator("[data-request-cta]")).to_have_text(
+                    "Still open. Mission Control cannot answer this request: answer it in the session.")
+                expect(card).to_contain_text(re.compile(r"verified \d+[sm] ago"))
+                expect(page.locator(".mc-ws-thread .mc-request-banner")).to_have_count(0)
+            finally:
+                context.close()
+
+
+def cell_sources(browser, origin, fx):
+    """The live transcript and the xmsg conversation are labelled as separate sources."""
     context, page = open_page(browser, origin, f"#/workspace/agent/{WS1}/{ORCH}")
     try:
-        for node, eid in ((WS1, ORCH), (BOX, BUILD)):
-            agent(page, node, eid).click()
-            note = page.locator(".mc-ws-pane [data-attachment-fallback]")
-            expect(note).to_have_attribute("data-attachment-fallback", "read-only")
-            expect(note).to_have_text("No live transcript · xmsg messages only")
-            expect(page.locator(".mc-ws-pane pre, .mc-ws-pane .mc-pane")).to_have_count(0)
+        transcript = page.locator(".mc-ws-pane [data-source='transcript']")
+        expect(transcript.locator(".mc-ws-source")).to_have_text("Live transcript")
+        expect(transcript.locator("[data-attachment-fallback]")).to_have_attribute("data-attachment-fallback", "read-only")
+        expect(transcript.locator("[data-attachment-fallback]")).to_have_text(
+            "Not available for this session: transcript access is not granted to this browser.")
+        xmsg = page.locator(".mc-ws-pane [data-source='xmsg']")
+        expect(xmsg.locator(".mc-ws-source")).to_contain_text("xmsg conversation")
+        expect(xmsg.locator(".mc-bubble").first).to_be_visible()
+        expect(page.locator(".mc-ws-pane pre, .mc-ws-pane .mc-pane")).to_have_count(0)
         expect(page.locator(".mc-ws-pane [data-capability='terminal_input']")).to_have_attribute("data-available", "false")
     finally:
         context.close()
-    # Positive control: with a transcript capability, the same pane points at it instead.
     fx.extra_caps = ["harness_transcript"]
     context, page = open_page(browser, origin, f"#/workspace/agent/{WS1}/{ORCH}")
     try:
-        expect(page.locator(".mc-ws-pane [data-attachment-fallback]")).to_have_attribute("data-attachment-fallback", "fleet")
+        expect(page.locator("[data-source='transcript'] [data-attachment-fallback]")).to_have_attribute(
+            "data-attachment-fallback", "fleet")
     finally:
         fx.extra_caps = []
         context.close()
@@ -281,16 +355,20 @@ def cell_composer_viewer(browser, origin, fx):
     fx.send_mode, fx.viewer = "admit", True
     before = len(fx.frames)
     try:
-        context, page = open_page(browser, origin, f"#/workspace/agent/{WS1}/{ORCH}")
-        try:
-            pane_is(page, WS1, ORCH)
-            page.wait_for_timeout(1200)
-            expect(page.locator(".mc-ws-pane [data-composer], .mc-ws-pane textarea")).to_have_count(0)
-            expect(page.locator(".mc-ws-thread [data-empty-state='hidden']")).to_contain_text("observers do not receive")
-            expect(page.locator("[data-task]")).to_have_attribute("data-task", "hidden")
-            assert not [f for f in fx.frames[before:] if f.get("verb") == "send"]
-        finally:
-            context.close()
+        with executor(DECIDABLE):
+            context, page = open_page(browser, origin, f"#/workspace/agent/{WS1}/{ORCH}")
+            try:
+                pane_is(page, WS1, ORCH)
+                page.wait_for_timeout(1200)
+                expect(page.locator(".mc-ws-pane [data-composer], .mc-ws-pane textarea")).to_have_count(0)
+                expect(page.locator(".mc-ws-thread [data-empty-state='hidden']")).to_contain_text("observers do not receive")
+                expect(page.locator("[data-task]")).to_have_attribute("data-task", "hidden")
+                # A viewer sees who is waiting, never a decision or an instruction to answer.
+                expect(agent(page, BOX, OPS)).to_have_attribute("data-need", "waiting")
+                expect(page.locator("[data-row-decide], [data-row-answer]")).to_have_count(0)
+                assert not [f for f in fx.frames[before:] if f.get("verb") == "send"]
+            finally:
+                context.close()
     finally:
         fx.send_mode, fx.viewer = None, False
 
@@ -319,7 +397,7 @@ def cell_keyboard(browser, origin, fx):
 
 
 def cell_portrait(browser, origin, fx):
-    """Portrait: no rail, a 44px picker, a full-width pane; the tab strip keeps the current tab whole."""
+    """Portrait tablet: no rail, a 44px picker, a full-width pane; the tab strip keeps the current tab whole."""
     context, page = open_page(browser, origin, viewport={"width": 820, "height": 1180}, has_touch=True)
     try:
         expect(page.locator(".mc-ws-rail")).to_be_hidden()
@@ -331,6 +409,7 @@ def cell_portrait(browser, origin, fx):
             agent(page, WS1, name).tap()
             pane_is(page, WS1, name)
             expect(page.locator(".mc-ws-rail")).to_be_hidden()
+        expect(page.locator("[data-ws-back]")).to_be_hidden()
         heights = page.locator("[data-ws-picker], [role='tab'], .mc-ws-host, [data-needs-jump]").evaluate_all(
             "bs => bs.map(b => b.getBoundingClientRect().height)")
         assert min(heights) >= 44, heights
@@ -347,10 +426,41 @@ def cell_portrait(browser, origin, fx):
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "horizontal page scroll"
     finally:
         context.close()
-    context, page = open_page(browser, origin, f"#/workspace/agent/{BOX}/{OPS}", viewport={"width": 390, "height": 844})
+
+
+def cell_phone(browser, origin, fx):
+    """Phone: one pane at a time, with a clear way back to every session."""
+    context, page = open_page(browser, origin, f"#/workspace/agent/{BOX}/{OPS}",
+                              viewport={"width": 390, "height": 844}, has_touch=True)
     try:
+        pane_is(page, BOX, OPS)
+        expect(page.locator(".mc-ws-pane")).to_be_visible()
+        expect(page.locator(".mc-ws-rail")).to_be_hidden()
+        expect(page.locator(".mc-ws-bar")).to_be_hidden()
+        expect(page.locator("[data-ws-picker]")).to_be_hidden()
+        back = page.locator("[data-ws-back]")
+        expect(back).to_be_visible()
+        assert back.bounding_box()["height"] >= 44
+        back.tap()
+        expect(page.locator(".mc-ws-rail")).to_be_visible()
+        expect(page.locator(".mc-ws-pane")).to_be_hidden()
+        rail = page.locator(".mc-ws-rail").bounding_box()
+        assert rail["width"] >= 390 - 2 * 10 - 2, rail
+        agent(page, WS1, REVIEW).tap()
+        pane_is(page, WS1, REVIEW)
         expect(page.locator(".mc-ws-rail")).to_be_hidden()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "horizontal page scroll at 390"
+        # Sessions opened by link (one hash change renders twice) still bring their tab into view.
+        for target in (f"{BOX}/{BUILD}", f"{WS1}/{ORCH}"):
+            page.goto(f"{origin}/#/workspace/agent/{target}")
+        pane_is(page, WS1, ORCH)
+        page.wait_for_timeout(300)
+        strip, cur = page.evaluate("""() => {
+            const s = document.querySelector('.mc-ws-tabs').getBoundingClientRect();
+            const c = document.querySelector('.mc-ws-tabwrap-current').getBoundingClientRect();
+            return [[s.left, s.right], [c.left, c.right]];
+        }""")
+        assert strip[0] - 1 <= cur[0] and cur[1] <= strip[1] + 1, ("current tab clipped", strip, cur)
     finally:
         context.close()
 
@@ -362,11 +472,12 @@ def cell_first_message(browser, origin, fx):
         first = page.locator(".mc-ws-thread .mc-bubble").first
         expect(first).to_be_visible()
         top = first.bounding_box()["y"]
-        assert top < 480, f"first message at y={top}"
+        assert top < 520, f"first message at y={top}"
         print(f"    first message at y={top:.0f}")
-        # Wide screens keep the rail; the picker is for portrait only.
+        # Wide screens keep the rail; the picker and the back button are for narrow ones.
         expect(page.locator(".mc-ws-rail")).to_be_visible()
         expect(page.locator("[data-ws-picker]")).to_be_hidden()
+        expect(page.locator("[data-ws-back]")).to_be_hidden()
     finally:
         context.close()
 
@@ -375,54 +486,73 @@ SIZES = (("phone-390x844", (390, 844)), ("tablet-portrait-820x1180", (820, 1180)
          ("tablet-landscape-1180x820", (1180, 820)), ("desktop-1440x900", (1440, 900)))
 
 
-def screenshots(browser, origin, fx, out: Path):
+def screenshots(browser, origin, fx, out: Path, prefix: str):
+    """Owner (idle, a blocker it can decide, one it cannot) and viewer, every size, both themes."""
     out.mkdir(parents=True, exist_ok=True)
-    for old in out.glob("*.png"):
+    for old in out.glob(f"{prefix}*.png"):
         old.unlink()
+    shot = lambda page, name: page.screenshot(path=str(out / f"{prefix}{name}.png"), full_page=True)  # noqa: E731
     for scheme in ("dark", "light"):
-        for name, (w, h) in SIZES:
-            fx.send_mode = "admit"  # an owner's view: the composer shows at the Claude session
-            context, page = open_page(browser, origin, f"#/workspace/agent/{WS1}/{REVIEW}",
-                                      viewport={"width": w, "height": h}, color_scheme=scheme, reduced_motion="reduce")
+        for size, (w, h) in SIZES:
+            ctx = {"viewport": {"width": w, "height": h}, "color_scheme": scheme, "reduced_motion": "reduce"}
+            fx.send_mode = "admit"
+            context, page = open_page(browser, origin, f"#/workspace/agent/{WS1}/{REVIEW}", **ctx)
             try:
-                for target in (BUILD, ORCH):
-                    page.goto(f"{origin}/#/workspace/agent/{BOX if target == BUILD else WS1}/{target}")
-                    page.wait_for_timeout(300)
+                page.goto(f"{origin}/#/workspace/agent/{BOX}/{BUILD}")
+                page.wait_for_timeout(300)
+                page.goto(f"{origin}/#/workspace/agent/{WS1}/{ORCH}")
                 thread = page.locator(".mc-ws-thread")
                 thread.get_by_role("button", name="Show text").first.click()
                 expect(thread).to_contain_text("federation tests")
                 page.evaluate("window.scrollTo(0, 0)")
-                page.screenshot(path=str(out / f"owner-{scheme}-{name}-focused.png"), full_page=True)
-                page.locator("[data-needs-jump]").click()
-                pane_is(page, BOX, OPS)
-                page.evaluate("window.scrollTo(0, 0)")
-                page.screenshot(path=str(out / f"owner-{scheme}-{name}-needs-human.png"), full_page=True)
+                shot(page, f"owner-{scheme}-{size}-working")
+                if w <= 480:
+                    page.locator("[data-ws-back]").click()
+                    page.evaluate("window.scrollTo(0, 0)")
+                    shot(page, f"owner-{scheme}-{size}-list")
+                    page.goto(f"{origin}/#/workspace/agent/{WS1}/{ORCH}")
+                page.goto(f"{origin}/#/workspace/agent/{WS1}/{REVIEW}")
+                pane_is(page, WS1, REVIEW)
+                shot(page, f"owner-{scheme}-{size}-idle")
             finally:
                 context.close()
-            fx.send_mode, fx.viewer = "admit", True
-            context, page = open_page(browser, origin, f"#/workspace/agent/{WS1}/{ORCH}",
-                                      viewport={"width": w, "height": h}, color_scheme=scheme, reduced_motion="reduce")
-            try:
-                pane_is(page, WS1, ORCH)
-                page.screenshot(path=str(out / f"viewer-{scheme}-{name}-focused.png"), full_page=True)
-            finally:
-                fx.viewer = False
-                context.close()
+            for label, snapshot in (("decide", DECIDABLE), ("answer-in-session", convo.EXECUTOR)):
+                with executor(snapshot):
+                    context, page = open_page(browser, origin, f"#/workspace/agent/{BOX}/{OPS}", **ctx)
+                    try:
+                        expect(page.locator(".mc-ws-pane [data-request-card]")).to_have_count(1)
+                        page.evaluate("window.scrollTo(0, 0)")
+                        shot(page, f"owner-{scheme}-{size}-blocker-{label}")
+                    finally:
+                        context.close()
+            fx.viewer = True
+            with executor(DECIDABLE):
+                context, page = open_page(browser, origin, f"#/workspace/agent/{BOX}/{OPS}", **ctx)
+                try:
+                    pane_is(page, BOX, OPS)
+                    shot(page, f"viewer-{scheme}-{size}-blocker")
+                finally:
+                    fx.viewer = False
+                    context.close()
     fx.send_mode = None
 
 
 CELLS = [
     ("selection is shared with Conversations and Fleet through the URL", cell_shared_selection),
+    ("host workspace and session are kept across views", cell_host_kept),
+    ("the list says what each session needs, in plain words, with freshness", cell_needs_in_list),
     ("each state renders with its last verified time, and background work is counted", cell_states),
-    ("stale is never attention, and the last observed state is shown apart", cell_stale_never_attention),
+    ("idle, background and lost contact are never blockers", cell_not_blockers),
     ("needs-a-human jump: filters, opens and focuses the request", cell_needs_jump),
-    ("one request card; Requests offered only when decidable", cell_request_card),
-    ("no transcript or terminal: an honest fallback", cell_read_only_fallback),
+    ("a decidable approval is one click from the list into Requests", cell_decide_one_click),
+    ("no decision surface: answer in the session, still open", cell_answer_in_session),
+    ("live transcript and xmsg conversation are labelled sources", cell_sources),
     ("empty thread: no messages visible to you", cell_empty_thread),
     ("composer: owner at a Claude session only, labelled with the session", cell_composer_owner_claude),
-    ("composer: a viewer gets none", cell_composer_viewer),
+    ("composer: a viewer gets none, and no decision", cell_composer_viewer),
     ("keyboard: rail arrows, tab arrows switch sessions, Delete closes a tab", cell_keyboard),
     ("portrait: picker instead of the rail, full-width pane, whole current tab", cell_portrait),
+    ("phone: one pane with a way back to every session", cell_phone),
     ("tablet landscape: the first message is high on screen", cell_first_message),
 ]
 
@@ -432,6 +562,7 @@ def main():
     parser.add_argument("--chromium", required=True)
     parser.add_argument("--assets-dir", type=Path, required=True)
     parser.add_argument("--screenshots", type=Path)
+    parser.add_argument("--prefix", default="", help="file name prefix for --screenshots")
     parser.add_argument("--only", help="run the cells whose name contains this text")
     args = parser.parse_args()
     fx = WorkspaceFixture(args.assets_dir)
@@ -454,7 +585,7 @@ def main():
                         failed.append(name)
                         print(f"FAIL {name}: {(str(err) or repr(err)).splitlines()[0][:300]}")
                 if args.screenshots and not failed:
-                    screenshots(browser, origin, fx, args.screenshots)
+                    screenshots(browser, origin, fx, args.screenshots, args.prefix)
                     print(f"screenshots written to {args.screenshots}")
             finally:
                 browser.close()

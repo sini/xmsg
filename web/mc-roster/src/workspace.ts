@@ -1,8 +1,7 @@
 /**
- * The Workspace view: host workspaces, compact named agents grouped by node, tabs of the sessions
- * opened here, and one focused pane for the selected session. It reads the same projection and
- * the same URL selection as Conversations, and reuses its timeline and composer; it adds no data,
- * no verb and no permission.
+ * The Workspace view: scan every session for what it needs, act on a blocker in one step, and
+ * work in one focused pane. It reads the same projection and the same URL selection as
+ * Conversations, and reuses its timeline and composer; it adds no data, no verb and no permission.
  */
 import { el, listAgents, statusDot, type Agent, type ConversationCallbacks, type ConversationsView } from "./conversations.ts";
 import { formatAgeMs } from "./projection.ts";
@@ -43,9 +42,64 @@ export function workspaceAgent(store: RosterStore, agents: readonly Agent[], sel
   return row?.address ? agents.find((a) => a.node === sel.node && a.id === row.address) : undefined;
 }
 
-/** Who needs a person now. Background work and stale or unavailable sessions never count. */
-export function needsHuman(agents: readonly Agent[]): Agent[] {
-  return agents.filter((a) => a.status.status === "needs_human");
+export interface Blocker {
+  /** Plain words: "permission request", "approval for Bash". */
+  what: string;
+  since?: number;
+  /** Set only when this browser can decide it in Requests. */
+  decide?: { session: string; generation: number };
+}
+
+function executorFor(store: RosterStore, agent: Agent, viewer: boolean) {
+  const view = !viewer && store.capabilities.includes("executor") ? store.executors.get(agent.node) : undefined;
+  return { executor: view?.sessions.find((row) => row.address === agent.id), live: view?.available.state === "ok" };
+}
+
+/**
+ * What a session is waiting on a person for, if anything. Only a live reading counts: background
+ * work, idle, a stale node (transport loss) and an unreported session are never blockers.
+ */
+export function blockerOf(store: RosterStore, agent: Agent, viewer: boolean, serverNow: number): Blocker | null {
+  if (agent.status.status === "offline" || agent.status.status === "unknown") return null;
+  const items: string[] = [];
+  let since: number | undefined;
+  for (const r of store.attention.values()) {
+    if (r.node !== agent.node || r.endpoint !== agent.id || (r.kind !== "blocked_input" && r.kind !== "blocked_permission")) continue;
+    items.push(r.kind === "blocked_input" ? "input request" : "permission request");
+    since = Math.min(since ?? r.since, r.since);
+  }
+  const { executor, live } = executorFor(store, agent, viewer);
+  const approval = executor?.attention.state === "awaiting_approval" ? executor.attention.pending_approval : undefined;
+  if (executor?.attention.state === "awaiting_approval") items.unshift(`approval for ${approval?.tool_label ?? "a tool"}`);
+  const onboarding = formatAttentionBlocked(executor?.attention.blocked);
+  if (onboarding) items.push(onboarding.replace(/^Needs owner: /, ""));
+  if (items.length === 0 && agent.status.status === "needs_human") items.push(agent.status.label.replace(/^needs /, "") + " request");
+  if (items.length === 0) return null;
+  const decidable = executor && live && approval?.approval_ref && approval.expires_at * 1000 > serverNow &&
+    store.capabilities.includes("commands");
+  return {
+    what: [...new Set(items)].join(", "),
+    since,
+    decide: decidable ? { session: executor.session_id, generation: executor.generation } : undefined,
+  };
+}
+
+export type Need = "decide" | "answer" | "waiting" | "working" | "background" | "idle" | "lost" | "ended" | "unknown";
+
+/** What a session needs, in plain words, for the list. */
+export function needOf(agent: Agent, blocker: Blocker | null, viewer: boolean): { need: Need; text: string } {
+  if (blocker) {
+    if (blocker.decide) return { need: "decide", text: `Needs your decision: ${blocker.what}` };
+    return viewer ? { need: "waiting", text: `Waiting on a person: ${blocker.what}` }
+      : { need: "answer", text: `Still open: ${blocker.what}` };
+  }
+  switch (agent.status.status) {
+    case "running": return { need: "working", text: "Working" };
+    case "background": return { need: "background", text: "Waiting on background work" };
+    case "idle": return { need: "idle", text: agent.status.label === "idle" ? "Idle" : "Idle, scheduled wake" };
+    case "offline": return agent.status.label === "ended" ? { need: "ended", text: "Ended" } : { need: "lost", text: "Lost contact" };
+    default: return { need: "unknown", text: "No activity reported" };
+  }
 }
 
 export function attachmentList(attachments: readonly Attachment[]): HTMLElement {
@@ -63,6 +117,8 @@ export function attachmentList(attachments: readonly Attachment[]): HTMLElement 
 export interface WorkspaceCallbacks extends ConversationCallbacks {
   /** Switch view, keeping the selection. */
   onOpenView: (view: View) => void;
+  /** Open the Requests row that decides this executor session's approval. */
+  onOpenDecision: (node: string, session: string, generation: number) => void;
   paneNodes: ReadonlySet<string>;
 }
 
@@ -75,10 +131,12 @@ function ago(serverNow: number, at: number): string {
 export class WorkspaceView {
   /** The host workspace shown in the list; null shows every host. */
   private workspace: string | null = null;
-  /** Show only the sessions that need a person. */
+  /** Show only the sessions waiting on a person. */
   private needsOnly = false;
-  /** The compact session picker (narrow screens) is open. */
+  /** The compact session picker (portrait tablet) is open. */
   private pickerOpen = false;
+  /** Phone: show the session list instead of the focused pane. */
+  private phoneList = false;
   /** Sessions opened here, oldest first; kept only while the grant still shows them. */
   private tabs: string[] = [];
   private lastSelected: string | null = null;
@@ -101,29 +159,47 @@ export class WorkspaceView {
       if (!this.tabs.includes(k)) this.tabs.push(k);
       // A new selection shows its own workspace; choosing another workspace afterwards is kept.
       if (k !== this.lastSelected && this.workspace !== null) this.workspace = agent.host;
+      if (k !== this.lastSelected) this.phoneList = false;
       this.lastSelected = k;
     }
     this.tabs = this.tabs.filter((k) => byKey.has(k));
     while (this.tabs.length > MAX_TABS) this.tabs.splice(this.tabs.findIndex((k) => k !== this.lastSelected), 1);
     const groups = groupWorkspaces(agents);
     if (this.workspace !== null && !groups.some((g) => g.host === this.workspace)) this.workspace = null;
-    const needs = needsHuman(agents);
+    const blockers = new Map(agents.map((a) => [a, blockerOf(store, a, cb.viewer, cb.serverNow)]));
+    const needs = agents.filter((a) => blockers.get(a));
     if (needs.length === 0) this.needsOnly = false;
 
-    const shell = el("div", this.pickerOpen ? "mc-ws mc-ws-picker-open" : "mc-ws");
+    const classes = ["mc-ws"];
+    if (this.pickerOpen) classes.push("mc-ws-picker-open");
+    // Phone: one pane at a time, the list or the selected session.
+    if (!agent || this.phoneList) classes.push("mc-ws-phone-list");
+    const shell = el("div", classes.join(" "));
     shell.dataset.mcWorkspace = "";
     shell.appendChild(this.renderBar(agents, groups, needs, cb));
     shell.appendChild(this.renderPicker(agent, cb));
-    shell.appendChild(this.renderRail(groups, needs, agent, cb));
+    shell.appendChild(this.renderRail(groups, agents, needs, blockers, agent, cb));
     const main = el("section", "mc-ws-main");
     main.setAttribute("aria-label", "Focused session");
+    if (agent) {
+      const back = el("button", "mc-ws-back", "← All sessions");
+      back.type = "button";
+      back.dataset.wsBack = "";
+      back.dataset.railKey = "ws-back";
+      back.addEventListener("click", () => {
+        this.phoneList = true;
+        cb.rerender();
+        document.querySelector<HTMLElement>(".mc-ws-rail [aria-current='true']")?.focus({ preventScroll: true });
+      });
+      main.appendChild(back);
+    }
     main.appendChild(this.renderTabs(byKey, agent, cb));
-    main.appendChild(this.renderPane(store, agents, agent, cb));
+    main.appendChild(this.renderPane(store, agents, agent, agent ? blockers.get(agent) ?? null : null, cb));
     shell.appendChild(main);
     return shell;
   }
 
-  /** Host workspaces, the jump to whoever needs a person, and what is moving. */
+  /** Host workspaces, the jump to whoever is waiting on a person, and what is moving. */
   private renderBar(agents: Agent[], groups: WorkspaceGroup[], needs: Agent[], cb: WorkspaceCallbacks): HTMLElement {
     const bar = el("nav", "mc-ws-bar");
     bar.setAttribute("aria-label", "Host workspaces");
@@ -133,18 +209,19 @@ export class WorkspaceView {
       jump.dataset.needsJump = String(needs.length);
       jump.dataset.railKey = "needs-jump";
       jump.setAttribute("aria-pressed", String(this.needsOnly));
-      jump.title = this.needsOnly ? "Show every session" : "Show only sessions that need a person, and open the first";
+      jump.title = this.needsOnly ? "Show every session" : "Show only sessions waiting on a person, and open the first";
       jump.addEventListener("click", () => {
         this.needsOnly = !this.needsOnly;
         if (!this.needsOnly) return cb.rerender();
         this.workspace = null;
+        this.phoneList = false;
         const current = needs.find((a) => key(a) === this.lastSelected) ?? needs[0];
         cb.onSelectAgent(current.node, current.id);
         document.querySelector<HTMLElement>("[data-request-card]")?.focus({ preventScroll: true });
       });
       bar.appendChild(jump);
     } else {
-      const none = el("span", "mc-ws-needs-none", "No one needs a human");
+      const none = el("span", "mc-ws-needs-none", "No one is waiting on a person");
       none.dataset.needsJump = "0";
       bar.appendChild(none);
     }
@@ -178,7 +255,7 @@ export class WorkspaceView {
     return bar;
   }
 
-  /** Narrow screens: one 44px control that opens the session list at full width. */
+  /** Portrait tablet: one 44px control that opens the session list at full width. */
   private renderPicker(selected: Agent | undefined, cb: WorkspaceCallbacks): HTMLElement {
     const b = el("button", "mc-ws-picker");
     b.type = "button";
@@ -195,9 +272,28 @@ export class WorkspaceView {
     return b;
   }
 
-  private renderRail(groups: WorkspaceGroup[], needs: Agent[], selected: Agent | undefined, cb: WorkspaceCallbacks): HTMLElement {
+  /** How fresh the list is, and how much of the fleet it shows: never a bare empty list. */
+  private freshness(agents: Agent[], shown: number, cb: WorkspaceCallbacks): HTMLElement {
+    const times = agents.map((a) => a.status.verifiedAt).filter((t): t is number => t !== undefined);
+    const hosts = new Set(agents.map((a) => a.host)).size;
+    const lost = agents.filter((a) => a.status.status === "offline" && a.status.label !== "ended").length;
+    const parts = [
+      shown === agents.length ? `${agents.length} session${agents.length === 1 ? "" : "s"} on ${hosts} host${hosts === 1 ? "" : "s"}`
+        : `Showing ${shown} of ${agents.length} sessions`,
+      times.length ? `newest report ${ago(cb.serverNow, Math.max(...times))}` : "no activity reported yet",
+    ];
+    if (lost) parts.push(`${lost} lost contact`);
+    const p = el("p", "mc-ws-freshness", parts.join(" · "));
+    p.dataset.fleetFreshness = String(agents.length);
+    return p;
+  }
+
+  private renderRail(
+    groups: WorkspaceGroup[], agents: Agent[], needs: Agent[], blockers: Map<Agent, Blocker | null>,
+    selected: Agent | undefined, cb: WorkspaceCallbacks,
+  ): HTMLElement {
     const rail = el("nav", "mc-ws-rail");
-    rail.setAttribute("aria-label", "Agents by host");
+    rail.setAttribute("aria-label", "Sessions by host");
     rail.addEventListener("keydown", (event) => {
       if (event.key === "Escape" && this.pickerOpen) {
         event.preventDefault();
@@ -213,7 +309,8 @@ export class WorkspaceView {
       event.preventDefault();
       items[Math.max(0, Math.min(items.length - 1, at + (event.key === "ArrowDown" ? 1 : -1)))].focus();
     });
-    if (this.needsOnly) rail.appendChild(el("p", "mc-ws-filter-note", "Showing only sessions that need a person."));
+    const list = el("div", "mc-ws-groups");
+    if (this.needsOnly) list.appendChild(el("p", "mc-ws-filter-note", "Showing only sessions waiting on a person."));
     let count = 0;
     for (const g of groups) {
       if (this.workspace !== null && g.host !== this.workspace) continue;
@@ -221,41 +318,63 @@ export class WorkspaceView {
       section.dataset.host = g.host;
       section.appendChild(el("h3", "mc-rail-head", g.host));
       for (const n of g.nodes) {
-        const list = el("ul", "mc-rail-list");
+        const ul = el("ul", "mc-rail-list");
         for (const a of n.agents) {
           if (this.needsOnly && !needs.includes(a)) continue;
-          const li = el("li");
-          const b = el("button", "mc-rail-item mc-ws-agent");
-          b.type = "button";
-          b.dataset.wsAgent = key(a);
-          b.dataset.railKey = JSON.stringify(["ws-agent", a.node, a.id]);
-          b.dataset.sessionStatus = a.status.status;
-          b.setAttribute("aria-current", String(selected === a));
-          b.setAttribute("aria-label", `${a.name}, ${a.harness}, ${describeStatus(a.status, cb.serverNow)}`);
-          const top = el("span", "mc-rail-top");
-          top.append(statusDot(a.status), el("span", "mc-rail-name", a.name), el("span", "mc-ws-harness", a.harness));
-          const age = a.status.verifiedAt !== undefined ? ` · ${formatAgeMs(cb.serverNow - a.status.verifiedAt)}` : "";
-          b.append(top, el("span", "mc-rail-sub", `${a.status.label}${age}`));
-          b.addEventListener("click", () => {
-            this.pickerOpen = false;
-            cb.onSelectAgent(a.node, a.id);
-          });
-          li.appendChild(b);
-          list.appendChild(li);
+          ul.appendChild(this.renderRow(a, blockers.get(a) ?? null, selected, cb));
         }
-        if (!list.childElementCount) continue;
-        count += list.childElementCount;
+        if (!ul.childElementCount) continue;
+        count += ul.childElementCount;
         if (g.nodes.length > 1 || n.node !== g.host) section.appendChild(el("p", "mc-ws-node mc-mono", n.node));
-        section.appendChild(list);
+        section.appendChild(ul);
       }
-      if (section.childElementCount > 1) rail.appendChild(section);
+      if (section.childElementCount > 1) list.appendChild(section);
     }
-    if (count === 0) {
-      const p = el("p", "mc-empty-state", "No agents visible to you: no node in your grant reports a session.");
+    rail.append(this.freshness(agents, count, cb), list);
+    if (agents.length === 0) {
+      const p = el("p", "mc-empty-state", "No sessions visible to you: no node in your grant reports one.");
       p.dataset.emptyState = "hidden";
       rail.appendChild(p);
     }
     return rail;
+  }
+
+  /** One session: its name, harness, and what it needs; a blocker carries its one next step. */
+  private renderRow(a: Agent, blocker: Blocker | null, selected: Agent | undefined, cb: WorkspaceCallbacks): HTMLElement {
+    const { need, text } = needOf(a, blocker, cb.viewer);
+    const li = el("li", blocker ? "mc-ws-row mc-ws-row-blocked" : "mc-ws-row");
+    const b = el("button", "mc-rail-item mc-ws-agent");
+    b.type = "button";
+    b.dataset.wsAgent = key(a);
+    b.dataset.railKey = JSON.stringify(["ws-agent", a.node, a.id]);
+    b.dataset.sessionStatus = a.status.status;
+    b.dataset.need = need;
+    b.setAttribute("aria-current", String(selected === a));
+    b.setAttribute("aria-label", `${a.name}, ${a.harness}, ${text}, ${describeStatus(a.status, cb.serverNow)}`);
+    const top = el("span", "mc-rail-top");
+    top.append(statusDot(a.status), el("span", "mc-rail-name", a.name), el("span", "mc-ws-harness", a.harness));
+    const age = a.status.verifiedAt !== undefined ? ` · ${formatAgeMs(cb.serverNow - a.status.verifiedAt)}` : "";
+    b.append(top, el("span", `mc-rail-sub mc-ws-need mc-ws-need-${need}`, `${text}${age}`));
+    b.addEventListener("click", () => {
+      this.pickerOpen = false;
+      this.phoneList = false;
+      cb.onSelectAgent(a.node, a.id);
+    });
+    li.appendChild(b);
+    if (blocker?.decide) {
+      const d = blocker.decide;
+      const decide = el("button", "mc-btn mc-btn-small mc-ws-row-action", "Decide in Requests");
+      decide.type = "button";
+      decide.dataset.rowDecide = key(a);
+      decide.dataset.railKey = JSON.stringify(["ws-decide", a.node, a.id]);
+      decide.addEventListener("click", () => cb.onOpenDecision(a.node, d.session, d.generation));
+      li.appendChild(decide);
+    } else if (blocker && !cb.viewer) {
+      const answer = el("p", "mc-ws-row-answer", "Answer in the session (still open)");
+      answer.dataset.rowAnswer = key(a);
+      li.appendChild(answer);
+    }
+    return li;
   }
 
   /** Fast switching between the sessions opened here: arrows move and select, Delete closes. */
@@ -309,6 +428,8 @@ export class WorkspaceView {
     const shownFor = selected ? key(selected) : null;
     const wrapNow: HTMLElement | null = current;
     queueMicrotask(() => {
+      // One task can render twice; only the strip still on the page counts.
+      if (!strip.isConnected) return;
       strip.scrollLeft = this.tabScroll;
       if (wrapNow && shownFor !== this.tabShownFor) {
         const left = wrapNow.offsetLeft;
@@ -333,7 +454,9 @@ export class WorkspaceView {
     cb.onSelectAgent(node, id);
   }
 
-  private renderPane(store: RosterStore, agents: Agent[], agent: Agent | undefined, cb: WorkspaceCallbacks): HTMLElement {
+  private renderPane(
+    store: RosterStore, agents: Agent[], agent: Agent | undefined, blocker: Blocker | null, cb: WorkspaceCallbacks,
+  ): HTMLElement {
     const pane = el("article", "mc-ws-pane");
     const sel = cb.selection;
     if (!agent) {
@@ -351,15 +474,13 @@ export class WorkspaceView {
         pane.appendChild(p);
       } else {
         p.dataset.emptyState = "none";
-        p.textContent = agents.length ? "Choose an agent to focus its session." : "No sessions visible to you.";
+        p.textContent = agents.length ? "Choose a session to work on it here." : "No sessions visible to you.";
         pane.appendChild(p);
       }
       return pane;
     }
     pane.dataset.paneFor = JSON.stringify(["agent", agent.node, agent.id]);
-    const executorView = !cb.viewer && store.capabilities.includes("executor") ? store.executors.get(agent.node) : undefined;
-    const executor = executorView?.sessions.find((row) => row.address === agent.id);
-    const executorLive = executorView?.available.state === "ok";
+    const { executor, live: executorLive } = executorFor(store, agent, cb.viewer);
 
     const head = el("header", "mc-ws-pane-head");
     const title = el("div", "mc-ws-title");
@@ -390,13 +511,16 @@ export class WorkspaceView {
     if (where || exec) head.appendChild(el("p", "mc-ws-context mc-muted", [where, exec].filter(Boolean).join(" · ")));
     pane.appendChild(head);
 
-    const card = this.renderRequest(store, agent, executor, executorLive, cb);
-    if (card) pane.appendChild(card);
-    pane.appendChild(this.renderAttachments(store, agent, executor, executorLive, cb));
+    if (blocker) pane.appendChild(this.renderRequest(agent, blocker, cb));
+    pane.appendChild(this.renderTranscriptSource(store, agent, executor, executorLive, cb));
 
     const thread = el("section", "mc-ws-thread mc-convo-main");
-    thread.setAttribute("aria-label", "xmsg messages");
+    thread.setAttribute("aria-label", "xmsg conversation");
+    thread.dataset.source = "xmsg";
     thread.dataset.timelineFor = JSON.stringify(["agent", agent.node, agent.id]);
+    const label = el("h3", "mc-ws-source", "xmsg conversation");
+    label.appendChild(el("span", "mc-ws-source-note", "messages to and from this session"));
+    thread.appendChild(label);
     const allRows = store.channelRows.filter((r): r is ChannelMessageRow => r.rowKind === "message");
     const rows = allRows.filter((r) => r.from === agent.id || r.to === agent.id);
     thread.appendChild(this.conversations.renderTimeline(store, rows, allRows, new Map(agents.map((a) => [a.id, a])), agent, cb, {
@@ -410,76 +534,59 @@ export class WorkspaceView {
   }
 
   /**
-   * One card for what is waiting on a person, only while the session reports it live. It offers
-   * Requests only when Mission Control can actually decide the item; otherwise it says so.
+   * The one card for what is waiting on a person. It links to the decision when this browser can
+   * make it, and otherwise says the request is still open and is answered in the session.
    */
-  private renderRequest(
-    store: RosterStore, agent: Agent, executor: ExecutorSessionRow | undefined, executorLive: boolean, cb: WorkspaceCallbacks,
-  ): HTMLElement | null {
-    if (agent.status.status === "offline" || agent.status.status === "unknown") return null;
-    const items: string[] = [];
-    let since: number | undefined;
-    for (const r of store.attention.values()) {
-      if (r.node !== agent.node || r.endpoint !== agent.id || (r.kind !== "blocked_input" && r.kind !== "blocked_permission")) continue;
-      items.push(r.kind === "blocked_input" ? "Needs input" : "Needs permission");
-      since = Math.min(since ?? r.since, r.since);
-    }
-    const awaiting = executor?.attention.state === "awaiting_approval";
-    const approval = awaiting ? executor?.attention.pending_approval : undefined;
-    const left = approval ? approval.expires_at * 1000 - cb.serverNow : 0;
-    if (awaiting) {
-      const expiry = approval === undefined ? "expiry unknown" : left > 0 ? `expires in ${formatAgeMs(left)}` : "expired";
-      items.push(`Needs approval (${approval?.tool_label ?? "permission"}), ${expiry}`);
-    }
-    const onboarding = formatAttentionBlocked(executor?.attention.blocked);
-    if (onboarding) items.push(onboarding);
-    if (items.length === 0 && agent.status.status === "needs_human") items.push(agent.status.label.replace(/^./, (c) => c.toUpperCase()));
-    if (items.length === 0) return null;
-
+  private renderRequest(agent: Agent, blocker: Blocker, cb: WorkspaceCallbacks): HTMLElement {
     const card = el("section", "mc-ws-request");
     card.dataset.requestCard = "";
     card.dataset.action = "request";
     card.tabIndex = -1;
     card.setAttribute("aria-label", "Waiting on a person");
-    card.appendChild(el("p", "mc-ws-request-what", [...new Set(items)].join(" · ")));
+    card.appendChild(el("p", "mc-ws-request-what", `Waiting on a person: ${blocker.what}`));
     const when = [
-      since !== undefined ? `since ${formatWhen(since, cb.serverNow)} (${ago(cb.serverNow, since)})` : "",
+      blocker.since !== undefined ? `since ${formatWhen(blocker.since, cb.serverNow)} (${ago(cb.serverNow, blocker.since)})` : "",
       agent.status.verifiedAt !== undefined ? `verified ${ago(cb.serverNow, agent.status.verifiedAt)}` : "",
     ].filter(Boolean).join(" · ");
     if (when) card.appendChild(el("p", "mc-ws-request-when", when));
-    const decidable = !cb.viewer && executorLive && left > 0 && store.capabilities.includes("commands") && Boolean(approval?.approval_ref);
-    if (decidable) {
-      const open = el("button", "mc-btn mc-btn-small", "Open Requests");
+    if (blocker.decide) {
+      const d = blocker.decide;
+      const open = el("button", "mc-btn mc-btn-small", "Decide in Requests");
       open.type = "button";
-      open.dataset.requestCta = "requests";
-      open.addEventListener("click", () => cb.onOpenView("requests"));
+      open.dataset.requestCta = "decide";
+      open.addEventListener("click", () => cb.onOpenDecision(agent.node, d.session, d.generation));
       card.appendChild(open);
     } else {
-      const p = el("p", "mc-ws-request-how", "Answered in the session itself: Mission Control cannot decide this one.");
-      p.dataset.requestCta = "none";
+      const p = el("p", "mc-ws-request-how", cb.viewer
+        ? "Only the session's owner can answer it."
+        : "Still open. Mission Control cannot answer this request: answer it in the session.");
+      p.dataset.requestCta = "session";
       card.appendChild(p);
     }
     return card;
   }
 
   /**
-   * What is attached to the session. With no transcript or terminal here (the norm today), the
-   * pane says so: it never shows output or telemetry it does not have.
+   * The live transcript is a separate source from the xmsg conversation. Most sessions have none
+   * here, and the pane says so: it never shows output or telemetry it does not have.
    */
-  private renderAttachments(
+  private renderTranscriptSource(
     store: RosterStore, agent: Agent, executor: ExecutorSessionRow | undefined, executorLive: boolean, cb: WorkspaceCallbacks,
   ): HTMLElement {
     const box = el("section", "mc-ws-attach");
+    box.dataset.source = "transcript";
     const atts = sessionAttachments(store, {
       viewer: cb.viewer, harness: agent.harness, registered: agent.entry.descriptor.state === "registered",
       executor, executorLive, paneNode: cb.paneNodes.has(agent.node),
     });
     const viewable = atts.filter((a) => a.available && (a.capability === "transcript" || a.capability === "terminal_view"));
+    box.appendChild(el("h3", "mc-ws-source", "Live transcript"));
     const note = el("p", "mc-ws-fallback");
     note.dataset.attachmentFallback = viewable.length ? "fleet" : "read-only";
+    const why = atts.find((a) => a.capability === "transcript")?.note ?? "";
     note.textContent = viewable.length
-      ? `${viewable.map((a) => a.label).join(" and ")} in the Fleet view · xmsg messages only here`
-      : "No live transcript · xmsg messages only";
+      ? `${viewable.map((a) => a.label).join(" and ")} available in the Fleet view, not shown here.`
+      : `Not available for this session: ${why}.`;
     box.appendChild(note);
     if (viewable.length) {
       const open = el("button", "mc-btn mc-btn-small", "Open in Fleet view");

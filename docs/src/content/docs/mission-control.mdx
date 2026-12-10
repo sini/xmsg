@@ -25,7 +25,7 @@ label means.
 - **Sign out right after signing in.** Sign out no longer fails with "request refused" in Safari, Chrome and other browsers. Each refused sign-out is now recorded in the audit log with its reason. [Sign in and sign out](#sign-in-and-sign-out).
 - **Sign out after a session ends.** Sign out works even when an upgrade, an administrator or expiry has already ended the session. A page that has lost its session offers Sign in, and a page restored from the browser's back-forward cache reloads. [Sign in and sign out](#sign-in-and-sign-out).
 - **Planned Conversations view.** Mission Control will open on a conversation view: named agents and threads, a chat timeline of who messaged whom with each message's delivery state, and a detail pane that always belongs to the selection. [Conversations](#planned-conversations-view).
-- **Planned Workspace view.** A second way to work through the same sessions: who needs a person first, host workspaces, named sessions with their harness and state, tabs for switching between sessions, and one focused pane per session. [Workspace](#planned-workspace-view).
+- **Planned Workspace view.** Scan every session for what it needs in plain words, open a request you can decide in one click, and work in one area per session that labels the live transcript and the xmsg conversation apart. [Workspace](#planned-workspace-view).
 - **Planned browser send.** An owner can send a message from the Conversations view to a Claude conversation the collector observes, and follow it from sending to its receipt and the reply. [Send a message](#planned-browser-send).
 - **Planned pane view.** Owners will be able to watch an opted-in local tmux pane as read-only text in Mission Control. Anything visible in that pane, including secrets, may appear in the browser.
 
@@ -164,46 +164,53 @@ Loading history animates nothing. With the system's reduce-motion setting on, no
 
 This view is built and tested but not yet deployed. **Workspace** sits next to **Conversations** and
 reads the same selection: select a session in one view, switch to the other, and the same session
-stays selected. It adds no data and no permission: it shows what the other views already receive.
+stays selected. The host you chose stays chosen too. It adds no data and no permission: it shows what
+the other views already receive.
 
+Workspace is built to scan the fleet and act on what is waiting.
+
+- **What each session needs.** Every session in the list shows its name, its harness and what it
+  needs in plain words: **Working**, **Waiting on background work**, **Idle**, **Lost contact**
+  (its node stopped reporting), **No activity reported**, or a request that is waiting on a person.
+  Each line says how old that reading is. Above the list, one line says how many sessions and hosts
+  you see and how fresh the newest report is, so an empty or filtered list never reads as an empty
+  fleet.
+- **Requests that wait on a person.** Only a session that is waiting on a person right now counts.
+  Idle sessions, background work and a node that lost contact never do; a session that lost
+  contact shows its last report separately (for example "last observed needs input").
+  - When you can decide the request here (an executor approval your grant covers), the session reads
+    **Needs your decision**, and **Decide in Requests** opens that request in **Requests** with
+    **Approve** focused.
+  - Otherwise it reads **Still open**, with **Answer in the session (still open)**: Mission Control
+    has no way to answer it, and it stays open until someone answers it where the session runs.
+  - Viewers see who is waiting, without a decision or an instruction.
 - **Who needs a person.** The top row starts with a count, for example **1 needs a human**. Select
   it to list only those sessions and open the first one, with keyboard focus on its request. Select it
-  again to list every session. Only a session that reports it is waiting on a person counts: a
-  session awaiting background work does not, and neither does a stale or unavailable one.
-- **Host workspaces.** Next come one button per host, plus **All hosts**, each with its session
-  count. Choosing a host narrows the session list to it.
-- **Background work.** The top row also counts sessions that are running and sessions that are
-  awaiting background work.
-- **Sessions.** Sessions are grouped by host, then by node, and appear by their label, the same way
-  as in Conversations. Each line shows the harness, the state, and how long ago that state was last
-  verified. On a portrait tablet or a phone, the list is behind one session picker above the pane, and
-  the pane takes the full width.
-- **States.** A session is **running**, **awaiting background work**, **idle**, **needs a human**,
-  **offline or stale**, or **unknown**. Every state comes from the node's activity reports. A stale
-  session shows when it was last seen, and its last report is shown separately (for example "last
-  observed needs input"), never as current activity. When a node reports no activity for a session,
-  the state is unknown.
-- **Tabs.** Each session you open becomes a tab above the focused pane, so you can switch between a
-  few sessions quickly. The tab row scrolls, and brings the selected tab into view.
-- **Focused pane.** The pane shows the session's state and when it was last verified, its task (or
-  "Task unknown" when none is reported), its repository and branch, and its xmsg messages.
-- **Requests.** When the session is waiting on a person, one card says what for, since when, and when
-  that was verified. It offers **Open Requests** only when Mission Control can decide the item (an
-  executor approval). Otherwise it says the request is answered in the session itself.
-- **No live transcript.** Most sessions have no transcript or terminal attached in Mission Control.
-  The pane then says **No live transcript · xmsg messages only**, and never shows output or telemetry
-  it does not have. When a transcript or terminal view is available, the pane points you to the
-  **Fleet** view. **Capabilities** lists each attachment and why it is absent.
-- **Messages.** An empty thread says **No messages visible to you**, because your grant may not show
-  every message. History and retention notes are shown as quiet text.
+  again to list every session.
+- **Host workspaces and background work.** One button per host, plus **All hosts**, narrows the list.
+  The top row also counts sessions that are running and sessions awaiting background work.
+- **Tabs.** Each session you open becomes a tab above the work area. The tab row scrolls and brings
+  the selected tab into view.
+- **One work area.** The work area shows the session's state and when it was last verified, its task
+  (or "Task unknown" when none is reported), its repository and branch, the request card when a person
+  is needed, and two sources, each labelled:
+  - **Live transcript**: most sessions have none here, and the work area says why ("Not available for
+    this session: …"). When one is available, it points you to the **Fleet** view.
+    **Capabilities** lists each attachment and why it is absent. Workspace never shows output or
+    telemetry it does not have.
+  - **xmsg conversation**: messages to and from this session. An empty conversation says **No
+    messages visible to you**, because your grant may not show every message.
 - **Sending.** The composer is the same as in Conversations, labelled with the session, for example
   **Message xmsg-design-2a**, with the same rules: an owner, a collector that offers send, and a Claude
-  session ([browser send](#planned-browser-send)). Viewers never get a composer. The Workspace view
-  cannot interrupt a session, answer a choice, or type into a terminal.
-- **Keyboard and touch.** Arrow keys move through the session list, and Enter or Space selects. In
-  the tab row, the left and right arrow keys switch sessions, Home and End jump to the first and last
-  tab, and Delete closes a tab. Escape closes the session picker. Every control is at least 44 pixels
-  tall for touch.
+  session ([browser send](#planned-browser-send)). Viewers never get a composer. Workspace cannot
+  interrupt a session, answer a choice, or type into a terminal.
+- **Screen sizes.** A desktop keeps the host list beside the work area. A portrait tablet puts the
+  list behind one session picker and gives the conversation the full width. A phone shows one pane at
+  a time: the list, or the session with **← All sessions** to go back.
+- **Keyboard and touch.** Arrow keys move through the list, and Enter or Space selects. In the tab
+  row, the left and right arrow keys switch sessions, Home and End jump to the first and last tab, and
+  Delete closes a tab. Escape closes the session picker. Every control is at least 44 pixels tall for
+  touch.
 
 ## Fleet tree
 

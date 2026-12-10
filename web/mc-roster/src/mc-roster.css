@@ -853,7 +853,7 @@ main:has(.mc-ws) .mc-views { margin-bottom: 0.5rem; }
 .mc-ws-request-what { color: var(--sl-color-orange); font-weight: 700; }
 .mc-ws-request-when, .mc-ws-request-how { font-size: 0.85rem; color: var(--sl-color-gray-2); }
 .mc-ws-request .mc-btn { justify-self: start; min-height: 2.75rem; }
-.mc-ws-attach { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem 1rem; font-size: 0.85rem; }
+.mc-ws-attach { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.2rem 0.8rem; font-size: 0.85rem; }
 .mc-ws-fallback { margin: 0; color: var(--sl-color-gray-3); }
 .mc-ws-caps summary { cursor: pointer; color: var(--sl-color-gray-3); }
 .mc-ws-caps[open] { flex-basis: 100%; }
@@ -886,8 +886,47 @@ main:has(.mc-ws) .mc-views { margin-bottom: 0.5rem; }
   }
   .mc-ws-pane { padding: 0.7rem; }
 }
+/* Phone: one pane at a time. The list fills the screen; a session opens over it with a way back. */
 @media (max-width: 30rem) {
   main:has(.mc-ws) { padding-inline: 0.6rem; }
   .mc-ws-hosts { flex-basis: 100%; }
   .mc-ws-work { margin-left: 0; }
+  .mc-ws, .mc-ws.mc-ws-picker-open { grid-template-areas: "bar" "rail" "main"; }
+  .mc-ws-picker, .mc-ws.mc-ws-picker-open .mc-ws-picker { display: none; }
+  .mc-ws-phone-list .mc-ws-rail, .mc-ws-phone-list.mc-ws-picker-open .mc-ws-rail { display: grid; padding: 0; border: 0; background: none; }
+  .mc-ws-phone-list .mc-ws-main { display: none; }
+  .mc-ws:not(.mc-ws-phone-list) .mc-ws-bar, .mc-ws:not(.mc-ws-phone-list) .mc-ws-rail { display: none; }
+  .mc-ws:not(.mc-ws-phone-list) .mc-ws-back { display: inline-flex; }
 }
+
+/* Scan to act: each row says what the session needs; a blocker row carries its one next step. */
+.mc-ws-row { display: grid; gap: 0.25rem; }
+.mc-ws-row-blocked { padding-inline-start: 0.35rem; border-inline-start: 3px solid var(--sl-color-orange); }
+.mc-ws-need-decide, .mc-ws-need-answer, .mc-ws-need-waiting { color: var(--sl-color-orange); font-weight: 600; }
+.mc-ws-need-background { color: var(--sl-color-blue); }
+.mc-ws-need-lost, .mc-ws-need-ended, .mc-ws-need-unknown { font-style: italic; }
+.mc-ws-row-action { justify-self: start; min-height: 2.75rem; margin-inline-start: 0.6rem; }
+.mc-ws-row-answer { margin: 0 0 0.2rem 0.6rem; font-size: 0.8rem; color: var(--sl-color-gray-2); }
+.mc-ws-freshness { margin: 0 0 0.2rem; font-size: 0.8rem; color: var(--sl-color-gray-3); }
+.mc-ws-groups { display: grid; gap: 0.3rem; }
+/* Two named sources in the pane: the live transcript and the xmsg conversation. */
+.mc-ws-source { margin: 0; font-size: 0.75rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--sl-color-gray-2); }
+.mc-ws-thread > .mc-ws-source { margin-bottom: 0.35rem; }
+.mc-ws-source-note { margin-inline-start: 0.6rem; font-size: 0.8rem; letter-spacing: 0; text-transform: none; color: var(--sl-color-gray-3); }
+.mc-ws-back {
+  display: none;
+  justify-self: start;
+  align-items: center;
+  min-height: 2.75rem;
+  padding: 0 0.75rem;
+  border: 1px solid var(--sl-color-gray-5);
+  border-radius: 8px;
+  background: var(--sl-color-gray-7);
+  color: var(--sl-color-white);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.mc-ws-back:focus-visible, .mc-ws-row-action:focus-visible { outline: 2px solid var(--sl-color-accent); outline-offset: 2px; }
+/* The request the Workspace opened, in Requests. */
+.mc-request-selected { outline: 2px solid var(--sl-color-orange); outline-offset: 4px; border-radius: 4px; }
