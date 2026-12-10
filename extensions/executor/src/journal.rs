@@ -135,6 +135,9 @@ impl Journal {
         )
         .map_err(metadata_error)?;
         db.busy_timeout(RUNTIME_BUSY_TIMEOUT).map_err(storage)?;
+        // Overwritten rows (a scrubbed choice answer) leave no bytes behind in the file.
+        db.pragma_update(None, "secure_delete", true)
+            .map_err(storage)?;
         let after = std::fs::symlink_metadata(&path).map_err(storage)?;
         if after.dev() != metadata.dev() || after.ino() != metadata.ino() {
             return Err(ErrorCode::InvalidConfiguration);
@@ -157,7 +160,7 @@ impl Journal {
         )
         .map_err(storage)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(storage)?;
-        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA secure_delete=ON;
           CREATE TABLE IF NOT EXISTS configuration(singleton INTEGER PRIMARY KEY CHECK(singleton=1),revision INTEGER NOT NULL,body TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS requests(principal TEXT NOT NULL,request_id TEXT NOT NULL,input_digest TEXT NOT NULL,fingerprint TEXT NOT NULL,reply TEXT NOT NULL,PRIMARY KEY(principal,request_id));
           CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,team_id TEXT NOT NULL,generation INTEGER NOT NULL,active_turn TEXT,state TEXT NOT NULL,profile_id TEXT NOT NULL);

@@ -949,14 +949,27 @@ fn typed_choice_journal_holds_no_question_label_or_answer_text() {
         ),
         None
     );
+    // Sweep every column of every journal table. While the frame is unwritten the token is in
+    // the `choose` admission's payload only, which is also the sweep's positive control; once
+    // the answer is written it is nowhere.
+    assert_eq!(
+        sweep(&f, &canary),
+        ["admissions.payload=1"],
+        "question, label or answer text outside the choose admission"
+    );
     let (sent, wire) = write_choice(&mut f, &record.choice_id, 103);
     sent.unwrap();
     assert!(
         String::from_utf8_lossy(&wire).contains(&canary),
         "the answer never reached the wire"
     );
-    // Sweep every column of every journal table. The token belongs only in the `choose`
-    // admission's payload, which is also the sweep's positive control.
+    assert_eq!(
+        sweep(&f, &canary),
+        Vec::<String>::new(),
+        "a settled choice kept question, label or answer text"
+    );
+}
+fn sweep(f: &Fixture, canary: &str) -> Vec<String> {
     let journal = f.service.journal.lock().unwrap();
     let names = |sql: &str| -> Vec<String> {
         journal
@@ -991,11 +1004,7 @@ fn typed_choice_journal_holds_no_question_label_or_answer_text() {
             }
         }
     }
-    assert_eq!(
-        hits,
-        ["admissions.payload=1"],
-        "question, label or answer text outside the choose admission"
-    );
+    hits
 }
 
 #[test]
@@ -1164,4 +1173,322 @@ fn an_answered_withdrawn_or_expired_choice_sends_no_stall_notice() {
         .unwrap();
     assert_eq!(state(&f, &record.choice_id), "expired");
     assert_eq!(choice_notices_at(&f, 133), 0);
+}
+
+/// Whether `token` is anywhere in the journal's bytes: the database file and any rollback
+/// journal or WAL beside it. A missing database file panics rather than reading as absent.
+fn journal_bytes_hold(f: &Fixture, token: &str) -> bool {
+    let base = f.configuration.paths.journal.display().to_string();
+    ["", "-journal", "-wal"]
+        .iter()
+        .any(|suffix| match std::fs::read(format!("{base}{suffix}")) {
+            Ok(bytes) => bytes
+                .windows(token.len())
+                .any(|window| window == token.as_bytes()),
+            Err(error) if !suffix.is_empty() && error.kind() == std::io::ErrorKind::NotFound => {
+                false
+            }
+            Err(error) => panic!("journal{suffix} unreadable: {error}"),
+        })
+}
+fn token(role: &str) -> String {
+    let mut random = [0u8; 12];
+    getrandom::fill(&mut random).unwrap();
+    format!("{role}{}", hex::encode(random))
+}
+/// A daemon restart: a new service over the same journal file replaces the fixture's.
+fn restart(f: &mut Fixture) {
+    let policy = f.service.journal.lock().unwrap().runtime_policy.clone();
+    let restarted = ControlService::open(
+        &f.configuration.paths.journal,
+        xmsg::client::current_uid(),
+        f.configuration.control.clone(),
+        ProvisionedCredentials::from_bytes(
+            b"synthetic-owner-only-proof-0000000000",
+            b"synthetic-approval-channel-only-proof-0000000000",
+        )
+        .unwrap(),
+    )
+    .unwrap()
+    .fixture_attributed("worker")
+    .fixture_time(103);
+    restarted.journal.lock().unwrap().runtime_policy = policy;
+    f.service = restarted;
+}
+struct Canaries {
+    question: String,
+    picked: String,
+    unpicked: String,
+}
+/// One choice whose question, picked label and unpicked label are fresh tokens, answered with
+/// the picked one: the `choose` admission is recorded and the frame not yet written.
+fn answered_canary_choice(id: i64) -> (Fixture, ChoiceRecord, ControlRequest, Canaries) {
+    let canaries = Canaries {
+        question: token("question"),
+        picked: token("picked"),
+        unpicked: token("unpicked"),
+    };
+    let mut params = case(CLAUDE, "one_question");
+    params["message"] = json!(canaries.question);
+    params["requestedSchema"]["properties"]["question_0"]["oneOf"][0] =
+        json!({"const": canaries.picked, "title": canaries.picked});
+    params["requestedSchema"]["properties"]["question_0"]["oneOf"][1] =
+        json!({"const": canaries.unpicked, "title": canaries.unpicked});
+    let mut f = choice_fixture(true, true);
+    let record = park(&mut f, id, params);
+    let request = choose_request(
+        "canary",
+        &record,
+        answers(&[("question_0", &[canaries.picked.as_str()])]),
+    );
+    assert_eq!(
+        denial(&f.service.lifecycle(peer(), request.clone(), 103).unwrap()),
+        None
+    );
+    assert_eq!(state(&f, &record.choice_id), "decision_recorded");
+    (f, record, request, canaries)
+}
+/// Settles the choice by `route`: answered, withdrawn, expired, interrupted or transport lost,
+/// and returns the state the row must then read.
+fn settle(f: &mut Fixture, record: &ChoiceRecord, route: &str) -> &'static str {
+    let native = native(f);
+    match route {
+        "answered" => {
+            let (sent, wire) = write_choice(f, &record.choice_id, 103);
+            sent.unwrap();
+            assert_eq!(frames(&wire).len(), 1);
+            "response_submitted"
+        }
+        "withdrawn" => {
+            f.service
+                .journal
+                .lock()
+                .unwrap()
+                .withdraw_choice(&native, &record.request_id)
+                .unwrap();
+            "withdrawn"
+        }
+        "expired" => {
+            let expired = f
+                .service
+                .journal
+                .lock()
+                .unwrap()
+                .expire_native_choices(&native, record.expires_at)
+                .unwrap();
+            assert_eq!(expired.len(), 1);
+            "expired"
+        }
+        "interrupted" => {
+            let reply = f
+                .service
+                .lifecycle(
+                    peer(),
+                    ControlRequest {
+                        version: 1,
+                        request_id: "interrupt".into(),
+                        target: Some(Target::Turn {
+                            session_id: "session-1".into(),
+                            generation: 1,
+                            turn_id: record.turn_id.clone(),
+                        }),
+                        action: Action::Interrupt(EmptyArgs {}),
+                        deadline: None,
+                    },
+                    103,
+                )
+                .unwrap();
+            assert_eq!(denial(&reply), None);
+            "cancelled"
+        }
+        "transport_lost" => {
+            f.service
+                .journal
+                .lock()
+                .unwrap()
+                .native_transport_unknown(&native)
+                .unwrap();
+            "unknown"
+        }
+        other => panic!("unknown route {other}"),
+    }
+}
+const SETTLE_ROUTES: [&str; 5] = [
+    "answered",
+    "withdrawn",
+    "expired",
+    "interrupted",
+    "transport_lost",
+];
+
+#[test]
+fn a_settled_choice_leaves_no_question_or_label_in_the_journal_bytes() {
+    for route in SETTLE_ROUTES {
+        let (mut f, record, _, canaries) = answered_canary_choice(84);
+        // The positive control: while the frame is unwritten, the picked value is on disk.
+        assert!(journal_bytes_hold(&f, &canaries.picked), "{route}: control");
+        let settled = settle(&mut f, &record, route);
+        assert_eq!(state(&f, &record.choice_id), settled, "{route}");
+        for (role, value) in [
+            ("question", &canaries.question),
+            ("picked value", &canaries.picked),
+            ("unpicked label", &canaries.unpicked),
+        ] {
+            assert!(
+                !journal_bytes_hold(&f, value),
+                "{route}: the {role} is still in the journal bytes"
+            );
+        }
+        // The terminal metadata stays: the choice row, its answer digest and its admission.
+        let (digest, admission): (String, i64) = f
+            .service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT json_extract(record,'$.answer_digest'),json_extract(record,'$.decision_admission') FROM native_choices WHERE choice_id=?1",
+                [&record.choice_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(digest.len(), 64, "{route}");
+        let verb: String = f
+            .service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT verb FROM admissions WHERE id=?1",
+                [admission],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(verb, "\"choose\"", "{route}");
+    }
+}
+
+#[test]
+fn a_settled_choice_still_replays_an_exact_retry_and_refuses_changed_input() {
+    for route in SETTLE_ROUTES {
+        let (mut f, record, request, canaries) = answered_canary_choice(85);
+        let first = f
+            .service
+            .journal
+            .lock()
+            .unwrap()
+            .lookup_attested("worker", "canary")
+            .unwrap();
+        settle(&mut f, &record, route);
+        assert!(
+            !journal_bytes_hold(&f, &canaries.picked),
+            "{route}: unscrubbed"
+        );
+        restart(&mut f);
+        let again = f.service.lifecycle(peer(), request.clone(), 104).unwrap();
+        assert!(again.replayed && again.historical, "{route}: not a replay");
+        assert_eq!(again.receipt, first.receipt, "{route}");
+        let mut changed = request.clone();
+        if let Action::Choose(args) = &mut changed.action {
+            args.answers = answers(&[("question_0", &["Gamma 1"])]);
+        }
+        assert_eq!(
+            f.service.lifecycle(peer(), changed, 104).err(),
+            Some(ErrorCode::RequestConflict),
+            "{route}: changed input under a settled request id"
+        );
+        let (_, wire) = write_choice(&mut f, &record.choice_id, 104);
+        assert!(wire.is_empty(), "{route}: a retry wrote a frame");
+    }
+}
+
+#[test]
+fn a_restart_while_a_choice_is_pending_keeps_its_answer_until_it_settles() {
+    for route in SETTLE_ROUTES {
+        let (mut f, record, _, canaries) = answered_canary_choice(86);
+        restart(&mut f);
+        assert_eq!(state(&f, &record.choice_id), "decision_recorded", "{route}");
+        assert!(
+            journal_bytes_hold(&f, &canaries.picked),
+            "{route}: the restart scrubbed a pending answer"
+        );
+        if route == "answered" {
+            // Reconciliation after the restart still writes the recorded answer.
+            let (sent, wire) = write_choice(&mut f, &record.choice_id, 104);
+            sent.unwrap();
+            assert_eq!(
+                frames(&wire)[0]["result"],
+                json!({"action":"accept","content":{"question_0": canaries.picked}}),
+                "{route}"
+            );
+            assert_eq!(state(&f, &record.choice_id), "response_submitted");
+        } else {
+            let settled = settle(&mut f, &record, route);
+            assert_eq!(state(&f, &record.choice_id), settled, "{route}");
+        }
+        assert!(
+            !journal_bytes_hold(&f, &canaries.picked),
+            "{route}: settled after a restart but unscrubbed"
+        );
+        restart(&mut f);
+        assert!(!journal_bytes_hold(&f, &canaries.picked), "{route}");
+    }
+}
+
+#[test]
+fn a_readopted_session_with_an_open_interrupt_reads_unknown_not_working() {
+    let mut f = choice_fixture(true, true);
+    register_bus(&f);
+    interrupt(&mut f);
+    reply_prompt(&mut f, json!({"stopReason":"cancelled"}));
+    let identity = native(&f).identity;
+    let cursor: i64 = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT cursor FROM executions WHERE session_id='session-1' AND generation=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .readopt_running(
+            &identity,
+            std::process::id(),
+            u64::try_from(cursor).unwrap(),
+            105,
+        )
+        .unwrap();
+    let recorded: String = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row("SELECT state FROM sessions WHERE id='session-1'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        recorded, "running",
+        "the readopt did not relabel the session"
+    );
+    let report = status(&f);
+    assert_eq!(
+        interrupt_state(&report),
+        Some(crate::protocol::InterruptState::ProtocolCancelled)
+    );
+    assert_eq!(report.state, crate::protocol::SessionState::Unknown);
+    assert_eq!(
+        report.attention.state,
+        crate::protocol::AttentionState::Unknown
+    );
+    assert!(!report.ready_for_work);
 }
