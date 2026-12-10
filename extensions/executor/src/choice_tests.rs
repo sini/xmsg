@@ -1217,19 +1217,24 @@ fn restart(f: &mut Fixture) {
 }
 struct Canaries {
     question: String,
+    /// The picked label: `pad` filler bytes, then `picked_token`.
     picked: String,
+    picked_token: String,
     unpicked: String,
 }
 /// One choice whose question, picked label and unpicked label are fresh tokens, answered with
 /// the picked one: the `choose` admission is recorded and the frame not yet written. `pad`
-/// lengthens the picked label, so the admission row spills to an overflow page.
+/// lengthens the picked label so the admission row spills to an overflow page; the token ends
+/// the label, so it lies whole on that page.
 fn answered_canary_choice(
     id: i64,
     pad: usize,
 ) -> (Fixture, ChoiceRecord, ControlRequest, Canaries) {
+    let picked_token = token("picked");
     let canaries = Canaries {
         question: token("question"),
-        picked: format!("{}{}", token("picked"), "p".repeat(pad)),
+        picked: format!("{}{picked_token}", "p".repeat(pad)),
+        picked_token,
         unpicked: token("unpicked"),
     };
     let mut params = case(CLAUDE, "one_question");
@@ -1334,14 +1339,14 @@ fn a_settled_choice_leaves_no_question_or_label_in_the_journal_bytes() {
         let (mut f, record, _, canaries) = answered_canary_choice(84, pad);
         // The positive control: while the frame is unwritten, the picked value is on disk.
         assert!(
-            journal_bytes_hold(&f, &canaries.picked),
+            journal_bytes_hold(&f, &canaries.picked_token),
             "{route}/{pad}: control"
         );
         let settled = settle(&mut f, &record, route);
         assert_eq!(state(&f, &record.choice_id), settled, "{route}");
         for (role, value) in [
             ("question", &canaries.question),
-            ("picked value", &canaries.picked),
+            ("picked value", &canaries.picked_token),
             ("unpicked label", &canaries.unpicked),
         ] {
             assert!(
