@@ -1830,6 +1830,18 @@ impl Journal {
             params![id.session_id, integer(id.generation)?],
         )
         .map_err(journal::metadata_error)?;
+        // The process is gone: no frame is written before `response_submitting`, and a
+        // choice caught writing may or may not have been delivered.
+        tx.execute(
+            "UPDATE native_choices SET state='cancelled' WHERE session_id=?1 AND generation=?2 AND state IN('pending','decision_recorded')",
+            params![id.session_id, integer(id.generation)?],
+        )
+        .map_err(journal::metadata_error)?;
+        tx.execute(
+            "UPDATE native_choices SET state='unknown' WHERE session_id=?1 AND generation=?2 AND state='response_submitting'",
+            params![id.session_id, integer(id.generation)?],
+        )
+        .map_err(journal::metadata_error)?;
         tx.commit().map_err(journal::metadata_error)
     }
 }
