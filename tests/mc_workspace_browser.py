@@ -458,6 +458,14 @@ def cell_portrait(browser, origin, fx):
         assert strip[0] - 1 <= cur[0] and cur[1] <= strip[1] + 1, (strip, cur)
         assert page.evaluate("document.querySelector('.mc-ws-tabs').scrollWidth > document.querySelector('.mc-ws-tabs').clientWidth")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "horizontal page scroll"
+        # Filtered, the picker still lists every other session one tap away, as on a phone.
+        page.locator("[data-needs-jump]").tap()
+        pane_is(page, BOX, OPS)
+        picker.tap()
+        expect(page.locator(".mc-ws-groups [data-ws-agent]")).to_have_count(1)
+        expect(page.locator("[data-others]")).to_be_visible()
+        agent(page, WS1, REVIEW).tap()
+        pane_is(page, WS1, REVIEW)
     finally:
         context.close()
 
@@ -557,6 +565,12 @@ def cell_honest_emptiness(browser, origin, fx):
             expect(page.locator(".mc-ws-row-blocked, [data-request-card], [data-row-decide], [data-row-answer]")).to_have_count(0)
             expect(agent(page, LAP, TRAVEL)).to_have_attribute("data-need", "lost")
             expect(agent(page, WS1, SILENT)).to_have_attribute("data-need", "unknown")
+            # The shared banner follows the same rule.
+            sessions = page.locator(".mc-banner [data-signal='sessions']")
+            expect(sessions).to_have_attribute("data-signal-state", "incomplete")
+            expect(sessions).to_contain_text("8, no verified requests")
+            expect(page.locator(".mc-banner [data-signal-detail='sessions']")).to_contain_text(
+                "3 not reporting, so a request there would not show")
         finally:
             context.close()
     with fleet("healthy"):
@@ -567,6 +581,9 @@ def cell_honest_emptiness(browser, origin, fx):
             expect(none).to_have_text("No one is waiting on a person")
             expect(page.locator("[data-visibility-hint]")).to_have_count(0)
             expect(page.locator("[data-fleet-freshness]")).to_have_text(re.compile(r"^8 sessions on 3 hosts · newest report \d+s ago$"))
+            sessions = page.locator(".mc-banner [data-signal='sessions']")
+            expect(sessions).to_have_attribute("data-signal-state", "ok")
+            expect(sessions).to_contain_text("8, none need a human")
         finally:
             context.close()
 
@@ -641,6 +658,16 @@ def screenshots(browser, origin, fx, out: Path, prefix: str):
                         shot(page, f"owner-{scheme}-{size}-empty-{mode}")
                     finally:
                         context.close()
+            if 480 < w <= 820:
+                context, page = open_page(browser, origin, f"#/workspace/agent/{WS1}/{ORCH}", **ctx)
+                try:
+                    page.locator("[data-needs-jump]").click()
+                    pane_is(page, BOX, OPS)
+                    page.locator("[data-ws-picker]").click()
+                    expect(page.locator("[data-others]")).to_be_visible()
+                    shot(page, f"owner-{scheme}-{size}-picker-filtered")
+                finally:
+                    context.close()
             if w <= 480:
                 context, page = open_page(browser, origin, f"#/workspace/agent/{WS1}/{ORCH}", **ctx)
                 try:
