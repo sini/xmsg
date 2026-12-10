@@ -10628,6 +10628,12 @@ fn stall_notice_budget_is_kept_per_reason() {
         )
         .unwrap();
         record(&j.db, &id, Reason::ProcessExit, "exit", now + 500).unwrap();
+        // Refusals and exits carry no bound: Status reports them whatever its clock reads.
+        assert!(
+            crate::teammate_stall::status(&j.db, &id.session_id, 1, Reason::ProcessExit, 0)
+                .unwrap()
+                .is_some()
+        );
     }
     assert_eq!(
         sends(now + 500),

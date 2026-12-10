@@ -30,12 +30,14 @@ impl NoticeLimits {
         *self == Self::default()
     }
 
-    fn due_after(&self, reason: Reason) -> i64 {
-        i64::from(match reason {
+    /// When a stall recorded at `last_activity` falls due; 0 for reasons reported at once.
+    fn due_at(&self, reason: Reason, last_activity: i64) -> i64 {
+        let bound = match reason {
             Reason::AwaitingApproval | Reason::AwaitingChoice => self.input_wait_secs,
             Reason::IdleUnfinished => self.idle_after_secs,
-            Reason::ProviderRefusal | Reason::ProcessExit => 0,
-        })
+            Reason::ProviderRefusal | Reason::ProcessExit => return 0,
+        };
+        last_activity.saturating_add(i64::from(bound))
     }
 }
 
@@ -223,7 +225,7 @@ fn record_at(
             lead,
             event,
             at,
-            last_activity.saturating_add(policy.stall_notice_limits.due_after(reason)),
+            policy.stall_notice_limits.due_at(reason, last_activity),
         ],
     )
     .map_err(journal::metadata_error)?;
