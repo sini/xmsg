@@ -29,6 +29,15 @@ pub(super) enum CommandRequest {
         id: Option<u32>,
         request_id: String,
     },
+    /// Reads a pending choice's live form to render it; nothing is prepared or kept.
+    ChoiceView {
+        id: Option<u32>,
+        node: String,
+        session_id: String,
+        generation: u64,
+        turn_id: String,
+        choice_id: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -46,6 +55,7 @@ pub(super) enum Verb {
     Stop,
     Interrupt,
     Replace,
+    Choose,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -130,11 +140,65 @@ pub(super) struct ReplaceParams {
     pub reason: ReplaceReason,
 }
 
+/// A `choose` answer: `answers` maps each picked select to its offered values. There is no
+/// free-text field. Stored, `answer_digest` replaces `answers` once the command settles.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ChooseParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<std::collections::BTreeMap<String, Vec<String>>>,
+    pub choice_id: String,
+}
+
+/// The executor's bounds on a `choose` answer set.
+pub(super) const MAX_CHOICE_SELECTS: usize = 4;
+pub(super) const MAX_CHOICE_VALUES: usize = 16;
+pub(super) const MAX_CHOICE_VALUE_BYTES: usize = 4096;
+
+fn valid_answers(answers: &std::collections::BTreeMap<String, Vec<String>>) -> bool {
+    (1..=MAX_CHOICE_SELECTS).contains(&answers.len())
+        && answers.iter().all(|(name, values)| {
+            bounded_id(name)
+                && (1..=MAX_CHOICE_VALUES).contains(&values.len())
+                && values.iter().all(|value| {
+                    !value.is_empty()
+                        && value.len() <= MAX_CHOICE_VALUE_BYTES
+                        && !value.contains('\0')
+                })
+        })
+}
+
+/// The pending choice a `choose` was prepared against, frozen at prepare and compared at commit.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FrozenChoice {
+    pub choice_id: String,
+    pub expires_at: i64,
+    pub policy_revision: String,
+    pub request_digest: String,
+    pub turn_id: String,
+}
+
+/// `sha256(request_digest ‖ 0 ‖ canonical answers)`, salted as the executor salts an option.
+pub(super) fn answer_digest(
+    request_digest: &str,
+    answers: &std::collections::BTreeMap<String, Vec<String>>,
+) -> String {
+    let mut digest = Sha256::new();
+    digest.update(request_digest.as_bytes());
+    digest.update([0]);
+    digest.update(serde_json::to_vec(answers).expect("answers are plain JSON"));
+    hex::encode(digest.finalize())
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(untagged)]
 pub(super) enum ExecutorParams {
     Dispatch(DispatchParams),
     Replace(ReplaceParams),
+    Choose(ChooseParams),
     Stop(StopParams),
 }
 
@@ -147,6 +211,8 @@ pub(super) struct ExecutorRequest {
     pub template: Option<super::executor_wire::TemplateSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_backend: Option<super::executor_wire::ExecutorBackend>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<FrozenChoice>,
 }
 
 #[derive(Deserialize)]
@@ -215,6 +281,27 @@ impl ExecutorPrepare {
                 },
                 ExecutorParams::Replace(_),
             ) if bounded_id(session_id) && *generation != 0 => (session_id.clone(), *generation),
+            // The answers are required on the wire; only the stored request drops them.
+            (
+                Verb::Choose,
+                ExecutorSelector::Turn {
+                    session_id,
+                    generation,
+                    turn_id,
+                },
+                ExecutorParams::Choose(ChooseParams {
+                    answer_digest: None,
+                    answers: Some(answers),
+                    choice_id,
+                }),
+            ) if bounded_id(session_id)
+                && bounded_id(turn_id)
+                && bounded_id(choice_id)
+                && *generation != 0
+                && valid_answers(answers) =>
+            {
+                (session_id.clone(), *generation)
+            }
             _ => return None,
         };
         let inner = SendPreparedRequest {
@@ -239,6 +326,7 @@ impl ExecutorPrepare {
                 params: self.params,
                 template: None,
                 stop_backend: None,
+                choice: None,
             })),
         };
         Some(match self.verb {
@@ -246,6 +334,7 @@ impl ExecutorPrepare {
             Verb::Stop => PreparedRequest::Stop(inner),
             Verb::Interrupt => PreparedRequest::Interrupt(inner),
             Verb::Replace => PreparedRequest::Replace(inner),
+            Verb::Choose => PreparedRequest::Choose(inner),
             Verb::Send => return None,
         })
     }
@@ -259,6 +348,7 @@ pub(super) enum PreparedRequest {
     Stop(SendPreparedRequest),
     Interrupt(SendPreparedRequest),
     Replace(SendPreparedRequest),
+    Choose(SendPreparedRequest),
     Decide(DecidePreparedRequest),
 }
 
@@ -272,7 +362,8 @@ impl PreparedRequest {
             | Self::Dispatch(s)
             | Self::Stop(s)
             | Self::Interrupt(s)
-            | Self::Replace(s) => s.executor.as_ref(),
+            | Self::Replace(s)
+            | Self::Choose(s) => s.executor.as_ref(),
             Self::Decide(_) => None,
         };
         if ex.is_none_or(|executor| executor.template.is_none()) {
@@ -284,7 +375,8 @@ impl PreparedRequest {
             | Self::Dispatch(s)
             | Self::Stop(s)
             | Self::Interrupt(s)
-            | Self::Replace(s) => {
+            | Self::Replace(s)
+            | Self::Choose(s) => {
                 s.executor.as_mut().unwrap().template = None;
             }
             Self::Decide(_) => {}
@@ -304,7 +396,8 @@ impl PreparedRequest {
             | Self::Dispatch(r)
             | Self::Stop(r)
             | Self::Interrupt(r)
-            | Self::Replace(r) => &r.request_id,
+            | Self::Replace(r)
+            | Self::Choose(r) => &r.request_id,
             Self::Decide(r) => &r.request_id,
         }
     }
@@ -315,7 +408,8 @@ impl PreparedRequest {
             | Self::Dispatch(r)
             | Self::Stop(r)
             | Self::Interrupt(r)
-            | Self::Replace(r) => r.requested_at,
+            | Self::Replace(r)
+            | Self::Choose(r) => r.requested_at,
             Self::Decide(r) => r.requested_at,
         }
     }
@@ -325,7 +419,8 @@ impl PreparedRequest {
             | Self::Dispatch(r)
             | Self::Stop(r)
             | Self::Interrupt(r)
-            | Self::Replace(r) => &r.target.node,
+            | Self::Replace(r)
+            | Self::Choose(r) => &r.target.node,
             Self::Decide(r) => &r.target.node,
         }
     }
@@ -335,7 +430,8 @@ impl PreparedRequest {
             | Self::Dispatch(r)
             | Self::Stop(r)
             | Self::Interrupt(r)
-            | Self::Replace(r) => Some(&r.target.endpoint),
+            | Self::Replace(r)
+            | Self::Choose(r) => Some(&r.target.endpoint),
             Self::Decide(_) => None,
         }
     }
@@ -346,6 +442,7 @@ impl PreparedRequest {
             Self::Stop(_) => "stop",
             Self::Interrupt(_) => "interrupt",
             Self::Replace(_) => "replace",
+            Self::Choose(_) => "choose",
             Self::Decide(_) => "decide",
         }
     }
@@ -360,7 +457,11 @@ impl PreparedRequest {
                     && !r.params.text.is_empty()
                     && r.params.text.len() <= MAX_EXECUTOR_TEXT_BYTES
             }
-            Self::Dispatch(r) | Self::Stop(r) | Self::Interrupt(r) | Self::Replace(r) => {
+            Self::Dispatch(r)
+            | Self::Stop(r)
+            | Self::Interrupt(r)
+            | Self::Replace(r)
+            | Self::Choose(r) => {
                 valid_request_id(&r.request_id)
                     && authority::valid_endpoint(&r.target.node, &r.target.endpoint)
                     && valid_request_id(&r.target.state_epoch)
@@ -451,6 +552,7 @@ pub(super) enum StoredCommandRequest {
     Stop(SendPreparedRequest),
     Interrupt(SendPreparedRequest),
     Replace(SendPreparedRequest),
+    Choose(SendPreparedRequest),
     Decide(FrozenDecide),
 }
 
@@ -462,6 +564,7 @@ impl StoredCommandRequest {
             PreparedRequest::Stop(s) => Self::Stop(s.clone()),
             PreparedRequest::Interrupt(s) => Self::Interrupt(s.clone()),
             PreparedRequest::Replace(s) => Self::Replace(s.clone()),
+            PreparedRequest::Choose(s) => Self::Choose(s.clone()),
             PreparedRequest::Decide(d) => Self::Decide(FrozenDecide {
                 remote_actor: None,
                 approval: FrozenApproval {
@@ -480,6 +583,15 @@ impl StoredCommandRequest {
     }
 
     pub(super) fn canonical_bytes(&self) -> Vec<u8> {
+        self.serialized(false)
+    }
+
+    /// What the store keeps: the canonical form, plus a `choose`'s answers until it settles.
+    pub(super) fn storage_bytes(&self) -> Vec<u8> {
+        self.serialized(true)
+    }
+
+    fn serialized(&self, keep_answers: bool) -> Vec<u8> {
         #[derive(Serialize)]
         struct CanonicalSend<'a> {
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -503,8 +615,19 @@ impl StoredCommandRequest {
             | Self::Dispatch(s)
             | Self::Stop(s)
             | Self::Interrupt(s)
-            | Self::Replace(s) => serde_json::to_vec(&CanonicalSend {
-                executor: &s.executor,
+            | Self::Replace(s)
+            | Self::Choose(s) => serde_json::to_vec(&CanonicalSend {
+                // A choose digest covers `answer_digest`, never the raw answers, so dropping
+                // them once the command settles leaves every digest unchanged.
+                executor: &s.executor.as_ref().map(|executor| {
+                    let mut executor = executor.clone();
+                    if let ExecutorParams::Choose(params) = &mut executor.params {
+                        if !keep_answers {
+                            params.answers = None;
+                        }
+                    }
+                    executor
+                }),
                 params: &s.params,
                 request_id: &s.request_id,
                 requested_at: s.requested_at,
@@ -535,7 +658,8 @@ impl StoredCommandRequest {
             | Self::Dispatch(s)
             | Self::Stop(s)
             | Self::Interrupt(s)
-            | Self::Replace(s) => s.executor.as_ref(),
+            | Self::Replace(s)
+            | Self::Choose(s) => s.executor.as_ref(),
             Self::Decide(_) => None,
         };
         if ex.is_none_or(|executor| executor.template.is_none()) {
@@ -547,7 +671,8 @@ impl StoredCommandRequest {
             | Self::Dispatch(s)
             | Self::Stop(s)
             | Self::Interrupt(s)
-            | Self::Replace(s) => {
+            | Self::Replace(s)
+            | Self::Choose(s) => {
                 s.executor.as_mut().unwrap().template = None;
             }
             Self::Decide(_) => {}
@@ -561,7 +686,8 @@ impl StoredCommandRequest {
             | Self::Dispatch(r)
             | Self::Stop(r)
             | Self::Interrupt(r)
-            | Self::Replace(r) => &r.request_id,
+            | Self::Replace(r)
+            | Self::Choose(r) => &r.request_id,
             Self::Decide(f) => &f.request.request_id,
         }
     }
@@ -572,7 +698,8 @@ impl StoredCommandRequest {
             | Self::Dispatch(r)
             | Self::Stop(r)
             | Self::Interrupt(r)
-            | Self::Replace(r) => r.requested_at,
+            | Self::Replace(r)
+            | Self::Choose(r) => r.requested_at,
             Self::Decide(f) => f.request.requested_at,
         }
     }
@@ -583,7 +710,8 @@ impl StoredCommandRequest {
             | Self::Dispatch(r)
             | Self::Stop(r)
             | Self::Interrupt(r)
-            | Self::Replace(r) => &r.target.node,
+            | Self::Replace(r)
+            | Self::Choose(r) => &r.target.node,
             Self::Decide(f) => &f.request.target.node,
         }
     }
@@ -594,7 +722,8 @@ impl StoredCommandRequest {
             | Self::Dispatch(r)
             | Self::Stop(r)
             | Self::Interrupt(r)
-            | Self::Replace(r) => Some(&r.target.endpoint),
+            | Self::Replace(r)
+            | Self::Choose(r) => Some(&r.target.endpoint),
             Self::Decide(_) => None,
         }
     }
@@ -606,6 +735,7 @@ impl StoredCommandRequest {
             Self::Stop(_) => "stop",
             Self::Interrupt(_) => "interrupt",
             Self::Replace(_) => "replace",
+            Self::Choose(_) => "choose",
             Self::Decide(_) => "decide",
         }
     }
@@ -613,7 +743,11 @@ impl StoredCommandRequest {
     pub(super) fn is_executor(&self) -> bool {
         matches!(
             self,
-            Self::Dispatch(_) | Self::Stop(_) | Self::Interrupt(_) | Self::Replace(_)
+            Self::Dispatch(_)
+                | Self::Stop(_)
+                | Self::Interrupt(_)
+                | Self::Replace(_)
+                | Self::Choose(_)
         )
     }
 }
@@ -644,6 +778,16 @@ struct CommitFields {
 #[serde(deny_unknown_fields)]
 struct LookupFields {
     request_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChoiceViewFields {
+    node: String,
+    session_id: String,
+    generation: u64,
+    turn_id: String,
+    choice_id: String,
 }
 
 pub(super) fn decode(
@@ -680,7 +824,7 @@ pub(super) fn decode(
         Some("prepare") => {
             let request = if matches!(
                 value["verb"].as_str(),
-                Some("dispatch" | "stop" | "interrupt" | "replace")
+                Some("dispatch" | "stop" | "interrupt" | "replace" | "choose")
             ) {
                 serde_json::from_value::<ExecutorPrepare>(value)
                     .map_err(|_| bad(id))?
@@ -709,6 +853,25 @@ pub(super) fn decode(
                 request_id: fields.request_id,
                 intent: fields.intent,
                 digest: fields.digest,
+            })
+        }
+        Some("choice_view") if carrier == Carrier::WebSocket => {
+            let fields: ChoiceViewFields = serde_json::from_value(value).map_err(|_| bad(id))?;
+            if !authority::valid_node(&fields.node)
+                || !bounded_id(&fields.session_id)
+                || !bounded_id(&fields.turn_id)
+                || !bounded_id(&fields.choice_id)
+                || fields.generation == 0
+            {
+                return Err(bad(id));
+            }
+            Ok(CommandRequest::ChoiceView {
+                id,
+                node: fields.node,
+                session_id: fields.session_id,
+                generation: fields.generation,
+                turn_id: fields.turn_id,
+                choice_id: fields.choice_id,
             })
         }
         Some("lookup") if carrier == Carrier::WebSocket => {
@@ -968,7 +1131,8 @@ mod tests {
                 | PreparedRequest::Dispatch(s)
                 | PreparedRequest::Stop(s)
                 | PreparedRequest::Interrupt(s)
-                | PreparedRequest::Replace(s) => s.target.selector.as_ref().unwrap(),
+                | PreparedRequest::Replace(s)
+                | PreparedRequest::Choose(s) => s.target.selector.as_ref().unwrap(),
                 PreparedRequest::Decide(d) => &d.target.selector,
             };
             assert_eq!(
@@ -1104,5 +1268,105 @@ mod tests {
                 "{selector} {params}"
             );
         }
+    }
+
+    // K2: choose decodes only with a `turn` selector and a bounded `{choice_id, answers}`;
+    // every other pairing, a missing `answers`, a text field, a client `answer_digest`, more
+    // than four selects, an empty value list and an oversized or NUL value are `bad_message`.
+    #[test]
+    fn mc_choose_decode_pairs_the_verb_with_the_turn_selector_and_bounded_answers() {
+        let turn = serde_json::json!({"kind":"turn","session_id":"s","generation":1,"turn_id":"t"});
+        let execution = serde_json::json!({"kind":"execution","session_id":"s","generation":1});
+        let prepare = |verb: &str, selector: &Value, params: Value| {
+            let wire = serde_json::json!({
+                "v":1,"type":"prepare","verb":verb,"request_id":"0".repeat(32),"requested_at":1,
+                "target":{"node":"fixture.node","selector":selector},"params":params
+            });
+            decode(&serde_json::to_vec(&wire).unwrap(), 16, 8192, Carrier::Http)
+        };
+        let ok = serde_json::json!({"choice_id":"c","answers":{"q":["v"]}});
+        let Ok(CommandRequest::Prepare {
+            request: PreparedRequest::Choose(request),
+            ..
+        }) = prepare("choose", &turn, ok.clone())
+        else {
+            panic!("choose with a turn selector did not decode as choose")
+        };
+        let stored = StoredCommandRequest::Choose(request);
+        assert_eq!(stored.verb_str(), "choose");
+        assert!(stored.is_executor());
+        let canonical = String::from_utf8(stored.canonical_bytes()).unwrap();
+        assert!(canonical.contains("\"verb\":\"choose\""));
+        assert!(!canonical.contains("\"answers\""), "{canonical}");
+        assert!(String::from_utf8(stored.storage_bytes())
+            .unwrap()
+            .contains("\"answers\":{\"q\":[\"v\"]}"));
+        let five: serde_json::Map<String, Value> = (0..5)
+            .map(|i| (format!("q{i}"), serde_json::json!(["v"])))
+            .collect();
+        for (verb, selector, params) in [
+            ("choose", &execution, ok.clone()),
+            ("interrupt", &turn, ok.clone()),
+            ("choose", &turn, serde_json::json!({})),
+            ("choose", &turn, serde_json::json!({"choice_id":"c"})),
+            (
+                "choose",
+                &turn,
+                serde_json::json!({"choice_id":"c","answers":{"q":["v"]},"text":"x"}),
+            ),
+            (
+                "choose",
+                &turn,
+                serde_json::json!({"choice_id":"c","answers":{"q":["v"]},"answer_digest":"d"}),
+            ),
+            (
+                "choose",
+                &turn,
+                serde_json::json!({"choice_id":"c","answers":five}),
+            ),
+            (
+                "choose",
+                &turn,
+                serde_json::json!({"choice_id":"c","answers":{"q":[]}}),
+            ),
+            (
+                "choose",
+                &turn,
+                serde_json::json!({"choice_id":"c","answers":{}}),
+            ),
+            (
+                "choose",
+                &turn,
+                serde_json::json!({"choice_id":"c","answers":{"q":["x".repeat(4097)]}}),
+            ),
+            (
+                "choose",
+                &turn,
+                serde_json::json!({"choice_id":"c","answers":{"q":["a\u{0}b"]}}),
+            ),
+            (
+                "choose",
+                &turn,
+                serde_json::json!({"choice_id":"","answers":{"q":["v"]}}),
+            ),
+        ] {
+            assert_eq!(
+                prepare(verb, selector, params.clone())
+                    .err()
+                    .map(|e| e.code),
+                Some(Code::BadMessage),
+                "{verb} {selector} {params}"
+            );
+        }
+        let at_bound: Vec<String> = (0..16)
+            .map(|i| format!("{i}{}", "x".repeat(4094)))
+            .collect();
+        assert!(prepare(
+            "choose",
+            &turn,
+            serde_json::json!({"choice_id":"c","answers":{"q":at_bound}})
+        )
+        .is_ok());
+        assert!(prepare("interrupt", &turn, serde_json::json!({})).is_ok());
     }
 }

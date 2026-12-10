@@ -377,6 +377,7 @@ fn node_sessions_accepts_stop_but_refuses_dispatch_and_later_verbs() {
         Verb::Stop,
         Verb::Interrupt,
         Verb::Approve,
+        Verb::Choose,
         Verb::Events,
     ] {
         let c = configuration(
@@ -412,6 +413,13 @@ fn executor_remote_gate_refuses_every_unstaged_verb_before_admission() {
         ("steer", &turn, json!({"text":"fixture"})),
         ("resume", &execution, json!({"kind":"reconnect"})),
         ("replace", &execution, json!({"reason":"operator"})),
+        (
+            "choose",
+            &turn,
+            json!({"choice_id":"c","request_digest":"d","policy_revision":"1","expires_at":1,
+            "answers":{"q":["v"]}}),
+        ),
+        ("choice", &turn, json!({"choice_id":"c"})),
         (
             "approve",
             &turn,

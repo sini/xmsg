@@ -337,6 +337,23 @@ pub struct ChooseArgs {
     pub answers: std::collections::BTreeMap<String, Vec<String>>,
 }
 
+/// Reads one parked typed choice's form from the live runtime; writes nothing.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ChoiceArgs {
+    pub choice_id: String,
+}
+
+/// The `choice` read's reply: the live runtime's form for a pending choice, never stored.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ChoiceView {
+    pub choice_id: String,
+    pub expires_at: i64,
+    pub message: String,
+    pub selects: Vec<crate::acp::form::Select>,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplaceReason {
@@ -371,6 +388,7 @@ pub enum Verb {
     Events,
     Pane,
     Choose,
+    Choice,
     VerifyHandoff,
     Lookup,
 }
@@ -391,6 +409,7 @@ pub enum Action {
     List(ListArgs),
     Events(EventsArgs),
     Choose(ChooseArgs),
+    Choice(ChoiceArgs),
     VerifyHandoff(VerifyHandoffArgs),
     Lookup(LookupArgs),
 }
@@ -411,6 +430,7 @@ impl Action {
             Self::List(_) => Verb::List,
             Self::Events(_) => Verb::Events,
             Self::Choose(_) => Verb::Choose,
+            Self::Choice(_) => Verb::Choice,
             Self::VerifyHandoff(_) => Verb::VerifyHandoff,
             Self::Lookup(_) => Verb::Lookup,
         }
@@ -432,6 +452,7 @@ impl Action {
             Self::List(a) => serde_json::value::to_raw_value(a),
             Self::Events(a) => serde_json::value::to_raw_value(a),
             Self::Choose(a) => serde_json::value::to_raw_value(a),
+            Self::Choice(a) => serde_json::value::to_raw_value(a),
             Self::VerifyHandoff(a) => serde_json::value::to_raw_value(a),
             Self::Lookup(a) => serde_json::value::to_raw_value(a),
         }
@@ -701,6 +722,12 @@ impl ControlRequest {
                     return Err(ContractError::Target);
                 }
             }
+            Action::Choice(a) => {
+                if !matches!(self.target, Some(Target::Turn { .. })) {
+                    return Err(ContractError::Target);
+                }
+                token(&a.choice_id, "choice_id")?;
+            }
             Action::Lookup(a) => {
                 if self.target.is_some() {
                     return Err(ContractError::Target);
@@ -803,6 +830,9 @@ impl<'de> Deserialize<'de> for ControlRequest {
             }
             Verb::Choose => {
                 Action::Choose(serde_json::from_str(r.args.get()).map_err(D::Error::custom)?)
+            }
+            Verb::Choice => {
+                Action::Choice(serde_json::from_str(r.args.get()).map_err(D::Error::custom)?)
             }
             Verb::VerifyHandoff => {
                 Action::VerifyHandoff(serde_json::from_str(r.args.get()).map_err(D::Error::custom)?)
@@ -1114,6 +1144,17 @@ pub struct StatusReport {
     /// State of the §2.4a harness-owned `xmsg-session` address resolution, when active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_address: Option<HarnessAddressReport>,
+    /// The newest typed choice of this generation past `pending`, and its state; metadata only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_choice: Option<LastChoice>,
+}
+
+/// A settled typed choice: its id and what became of it, never its labels or answer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LastChoice {
+    pub choice_id: String,
+    pub state: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1249,6 +1290,10 @@ pub struct Attention {
     /// Never carries `operation_digest`, `options`, or tool arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_approval: Option<PendingApprovalSummary>,
+    /// The newest unexpired pending typed choice of this generation: journal metadata only
+    /// (ids, binding, digests and select shapes), never its message, labels or values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_choice: Option<PendingChoiceSummary>,
     /// A terminal starter held back before the composer; carries the screen kind, never its text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked: Option<AttentionBlock>,
@@ -1274,6 +1319,19 @@ pub enum OnboardingScreen {
     Theme,
     Terms,
     Login,
+}
+
+/// A pending typed choice as the journal holds it. `selects` carries each select's name, shape
+/// and salted option digests, so a reader holding `request_digest` can confirm a guessed option.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PendingChoiceSummary {
+    pub choice_id: String,
+    pub turn_id: String,
+    pub expires_at: i64,
+    pub request_digest: String,
+    pub policy_revision: String,
+    pub selects: Vec<crate::acp::form::SelectShape>,
 }
 
 /// Coarse summary of a parked permission request for Mission Control's owner-only Requests view.

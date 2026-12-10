@@ -867,7 +867,8 @@ async fn session(
                                 let id = match &command {
                                     super::command_wire::CommandRequest::Prepare { id, .. }
                                     | super::command_wire::CommandRequest::Commit { id, .. }
-                                    | super::command_wire::CommandRequest::Lookup { id, .. } => *id,
+                                    | super::command_wire::CommandRequest::Lookup { id, .. }
+                                    | super::command_wire::CommandRequest::ChoiceView { id, .. } => *id,
                                 };
                                 let reply = issuer.command_network(&record, &connection, command).await;
                                 match reply {

@@ -1,6 +1,9 @@
 import { TrafficGraphRenderer, TRAFFIC_WINDOW_MS, trafficRows, trafficWindowLabel, type TrafficSelection } from "./traffic-graph.ts";
-import { executorCommandEnabled, interruptReason, restartReason, reviewText, workReadiness } from "./commands.ts";
-import type { CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
+import {
+  choiceClosedLabel, choiceKey, choiceReceiptLabel, choiceSubmitReady, executorCommandEnabled, interruptReason,
+  restartReason, reviewText, workReadiness,
+} from "./commands.ts";
+import type { ChoiceUi, CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import {
   type LiveState,
   activityGlyph,
@@ -152,6 +155,15 @@ export interface RenderCallbacks {
     expiresAt: number,
     approvalRef: string,
   ) => void;
+  /** Requests answers to typed choices, by `choiceKey`. */
+  choices?: ReadonlyMap<string, ChoiceUi>;
+  onChoice?: {
+    open: (node: string, row: ExecutorSessionRow) => void;
+    pick: (key: string, select: string, value: string, on: boolean) => void;
+    submit: (key: string) => void;
+    confirm: (key: string) => void;
+    dismiss: (key: string) => void;
+  };
   onLoadHistory?: () => void;
   onLoadTranscript?: (node: string, messageId: string, after?: number) => void;
   onLoadMessageBody?: (node: string, messageId: string) => void;
@@ -1266,6 +1278,7 @@ export class RosterRenderer {
             row.appendChild(this.sessionLink(nodeName, selection, cb, ["blocked", selection.key]));
             requests.appendChild(row);
           }
+          for (const row of this.renderChoices(store, ev, sess, serverNowMs, cb)) requests.appendChild(row);
           if (sess.attention.state !== "awaiting_approval") continue;
           const pa = sess.attention.pending_approval;
           const toolLabel = pa ? pa.tool_label : "permission";
@@ -1369,6 +1382,115 @@ export class RosterRenderer {
       panel.appendChild(coverage);
     }
     return panel;
+  }
+
+  /**
+   * A parked typed choice in Requests, and every answer started on this session. Only a record
+   * that may answer receives `pending_choice`; the form comes from an on-demand read and is
+   * rendered from that reply only, never from the row.
+   */
+  private renderChoices(
+    store: RosterStore, ev: ExecutorView, sess: ExecutorSessionRow, serverNowMs: number, cb: RenderCallbacks,
+  ): HTMLElement[] {
+    const rows: HTMLElement[] = [];
+    const prefix = `${ev.node}:${sess.session_id}:${sess.generation}:`;
+    const pending = sess.pending_choice && sess.pending_choice.expires_at * 1000 > serverNowMs
+      ? sess.pending_choice : undefined;
+    const keys = [...(cb.choices?.keys() ?? [])].filter((key) => key.startsWith(prefix));
+    const current = pending && choiceKey(ev.node, sess.session_id, sess.generation, pending.choice_id);
+    if (current && !keys.includes(current)) keys.push(current);
+    for (const key of keys) {
+      const ui = cb.choices?.get(key);
+      const shown = key === current ? pending : undefined;
+      const questions = shown ? `${shown.selects} question${shown.selects === 1 ? "" : "s"}` : "";
+      const label = shown
+        ? `needs a choice (${questions}) · expires in ${formatAgeMs(shown.expires_at * 1000 - serverNowMs)}`
+        : "choice";
+      const row = el("li", undefined, `${ev.node} · ${sess.session_id}#${sess.generation} · ${label}`);
+      row.setAttribute("data-executor-choice", key);
+      const canAnswer = Boolean(
+        shown && cb.onChoice && sess.turn_id && store.capabilities.includes("commands") &&
+        ev.available.state === "ok" && ev.commands?.includes("choose"),
+      );
+      const status = (text: string) => {
+        const span = el("span", "mc-muted", ` ${text}`);
+        span.setAttribute("data-choice-status", ui?.stage ?? "none");
+        row.appendChild(span);
+      };
+      const button = (text: string, action: string, disabled: boolean, onClick: () => void) => {
+        const b = el("button", "mc-btn mc-btn-small", text);
+        b.type = "button";
+        b.setAttribute("data-choice-action", action);
+        b.disabled = disabled;
+        b.addEventListener("click", onClick);
+        row.appendChild(b);
+      };
+      if (!ui || ui.stage === "unavailable" || ui.stage === "closed" || ui.stage === "error") {
+        if (shown && canAnswer && cb.onChoice) {
+          const open = cb.onChoice.open;
+          button("Answer", "answer", ui?.stage === "unavailable", () => open(ev.node, sess));
+        } else if (shown) {
+          status("answer it in the session");
+        }
+        if (ui?.stage === "unavailable") status("pending · Answer in the session");
+        if (ui?.stage === "closed") status(choiceClosedLabel(ui.code));
+        if (ui?.stage === "error") status(ui.message);
+      } else if (ui.stage === "reading") {
+        status("Reading the question…");
+      } else if (ui.stage === "form" && cb.onChoice) {
+        const choose = cb.onChoice;
+        const form = el("form", "mc-choice-form");
+        form.setAttribute("data-choice-form", key);
+        form.appendChild(el("p", undefined, ui.form.message));
+        for (const select of ui.form.selects) {
+          const set = el("fieldset");
+          set.appendChild(el("legend", undefined, `${select.title ?? select.name}${select.required ? " (required)" : ""}`));
+          for (const option of select.options) {
+            const input = el("input");
+            input.type = select.multi ? "checkbox" : "radio";
+            input.name = `${key}:${select.name}`;
+            input.value = option.value;
+            input.checked = ui.picks[select.name]?.includes(option.value) ?? false;
+            input.addEventListener("change", () => choose.pick(key, select.name, option.value, input.checked));
+            const optionLabel = el("label");
+            optionLabel.appendChild(input);
+            optionLabel.appendChild(document.createTextNode(` ${option.title}`));
+            set.appendChild(optionLabel);
+          }
+          form.appendChild(set);
+        }
+        const submit = el("button", "mc-btn mc-btn-small", "Submit answer");
+        submit.type = "submit";
+        submit.setAttribute("data-choice-action", "submit");
+        submit.disabled = !choiceSubmitReady(ui.form, ui.picks);
+        form.appendChild(submit);
+        form.addEventListener("submit", (event) => {
+          event.preventDefault();
+          choose.submit(key);
+        });
+        row.appendChild(form);
+        button("Cancel", "dismiss", false, () => choose.dismiss(key));
+      } else if (ui.stage === "preparing" || ui.stage === "committing") {
+        status("Submitting…");
+      } else if (ui.stage === "review" && cb.onChoice) {
+        const choose = cb.onChoice;
+        const review = el("ul", "mc-choice-review");
+        review.setAttribute("data-choice-review", key);
+        for (const select of ui.form.selects) {
+          const picked = select.options.filter((option) => ui.picks[select.name]?.includes(option.value));
+          if (picked.length === 0) continue;
+          review.appendChild(el("li", undefined, `${select.title ?? select.name}: ${picked.map((o) => o.title).join(", ")}`));
+        }
+        row.appendChild(review);
+        button("Confirm answer", "confirm", serverNowMs >= ui.prepared.expires_at, () => choose.confirm(key));
+        button("Cancel", "dismiss", false, () => choose.dismiss(key));
+      } else if (ui.stage === "receipt") {
+        status(choiceReceiptLabel(ui.receipt, ui.choice_id, sess.last_choice));
+        if (ui.receipt.lookup) status("your answer is not retained");
+      }
+      rows.push(row);
+    }
+    return rows;
   }
 
   private displayActivity(ep: EndpointEntry): { glyph: string; label: string } {

@@ -121,6 +121,112 @@ fn require_current_choice(
     )
 }
 
+/// The live driver holds this record's question: the row was parked on this transport epoch, and
+/// the driver's outstanding request under its native id carries the journaled request digest. A
+/// new driver numbers its requests afresh, so the native id alone can name another question.
+fn live_choice(record: &ChoiceRecord, driver: &Driver, epoch: &str) -> Result<(), ErrorCode> {
+    if record.binding.transport_epoch != epoch {
+        return Err(ErrorCode::PendingMismatch);
+    }
+    match driver.outstanding_choice(&record.request_id) {
+        Some(Event::PendingChoice { request_digest, .. })
+            if request_digest == record.request_digest =>
+        {
+            Ok(())
+        }
+        _ => Err(ErrorCode::PendingMismatch),
+    }
+}
+
+/// Answers one `ReadChoice` on the runtime's supervisor socket. A refused read writes no reply,
+/// so the daemon reads EOF and reports `not_found` with no content.
+pub(crate) fn answer_read_choice(
+    journal: &Journal,
+    driver: &Driver,
+    binding: &NativeBinding,
+    request: &crate::supervisor::SupervisorRequest,
+    stream: &mut std::os::unix::net::UnixStream,
+    deadline: std::time::Instant,
+) -> Result<(), crate::supervisor::SupervisorError> {
+    let crate::supervisor::SupervisorRequest::ReadChoice {
+        identity,
+        transport_epoch,
+        choice_id,
+    } = request
+    else {
+        return Ok(());
+    };
+    if *identity != binding.identity {
+        return Ok(());
+    }
+    if let Some(reply) = journal.read_live_choice(binding, driver, transport_epoch, choice_id) {
+        crate::supervisor::frame_until(stream, &reply, deadline)?;
+    }
+    Ok(())
+}
+
+/// What the daemon resolved for a `choice` read before it asks the session's runtime.
+pub(crate) struct ChoiceRead {
+    request_id: String,
+    target: Target,
+    policy_revision: String,
+    runtime_root: std::path::PathBuf,
+    record: ChoiceRecord,
+}
+
+impl ChoiceRead {
+    /// Asks the runtime for the live form. Every failure to get it reads `not_found`, with no
+    /// content: a missing or dead runtime, a timeout, EOF, or a runtime-side refusal.
+    pub(crate) fn ask(
+        self,
+        deadline: std::time::Instant,
+    ) -> Result<crate::control::ControlReply, ErrorCode> {
+        let form = crate::supervisor::read_choice(
+            &self.runtime_root,
+            &self.record.binding.identity,
+            &self.record.binding.transport_epoch,
+            &self.record.choice_id,
+            deadline,
+        )
+        .map_err(|_| ErrorCode::NotFound)?;
+        use crate::protocol::{
+            Admission, Authorization, ObservedEffect, OperationReceipt, Submission,
+        };
+        Ok(crate::control::ControlReply {
+            request_id: self.request_id.clone(),
+            replayed: false,
+            historical: false,
+            receipt: OperationReceipt {
+                request_id: self.request_id,
+                target: Some(self.target),
+                authorization: Authorization::Allowed {
+                    policy_revision: self.policy_revision,
+                },
+                admission: Admission::NotAdmitted,
+                submission: Submission::NotAttempted,
+                observed_effect: ObservedEffect::NotObserved,
+            },
+            dispatch: None,
+            lead_address: None,
+            decision: None,
+            pre_launch_failure: None,
+            status: None,
+            result: None,
+            reconnect: None,
+            turn_budget_refusal: None,
+            list: None,
+            events: None,
+            handoff_receipt: None,
+            choice: Some(crate::protocol::ChoiceView {
+                choice_id: self.record.choice_id,
+                expires_at: self.record.expires_at,
+                message: form.message,
+                selects: form.selects,
+            }),
+        })
+    }
+}
+
 /// Checks a `choose` request against its parked choice and returns the answer digest. Mirrors
 /// `approval::prepare_decision`: state, session, generation, turn, digest, expiry, policy
 /// revision, the live-turn binding, and every required select answered from offered values.
@@ -207,6 +313,117 @@ pub(crate) fn record_choice_decision(
 }
 
 impl Journal {
+    /// The daemon half of the `choice` read, in one read transaction that writes nothing: the
+    /// caller's current `choose` grant, the profile flag, and the checks `prepare_choice` makes
+    /// before it looks at answers, each refusing with the code `choose` would get.
+    pub(crate) fn choice_read(
+        &mut self,
+        principal: &crate::auth::TrustedPrincipal,
+        request: &ControlRequest,
+        args: &crate::protocol::ChoiceArgs,
+        now: i64,
+    ) -> Result<ChoiceRead, ErrorCode> {
+        let Some(
+            target @ Target::Turn {
+                session_id,
+                generation,
+                turn_id,
+            },
+        ) = &request.target
+        else {
+            return Err(ErrorCode::UnknownTarget);
+        };
+        let policy = self.runtime_policy.clone();
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(storage)?;
+        let configuration = crate::journal::config(&tx)?;
+        if !crate::journal::has_current_grant(
+            &tx,
+            &configuration,
+            principal.id(),
+            crate::protocol::Verb::Choose,
+            target,
+        )? {
+            return Err(ErrorCode::GrantDenied);
+        }
+        require_flag(&tx, session_id)?;
+        let (raw, state): (String, String) = tx
+            .query_row(
+                "SELECT record,state FROM native_choices WHERE choice_id=?1",
+                [&args.choice_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(storage)?
+            .ok_or(ErrorCode::NotFound)?;
+        let record: ChoiceRecord = serde_json::from_str(&raw).map_err(storage)?;
+        if record.binding.identity.session_id != *session_id {
+            return Err(ErrorCode::NotFound);
+        }
+        if record.binding.identity.generation != *generation {
+            return Err(ErrorCode::StaleGeneration);
+        }
+        if record.turn_id != *turn_id {
+            return Err(ErrorCode::StaleTurn);
+        }
+        require_current_choice(&tx, &record, policy.as_deref(), &|| Ok(now))?;
+        match state.as_str() {
+            "pending" => {}
+            "withdrawn" => return Err(ErrorCode::ChoiceWithdrawn),
+            _ => return Err(ErrorCode::AlreadyConsumed),
+        }
+        if record.expires_at <= now {
+            return Err(ErrorCode::DeadlineExpired);
+        }
+        Ok(ChoiceRead {
+            request_id: request.request_id.clone(),
+            target: target.clone(),
+            policy_revision: configuration.revision.to_string(),
+            runtime_root: policy
+                .ok_or(ErrorCode::NotSupported)?
+                .configuration
+                .paths
+                .runtime_root
+                .clone(),
+            record,
+        })
+    }
+
+    /// The runtime half of the `choice` read: the pending row's live form from this runtime's
+    /// driver, or nothing. Shares `live_choice` with `submit_choice`.
+    pub(crate) fn read_live_choice(
+        &self,
+        binding: &NativeBinding,
+        driver: &Driver,
+        transport_epoch: &str,
+        choice_id: &str,
+    ) -> Option<crate::supervisor::SupervisorChoice> {
+        if transport_epoch != binding.transport_epoch {
+            return None;
+        }
+        let raw: String = self
+            .db
+            .query_row(
+                "SELECT record FROM native_choices WHERE choice_id=?1 AND session_id=?2 AND generation=?3 AND state='pending'",
+                params![
+                    choice_id,
+                    binding.identity.session_id,
+                    i64::try_from(binding.identity.generation).ok()?
+                ],
+                |r| r.get(0),
+            )
+            .ok()?;
+        let record: ChoiceRecord = serde_json::from_str(&raw).ok()?;
+        live_choice(&record, driver, transport_epoch).ok()?;
+        Some(crate::supervisor::SupervisorChoice {
+            identity: binding.identity.clone(),
+            choice_id: record.choice_id,
+            form: driver.choice_view(&record.request_id)?,
+        })
+    }
+
     /// Parks one typed choice from the driver's metadata event.
     pub(crate) fn record_pending_choice(
         &mut self,
@@ -382,17 +599,7 @@ impl Journal {
                 return Err(ErrorCode::AlreadyConsumed);
             }
             let record: ChoiceRecord = serde_json::from_str(&raw).map_err(storage)?;
-            if record.binding.transport_epoch != epoch {
-                return Err(ErrorCode::PendingMismatch);
-            }
-            let Some(Event::PendingChoice { request_digest, .. }) =
-                driver.outstanding_choice(&record.request_id)
-            else {
-                return Err(ErrorCode::PendingMismatch);
-            };
-            if request_digest != record.request_digest {
-                return Err(ErrorCode::PendingMismatch);
-            }
+            live_choice(&record, driver, epoch)?;
             require_current_choice(&tx, &record, policy.as_deref(), clock)?;
             let payload: String = tx
                 .query_row(

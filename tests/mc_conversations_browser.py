@@ -102,6 +102,17 @@ EXECUTOR = {
 }
 
 
+CHOICE_FORM = {
+    "choice_id": "choice-live", "expires_at": NOW + 600, "message": "Which branch should the build use?",
+    "selects": [
+        {"name": "question_0", "title": "Branch", "multi": False, "required": True,
+         "options": [{"value": "main", "title": "main"}, {"value": "train", "title": "train"}]},
+        {"name": "question_1", "title": "Extras", "multi": True, "required": False,
+         "options": [{"value": "docs", "title": "Docs"}, {"value": "bench", "title": "Bench"}]},
+    ],
+}
+
+
 class Fixture:
     def __init__(self, assets: Path):
         self.assets = assets
@@ -184,6 +195,22 @@ class Fixture:
                 reply = event(21, NOW, "reply_recorded", endpoint, None, "m-mc", "not_recorded", reply_id=1, outcome="pushed")
                 self.push(node, {k: v for k, v in reply.items() if v is not None})
             threading.Timer(0.8, settle).start()
+        elif t == "choice_view":
+            # The executor's `choice` read: a form for `choice-live`, nothing for any other.
+            reply = {"v": 1, "type": "choice_view", "re": msg["id"], **{k: msg[k] for k in (
+                "node", "session_id", "generation", "turn_id", "choice_id")}}
+            if msg["choice_id"] == "choice-live":
+                reply.update(outcome="pending", choice=CHOICE_FORM)
+            else:
+                reply.update(outcome="unavailable")
+            ws_send_text(conn, json.dumps(reply))
+        elif t == "prepare" and msg["verb"] == "choose":
+            ws_send_text(conn, json.dumps({
+                "v": 1, "type": "prepared", "re": msg["id"], "request_id": msg["request_id"],
+                "intent": "intent_c", "digest": "sha256:" + "d" * 64, "expires_at": NOW_MS + 60000,
+                "presentation": {"verb": "choose", "node": msg["target"]["node"], "selector": msg["target"]["selector"],
+                                 "params": [{"name": k, "value": v} for k, v in msg["params"]["answers"].items()],
+                                 "expires_at": NOW + 600}}))
         elif t == "prepare":
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "prepared", "re": msg["id"], "request_id": msg["request_id"],
@@ -494,6 +521,73 @@ def cell_restart(browser, origin, fx):
         EXECUTOR["commands"], EXECUTOR["sessions"] = saved
 
 
+def cell_choose(browser, origin, fx):
+    """Requests renders a parked choice from the read only: a radio and a checkbox group and no
+    free-text input; Submit waits for the required select; the prepare carries the picks and no
+    commit is sent before the confirm click. A choice whose form cannot be read stays pending with
+    Answer disabled and no form."""
+    saved = (EXECUTOR["commands"], EXECUTOR["sessions"])
+    EXECUTOR["commands"] = ["stop", "choose"]
+    row = {
+        "team_id": "ops", "harness": "claude", "repo_identity": "example/fleet", "base_revision": "b" * 40,
+        "state": "working", "ready": True, "address": OPS, "observed_at": NOW_MS - 1000,
+        "attention": {"state": "working", "stop_reason": None, "not_supported": [], "refused_permissions": 0},
+    }
+    EXECUTOR["sessions"] = saved[1] + [
+        {**row, "session_id": "ops-session", "generation": 2, "turn_id": "turn-7",
+         "pending_choice": {"choice_id": "choice-live", "expires_at": NOW + 600, "selects": 2}},
+        {**row, "session_id": "gone-session", "generation": 1, "turn_id": "turn-1",
+         "pending_choice": {"choice_id": "choice-gone", "expires_at": NOW + 600, "selects": 1}},
+    ]
+    context, page = open_page(browser, origin, fx)
+    try:
+        page.get_by_role("button", name="Requests", exact=True).click()
+        live = page.locator("[data-executor-choice*='ops-session']")
+        expect(live).to_contain_text("needs a choice (2 questions)")
+        before = len(fx.frames)
+        live.locator("[data-choice-action='answer']").click()
+        form = live.locator("form[data-choice-form]")
+        expect(form).to_contain_text("Which branch should the build use?")
+        expect(form.locator("input[type='radio']")).to_have_count(2)
+        expect(form.locator("input[type='checkbox']")).to_have_count(2)
+        expect(form.locator("input[type='text'], textarea, input:not([type])")).to_have_count(0)
+        submit = form.locator("[data-choice-action='submit']")
+        expect(submit).to_be_disabled()
+        form.get_by_label("Docs").check()
+        expect(submit).to_be_disabled()
+        form.get_by_label("train").check()
+        expect(submit).to_be_enabled()
+        submit.click()
+        expect(live.locator("[data-choice-review]")).to_contain_text("Branch: train")
+        confirm = live.locator("[data-choice-action='confirm']")
+        expect(confirm).to_be_visible()
+        sent = fx.frames[before:]
+        assert [f["type"] for f in sent if f.get("type") in ("choice_view", "prepare", "commit")] == [
+            "choice_view", "prepare"], sent
+        prepared = [f for f in sent if f.get("type") == "prepare"][0]
+        assert prepared["verb"] == "choose", prepared
+        assert prepared["target"]["selector"] == {
+            "kind": "turn", "session_id": "ops-session", "generation": 2, "turn_id": "turn-7"}, prepared
+        assert prepared["params"] == {"choice_id": "choice-live",
+                                      "answers": {"question_0": ["train"], "question_1": ["docs"]}}, prepared
+        assert not [f for f in sent if f.get("type") == "commit"], "an answer committed before its confirmation"
+        confirm.click()
+        deadline = time.time() + 5
+        while not [f for f in fx.frames[before:] if f.get("type") == "commit"] and time.time() < deadline:
+            time.sleep(0.05)
+        assert [f for f in fx.frames[before:] if f.get("type") == "commit"], "the confirm click sent no commit"
+
+        gone = page.locator("[data-executor-choice*='gone-session']")
+        gone.locator("[data-choice-action='answer']").click()
+        expect(gone).to_contain_text("pending · Answer in the session")
+        expect(gone.locator("[data-choice-action='answer']")).to_be_disabled()
+        expect(gone.locator("form")).to_have_count(0)
+        assert not page.errors, page.errors
+    finally:
+        context.close()
+        EXECUTOR["commands"], EXECUTOR["sessions"] = saved
+
+
 def cell_chronology(browser, origin, fx):
     context, page = open_page(browser, origin, fx)
     try:
@@ -760,6 +854,7 @@ CELLS = [
     ("disabled actions show a reason", cell_actions),
     ("interrupt: offered only on a headless turn, prepared without a commit, resume unsupported", cell_interrupt),
     ("restart: offered only after an interrupt, labelled a restart, prepared without a commit", cell_restart),
+    ("choose: Requests renders the read form, waits for required picks and the confirm click", cell_choose),
     ("reduced motion disables animation", cell_motion),
     ("messages are in order and the history cutoff agrees with them", cell_chronology),
     ("tablet touch: the detail is a drawer that opens and closes", cell_drawer_touch),

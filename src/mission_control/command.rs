@@ -787,6 +787,75 @@ impl Commands {
                 presentation["params"] = json!([{"name":"reason","value":"interrupted"}]);
                 presentation["attention"] = json!(row.attention);
             }
+            (
+                ExecutorSelector::Turn {
+                    session_id,
+                    generation,
+                    turn_id,
+                },
+                ExecutorParams::Choose(params),
+            ) => {
+                let row = view
+                    .sessions
+                    .iter()
+                    .find(|row| row.session_id == *session_id)
+                    .ok_or("denied")?;
+                if row.generation != *generation || row.turn_id.as_ref() != Some(turn_id) {
+                    return Err("target_changed");
+                }
+                if row.pre_launch_failure.is_some()
+                    || row.backend == Some(super::executor_wire::ExecutorBackend::Tmux)
+                {
+                    return Err("denied");
+                }
+                let pending = row
+                    .pending_choice
+                    .as_ref()
+                    .filter(|pending| pending.choice_id == params.choice_id)
+                    .ok_or("target_changed")?;
+                let binding = pending.binding.as_ref().ok_or("denied")?;
+                let current = super::command_wire::FrozenChoice {
+                    choice_id: pending.choice_id.clone(),
+                    expires_at: pending.expires_at,
+                    policy_revision: binding.policy_revision.clone(),
+                    request_digest: binding.request_digest.clone(),
+                    turn_id: binding.turn_id.clone(),
+                };
+                if current.turn_id != *turn_id
+                    || executor
+                        .choice
+                        .as_ref()
+                        .is_some_and(|frozen| *frozen != current)
+                {
+                    return Err("target_changed");
+                }
+                // Executor seconds against Mission Control milliseconds.
+                if self.now() / 1000 >= current.expires_at {
+                    return Err("expired");
+                }
+                let answers = params.answers.as_ref().ok_or("denied")?;
+                if !answers_offered(&binding.selects, &binding.request_digest, answers) {
+                    return Err("bad_message");
+                }
+                let digest = super::command_wire::answer_digest(&binding.request_digest, answers);
+                if params
+                    .answer_digest
+                    .as_ref()
+                    .is_some_and(|frozen| *frozen != digest)
+                {
+                    return Err("target_changed");
+                }
+                presentation["params"] = answers
+                    .iter()
+                    .map(|(name, values)| json!({"name":name,"value":values}))
+                    .collect();
+                presentation["expires_at"] = json!(current.expires_at);
+                let ExecutorParams::Choose(params) = &mut executor.params else {
+                    return Err("denied");
+                };
+                params.answer_digest = Some(digest);
+                executor.choice = Some(current);
+            }
             _ => return Err("denied"),
         }
         Ok(presentation)
@@ -798,7 +867,8 @@ impl Commands {
             | StoredCommandRequest::Dispatch(s)
             | StoredCommandRequest::Stop(s)
             | StoredCommandRequest::Interrupt(s)
-            | StoredCommandRequest::Replace(s) => {
+            | StoredCommandRequest::Replace(s)
+            | StoredCommandRequest::Choose(s) => {
                 if s.executor.is_some() {
                     self.bind_executor(&mut s.clone(), request.verb_str())
                         .map(drop)
@@ -852,6 +922,66 @@ impl Commands {
         hub.with_node(&target.node, |node| plane_a::resolve(node, target))
             .unwrap_or(Err("denied"))
     }
+}
+
+/// The executor's `form::check_answers`, mirrored: known selects only, every required select
+/// answered, one value for a single select, no repeats, offered values only.
+fn answers_offered(
+    selects: &[super::executor_wire::SelectShape],
+    request_digest: &str,
+    answers: &std::collections::BTreeMap<String, Vec<String>>,
+) -> bool {
+    let offered = |value: &str| {
+        hex::encode(Sha256::digest(
+            format!("{request_digest}\0{value}").as_bytes(),
+        ))
+    };
+    !answers.is_empty()
+        && answers.iter().all(|(name, values)| {
+            selects
+                .iter()
+                .find(|shape| shape.name == *name)
+                .is_some_and(|shape| {
+                    !values.is_empty()
+                        && (shape.multi || values.len() == 1)
+                        && values.iter().enumerate().all(|(i, value)| {
+                            !values[..i].contains(value) && shape.options.contains(&offered(value))
+                        })
+                })
+        })
+        && selects
+            .iter()
+            .all(|shape| !shape.required || answers.contains_key(&shape.name))
+}
+
+/// A repeated `choose` prepare is the stored one when it names the same target and choice and
+/// its answers digest, under the stored request digest, to the stored `answer_digest`.
+fn same_choose(stored: &SendPreparedRequest, incoming: &SendPreparedRequest) -> bool {
+    let (Some(stored_executor), Some(incoming_executor)) = (&stored.executor, &incoming.executor)
+    else {
+        return false;
+    };
+    let (
+        Some(choice),
+        ExecutorParams::Choose(stored_params),
+        ExecutorParams::Choose(incoming_params),
+    ) = (
+        &stored_executor.choice,
+        &stored_executor.params,
+        &incoming_executor.params,
+    )
+    else {
+        return false;
+    };
+    let Some(answers) = &incoming_params.answers else {
+        return false;
+    };
+    stored.request_id == incoming.request_id
+        && stored.requested_at == incoming.requested_at
+        && stored_executor.target == incoming_executor.target
+        && stored_params.choice_id == incoming_params.choice_id
+        && stored_params.answer_digest.as_deref()
+            == Some(super::command_wire::answer_digest(&choice.request_digest, answers).as_str())
 }
 
 impl UnattestedSubmitter {
@@ -915,7 +1045,7 @@ fn store_error(_: rusqlite::Error) -> Refusal {
 }
 
 fn encode(request: &StoredCommandRequest) -> String {
-    String::from_utf8(request.canonical_bytes()).expect("canonical JSON is UTF-8")
+    String::from_utf8(request.storage_bytes()).expect("canonical JSON is UTF-8")
 }
 
 fn decode(json: &str) -> Result<StoredCommandRequest, Refusal> {
@@ -1005,7 +1135,8 @@ impl Issuer {
             | PreparedRequest::Dispatch(send)
             | PreparedRequest::Stop(send)
             | PreparedRequest::Interrupt(send)
-            | PreparedRequest::Replace(send) => {
+            | PreparedRequest::Replace(send)
+            | PreparedRequest::Choose(send) => {
                 let target = &send.target;
                 if let Some(executor) = &send.executor {
                     if executor
@@ -1129,6 +1260,9 @@ impl Issuer {
             StoredCommandRequest::Replace(send) => {
                 self.command_entitled(state, record_id, &PreparedRequest::Replace(send.clone()))
             }
+            StoredCommandRequest::Choose(send) => {
+                self.command_entitled(state, record_id, &PreparedRequest::Choose(send.clone()))
+            }
             StoredCommandRequest::Decide(frozen) => {
                 let record = self.command_entitled(
                     state,
@@ -1170,6 +1304,19 @@ impl Issuer {
         carrier: &str,
         message: CommandRequest,
     ) -> Result<Reply, Refusal> {
+        if let CommandRequest::ChoiceView {
+            id,
+            node,
+            session_id,
+            generation,
+            turn_id,
+            choice_id,
+        } = message
+        {
+            return self
+                .choice_view(record, id, node, session_id, generation, turn_id, choice_id)
+                .await;
+        }
         if carrier != "http" && self.remote_decide_prepare(&message) {
             let issuer = Arc::clone(self);
             let record = record.clone();
@@ -1179,6 +1326,69 @@ impl Issuer {
                 .map_err(|_| Refusal::UNAVAILABLE)?;
         }
         self.command(record, carrier, message)
+    }
+
+    /// Reads a pending choice's live form for an entitled record, checked before any executor
+    /// I/O. The form is forwarded in the reply and kept nowhere, the live view's rule.
+    #[allow(clippy::too_many_arguments)]
+    async fn choice_view(
+        self: &Arc<Self>,
+        record: &Record,
+        id: Option<u32>,
+        node: String,
+        session_id: String,
+        generation: u64,
+        turn_id: String,
+        choice_id: String,
+    ) -> Result<Reply, Refusal> {
+        if !self.commands.enabled() {
+            return Err(Refusal::UNAVAILABLE);
+        }
+        {
+            let state = self.authority.locked()?;
+            let current = state.command_record(&record.record_id)?;
+            if self.commands.is_remote(&node)
+                || state.node_masked(&node)
+                || !self
+                    .commands
+                    .executor_command_allowed(&current, "choose", &node)
+            {
+                return Err(Refusal::NOT_FOUND);
+            }
+        }
+        let socket = self
+            .commands
+            .executor
+            .as_ref()
+            .filter(|config| config.node == node)
+            .ok_or(Refusal::NOT_FOUND)?
+            .lifecycle_socket
+            .clone();
+        let read = {
+            let (session_id, turn_id, choice_id) =
+                (session_id.clone(), turn_id.clone(), choice_id.clone());
+            tokio::task::spawn_blocking(move || {
+                executor_wire::read_choice(&socket, &session_id, generation, &turn_id, &choice_id)
+            })
+            .await
+            .unwrap_or(executor_wire::ChoiceRead::Unavailable)
+        };
+        let mut body = json!({
+            "type":"choice_view", "node":node, "session_id":session_id,
+            "generation":generation, "turn_id":turn_id, "choice_id":choice_id,
+        });
+        match read {
+            executor_wire::ChoiceRead::View(view) => {
+                body["outcome"] = json!("pending");
+                body["choice"] = json!(view);
+            }
+            executor_wire::ChoiceRead::Closed(code) => {
+                body["outcome"] = json!("closed");
+                body["code"] = json!(code);
+            }
+            executor_wire::ChoiceRead::Unavailable => body["outcome"] = json!("unavailable"),
+        }
+        Ok(Reply::new(body, id, None))
     }
 
     pub(super) fn command(
@@ -1199,6 +1409,8 @@ impl Issuer {
             CommandRequest::Lookup { request_id, .. } => {
                 ("command_lookup", request_id.clone(), None)
             }
+            // Served by `choice_view` before here; never audited as a command.
+            CommandRequest::ChoiceView { .. } => return Err(Refusal::NOT_FOUND),
         };
         let result = if carrier == "http" && self.remote_decide_prepare(&message) {
             Err(Refusal::FORBIDDEN)
@@ -1238,6 +1450,7 @@ impl Issuer {
                                 | PreparedRequest::Stop(_)
                                 | PreparedRequest::Interrupt(_)
                                 | PreparedRequest::Replace(_)
+                                | PreparedRequest::Choose(_)
                         )
                     })
                     .map(|r| executor_request_id(&record.principal, r.request_id()))
@@ -1287,6 +1500,9 @@ impl Issuer {
                         (StoredCommandRequest::Decide(a), PreparedRequest::Decide(b)) => {
                             a.request == *b
                         }
+                        (StoredCommandRequest::Choose(a), PreparedRequest::Choose(b)) => {
+                            same_choose(a, b)
+                        }
                         _ => incumbent.client_digest() == client_digest,
                     };
                     if same_request {
@@ -1310,6 +1526,7 @@ impl Issuer {
                         PreparedRequest::Stop(s) => Some(StoredCommandRequest::Stop(s)),
                         PreparedRequest::Interrupt(s) => Some(StoredCommandRequest::Interrupt(s)),
                         PreparedRequest::Replace(s) => Some(StoredCommandRequest::Replace(s)),
+                        PreparedRequest::Choose(s) => Some(StoredCommandRequest::Choose(s)),
                         PreparedRequest::Decide(_) => None,
                     };
                     return refused(
@@ -1465,6 +1682,26 @@ impl Issuer {
                                     Some(StoredCommandRequest::Interrupt(send)),
                                 );
                             }
+                            Err("executor_unreachable" | "executor_refused") => {
+                                return Err(Refusal::UNAVAILABLE)
+                            }
+                            Err(_) => return Err(Refusal::NOT_FOUND),
+                        }
+                    }
+                    PreparedRequest::Choose(mut send) => {
+                        match self.commands.bind_executor(&mut send, "choose") {
+                            Ok(presentation) => (StoredCommandRequest::Choose(send), presentation),
+                            Err(code @ ("target_changed" | "unattested" | "expired")) => {
+                                return refused(
+                                    &self.commands,
+                                    id,
+                                    &request_id,
+                                    code,
+                                    at,
+                                    Some(StoredCommandRequest::Choose(send)),
+                                );
+                            }
+                            Err("bad_message") => return Err(Refusal::INVALID),
                             Err("executor_unreachable" | "executor_refused") => {
                                 return Err(Refusal::UNAVAILABLE)
                             }
@@ -1689,6 +1926,7 @@ impl Issuer {
                 &digest,
                 at,
             ),
+            CommandRequest::ChoiceView { .. } => Err(Refusal::NOT_FOUND),
         }
     }
 
@@ -2097,7 +2335,8 @@ impl Issuer {
             | StoredCommandRequest::Dispatch(s)
             | StoredCommandRequest::Stop(s)
             | StoredCommandRequest::Interrupt(s)
-            | StoredCommandRequest::Replace(s) => s.executor.as_ref(),
+            | StoredCommandRequest::Replace(s)
+            | StoredCommandRequest::Choose(s) => s.executor.as_ref(),
             StoredCommandRequest::Decide(_) => None,
         };
         let Some(executor) = executor else {
@@ -2151,6 +2390,27 @@ impl Issuer {
             ) => ExecutorAction::Replace {
                 session_id,
                 generation: *generation,
+            },
+            (
+                ExecutorSelector::Turn {
+                    session_id,
+                    generation,
+                    turn_id,
+                },
+                ExecutorParams::Choose(super::command_wire::ChooseParams {
+                    answers: Some(answers),
+                    ..
+                }),
+                None,
+            ) => match &executor.choice {
+                Some(choice) => ExecutorAction::Choose {
+                    session_id,
+                    generation: *generation,
+                    turn_id,
+                    choice,
+                    answers,
+                },
+                None => return denied,
             },
             _ => return denied,
         };
@@ -4189,6 +4449,780 @@ pub(super) mod tests {
             no_connection(&listener).await,
             "a refused interrupt reached the executor"
         );
+    }
+
+    const CHOICE: &str = "cccccccccccccccccccccccccccccccc";
+
+    fn executor_choose(
+        id: u128,
+        generation: u64,
+        turn: &str,
+        choice: &str,
+        answers: Value,
+    ) -> PreparedRequest {
+        executor_choose_at(id, now_ms(), generation, turn, choice, answers)
+    }
+
+    fn executor_choose_at(
+        id: u128,
+        at: i64,
+        generation: u64,
+        turn: &str,
+        choice: &str,
+        answers: Value,
+    ) -> PreparedRequest {
+        let wire = json!({
+            "v":1,"type":"prepare","verb":"choose","request_id":format!("{id:032x}"),
+            "requested_at":at,"params":{"choice_id":choice,"answers":answers},
+            "target":{"node":"fixture.node","selector":{
+                "kind":"turn","session_id":"session-1","generation":generation,"turn_id":turn}}
+        });
+        let CommandRequest::Prepare { request, .. } = super::super::command_wire::decode(
+            &serde_json::to_vec(&wire).unwrap(),
+            16,
+            8192,
+            super::super::command_wire::Carrier::Http,
+        )
+        .unwrap() else {
+            panic!("expected choose")
+        };
+        request
+    }
+
+    /// The executor's own list with one parked choice, decoded by the poller as the collector
+    /// decodes it, made fresh (expiring in ten minutes) and edited, then observed.
+    fn observe_choice(
+        issuer: &Issuer,
+        edit: impl FnOnce(&mut super::super::executor_wire::ExecutorSessionRow),
+    ) {
+        use super::super::executor_wire::{ControlReply, ExecutorPoller, WireReply};
+        let reply: ControlReply = serde_json::from_str(include_str!(
+            "../../tests/vectors/executor-lifecycle/v1/list_reply_pending_choice.json"
+        ))
+        .unwrap();
+        let mut poller = ExecutorPoller::new("fixture.node".into(), "/run/x.sock".into());
+        let mut view = poller.view(
+            "vec-list-pending-choice",
+            Ok(WireReply::Ok { result: reply }),
+            now_ms(),
+        );
+        assert_eq!(view.available, ExecutorAvailability::Ok);
+        view.observed_at = now_ms();
+        let row = &mut view.sessions[0];
+        let pending = row
+            .pending_choice
+            .as_mut()
+            .expect("the vector parks a choice");
+        assert!(pending.binding.is_some());
+        pending.expires_at = now_ms() / 1000 + 600;
+        edit(row);
+        issuer.observe_executor(&mut view);
+    }
+
+    fn alpha() -> Value {
+        json!({"question_0":["Alpha 1"]})
+    }
+
+    // K7: choose binds the shown session, generation, turn and choice at prepare and again at
+    // commit, with no executor I/O on any mismatch. The moved choice is an identical re-ask, so
+    // only its id differs; past the expiry is `expired`; an unoffered value or a missing
+    // required select is `bad_message` at prepare.
+    #[tokio::test]
+    async fn mc_choose_binds_the_shown_choice_and_refuses_moves_before_io() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (issuer, listener) = interrupt_issuer(&oidc, &dir, &["choose"]).await;
+        let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        type Move = Box<dyn Fn(&mut super::super::executor_wire::ExecutorSessionRow)>;
+        let moves: Vec<(&str, Move, &str)> = vec![
+            (
+                "re-asked",
+                Box::new(|row| row.pending_choice.as_mut().unwrap().choice_id = "d".repeat(32)),
+                "target_changed",
+            ),
+            (
+                "turn",
+                Box::new(|row| {
+                    row.turn_id = Some("turn-3".into());
+                    let pending = row.pending_choice.as_mut().unwrap();
+                    pending.binding.as_mut().unwrap().turn_id = "turn-3".into();
+                }),
+                "target_changed",
+            ),
+            (
+                "generation",
+                Box::new(|row| row.generation = 2),
+                "target_changed",
+            ),
+        ];
+        for (id, (name, change, code)) in (1u128..).zip(moves) {
+            observe_choice(&issuer, |_| {});
+            let approved = prepare(
+                &issuer,
+                &native.record,
+                "http",
+                executor_choose(id, 1, "turn-2", CHOICE, alpha()),
+            )
+            .unwrap();
+            assert_eq!(approved.body["type"], "prepared", "{}", approved.body);
+            assert_eq!(
+                approved.body["presentation"]["params"],
+                json!([{"name":"question_0","value":["Alpha 1"]}])
+            );
+            observe_choice(&issuer, change);
+            let moved = commit(&issuer, &native.record, "http", &approved).unwrap();
+            assert_eq!(moved.body["code"], code, "{name}: {}", moved.body);
+        }
+        // The same choice, unchanged, whose expiry passes between prepare and commit.
+        let expires = now_ms() / 1000 + 1;
+        let soon = move |row: &mut super::super::executor_wire::ExecutorSessionRow| {
+            row.pending_choice.as_mut().unwrap().expires_at = expires;
+        };
+        observe_choice(&issuer, soon);
+        let approved = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_choose(9, 1, "turn-2", CHOICE, alpha()),
+        )
+        .unwrap();
+        assert_eq!(approved.body["type"], "prepared", "{}", approved.body);
+        while now_ms() / 1000 < expires {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        observe_choice(&issuer, soon);
+        let expired = commit(&issuer, &native.record, "http", &approved).unwrap();
+        assert_eq!(expired.body["code"], "expired", "{}", expired.body);
+        observe_choice(&issuer, |row| {
+            row.pending_choice.as_mut().unwrap().expires_at = now_ms() / 1000;
+        });
+        let late = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_choose(10, 1, "turn-2", CHOICE, alpha()),
+        )
+        .unwrap();
+        assert_eq!(late.body["code"], "expired", "{}", late.body);
+        observe_choice(&issuer, |_| {});
+        assert_eq!(
+            prepare(
+                &issuer,
+                &native.record,
+                "http",
+                executor_choose(11, 1, "turn-2", CHOICE, json!({"question_0":["Delta"]})),
+            )
+            .err(),
+            Some(Refusal::INVALID),
+            "an unoffered value was prepared"
+        );
+        observe_choice(&issuer, |row| {
+            let binding = row
+                .pending_choice
+                .as_mut()
+                .unwrap()
+                .binding
+                .as_mut()
+                .unwrap();
+            let mut second = binding.selects[0].clone();
+            second.name = "question_1".into();
+            second.required = true;
+            binding.selects.push(second);
+        });
+        assert_eq!(
+            prepare(
+                &issuer,
+                &native.record,
+                "http",
+                executor_choose(12, 1, "turn-2", CHOICE, alpha()),
+            )
+            .err(),
+            Some(Refusal::INVALID),
+            "a choose missing a required select was prepared"
+        );
+        assert!(
+            no_connection(&listener).await,
+            "a refused choose reached the executor"
+        );
+    }
+
+    // K8: commit writes one lifecycle call with the frozen binding plus the answers, under the
+    // executor request ID derived from the principal and request ID; a repeated commit replays.
+    #[tokio::test]
+    async fn mc_choose_submits_the_frozen_binding_once() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (issuer, listener) = interrupt_issuer(&oidc, &dir, &["choose"]).await;
+        let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let mut expires = 0;
+        let mut digest = String::new();
+        observe_choice(&issuer, |row| {
+            let pending = row.pending_choice.as_ref().unwrap();
+            expires = pending.expires_at;
+            digest = pending.binding.as_ref().unwrap().request_digest.clone();
+        });
+        let approved = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_choose(20, 1, "turn-2", CHOICE, alpha()),
+        )
+        .unwrap();
+        let pending = commit(&issuer, &native.record, "http", &approved).unwrap();
+        let (stream, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        let call: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(call["request"]["verb"], "choose");
+        assert_eq!(
+            call["request"]["target"],
+            json!({"kind":"turn","session_id":"session-1","generation":1,"turn_id":"turn-2"})
+        );
+        assert_eq!(
+            call["request"]["args"],
+            json!({"choice_id":CHOICE,"request_digest":digest,"policy_revision":"1",
+                   "expires_at":expires,"answers":{"question_0":["Alpha 1"]}})
+        );
+        let id = executor_request_id(&native.record.principal, &format!("{:032x}", 20));
+        assert_eq!(call["request"]["request_id"], id);
+        let vector =
+            include_str!("../../tests/vectors/executor-lifecycle/v1/choose_admitted_reply.json");
+        let reply = vector.replace("\"vec-choose-ok\"", &format!("\"{id}\""));
+        assert_ne!(reply, vector);
+        stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        let receipt = issuer
+            .await_executor_receipt(&native.record, pending)
+            .await
+            .unwrap();
+        assert_eq!(receipt.body["outcome"], "admitted", "{}", receipt.body);
+        let replay = commit(&issuer, &native.record, "http", &approved).unwrap();
+        assert_eq!(replay.body["executor"], receipt.body["executor"]);
+        assert!(
+            no_connection(&listener).await,
+            "a repeated commit resubmitted"
+        );
+    }
+
+    fn choice_view(id: u32) -> CommandRequest {
+        CommandRequest::ChoiceView {
+            id: Some(id),
+            node: "fixture.node".into(),
+            session_id: "session-1".into(),
+            generation: 1,
+            turn_id: "turn-2".into(),
+            choice_id: CHOICE.into(),
+        }
+    }
+
+    // K11: who may read and answer a choice is who may interrupt: refused with no executor I/O
+    // for viewers, community observers, delegated records, a machine record without `operate`,
+    // a node whose commands lack `choose`, and a record revoked between prepare and commit.
+    #[tokio::test]
+    async fn mc_choose_entitlement_is_checked_before_io_for_the_read_and_the_answer() {
+        use super::super::authority::Permission;
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let (stop_only, stop_listener) = interrupt_issuer(&oidc, &other, &["interrupt"]).await;
+        let (owner, _, _) =
+            super::super::tests::transport_owner_records(&stop_only, &oidc.issuer());
+        observe_choice(&stop_only, |_| {});
+        assert_eq!(
+            prepare(
+                &stop_only,
+                &owner.record,
+                "ws",
+                executor_choose(30, 1, "turn-2", CHOICE, alpha())
+            )
+            .err(),
+            Some(Refusal::NOT_FOUND),
+            "a node whose commands lack choose prepared one"
+        );
+        assert_eq!(
+            stop_only
+                .command_network(&owner.record, "ws", choice_view(1))
+                .await
+                .err(),
+            Some(Refusal::NOT_FOUND)
+        );
+        assert!(no_connection(&stop_listener).await);
+
+        let (issuer, listener) = interrupt_issuer(&oidc, &dir, &["choose"]).await;
+        let (owner, native, delegated) =
+            super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        observe_choice(&issuer, |_| {});
+        let node_scope = vec![Scope::Node {
+            node: "fixture.node".into(),
+        }];
+        let machine = |name: &str, permissions: Vec<Permission>| {
+            issuer
+                .authority
+                .mint_machine_with_permissions(
+                    &owner.record.principal,
+                    name,
+                    node_scope.clone(),
+                    None,
+                    3,
+                    Some(permissions),
+                )
+                .unwrap()
+                .record
+        };
+        let operator = machine("choose-operate", vec![Permission::Operate]);
+        assert_eq!(
+            prepare(
+                &issuer,
+                &operator,
+                "http",
+                executor_choose(31, 1, "turn-2", CHOICE, alpha())
+            )
+            .unwrap()
+            .body["type"],
+            "prepared",
+            "a machine record with operate on the node is entitled (grants are general)"
+        );
+        let observer = machine("choose-observe", vec![Permission::ExecutorObserve]);
+        let mut refused: Vec<(String, Record)> = vec![
+            ("observer".into(), observer),
+            ("delegated".into(), delegated.record.clone()),
+        ];
+        for class in [
+            super::super::authority::Class::Viewer,
+            super::super::authority::Class::Community,
+        ] {
+            let mut record = owner.record.clone();
+            record.class = class;
+            refused.push((format!("{class:?}"), record));
+        }
+        for (id, (name, record)) in (32u128..).zip(refused) {
+            issuer
+                .authority
+                .edit_fixture_record(&owner.record.record_id, |stored| {
+                    if record.record_id == stored.record_id {
+                        *stored = record.clone();
+                    }
+                });
+            assert!(
+                prepare(
+                    &issuer,
+                    &record,
+                    "ws",
+                    executor_choose(id, 1, "turn-2", CHOICE, alpha())
+                )
+                .is_err(),
+                "{name} prepared a choose"
+            );
+            assert!(
+                issuer
+                    .command_network(&record, "ws", choice_view(2))
+                    .await
+                    .is_err(),
+                "{name} read a choice"
+            );
+        }
+        issuer
+            .authority
+            .edit_fixture_record(&owner.record.record_id, |stored| {
+                *stored = owner.record.clone()
+            });
+        assert!(
+            no_connection(&listener).await,
+            "a refused read or prepare reached the executor"
+        );
+        let approved = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_choose(40, 1, "turn-2", CHOICE, alpha()),
+        )
+        .unwrap();
+        issuer.authority.revoke(&native.record.record_id).unwrap();
+        assert!(
+            commit(&issuer, &native.record, "http", &approved)
+                .map(|reply| reply.body["outcome"] != "admitted")
+                .unwrap_or(true),
+            "a revoked record committed a choose"
+        );
+        assert!(
+            no_connection(&listener).await,
+            "a refused choose reached the executor"
+        );
+    }
+
+    // C2 and K5 on Mission Control's side: an entitled read forwards the executor's form; a
+    // terminal code reads `closed`; anything else (a runtime that is gone or silent reads
+    // `not_found`) reads `unavailable`, with no form.
+    #[tokio::test]
+    async fn mc_choose_choice_view_forwards_the_form_or_reads_unavailable() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (issuer, listener) = interrupt_issuer(&oidc, &dir, &["choose"]).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        observe_choice(&issuer, |_| {});
+        let form = json!({"choice_id":CHOICE,"expires_at":170,"message":"Pick one",
+            "selects":[{"name":"question_0","title":"Q1","multi":false,"required":true,
+                "options":[{"value":"Alpha 1","title":"Alpha"}]}]});
+        for (reply, outcome) in [
+            (
+                Some(json!({"status":"ok","result":{"request_id":"{id}","choice":form}})),
+                "pending",
+            ),
+            (
+                Some(json!({"status":"error","code":"already_consumed"})),
+                "closed",
+            ),
+            (
+                Some(json!({"status":"error","code":"not_found"})),
+                "unavailable",
+            ),
+            (None, "unavailable"),
+        ] {
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let call: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(call["request"]["verb"], "choice");
+                assert_eq!(call["request"]["args"], json!({"choice_id":CHOICE}));
+                if let Some(reply) = &reply {
+                    let id = call["request"]["request_id"].as_str().unwrap();
+                    let bytes = reply.to_string().replace("{id}", id) + "\n";
+                    stream.get_mut().write_all(bytes.as_bytes()).await.unwrap();
+                }
+            };
+            let (read, ()) = tokio::join!(
+                issuer.command_network(&owner.record, "ws", choice_view(3)),
+                server
+            );
+            let body = read.unwrap().body;
+            assert_eq!(body["outcome"], outcome, "{body}");
+            assert_eq!(body["type"], "choice_view");
+            assert_eq!(body["choice"].is_object(), outcome == "pending", "{body}");
+            if outcome == "pending" {
+                assert_eq!(body["choice"], form);
+            }
+        }
+    }
+
+    // K6: only a record that may choose on the node sees a choice, and then only its id, expiry
+    // and question count; no request or option digest reaches any frame. Viewers, the public
+    // observer and records without `choose` get neither `pending_choice` nor `last_choice`.
+    #[tokio::test]
+    async fn mc_choose_projection_keeps_digests_server_side_and_hides_choices_from_non_choosers() {
+        use super::super::authority::Permission;
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (issuer, _listener) = interrupt_issuer(&oidc, &dir, &["choose"]).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        observe_choice(&issuer, |row| {
+            row.last_choice = Some(super::super::executor_wire::LastChoice {
+                choice_id: "e".repeat(32),
+                state: "response_submitted".into(),
+            });
+        });
+        let view = issuer
+            .commands
+            .executor_view
+            .lock()
+            .unwrap()
+            .get("fixture.node")
+            .cloned()
+            .unwrap();
+        let digests: Vec<String> = {
+            let binding = view.sessions[0]
+                .pending_choice
+                .as_ref()
+                .unwrap()
+                .binding
+                .clone()
+                .unwrap();
+            std::iter::once(binding.request_digest)
+                .chain(binding.selects.into_iter().flat_map(|s| s.options))
+                .collect()
+        };
+        let project = |record: &Record| {
+            let mut projected = view.clone();
+            super::super::transport::project_executor_view(&issuer, record, &mut projected);
+            serde_json::to_value(&projected).unwrap()
+        };
+        let shown = project(&owner.record);
+        assert_eq!(
+            shown["sessions"][0]["pending_choice"],
+            json!({"choice_id":CHOICE,"expires_at":view.sessions[0].pending_choice.as_ref().unwrap().expires_at,"selects":1})
+        );
+        assert_eq!(
+            shown["sessions"][0]["last_choice"]["state"],
+            "response_submitted"
+        );
+        let wire = shown.to_string();
+        for digest in &digests {
+            assert!(
+                !wire.contains(digest.as_str()),
+                "a digest reached the browser row"
+            );
+        }
+        let without = issuer
+            .authority
+            .mint_machine_with_permissions(
+                &owner.record.principal,
+                "choose-observer",
+                vec![Scope::Node {
+                    node: "fixture.node".into(),
+                }],
+                None,
+                3,
+                Some(vec![Permission::ExecutorObserve]),
+            )
+            .unwrap()
+            .record;
+        let mut hidden = vec![("observe-only", without)];
+        for (name, class) in [
+            ("viewer", super::super::authority::Class::Viewer),
+            ("public observer", super::super::authority::Class::Community),
+        ] {
+            let mut record = owner.record.clone();
+            record.class = class;
+            hidden.push((name, record));
+        }
+        for (name, record) in hidden {
+            let row = &project(&record)["sessions"][0];
+            assert!(
+                row.get("pending_choice").is_none(),
+                "{name} saw a pending choice"
+            );
+            assert!(row.get("last_choice").is_none(), "{name} saw a last choice");
+        }
+        let (stop_only, _stop) =
+            interrupt_issuer(&oidc, &tempfile::tempdir().unwrap(), &["interrupt"]).await;
+        let mut projected = view.clone();
+        super::super::transport::project_executor_view(&stop_only, &owner.record, &mut projected);
+        assert!(
+            projected.sessions[0].pending_choice.is_none(),
+            "a node without choose showed a choice"
+        );
+    }
+
+    /// Every byte of the authority database file and its rollback journal, as one lossy string.
+    fn authority_bytes(dir: &tempfile::TempDir) -> String {
+        let mut bytes = Vec::new();
+        for entry in walk(dir.path()) {
+            let name = entry.file_name().unwrap().to_string_lossy().into_owned();
+            if name.ends_with(".sqlite")
+                || name.ends_with(".sqlite-journal")
+                || name.ends_with(".sqlite-wal")
+            {
+                bytes.extend(std::fs::read(&entry).unwrap());
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+    fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(root).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                found.extend(walk(&path));
+            } else {
+                found.push(path);
+            }
+        }
+        found
+    }
+
+    // K12: a picked value is held only until the command settles. Sixteen ~4000-byte canary
+    // values (past one page, so freed overflow pages are covered), generated per run, are in the
+    // reservation while it submits and in no byte of the database after each final state:
+    // admitted, refused at commit, effect_unknown, and effect_unknown from `recover()` after a
+    // crash while submitting. Replay is unchanged by the scrub.
+    #[tokio::test]
+    async fn mc_choose_settled_answers_leave_no_byte_at_rest_and_replay_holds() {
+        use super::super::executor_wire::{ChoiceBinding, SelectShape};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (issuer, listener) = interrupt_issuer(&oidc, &dir, &["choose"]).await;
+        let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let mut random = [0u8; 12];
+        getrandom::fill(&mut random).unwrap();
+        let token = hex::encode(random);
+        let values: Vec<String> = (0..16)
+            .map(|i| format!("{token}-{i:02}-{}", "v".repeat(3960)))
+            .collect();
+        let big = move |row: &mut super::super::executor_wire::ExecutorSessionRow| {
+            let pending = row.pending_choice.as_mut().unwrap();
+            let binding: &mut ChoiceBinding = pending.binding.as_mut().unwrap();
+            let salt = binding.request_digest.clone();
+            binding.selects = vec![SelectShape {
+                name: "question_0".into(),
+                multi: true,
+                required: true,
+                options: values
+                    .iter()
+                    .map(|v| hex::encode(Sha256::digest(format!("{salt}\0{v}").as_bytes())))
+                    .collect(),
+            }];
+        };
+        let picks = {
+            let values: Vec<String> = (0..16)
+                .map(|i| format!("{token}-{i:02}-{}", "v".repeat(3960)))
+                .collect();
+            json!({"question_0": values})
+        };
+        let count = || authority_bytes(&dir).matches(&token).count();
+        let accept_call = || async {
+            let (stream, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            (stream, serde_json::from_str::<Value>(&line).unwrap())
+        };
+        let negative = format!(
+            "{:x}",
+            u128::from_le_bytes(std::array::from_fn(|i| random[i % 12] ^ 0x5a))
+        );
+        assert_eq!(authority_bytes(&dir).matches(&negative).count(), 0);
+
+        // Admitted.
+        observe_choice(&issuer, big.clone());
+        let at = now_ms();
+        let approved = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_choose_at(50, at, 1, "turn-2", CHOICE, picks.clone()),
+        )
+        .unwrap();
+        let pending = commit(&issuer, &native.record, "http", &approved).unwrap();
+        let (mut stream, call) = accept_call().await;
+        // Positive control: while it submits, the reservation and the database hold the values.
+        assert_eq!(call["request"]["args"]["answers"], picks);
+        assert!(
+            count() >= 16,
+            "the canary is not in the store while submitting"
+        );
+        let id = call["request"]["request_id"].as_str().unwrap().to_owned();
+        let reply =
+            include_str!("../../tests/vectors/executor-lifecycle/v1/choose_admitted_reply.json")
+                .replace("\"vec-choose-ok\"", &format!("\"{id}\""));
+        stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        let receipt = issuer
+            .await_executor_receipt(&native.record, pending)
+            .await
+            .unwrap();
+        assert_eq!(receipt.body["outcome"], "admitted", "{}", receipt.body);
+        assert_eq!(count(), 0, "admitted: picked values at rest");
+        // The scrub is digest-neutral: the commit replays with the same digest, and the same
+        // prepare replays the stored outcome.
+        let replay = commit(&issuer, &native.record, "http", &approved).unwrap();
+        assert_eq!(replay.body["outcome"], "admitted");
+        assert_eq!(replay.body["receipt_id"], receipt.body["receipt_id"]);
+        let again = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_choose_at(50, at, 1, "turn-2", CHOICE, picks.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                again.body["outcome"].as_str(),
+                again.body["lookup"].as_bool()
+            ),
+            (Some("admitted"), Some(true)),
+            "{}",
+            again.body
+        );
+        let mut other = picks.clone();
+        other["question_0"].as_array_mut().unwrap().pop();
+        let changed = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_choose_at(50, at, 1, "turn-2", CHOICE, other),
+        )
+        .unwrap();
+        assert_eq!(changed.body["code"], "conflict", "{}", changed.body);
+        assert_eq!(count(), 0);
+
+        // Refused at commit: the choice moved after prepare.
+        observe_choice(&issuer, big.clone());
+        let approved = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_choose(51, 1, "turn-2", CHOICE, picks.clone()),
+        )
+        .unwrap();
+        assert!(
+            count() >= 16,
+            "the prepared intent holds the values until it is used"
+        );
+        let moved = big.clone();
+        observe_choice(&issuer, move |row| {
+            moved(row);
+            row.generation = 2;
+        });
+        let refused = commit(&issuer, &native.record, "http", &approved).unwrap();
+        assert_eq!(refused.body["code"], "target_changed", "{}", refused.body);
+        assert_eq!(count(), 0, "refused: picked values at rest");
+
+        // Effect unknown: the reply is lost after the write.
+        observe_choice(&issuer, big.clone());
+        let approved = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_choose(52, 1, "turn-2", CHOICE, picks.clone()),
+        )
+        .unwrap();
+        let pending = commit(&issuer, &native.record, "http", &approved).unwrap();
+        let (stream, _) = accept_call().await;
+        drop(stream);
+        let receipt = issuer
+            .await_executor_receipt(&native.record, pending)
+            .await
+            .unwrap();
+        assert_eq!(
+            receipt.body["outcome"], "effect_unknown",
+            "{}",
+            receipt.body
+        );
+        assert_eq!(count(), 0, "effect_unknown: picked values at rest");
+
+        // A crash while submitting: startup recovery settles it effect_unknown and scrubs it.
+        observe_choice(&issuer, big.clone());
+        let approved = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_choose(53, 1, "turn-2", CHOICE, picks.clone()),
+        )
+        .unwrap();
+        let _pending = commit(&issuer, &native.record, "http", &approved).unwrap();
+        let (held, _) = accept_call().await;
+        assert!(
+            count() >= 16,
+            "the canary is not in the store while submitting"
+        );
+        {
+            let mut state = issuer.authority.locked().unwrap();
+            let recovered = store::recover(&mut state.conn, now_ms()).unwrap();
+            assert_eq!(recovered.submitting, 1);
+        }
+        assert_eq!(count(), 0, "recovered: picked values at rest");
+        drop(held);
     }
 
     fn executor_replace(id: u128, generation: u64) -> PreparedRequest {

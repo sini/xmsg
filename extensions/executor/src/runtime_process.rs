@@ -1956,10 +1956,22 @@ impl Session {
             | SupervisorRequest::Stop { identity }
             | SupervisorRequest::ReadEvents { identity, .. }
             | SupervisorRequest::SubmitNative { identity, .. }
-            | SupervisorRequest::SubmitDecision { identity, .. } => identity,
+            | SupervisorRequest::SubmitDecision { identity, .. }
+            | SupervisorRequest::ReadChoice { identity, .. } => identity,
         };
         if identity != &self.binding.identity {
             return Err(SupervisorError::Protocol);
+        }
+        if matches!(request, SupervisorRequest::ReadChoice { .. }) {
+            crate::choice::answer_read_choice(
+                &self.journal,
+                &self.driver,
+                &self.binding,
+                &request,
+                &mut stream,
+                deadline,
+            )?;
+            return Ok(false);
         }
         let mut stop = false;
         match request {
@@ -2029,6 +2041,7 @@ impl Session {
                 crate::supervisor::frame_until(&mut stream, &hello, deadline)?;
                 return Ok(false);
             }
+            SupervisorRequest::ReadChoice { .. } => return Ok(false),
             SupervisorRequest::Attach { bus, .. } => {
                 if let Some(new_bus) = bus {
                     if new_bus.validate().is_ok() {

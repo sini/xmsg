@@ -182,6 +182,12 @@ Interactive actions and remote views use the signed-in owner's verified issuer a
   on `{"kind": "node_sessions"}` to its own principal (`owner` under owner trust),
   or from `interrupt` in the template's `lifecycle_verbs` for sessions it launches.
   See [turn interrupt](/mission-control/#planned-turn-interrupt).
+- Planned typed-choice answers are not offered through this remote path either:
+  the collector refuses `choose` in `remote_executors` commands, and the executor
+  refuses `choose` and `choice` from a remote principal. A same-host collector
+  gets them from a `choose` grant on `{"kind": "node_sessions"}` to its own
+  principal, or from `choose` in the template's `lifecycle_verbs`. See
+  [answering a typed choice](/mission-control/#planned-answering-a-typed-choice).
 - Set `observe_pane: true` on the executor's tmux multiplexer to enable the pane source.
   See the [remote executor configuration](/operations/fleet-observer/#observe-remote-executor-sessions)
   and [executor grant rules](/reference/executor-contracts/#remote-principal).

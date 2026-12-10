@@ -1027,6 +1027,50 @@ means the executor recorded it as `requested`; the scope reports what became
 of it. An executor `stale_turn` denial becomes `target_changed`, like
 `stale_generation`.
 
+The `choose` verb is planned and not yet released. It takes a `turn` selector
+and `{"choice_id":C,"answers":{"<select>":["<value>",…]}}`: 1 to 4 selects, 1
+to 16 values each, each value 1 to 4096 bytes with no NUL. There is no text
+field; any other selector or parameter, a missing `answers`, or an extra key is
+`bad_message`. Prepare binds the row's `pending_choice` (choice, turn,
+generation, expiry, request digest and policy revision) and checks the answers
+against its offered options: an unoffered value or a missing required select is
+`bad_message`, a moved choice, turn or generation is a `refused` receipt with
+`target_changed`, and a choice past its expiry is `refused` with `expired`.
+Commit compares the binding again with no executor I/O on a mismatch. The
+presentation lists one parameter per answered select and the expiry.
+
+A browser reads a pending choice's form with a command-channel message,
+`{"v":1,"type":"choice_view","id":N,"node":…,"session_id":…,"generation":G,
+"turn_id":…,"choice_id":…}`. Entitlement is checked first (refused
+`not_found_or_denied` with no executor I/O). The reply,
+`{"type":"choice_view","re":N,…,"outcome":…}`, carries the form as `choice`
+when `outcome` is `pending`. It is `closed` with the executor's `code` for
+`stale_turn`, `stale_generation`, `already_consumed`, `choice_withdrawn` or
+`deadline_expired`, and `unavailable` for anything else, including a runtime
+that is gone or silent. Nothing in it is stored.
+
+For a record that may choose on the node, a session row carries
+`pending_choice` (`choice_id`, `expires_at` in executor seconds, and `selects`,
+the question count) and `last_choice` (`choice_id`, `state`). Every other
+record, viewers and the public observer included, gets neither. The request and
+option digests stay in the collector.
+
+| Executor result | Receipt |
+| --- | --- |
+| admitted | `admitted` |
+| `stale_generation`, `stale_turn` | `refused`, `target_changed` |
+| `choice_withdrawn` | `refused`, `target_changed`, executor code `choice_withdrawn` |
+| `already_consumed` | `refused`, `target_changed`, executor code `already_consumed` |
+| `deadline_expired` | `refused`, `executor_refused`, executor code `deadline_expired` |
+| `not_supported`, `grant_denied`, `pending_mismatch` | `refused`, `executor_refused`, the code |
+| reply lost after the write | `effect_unknown` |
+
+The `choice_withdrawn`, `already_consumed` and `pending_mismatch` codes are
+refusals on the bare error path too: the executor returns them before it
+commits anything. After a `choose` command settles, its stored request keeps
+`answer_digest` in place of `answers`; the digests of the request cover only
+`answer_digest`, so a replayed prepare or commit gives the stored outcome.
+
 #### Planned browser send
 
 <Status id="mission-control.browser-send" />

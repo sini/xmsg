@@ -361,6 +361,11 @@ impl Journal {
         if let Action::Lookup(args) = &request.action {
             return self.lookup_attested(principal, &args.request_id);
         }
+        // The `choice` read is served by the control service, which asks the live runtime; it
+        // is never an admission.
+        if matches!(request.action, Action::Choice(_)) {
+            return Err(ErrorCode::NotSupported);
+        }
         let runtime_policy = self.runtime_policy.clone();
         let tx = self
             .db
@@ -753,6 +758,7 @@ impl Journal {
             reconnect: None,
             list: None,
             handoff_receipt: None,
+            choice: None,
         };
         tx.execute(
             "INSERT INTO requests VALUES(?1,?2,?3,?4,?5)",
@@ -1057,6 +1063,7 @@ impl Journal {
             list: None,
             events: None,
             handoff_receipt: None,
+            choice: None,
             receipt: OperationReceipt {
                 request_id: request.request_id.clone(),
                 target: request.target.clone(),
@@ -1223,6 +1230,7 @@ impl Journal {
             turn_budget_refusal: None,
             events: None,
             handoff_receipt: None,
+            choice: None,
             list: Some(crate::protocol::ListReport {
                 observed_at: now,
                 truncated,

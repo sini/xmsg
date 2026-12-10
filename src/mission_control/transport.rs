@@ -89,9 +89,19 @@ pub(super) fn project_executor_view(issuer: &Issuer, record: &Record, view: &mut
             super::executor_wire::ExecutorAvailability::Ok
         );
     let mut allowed_row = false;
+    // Only a record that may answer a choice on this node sees one: its id, expiry and question
+    // count. Viewers, the public observer and every other record get neither field.
+    let may_choose = record.class != super::authority::Class::Community
+        && issuer
+            .commands
+            .executor_command_allowed(record, "choose", &view.node);
     for session in &mut view.sessions {
         if !show_attach {
             session.attach_command = None;
+        }
+        if !may_choose {
+            session.pending_choice = None;
+            session.last_choice = None;
         }
 
         let Some(approval) = session
