@@ -2078,19 +2078,28 @@ pub(crate) fn launch_adapter(
     selected: &crate::capability::ResolvedDispatch,
     program: &crate::runtime_config::ProgramConfig,
 ) -> Result<Adapter, ErrorCode> {
-    let typed_choices = configuration
+    let profile = configuration
         .control
         .profiles
         .iter()
-        .any(|p| p.id == selected.environment.profile && p.enabled && p.typed_choices);
+        .find(|p| p.id == selected.environment.profile && p.enabled);
+    let typed_choices = profile.is_some_and(|p| p.typed_choices);
+    let auto_without_bypass = profile.is_some_and(|p| p.claude_auto_without_bypass);
     let adapter = Adapter::for_pin(pin)
         .map_err(|_| ErrorCode::NotSupported)?
-        .typed_choices(typed_choices);
+        .typed_choices(typed_choices)
+        .claude_auto_without_bypass(auto_without_bypass);
+    let unsafe_mode = (configuration.owner_trust
+        && selected.profile.mode == crate::capability::TrustProfile::Unsafe)
+        .then(|| program.native_mode.clone());
+    // The option covers only an owner-trusted UNSAFE `auto` launch; refuse anything else
+    // rather than start it with its usual permission posture.
+    if auto_without_bypass && unsafe_mode.as_deref() != Some("auto") {
+        return Err(ErrorCode::InvalidConfiguration);
+    }
     if !configuration.owner_trust {
         return Ok(adapter);
     }
-    let unsafe_mode = (selected.profile.mode == crate::capability::TrustProfile::Unsafe)
-        .then(|| program.native_mode.clone());
     Ok(adapter.owner_trust(unsafe_mode, &program.native_model_id))
 }
 

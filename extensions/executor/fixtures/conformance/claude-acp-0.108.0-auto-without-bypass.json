@@ -1,0 +1,947 @@
+{
+ "source": "claude-agent-acp 0.108.0 with Claude Code 2.1.327, real adapter and runtime, no provider credentials, no prompt",
+ "redaction": "session IDs replaced with fixture-session; request cwd and settings path omitted; available_commands_update omitted",
+ "arms": {
+  "flag_false": {
+   "session_new_meta": {
+    "claudeCode": {
+     "options": {
+      "allowDangerouslySkipPermissions": false
+     }
+    }
+   },
+   "session_new_result": {
+    "sessionId": "fixture-session",
+    "modes": {
+     "currentModeId": "auto",
+     "availableModes": [
+      {
+       "id": "default",
+       "name": "Manual",
+       "description": "Always ask before making changes"
+      },
+      {
+       "id": "acceptEdits",
+       "name": "Accept edits",
+       "description": "Automatically accept all file edits"
+      },
+      {
+       "id": "plan",
+       "name": "Plan",
+       "description": "Create a plan before making changes"
+      },
+      {
+       "id": "auto",
+       "name": "Auto",
+       "description": "Claude handles permission decisions"
+      }
+     ]
+    },
+    "configOptions": [
+     {
+      "id": "mode",
+      "name": "Mode",
+      "description": "Session permission mode",
+      "category": "mode",
+      "type": "select",
+      "currentValue": "auto",
+      "options": [
+       {
+        "value": "default",
+        "name": "Manual",
+        "description": "Always ask before making changes"
+       },
+       {
+        "value": "acceptEdits",
+        "name": "Accept edits",
+        "description": "Automatically accept all file edits"
+       },
+       {
+        "value": "plan",
+        "name": "Plan",
+        "description": "Create a plan before making changes"
+       },
+       {
+        "value": "auto",
+        "name": "Auto",
+        "description": "Claude handles permission decisions"
+       }
+      ]
+     },
+     {
+      "id": "model",
+      "name": "Model",
+      "description": "AI model to use",
+      "category": "model",
+      "type": "select",
+      "currentValue": "default",
+      "options": [
+       {
+        "value": "default",
+        "name": "Default (recommended)",
+        "description": "Opus"
+       },
+       {
+        "value": "opus",
+        "name": "Opus 5.5",
+        "description": "Opus 5.5 · Best for everyday, complex tasks · $4/$20 per Mtok"
+       },
+       {
+        "value": "fable",
+        "name": "Fable 5.2",
+        "description": "Fable 5.2 · Most capable for your hardest and longest-running tasks · $8/$40 per Mtok"
+       },
+       {
+        "value": "sonnet",
+        "name": "Sonnet 5.5",
+        "description": "Sonnet 5.5 · Efficient for routine tasks · $2/$10 per Mtok"
+       },
+       {
+        "value": "haiku",
+        "name": "Haiku 5.5",
+        "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"
+       }
+      ]
+     },
+     {
+      "id": "effort",
+      "name": "Effort",
+      "description": "Available effort levels for this model",
+      "category": "thought_level",
+      "type": "select",
+      "currentValue": "default",
+      "options": [
+       {
+        "value": "default",
+        "name": "Default"
+       },
+       {
+        "value": "low",
+        "name": "Low"
+       },
+       {
+        "value": "medium",
+        "name": "Medium"
+       },
+       {
+        "value": "high",
+        "name": "High"
+       },
+       {
+        "value": "xhigh",
+        "name": "Xhigh"
+       },
+       {
+        "value": "max",
+        "name": "Max"
+       }
+      ]
+     },
+     {
+      "id": "fast",
+      "name": "Fast mode",
+      "description": "Faster responses on supported models",
+      "category": "model_config",
+      "type": "select",
+      "currentValue": "off",
+      "options": [
+       {
+        "value": "on",
+        "name": "On"
+       },
+       {
+        "value": "off",
+        "name": "Off"
+       }
+      ]
+     },
+     {
+      "id": "ultracode",
+      "name": "Ultracode",
+      "description": "Dynamic workflows on every task, at any effort level",
+      "category": "model_config",
+      "type": "select",
+      "currentValue": "off",
+      "options": [
+       {
+        "value": "on",
+        "name": "On"
+       },
+       {
+        "value": "off",
+        "name": "Off"
+       }
+      ]
+     }
+    ]
+   },
+   "set_mode_auto_updates": [
+    {
+     "sessionUpdate": "config_option_update",
+     "configOptions": [
+      {
+       "id": "mode",
+       "name": "Mode",
+       "description": "Session permission mode",
+       "category": "mode",
+       "type": "select",
+       "currentValue": "auto",
+       "options": [
+        {
+         "value": "default",
+         "name": "Manual",
+         "description": "Always ask before making changes"
+        },
+        {
+         "value": "acceptEdits",
+         "name": "Accept edits",
+         "description": "Automatically accept all file edits"
+        },
+        {
+         "value": "plan",
+         "name": "Plan",
+         "description": "Create a plan before making changes"
+        },
+        {
+         "value": "auto",
+         "name": "Auto",
+         "description": "Claude handles permission decisions"
+        }
+       ]
+      },
+      {
+       "id": "model",
+       "name": "Model",
+       "description": "AI model to use",
+       "category": "model",
+       "type": "select",
+       "currentValue": "default",
+       "options": [
+        {
+         "value": "default",
+         "name": "Default (recommended)",
+         "description": "Opus"
+        },
+        {
+         "value": "opus",
+         "name": "Opus 5.5",
+         "description": "Opus 5.5 · Best for everyday, complex tasks · $4/$20 per Mtok"
+        },
+        {
+         "value": "fable",
+         "name": "Fable 5.2",
+         "description": "Fable 5.2 · Most capable for your hardest and longest-running tasks · $8/$40 per Mtok"
+        },
+        {
+         "value": "sonnet",
+         "name": "Sonnet 5.5",
+         "description": "Sonnet 5.5 · Efficient for routine tasks · $2/$10 per Mtok"
+        },
+        {
+         "value": "haiku",
+         "name": "Haiku 5.5",
+         "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"
+        }
+       ]
+      },
+      {
+       "id": "effort",
+       "name": "Effort",
+       "description": "Available effort levels for this model",
+       "category": "thought_level",
+       "type": "select",
+       "currentValue": "default",
+       "options": [
+        {
+         "value": "default",
+         "name": "Default"
+        },
+        {
+         "value": "low",
+         "name": "Low"
+        },
+        {
+         "value": "medium",
+         "name": "Medium"
+        },
+        {
+         "value": "high",
+         "name": "High"
+        },
+        {
+         "value": "xhigh",
+         "name": "Xhigh"
+        },
+        {
+         "value": "max",
+         "name": "Max"
+        }
+       ]
+      },
+      {
+       "id": "fast",
+       "name": "Fast mode",
+       "description": "Faster responses on supported models",
+       "category": "model_config",
+       "type": "select",
+       "currentValue": "off",
+       "options": [
+        {
+         "value": "on",
+         "name": "On"
+        },
+        {
+         "value": "off",
+         "name": "Off"
+        }
+       ]
+      },
+      {
+       "id": "ultracode",
+       "name": "Ultracode",
+       "description": "Dynamic workflows on every task, at any effort level",
+       "category": "model_config",
+       "type": "select",
+       "currentValue": "off",
+       "options": [
+        {
+         "value": "on",
+         "name": "On"
+        },
+        {
+         "value": "off",
+         "name": "Off"
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "set_mode_auto_result": {},
+   "set_model_opus_result": {
+    "configOptions": [
+     {
+      "id": "mode",
+      "name": "Mode",
+      "description": "Session permission mode",
+      "category": "mode",
+      "type": "select",
+      "currentValue": "auto",
+      "options": [
+       {
+        "value": "default",
+        "name": "Manual",
+        "description": "Always ask before making changes"
+       },
+       {
+        "value": "acceptEdits",
+        "name": "Accept edits",
+        "description": "Automatically accept all file edits"
+       },
+       {
+        "value": "plan",
+        "name": "Plan",
+        "description": "Create a plan before making changes"
+       },
+       {
+        "value": "auto",
+        "name": "Auto",
+        "description": "Claude handles permission decisions"
+       }
+      ]
+     },
+     {
+      "id": "model",
+      "name": "Model",
+      "description": "AI model to use",
+      "category": "model",
+      "type": "select",
+      "currentValue": "opus",
+      "options": [
+       {
+        "value": "default",
+        "name": "Default (recommended)",
+        "description": "Opus"
+       },
+       {
+        "value": "opus",
+        "name": "Opus 5.5",
+        "description": "Opus 5.5 · Best for everyday, complex tasks · $4/$20 per Mtok"
+       },
+       {
+        "value": "fable",
+        "name": "Fable 5.2",
+        "description": "Fable 5.2 · Most capable for your hardest and longest-running tasks · $8/$40 per Mtok"
+       },
+       {
+        "value": "sonnet",
+        "name": "Sonnet 5.5",
+        "description": "Sonnet 5.5 · Efficient for routine tasks · $2/$10 per Mtok"
+       },
+       {
+        "value": "haiku",
+        "name": "Haiku 5.5",
+        "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"
+       }
+      ]
+     },
+     {
+      "id": "effort",
+      "name": "Effort",
+      "description": "Available effort levels for this model",
+      "category": "thought_level",
+      "type": "select",
+      "currentValue": "default",
+      "options": [
+       {
+        "value": "default",
+        "name": "Default"
+       },
+       {
+        "value": "low",
+        "name": "Low"
+       },
+       {
+        "value": "medium",
+        "name": "Medium"
+       },
+       {
+        "value": "high",
+        "name": "High"
+       },
+       {
+        "value": "xhigh",
+        "name": "Xhigh"
+       },
+       {
+        "value": "max",
+        "name": "Max"
+       }
+      ]
+     },
+     {
+      "id": "fast",
+      "name": "Fast mode",
+      "description": "Faster responses on supported models",
+      "category": "model_config",
+      "type": "select",
+      "currentValue": "off",
+      "options": [
+       {
+        "value": "on",
+        "name": "On"
+       },
+       {
+        "value": "off",
+        "name": "Off"
+       }
+      ]
+     },
+     {
+      "id": "ultracode",
+      "name": "Ultracode",
+      "description": "Dynamic workflows on every task, at any effort level",
+      "category": "model_config",
+      "type": "select",
+      "currentValue": "off",
+      "options": [
+       {
+        "value": "on",
+        "name": "On"
+       },
+       {
+        "value": "off",
+        "name": "Off"
+       }
+      ]
+     }
+    ]
+   },
+   "set_mode_bypass_reply": {
+    "error": {
+     "code": -32602,
+     "message": "Invalid params: Mode bypassPermissions is not available in this session"
+    }
+   }
+  },
+  "flag_true_control": {
+   "session_new_meta": {
+    "claudeCode": {
+     "options": {
+      "allowDangerouslySkipPermissions": true
+     }
+    }
+   },
+   "session_new_result": {
+    "sessionId": "fixture-session",
+    "modes": {
+     "currentModeId": "auto",
+     "availableModes": [
+      {
+       "id": "default",
+       "name": "Manual",
+       "description": "Always ask before making changes"
+      },
+      {
+       "id": "acceptEdits",
+       "name": "Accept edits",
+       "description": "Automatically accept all file edits"
+      },
+      {
+       "id": "plan",
+       "name": "Plan",
+       "description": "Create a plan before making changes"
+      },
+      {
+       "id": "auto",
+       "name": "Auto",
+       "description": "Claude handles permission decisions"
+      },
+      {
+       "id": "bypassPermissions",
+       "name": "Bypass permissions",
+       "description": "Accepts all permissions"
+      }
+     ]
+    },
+    "configOptions": [
+     {
+      "id": "mode",
+      "name": "Mode",
+      "description": "Session permission mode",
+      "category": "mode",
+      "type": "select",
+      "currentValue": "auto",
+      "options": [
+       {
+        "value": "default",
+        "name": "Manual",
+        "description": "Always ask before making changes"
+       },
+       {
+        "value": "acceptEdits",
+        "name": "Accept edits",
+        "description": "Automatically accept all file edits"
+       },
+       {
+        "value": "plan",
+        "name": "Plan",
+        "description": "Create a plan before making changes"
+       },
+       {
+        "value": "auto",
+        "name": "Auto",
+        "description": "Claude handles permission decisions"
+       },
+       {
+        "value": "bypassPermissions",
+        "name": "Bypass permissions",
+        "description": "Accepts all permissions"
+       }
+      ]
+     },
+     {
+      "id": "model",
+      "name": "Model",
+      "description": "AI model to use",
+      "category": "model",
+      "type": "select",
+      "currentValue": "default",
+      "options": [
+       {
+        "value": "default",
+        "name": "Default (recommended)",
+        "description": "Opus"
+       },
+       {
+        "value": "opus",
+        "name": "Opus 5.5",
+        "description": "Opus 5.5 · Best for everyday, complex tasks · $4/$20 per Mtok"
+       },
+       {
+        "value": "fable",
+        "name": "Fable 5.2",
+        "description": "Fable 5.2 · Most capable for your hardest and longest-running tasks · $8/$40 per Mtok"
+       },
+       {
+        "value": "sonnet",
+        "name": "Sonnet 5.5",
+        "description": "Sonnet 5.5 · Efficient for routine tasks · $2/$10 per Mtok"
+       },
+       {
+        "value": "haiku",
+        "name": "Haiku 5.5",
+        "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"
+       }
+      ]
+     },
+     {
+      "id": "effort",
+      "name": "Effort",
+      "description": "Available effort levels for this model",
+      "category": "thought_level",
+      "type": "select",
+      "currentValue": "default",
+      "options": [
+       {
+        "value": "default",
+        "name": "Default"
+       },
+       {
+        "value": "low",
+        "name": "Low"
+       },
+       {
+        "value": "medium",
+        "name": "Medium"
+       },
+       {
+        "value": "high",
+        "name": "High"
+       },
+       {
+        "value": "xhigh",
+        "name": "Xhigh"
+       },
+       {
+        "value": "max",
+        "name": "Max"
+       }
+      ]
+     },
+     {
+      "id": "fast",
+      "name": "Fast mode",
+      "description": "Faster responses on supported models",
+      "category": "model_config",
+      "type": "select",
+      "currentValue": "off",
+      "options": [
+       {
+        "value": "on",
+        "name": "On"
+       },
+       {
+        "value": "off",
+        "name": "Off"
+       }
+      ]
+     },
+     {
+      "id": "ultracode",
+      "name": "Ultracode",
+      "description": "Dynamic workflows on every task, at any effort level",
+      "category": "model_config",
+      "type": "select",
+      "currentValue": "off",
+      "options": [
+       {
+        "value": "on",
+        "name": "On"
+       },
+       {
+        "value": "off",
+        "name": "Off"
+       }
+      ]
+     }
+    ]
+   },
+   "set_mode_auto_updates": [
+    {
+     "sessionUpdate": "config_option_update",
+     "configOptions": [
+      {
+       "id": "mode",
+       "name": "Mode",
+       "description": "Session permission mode",
+       "category": "mode",
+       "type": "select",
+       "currentValue": "auto",
+       "options": [
+        {
+         "value": "default",
+         "name": "Manual",
+         "description": "Always ask before making changes"
+        },
+        {
+         "value": "acceptEdits",
+         "name": "Accept edits",
+         "description": "Automatically accept all file edits"
+        },
+        {
+         "value": "plan",
+         "name": "Plan",
+         "description": "Create a plan before making changes"
+        },
+        {
+         "value": "auto",
+         "name": "Auto",
+         "description": "Claude handles permission decisions"
+        },
+        {
+         "value": "bypassPermissions",
+         "name": "Bypass permissions",
+         "description": "Accepts all permissions"
+        }
+       ]
+      },
+      {
+       "id": "model",
+       "name": "Model",
+       "description": "AI model to use",
+       "category": "model",
+       "type": "select",
+       "currentValue": "default",
+       "options": [
+        {
+         "value": "default",
+         "name": "Default (recommended)",
+         "description": "Opus"
+        },
+        {
+         "value": "opus",
+         "name": "Opus 5.5",
+         "description": "Opus 5.5 · Best for everyday, complex tasks · $4/$20 per Mtok"
+        },
+        {
+         "value": "fable",
+         "name": "Fable 5.2",
+         "description": "Fable 5.2 · Most capable for your hardest and longest-running tasks · $8/$40 per Mtok"
+        },
+        {
+         "value": "sonnet",
+         "name": "Sonnet 5.5",
+         "description": "Sonnet 5.5 · Efficient for routine tasks · $2/$10 per Mtok"
+        },
+        {
+         "value": "haiku",
+         "name": "Haiku 5.5",
+         "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"
+        }
+       ]
+      },
+      {
+       "id": "effort",
+       "name": "Effort",
+       "description": "Available effort levels for this model",
+       "category": "thought_level",
+       "type": "select",
+       "currentValue": "default",
+       "options": [
+        {
+         "value": "default",
+         "name": "Default"
+        },
+        {
+         "value": "low",
+         "name": "Low"
+        },
+        {
+         "value": "medium",
+         "name": "Medium"
+        },
+        {
+         "value": "high",
+         "name": "High"
+        },
+        {
+         "value": "xhigh",
+         "name": "Xhigh"
+        },
+        {
+         "value": "max",
+         "name": "Max"
+        }
+       ]
+      },
+      {
+       "id": "fast",
+       "name": "Fast mode",
+       "description": "Faster responses on supported models",
+       "category": "model_config",
+       "type": "select",
+       "currentValue": "off",
+       "options": [
+        {
+         "value": "on",
+         "name": "On"
+        },
+        {
+         "value": "off",
+         "name": "Off"
+        }
+       ]
+      },
+      {
+       "id": "ultracode",
+       "name": "Ultracode",
+       "description": "Dynamic workflows on every task, at any effort level",
+       "category": "model_config",
+       "type": "select",
+       "currentValue": "off",
+       "options": [
+        {
+         "value": "on",
+         "name": "On"
+        },
+        {
+         "value": "off",
+         "name": "Off"
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "set_mode_auto_result": {},
+   "set_model_opus_result": {
+    "configOptions": [
+     {
+      "id": "mode",
+      "name": "Mode",
+      "description": "Session permission mode",
+      "category": "mode",
+      "type": "select",
+      "currentValue": "auto",
+      "options": [
+       {
+        "value": "default",
+        "name": "Manual",
+        "description": "Always ask before making changes"
+       },
+       {
+        "value": "acceptEdits",
+        "name": "Accept edits",
+        "description": "Automatically accept all file edits"
+       },
+       {
+        "value": "plan",
+        "name": "Plan",
+        "description": "Create a plan before making changes"
+       },
+       {
+        "value": "auto",
+        "name": "Auto",
+        "description": "Claude handles permission decisions"
+       },
+       {
+        "value": "bypassPermissions",
+        "name": "Bypass permissions",
+        "description": "Accepts all permissions"
+       }
+      ]
+     },
+     {
+      "id": "model",
+      "name": "Model",
+      "description": "AI model to use",
+      "category": "model",
+      "type": "select",
+      "currentValue": "opus",
+      "options": [
+       {
+        "value": "default",
+        "name": "Default (recommended)",
+        "description": "Opus"
+       },
+       {
+        "value": "opus",
+        "name": "Opus 5.5",
+        "description": "Opus 5.5 · Best for everyday, complex tasks · $4/$20 per Mtok"
+       },
+       {
+        "value": "fable",
+        "name": "Fable 5.2",
+        "description": "Fable 5.2 · Most capable for your hardest and longest-running tasks · $8/$40 per Mtok"
+       },
+       {
+        "value": "sonnet",
+        "name": "Sonnet 5.5",
+        "description": "Sonnet 5.5 · Efficient for routine tasks · $2/$10 per Mtok"
+       },
+       {
+        "value": "haiku",
+        "name": "Haiku 5.5",
+        "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"
+       }
+      ]
+     },
+     {
+      "id": "effort",
+      "name": "Effort",
+      "description": "Available effort levels for this model",
+      "category": "thought_level",
+      "type": "select",
+      "currentValue": "default",
+      "options": [
+       {
+        "value": "default",
+        "name": "Default"
+       },
+       {
+        "value": "low",
+        "name": "Low"
+       },
+       {
+        "value": "medium",
+        "name": "Medium"
+       },
+       {
+        "value": "high",
+        "name": "High"
+       },
+       {
+        "value": "xhigh",
+        "name": "Xhigh"
+       },
+       {
+        "value": "max",
+        "name": "Max"
+       }
+      ]
+     },
+     {
+      "id": "fast",
+      "name": "Fast mode",
+      "description": "Faster responses on supported models",
+      "category": "model_config",
+      "type": "select",
+      "currentValue": "off",
+      "options": [
+       {
+        "value": "on",
+        "name": "On"
+       },
+       {
+        "value": "off",
+        "name": "Off"
+       }
+      ]
+     },
+     {
+      "id": "ultracode",
+      "name": "Ultracode",
+      "description": "Dynamic workflows on every task, at any effort level",
+      "category": "model_config",
+      "type": "select",
+      "currentValue": "off",
+      "options": [
+       {
+        "value": "on",
+        "name": "On"
+       },
+       {
+        "value": "off",
+        "name": "Off"
+       }
+      ]
+     }
+    ]
+   },
+   "set_mode_bypass_reply": {
+    "result": {}
+   }
+  }
+ }
+}

@@ -589,6 +589,7 @@ impl Driver {
                         return Err(Error::Session);
                     }
                 }
+                self.refuse_bypass_offer(&reply.result)?;
                 let current_mode = reply
                     .result
                     .pointer("/modes/currentModeId")
@@ -908,6 +909,9 @@ impl Driver {
             return Ok(vec![Event::NativeChildObserved { raw: params }]);
         }
         self.session_matches(&session)?;
+        if kind == "current_mode_update" {
+            self.refuse_bypass_offer(update)?;
+        }
         let event = match kind.as_str() {
             "current_mode_update" => {
                 let mode_id = string(update, "currentModeId")?;
@@ -941,7 +945,24 @@ impl Driver {
         Ok(vec![event])
     }
 
+    /// Under `claude_auto_without_bypass`, a mode catalog or mode update that names
+    /// `bypassPermissions` anywhere fails the driver closed, so no prompt can follow.
+    fn refuse_bypass_offer(&self, value: &Value) -> Result<(), Error> {
+        fn names(value: &Value) -> bool {
+            match value {
+                Value::String(text) => text == "bypassPermissions",
+                Value::Array(items) => items.iter().any(names),
+                Value::Object(fields) => fields.values().any(names),
+                _ => false,
+            }
+        }
+        if self.adapter.bypass_must_be_unavailable() && names(value) {
+            return Err(Error::Mode);
+        }
+        Ok(())
+    }
     fn observe_config_options(&mut self, value: &Value) -> Result<Vec<Event>, Error> {
+        self.refuse_bypass_offer(value)?;
         let options = value.as_array().ok_or(Error::Protocol)?;
         if options.len() > 64 {
             return Err(Error::Protocol);

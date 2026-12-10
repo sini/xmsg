@@ -925,6 +925,25 @@ impl RuntimeConfig {
             {
                 return Err(format!("control.defaults[{index}].resolved: qualification, program, profile, or workspace do not match"));
             }
+            let bypass_argument = |arg: &String| {
+                arg.contains("bypassPermissions")
+                    || arg
+                        .trim_start_matches('-')
+                        .split('=')
+                        .next()
+                        .is_some_and(|name| name.ends_with("dangerously-skip-permissions"))
+            };
+            if self
+                .control
+                .profiles
+                .iter()
+                .any(|profile| profile.id == d.profile_id && profile.claude_auto_without_bypass)
+                && (d.resolved.environment.backend != crate::protocol::EnvironmentBackend::Headless
+                    || p.native_mode != "auto"
+                    || p.arguments.iter().any(bypass_argument))
+            {
+                return Err(format!("control.defaults[{index}]: claude_auto_without_bypass needs a headless ACP launch with native_mode auto and no bypass argument"));
+            }
         }
         Ok(())
     }
@@ -1611,5 +1630,157 @@ mod tests {
             "got: {err_unsafe}"
         );
         assert_eq!(config.validate(), Err(ErrorCode::InvalidConfiguration));
+    }
+
+    fn auto_without_bypass_config(root: &Path) -> RuntimeConfig {
+        let mut config = minimal(root);
+        let ws_path = root.join("ws");
+        std::fs::create_dir_all(&ws_path).unwrap();
+        config.workspaces.push(WorkspaceConfig {
+            repo_id: "repo".into(),
+            destination_selector: "dest".into(),
+            repository: ws_path.clone(),
+            approved_root: ws_path,
+            base_revision: "a".repeat(40),
+        });
+        config.owner_trust = true;
+        config.programs[0].native_mode = "auto".into();
+        config.control.profiles = serde_json::from_value(serde_json::json!([{
+            "id": "claude-writer",
+            "revision": "1",
+            "project": "repo",
+            "harness": "claude",
+            "environment": "claude-headless",
+            "mode": "unsafe",
+            "enabled": true,
+            "owner_selected": true,
+            "claude_auto_without_bypass": true
+        }]))
+        .unwrap();
+        config.control.defaults = vec![serde_json::from_value(serde_json::json!({
+            "team_id": "writers",
+            "profile_id": "claude-writer",
+            "lifecycle_verbs": ["stop", "status", "result"],
+            "resolved": {
+                "harness": "claude",
+                "model": config.programs[0].model,
+                "environment": {
+                    "id": "claude-headless",
+                    "executor": "local",
+                    "host": "local",
+                    "project": "repo",
+                    "profile": "claude-writer",
+                    "backend": "headless"
+                },
+                "profile": {
+                    "mode": "unsafe",
+                    "owner_selection_required": true,
+                    "protections": {
+                        "hard_denials": {"state": "unknown", "reason": "unproven"},
+                        "approval_checkpoints": {"state": "unknown", "reason": "unproven"}
+                    }
+                },
+                "qualification": {
+                    "pin_id": config.programs[0].pin_id,
+                    "adapter_version": "0.108.0",
+                    "runtime_version": "2.1.327",
+                    "protocol_version": 1,
+                    "profile": "unsafe",
+                    "native_mode": "auto",
+                    "review_mode": "approval_channel_only",
+                    "protocol_schema": "1",
+                    "model": config.programs[0].model,
+                    "effective_config_digest": "sha256:test"
+                },
+                "workspace": {
+                    "repo_identity": "repo",
+                    "destination_selector": "dest",
+                    "base_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "context_refs": []
+                },
+                "required_capabilities": [],
+                "budget": {"worker_slots": 1, "reviewer_slots": 0, "max_wall_ms": 60000, "max_content_bytes": 65536, "max_prompt_turns": 1}
+            }
+        }))
+        .unwrap()];
+        config
+    }
+
+    #[test]
+    fn check_config_admits_claude_auto_without_bypass_only_on_an_unsafe_claude_acp_auto_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let accepted = auto_without_bypass_config(root.path());
+        assert_eq!(accepted.validate_detailed(), Ok(()));
+        let refused = |config: &RuntimeConfig, case: &str| {
+            let err = config.validate_detailed().unwrap_err();
+            assert!(err.contains("claude_auto_without_bypass"), "{case}: {err}");
+            assert_eq!(
+                config.validate(),
+                Err(ErrorCode::InvalidConfiguration),
+                "{case}"
+            );
+        };
+
+        let mut safe = accepted.clone();
+        safe.control.profiles[0].mode = crate::capability::TrustProfile::Safe;
+        safe.control.profiles[0].owner_selected = false;
+        let d = &mut safe.control.defaults[0].resolved;
+        d.profile.mode = crate::capability::TrustProfile::Safe;
+        d.profile.owner_selection_required = false;
+        d.qualification.profile = crate::capability::TrustProfile::Safe;
+        refused(&safe, "safe");
+
+        let mut non_auto = accepted.clone();
+        non_auto.programs[0].native_mode = "acceptEdits".into();
+        non_auto.control.defaults[0]
+            .resolved
+            .qualification
+            .native_mode = "acceptEdits".into();
+        refused(&non_auto, "non-auto");
+
+        let mut codex = accepted.clone();
+        codex.control.profiles[0].harness = crate::protocol::Harness::Codex;
+        refused(&codex, "non-claude");
+
+        let mut terminal = accepted.clone();
+        terminal.control.defaults[0].resolved.environment.backend =
+            crate::protocol::EnvironmentBackend::Multiplexer {
+                adapter: crate::protocol::MultiplexerKind::Tmux,
+            };
+        terminal.multiplexers = vec![MultiplexerConfig {
+            adapter: crate::protocol::MultiplexerKind::Tmux,
+            observe_pane: false,
+            executable: terminal.programs[0].adapter.clone(),
+            socket: None,
+            session_prefix: "xmsg".into(),
+            systemd_run: None,
+        }];
+        terminal.programs[0].terminal = Some(TerminalProgram {
+            arguments: vec![],
+            quit_keys: vec![],
+            starter: false,
+        });
+        refused(&terminal, "non-acp");
+
+        for flag in [
+            "--dangerously-skip-permissions",
+            "--allow-dangerously-skip-permissions",
+            "--permission-mode=bypassPermissions",
+        ] {
+            let mut flagged = accepted.clone();
+            flagged.programs[0].arguments = vec![flag.into()];
+            refused(&flagged, flag);
+        }
+
+        // Off by default, and an unset option serializes no field.
+        let mut off = accepted.clone();
+        off.control.profiles[0].claude_auto_without_bypass = false;
+        off.programs[0].native_mode = "bypassPermissions".into();
+        off.control.defaults[0].resolved.qualification.native_mode = "bypassPermissions".into();
+        assert_eq!(off.validate_detailed(), Ok(()));
+        assert!(serde_json::to_value(&off.control.profiles[0])
+            .unwrap()
+            .get("claude_auto_without_bypass")
+            .is_none());
     }
 }

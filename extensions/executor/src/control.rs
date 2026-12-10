@@ -113,6 +113,12 @@ pub struct OwnerProfile {
     /// Off by default.
     #[serde(default, skip_serializing_if = "ClaudeSettingsEnv::is_default")]
     pub claude_settings_env: ClaudeSettingsEnv,
+    /// On an owner-selected UNSAFE Claude ACP profile whose native mode is `auto`: start the
+    /// adapter with `allowDangerouslySkipPermissions: false`, so `auto` runs with bypass
+    /// unavailable, and refuse a session whose mode catalog still offers `bypassPermissions`.
+    /// Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claude_auto_without_bypass: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -223,6 +229,13 @@ impl OwnerConfig {
             {
                 return Err(format!(
                     "control.profiles[{index}].claude_settings_env.beads_dir_in_worktree: only supported for claude profiles"
+                ));
+            }
+            if p.claude_auto_without_bypass
+                && (p.harness != crate::protocol::Harness::Claude || p.mode != TrustProfile::Unsafe)
+            {
+                return Err(format!(
+                    "control.profiles[{index}].claude_auto_without_bypass: only supported for an owner-selected unsafe claude profile"
                 ));
             }
         }
