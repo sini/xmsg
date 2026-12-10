@@ -491,6 +491,24 @@ fn claude_install_upgrade_preserves_user_hooks_reinstall_is_noop_and_uninstall_r
 
 #[tokio::test]
 async fn claude_out_of_process_stop_hook_delivers_and_stays_under_1s() {
+    oop_stop_hook_delivers(Duration::ZERO, Duration::from_secs(1)).await;
+}
+
+// With the server's ack in place the hook exits as soon as attestation is done,
+// far under the 500 ms bound a missing ack would cost.
+#[tokio::test]
+async fn claude_out_of_process_stop_hook_exits_fast_with_ack() {
+    oop_stop_hook_delivers(Duration::ZERO, Duration::from_millis(300)).await;
+}
+
+// The server accepts 200 ms after the hook wrote its frame: the hook must still
+// be connected when peer_cred and attestation run (the Darwin ENOTCONN race).
+#[tokio::test]
+async fn claude_out_of_process_stop_hook_delivered_on_delayed_accept() {
+    oop_stop_hook_delivers(Duration::from_millis(200), Duration::from_secs(1)).await;
+}
+
+async fn oop_stop_hook_delivers(accept_delay: Duration, limit: Duration) {
     let dir = tempfile::tempdir().unwrap();
     let sid = "55555555-5555-4555-8555-555555555555";
     let lead_sid = "lead-svc-oop";
@@ -561,6 +579,7 @@ async fn claude_out_of_process_stop_hook_delivers_and_stays_under_1s() {
     let listener = UnixListener::bind(&agent_sock).unwrap();
     let server_state = state.clone();
     let server = tokio::spawn(async move {
+        tokio::time::sleep(accept_delay).await;
         let _ = xmsg::agent::run_agent_server_with_listener(listener, server_state, unsafe {
             libc::geteuid()
         })
@@ -605,9 +624,8 @@ async fn claude_out_of_process_stop_hook_delivers_and_stays_under_1s() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        elapsed < Duration::from_secs(1),
-        "out-of-process Stop hook took {:?} (expected < 1s)",
-        elapsed
+        elapsed < limit,
+        "out-of-process Stop hook took {elapsed:?} (expected < {limit:?})"
     );
 
     let worker_state = state.clone();
