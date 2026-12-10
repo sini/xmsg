@@ -40,7 +40,7 @@ FRESH_BINDING = """                if let PreparedRequest::Send(mut send_probe) 
                     let probe = if send_probe.executor.is_some() {
                         self.commands.bind_executor(&mut send_probe, "send")
                     } else {
-                        self.commands.binding(&send_probe.target).map(|()| json!({}))
+                        self.commands.binding(&send_probe.target).map(|_| json!({}))
                     };
                     if let Err(code @ ("target_changed" | "unattested")) = probe {
                         return refused(
