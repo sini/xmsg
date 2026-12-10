@@ -200,7 +200,8 @@ class Fixture:
                 "v": 1, "type": "prepared", "re": msg["id"], "request_id": msg["request_id"],
                 "intent": "intent_1", "digest": "sha256:" + "b" * 64, "expires_at": NOW_MS + 60000,
                 "presentation": {"verb": msg["verb"], "node": msg["target"]["node"],
-                                 "selector": msg["target"]["selector"], "params": []}}))
+                                 "selector": msg["target"]["selector"],
+                                 "params": [{"name": "reason", "value": msg["params"]["reason"]}] if msg["verb"] == "replace" else []}}))
         elif t == "subscribe":
             kind = msg["scope"]["kind"]
             ws_send_text(conn, json.dumps({"v": 1, "type": "subscribed", "re": msg["id"], "sub": msg["sub"],
