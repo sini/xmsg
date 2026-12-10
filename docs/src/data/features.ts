@@ -771,6 +771,14 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		],
 		note: 'Off by default: needs mission_control.send.http_socket. Claude conversations only.',
 	},
+	'mission-control.workspace-view': {
+		id: 'mission-control.workspace-view',
+		title: 'Mission Control Workspace view',
+		owner: 'sini',
+		plannedSince: '2026-12-10',
+		evidence: [{ path: 'web/mc-roster/src/workspace.ts', anchor: 'export class WorkspaceView' }],
+		note: 'Reads the existing session, activity and message data. Adds no server verb or grant.',
+	},
 	'mission-control.executor-commands': {
 		id: 'mission-control.executor-commands',
 		title: 'Mission Control dispatch and stop on the local executor',
