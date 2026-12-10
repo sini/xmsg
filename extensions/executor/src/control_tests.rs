@@ -1011,6 +1011,7 @@ fn template() -> DispatchTemplate {
         lifecycle_verbs: Vec::new(),
         team_id: "team-a".into(),
         profile_id: "safe".into(),
+        chain_tag: None,
         resolved: ResolvedDispatch {
             program_mode: None,
             harness: Harness::Claude,

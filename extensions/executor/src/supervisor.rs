@@ -2022,7 +2022,7 @@ fn signal_target_absent(target: i32) -> bool {
 
 /// The supervisor leads its own process group; reap it when this process spawned it, then wait
 /// for the group to have no member left.
-fn owned_group_gone(pid: u32, wait: Duration) -> Result<bool, SupervisorError> {
+pub(crate) fn owned_group_gone(pid: u32, wait: Duration) -> Result<bool, SupervisorError> {
     let leader = i32::try_from(pid).map_err(|_| SupervisorError::Unknown)?;
     let group = negative_owned_group(leader)?;
     let expires = std::time::Instant::now() + wait;

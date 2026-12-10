@@ -261,6 +261,7 @@ fn configuration(root: &Path, tmux: PinnedExecutable, quit_keys: Vec<String>) ->
                     Verb::Stop,
                     Verb::Status,
                 ],
+                chain_tag: None,
             }],
         },
         paths: ServicePaths {
@@ -1865,6 +1866,7 @@ fn exercise_multiplexer_brief(starter: bool) {
             agent_socket: agent_socket.clone(),
             auto_input: false,
             xmsg_executable: None,
+            list_socket: None,
         });
 
         configuration.programs[0].terminal.as_mut().unwrap().starter = starter;
@@ -2049,6 +2051,7 @@ fn multiplexer_starter_timeout_records_composer_phase() {
             agent_socket: socket.with_file_name("agent.sock"),
             auto_input: false,
             xmsg_executable: None,
+            list_socket: None,
         });
     }) else {
         return;
@@ -2744,6 +2747,7 @@ fn demo_tmux_prints_and_closes_without_inheriting_a_token() {
             agent_socket: cfg.paths.journal.with_file_name("agent.sock"),
             auto_input: false,
             xmsg_executable: None,
+            list_socket: None,
         });
 
         let mut ungranted = cfg.control.defaults[0].clone();
@@ -2977,6 +2981,7 @@ fn demo_configuration_refuses_custom_launch_inputs() {
         agent_socket: root.join("agent.sock"),
         auto_input: false,
         xmsg_executable: None,
+        list_socket: None,
     });
     starter.programs[0].terminal.as_mut().unwrap().starter = true;
     assert!(starter.validate().is_err(), "starter accepted");

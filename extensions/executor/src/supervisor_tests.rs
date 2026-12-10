@@ -381,6 +381,7 @@ fn fixture() -> Fixture {
             profile_id: "safe".into(),
             resolved,
             lifecycle_verbs: Vec::new(),
+            chain_tag: None,
         }],
     };
     let service = ControlService::open(
@@ -1078,6 +1079,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             agent_socket: bus_dir.join("agent.sock"),
             auto_input: false,
             xmsg_executable: None,
+            list_socket: None,
         });
     }
     for index in 0..configuration.control.defaults.len() {
@@ -8532,6 +8534,7 @@ fn stall_notice_worker_respects_daemon_executable_trust() {
             agent_socket: bus_dir.join("agent.sock"),
             auto_input: false,
             xmsg_executable: None,
+            list_socket: None,
         };
         let executable = std::env::current_exe().unwrap();
         let mut trust = vec![
@@ -9134,6 +9137,7 @@ fn asserted_spawn_lead_has_no_binding_or_inbox_delivery() {
         agent_socket: root.join("agent.sock"),
         auto_input: false,
         xmsg_executable: None,
+        list_socket: None,
     };
     let executable = std::env::current_exe().unwrap();
     let caller = "stall-fixture-lead";
@@ -9958,6 +9962,7 @@ fn claude_session_mcp_injects_server_and_launch_nonce() {
                 agent_socket: agent_socket.clone(),
                 auto_input: false,
                 xmsg_executable: Some(pinned.clone()),
+                list_socket: None,
             }),
             version: 1,
             control: config,
@@ -10237,6 +10242,7 @@ fn claude_session_mcp_corrupted_xmsg_pin_fails_before_spawn() {
             agent_socket: bus_dir.join("agent.sock"),
             auto_input: false,
             xmsg_executable: Some(xmsg_pin),
+            list_socket: None,
         }),
         version: 1,
         control: config,
@@ -10417,6 +10423,7 @@ fn claude_session_mcp_second_hop_dispatch_admitted() {
             agent_socket: bus_dir.join("agent.sock"),
             auto_input: false,
             xmsg_executable: Some(pinned.clone()),
+            list_socket: None,
         }),
         version: 1,
         control: config,

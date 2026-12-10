@@ -1246,6 +1246,42 @@ the session's readiness deadline (`ready_by`); transient read errors or a
 truncated walk end the sweep without a result, and a live resolved binding is
 never revoked by an empty sweep.
 
+### Handoff verification (`verify_handoff`)
+
+Handoff verification (`verify_handoff`), `bus.list_socket`, and
+`control.defaults[].chain_tag` are planned and not yet released.
+
+An owner or lineage-attested caller verifies an ACP successor handoff in two
+phases (`pre_exit` and `after_exit`) with `verb: "verify_handoff"` targeting
+the successor `Execution { session_id, generation }`:
+
+- **Request (`VerifyHandoffArgs`):** `{ handoff_id, predecessor: { session_id, generation }, successor: { session_id, generation }, expected_base, phase }`
+  (`deny_unknown_fields`). `predecessor.session_id` must differ from
+  `successor.session_id`, and `expected_base` must be a 40-hex commit SHA.
+- **Configuration:** `bus.list_socket` (absolute Unix socket path for daemon
+  HTTP reads) and `control.defaults[].chain_tag` (nonempty tag without `/` or
+  `@`). Both are optional in config; if either is absent when `verify_handoff`
+  is called, the request fails with `not_supported`.
+- **Lineage-before-key admission (Linux only):** `pre_exit` requires the
+  caller's attested peer PID to be in `predecessor`'s lineage; `after_exit`
+  requires it to be in `successor`'s lineage and not in `predecessor`'s
+  (evaluated from `predecessor`'s recorded `(pid, start, boot)` identity,
+  never by walking `/proc` on a dead leader). On non-Linux hosts,
+  `verify_handoff` returns `attestation_unavailable`.
+- **Two-transaction flow and immutable receipts (`handoff_receipts`):**
+  Transaction 1 checks replay, `disable_runtime`, lineage, config, and
+  uniqueness on `(handoff_id, phase)` (`request_conflict` if already recorded).
+  Outside any lock or transaction, the executor queries
+  `GET /v1/recipients?tag=<chain_tag>&node=<bus.node>&limit=500` over
+  `bus.list_socket` with a 1 s timeout. Transaction 2 re-checks replay and key
+  uniqueness, evaluates ordered binding, phase (`successor_not_ready`,
+  `harness_addresses` resolved with live `(pid, start, boot)` and no
+  `bus_addresses` fallback, `predecessor_live`, `predecessor_not_terminal`,
+  owned-group proof), and tag checks (`tag_unavailable`, `tag_incomplete`,
+  `tag_holders` requiring `total == 1`, `tag_not_local`, `tag_mismatch`), and
+  records an immutable `ControlReply.handoff_receipt`. Replaying the same
+  `(principal, request_id)` and input returns the stored receipt unchanged.
+
 ### Typed choices
 
 Typed choices are planned and not yet released. The `typed_choice` capability
