@@ -171,21 +171,31 @@ export function nodeSignal(store: RosterStore, serverNowMs: number): Signal {
 /** How many sessions are in each state, across every node in view. */
 export function sessionSignal(store: RosterStore): Signal & { counts: Record<SessionStatus, number> } {
   const counts: Record<SessionStatus, number> = { running: 0, background: 0, idle: 0, needs_human: 0, offline: 0, unknown: 0 };
+  // Sessions whose state is not known now (lost contact or never reported); ended ones are known.
+  let notReporting = 0;
   for (const node of store.nodes.values()) {
     if (node.history_hidden || NOT_REPORTING.has(node.status)) continue;
     const stale = nodeIsStale(store, node);
     for (const entry of node.endpoints) {
       if (entry.descriptor.kind === "service") continue;
-      counts[endpointStatus(entry, node, stale).status]++;
+      const reading = endpointStatus(entry, node, stale);
+      counts[reading.status]++;
+      if (reading.status === "unknown" || (reading.status === "offline" && reading.label !== "ended")) notReporting++;
     }
   }
   const parts = (Object.keys(STATUS_RANK) as SessionStatus[]).sort((a, b) => STATUS_RANK[a] - STATUS_RANK[b])
     .filter((s) => counts[s] > 0).map((s) => `${counts[s]} ${STATUS_TEXT[s]}`);
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  // "None need a human" only when every session reports; otherwise nothing is verified either way.
   const short = total === 0 ? "none reported"
     : counts.needs_human > 0 ? `${counts.needs_human} of ${total} need${counts.needs_human === 1 ? "s" : ""} a human`
+    : notReporting > 0 ? `${total}, no verified requests`
     : `${total}, none need a human`;
-  return { state: counts.needs_human > 0 ? "needs_human" : "ok", counts, short, text: parts.length ? parts.join(" · ") : "no sessions reported" };
+  const text = parts.length ? parts.join(" · ") : "no sessions reported";
+  const hint = counts.needs_human === 0 && notReporting > 0
+    ? ` · ${notReporting} not reporting, so a request there would not show` : "";
+  const state = counts.needs_human > 0 ? "needs_human" : notReporting > 0 ? "incomplete" : "ok";
+  return { state, counts, short, text: text + hint };
 }
 
 export type AttachmentCapability = "transcript" | "prompt" | "approval" | "terminal_view" | "terminal_input";
