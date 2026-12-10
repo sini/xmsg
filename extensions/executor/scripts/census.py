@@ -20,6 +20,21 @@ LINUX_ONLY_TESTS = {
     "lifecycle::tests::n1_dead_prior_generation_pid_does_not_block_target_generation_approval",
     "supervisor::tests::serve_restart_fences_a_live_supervisor_that_does_not_answer",
     "supervisor::tests::terminal_profile_record_uses_profile_revision_and_rejects_policy_replacement",
+    # The owned-descendant walk behind the harness-address sweep is Linux-only.
+    "runtime_process::tests::owned_descendants_fails_closed_on_non_notfound_walk_error",
+    "runtime_process::tests::owned_descendants_tracks_fork_tree_excludes_siblings_and_fails_on_cap",
+    "runtime_process::tests::refresh_harness_address_ignores_partial_lookup_errors_and_fires_ready_by_timeout",
+    # verify_handoff lineage admission is Linux-only (attestation_unavailable elsewhere).
+    "handoff::tests::a11_a12_a13_a14_a15_after_exit_identity_multiplexer_and_harness_address",
+    "handoff::tests::a12_dead_leader_with_live_group_member_fails_group_alive",
+    "handoff::tests::a16_missing_chain_tag_or_list_socket_returns_not_supported_and_leaves_key_unused",
+    "handoff::tests::a1_pre_exit_passes_with_distinct_predecessor_base_and_live_evidence",
+    "handoff::tests::a2_shared_binding_checks_run_in_both_phases",
+    "handoff::tests::a4_pre_exit_fails_when_predecessor_not_live",
+    "handoff::tests::a5_a6_lineage_enforcement_and_lineage_before_key",
+    "handoff::tests::a7_listing_failures_and_query_parameters",
+    "handoff::tests::a8_a9_a10_immutable_replay_conflicts_and_phase_order",
+    "handoff::tests::f1_real_scratch_daemon_listing_verifies_pass_mismatch_and_two_holders",
 }
 
 def census(inventory, listing, results, platform, linux_only=LINUX_ONLY_TESTS):
