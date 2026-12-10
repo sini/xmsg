@@ -9905,260 +9905,274 @@ fn claude_session_mcp_injects_server_and_launch_nonce() {
     };
     use sha2::{Digest, Sha256};
 
-    let f = fixture();
-    let mut runtime = fake_runtime(&f);
-    let python = runtime
-        .fixture
-        .as_ref()
-        .unwrap()
-        .python
-        .canonicalize()
-        .unwrap();
-    let pinned = PinnedExecutable {
-        sha256: hex::encode(Sha256::digest(fs::read(&python).unwrap())),
-        path: python,
-    };
-    let pin = crate::capability::builtin_pins()
-        .unwrap()
-        .pins
-        .remove(0)
-        .pin;
-    let trace = f.dir.path().join("native-wire.jsonl");
-    let barrier_path = f.dir.path().join("prompt-barrier");
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake_runtime_acp.py");
+    let mut nonces = Vec::new();
+    for round in 0..2 {
+        let f = fixture();
+        let mut runtime = fake_runtime(&f);
+        let python = runtime
+            .fixture
+            .as_ref()
+            .unwrap()
+            .python
+            .canonicalize()
+            .unwrap();
+        let pinned = PinnedExecutable {
+            sha256: hex::encode(Sha256::digest(fs::read(&python).unwrap())),
+            path: python,
+        };
+        let pin = crate::capability::builtin_pins()
+            .unwrap()
+            .pins
+            .remove(0)
+            .pin;
+        let trace = f.dir.path().join("native-wire.jsonl");
+        let barrier_path = f.dir.path().join("prompt-barrier");
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake_runtime_acp.py");
 
-    let mut config = f.config.clone();
-    config.profiles[0].claude_session_mcp = true;
-    let resolved = &mut config.defaults[0].resolved;
-    resolved.harness = pin.harness.clone();
-    resolved.qualification.pin_id = pin.id.clone();
-    resolved.qualification.adapter_version = pin.adapter_version.clone();
-    resolved.qualification.runtime_version = pin.runtime_version.clone();
-    resolved.qualification.native_mode = "default".into();
-    let model = resolved.model.clone();
-    let workspace = resolved.workspace.clone();
-    let root = f.dir.path();
-    let bus_dir = root.join("bus");
-    fs::create_dir(&bus_dir).unwrap();
-    fs::set_permissions(&bus_dir, fs::Permissions::from_mode(0o700)).unwrap();
-    let agent_socket = bus_dir.join("agent.sock");
-    let mut configuration = RuntimeConfig {
-        owner_trust: false,
-        startup_timeout_ms: None,
-        onboarding_timeout_ms: None,
-        remote_request_max_age_secs: None,
-        remote_clock_skew_secs: None,
-        multiplexers: vec![],
-        bus: Some(crate::content::BusConfig {
-            node: local_node_name(),
-            register_socket: bus_dir.join("register.sock"),
-            agent_socket: agent_socket.clone(),
-            auto_input: false,
-            xmsg_executable: Some(pinned.clone()),
-        }),
-        version: 1,
-        control: config,
-        paths: ServicePaths {
-            journal: root.join("real-acp-journal.db"),
-            lifecycle_socket: root.join("lifecycle"),
-            owner_socket: root.join("owner"),
-            approval_socket: root.join("approval.sock"),
-            attribution_socket: root.join("attribution"),
-            runtime_root: runtime.root.clone(),
-            owner_credential_file: root.join("owner-proof"),
-            approval_credential_file: root.join("approval-proof"),
-        },
-        programs: vec![ProgramConfig {
-            modes: Default::default(),
-            pin_id: pin.id.clone(),
-            adapter: pinned.clone(),
-            native: pinned.clone(),
-            arguments: vec![
-                script.to_string_lossy().into_owned(),
-                trace.to_string_lossy().into_owned(),
-                barrier_path.to_string_lossy().into_owned(),
-            ],
-            native_mode: "default".into(),
-            model,
-            native_model_id: "fake-model".into(),
-            terminal: None,
-        }],
-        workspaces: vec![WorkspaceConfig {
-            repo_id: workspace.repo_identity,
-            repository: root.join("repo"),
-            approved_root: root.join("worktrees"),
-            base_revision: workspace.base_revision,
-            destination_selector: workspace.destination_selector,
-        }],
-        launch_environment: crate::launch_environment::LaunchEnvironment {
-            search_path: vec![std::env::split_paths(&std::env::var_os("PATH").unwrap())
-                .find(|directory| directory.join("git").is_file())
-                .unwrap()],
-            account_home: None,
-            pass_env: Vec::new(),
-        },
-    };
-    let digest = configuration
-        .effective_digest(&configuration.control.defaults[0].resolved)
-        .unwrap();
-    configuration.control.defaults[0]
-        .resolved
-        .qualification
-        .effective_config_digest = digest;
-    let executor = Arc::new(
-        crate::runtime_config::ExecutableArtifact::observe(&std::env::current_exe().unwrap())
-            .unwrap(),
-    );
-    let (host, kernel) = crate::runtime_policy::runtime_envelope().unwrap();
-    let now = crate::runtime_process::unix_now().unwrap();
-    let pinned_sha256 = pinned.sha256.clone();
-    let record = crate::eligibility::AdapterQualification {
-        key: configuration.control.defaults[0]
+        let mut config = f.config.clone();
+        config.profiles[0].claude_session_mcp = true;
+        let resolved = &mut config.defaults[0].resolved;
+        resolved.harness = pin.harness.clone();
+        resolved.qualification.pin_id = pin.id.clone();
+        resolved.qualification.adapter_version = pin.adapter_version.clone();
+        resolved.qualification.runtime_version = pin.runtime_version.clone();
+        resolved.qualification.native_mode = "default".into();
+        let model = resolved.model.clone();
+        let workspace = resolved.workspace.clone();
+        let root = f.dir.path();
+        let bus_dir = root.join("bus");
+        fs::create_dir(&bus_dir).unwrap();
+        fs::set_permissions(&bus_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let agent_socket = bus_dir.join("agent.sock");
+        let mut configuration = RuntimeConfig {
+            owner_trust: false,
+            startup_timeout_ms: None,
+            onboarding_timeout_ms: None,
+            remote_request_max_age_secs: None,
+            remote_clock_skew_secs: None,
+            multiplexers: vec![],
+            bus: Some(crate::content::BusConfig {
+                node: local_node_name(),
+                register_socket: bus_dir.join("register.sock"),
+                agent_socket: agent_socket.clone(),
+                auto_input: false,
+                xmsg_executable: Some(pinned.clone()),
+            }),
+            version: 1,
+            control: config,
+            paths: ServicePaths {
+                journal: root.join("real-acp-journal.db"),
+                lifecycle_socket: root.join("lifecycle"),
+                owner_socket: root.join("owner"),
+                approval_socket: root.join("approval.sock"),
+                attribution_socket: root.join("attribution"),
+                runtime_root: runtime.root.clone(),
+                owner_credential_file: root.join("owner-proof"),
+                approval_credential_file: root.join("approval-proof"),
+            },
+            programs: vec![ProgramConfig {
+                modes: Default::default(),
+                pin_id: pin.id.clone(),
+                adapter: pinned.clone(),
+                native: pinned.clone(),
+                arguments: vec![
+                    script.to_string_lossy().into_owned(),
+                    trace.to_string_lossy().into_owned(),
+                    barrier_path.to_string_lossy().into_owned(),
+                ],
+                native_mode: "default".into(),
+                model,
+                native_model_id: "fake-model".into(),
+                terminal: None,
+            }],
+            workspaces: vec![WorkspaceConfig {
+                repo_id: workspace.repo_identity,
+                repository: root.join("repo"),
+                approved_root: root.join("worktrees"),
+                base_revision: workspace.base_revision,
+                destination_selector: workspace.destination_selector,
+            }],
+            launch_environment: crate::launch_environment::LaunchEnvironment {
+                search_path: vec![std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                    .find(|directory| directory.join("git").is_file())
+                    .unwrap()],
+                account_home: None,
+                pass_env: Vec::new(),
+            },
+        };
+        let digest = configuration
+            .effective_digest(&configuration.control.defaults[0].resolved)
+            .unwrap();
+        configuration.control.defaults[0]
             .resolved
             .qualification
-            .clone(),
-        adapter_sha256: pinned_sha256.clone(),
-        native_sha256: pinned_sha256,
-        executor_sha256: executor.sha256.clone(),
-        capabilities: vec![
-            crate::capability::Capability::StrictSteer,
-            crate::capability::Capability::Reconnect,
-        ],
-        host,
-        uid: xmsg::client::current_uid(),
-        operating_system: std::env::consts::OS.into(),
-        architecture: std::env::consts::ARCH.into(),
-        kernel,
-        policy_revision: 1,
-        expires_at: now + 60,
-        revoked: false,
-    };
-    let service = ControlService::open(
-        &configuration.paths.journal,
-        xmsg::client::current_uid(),
-        configuration.control.clone(),
-        ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
-    )
-    .unwrap()
-    .fixture_attributed("worker");
-    service.journal.lock().unwrap().runtime_policy =
-        Some(Arc::new(crate::runtime_policy::RuntimePolicy::fixture(
-            configuration.clone(),
-            vec![record],
-            executor,
-        )));
-    runtime.fixture.as_mut().unwrap().acp_configuration = Some(configuration.clone());
-    fs::write(
-        root.join("native-wire.fd-expected"),
-        serde_json::to_vec(&Vec::<i32>::new()).unwrap(),
-    )
-    .unwrap();
-
-    let admit = service
-        .lifecycle(
-            peer(),
-            ControlRequest::dispatch("req-session-mcp".into(), "brief".into()),
-            now,
+            .effective_config_digest = digest;
+        let executor = Arc::new(
+            crate::runtime_config::ExecutableArtifact::observe(&std::env::current_exe().unwrap())
+                .unwrap(),
+        );
+        let (host, kernel) = crate::runtime_policy::runtime_envelope().unwrap();
+        let now = crate::runtime_process::unix_now().unwrap();
+        let pinned_sha256 = pinned.sha256.clone();
+        let record = crate::eligibility::AdapterQualification {
+            key: configuration.control.defaults[0]
+                .resolved
+                .qualification
+                .clone(),
+            adapter_sha256: pinned_sha256.clone(),
+            native_sha256: pinned_sha256,
+            executor_sha256: executor.sha256.clone(),
+            capabilities: vec![
+                crate::capability::Capability::StrictSteer,
+                crate::capability::Capability::Reconnect,
+            ],
+            host,
+            uid: xmsg::client::current_uid(),
+            operating_system: std::env::consts::OS.into(),
+            architecture: std::env::consts::ARCH.into(),
+            kernel,
+            policy_revision: 1,
+            expires_at: now + 60,
+            revoked: false,
+        };
+        let service = ControlService::open(
+            &configuration.paths.journal,
+            xmsg::client::current_uid(),
+            configuration.control.clone(),
+            ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
+        )
+        .unwrap()
+        .fixture_attributed("worker");
+        service.journal.lock().unwrap().runtime_policy =
+            Some(Arc::new(crate::runtime_policy::RuntimePolicy::fixture(
+                configuration.clone(),
+                vec![record],
+                executor,
+            )));
+        runtime.fixture.as_mut().unwrap().acp_configuration = Some(configuration.clone());
+        fs::write(
+            root.join("native-wire.fd-expected"),
+            serde_json::to_vec(&Vec::<i32>::new()).unwrap(),
         )
         .unwrap();
-    assert!(admit.dispatch.is_some());
 
-    let mut launched = Vec::new();
-    SupervisorController::new(runtime.clone())
-        .start_admitted_tracked(&service, 1, &|| Ok(now), &mut launched)
-        .unwrap();
-    assert_eq!(launched.len(), 1);
+        let admit = service
+            .lifecycle(
+                peer(),
+                ControlRequest::dispatch("req-session-mcp".into(), "brief".into()),
+                now,
+            )
+            .unwrap();
+        assert!(admit.dispatch.is_some());
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let session_new_frame = loop {
-        if let Ok(raw) = fs::read_to_string(&trace) {
-            if let Some(found) = raw.lines().find_map(|line| {
-                let v: serde_json::Value = serde_json::from_str(line).ok()?;
-                (v["method"] == "session/new").then_some(v)
-            }) {
-                break found;
+        let mut launched = Vec::new();
+        SupervisorController::new(runtime.clone())
+            .start_admitted_tracked(&service, 1, &|| Ok(now), &mut launched)
+            .unwrap();
+        assert_eq!(launched.len(), 1);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let session_new_frame = loop {
+            if let Ok(raw) = fs::read_to_string(&trace) {
+                if let Some(found) = raw.lines().find_map(|line| {
+                    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+                    (v["method"] == "session/new").then_some(v)
+                }) {
+                    break found;
+                }
             }
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for session/new"
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for session/new"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+
+        let servers = session_new_frame["params"]["mcpServers"]
+            .as_array()
+            .expect("mcpServers array");
+        assert_eq!(
+            servers.len(),
+            2,
+            "expected xmsg and xmsg-session: {servers:?}"
         );
-        std::thread::sleep(Duration::from_millis(25));
-    };
+        assert_eq!(servers[0]["name"], "xmsg");
+        assert_eq!(servers[0]["args"][0], "content-mcp");
+        assert_eq!(servers[1]["name"], "xmsg-session");
+        assert_eq!(servers[1]["command"], pinned.path.to_str().unwrap());
+        assert_eq!(
+            servers[1]["args"],
+            serde_json::json!(["mcp", "--agent-sock", agent_socket.to_str().unwrap()])
+        );
+        assert_eq!(servers[1]["env"], serde_json::json!([]));
+        assert_eq!(
+            session_new_frame.pointer("/params/_meta/claudeCode/options/disallowedTools"),
+            Some(&serde_json::json!(["mcp__xmsg-session"]))
+        );
 
-    let servers = session_new_frame["params"]["mcpServers"]
-        .as_array()
-        .expect("mcpServers array");
-    assert_eq!(
-        servers.len(),
-        2,
-        "expected xmsg and xmsg-session: {servers:?}"
-    );
-    assert_eq!(servers[0]["name"], "xmsg");
-    assert_eq!(servers[0]["args"][0], "content-mcp");
-    assert_eq!(servers[1]["name"], "xmsg-session");
-    assert_eq!(servers[1]["command"], pinned.path.to_str().unwrap());
-    assert_eq!(
-        servers[1]["args"],
-        serde_json::json!(["mcp", "--agent-sock", agent_socket.to_str().unwrap()])
-    );
-    assert_eq!(servers[1]["env"], serde_json::json!([]));
+        // StatusReport exposes harness_address=pending while keeping bus_addresses separate.
+        let status = session_status(&service, now);
+        assert_eq!(status.address, None);
+        assert_eq!(
+            status.harness_address,
+            Some(crate::protocol::HarnessAddressReport {
+                state: crate::protocol::HarnessAddressState::Pending,
+                address: None,
+                reason: None,
+            })
+        );
 
-    // StatusReport exposes harness_address=pending while keeping bus_addresses separate.
-    let status = session_status(&service, now);
-    assert_eq!(status.address, None);
-    assert_eq!(
-        status.harness_address,
-        Some(crate::protocol::HarnessAddressReport {
-            state: crate::protocol::HarnessAddressState::Pending,
-            address: None,
-            reason: None,
-        })
-    );
-
-    // The child adapter process received a 32-hex XMSG_EXECUTOR_LAUNCH nonce in its environment.
-    let mut found_nonce = None;
-    for entry in fs::read_dir("/proc").unwrap().flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-            continue;
-        };
-        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            continue;
-        };
-        let Some((_, rest)) = stat.rsplit_once(')') else {
-            continue;
-        };
-        let ppid = rest
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u32>().ok());
-        if ppid == Some(launched[0]) {
-            if let Ok(env_raw) = fs::read(format!("/proc/{pid}/environ")) {
-                for item in env_raw.split(|&b| b == 0) {
-                    if let Some(val) = item.strip_prefix(b"XMSG_EXECUTOR_LAUNCH=") {
-                        found_nonce = Some(String::from_utf8_lossy(val).into_owned());
+        // The child adapter process received a 32-hex XMSG_EXECUTOR_LAUNCH nonce in its environment.
+        let mut found_nonce = None;
+        for entry in fs::read_dir("/proc").unwrap().flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let Some((_, rest)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let ppid = rest
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u32>().ok());
+            if ppid == Some(launched[0]) {
+                if let Ok(env_raw) = fs::read(format!("/proc/{pid}/environ")) {
+                    for item in env_raw.split(|&b| b == 0) {
+                        if let Some(val) = item.strip_prefix(b"XMSG_EXECUTOR_LAUNCH=") {
+                            found_nonce = Some(String::from_utf8_lossy(val).into_owned());
+                        }
                     }
                 }
             }
         }
-    }
-    let nonce = found_nonce.expect("adapter child must receive XMSG_EXECUTOR_LAUNCH");
-    assert_eq!(nonce.len(), 32);
-    assert!(nonce.chars().all(|c| c.is_ascii_hexdigit()));
-    assert!(
-        nonce
-            .bytes()
-            .collect::<std::collections::HashSet<_>>()
-            .len()
-            >= 6,
-        "nonce must have CSPRNG entropy (not constant or pid-derived): {nonce}"
-    );
+        let nonce = found_nonce.expect("adapter child must receive XMSG_EXECUTOR_LAUNCH");
+        assert_eq!(nonce.len(), 32);
+        assert!(nonce.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(
+            nonce
+                .bytes()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                >= 6,
+            "nonce must have CSPRNG entropy (not constant or pid-derived): {nonce}"
+        );
+        nonces.push(nonce);
+        let _ = round;
 
-    for pid in launched {
-        unsafe {
-            let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        for pid in launched {
+            unsafe {
+                let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
         }
     }
+    assert_ne!(
+        nonces[0], nonces[1],
+        "each generation launch must receive a fresh nonce"
+    );
 }
 
 #[test]

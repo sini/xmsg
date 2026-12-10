@@ -1224,14 +1224,17 @@ multiplexer profiles.
 At launch, the executor verifies `bus.xmsg_executable`, injects a
 per-generation 32-hex `XMSG_EXECUTOR_LAUNCH` nonce directly onto the adapter
 `Command` after `launch_environment.apply` (so `pass_env` continues to refuse
-`XMSG_EXECUTOR_*`), and passes an `xmsg-session` MCP server
+`XMSG_EXECUTOR_*`), sets `_meta.claudeCode.options.disallowedTools` to
+`["mcp__xmsg-session"]` so `xmsg-session` exposes no duplicate `send` /
+`reply` / `list` tools, and passes an `xmsg-session` MCP server
 (`<bus.xmsg_executable> mcp --agent-sock <bus.agent_socket>`) on `session/new` /
 `session/load` alongside the executor's `xmsg` (`content-mcp`) server. A
 user-level `xmsg` MCP entry is shadowed by the executor's `xmsg` content server,
-whereas a plugin-scoped `xmsg` server is namespaced by its plugin and is not
-shadowed by `xmsg` alone. Because every `xmsg mcp` process spawned inside the
-session inherits `XMSG_EXECUTOR_LAUNCH`, `spawn` is refused (`managed_spawn`)
-for every `xmsg mcp` in the session, including any plugin-scoped `xmsg mcp`.
+whereas a plugin-scoped `xmsg` server is namespaced by its plugin, runs beside
+`xmsg-session`, and shares its single registration in `executor_launch_tags`.
+Because every `xmsg mcp` process spawned inside the session inherits
+`XMSG_EXECUTOR_LAUNCH`, `spawn` is refused (`managed_spawn`) for every
+`xmsg mcp` in the session, including any plugin-scoped `xmsg mcp`.
 
 After `session/new` / `session/load`, the executor sweeps owned descendants
 (`/proc/<pid>/task/*/children`) at a 1 s cadence calling

@@ -389,7 +389,8 @@ fn run_session(
             None
         };
         let adapter = launch_adapter(&pin, configuration, &selected, &program)?
-            .claude_settings_file(claude_settings_file);
+            .claude_settings_file(claude_settings_file)
+            .claude_session_mcp(claude_session_mcp_launch.is_some());
         let model_declared = adapter.declared_model().is_some();
         let mut driver = Driver::new(adapter);
         marker.phase = StartupPhase::Initialize;
@@ -1194,7 +1195,11 @@ fn owned_descendants(root_pid: u32) -> Result<Vec<(u32, Option<u64>)>, ()> {
 }
 
 #[cfg(target_os = "linux")]
-fn owned_descendants_with_cap(root_pid: u32, cap: usize) -> Result<Vec<(u32, Option<u64>)>, ()> {
+fn owned_descendants_in_root(
+    proc_root: &std::path::Path,
+    root_pid: u32,
+    cap: usize,
+) -> Result<Vec<(u32, Option<u64>)>, ()> {
     let mut queue = std::collections::VecDeque::from([root_pid]);
     let mut seen = std::collections::HashSet::from([root_pid]);
     let mut out = Vec::new();
@@ -1203,7 +1208,7 @@ fn owned_descendants_with_cap(root_pid: u32, cap: usize) -> Result<Vec<(u32, Opt
             return Err(());
         }
         out.push((pid, crate::supervisor::process_start(pid)));
-        let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
+        let tasks = match std::fs::read_dir(proc_root.join(format!("{pid}/task"))) {
             Ok(tasks) => tasks,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return Err(()),
@@ -1227,6 +1232,11 @@ fn owned_descendants_with_cap(root_pid: u32, cap: usize) -> Result<Vec<(u32, Opt
         }
     }
     Ok(out)
+}
+
+#[cfg(target_os = "linux")]
+fn owned_descendants_with_cap(root_pid: u32, cap: usize) -> Result<Vec<(u32, Option<u64>)>, ()> {
+    owned_descendants_in_root(std::path::Path::new("/proc"), root_pid, cap)
 }
 impl RuntimeContent {
     fn prepare(
@@ -3560,7 +3570,7 @@ mod tests {
             }
         });
 
-        // K1: before ready_by, partial lookup error ends the sweep without accepting root_pid.
+        // K1/K2: before ready_by, partial lookup error ends the sweep without accepting root_pid.
         session
             .refresh_harness_address(Instant::now() + Duration::from_secs(5))
             .unwrap();
@@ -3568,6 +3578,77 @@ mod tests {
             session.harness_resolver.as_ref().unwrap().resolution,
             HarnessResolution::Pending
         );
+
+        // K1 (w17): clean Ok(None) sweep past ready_by also drives Pending -> Refused("none")
+        // via evaluate_sweep's timed_out flag (even if refuse_pending_if_past_ready_by isn't hit).
+        let f_clean = idle_fixture(65536);
+        let mut session_clean = runtime_session(
+            &f_clean.service,
+            &f_clean.configuration.paths.journal,
+            f_clean.driver,
+        );
+        let dir_clean = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(
+            dir_clean.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let sock_clean = dir_clean.path().join("agent.sock");
+        let l_clean = crate::unix::bind_private_socket(&sock_clean).unwrap();
+        l_clean.set_nonblocking(true).unwrap();
+        let bus_clean = crate::content::BusConfig {
+            node: "fixture.local".into(),
+            register_socket: dir_clean.path().join("reg.sock"),
+            agent_socket: sock_clean,
+            auto_input: false,
+            xmsg_executable: None,
+        };
+        let mut r_clean = HarnessSessionResolver::new(
+            &bus_clean,
+            "d".repeat(32),
+            Instant::now() - Duration::from_secs(1),
+        )
+        .unwrap();
+        r_clean.next_check = Instant::now() - Duration::from_secs(1);
+        session_clean.harness_resolver = Some(r_clean);
+        let stop_clean = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_clean_srv = std::sync::Arc::clone(&stop_clean);
+        let srv_clean = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            while !stop_clean_srv.load(std::sync::atomic::Ordering::Relaxed) {
+                match l_clean.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = BufReader::new(&stream);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_ok() && !line.is_empty() {
+                            let resp = serde_json::json!({
+                                "status": "ok",
+                                "node": "fixture.local",
+                                "address": null,
+                            });
+                            let mut w = &stream;
+                            let _ = w.write_all(format!("{resp}\n").as_bytes());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        session_clean
+            .refresh_harness_address(Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        stop_clean.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = srv_clean.join();
+        assert_eq!(
+            session_clean.harness_resolver.as_ref().unwrap().resolution,
+            HarnessResolution::Refused("none".into())
+        );
+        let _ = session_clean.backend.kill();
+        let _ = session_clean.backend.wait();
 
         // K2: past ready_by, even an erroring sweep records Refused("none") (never pending forever).
         let r = session.harness_resolver.as_mut().unwrap();
@@ -3598,5 +3679,15 @@ mod tests {
         );
         let _ = session.backend.kill();
         let _ = session.backend.wait();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owned_descendants_fails_closed_on_non_notfound_walk_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory named `children` causes read_to_string to fail with IsADirectory
+        // (non-NotFound), which must abort the walk rather than skipping.
+        std::fs::create_dir_all(dir.path().join("42/task/42/children")).unwrap();
+        assert!(owned_descendants_in_root(dir.path(), 42, MAX_OWNED_DESCENDANTS).is_err());
     }
 }

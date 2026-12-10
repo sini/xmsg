@@ -55,6 +55,7 @@ pub struct Adapter {
     typed_choices: bool,
     claude_settings_file: Option<String>,
     claude_auto_without_bypass: bool,
+    claude_session_mcp: bool,
 }
 impl Adapter {
     pub fn for_pin(pin: &HarnessPin) -> Result<Self, Error> {
@@ -96,6 +97,7 @@ impl Adapter {
             typed_choices: false,
             claude_settings_file: None,
             claude_auto_without_bypass: false,
+            claude_session_mcp: false,
         })
     }
     /// Owner trust. An owner-selected UNSAFE profile passes its configured native mode, with
@@ -116,6 +118,11 @@ impl Adapter {
     /// Private per-launch Claude settings file path passed via `_meta.claudeCode.options.settings`.
     pub fn claude_settings_file(mut self, path: Option<String>) -> Self {
         self.claude_settings_file = path;
+        self
+    }
+    /// Disallow `mcp__xmsg-session` tools via `_meta.claudeCode.options.disallowedTools`.
+    pub fn claude_session_mcp(mut self, enabled: bool) -> Self {
+        self.claude_session_mcp = enabled;
         self
     }
     /// The owner profile's `claude_auto_without_bypass` flag: Claude starts with bypass
@@ -165,6 +172,7 @@ impl Adapter {
             params["_meta"] = claude::session_meta(
                 self.owner_mode.is_some() && !self.claude_auto_without_bypass,
                 self.claude_settings_file.as_deref(),
+                self.claude_session_mcp,
             );
         }
         params
