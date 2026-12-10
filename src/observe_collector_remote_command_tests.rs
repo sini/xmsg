@@ -3895,3 +3895,590 @@ fn gate548_probe_approve_identities_refuses_reviewer_wildcard_and_decide_less() 
         );
     }
 }
+
+// Remote interrupt and restart: R6 (outcomes over mTLS), R7 (MC revalidation), R8 (attribution).
+
+const ACTIVE_LIST: &str =
+    include_str!("../tests/vectors/executor-lifecycle/v1/list_reply_active_turn.json");
+const INTERRUPTED_LIST: &str =
+    include_str!("../tests/vectors/executor-lifecycle/v1/list_reply_interrupted.json");
+const INTERRUPT_ADMITTED: &str =
+    include_str!("../tests/vectors/executor-lifecycle/v1/interrupt_admitted_reply.json");
+const REPLACE_ADMITTED: &str =
+    include_str!("../tests/vectors/executor-lifecycle/v1/replace_admitted_reply.json");
+const DENIED: &str =
+    include_str!("../tests/vectors/executor-lifecycle/v1/interrupt_stale_turn_reply.json");
+
+fn turn_selector(turn: &str) -> Value {
+    json!({"kind":"turn","session_id":"session-1","generation":1,"turn_id":turn})
+}
+fn execution_selector() -> Value {
+    json!({"kind":"execution","session_id":"session-1","generation":1})
+}
+/// A list vector and, when given, the turn its active session moved to.
+struct List(&'static str, Option<&'static str>);
+/// The list reply for poll `request_id`, observed now.
+fn list_answer(List(vector, turn): List, request_id: &str) -> Value {
+    let mut result: Value = serde_json::from_str(vector).unwrap();
+    result["request_id"] = json!(request_id);
+    result["receipt"]["request_id"] = json!(request_id);
+    let at = crate::storage::now_epoch_secs();
+    result["list"]["observed_at"] = json!(at);
+    for session in result["list"]["sessions"].as_array_mut().unwrap() {
+        session["status"]["observed_at"] = json!(at);
+        if let Some(turn) = turn {
+            session["status"]["turn_id"] = json!(turn);
+        }
+    }
+    json!({"status":"ok","result":result})
+}
+/// The executor's receipt `vector` rebound to `request`; `denied` replaces the denial code.
+fn executor_reply(vector: &str, request: &Value, denied: Option<&str>) -> Value {
+    let mut reply: Value = serde_json::from_str(vector).unwrap();
+    reply["result"]["request_id"] = request["request_id"].clone();
+    reply["result"]["receipt"]["request_id"] = request["request_id"].clone();
+    reply["result"]["receipt"]["target"] = request["target"].clone();
+    if let Some(code) = denied {
+        reply["result"]["receipt"]["authorization"]["code"] = json!(code);
+    }
+    reply
+}
+/// Accepts one executor connection and returns its envelope. `reply` answers the request, or
+/// `None` closes the socket after reading it (the executor never answers).
+async fn answer(
+    executor: &tokio::net::UnixListener,
+    reply: impl FnOnce(&Value) -> Option<Value>,
+) -> Value {
+    let (stream, _) = tokio::time::timeout(LIMIT, executor.accept())
+        .await
+        .expect("no executor connection")
+        .unwrap();
+    let mut stream = BufReader::new(stream);
+    let mut line = String::new();
+    stream.read_line(&mut line).await.unwrap();
+    let envelope: Value = serde_json::from_str(&line).unwrap();
+    if let Some(reply) = reply(&envelope["request"]) {
+        let mut bytes = serde_json::to_vec(&reply).unwrap();
+        bytes.push(b'\n');
+        stream.get_mut().write_all(&bytes).await.unwrap();
+    }
+    envelope
+}
+async fn no_executor_connection(executor: &tokio::net::UnixListener) -> bool {
+    tokio::time::timeout(Duration::from_millis(150), executor.accept())
+        .await
+        .is_err()
+}
+/// The MC `remote_executor_outcome` row for `id`, once it settles.
+async fn settled(
+    authority: &crate::mission_control::authority::Authority,
+    id: &str,
+) -> crate::mission_control::authority::Audit {
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            if let Some(row) = authority.audit_records().unwrap().into_iter().find(|row| {
+                row.action == "remote_executor_outcome" && row.request_id.as_deref() == Some(id)
+            }) {
+                break row;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("remote effect never settled")
+}
+
+/// Mission Control with remote `interrupt` and `replace` on one node reached over mTLS, and the
+/// owner's browser. The node is the real executor route in front of a fake executor socket, or
+/// (`stub`) a stub node whose answers the test scripts.
+struct RemoteLifecycle {
+    node: String,
+    net: Arc<Client>,
+    forwarding: Option<ForwardingFixture>,
+    executor: Option<tokio::net::UnixListener>,
+    stub: Option<crate::observe_collector_net::tests::Fixture>,
+    remote: RemoteExecutorConfig,
+    issuer: Arc<crate::mission_control::Issuer>,
+    authority: Arc<crate::mission_control::authority::Authority>,
+    owner: crate::mission_control::authority::Issued,
+    poller: ExecutorPoller,
+    ws: BrowserSocket,
+    sequence: u32,
+    polls: u32,
+    _collector: Fixture,
+    oidc: crate::enroll_oidc::signed_fixture::Fixture,
+    _directory: tempfile::TempDir,
+}
+
+impl RemoteLifecycle {
+    async fn real(rights: &[&str]) -> Self {
+        let directory = private_tempdir();
+        let forwarding = ForwardingFixture::start(&directory, rights).await;
+        let socket_path = directory
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("lifecycle.sock");
+        let executor = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        crate::executor_forward::install(
+            &forwarding.fed.db,
+            crate::executor_forward::Config {
+                approval: None,
+                socket: socket_path,
+                read_retention_secs: crate::executor_forward::DEFAULT_READ_RETENTION_SECS,
+                effect_retention_secs: crate::executor_forward::DEFAULT_EFFECT_RETENTION_SECS,
+            },
+        );
+        let (node, net) = (forwarding.node.clone(), forwarding.net.clone());
+        Self::start(directory, node, net, Some(forwarding), Some(executor), None).await
+    }
+
+    async fn stub() -> Self {
+        let stub = crate::observe_collector_net::tests::Fixture::new().await;
+        let net = Arc::new(Client::new(&stub.load().unwrap()).unwrap());
+        let node = net.sources[0].node.clone();
+        Self::start(private_tempdir(), node, net, None, None, Some(stub)).await
+    }
+
+    async fn start(
+        directory: tempfile::TempDir,
+        node: String,
+        net: Arc<Client>,
+        forwarding: Option<ForwardingFixture>,
+        executor: Option<tokio::net::UnixListener>,
+        stub: Option<crate::observe_collector_net::tests::Fixture>,
+    ) -> Self {
+        let oidc =
+            crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs())
+                .await;
+        let remote: RemoteExecutorConfig = serde_json::from_value(json!({
+            "node":node,"observe":true,"commands":["interrupt","replace"],
+            "actor":{"iss":POLL_ISSUER,"sub":POLL_SUBJECT}
+        }))
+        .unwrap();
+        let mut settings = crate::mission_control::tests::config(&oidc.issuer());
+        settings.remote_executors.push(remote.clone());
+        let (issuer, authority, owner) = crate::mission_control::tests::remote_command_fixture(
+            &oidc,
+            &directory,
+            settings,
+            &node,
+            OWNER_SUBJECT,
+        )
+        .await;
+        issuer.set_remote_executor_client(net.clone());
+        let collector = Fixture::command_fixture(issuer.clone()).await;
+        let ws = browser(&collector, &owner.handle, true).await;
+        Self {
+            poller: ExecutorPoller::new(node.clone(), std::path::PathBuf::new()),
+            node,
+            net,
+            forwarding,
+            executor,
+            stub,
+            remote,
+            issuer,
+            authority,
+            owner,
+            ws,
+            sequence: 10,
+            polls: 0,
+            _collector: collector,
+            oidc,
+            _directory: directory,
+        }
+    }
+
+    /// One poll of the node, answered with `list`; Mission Control observes the view.
+    async fn observe(&mut self, list: List) {
+        self.polls += 1;
+        let request_id = format!("mc-poll-{}", self.polls);
+        let poll = self.net.poll_remote_executor(
+            &mut self.poller,
+            &self.remote,
+            chrono::Utc::now().timestamp_millis(),
+        );
+        let view = if let Some(executor) = &self.executor {
+            let (view, envelope) = tokio::join!(
+                poll,
+                answer(executor, |_| Some(list_answer(list, &request_id)))
+            );
+            assert_eq!(envelope["request"]["request_id"], request_id.as_str());
+            view
+        } else {
+            let body = json!({"forwarded":true,"reply":list_answer(list, &request_id)}).to_string();
+            self.stub
+                .as_ref()
+                .unwrap()
+                .set_response("200 OK", "", body.as_bytes());
+            poll.await
+        };
+        let mut view = view.unwrap();
+        assert_eq!(
+            view.available,
+            crate::mission_control::executor_wire::ExecutorAvailability::Ok
+        );
+        self.issuer.observe_executor(&mut view);
+    }
+
+    async fn send(&mut self, body: Value) -> Value {
+        self.sequence += 1;
+        exchange(&mut self.ws, self.sequence, body).await
+    }
+
+    async fn prepare(&mut self, id: &str, verb: &str, selector: Value) -> Value {
+        let params = if verb == "replace" {
+            json!({"reason":"interrupted"})
+        } else {
+            json!({})
+        };
+        let node = self.node.clone();
+        self.send(json!({
+            "v":1,"type":"prepare","request_id":id,"requested_at":chrono::Utc::now().timestamp_millis(),
+            "verb":verb,"target":{"node":node,"selector":selector},"params":params
+        }))
+        .await
+    }
+
+    async fn commit(&mut self, id: &str, prepared: &Value) -> Value {
+        assert_eq!(prepared["type"], "prepared", "{prepared}");
+        self.send(json!({
+            "v":1,"type":"commit","request_id":id,
+            "intent":prepared["intent"],"digest":prepared["digest"]
+        }))
+        .await
+    }
+
+    async fn lookup(&mut self, id: &str) -> Value {
+        self.send(json!({"v":1,"type":"lookup","request_id":id}))
+            .await
+    }
+
+    /// Prepares `verb`, commits it, lets the executor answer with `reply`, and returns the
+    /// settled MC outcome row and the browser's receipt.
+    async fn run(
+        &mut self,
+        id: &str,
+        verb: &str,
+        selector: Value,
+        reply: impl FnOnce(&Value) -> Option<Value>,
+    ) -> (
+        crate::mission_control::authority::Audit,
+        Value,
+        Option<Value>,
+    ) {
+        let prepared = self.prepare(id, verb, selector).await;
+        let executor = self.executor.take();
+        let envelope = {
+            let commit = async {
+                self.commit(id, &prepared).await;
+                settled(&self.authority, id).await
+            };
+            match &executor {
+                Some(executor) => {
+                    let (row, envelope) = tokio::join!(commit, answer(executor, reply));
+                    (row, Some(envelope))
+                }
+                None => (commit.await, None),
+            }
+        };
+        self.executor = executor;
+        let (row, envelope) = envelope;
+        let receipt = self.lookup(id).await;
+        (row, receipt, envelope)
+    }
+
+    fn node_effect_rows(&self) -> Vec<(String, String, String, Option<String>)> {
+        let db = self.forwarding.as_ref().unwrap().fed.db.lock().unwrap();
+        let mut query = db
+            .prepare(
+                "SELECT request_id,actor,phase,outcome FROM executor_forward_audit WHERE class='effect' ORDER BY seq",
+            )
+            .unwrap();
+        query
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+}
+
+// R6 (real node route): the executor's own verdicts over mTLS keep the shared executor table,
+// a peer without `execute` is a definite refusal with 0 executor bytes, a refused connection is
+// unreachable, and an executor that never answers stays effect-unknown.
+#[tokio::test]
+async fn r6_remote_interrupt_and_restart_outcomes_over_mutual_tls() {
+    let mut fixture = RemoteLifecycle::real(&["observe", "executor_observe", "execute"]).await;
+    for (id, verb, denial, outcome) in [
+        (
+            "00000000000000000000000000000061",
+            "interrupt",
+            Some("stale_turn"),
+            "target_changed",
+        ),
+        (
+            "00000000000000000000000000000062",
+            "replace",
+            Some("stale_generation"),
+            "target_changed",
+        ),
+        (
+            "00000000000000000000000000000063",
+            "interrupt",
+            Some("grant_denied"),
+            "executor_refused",
+        ),
+        (
+            "00000000000000000000000000000064",
+            "interrupt",
+            None,
+            "effect_unknown",
+        ),
+    ] {
+        let (list, selector) = if verb == "replace" {
+            (INTERRUPTED_LIST, execution_selector())
+        } else {
+            (ACTIVE_LIST, turn_selector("turn-2"))
+        };
+        fixture.observe(List(list, None)).await;
+        let (row, receipt, envelope) = fixture
+            .run(id, verb, selector, |request| {
+                denial.map(|code| executor_reply(DENIED, request, Some(code)))
+            })
+            .await;
+        assert_eq!(envelope.unwrap()["request"]["verb"], verb);
+        if outcome == "effect_unknown" {
+            assert_eq!(row.outcome.as_deref(), Some("effect_unknown"), "{id}");
+            assert_eq!(receipt["outcome"], "effect_unknown", "{id}: {receipt}");
+            continue;
+        }
+        assert_eq!(receipt["outcome"], "refused", "{id}: {receipt}");
+        assert_eq!(row.outcome.as_deref(), Some("refused"), "{id}");
+        assert_eq!(row.code.as_deref(), Some(outcome), "{id}");
+        let executor_code = (outcome == "executor_refused").then_some(denial).flatten();
+        assert_eq!(
+            receipt["executor"]["code"].as_str(),
+            executor_code,
+            "{id}: {receipt}"
+        );
+    }
+
+    // A refused connection to the node: nothing written, definite.
+    fixture.observe(List(ACTIVE_LIST, None)).await;
+    fixture.forwarding.as_ref().unwrap().server.abort();
+    let id = "00000000000000000000000000000065";
+    let prepared = fixture
+        .prepare(id, "interrupt", turn_selector("turn-2"))
+        .await;
+    fixture.commit(id, &prepared).await;
+    let row = settled(&fixture.authority, id).await;
+    assert_eq!(row.outcome.as_deref(), Some("refused"));
+    assert_eq!(row.code.as_deref(), Some("executor_unreachable"));
+
+    // A peer without `execute` (it holds `executor_observe`): refused at the node, 0 bytes.
+    let mut fixture = RemoteLifecycle::real(&["observe", "executor_observe"]).await;
+    fixture.observe(List(ACTIVE_LIST, None)).await;
+    let id = "00000000000000000000000000000066";
+    let prepared = fixture
+        .prepare(id, "interrupt", turn_selector("turn-2"))
+        .await;
+    fixture.commit(id, &prepared).await;
+    let row = settled(&fixture.authority, id).await;
+    assert_eq!(row.outcome.as_deref(), Some("refused"));
+    assert_eq!(row.code.as_deref(), Some("executor_refused"));
+    let receipt = fixture.lookup(id).await;
+    assert_eq!(
+        receipt["executor"]["code"], "not_found_or_denied",
+        "{receipt}"
+    );
+    assert!(no_executor_connection(fixture.executor.as_ref().unwrap()).await);
+}
+
+// R6 (stubbed node answers, which the real route cannot produce for these verbs): every
+// `forwarded:false` code is a definite refusal carrying the node's code, a node-side
+// `stale_turn` included; a cut after the body was written stays effect-unknown.
+#[tokio::test]
+async fn r6_stub_node_refusals_are_definite_and_a_post_write_cut_is_unknown() {
+    let mut fixture = RemoteLifecycle::stub().await;
+    for (index, code) in ["rate_limited", "future_code", "stale_turn"]
+        .into_iter()
+        .enumerate()
+    {
+        fixture.observe(List(ACTIVE_LIST, None)).await;
+        let id = format!("{:032x}", 0x70 + index);
+        let prepared = fixture
+            .prepare(&id, "interrupt", turn_selector("turn-2"))
+            .await;
+        let body = json!({"forwarded":false,"code":code}).to_string();
+        fixture
+            .stub
+            .as_ref()
+            .unwrap()
+            .set_response("200 OK", "", body.as_bytes());
+        fixture.commit(&id, &prepared).await;
+        let row = settled(&fixture.authority, &id).await;
+        assert_eq!(row.outcome.as_deref(), Some("refused"), "{code}");
+        assert_eq!(row.code.as_deref(), Some("executor_refused"), "{code}");
+        let receipt = fixture.lookup(&id).await;
+        assert_eq!(receipt["executor"]["code"], code, "{receipt}");
+    }
+    fixture.observe(List(ACTIVE_LIST, None)).await;
+    let id = "0000000000000000000000000000007f";
+    let prepared = fixture
+        .prepare(id, "interrupt", turn_selector("turn-2"))
+        .await;
+    fixture.stub.as_ref().unwrap().cut_after_headers();
+    fixture.commit(id, &prepared).await;
+    let row = settled(&fixture.authority, id).await;
+    assert_eq!(row.outcome.as_deref(), Some("effect_unknown"));
+}
+
+// R7: Mission Control revalidates a remote interrupt at commit and at the first byte, and offers
+// no Restart on a healthy remote row.
+#[tokio::test]
+async fn r7_remote_interrupt_is_revalidated_before_any_post() {
+    let mut fixture = RemoteLifecycle::real(&["observe", "executor_observe", "execute"]).await;
+    fixture.observe(List(ACTIVE_LIST, None)).await;
+    let restart = fixture
+        .prepare(
+            "00000000000000000000000000000081",
+            "replace",
+            execution_selector(),
+        )
+        .await;
+    assert_eq!(
+        restart["type"], "error",
+        "a healthy row offered Restart: {restart}"
+    );
+    assert_eq!(restart["code"], "not_found_or_denied", "{restart}");
+
+    let id = "00000000000000000000000000000082";
+    let prepared = fixture
+        .prepare(id, "interrupt", turn_selector("turn-2"))
+        .await;
+    assert_eq!(prepared["type"], "prepared", "{prepared}");
+    fixture.observe(List(ACTIVE_LIST, Some("turn-3"))).await;
+    let moved = fixture.commit(id, &prepared).await;
+    assert_eq!(moved["outcome"], "refused", "{moved}");
+    assert_eq!(moved["code"], "target_changed", "{moved}");
+
+    // Revoked, or the node masked, between commit and the first byte: denied, nothing posted.
+    for (index, masked) in [false, true].into_iter().enumerate() {
+        let mut fixture = RemoteLifecycle::real(&["observe", "executor_observe", "execute"]).await;
+        fixture.observe(List(ACTIVE_LIST, None)).await;
+        let id = format!("{:032x}", 0x83 + index);
+        let prepared = fixture
+            .prepare(&id, "interrupt", turn_selector("turn-2"))
+            .await;
+        let controls =
+            crate::observe_fed::test_hooks::controls(&fixture.forwarding.as_ref().unwrap().fed);
+        controls.before_handshake.arm(1);
+        fixture.commit(&id, &prepared).await;
+        tokio::time::timeout(LIMIT, controls.before_handshake.wait_for(1))
+            .await
+            .expect("remote effect did not reach the mTLS connection");
+        if masked {
+            fixture
+                .authority
+                .set_node_masked(&fixture.node, true)
+                .unwrap();
+        } else {
+            fixture
+                .authority
+                .revoke(&fixture.owner.record.record_id)
+                .unwrap();
+        }
+        controls.before_handshake.release();
+        let row = settled(&fixture.authority, &id).await;
+        assert_eq!(row.outcome.as_deref(), Some("refused"), "masked={masked}");
+        assert_eq!(row.code.as_deref(), Some("denied"), "masked={masked}");
+        assert!(no_executor_connection(fixture.executor.as_ref().unwrap()).await);
+        assert!(fixture.node_effect_rows().is_empty(), "masked={masked}");
+    }
+    assert!(no_executor_connection(fixture.executor.as_ref().unwrap()).await);
+    assert!(fixture.node_effect_rows().is_empty());
+}
+
+// R8: one remote interrupt and one restart carry the committing owner, never the poll identity,
+// at all three hops, joined by the executor request id.
+#[tokio::test]
+async fn r8_remote_interrupt_and_restart_are_attributed_to_the_committing_owner() {
+    let mut fixture = RemoteLifecycle::real(&["observe", "executor_observe", "execute"]).await;
+    let peer = fixture.forwarding.as_ref().unwrap().peer.clone();
+    let owner_actor = format!("remote:{peer}/{}#{OWNER_SUBJECT}", fixture.oidc.issuer());
+    let poll_actor = format!("remote:{peer}/{POLL_ISSUER}#{POLL_SUBJECT}");
+    let mut executor_ids = Vec::new();
+    for (id, verb, list, selector, vector) in [
+        (
+            "00000000000000000000000000000091",
+            "interrupt",
+            ACTIVE_LIST,
+            turn_selector("turn-2"),
+            INTERRUPT_ADMITTED,
+        ),
+        (
+            "00000000000000000000000000000092",
+            "replace",
+            INTERRUPTED_LIST,
+            execution_selector(),
+            REPLACE_ADMITTED,
+        ),
+    ] {
+        fixture.observe(List(list, None)).await;
+        let (row, receipt, envelope) = fixture
+            .run(id, verb, selector, |request| {
+                Some(executor_reply(vector, request, None))
+            })
+            .await;
+        let envelope = envelope.unwrap();
+        assert_eq!(
+            row.outcome.as_deref(),
+            Some("admitted"),
+            "{verb}: {receipt}"
+        );
+        assert_eq!(envelope["request"]["verb"], verb);
+        assert_eq!(envelope["remote"]["principal"], owner_actor, "{verb}");
+        assert_ne!(envelope["remote"]["principal"], poll_actor);
+        let executor_id = envelope["request"]["request_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(receipt["executor"]["request_id"], executor_id);
+        let audit = fixture.authority.audit_records().unwrap();
+        for action in ["remote_executor_intent", "remote_executor_outcome"] {
+            let mc = audit
+                .iter()
+                .find(|row| row.action == action && row.request_id.as_deref() == Some(id))
+                .unwrap_or_else(|| panic!("{verb}: no {action}"));
+            assert_eq!(mc.verb.as_deref(), Some(verb), "{action}");
+            assert_eq!(
+                mc.executor_request_id.as_deref(),
+                Some(executor_id.as_str()),
+                "{action}"
+            );
+            assert_eq!(
+                mc.principal.as_deref(),
+                Some(fixture.owner.record.principal.as_str())
+            );
+        }
+        executor_ids.push(executor_id);
+    }
+    let expected: Vec<_> = executor_ids
+        .into_iter()
+        .flat_map(|id| {
+            [
+                (id.clone(), owner_actor.clone(), "intent".to_owned(), None),
+                (
+                    id,
+                    owner_actor.clone(),
+                    "outcome".to_owned(),
+                    Some("forwarded".to_owned()),
+                ),
+            ]
+        })
+        .collect();
+    assert_eq!(fixture.node_effect_rows(), expected);
+}

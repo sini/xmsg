@@ -289,7 +289,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded, &'static str> {
 fn right(verb: &str) -> Option<&'static str> {
     match verb {
         "list" | "status" | "result" => Some("executor_observe"),
-        "dispatch" | "stop" => Some("execute"),
+        "dispatch" | "stop" | "interrupt" | "replace" => Some("execute"),
         "approve" | "approval_review" => Some("approve"),
         "events" => Some("live_view"),
         "pane" => Some("pane"),
@@ -662,7 +662,8 @@ fn forward_pane(
             return Err(("executor_unreachable", Outcome::Unreachable));
         }
         Err(ExchangeError::MalformedRequest) => return Err(("encode", Outcome::Refused)),
-        Err(ExchangeError::Ambiguous) => {
+        // NodeRefused is a collector-side reading of a node answer; a local socket never gives it.
+        Err(ExchangeError::Ambiguous | ExchangeError::NodeRefused(_)) => {
             return Err(("pane_reply_unavailable", Outcome::EffectUnknown))
         }
     };
@@ -736,7 +737,7 @@ fn forward_lifecycle(
                 return Err(("executor_unreachable", Outcome::Unreachable))
             }
             Err(ExchangeError::MalformedRequest) => return Err(("encode", Outcome::Refused)),
-            Err(ExchangeError::Ambiguous) => Outcome::EffectUnknown,
+            Err(ExchangeError::Ambiguous | ExchangeError::NodeRefused(_)) => Outcome::EffectUnknown,
             Ok(_) if call.verb == "events" && !recheck() => Outcome::Forwarded(
                 RawValue::from_string(r#"{"status":"error","code":"grant_denied"}"#.into())
                     .expect("static reply"),
@@ -1004,7 +1005,7 @@ fn forward_approval(
                 return Err(("approval_unreachable", Outcome::Unreachable))
             }
             Err(ExchangeError::MalformedRequest) => return Err(invalid()),
-            Err(ExchangeError::Ambiguous) => Outcome::EffectUnknown,
+            Err(ExchangeError::Ambiguous | ExchangeError::NodeRefused(_)) => Outcome::EffectUnknown,
             Ok(line) => {
                 let valid = match serde_json::from_slice::<WireReply<ControlReply>>(&line) {
                     Ok(WireReply::Ok { result }) => result.request_id == call.request_id,

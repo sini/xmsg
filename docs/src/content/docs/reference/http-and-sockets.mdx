@@ -764,11 +764,21 @@ refuses non-`list` verbs locally). Every answer is HTTP 200 with a JSON body:
 | Answer | Meaning |
 | --- | --- |
 | `{"forwarded": false, "code": "not_found_or_denied"}` | Refused before anything reached the executor; the reason is in the node audit only. |
+| `{"forwarded": false, "code": "rate_limited"}` | Refused before anything reached the executor: a `pane` or `events` read over its budget. |
 | `{"forwarded": false, "code": "executor_unreachable"}` | The node could not connect to its executor. |
 | `{"forwarded": true, "reply": …}` | The executor's reply line, unchanged (at most 256 KiB). |
 | `{"forwarded": true, "outcome": "effect_unknown"}` | The executor got the request but its reply was lost, broken or late. |
 
-Only `list`, `status` and `result` are forwarded for now.
+The node forwards `list`, `status` and `result` (`executor_observe`),
+`dispatch` and `stop` (`execute`), `approve` and `approval_review` (`approve`),
+`events` (`live_view`) and `pane` (`pane`). Every other verb is refused with
+`not_found_or_denied`. Planned: `interrupt` and `replace` under `execute`.
+
+`forwarded: false` is always definite: nothing reached the executor. Planned:
+Mission Control reads every `forwarded: false` code other than
+`executor_unreachable` as a refusal that names the node's code, for lifecycle
+commands, remote Decide and approval review alike, and never as
+`effect_unknown`.
 
 ## Harness transcript transport
 

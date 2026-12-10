@@ -1179,7 +1179,9 @@ each is off by default.
    `observe` in the same entry; a right without it is a load error. Only
    `executor_observe` permits `list`, `status` and `result`. The node route
    accepts `dispatch` and `stop` only from an `execute` peer and requires the
-   collector's original Unix-ms `requested_at` for either effect. A
+   collector's original Unix-ms `requested_at` for either effect. Planned:
+   `execute` also covers `interrupt` and `replace`, and `requested_at` is
+   required on all four effects. A
    `targets` list limits the route to named session IDs. It refuses both
    `list` and `dispatch`, since neither names an existing session.
    `xmsg check-peers` and `xmsg doctor` warn, by name, about any `allow` item
@@ -1195,6 +1197,10 @@ each is off by default.
    `status` on `{"kind": "node_sessions"}`. A `stop` grant on that target
    can stop sessions launched by other principals (see
    [Executor contracts](/reference/executor-contracts/#remote-principal)).
+   Planned: an `interrupt` grant on that target can interrupt any session's
+   turn. Restart has no `node_sessions` route: it needs `replace` in the
+   template's `lifecycle_verbs`, on sessions the same owner identity launched
+   remotely.
 
 #### Remote approval forwarding
 
@@ -1252,11 +1258,12 @@ node allows two in-flight pages and 60 pages per minute. The collector retains
 the Events read audit for seven days. The local view keeps its 1,000 ms default.
 
 Set `commands: ["dispatch", "stop"]` on an observed direct source to
-offer those actions to owner browsers. The configured `actor` remains
+offer those actions to owner browsers. Planned: `"interrupt"` and `"replace"`
+add Interrupt turn and Restart. The configured `actor` remains
 the identity used for background observations. The executor lists sessions the poll actor may view with `status` and
 templates that actor may dispatch. Use the owner's identity as the poll
 actor if both should see the same set. Effects use the signed-in owner's
-verified issuer and subject with the original command timestamp. Review the [Mission Control command flow](/mission-control/#remote-launch-and-stop).
+verified issuer and subject with the original command timestamp. Review the [Mission Control command flow](/mission-control/#remote-launch-stop-interrupt-and-restart).
 
 Add `"decide"` to the observed node's `commands` to offer Approve and Deny
 to the owner browser. To opt in another human, add their verified OIDC
