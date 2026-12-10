@@ -57,20 +57,30 @@ pub(crate) fn collect(state: &std::sync::Arc<FedState>) -> (Vec<SnapshotRecord>,
             .filter(|name| !name.is_empty())
             .map(std::path::PathBuf::from)
     });
+    struct PluginSessionRow {
+        id: String,
+        source: String,
+        source_at: Option<i64>,
+        stored: Option<String>,
+    }
     let plugin_rows = match state.db.try_lock() {
         Ok(db) => {
-            let result =
-                (|| -> rusqlite::Result<Vec<(String, String, Option<i64>, Option<String>)>> {
-                    let mut statement = db.prepare(
+            let result = (|| -> rusqlite::Result<Vec<PluginSessionRow>> {
+                let mut statement = db.prepare(
                     "SELECT substr(address,1,513),substr(harness,1,33),registered_at,substr(session,1,257) FROM plugin_sessions ORDER BY registered_at DESC LIMIT 201",
                 )?;
-                    let mut rows = statement.query([])?;
-                    let mut out = Vec::new();
-                    while let Some(row) = rows.next()? {
-                        out.push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
-                    }
-                    Ok(out)
-                })();
+                let mut rows = statement.query([])?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next()? {
+                    out.push(PluginSessionRow {
+                        id: row.get(0)?,
+                        source: row.get(1)?,
+                        source_at: row.get(2)?,
+                        stored: row.get(3)?,
+                    });
+                }
+                Ok(out)
+            })();
             match result {
                 Ok(rows) => rows,
                 Err(_) => {
@@ -144,7 +154,13 @@ pub(crate) fn collect(state: &std::sync::Arc<FedState>) -> (Vec<SnapshotRecord>,
             partial |= result.is_err();
         }
     }
-    for (id, source, source_at, stored) in plugin_rows {
+    for PluginSessionRow {
+        id,
+        source,
+        source_at,
+        stored,
+    } in plugin_rows
+    {
         let context = connection
             .as_ref()
             .and_then(|db| project(db, &id, &source, Surface::Observe));
