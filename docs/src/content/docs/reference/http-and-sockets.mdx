@@ -327,6 +327,7 @@ service client's `AgentClient` use it:
 | `{"action":"subagent","event","agent_id",…}` | `{"status":"ok",…}` |
 | `{"action":"codex_hook","event","payload",…}` | `{"status":"ok","stdout",…}` followed by client `{"ack":"accepted"\|"abort"}` |
 | `{"action":"codex_revoke","session_id","revoked"?}` | `{"status":"ok"}` (`xmsg register codex --revoke`/`--unrevoke` and `xmsg unregister --codex-session`; `revoked` defaults to `true`) |
+| `{"action":"activity","schema_version","harness","event","session",…}` | `{"ok":true}`, written once the server has checked the peer and, for Claude, attested its ancestry; a refused peer's connection is closed with no reply. Sent by `xmsg activity hook` and `xmsg register claude --hook` (<Status id="fleet-observer.activity-export" />) |
 | `{"action":"mcp_start","schema_version"?,"label"?,…}` | Sent once by `xmsg mcp` at startup to register its session; not for other clients |
 
 ---

@@ -107,6 +107,11 @@ events to `agent.sock`. Thus each subagent gets a delegated sub-address (`<P>/<n
   an errored turn, and `UserPromptSubmit` clears the stop state. Subagent `Stop` payloads with a
   non-empty `agent_id` are ignored on this path.
 
+  For these three events the hook sends an `activity` frame on `agent.sock` and waits up to
+  500 ms for the daemon's `{"ok":true}` reply. The connection stays open until the daemon has
+  checked and attested the hook's process, so a quick hook exit cannot drop the frame. A daemon
+  that never replies costs at most 500 ms; the hook then exits normally.
+
 ## Manual setup without Home Manager
 
 <Status id="xmsg.claude-install" />

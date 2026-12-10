@@ -898,6 +898,7 @@ pub async fn run_agent_server_with_listener(
                     serde_json::from_str::<crate::activity::ActivityFrame>(trimmed)
                 {
                     if act_frame.action == "activity" {
+                        let mut attested_prompt = false;
                         if act_frame.harness == crate::activity::ActivityHarness::Claude {
                             let proc_root = &state_clone.agy_config.proc_root;
                             let sessions = crate::registry::read_session_entries(
@@ -922,17 +923,20 @@ pub async fn run_agent_server_with_listener(
                                         })
                                     });
                             act_frame.owner = attested;
-                            if attested.is_some() && act_frame.event == "user_prompt_submit" {
-                                if let Ok(db) = state_clone.db.lock() {
-                                    let _ =
-                                        crate::awaited_reply::note_prompt(&db, &act_frame.session);
-                                }
+                            attested_prompt =
+                                attested.is_some() && act_frame.event == "user_prompt_submit";
+                        }
+                        // Ack once attestation is done, before any slow work: the hook
+                        // holds its fd open until this line so peer lookups see a live peer.
+                        let _ = writer.write_all(b"{\"ok\":true}\n").await;
+                        if attested_prompt {
+                            if let Ok(db) = state_clone.db.lock() {
+                                let _ = crate::awaited_reply::note_prompt(&db, &act_frame.session);
                             }
                         }
                         if let Some(rt) = crate::activity::runtime_for_db(&state_clone.db) {
                             let _ = rt.tx.try_send(act_frame);
                         }
-                        let _ = writer.write_all(b"{\"ok\":true}\n").await;
                         continue;
                     }
                 }

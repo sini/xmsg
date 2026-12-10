@@ -126,6 +126,7 @@
       {"tests": 5, "desc": "state-only backup hot-journal, C2 schema catalog, multi-role lock, C3 pre-CA fence, and sealed-history import oracles"},
       {"tests": 8, "desc": "state-only backup landing fixes: structural schema catalog on a real upgraded node and tampered schemas, enroll-ca sealed CA dir fence, manifest-checked members, history ledger crash, resume and crafted-receipt cells"},
       {"tests": 2, "desc": "HA9-Claude out-of-process Stop hook delivery under 1s and 500ms ack-timeout bound tests"},
+      {"tests": 2, "desc": "HA9-Claude hook attestation ack: fast exit with ack and delivery on delayed accept"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
