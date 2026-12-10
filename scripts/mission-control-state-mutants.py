@@ -155,8 +155,8 @@ CASES = {
             ),
             edit(
                 COMMAND,
-                '                        slot.take().expect("submit owns a slot"),',
-                '                        slot.take().expect("submit owns a slot"),\n                        None,',
+                "                    self.spawn_command_double(settled, request, slot);",
+                "                    self.spawn_command_double(settled, request, slot, None);",
             ),
             edit(
                 COMMAND,
@@ -631,10 +631,8 @@ pub(super) struct Transition""",
         (
             edit(
                 COMMAND,
-                """            if candidates.next().is_some()
-                || binding.selector.session_id != target.selector.session_id
-            {""",
-                "            if binding.selector.session_id != target.selector.session_id {",
+                "            if candidates.next().is_some() || session(binding) != session(target) {",
+                "            if session(binding) != session(target) {",
             ),
         ),
     ),
