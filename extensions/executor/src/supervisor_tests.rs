@@ -10176,12 +10176,30 @@ fn claude_session_mcp_second_hop_dispatch_admitted() {
         .unwrap();
     assert!(first_hop.dispatch.is_some());
     // Second-hop dispatch for a successor on the same team is admitted on the lifecycle socket.
-    let second_hop = service
-        .lifecycle(
-            peer(),
-            ControlRequest::dispatch("hop-2".into(), "second-hop".into()),
-            now + 1,
-        )
+    let (mut client, server) = UnixStream::pair().unwrap();
+    server.set_nonblocking(true).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    assert!(second_hop.dispatch.is_some());
+    let req_bytes = serde_json::to_vec(&ControlRequest::dispatch(
+        "hop-2".into(),
+        "second-hop".into(),
+    ))
+    .unwrap();
+    eprintln!(
+        "LIFECYCLE_DISPATCH_REQ={}",
+        String::from_utf8_lossy(&req_bytes)
+    );
+    let mut wire = req_bytes;
+    wire.push(b'\n');
+    client.write_all(&wire).unwrap();
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    service.handle_lifecycle_connection(server).unwrap();
+    let mut resp_raw = String::new();
+    std::io::Read::read_to_string(&mut client, &mut resp_raw).unwrap();
+    eprintln!("LIFECYCLE_DISPATCH_RESP={}", resp_raw.trim());
+    let resp: serde_json::Value = serde_json::from_str(resp_raw.trim()).unwrap();
+    assert_eq!(resp["status"], "ok");
+    assert_eq!(resp["result"]["receipt"]["admission"]["state"], "durable");
+    assert_eq!(resp["result"]["dispatch"]["session_id"], "session-2");
 }
