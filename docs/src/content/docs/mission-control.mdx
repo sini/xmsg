@@ -111,6 +111,8 @@ Mission Control opens on **Conversations**. The other views (**Fleet**, **Channe
   grant includes stop. Otherwise it is disabled and the reason is shown next to it. When the collector
   offers send and the selection is a Claude conversation, a composer under the timeline sends
   a message to it ([browser send](#planned-browser-send)). Otherwise the timeline is read-only.
+  **Interrupt turn**, **Resume** and the readiness line are planned
+  ([turn interrupt](#planned-turn-interrupt)).
 - **Keyboard and touch.** Arrow keys move through the rail, and Enter or Space selects. Focus stays
   on the selected entry. Rail entries are at least 44 pixels tall for touch.
 
@@ -338,6 +340,47 @@ Use **demo-tmux** to try Launch, Watch pane, and Stop on a fixed terminal
 display. The executor operator configures these templates and grants
 access to them. See [Demo programs](/reference/executor-contracts/#demo-programs).
 
+
+## Planned turn interrupt
+
+<Status id="mission-control.executor-commands" />
+
+The session detail's **Actions** add **Interrupt turn** beside **Stop
+session**. It cancels the turn the detail shows, by its exact session,
+generation and turn, through the same review and confirmation as Stop. It is
+enabled only when all of these hold:
+
+- the session is executor-managed, headless, and has not ended;
+- the executor reports an active turn;
+- no interrupt is already open on it;
+- the node's `mission_control.executor.commands` lists `interrupt`.
+
+Otherwise it is disabled with the reason: **No active turn**,
+**Terminal-backed session: interrupt is not supported**, **An interrupt is
+already open**, or **Interrupt is not enabled for this node**. Interrupt is
+offered only for the collector's own node, never for a remote executor.
+**Resume** is always disabled with **Not supported by the executor**.
+
+An admitted receipt says **Cancel requested**: the executor has recorded the
+interrupt, not stopped the turn. If the turn moved on or the generation
+changed before you confirmed, the receipt says `target_changed` and nothing
+was sent. The detail's readiness line then follows the executor's own
+interrupt record and `ready_for_work`, never bus registration:
+
+| Executor report | Readiness line |
+| --- | --- |
+| interrupt `requested` | Cancel requested |
+| interrupt `protocol_cancelled` | Turn cancelled, not ready: restart to continue |
+| interrupt `stop_unqualified`, `prompt_failed` or `transport_lost` | Unknown: restart to continue |
+| interrupt `turn_finished` | Turn finished first (with "ready for work" when the executor says so) |
+| interrupt `replaced` | Replaced by a new generation, not ready |
+| no interrupt, `ready_for_work: true` | Ready for work |
+| anything else, including an executor that does not report it | Not ready for work |
+
+The executor must also admit it: grant the collector's principal `interrupt`
+on `{"kind": "node_sessions"}` for any session on the node, or include
+`interrupt` in the template's `lifecycle_verbs` for sessions Mission Control
+launches. See the [Mission Control boundary](/reference/executor-contracts/#mission-control-boundary).
 
 ## Remote Launch and Stop
 

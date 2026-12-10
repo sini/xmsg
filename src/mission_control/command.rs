@@ -736,6 +736,30 @@ impl Commands {
                 }
                 presentation["attention"] = json!(row.attention);
             }
+            (
+                ExecutorSelector::Turn {
+                    session_id,
+                    generation,
+                    turn_id,
+                },
+                ExecutorParams::Stop(_),
+            ) => {
+                let row = view
+                    .sessions
+                    .iter()
+                    .find(|row| row.session_id == *session_id)
+                    .ok_or("denied")?;
+                if row.generation != *generation || row.turn_id.as_ref() != Some(turn_id) {
+                    return Err("target_changed");
+                }
+                // The executor refuses pane sessions `not_supported`; never offer them.
+                if row.pre_launch_failure.is_some()
+                    || row.backend == Some(super::executor_wire::ExecutorBackend::Tmux)
+                {
+                    return Err("denied");
+                }
+                presentation["attention"] = json!(row.attention);
+            }
             _ => return Err("denied"),
         }
         Ok(presentation)
@@ -745,7 +769,8 @@ impl Commands {
         match request {
             StoredCommandRequest::Send(s)
             | StoredCommandRequest::Dispatch(s)
-            | StoredCommandRequest::Stop(s) => {
+            | StoredCommandRequest::Stop(s)
+            | StoredCommandRequest::Interrupt(s) => {
                 if s.executor.is_some() {
                     self.bind_executor(&mut s.clone(), request.verb_str())
                         .map(drop)
@@ -950,7 +975,8 @@ impl Issuer {
         match request {
             PreparedRequest::Send(send)
             | PreparedRequest::Dispatch(send)
-            | PreparedRequest::Stop(send) => {
+            | PreparedRequest::Stop(send)
+            | PreparedRequest::Interrupt(send) => {
                 let target = &send.target;
                 if let Some(executor) = &send.executor {
                     if executor
@@ -1068,6 +1094,9 @@ impl Issuer {
             StoredCommandRequest::Stop(send) => {
                 self.command_entitled(state, record_id, &PreparedRequest::Stop(send.clone()))
             }
+            StoredCommandRequest::Interrupt(send) => {
+                self.command_entitled(state, record_id, &PreparedRequest::Interrupt(send.clone()))
+            }
             StoredCommandRequest::Decide(frozen) => {
                 let record = self.command_entitled(
                     state,
@@ -1171,7 +1200,12 @@ impl Issuer {
                 supplied
                     .as_ref()
                     .filter(|r| {
-                        matches!(r, PreparedRequest::Dispatch(_) | PreparedRequest::Stop(_))
+                        matches!(
+                            r,
+                            PreparedRequest::Dispatch(_)
+                                | PreparedRequest::Stop(_)
+                                | PreparedRequest::Interrupt(_)
+                        )
                     })
                     .map(|r| executor_request_id(&record.principal, r.request_id()))
             });
@@ -1241,6 +1275,7 @@ impl Issuer {
                         PreparedRequest::Send(s) => Some(StoredCommandRequest::Send(s)),
                         PreparedRequest::Dispatch(s) => Some(StoredCommandRequest::Dispatch(s)),
                         PreparedRequest::Stop(s) => Some(StoredCommandRequest::Stop(s)),
+                        PreparedRequest::Interrupt(s) => Some(StoredCommandRequest::Interrupt(s)),
                         PreparedRequest::Decide(_) => None,
                     };
                     return refused(
@@ -1373,6 +1408,27 @@ impl Issuer {
                                     code,
                                     at,
                                     Some(StoredCommandRequest::Stop(send)),
+                                );
+                            }
+                            Err("executor_unreachable" | "executor_refused") => {
+                                return Err(Refusal::UNAVAILABLE)
+                            }
+                            Err(_) => return Err(Refusal::NOT_FOUND),
+                        }
+                    }
+                    PreparedRequest::Interrupt(mut send) => {
+                        match self.commands.bind_executor(&mut send, "interrupt") {
+                            Ok(presentation) => {
+                                (StoredCommandRequest::Interrupt(send), presentation)
+                            }
+                            Err(code @ ("target_changed" | "unattested")) => {
+                                return refused(
+                                    &self.commands,
+                                    id,
+                                    &request_id,
+                                    code,
+                                    at,
+                                    Some(StoredCommandRequest::Interrupt(send)),
                                 );
                             }
                             Err("executor_unreachable" | "executor_refused") => {
@@ -1986,7 +2042,8 @@ impl Issuer {
         let executor = match request {
             StoredCommandRequest::Send(s)
             | StoredCommandRequest::Dispatch(s)
-            | StoredCommandRequest::Stop(s) => s.executor.as_ref(),
+            | StoredCommandRequest::Stop(s)
+            | StoredCommandRequest::Interrupt(s) => s.executor.as_ref(),
             StoredCommandRequest::Decide(_) => None,
         };
         let Some(executor) = executor else {
@@ -2016,6 +2073,19 @@ impl Issuer {
                 generation: *generation,
                 graceful: executor.stop_backend
                     == Some(super::executor_wire::ExecutorBackend::Tmux),
+            },
+            (
+                ExecutorSelector::Turn {
+                    session_id,
+                    generation,
+                    turn_id,
+                },
+                ExecutorParams::Stop(_),
+                None,
+            ) => ExecutorAction::Interrupt {
+                session_id,
+                generation: *generation,
+                turn_id,
             },
             _ => return denied,
         };
@@ -3788,6 +3858,272 @@ pub(super) mod tests {
             let replay = commit(&issuer, &native.record, "http", &approved).unwrap();
             assert_eq!(receipt.body["executor"], replay.body["executor"]);
         }
+    }
+
+    fn executor_interrupt(id: u128, generation: u64, turn: &str) -> PreparedRequest {
+        let wire = json!({
+            "v":1,"type":"prepare","verb":"interrupt","request_id":format!("{id:032x}"),
+            "requested_at":now_ms(),"params":{},
+            "target":{"node":"fixture.node","selector":{
+                "kind":"turn","session_id":"session-1","generation":generation,"turn_id":turn}}
+        });
+        let CommandRequest::Prepare { request, .. } = super::super::command_wire::decode(
+            &serde_json::to_vec(&wire).unwrap(),
+            16,
+            4096,
+            super::super::command_wire::Carrier::Http,
+        )
+        .unwrap() else {
+            panic!("expected interrupt")
+        };
+        request
+    }
+
+    /// An issuer whose local executor node lists `commands`, its socket's listener, and a way to
+    /// publish one session row (generation, turn, backend) as the node's fresh scope.
+    async fn interrupt_issuer(
+        oidc: &Fixture,
+        dir: &tempfile::TempDir,
+        commands: &[&str],
+    ) -> (Arc<Issuer>, tokio::net::UnixListener) {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut issuer, _) = super::super::tests::transport_fixture(oidc, dir).await;
+        let socket = dir.path().canonicalize().unwrap().join("executor.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        Arc::get_mut(&mut issuer).unwrap().commands = Commands::configured(Some(ExecutorConfig {
+            lifecycle_socket: socket,
+            node: "fixture.node".into(),
+            observe: true,
+            commands: commands.iter().map(|verb| (*verb).to_owned()).collect(),
+            poll_ms: 5000,
+            approval_socket: None,
+            approval_credential_file: None,
+        }));
+        (issuer, listener)
+    }
+
+    fn observe_turn(issuer: &Issuer, generation: u64, turn: &str, backend: Option<&str>) {
+        let mut row = json!({
+            "session_id":"session-1","generation":generation,"turn_id":turn,"team_id":"team-a",
+            "harness":"codex","repo_identity":"approved-repo","base_revision":"a".repeat(40),
+            "state":"working","attention":{"state":"working","stop_reason":null,"not_supported":[],"refused_permissions":0},
+            "ready":true,"address":"worker@fixture.node","observed_at":now_ms()
+        });
+        if let Some(backend) = backend {
+            row["backend"] = json!(backend);
+        }
+        let mut view = attested_view();
+        view.sessions.push(serde_json::from_value(row).unwrap());
+        issuer.observe_executor(&mut view);
+    }
+
+    async fn no_connection(listener: &tokio::net::UnixListener) -> bool {
+        tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    }
+
+    // A4 and A5: interrupt binds the shown generation and turn at prepare and again at commit,
+    // never offers a terminal-backed row, and writes one call carrying the turn and the
+    // executor request ID derived from the principal and request ID.
+    #[tokio::test]
+    async fn lc_interrupt_binds_the_shown_turn_and_submits_once() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (issuer, listener) = interrupt_issuer(&oidc, &dir, &["interrupt"]).await;
+        let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        observe_turn(&issuer, 1, "turn-2", Some("tmux"));
+        assert_eq!(
+            prepare(
+                &issuer,
+                &native.record,
+                "http",
+                executor_interrupt(1, 1, "turn-2")
+            )
+            .err(),
+            Some(Refusal::NOT_FOUND),
+            "a terminal-backed session was offered an interrupt"
+        );
+        for (id, generation, turn) in [(2, 1, "turn-3"), (3, 2, "turn-2")] {
+            observe_turn(&issuer, 1, "turn-2", None);
+            let approved = prepare(
+                &issuer,
+                &native.record,
+                "http",
+                executor_interrupt(id, 1, "turn-2"),
+            )
+            .unwrap();
+            assert_eq!(
+                approved.body["presentation"]["selector"],
+                json!({"kind":"turn","session_id":"session-1","generation":1,"turn_id":"turn-2"})
+            );
+            observe_turn(&issuer, generation, turn, None);
+            let moved = commit(&issuer, &native.record, "http", &approved).unwrap();
+            assert_eq!(moved.body["code"], "target_changed", "{}", moved.body);
+        }
+        assert!(
+            no_connection(&listener).await,
+            "a moved target reached the executor"
+        );
+
+        observe_turn(&issuer, 1, "turn-2", None);
+        let approved = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_interrupt(4, 1, "turn-2"),
+        )
+        .unwrap();
+        let pending = commit(&issuer, &native.record, "http", &approved).unwrap();
+        let (stream, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        let call: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(call["request"]["verb"], "interrupt");
+        assert_eq!(call["request"]["args"], json!({}));
+        assert_eq!(
+            call["request"]["target"],
+            json!({"kind":"turn","session_id":"session-1","generation":1,"turn_id":"turn-2"})
+        );
+        let id = executor_request_id(&native.record.principal, &format!("{:032x}", 4));
+        assert_eq!(call["request"]["request_id"], id);
+        let vector =
+            include_str!("../../tests/vectors/executor-lifecycle/v1/interrupt_admitted_reply.json");
+        let reply = vector.replace("\"vec-interrupt-ok\"", &format!("\"{id}\""));
+        assert_ne!(reply, vector);
+        stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        let receipt = issuer
+            .await_executor_receipt(&native.record, pending)
+            .await
+            .unwrap();
+        assert_eq!(receipt.body["outcome"], "admitted", "{}", receipt.body);
+        assert_eq!(receipt.body["executor"]["request_id"], id);
+        let replay = commit(&issuer, &native.record, "http", &approved).unwrap();
+        assert_eq!(replay.body["executor"], receipt.body["executor"]);
+        assert!(
+            no_connection(&listener).await,
+            "a repeated commit resubmitted"
+        );
+    }
+
+    // A7: interrupt is exactly as narrow as stop: refused before any executor I/O for viewers,
+    // community observers, delegated records, a machine record without `operate`, a node whose
+    // commands lack it, and a record revoked between prepare and commit.
+    #[tokio::test]
+    async fn lc_interrupt_entitlement_is_checked_before_io() {
+        use super::super::authority::Permission;
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let (stop_only, _stop_listener) = interrupt_issuer(&oidc, &other, &["stop"]).await;
+        let (owner, _, _) =
+            super::super::tests::transport_owner_records(&stop_only, &oidc.issuer());
+        observe_turn(&stop_only, 1, "turn-2", None);
+        assert_eq!(
+            prepare(
+                &stop_only,
+                &owner.record,
+                "ws",
+                executor_interrupt(9, 1, "turn-2")
+            )
+            .err(),
+            Some(Refusal::NOT_FOUND),
+            "a node whose commands lack interrupt prepared one"
+        );
+
+        let (issuer, listener) = interrupt_issuer(&oidc, &dir, &["interrupt"]).await;
+        let (owner, native, delegated) =
+            super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        observe_turn(&issuer, 1, "turn-2", None);
+        let node_scope = vec![Scope::Node {
+            node: "fixture.node".into(),
+        }];
+        let machine = |name: &str, permissions: Vec<Permission>| {
+            issuer
+                .authority
+                .mint_machine_with_permissions(
+                    &owner.record.principal,
+                    name,
+                    node_scope.clone(),
+                    None,
+                    3,
+                    Some(permissions),
+                )
+                .unwrap()
+                .record
+        };
+        let operator = machine("interrupt-operate", vec![Permission::Operate]);
+        assert_eq!(
+            prepare(
+                &issuer,
+                &operator,
+                "http",
+                executor_interrupt(10, 1, "turn-2")
+            )
+            .unwrap()
+            .body["type"],
+            "prepared",
+            "a machine record with operate on the node is entitled, as for stop"
+        );
+        let observer = machine("interrupt-observe", vec![Permission::ExecutorObserve]);
+        assert!(prepare(
+            &issuer,
+            &observer,
+            "http",
+            executor_interrupt(11, 1, "turn-2")
+        )
+        .is_err());
+        assert!(prepare(
+            &issuer,
+            &delegated.record,
+            "http",
+            executor_interrupt(12, 1, "turn-2")
+        )
+        .is_err());
+        for (id, class) in [
+            (13, super::super::authority::Class::Viewer),
+            (14, super::super::authority::Class::Community),
+        ] {
+            let mut record = owner.record.clone();
+            record.class = class;
+            issuer
+                .authority
+                .edit_fixture_record(&record.record_id, |stored| *stored = record.clone());
+            assert!(
+                prepare(&issuer, &record, "ws", executor_interrupt(id, 1, "turn-2")).is_err(),
+                "{class:?} prepared an interrupt"
+            );
+        }
+        issuer
+            .authority
+            .edit_fixture_record(&owner.record.record_id, |stored| {
+                *stored = owner.record.clone()
+            });
+        let approved = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_interrupt(15, 1, "turn-2"),
+        )
+        .unwrap();
+        issuer.authority.revoke(&native.record.record_id).unwrap();
+        assert!(
+            commit(&issuer, &native.record, "http", &approved)
+                .map(|reply| reply.body["outcome"] != "admitted")
+                .unwrap_or(true),
+            "a revoked record committed an interrupt"
+        );
+        assert!(
+            no_connection(&listener).await,
+            "a refused interrupt reached the executor"
+        );
     }
 
     #[tokio::test]

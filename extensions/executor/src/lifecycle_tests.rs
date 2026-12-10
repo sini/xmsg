@@ -5046,7 +5046,7 @@ fn lc10_list_reply_matches_vector_and_rejects_extra_field() {
     assert!(serde_json::from_str::<crate::control::ControlReply>(extra).is_err());
 }
 
-fn stabilize_wire_template(f: &Fixture) {
+pub(crate) fn stabilize_wire_template(f: &Fixture) {
     let mut configuration = f.configuration.control.clone();
     configuration.defaults[0]
         .resolved

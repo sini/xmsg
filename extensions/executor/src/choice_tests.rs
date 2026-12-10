@@ -1165,3 +1165,196 @@ fn an_answered_withdrawn_or_expired_choice_sends_no_stall_notice() {
     assert_eq!(state(&f, &record.choice_id), "expired");
     assert_eq!(choice_notices_at(&f, 133), 0);
 }
+
+/// Install `grants` as the running configuration, as a reload would.
+fn set_grants(f: &Fixture, grants: Vec<Grant>) {
+    let mut control = f.configuration.control.clone();
+    control.grants = grants;
+    assert_eq!(control.validate_config(false), Ok(()));
+    let mut journal = f.service.journal.lock().unwrap();
+    journal.runtime_policy = None;
+    journal
+        .db
+        .execute(
+            "UPDATE configuration SET body=?1",
+            [serde_json::to_string(&control).unwrap()],
+        )
+        .unwrap();
+}
+fn interrupt_turn(f: &Fixture, id: &str, turn: &str) -> ControlReply {
+    f.service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: 1,
+                request_id: id.into(),
+                target: Some(Target::Turn {
+                    session_id: "session-1".into(),
+                    generation: 1,
+                    turn_id: turn.into(),
+                }),
+                action: Action::Interrupt(EmptyArgs {}),
+                deadline: None,
+            },
+            103,
+        )
+        .unwrap()
+}
+
+// Mission Control's node route: a `node_sessions` grant for `interrupt` loads and admits an
+// interrupt on a session its holder holds no delegation for; it never admits `dispatch`.
+#[test]
+fn node_sessions_interrupt_grant_admits_interrupt_and_still_refuses_dispatch() {
+    let f = choice_fixture(false, false);
+    set_grants(&f, vec![]);
+    assert_eq!(
+        denial(&interrupt_turn(&f, "ungranted", "turn-2")).as_deref(),
+        Some("grant_denied")
+    );
+    set_grants(
+        &f,
+        vec![Grant {
+            principal: "worker".into(),
+            verb: Verb::Interrupt,
+            target: GrantTarget::NodeSessions {},
+        }],
+    );
+    assert_eq!(denial(&interrupt_turn(&f, "granted", "turn-2")), None);
+    assert_eq!(
+        interrupt_state(&status(&f)),
+        Some(crate::protocol::InterruptState::Requested)
+    );
+    let mut dispatch = ControlRequest::dispatch("node-dispatch".into(), "brief".into());
+    dispatch.target = Some(Target::Team {
+        team_id: "team".into(),
+    });
+    assert_eq!(
+        denial(&f.service.lifecycle(peer(), dispatch, 103).unwrap()).as_deref(),
+        Some("grant_denied")
+    );
+}
+
+/// Compare `actual` with a pinned shared vector; `XMSG_WRITE_EXECUTOR_VECTORS=1` rewrites it.
+fn pinned(name: &str, actual: &str, expected: &str) {
+    if std::env::var_os("XMSG_WRITE_EXECUTOR_VECTORS").is_some() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/vectors/executor-lifecycle/v1");
+        std::fs::write(dir.join(name), actual).unwrap();
+        return;
+    }
+    assert_eq!(
+        actual, expected,
+        "{name} no longer matches this executor's reply"
+    );
+}
+
+// The interrupt bytes Mission Control decodes are this executor's own replies: the list while a
+// turn runs (bus-ready, not ready for work), a stale-turn denial, the admitted interrupt, the list
+// once the turn stopped `cancelled`, and an idle list.
+#[test]
+fn interrupt_replies_and_lists_match_real_wire_vectors() {
+    let list = |f: &Fixture, id: &str| {
+        let reply = f
+            .service
+            .lifecycle(
+                peer(),
+                ControlRequest {
+                    version: 1,
+                    request_id: id.into(),
+                    target: None,
+                    action: Action::List(crate::protocol::ListArgs { max_sessions: 64 }),
+                    deadline: None,
+                },
+                105,
+            )
+            .unwrap();
+        let status = reply.list.as_ref().unwrap().sessions[0].status.clone();
+        (serde_json::to_string_pretty(&reply).unwrap() + "\n", status)
+    };
+    let wire = |r: ControlReply| {
+        serde_json::to_string(&crate::unix::WireReply::Ok { result: r }).unwrap() + "\n"
+    };
+    // Pin the template identity for byte-stable lists, keeping the native policy effects need.
+    let stabilize = |f: &Fixture| {
+        let policy = f.service.journal.lock().unwrap().runtime_policy.clone();
+        crate::lifecycle::tests::stabilize_wire_template(f);
+        f.service.journal.lock().unwrap().runtime_policy = policy;
+    };
+    let mut f = choice_fixture(false, false);
+    stabilize(&f);
+    register_bus(&f);
+    let (active, row) = list(&f, "vec-list-active");
+    assert!(
+        row.ready
+            && row.turn_id.as_deref() == Some("turn-2")
+            && !row.ready_for_work
+            && row.interrupt.is_none(),
+        "{row:?}"
+    );
+    pinned(
+        "list_reply_active_turn.json",
+        &active,
+        include_str!("../../../tests/vectors/executor-lifecycle/v1/list_reply_active_turn.json"),
+    );
+    let stale = interrupt_turn(&f, "vec-interrupt-stale", "turn-1");
+    assert_eq!(denial(&stale).as_deref(), Some("stale_turn"));
+    pinned(
+        "interrupt_stale_turn_reply.json",
+        &wire(stale),
+        include_str!(
+            "../../../tests/vectors/executor-lifecycle/v1/interrupt_stale_turn_reply.json"
+        ),
+    );
+    let admitted = interrupt_turn(&f, "vec-interrupt-ok", "turn-2");
+    assert_eq!(denial(&admitted), None);
+    let crate::protocol::Admission::Durable { admission_id, .. } = &admitted.receipt.admission
+    else {
+        panic!("interrupt was not admitted: {admitted:?}")
+    };
+    let admission: i64 = admission_id
+        .trim_start_matches("admission-")
+        .parse()
+        .unwrap();
+    assert_eq!(
+        interrupt_state(&status(&f)),
+        Some(crate::protocol::InterruptState::Requested)
+    );
+    pinned(
+        "interrupt_admitted_reply.json",
+        &wire(admitted),
+        include_str!("../../../tests/vectors/executor-lifecycle/v1/interrupt_admitted_reply.json"),
+    );
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .queue_native(admission, &|| Ok(103))
+        .unwrap();
+    assert!(submit_at(&mut f, admission, EPOCH, 104).0.unwrap());
+    reply_prompt(&mut f, json!({"stopReason":"cancelled"}));
+    let (interrupted, row) = list(&f, "vec-list-interrupted");
+    assert_eq!(
+        row.interrupt
+            .as_ref()
+            .map(|i| (i.turn_id.as_str(), i.state)),
+        Some(("turn-2", crate::protocol::InterruptState::ProtocolCancelled))
+    );
+    assert!(!row.ready_for_work, "{row:?}");
+    pinned(
+        "list_reply_interrupted.json",
+        &interrupted,
+        include_str!("../../../tests/vectors/executor-lifecycle/v1/list_reply_interrupted.json"),
+    );
+
+    let mut idle = choice_fixture(false, false);
+    stabilize(&idle);
+    register_bus(&idle);
+    reply_prompt(&mut idle, json!({"stopReason":"end_turn"}));
+    let (idle, row) = list(&idle, "vec-list-idle");
+    assert!(row.ready_for_work && row.interrupt.is_none(), "{row:?}");
+    pinned(
+        "list_reply_idle.json",
+        &idle,
+        include_str!("../../../tests/vectors/executor-lifecycle/v1/list_reply_idle.json"),
+    );
+}

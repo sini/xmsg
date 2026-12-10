@@ -773,7 +773,7 @@ export const FEATURES: Record<string, FeatureEntry> = {
 	},
 	'mission-control.executor-commands': {
 		id: 'mission-control.executor-commands',
-		title: 'Mission Control dispatch and stop on the local executor',
+		title: 'Mission Control dispatch, stop and interrupt on the local executor',
 		owner: 'sini',
 		plannedSince: '2026-12-05',
 		evidence: [
@@ -781,7 +781,9 @@ export const FEATURES: Record<string, FeatureEntry> = {
 			{ path: 'src/mission_control/executor_wire.rs', anchor: 'struct LocalExecutorSubmitter' },
 			{ path: 'web/mc-roster/src/render.ts', anchor: 'Full access runs without approval prompts.' },
 			{ path: 'src/mission_control/command.rs', anchor: 'launch_unsafe_required' },
+			{ path: 'web/mc-roster/src/commands.ts', anchor: 'export function workReadiness(' },
 		],
+		note: 'Interrupt is local only and off unless the node lists it; resume is not offered.',
 	},
 	'public-observer.selection': {
 		id: 'public-observer.selection',

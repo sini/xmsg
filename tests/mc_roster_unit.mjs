@@ -1335,3 +1335,63 @@ test("browser send: the receipt message and the send presentation decode strictl
     assert.throws(() => decodeServerMessage(JSON.stringify({ ...prepared, presentation }), 262144, true), DecodeError);
   }
 });
+
+test("interrupt: the enable rule, readiness labels from the executor's own lists, and strict row decode", async () => {
+  const { interruptReason, reviewMatches, workReadiness } = await import("../web/mc-roster/src/commands.ts");
+  const status = (name) => JSON.parse(fs.readFileSync(
+    path.join(repoRoot, "tests/vectors/executor-lifecycle/v1", name), "utf8")).list.sessions[0].status;
+  const row = (s) => ({
+    session_id: s.session_id, generation: s.generation, team_id: "team", harness: "claude", repo_identity: "repo",
+    base_revision: "b".repeat(40), state: s.state,
+    attention: { state: s.attention.state, stop_reason: null, not_supported: [], refused_permissions: 0 },
+    ready: s.ready, address: s.address, observed_at: 1,
+    ...(s.turn_id ? { turn_id: s.turn_id } : {}),
+    ...(s.interrupt ? { interrupt: s.interrupt } : {}),
+    ...(s.ready_for_work ? { ready_for_work: true } : {}),
+  });
+  const active = row(status("list_reply_active_turn.json"));
+  const interrupted = row(status("list_reply_interrupted.json"));
+  const idle = row(status("list_reply_idle.json"));
+  // Bus-ready while its turn runs: never "Ready for work".
+  assert.equal(active.ready, true);
+  assert.equal(workReadiness(active), "Not ready for work");
+  assert.equal(workReadiness(interrupted), "Turn cancelled, not ready: restart to continue");
+  assert.equal(workReadiness(idle), "Ready for work");
+  assert.equal(workReadiness({ ...active, interrupt: { turn_id: "turn-2", state: "requested" } }), "Cancel requested");
+  for (const state of ["stop_unqualified", "prompt_failed", "transport_lost"]) {
+    assert.equal(workReadiness({ ...active, interrupt: { turn_id: "turn-2", state } }), "Unknown: restart to continue");
+  }
+  assert.equal(workReadiness({ ...idle, interrupt: { turn_id: "turn-2", state: "turn_finished" } }),
+    "Turn finished first; ready for work");
+  assert.equal(workReadiness({ ...active, ready_for_work: undefined }), "Not ready for work");
+
+  assert.equal(interruptReason(active, true, false), null);
+  assert.equal(interruptReason(undefined, true, false), "Not executor-managed: Mission Control cannot interrupt this session.");
+  assert.equal(interruptReason({ ...active, state: "stopped" }, true, false), "This execution has already ended.");
+  assert.equal(interruptReason({ ...active, backend: "tmux" }, true, false), "Terminal-backed session: interrupt is not supported.");
+  assert.equal(interruptReason({ ...active, turn_id: undefined }, true, false), "No active turn.");
+  assert.equal(interruptReason({ ...active, interrupt: { turn_id: "turn-2", state: "requested" } }, true, false),
+    "An interrupt is already open.");
+  assert.equal(interruptReason({ ...active, interrupt: { turn_id: "turn-1", state: "turn_finished" } }, true, false), null);
+  assert.equal(interruptReason(active, false, false), "Interrupt is not enabled for this node.");
+  assert.equal(interruptReason(active, true, true), "Another command is in progress.");
+
+  const request = { verb: "interrupt", target: { node: "local", selector: {
+    kind: "turn", session_id: "session-1", generation: 1, turn_id: "turn-2" } }, params: {} };
+  const prepared = (selector) => ({ presentation: { verb: "interrupt", node: "local", selector, params: [] } });
+  assert.equal(reviewMatches(request, prepared(request.target.selector)), true);
+  assert.equal(reviewMatches(request, prepared({ ...request.target.selector, turn_id: "turn-3" })), false);
+
+  const decode = (fields) => decodeServerMessage(JSON.stringify({
+    v: 1, type: "snapshot", sub: "exec", part: 0, final: true, stream_epoch: "test",
+    cursor: "cursor", server_at: 1, truncated: false, nodes: [],
+    executor: { node: "local", delivery: "live", observed_at: 1, available: { state: "ok" },
+      truncated: false, sessions: [{ ...active, ...fields }], templates: [] },
+  })).executor.sessions[0];
+  const decoded = decode({ interrupt: { turn_id: "turn-2", state: "protocol_cancelled" }, ready_for_work: false });
+  assert.deepEqual([decoded.turn_id, decoded.interrupt, decoded.ready_for_work],
+    ["turn-2", { turn_id: "turn-2", state: "protocol_cancelled" }, false]);
+  assert.throws(() => decode({ ready_for_work_next: true }), DecodeError);
+  assert.throws(() => decode({ interrupt: { turn_id: "turn-2", state: "cancelled" } }), DecodeError);
+  assert.throws(() => decode({ interrupt: { turn_id: "turn-2", state: "requested", at: 1 } }), DecodeError);
+});
