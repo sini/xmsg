@@ -371,6 +371,7 @@ pub enum Verb {
     Events,
     Pane,
     Choose,
+    VerifyHandoff,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -389,6 +390,7 @@ pub enum Action {
     List(ListArgs),
     Events(EventsArgs),
     Choose(ChooseArgs),
+    VerifyHandoff(VerifyHandoffArgs),
 }
 
 impl Action {
@@ -407,6 +409,7 @@ impl Action {
             Self::List(_) => Verb::List,
             Self::Events(_) => Verb::Events,
             Self::Choose(_) => Verb::Choose,
+            Self::VerifyHandoff(_) => Verb::VerifyHandoff,
         }
     }
     fn args(&self) -> Result<Box<serde_json::value::RawValue>, serde_json::Error> {
@@ -426,8 +429,33 @@ impl Action {
             Self::List(a) => serde_json::value::to_raw_value(a),
             Self::Events(a) => serde_json::value::to_raw_value(a),
             Self::Choose(a) => serde_json::value::to_raw_value(a),
+            Self::VerifyHandoff(a) => serde_json::value::to_raw_value(a),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyHandoffPhase {
+    PreExit,
+    AfterExit,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExecRef {
+    pub session_id: String,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyHandoffArgs {
+    pub handoff_id: String,
+    pub predecessor: ExecRef,
+    pub successor: ExecRef,
+    pub expected_base: String,
+    pub phase: VerifyHandoffPhase,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -635,6 +663,34 @@ impl ControlRequest {
                     return Err(ContractError::Invalid("read_limit"));
                 }
             }
+            Action::VerifyHandoff(a) => {
+                token(&a.handoff_id, "handoff_id")?;
+                token(&a.predecessor.session_id, "session_id")?;
+                token(&a.successor.session_id, "session_id")?;
+                if a.predecessor.generation == 0 || a.successor.generation == 0 {
+                    return Err(ContractError::Invalid("generation"));
+                }
+                if a.predecessor.session_id == a.successor.session_id {
+                    return Err(ContractError::Invalid("predecessor"));
+                }
+                if a.expected_base.len() != 40
+                    || !a
+                        .expected_base
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(ContractError::Invalid("expected_base"));
+                }
+                if !matches!(
+                    &self.target,
+                    Some(Target::Execution {
+                        session_id,
+                        generation,
+                    }) if session_id == &a.successor.session_id && *generation == a.successor.generation
+                ) {
+                    return Err(ContractError::Target);
+                }
+            }
         }
         if let Action::Choose(a) = &self.action {
             token(&a.choice_id, "choice_id")?;
@@ -731,6 +787,9 @@ impl<'de> Deserialize<'de> for ControlRequest {
             }
             Verb::Choose => {
                 Action::Choose(serde_json::from_str(r.args.get()).map_err(D::Error::custom)?)
+            }
+            Verb::VerifyHandoff => {
+                Action::VerifyHandoff(serde_json::from_str(r.args.get()).map_err(D::Error::custom)?)
             }
             Verb::Pane => return Err(D::Error::custom("pane requires a dedicated frame")),
         };
@@ -1317,4 +1376,60 @@ pub struct EventsPage {
     pub rows: Vec<LiveRow>,
     pub next_after: u64,
     pub more: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffVerdict {
+    Pass,
+    Fail,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffListCoverage {
+    pub complete: bool,
+    pub unanswered: Vec<String>,
+    pub tag_incapable: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffListEntry {
+    pub address: String,
+    pub node: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffProcessIdentity {
+    pub pid: Option<i64>,
+    pub start: Option<u64>,
+    pub boot: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffReceipt {
+    pub handoff_id: String,
+    pub predecessor: ExecRef,
+    pub successor: ExecRef,
+    pub expected_base: String,
+    pub phase: VerifyHandoffPhase,
+    pub observed_at: i64,
+    pub verdict: HandoffVerdict,
+    pub failed_check: Option<String>,
+    pub successor_base: Option<String>,
+    pub successor_harness_address: Option<String>,
+    pub list_total: Option<u64>,
+    pub list_truncated: Option<bool>,
+    pub list_coverage: Option<HandoffListCoverage>,
+    pub list_entry: Option<HandoffListEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor_identity: Option<HandoffProcessIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_row: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_kind: Option<String>,
 }

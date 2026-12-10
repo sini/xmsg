@@ -1302,6 +1302,7 @@ mod tests {
             agent_socket: path("agent"),
             auto_input: false,
             xmsg_executable: None,
+            list_socket: None,
         });
         assert_eq!(config.validate(), Ok(()));
         config.bus.as_mut().unwrap().agent_socket = PathBuf::from("relative");
@@ -1893,6 +1894,7 @@ mod tests {
             agent_socket: root.path().join("agent.sock"),
             auto_input: false,
             xmsg_executable: None,
+            list_socket: None,
         });
         let err = config.validate_detailed().unwrap_err();
         assert!(err.contains("bus.xmsg_executable"), "got: {err}");

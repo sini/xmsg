@@ -262,6 +262,7 @@ pub(crate) fn fixture_with_control(
                 Verb::Resume,
                 Verb::Status,
             ],
+            chain_tag: None,
         }],
     };
     edit(&mut control);
@@ -279,6 +280,7 @@ pub(crate) fn fixture_with_control(
             agent_socket: path("agent"),
             auto_input: true,
             xmsg_executable: None,
+            list_socket: None,
         }),
         launch_environment: Default::default(),
         version: 1,

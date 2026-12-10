@@ -42,6 +42,8 @@ pub struct BusConfig {
     pub auto_input: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xmsg_executable: Option<crate::runtime_config::PinnedExecutable>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_socket: Option<PathBuf>,
 }
 impl BusConfig {
     pub fn validate(&self) -> Result<(), ContentError> {
@@ -51,6 +53,9 @@ impl BusConfig {
             || !self.register_socket.is_absolute()
             || !self.agent_socket.is_absolute()
             || self.register_socket == self.agent_socket
+            || self.list_socket.as_ref().is_some_and(|p| {
+                !p.is_absolute() || p == &self.register_socket || p == &self.agent_socket
+            })
         {
             return Err(ContentError::Configuration);
         }

@@ -3217,6 +3217,7 @@ mod tests {
             agent_socket: dir.path().join("agent.sock"),
             auto_input: false,
             xmsg_executable: None,
+            list_socket: None,
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut r = HarnessSessionResolver::new(&bus, "a".repeat(32), deadline).unwrap();
@@ -3382,6 +3383,7 @@ mod tests {
             agent_socket: agent_sock,
             auto_input: false,
             xmsg_executable: None,
+            list_socket: None,
         };
         let mut resolver = HarnessSessionResolver::new(
             &bus,
@@ -3508,6 +3510,7 @@ mod tests {
             agent_socket: agent_sock,
             auto_input: false,
             xmsg_executable: None,
+            list_socket: None,
         };
         let mut resolver = HarnessSessionResolver::new(
             &bus,
@@ -3602,6 +3605,7 @@ mod tests {
             agent_socket: sock_clean,
             auto_input: false,
             xmsg_executable: None,
+            list_socket: None,
         };
         let mut r_clean = HarnessSessionResolver::new(
             &bus_clean,

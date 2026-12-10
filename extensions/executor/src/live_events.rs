@@ -256,6 +256,7 @@ impl Journal {
             reconnect: None,
             turn_budget_refusal: None,
             list: None,
+            handoff_receipt: None,
             events: Some(EventsPage {
                 session_id: session_id.clone(),
                 generation: *generation,

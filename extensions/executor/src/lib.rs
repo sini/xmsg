@@ -15,6 +15,7 @@ mod content_delivery;
 #[allow(dead_code)]
 mod eligibility;
 pub mod framing;
+mod handoff;
 pub mod launch_environment;
 #[allow(dead_code)]
 mod lifecycle;

@@ -732,6 +732,7 @@ impl Journal {
             result,
             reconnect: None,
             list: None,
+            handoff_receipt: None,
         };
         tx.execute(
             "INSERT INTO requests VALUES(?1,?2,?3,?4,?5)",
@@ -1035,6 +1036,7 @@ impl Journal {
             turn_budget_refusal: None,
             list: None,
             events: None,
+            handoff_receipt: None,
             receipt: OperationReceipt {
                 request_id: request.request_id.clone(),
                 target: request.target.clone(),
@@ -1200,6 +1202,7 @@ impl Journal {
             reconnect: None,
             turn_budget_refusal: None,
             events: None,
+            handoff_receipt: None,
             list: Some(crate::protocol::ListReport {
                 observed_at: now,
                 truncated,
@@ -1531,7 +1534,7 @@ pub(crate) fn runtime_disabled(db: &Connection) -> Result<bool, ErrorCode> {
 
 /// Whether the session's dispatch selected a multiplexer environment; a session with no
 /// recorded dispatch did not.
-fn multiplexer_session(db: &Connection, session: &str) -> Result<bool, ErrorCode> {
+pub(crate) fn multiplexer_session(db: &Connection, session: &str) -> Result<bool, ErrorCode> {
     let raw: Option<String> = db
         .query_row(
             "SELECT resolved FROM admissions WHERE session_id=?1 AND verb='\"dispatch\"' ORDER BY id DESC LIMIT 1",
@@ -1650,7 +1653,7 @@ pub(crate) fn config(tx: &rusqlite::Connection) -> Result<OwnerConfig, ErrorCode
         .map_err(storage)?;
     serde_json::from_str(&body).map_err(storage)
 }
-fn replay(
+pub(crate) fn replay(
     tx: &Transaction<'_>,
     principal: &str,
     id: &str,

@@ -132,6 +132,9 @@ pub struct DispatchTemplate {
     pub resolved: ResolvedDispatch,
     #[serde(default)]
     pub lifecycle_verbs: Vec<crate::protocol::Verb>,
+    /// Optional tag name used by `verify_handoff` to check sole live node-local holder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_tag: Option<String>,
 }
 pub use crate::teammate_stall::NoticeLimits as StallNoticeLimits;
 
@@ -249,6 +252,16 @@ impl OwnerConfig {
             }
         }
         for (template, d) in self.defaults.iter().enumerate() {
+            if let Some(tag) = &d.chain_tag {
+                if tag.is_empty()
+                    || tag.len() > 128
+                    || tag.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+                {
+                    return Err(format!(
+                        "control.defaults[{template}].chain_tag: expected a nonempty token up to 128 bytes without whitespace"
+                    ));
+                }
+            }
             for (index, verb) in d.lifecycle_verbs.iter().enumerate() {
                 if !matches!(
                     verb,
@@ -354,6 +367,8 @@ pub struct ControlReply {
     pub list: Option<crate::protocol::ListReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events: Option<crate::protocol::EventsPage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_receipt: Option<crate::protocol::HandoffReceipt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -802,6 +817,57 @@ impl ControlService {
                 principal.id(),
                 &call.request.request_id,
                 args,
+                self.clock.now(),
+            );
+        }
+        if let crate::protocol::Action::VerifyHandoff(args) = &call.request.action {
+            let outcome = crate::handoff::verify_handoff_tx1(
+                &mut journal,
+                &principal,
+                &input,
+                &call.request,
+                args,
+                self.clock.now(),
+            )?;
+            drop(journal);
+            let ctx = match outcome {
+                crate::handoff::Tx1Outcome::Replay(reply) => return Ok(*reply),
+                crate::handoff::Tx1Outcome::Proceed(ctx) => ctx,
+            };
+            let daemon_obs = crate::handoff::query_daemon_list(
+                &ctx.list_socket,
+                &ctx.chain_tag,
+                &ctx.node,
+                self.clock.now(),
+            );
+            let journal_deadline = std::time::Instant::now() + crate::journal::RUNTIME_BUSY_TIMEOUT;
+            let mut journal = loop {
+                match self.journal.try_lock() {
+                    Ok(guard) => break guard,
+                    Err(std::sync::TryLockError::Poisoned(_)) => return Err(ErrorCode::Storage),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        let now = std::time::Instant::now();
+                        if now >= deadline {
+                            return Err(ErrorCode::DeadlineExpired);
+                        }
+                        if now >= journal_deadline {
+                            return Err(ErrorCode::JournalBusy);
+                        }
+                        std::thread::yield_now();
+                    }
+                }
+            };
+            if std::time::Instant::now() >= deadline {
+                return Err(ErrorCode::DeadlineExpired);
+            }
+            return crate::handoff::verify_handoff_tx2(
+                &mut journal,
+                &principal,
+                &input,
+                &call.request,
+                args,
+                &ctx,
+                daemon_obs,
                 self.clock.now(),
             );
         }

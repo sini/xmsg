@@ -54,7 +54,7 @@ pub(crate) struct LaunchLease {
     pub(crate) resolved: ResolvedDispatch,
     pub(crate) service_id: [u8; 16],
 }
-fn storage(_: impl std::fmt::Debug) -> ErrorCode {
+pub(crate) fn storage(_: impl std::fmt::Debug) -> ErrorCode {
     ErrorCode::Storage
 }
 fn nonce() -> Result<[u8; 16], ErrorCode> {
@@ -62,7 +62,7 @@ fn nonce() -> Result<[u8; 16], ErrorCode> {
     getrandom::fill(&mut n).map_err(storage)?;
     Ok(n)
 }
-fn integer(n: u64) -> Result<i64, ErrorCode> {
+pub(crate) fn integer(n: u64) -> Result<i64, ErrorCode> {
     i64::try_from(n).map_err(|_| ErrorCode::InvalidConfiguration)
 }
 
@@ -120,6 +120,8 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
       CREATE TABLE IF NOT EXISTS execution_pane_bindings(session_id TEXT NOT NULL,generation INTEGER NOT NULL,record TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS bus_addresses(session_id TEXT NOT NULL,generation INTEGER NOT NULL,address TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS harness_addresses(session_id TEXT NOT NULL,generation INTEGER NOT NULL,address TEXT,pid INTEGER,start INTEGER,boot TEXT,state TEXT NOT NULL,reason TEXT,PRIMARY KEY(session_id,generation));
+      CREATE TABLE IF NOT EXISTS handoff_receipts(principal TEXT NOT NULL,request_id TEXT NOT NULL,handoff_id TEXT NOT NULL,phase TEXT NOT NULL,input_digest TEXT NOT NULL,receipt TEXT NOT NULL,PRIMARY KEY(principal,request_id));
+      CREATE UNIQUE INDEX IF NOT EXISTS handoff_receipts_phase ON handoff_receipts(handoff_id,phase);
       CREATE TABLE IF NOT EXISTS replacements(admission_id INTEGER PRIMARY KEY,session_id TEXT NOT NULL,from_generation INTEGER NOT NULL,reason TEXT NOT NULL,note TEXT,state TEXT NOT NULL,record TEXT,next_workspace TEXT,created_at INTEGER NOT NULL);
       CREATE UNIQUE INDEX IF NOT EXISTS replacements_active ON replacements(session_id) WHERE state IN('admitted','stopped');").map_err(storage)?;
     // A journal created before a column was recorded gains it in place.
