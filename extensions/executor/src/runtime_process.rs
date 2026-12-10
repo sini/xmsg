@@ -1188,6 +1188,11 @@ fn owned_descendants(root_pid: u32) -> Result<Vec<(u32, Option<u64>)>, ()> {
     owned_descendants_with_cap(root_pid, MAX_OWNED_DESCENDANTS)
 }
 
+#[cfg(not(target_os = "linux"))]
+fn owned_descendants(root_pid: u32) -> Result<Vec<(u32, Option<u64>)>, ()> {
+    Ok(vec![(root_pid, crate::supervisor::process_start(root_pid))])
+}
+
 #[cfg(target_os = "linux")]
 fn owned_descendants_with_cap(root_pid: u32, cap: usize) -> Result<Vec<(u32, Option<u64>)>, ()> {
     let mut queue = std::collections::VecDeque::from([root_pid]);
@@ -1222,11 +1227,6 @@ fn owned_descendants_with_cap(root_pid: u32, cap: usize) -> Result<Vec<(u32, Opt
         }
     }
     Ok(out)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn owned_descendants(root_pid: u32) -> Result<Vec<(u32, Option<u64>)>, ()> {
-    Ok(vec![(root_pid, crate::supervisor::process_start(root_pid))])
 }
 impl RuntimeContent {
     fn prepare(
@@ -1334,7 +1334,7 @@ impl Session {
         resolver.next_check = now + Duration::from_secs(1);
         let root_pid = self.backend.id();
         let Ok(descendants) = owned_descendants(root_pid) else {
-            return Ok(());
+            return self.refuse_pending_if_past_ready_by(deadline, now);
         };
         let mut matches = Vec::new();
         for &(pid, start) in &descendants {
@@ -1346,7 +1346,7 @@ impl Session {
                     pid,
                 ))
             else {
-                return Ok(());
+                return self.refuse_pending_if_past_ready_by(deadline, now);
             };
             if let Some(address) = found {
                 matches.push((pid, start, address));
@@ -1362,6 +1362,25 @@ impl Session {
             crate::supervisor::process_start,
         );
         if changed {
+            let identity = &self.binding.identity;
+            let update = resolver.record_fields();
+            retry_metadata(&mut self.journal, deadline, |journal| {
+                journal.set_harness_address(identity, &update)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn refuse_pending_if_past_ready_by(
+        &mut self,
+        deadline: Instant,
+        now: Instant,
+    ) -> Result<(), SupervisorError> {
+        let Some(resolver) = &mut self.harness_resolver else {
+            return Ok(());
+        };
+        if now >= resolver.ready_by && matches!(resolver.resolution, HarnessResolution::Pending) {
+            resolver.resolution = HarnessResolution::Refused("none".into());
             let identity = &self.binding.identity;
             let update = resolver.record_fields();
             retry_metadata(&mut self.journal, deadline, |journal| {
@@ -3440,6 +3459,141 @@ mod tests {
                 state: crate::protocol::HarnessAddressState::Resolved,
                 address: Some("4fd3fa5f-c905-4caa-8417-a47d5b514890@fixture.local".into()),
                 reason: None,
+            })
+        );
+        let _ = session.backend.kill();
+        let _ = session.backend.wait();
+    }
+
+    #[test]
+    fn refresh_harness_address_ignores_partial_lookup_errors_and_fires_ready_by_timeout() {
+        let f = idle_fixture(65536);
+        let mut session = runtime_session(&f.service, &f.configuration.paths.journal, f.driver);
+        let _ = session.backend.kill();
+        let _ = session.backend.wait();
+        let grandchild_root = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 & wait"])
+            .spawn()
+            .unwrap();
+        let root_pid = grandchild_root.id();
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while owned_descendants(root_pid).unwrap().len() < 2 {
+            assert!(Instant::now() < wait_deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        session.backend = grandchild_root;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let agent_sock = dir.path().join("agent.sock");
+        let listener = crate::unix::bind_private_socket(&agent_sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let bus = crate::content::BusConfig {
+            node: "fixture.local".into(),
+            register_socket: dir.path().join("reg.sock"),
+            agent_socket: agent_sock,
+            auto_input: false,
+            xmsg_executable: None,
+        };
+        let mut resolver = HarnessSessionResolver::new(
+            &bus,
+            "c".repeat(32),
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap();
+        resolver.next_check = Instant::now() - Duration::from_secs(1);
+        session.harness_resolver = Some(resolver);
+        session
+            .journal
+            .set_harness_address(
+                &session.binding.identity,
+                &crate::execution::HarnessAddressUpdate {
+                    state: crate::protocol::HarnessAddressState::Pending,
+                    address: None,
+                    pid: None,
+                    start: None,
+                    boot: None,
+                    reason: None,
+                },
+            )
+            .unwrap();
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = std::sync::Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            while !stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = BufReader::new(&stream);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_ok() && !line.is_empty() {
+                            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                            let pane_pid = req["pane_pid"].as_u64().unwrap() as u32;
+                            // root_pid succeeds, child pid errors: sweep must abort, never accept root_pid.
+                            let resp = if pane_pid == root_pid {
+                                serde_json::json!({
+                                    "status": "ok",
+                                    "node": "fixture.local",
+                                    "address": "4fd3fa5f-c905-4caa-8417-a47d5b514890@fixture.local",
+                                })
+                            } else {
+                                serde_json::json!({
+                                    "status": "error",
+                                    "error": "transient",
+                                })
+                            };
+                            let mut w = &stream;
+                            let _ = w.write_all(format!("{resp}\n").as_bytes());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // K1: before ready_by, partial lookup error ends the sweep without accepting root_pid.
+        session
+            .refresh_harness_address(Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            session.harness_resolver.as_ref().unwrap().resolution,
+            HarnessResolution::Pending
+        );
+
+        // K2: past ready_by, even an erroring sweep records Refused("none") (never pending forever).
+        let r = session.harness_resolver.as_mut().unwrap();
+        r.ready_by = Instant::now() - Duration::from_secs(1);
+        r.next_check = Instant::now() - Duration::from_secs(1);
+        session
+            .refresh_harness_address(Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = srv.join();
+
+        let status = crate::execution::journal_reports(
+            &f.service.journal.lock().unwrap().db,
+            &crate::protocol::Target::Session {
+                session_id: "session-1".into(),
+            },
+            1_700_000_000,
+        )
+        .unwrap()
+        .0;
+        assert_eq!(
+            status.harness_address,
+            Some(crate::protocol::HarnessAddressReport {
+                state: crate::protocol::HarnessAddressState::Refused,
+                address: None,
+                reason: Some("none".into()),
             })
         );
         let _ = session.backend.kill();

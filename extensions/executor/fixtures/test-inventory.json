@@ -497,6 +497,7 @@
   "runtime_process::tests::harness_address_resolver_accepts_unique_live_match_and_refuses_bad_cases",
   "runtime_process::tests::owned_descendants_tracks_fork_tree_excludes_siblings_and_fails_on_cap",
   "runtime_process::tests::refresh_harness_address_drives_pending_to_resolved_in_journal",
+  "runtime_process::tests::refresh_harness_address_ignores_partial_lookup_errors_and_fires_ready_by_timeout",
   "runtime_process::tests::repeated_identical_command_inventory_keeps_an_idle_session_up",
   "runtime_process::tests::returning_to_an_earlier_command_inventory_updates_latest_without_growth",
   "runtime_process::tests::startup_waits_for_an_exclusive_journal_writer",

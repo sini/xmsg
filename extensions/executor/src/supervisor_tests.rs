@@ -10150,8 +10150,8 @@ fn claude_session_mcp_injects_server_and_launch_nonce() {
             .bytes()
             .collect::<std::collections::HashSet<_>>()
             .len()
-            > 1,
-        "nonce must not be a constant repeated byte: {nonce}"
+            >= 6,
+        "nonce must have CSPRNG entropy (not constant or pid-derived): {nonce}"
     );
 
     for pid in launched {
