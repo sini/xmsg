@@ -2018,3 +2018,226 @@ fn claude_acp_session_params_forwards_settings_file_when_set() {
         Some(&json!(true))
     );
 }
+
+// ---- Claude auto without bypass -------------------------------------------------------------
+
+fn auto_without_bypass(enabled: bool) -> Adapter {
+    Adapter::for_pin(&pin(Harness::Claude))
+        .unwrap()
+        .owner_trust(Some("auto".into()), "opus")
+        .claude_auto_without_bypass(enabled)
+}
+fn begin_new_session(driver: &mut Driver) -> Request {
+    request(
+        driver
+            .begin(Command::NewSession {
+                cwd: "/fixture".into(),
+                mcp_servers: vec![],
+            })
+            .unwrap(),
+    )
+}
+fn skip_permissions(request: &Request) -> &Value {
+    &request.params.as_ref().unwrap()["_meta"]["claudeCode"]["options"]
+        ["allowDangerouslySkipPermissions"]
+}
+fn refused_before_prompt(driver: &mut Driver) {
+    assert!(matches!(
+        driver.begin(Command::Prompt {
+            native_session_id: "native".into(),
+            turn_id: "turn-1".into(),
+            text: "must not start".into(),
+        }),
+        Err(Error::Unavailable)
+    ));
+}
+
+#[test]
+fn claude_auto_without_bypass_sends_skip_permissions_false_on_session_new_and_load() {
+    let mut driver = initialized_with(auto_without_bypass(true));
+    assert_eq!(skip_permissions(&begin_new_session(&mut driver)), false);
+    let mut driver = initialized_with(auto_without_bypass(true));
+    let load = request(
+        driver
+            .begin(Command::LoadSession {
+                native_session_id: "native".into(),
+                cwd: "/fixture".into(),
+                mcp_servers: vec![],
+            })
+            .unwrap(),
+    );
+    assert_eq!(skip_permissions(&load), false);
+    // The same UNSAFE auto profile without the option keeps the existing flag.
+    let mut driver = initialized_with(auto_without_bypass(false));
+    assert_eq!(skip_permissions(&begin_new_session(&mut driver)), true);
+}
+
+#[test]
+fn claude_auto_without_bypass_refuses_a_bypass_mode_catalog_before_any_prompt() {
+    let in_modes = json!({"sessionId":"native","modes":{"currentModeId":"auto",
+        "availableModes":[{"id":"auto"},{"id":"bypassPermissions"}]}});
+    let in_config_options = json!({"sessionId":"native",
+        "modes":{"currentModeId":"auto","availableModes":[{"id":"auto"}]},
+        "configOptions":[{"id":"mode","type":"select","currentValue":"auto",
+            "options":[{"value":"auto"},{"value":"bypassPermissions"}]}]});
+    for catalog in [in_modes.clone(), in_config_options] {
+        let mut driver = initialized_with(auto_without_bypass(true));
+        let new = begin_new_session(&mut driver);
+        assert!(matches!(
+            driver.observe(reply(new.id, catalog.clone())),
+            Err(Error::Mode)
+        ));
+        refused_before_prompt(&mut driver);
+    }
+    // A later update that offers or selects bypass is refused too.
+    for update in [
+        json!({"sessionUpdate":"current_mode_update","currentModeId":"bypassPermissions"}),
+        json!({"sessionUpdate":"config_option_update","configOptions":[{"id":"mode",
+            "type":"select","currentValue":"auto",
+            "options":[{"value":"auto"},{"value":"bypassPermissions"}]}]}),
+    ] {
+        let mut driver = start_session(initialized_with(auto_without_bypass(true)));
+        let frame = Frame::Notification(Notification {
+            jsonrpc: "2.0".into(),
+            method: "session/update".into(),
+            params: Some(json!({"sessionId":"native","update":update})),
+        });
+        assert!(matches!(driver.observe(frame), Err(Error::Mode)));
+        refused_before_prompt(&mut driver);
+    }
+    // Without the option the same catalog starts a session, as before.
+    let mut driver = initialized_with(auto_without_bypass(false));
+    let new = begin_new_session(&mut driver);
+    driver.observe(reply(new.id, in_modes)).unwrap();
+}
+
+#[test]
+fn claude_auto_without_bypass_refuses_an_accept_edits_readback() {
+    let set_auto = |driver: &mut Driver| {
+        let mode = request(
+            driver
+                .begin(Command::SetMode {
+                    native_session_id: "native".into(),
+                    mode_id: "auto".into(),
+                })
+                .unwrap(),
+        );
+        driver.observe(reply(mode.id, json!({}))).unwrap();
+    };
+    // After set_mode: a model without Auto reads back acceptEdits.
+    let mut driver = start_session(initialized_with(auto_without_bypass(true)));
+    set_auto(&mut driver);
+    driver.observe(mode_update("acceptEdits")).unwrap();
+    assert!(!driver.approval_mode_observed());
+    // After set_model: auto was observed, then the model change reads back acceptEdits.
+    let mut driver = start_session(initialized_with(auto_without_bypass(true)));
+    set_auto(&mut driver);
+    driver.observe(mode_update("auto")).unwrap();
+    assert!(driver.approval_mode_observed());
+    select_model(&mut driver, "opus", "acceptEdits");
+    assert!(!driver.approval_mode_observed());
+    // Control: auto read back after both steps is observed.
+    let mut driver = start_session(initialized_with(auto_without_bypass(true)));
+    set_auto(&mut driver);
+    driver.observe(mode_update("auto")).unwrap();
+    select_model(&mut driver, "opus", "auto");
+    assert!(driver.approval_mode_observed());
+    assert_eq!(driver.observed_model_id(), Some("opus"));
+}
+
+#[test]
+fn default_off_claude_session_frames_are_byte_identical() {
+    for (owner_mode, flag) in [(None, false), (Some("bypassPermissions"), true)] {
+        let adapter = Adapter::for_pin(&pin(Harness::Claude))
+            .unwrap()
+            .owner_trust(owner_mode.map(str::to_owned), "opus");
+        let mut driver = initialized_with(adapter);
+        let new = driver
+            .begin(Command::NewSession {
+                cwd: "/w".into(),
+                mcp_servers: vec![],
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::to_string(&new).unwrap(),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"session/new","params":{{"_meta":{{"claudeCode":{{"options":{{"allowDangerouslySkipPermissions":{flag}}}}}}},"cwd":"/w","mcpServers":[]}}}}"#
+            )
+        );
+    }
+}
+
+fn measured_arm(arm: &str) -> Value {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../fixtures/conformance/claude-acp-0.108.0-auto-without-bypass.json"
+    ))
+    .unwrap();
+    // The measured frames name a placeholder session; bind them to this driver's.
+    let text = fixture["arms"][arm]
+        .to_string()
+        .replace("fixture-session", "native");
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn claude_auto_without_bypass_conforms_to_the_measured_adapter_frames() {
+    let arm = measured_arm("flag_false");
+    let mut driver = initialized_with(auto_without_bypass(true));
+    let new = begin_new_session(&mut driver);
+    assert_eq!(
+        new.params.as_ref().unwrap()["_meta"],
+        arm["session_new_meta"]
+    );
+    driver
+        .observe(reply(new.id, arm["session_new_result"].clone()))
+        .unwrap();
+    let mode = request(
+        driver
+            .begin(Command::SetMode {
+                native_session_id: "native".into(),
+                mode_id: "auto".into(),
+            })
+            .unwrap(),
+    );
+    for update in arm["set_mode_auto_updates"].as_array().unwrap() {
+        driver
+            .observe(Frame::Notification(Notification {
+                jsonrpc: "2.0".into(),
+                method: "session/update".into(),
+                params: Some(json!({"sessionId":"native","update":update})),
+            }))
+            .unwrap();
+    }
+    driver
+        .observe(reply(mode.id, arm["set_mode_auto_result"].clone()))
+        .unwrap();
+    assert!(driver.approval_mode_observed());
+    let model = request(
+        driver
+            .begin(Command::SetModel {
+                native_session_id: "native".into(),
+                model_id: "opus".into(),
+            })
+            .unwrap(),
+    );
+    driver
+        .observe(reply(model.id, arm["set_model_opus_result"].clone()))
+        .unwrap();
+    assert!(driver.approval_mode_observed());
+    assert_eq!(driver.observed_model_id(), Some("opus"));
+    assert_eq!(arm["set_mode_bypass_reply"]["error"]["code"], -32602);
+
+    // The measured flag-true catalog offers bypassPermissions; the option refuses it.
+    let control = measured_arm("flag_true_control");
+    assert_eq!(
+        control["session_new_meta"]["claudeCode"]["options"]["allowDangerouslySkipPermissions"],
+        true
+    );
+    let mut driver = initialized_with(auto_without_bypass(true));
+    let new = begin_new_session(&mut driver);
+    assert!(matches!(
+        driver.observe(reply(new.id, control["session_new_result"].clone())),
+        Err(Error::Mode)
+    ));
+    refused_before_prompt(&mut driver);
+}

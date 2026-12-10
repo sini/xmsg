@@ -766,6 +766,54 @@ fn owner_trust_unsafe_profile_selects_the_configured_native_posture_at_launch() 
         true
     );
 }
+// The writer-profile option: an UNSAFE `auto` launch tells Claude bypass is unavailable, and a
+// launch whose posture the option does not cover is refused rather than started with bypass.
+#[test]
+fn claude_auto_without_bypass_launch_disables_bypass_or_refuses() {
+    let f = base();
+    let mut c = configuration(&f, true);
+    c.programs[0].native_mode = "auto".into();
+    let profile = c.control.defaults[0].resolved.environment.profile.clone();
+    c.control
+        .profiles
+        .iter_mut()
+        .find(|p| p.id == profile)
+        .unwrap()
+        .claude_auto_without_bypass = true;
+    let mut selected = c.control.defaults[0].resolved.clone();
+    selected.profile.mode = crate::capability::TrustProfile::Unsafe;
+    let pin = crate::capability::builtin_pins()
+        .unwrap()
+        .pins
+        .into_iter()
+        .find(|p| p.pin.id == selected.qualification.pin_id)
+        .unwrap()
+        .pin;
+    let adapter =
+        crate::runtime_process::launch_adapter(&pin, &c, &selected, &c.programs[0]).unwrap();
+    assert!(adapter.approval_mode("auto"));
+    assert_eq!(
+        adapter.session_params(None, "/w", &[])["_meta"]["claudeCode"]["options"]
+            ["allowDangerouslySkipPermissions"],
+        false
+    );
+    let mut bypass = c.programs[0].clone();
+    bypass.native_mode = "bypassPermissions".into();
+    let mut safe = selected.clone();
+    safe.profile.mode = crate::capability::TrustProfile::Safe;
+    let mut untrusted = c.clone();
+    untrusted.owner_trust = false;
+    for (config, selected, program) in [
+        (&c, &selected, &bypass),
+        (&c, &safe, &c.programs[0]),
+        (&untrusted, &selected, &c.programs[0]),
+    ] {
+        assert!(matches!(
+            crate::runtime_process::launch_adapter(&pin, config, selected, program),
+            Err(ErrorCode::InvalidConfiguration)
+        ));
+    }
+}
 #[test]
 fn without_owner_trust_or_unsafe_profile_launch_keeps_approval_native_modes() {
     let f = base();

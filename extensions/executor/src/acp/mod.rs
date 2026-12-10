@@ -54,6 +54,7 @@ pub struct Adapter {
     declared_model: Option<String>,
     typed_choices: bool,
     claude_settings_file: Option<String>,
+    claude_auto_without_bypass: bool,
 }
 impl Adapter {
     pub fn for_pin(pin: &HarnessPin) -> Result<Self, Error> {
@@ -94,6 +95,7 @@ impl Adapter {
             declared_model: None,
             typed_choices: false,
             claude_settings_file: None,
+            claude_auto_without_bypass: false,
         })
     }
     /// Owner trust. An owner-selected UNSAFE profile passes its configured native mode, with
@@ -115,6 +117,19 @@ impl Adapter {
     pub fn claude_settings_file(mut self, path: Option<String>) -> Self {
         self.claude_settings_file = path;
         self
+    }
+    /// The owner profile's `claude_auto_without_bypass` flag: Claude starts with bypass
+    /// unavailable, and a session whose mode catalog offers `bypassPermissions` is refused.
+    pub fn claude_auto_without_bypass(mut self, enabled: bool) -> Self {
+        self.claude_auto_without_bypass = enabled;
+        self
+    }
+    /// True when a session must not offer or select `bypassPermissions`. The pinned adapter
+    /// derives both its `bypassPermissions` mode entry and the CLI's
+    /// `--allow-dangerously-skip-permissions` flag from one `allowBypass` value, so the mode
+    /// catalog the adapter reports stands in for the argv the executor cannot see.
+    pub(crate) fn bypass_must_be_unavailable(&self) -> bool {
+        self.claude_auto_without_bypass
     }
     pub fn typed_choices_enabled(&self) -> bool {
         self.typed_choices
@@ -148,7 +163,7 @@ impl Adapter {
         }
         if self.harness == Harness::Claude {
             params["_meta"] = claude::session_meta(
-                self.owner_mode.is_some(),
+                self.owner_mode.is_some() && !self.claude_auto_without_bypass,
                 self.claude_settings_file.as_deref(),
             );
         }

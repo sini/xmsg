@@ -1172,6 +1172,40 @@ path alias on the execution directory or worktree, an unexpected pre-existing
 settings file on a fresh launch, or a failed write fails closed before any
 harness starts.
 
+### Claude auto without bypass
+
+Claude `auto` without bypass is planned and not yet released.
+
+An owner-selected UNSAFE Claude profile whose program's `native_mode` is `auto`
+opts in with `claude_auto_without_bypass: true` (default `false`). When enabled,
+the executor starts `claude-agent-acp` with
+`_meta.claudeCode.options.allowDangerouslySkipPermissions: false` on
+`session/new` and `session/load`, so the session runs Claude's classifier-backed
+`auto` mode with `bypassPermissions` unavailable. Everything else about the launch
+is unchanged, including `claude_settings_env`. With the option unset, the
+frames are byte-identical to before.
+
+The launch fails closed before any prompt:
+
+- a `session/new` or `session/load` reply, a model change or a mode update that
+  names `bypassPermissions` (in the mode catalog or the `mode` config option)
+  stops the session;
+- the existing readback check still requires `auto` to be read back after
+  `set_mode` and again after the model is selected, so a model without Auto that
+  reads back `acceptEdits` is refused rather than run in another mode.
+
+The executor cannot see the Claude CLI's arguments. The pinned adapter derives
+both the `bypassPermissions` catalog entry and the CLI's
+`--allow-dangerously-skip-permissions` flag from one value, so the mode catalog
+stands in for an argument check. A zero-provider readback on `claude-agent-acp`
+`0.108.0` with Claude Code `2.1.327` measured that with the flag false, `auto`
+reads back after both steps, the catalog has no `bypassPermissions`, the CLI
+gets no dangerous flag, and `set_mode bypassPermissions` is refused (`-32602`).
+
+`check-config` refuses the option on a SAFE profile, a non-Claude harness, a
+multiplexer (terminal) launch, a program whose `native_mode` is not `auto`, or
+program arguments that name a dangerous-skip flag or `bypassPermissions`.
+
 ### Typed choices
 
 Typed choices are planned and not yet released. The `typed_choice` capability
