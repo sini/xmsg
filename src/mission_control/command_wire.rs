@@ -44,6 +44,7 @@ pub(super) enum Verb {
     Send,
     Dispatch,
     Stop,
+    Interrupt,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -82,8 +83,18 @@ pub(super) struct Params {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum ExecutorSelector {
-    Team { team_id: String },
-    Execution { session_id: String, generation: u64 },
+    Team {
+        team_id: String,
+    },
+    Execution {
+        session_id: String,
+        generation: u64,
+    },
+    Turn {
+        session_id: String,
+        generation: u64,
+        turn_id: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -169,6 +180,19 @@ impl ExecutorPrepare {
                 },
                 ExecutorParams::Stop(_),
             ) if bounded_id(session_id) && *generation != 0 => (session_id.clone(), *generation),
+            // `{}` decodes as `StopParams` (the params are untagged), so the verb and the
+            // `turn` selector, not the params, pick interrupt.
+            (
+                Verb::Interrupt,
+                ExecutorSelector::Turn {
+                    session_id,
+                    generation,
+                    turn_id,
+                },
+                ExecutorParams::Stop(_),
+            ) if bounded_id(session_id) && bounded_id(turn_id) && *generation != 0 => {
+                (session_id.clone(), *generation)
+            }
             _ => return None,
         };
         let inner = SendPreparedRequest {
@@ -198,6 +222,7 @@ impl ExecutorPrepare {
         Some(match self.verb {
             Verb::Dispatch => PreparedRequest::Dispatch(inner),
             Verb::Stop => PreparedRequest::Stop(inner),
+            Verb::Interrupt => PreparedRequest::Interrupt(inner),
             Verb::Send => return None,
         })
     }
@@ -209,6 +234,7 @@ pub(super) enum PreparedRequest {
     Send(SendPreparedRequest),
     Dispatch(SendPreparedRequest),
     Stop(SendPreparedRequest),
+    Interrupt(SendPreparedRequest),
     Decide(DecidePreparedRequest),
 }
 
@@ -218,7 +244,9 @@ impl PreparedRequest {
     }
     pub(super) fn client_digest(&self) -> String {
         let ex = match self {
-            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) => s.executor.as_ref(),
+            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) | Self::Interrupt(s) => {
+                s.executor.as_ref()
+            }
             Self::Decide(_) => None,
         };
         if ex.is_none_or(|executor| executor.template.is_none()) {
@@ -226,7 +254,7 @@ impl PreparedRequest {
         }
         let mut unbound = self.clone();
         match &mut unbound {
-            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) => {
+            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) | Self::Interrupt(s) => {
                 s.executor.as_mut().unwrap().template = None;
             }
             Self::Decide(_) => {}
@@ -242,26 +270,32 @@ impl PreparedRequest {
 
     pub(super) fn request_id(&self) -> &str {
         match self {
-            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) => &r.request_id,
+            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) | Self::Interrupt(r) => &r.request_id,
             Self::Decide(r) => &r.request_id,
         }
     }
 
     pub(super) fn requested_at(&self) -> u64 {
         match self {
-            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) => r.requested_at,
+            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) | Self::Interrupt(r) => {
+                r.requested_at
+            }
             Self::Decide(r) => r.requested_at,
         }
     }
     pub(super) fn node(&self) -> &str {
         match self {
-            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) => &r.target.node,
+            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) | Self::Interrupt(r) => {
+                &r.target.node
+            }
             Self::Decide(r) => &r.target.node,
         }
     }
     pub(super) fn endpoint(&self) -> Option<&str> {
         match self {
-            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) => Some(&r.target.endpoint),
+            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) | Self::Interrupt(r) => {
+                Some(&r.target.endpoint)
+            }
             Self::Decide(_) => None,
         }
     }
@@ -270,6 +304,7 @@ impl PreparedRequest {
             Self::Send(_) => "send",
             Self::Dispatch(_) => "dispatch",
             Self::Stop(_) => "stop",
+            Self::Interrupt(_) => "interrupt",
             Self::Decide(_) => "decide",
         }
     }
@@ -284,7 +319,7 @@ impl PreparedRequest {
                     && !r.params.text.is_empty()
                     && r.params.text.len() <= MAX_EXECUTOR_TEXT_BYTES
             }
-            Self::Dispatch(r) | Self::Stop(r) => {
+            Self::Dispatch(r) | Self::Stop(r) | Self::Interrupt(r) => {
                 valid_request_id(&r.request_id)
                     && authority::valid_endpoint(&r.target.node, &r.target.endpoint)
                     && valid_request_id(&r.target.state_epoch)
@@ -373,6 +408,7 @@ pub(super) enum StoredCommandRequest {
     Send(SendPreparedRequest),
     Dispatch(SendPreparedRequest),
     Stop(SendPreparedRequest),
+    Interrupt(SendPreparedRequest),
     Decide(FrozenDecide),
 }
 
@@ -382,6 +418,7 @@ impl StoredCommandRequest {
             PreparedRequest::Send(s) => Self::Send(s.clone()),
             PreparedRequest::Dispatch(s) => Self::Dispatch(s.clone()),
             PreparedRequest::Stop(s) => Self::Stop(s.clone()),
+            PreparedRequest::Interrupt(s) => Self::Interrupt(s.clone()),
             PreparedRequest::Decide(d) => Self::Decide(FrozenDecide {
                 remote_actor: None,
                 approval: FrozenApproval {
@@ -419,7 +456,7 @@ impl StoredCommandRequest {
             verb: &'static str,
         }
         match self {
-            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) => {
+            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) | Self::Interrupt(s) => {
                 serde_json::to_vec(&CanonicalSend {
                     executor: &s.executor,
                     params: &s.params,
@@ -449,7 +486,9 @@ impl StoredCommandRequest {
 
     pub(super) fn client_digest(&self) -> String {
         let ex = match self {
-            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) => s.executor.as_ref(),
+            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) | Self::Interrupt(s) => {
+                s.executor.as_ref()
+            }
             Self::Decide(_) => None,
         };
         if ex.is_none_or(|executor| executor.template.is_none()) {
@@ -457,7 +496,7 @@ impl StoredCommandRequest {
         }
         let mut unbound = self.clone();
         match &mut unbound {
-            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) => {
+            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) | Self::Interrupt(s) => {
                 s.executor.as_mut().unwrap().template = None;
             }
             Self::Decide(_) => {}
@@ -467,28 +506,34 @@ impl StoredCommandRequest {
 
     pub(super) fn request_id(&self) -> &str {
         match self {
-            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) => &r.request_id,
+            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) | Self::Interrupt(r) => &r.request_id,
             Self::Decide(f) => &f.request.request_id,
         }
     }
 
     pub(super) fn requested_at(&self) -> u64 {
         match self {
-            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) => r.requested_at,
+            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) | Self::Interrupt(r) => {
+                r.requested_at
+            }
             Self::Decide(f) => f.request.requested_at,
         }
     }
 
     pub(super) fn node(&self) -> &str {
         match self {
-            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) => &r.target.node,
+            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) | Self::Interrupt(r) => {
+                &r.target.node
+            }
             Self::Decide(f) => &f.request.target.node,
         }
     }
 
     pub(super) fn endpoint(&self) -> Option<&str> {
         match self {
-            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) => Some(&r.target.endpoint),
+            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) | Self::Interrupt(r) => {
+                Some(&r.target.endpoint)
+            }
             Self::Decide(_) => None,
         }
     }
@@ -498,12 +543,13 @@ impl StoredCommandRequest {
             Self::Send(_) => "send",
             Self::Dispatch(_) => "dispatch",
             Self::Stop(_) => "stop",
+            Self::Interrupt(_) => "interrupt",
             Self::Decide(_) => "decide",
         }
     }
 
     pub(super) fn is_executor(&self) -> bool {
-        matches!(self, Self::Dispatch(_) | Self::Stop(_))
+        matches!(self, Self::Dispatch(_) | Self::Stop(_) | Self::Interrupt(_))
     }
 }
 
@@ -567,7 +613,10 @@ pub(super) fn decode(
     let value = Value::Object(fields);
     match kind.as_str() {
         Some("prepare") => {
-            let request = if matches!(value["verb"].as_str(), Some("dispatch" | "stop")) {
+            let request = if matches!(
+                value["verb"].as_str(),
+                Some("dispatch" | "stop" | "interrupt")
+            ) {
                 serde_json::from_value::<ExecutorPrepare>(value)
                     .map_err(|_| bad(id))?
                     .into_request()
@@ -851,7 +900,8 @@ mod tests {
             let selector = match &request {
                 PreparedRequest::Send(s)
                 | PreparedRequest::Dispatch(s)
-                | PreparedRequest::Stop(s) => s.target.selector.as_ref().unwrap(),
+                | PreparedRequest::Stop(s)
+                | PreparedRequest::Interrupt(s) => s.target.selector.as_ref().unwrap(),
                 PreparedRequest::Decide(d) => &d.target.selector,
             };
             assert_eq!(
@@ -882,5 +932,61 @@ mod tests {
             assert!(vectors[key].get("target").is_none());
         }
         assert_eq!(vectors["c8_held"]["outcome"], "held");
+    }
+
+    // A2: interrupt decodes only with a `turn` selector and empty params, and its verb is the
+    // stored request's tag; every other pairing is `bad_message`.
+    #[test]
+    fn lc_interrupt_decode_pairs_the_verb_with_the_turn_selector() {
+        let turn = serde_json::json!({"kind":"turn","session_id":"s","generation":1,"turn_id":"t"});
+        let execution = serde_json::json!({"kind":"execution","session_id":"s","generation":1});
+        let prepare = |verb: &str, selector: &Value, params: Value| {
+            let wire = serde_json::json!({
+                "v":1,"type":"prepare","verb":verb,"request_id":"0".repeat(32),"requested_at":1,
+                "target":{"node":"fixture.node","selector":selector},"params":params
+            });
+            decode(&serde_json::to_vec(&wire).unwrap(), 16, 4096, Carrier::Http)
+        };
+        let Ok(CommandRequest::Prepare {
+            request: PreparedRequest::Interrupt(request),
+            ..
+        }) = prepare("interrupt", &turn, serde_json::json!({}))
+        else {
+            panic!("interrupt with a turn selector did not decode as interrupt")
+        };
+        let executor = request.executor.as_ref().unwrap();
+        assert_eq!(
+            serde_json::to_value(&executor.target.selector).unwrap(),
+            turn
+        );
+        let stored = StoredCommandRequest::Interrupt(request);
+        assert_eq!(stored.verb_str(), "interrupt");
+        assert!(stored.is_executor());
+        assert!(String::from_utf8(stored.canonical_bytes())
+            .unwrap()
+            .contains("\"verb\":\"interrupt\""));
+        for (verb, selector, params) in [
+            ("interrupt", &execution, serde_json::json!({})),
+            ("stop", &turn, serde_json::json!({})),
+            ("interrupt", &turn, serde_json::json!({"mode":"graceful"})),
+            ("interrupt", &turn, serde_json::json!({"text":"x"})),
+        ] {
+            assert_eq!(
+                prepare(verb, selector, params.clone())
+                    .err()
+                    .map(|e| e.code),
+                Some(Code::BadMessage),
+                "{verb} {selector} {params}"
+            );
+        }
+        let empty_turn =
+            serde_json::json!({"kind":"turn","session_id":"s","generation":1,"turn_id":""});
+        assert_eq!(
+            prepare("interrupt", &empty_turn, serde_json::json!({}))
+                .err()
+                .map(|e| e.code),
+            Some(Code::BadMessage)
+        );
+        assert!(prepare("stop", &execution, serde_json::json!({})).is_ok());
     }
 }

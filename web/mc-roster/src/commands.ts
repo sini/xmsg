@@ -1,5 +1,5 @@
 import type { RosterStore } from "./projection.ts";
-import type { CommandReceipt, ExecutorVerb, PreparedCommand } from "./protocol.ts";
+import type { CommandReceipt, ExecutorSessionRow, ExecutorVerb, PreparedCommand } from "./protocol.ts";
 
 export type ExecutorCommand =
   | {
@@ -10,6 +10,11 @@ export type ExecutorCommand =
   | {
       verb: "stop";
       target: { node: string; selector: { kind: "execution"; session_id: string; generation: number } };
+      params: Record<string, never>;
+    }
+  | {
+      verb: "interrupt";
+      target: { node: string; selector: { kind: "turn"; session_id: string; generation: number; turn_id: string } };
       params: Record<string, never>;
     };
 
@@ -56,7 +61,36 @@ export function reviewMatches(request: ExecutorCommand, prepared: PreparedComman
       params.some((entry) => entry.name === "base" && entry.value === (request.params.base_revision ?? template.base_revision));
   }
   return selector.session_id === request.target.selector.session_id &&
-    selector.generation === request.target.selector.generation;
+    selector.generation === request.target.selector.generation &&
+    (request.verb !== "interrupt" || selector.turn_id === request.target.selector.turn_id);
+}
+
+const ENDED_STATES = ["stopped", "closed", "failed"];
+
+/** Why "Interrupt turn" is disabled for this row, or null when it may be offered. */
+export function interruptReason(row: ExecutorSessionRow | undefined, enabled: boolean, busy: boolean): string | null {
+  if (!row) return "Not executor-managed: Mission Control cannot interrupt this session.";
+  if (ENDED_STATES.includes(row.state)) return "This execution has already ended.";
+  if (row.backend === "tmux") return "Terminal-backed session: interrupt is not supported.";
+  if (!row.turn_id) return "No active turn.";
+  if (row.interrupt && !["turn_finished", "replaced"].includes(row.interrupt.state)) return "An interrupt is already open.";
+  if (!enabled) return "Interrupt is not enabled for this node.";
+  return busy ? "Another command is in progress." : null;
+}
+
+/** Readiness for new work, from the executor's interrupt record and `ready_for_work` only. */
+export function workReadiness(row: ExecutorSessionRow): string {
+  const ready = row.ready_for_work === true;
+  switch (row.interrupt?.state) {
+    case "requested": return "Cancel requested";
+    case "protocol_cancelled": return "Turn cancelled, not ready: restart to continue";
+    case "stop_unqualified":
+    case "prompt_failed":
+    case "transport_lost": return "Unknown: restart to continue";
+    case "turn_finished": return ready ? "Turn finished first; ready for work" : "Turn finished first";
+    case "replaced": return "Replaced by a new generation, not ready";
+    default: return ready ? "Ready for work" : "Not ready for work";
+  }
 }
 
 export function reviewText(value: unknown): string {

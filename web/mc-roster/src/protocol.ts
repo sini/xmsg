@@ -299,7 +299,8 @@ const ERROR_CODE = new Set([
   "unavailable",
   "internal",
 ]);
-const EXECUTOR_VERBS = new Set(["dispatch", "stop", "decide"]);
+const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "decide"]);
+const INTERRUPT_STATES = new Set(["requested", "protocol_cancelled", "turn_finished", "stop_unqualified", "prompt_failed", "transport_lost", "replaced"] as const);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const COMMAND_TRANSPORT_PHASES = new Set(["connecting", "sent"]);
 const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "live_view", "pane_view", "transcript", "harness_transcript", "message_body"]);
@@ -508,6 +509,16 @@ export interface ExecutorSessionRow {
   pre_launch_failure?: string;
   startup_failure?: ExecutorStartupFailure;
   replacement?: unknown;
+  turn_id?: string;
+  interrupt?: ExecutorInterrupt;
+  ready_for_work?: boolean;
+}
+
+export type InterruptState = typeof INTERRUPT_STATES extends Set<infer State> ? State : never;
+
+export interface ExecutorInterrupt {
+  turn_id: string;
+  state: InterruptState;
 }
 
 export interface ExecutorTemplateRow {
@@ -523,7 +534,7 @@ export interface ExecutorTemplateRow {
   profile_id?: string;
 }
 
-export type ExecutorVerb = "dispatch" | "stop" | "decide";
+export type ExecutorVerb = "dispatch" | "stop" | "interrupt" | "decide";
 
 export interface ExecutorView {
   node: string;
@@ -1076,6 +1087,9 @@ function decodeExecutorView(raw: unknown): ExecutorView {
         "pre_launch_failure",
         "startup_failure",
         "replacement",
+        "turn_id",
+        "interrupt",
+        "ready_for_work",
       ]),
     );
     const att = asObject(
@@ -1169,6 +1183,15 @@ function decodeExecutorView(raw: unknown): ExecutorView {
       row.close_fallback = asEnum(s.close_fallback, EXECUTOR_CLOSE_FALLBACKS, "executor.session.close_fallback");
     }
     if (s.replacement !== undefined) row.replacement = s.replacement;
+    if (s.turn_id !== undefined) row.turn_id = asString(s.turn_id, "executor.session.turn_id");
+    if (s.interrupt !== undefined) {
+      const interrupt = asObject(s.interrupt, "executor.session.interrupt", new Set(["turn_id", "state"]));
+      row.interrupt = {
+        turn_id: asString(interrupt.turn_id, "executor.session.interrupt.turn_id"),
+        state: asEnum(interrupt.state, INTERRUPT_STATES, "executor.session.interrupt.state"),
+      };
+    }
+    if (s.ready_for_work !== undefined) row.ready_for_work = asBool(s.ready_for_work, "executor.session.ready_for_work");
     return row;
   });
   const templates = asArray(o.templates, "executor.templates").map(decodeExecutorTemplate);
@@ -1353,11 +1376,18 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
       const p = asObject(o.presentation, "prepared.presentation", new Set(["verb", "node", "selector", "params", "template", "attention"]));
       const verb = asEnum<ExecutorVerb>(p.verb, EXECUTOR_VERBS, "prepared.presentation.verb");
       const selector = asObject(p.selector, "prepared.presentation.selector", new Set(
-        verb === "dispatch" ? ["kind", "team_id"] : ["kind", "session_id", "generation"],
+        verb === "dispatch" ? ["kind", "team_id"]
+          : verb === "interrupt" ? ["kind", "session_id", "generation", "turn_id"]
+          : ["kind", "session_id", "generation"],
       ));
       if (verb === "dispatch") {
         if (selector.kind !== "team") throw new DecodeError("prepared dispatch requires team selector");
         asString(selector.team_id, "prepared.selector.team_id");
+      } else if (verb === "interrupt") {
+        if (selector.kind !== "turn") throw new DecodeError("prepared interrupt requires turn selector");
+        asString(selector.session_id, "prepared.selector.session_id");
+        asInt(selector.generation, "prepared.selector.generation", 1);
+        asString(selector.turn_id, "prepared.selector.turn_id");
       } else {
         if (selector.kind !== "execution") throw new DecodeError("prepared stop requires execution selector");
         asString(selector.session_id, "prepared.selector.session_id");
