@@ -15,15 +15,12 @@ import { buildTree } from "./tree.ts";
 import { advertisedEndpoint, endpointSelection, executorSelection, sessionPanel } from "./session-panel.ts";
 import type { TreeSelection } from "./session-panel.ts";
 import type { ChannelMessageRow, ChannelRow } from "./projection.ts";
-import type { EndpointEntry, ExecutorAttentionBlock, ExecutorSessionRow, ExecutorView, HarnessPage, HarnessText, NodeView } from "./protocol.ts";
-
-function formatAttentionBlocked(blocked: ExecutorAttentionBlock | null | undefined): string | undefined {
-  if (!blocked) return undefined;
-  if (blocked.reason === "owner_onboarding_required") {
-    return `Needs owner: agy ${blocked.screen} screen`;
-  }
-  return undefined;
-}
+import type { EndpointEntry, ExecutorSessionRow, ExecutorView, HarnessPage, HarnessText, NodeView } from "./protocol.ts";
+import { ConversationsView, statusDot, type Agent } from "./conversations.ts";
+import type { RouteSelection, View } from "./route.ts";
+import {
+  busConnection, describeStatus, executorStatus, feedSignal, formatAttentionBlocked, nodeSignal, sessionAttachments, sessionSignal,
+} from "./status.ts";
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -129,7 +126,12 @@ export interface RenderCallbacks {
   onPrepare: (command: ExecutorCommand) => void;
   onCommit: () => void;
   onDismissCommand: () => void;
-  onSelectView: (view: "roster" | "channel" | "graph" | "requests") => void;
+  onSelectView: (view: View) => void;
+  /** The shared selection, as the URL holds it. */
+  routeSelection: RouteSelection | null;
+  onSelectThread: (key: string) => void;
+  onClearSelection: () => void;
+  paneNodes: ReadonlySet<string>;
   pane: {
     snapshot?: { text: string; truncated: boolean };
     unavailable?: boolean;
@@ -158,7 +160,13 @@ export class RosterRenderer {
   private readonly ssrRoot: HTMLElement | null;
   private readonly liveRegion: HTMLElement;
   private readonly viewer: boolean;
-  private view: "roster" | "channel" | "graph" | "requests" = "roster";
+  /** Set by the client from the route; the picker and in-view links report changes through onSelectView. */
+  view: View;
+  private readonly conversations = new ConversationsView();
+  private conversationFilter = "";
+  private signalsOpen = false;
+  /** Set when a conversation selection changes, so focus lands on the rail entry that is now current. */
+  private focusCurrentRail = false;
   private treeFocus: string | null = null;
   private typeahead = "";
   private typedAt = 0;
@@ -175,6 +183,7 @@ export class RosterRenderer {
     this.liveRoot = liveRoot;
     this.ssrRoot = ssrRoot;
     this.viewer = liveRoot.dataset.viewer === "true";
+    this.view = this.viewer ? "roster" : "conversations";
     this.liveRegion = el("div", "mc-sr-only");
     this.liveRegion.setAttribute("aria-live", "polite");
     this.liveRegion.setAttribute("aria-atomic", "true");
@@ -202,14 +211,30 @@ export class RosterRenderer {
     const banner = el("div", "mc-banner");
     banner.setAttribute("data-connection-badge", badge);
 
-    const statusPill = el("span", `mc-pill mc-pill-${badge.toLowerCase()}`, badge);
-    banner.appendChild(statusPill);
-
-    const ageText =
-      store.lastRealEventAtMs > 0
-        ? `last event ${formatAgeMs(nowClientMs - store.lastRealEventAtMs)} ago`
-        : "no event yet";
-    banner.appendChild(el("span", "mc-muted", ageText));
+    // Three separate signals, each labelled, on one line; the full readings expand below.
+    // Never a bare state word next to another signal's age.
+    const signals = el("details", "mc-signals");
+    const summary = el("summary", "mc-signals-line");
+    const drill = el("dl", "mc-signals-detail");
+    const signal = (key: string, label: string, sig: { state: string; short: string; text: string }) => {
+      const box = el("span", "mc-signal");
+      box.dataset.signal = key;
+      box.dataset.signalState = sig.state;
+      box.append(el("span", `mc-signal-label mc-signal-${sig.state}`, label), el("span", "mc-signal-text", sig.short));
+      summary.appendChild(box);
+      const dd = el("dd", undefined, sig.text);
+      dd.dataset.signalDetail = key;
+      drill.append(el("dt", undefined, label), dd);
+    };
+    signal("feed", "Live feed", feedSignal(store, nowClientMs));
+    if (hasSynced && !store.stoppedAuth) {
+      signal("nodes", "Node reports", nodeSignal(store, serverNow));
+      signal("sessions", "Sessions", sessionSignal(store));
+    }
+    signals.open = this.signalsOpen;
+    signals.addEventListener("toggle", () => { this.signalsOpen = signals.open; });
+    signals.append(summary, drill);
+    banner.appendChild(signals);
 
     if (store.stoppedIncompatible) {
       banner.appendChild(el("span", "mc-error", "client incompatible"));
@@ -254,6 +279,9 @@ export class RosterRenderer {
           (this.view === "requests" || cb.command.request.target.node !== store.selectedNode)) {
         frag.appendChild(this.renderCommand(cb.command, false, serverNow, cb));
       }
+      if (this.view === "conversations" && !this.viewer) {
+        frag.appendChild(this.renderConversations(store, nowClientMs, serverNow, cb));
+      } else {
       const shell = el("div", "mc-tree-shell");
       shell.appendChild(this.renderTree(store, cb));
       const main = el("div", "mc-tree-main");
@@ -284,6 +312,7 @@ export class RosterRenderer {
         shell.classList.add("mc-tree-shell-detail");
       }
       frag.appendChild(shell);
+      }
     }
 
     const focused = document.activeElement;
@@ -302,6 +331,12 @@ export class RosterRenderer {
     });
     const anchorTop = anchor ? anchor.getBoundingClientRect().top : undefined;
     const paneToggle = insideRoster && focused.hasAttribute("data-pane-toggle");
+    // Every render replaces the DOM; keep keyboard focus on the same control.
+    const keep = insideRoster
+      ? (["railKey", "drawerOpen", "drawerClose", "action"] as const).find((k) => (focused as HTMLElement).dataset[k] !== undefined)
+      : undefined;
+    const keepValue = keep ? (focused as HTMLElement).dataset[keep] : undefined;
+    const keepSignals = insideRoster && focused.classList.contains("mc-signals-line");
     this.liveRoot.replaceChildren(frag);
     if (anchor && anchorTop !== undefined) {
       const restored = channelRows().find((row) => row.dataset.channelRowKey === anchor.dataset.channelRowKey);
@@ -316,6 +351,15 @@ export class RosterRenderer {
         .find((button) => button.dataset.channelThreadFilter === threadFocus)?.focus({ preventScroll: true });
     }
     if (paneToggle) this.liveRoot.querySelector<HTMLElement>("[data-pane-toggle]")?.focus({ preventScroll: true });
+    if (keep) {
+      Array.from(this.liveRoot.querySelectorAll<HTMLElement>(`[data-${keep.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}]`))
+        .find((e) => e.dataset[keep] === keepValue)?.focus({ preventScroll: true });
+    }
+    if (keepSignals) this.liveRoot.querySelector<HTMLElement>(".mc-signals-line")?.focus({ preventScroll: true });
+    if (this.focusCurrentRail) {
+      this.focusCurrentRail = false;
+      this.liveRoot.querySelector<HTMLElement>(".mc-convo-rail [aria-current='true']")?.focus({ preventScroll: true });
+    }
     if (focusedView) {
       const restored = Array.from(this.liveRoot.querySelectorAll<HTMLElement>("[data-mc-view]"))
         .find((button) => button.getAttribute("data-mc-view") === focusedView);
@@ -474,12 +518,164 @@ export class RosterRenderer {
     return rail;
   }
 
+  private renderConversations(store: RosterStore, nowClient: number, serverNow: number, cb: RenderCallbacks): HTMLElement {
+    return this.conversations.render(store, {
+      serverNow, nowClient, viewer: this.viewer, selection: cb.routeSelection, filter: this.conversationFilter,
+      onFilter: (text) => {
+        this.conversationFilter = text;
+        this.render(store, Date.now(), cb);
+      },
+      onSelectAgent: (node, id) => {
+        this.focusCurrentRail = true;
+        cb.onSelectTree(node, endpointSelection(node, id));
+      },
+      onSelectThread: (key) => {
+        this.focusCurrentRail = true;
+        cb.onSelectThread(key);
+      },
+      onClear: () => {
+        this.focusCurrentRail = true;
+        cb.onClearSelection();
+      },
+      rerender: () => this.render(store, Date.now(), cb),
+      onLoadMessageBody: cb.onLoadMessageBody,
+      renderAgentDetail: (agent) => this.renderAgentDetail(store, agent, serverNow, cb),
+    });
+  }
+
+  /** Detail for one agent: who, status, what is attached, what this viewer may do, then raw fields. */
+  private renderAgentDetail(store: RosterStore, agent: Agent, serverNow: number, cb: RenderCallbacks): HTMLElement {
+    const box = el("section", "mc-convo-card");
+    box.dataset.agentDetail = "";
+    const head = el("div", "mc-convo-card-head");
+    head.append(statusDot(agent.status), el("h3", undefined, agent.name));
+    box.appendChild(head);
+    if (!agent.label) box.appendChild(el("p", "mc-muted", "Label unavailable from this node."));
+    box.appendChild(el("p", "mc-muted", `${agent.harness} on ${agent.host}`));
+    const status = el("p", "mc-status-line", describeStatus(agent.status, serverNow));
+    status.dataset.sessionStatus = agent.status.status;
+    box.appendChild(status);
+
+    const ctx = agent.entry.descriptor.context;
+    if (ctx) {
+      const dl = el("dl", "mc-context-list");
+      for (const [k, v] of [["Repository", ctx.repo], ["Branch", ctx.branch], ["Task", ctx.task], ["PR", ctx.pr]] as const) {
+        if (v) dl.append(el("dt", undefined, k), el("dd", undefined, v));
+      }
+      if (dl.childElementCount) box.appendChild(dl);
+    }
+
+    const node = store.nodes.get(agent.node);
+    const view = store.capabilities.includes("executor") ? store.executors.get(agent.node) : undefined;
+    const executor = view?.sessions.find((row) => row.address === agent.id);
+    const executorLive = view?.available.state === "ok";
+    if (executor) {
+      const reading = executorStatus(executor, executorLive);
+      box.appendChild(el("p", "mc-muted", `Executor: ${describeStatus(reading, serverNow)}`));
+    }
+
+    const requests = [...store.attention.values()].filter((i) => i.node === agent.node && i.endpoint === agent.id &&
+      (i.kind === "blocked_input" || i.kind === "blocked_permission"));
+    if (requests.length || executor?.attention.state === "awaiting_approval" || executor?.attention.blocked) {
+      box.appendChild(el("h4", undefined, "Waiting on a person"));
+      const ul = el("ul", "mc-plain-list");
+      for (const r of requests) {
+        ul.appendChild(el("li", undefined, `${r.kind === "blocked_input" ? "Needs input" : "Needs permission"} · ${formatAgeMs(serverNow - r.since)} ago`));
+      }
+      if (executor?.attention.state === "awaiting_approval") {
+        ul.appendChild(el("li", undefined, `Needs approval (${executor.attention.pending_approval?.tool_label ?? "permission"}): decide it in Requests`));
+      }
+      const onboarding = formatAttentionBlocked(executor?.attention.blocked);
+      if (onboarding) ul.appendChild(el("li", undefined, `${onboarding}: answer it in the session's terminal`));
+      box.appendChild(ul);
+    }
+
+    box.appendChild(el("h4", undefined, "Attached to this session"));
+    const caps = el("ul", "mc-caps");
+    for (const att of sessionAttachments(store, {
+      viewer: this.viewer, harness: agent.harness, registered: agent.entry.descriptor.state === "registered",
+      executor, executorLive, paneNode: cb.paneNodes.has(agent.node),
+    })) {
+      const li = el("li", att.available ? "mc-cap mc-cap-on" : "mc-cap mc-cap-off");
+      li.dataset.capability = att.capability;
+      li.dataset.available = String(att.available);
+      li.append(el("span", "mc-cap-name", att.label), el("span", "mc-muted", att.note));
+      caps.appendChild(li);
+    }
+    box.appendChild(caps);
+
+    box.appendChild(el("h4", undefined, "Actions"));
+    const actions = el("div", "mc-actions");
+    const action = (label: string, reason: string | null, run?: () => void) => {
+      const wrap = el("div", "mc-action");
+      const b = el("button", "mc-btn", label);
+      b.type = "button";
+      b.dataset.action = label;
+      if (reason !== null || !run) {
+        b.disabled = true;
+        const why = el("span", "mc-action-reason", reason ?? "");
+        why.id = `mc-why-${label.replace(/[^a-z]/gi, "").toLowerCase()}`;
+        b.setAttribute("aria-describedby", why.id);
+        wrap.append(b, why);
+      } else {
+        b.addEventListener("click", run);
+        wrap.appendChild(b);
+      }
+      actions.appendChild(wrap);
+    };
+    const ended = executor && ["stopped", "closed", "failed"].includes(executor.state);
+    const stopReason = !executor ? "Not executor-managed: Mission Control cannot stop this session."
+      : ended ? "This execution has already ended."
+      : !executorCommandEnabled(store, agent.node, "stop") ? "Your grant does not include stop on this node."
+      : cb.command ? "Another command is in progress." : null;
+    action("Stop session", stopReason, executor ? () => cb.onPrepare({
+      verb: "stop",
+      target: { node: agent.node, selector: { kind: "execution", session_id: executor.session_id, generation: executor.generation } },
+      params: {},
+    }) : undefined);
+    const fleet = el("button", "mc-btn", "Open in Fleet view");
+    fleet.type = "button";
+    fleet.addEventListener("click", () => {
+      this.view = "roster";
+      cb.onSelectView("roster");
+    });
+    actions.appendChild(fleet);
+    box.appendChild(actions);
+    if (cb.command && cb.command.request.target.node === agent.node) {
+      box.appendChild(this.renderCommand(cb.command, executorCommandEnabled(store, agent.node, cb.command.request.verb), serverNow, cb));
+    }
+
+    const diag = el("details", "mc-diagnostics");
+    diag.appendChild(el("summary", undefined, "Diagnostics"));
+    const dl = el("dl");
+    const add = (k: string, v: string | number | undefined) => {
+      if (v !== undefined) dl.append(el("dt", undefined, k), el("dd", "mc-mono", String(v)));
+    };
+    const d = agent.entry.descriptor;
+    const act = agent.entry.activity;
+    add("endpoint", d.id);
+    add("node", agent.node);
+    add("kind", d.kind);
+    add("registration", d.state);
+    add("activity", act ? `${act.state}${act.block ? `/${act.block}` : ""}${act.reason ? ` (${act.reason})` : ""}` : "not reported");
+    add("activity epoch", act ? `${act.state_epoch}#${act.incarnation}.${act.revision}` : undefined);
+    add("node status", node?.status);
+    add("node delivery", node?.delivery);
+    add("via hub", node?.via_hub);
+    add("node last report", node?.last_source_at !== undefined ? `${formatAgeMs(serverNow - node.last_source_at)} ago` : undefined);
+    add("executor session", executor ? `${executor.session_id}#${executor.generation}` : undefined);
+    add("executor backend", executor?.backend ?? (executor ? "headless" : undefined));
+    diag.appendChild(dl);
+    box.appendChild(diag);
+    return box;
+  }
+
   private renderViewPicker(store: RosterStore, cb: RenderCallbacks): HTMLElement {
     const nav = el("nav", "mc-shell-actions mc-views");
     nav.setAttribute("aria-label", "Mission Control views");
-    const views: readonly (readonly ["roster" | "channel" | "graph" | "requests", string])[] = this.viewer
-      ? [["roster", "Table"], ["requests", "Requests"]]
-      : [["roster", "Table"], ["channel", "Channel"], ["graph", "Graph"], ["requests", "Requests"]];
+    const views: readonly (readonly [View, string])[] = this.viewer
+      ? [["roster", "Fleet"], ["requests", "Requests"]]
+      : [["conversations", "Conversations"], ["roster", "Fleet"], ["channel", "Channel"], ["graph", "Graph"], ["requests", "Requests"]];
     for (const [view, label] of views) {
       const button = el("button", "mc-btn", label);
       button.type = "button";
@@ -488,7 +684,6 @@ export class RosterRenderer {
       button.addEventListener("click", () => {
         this.view = view;
         cb.onSelectView(view);
-        this.render(store, Date.now(), cb);
       });
       nav.appendChild(button);
     }
@@ -711,7 +906,6 @@ export class RosterRenderer {
       this.channelFilterThread = "";
       this.view = "channel";
       cb.onSelectView("channel");
-      this.render(store, Date.now(), cb);
       this.liveRoot.querySelector<HTMLElement>("[data-channel-heading]")?.focus();
     });
     const controls = el("div", "mc-channel-filters");
@@ -1342,11 +1536,11 @@ export class RosterRenderer {
       } else if (executor.pre_launch_failure) {
         panel.appendChild(el("p", undefined, `Launch failed: ${executor.pre_launch_failure.replaceAll("_", " ")}`));
       } else {
-        const readiness = !data.executorLive ? "Readiness unavailable"
-          : executor.ready ? "Ready"
+        const readiness = !data.executorLive ? "Bus connection unavailable"
+          : executor.ready ? "Connected to the bus"
           : executor.state === "starting" ? "Starting"
           : executor.state === "working" ? "Waiting for bus registration"
-          : "Not ready";
+          : "Not connected to the bus";
         panel.appendChild(el("p", undefined, readiness));
       }
       if (data.executorLive && executor.ready && data.address && !descriptor) panel.appendChild(el("p", "mc-mono", data.address));
@@ -1390,7 +1584,8 @@ export class RosterRenderer {
         exchanges.appendChild(el("li", "mc-mono",
           `${event.kind}: ${event.from ?? "?"} → ${event.to ?? "?"} (${event.available})`));
       }
-      panel.appendChild(exchanges.childElementCount ? exchanges : el("p", "mc-muted", "No matching exchanges reported."));
+      panel.appendChild(exchanges.childElementCount ? exchanges : el("p", "mc-muted",
+        "No messages to or from this session in its node's recent window. Older traffic is in Conversations and Channel."));
     }
 
     panel.appendChild(el("h3", undefined, "Open requests"));
@@ -1658,7 +1853,7 @@ export class RosterRenderer {
     table.setAttribute("data-executor-sessions", nodeName);
     const thead = el("thead");
     const hr = el("tr");
-    const columns = ["Team", "Harness", "Repository", "Base", "Session / Gen", "State", "Attention", "Ready", "Changed"];
+    const columns = ["Team", "Harness", "Repository", "Base", "Session / Gen", "State", "Attention", "Bus", "Changed"];
     if (canStop) columns.push("Actions");
     if (canWatchLive) columns.push("Live");
     for (const c of columns) {
@@ -1720,7 +1915,7 @@ export class RosterRenderer {
       }
       tr.appendChild(attTd);
 
-      const readyText = row.ready ? (row.address ? `ready (${row.address})` : "ready") : "not ready";
+      const readyText = busConnection(row);
       tr.appendChild(el("td", "mc-mono", readyText));
       tr.appendChild(el("td", "mc-mono", formatAgeMs(serverNowMs - row.observed_at)));
       if (canStop) {

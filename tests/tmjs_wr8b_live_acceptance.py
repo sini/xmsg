@@ -493,7 +493,7 @@ def session_handoff(browser, proxy_origin: str, collector_log: Path) -> None:
         "secure": True, "httpOnly": True, "sameSite": "Strict",
     }])
     page = ctx.new_page()
-    page.goto(f"{proxy_origin}/", wait_until="domcontentloaded")
+    page.goto(f"{proxy_origin}/#/fleet", wait_until="domcontentloaded")
     assert page.locator("form[action='/logout']").count() == 0, "a stale cookie must not authenticate"
     page.locator("a[href='/login']").click()
     try:
@@ -507,7 +507,7 @@ def session_handoff(browser, proxy_origin: str, collector_log: Path) -> None:
     assert session["sameSite"] == "Strict", session
     assert "__Host-mc_handoff" not in jar, jar
     fresh = ctx.new_page()
-    fresh.goto(f"{proxy_origin}/", wait_until="domcontentloaded")
+    fresh.goto(f"{proxy_origin}/#/fleet", wait_until="domcontentloaded")
     fresh.wait_for_selector("[data-connection-badge='Live']", timeout=15000)
     assert fresh.locator("form[action='/logout']").count() == 1
     # Sign out from the page the sign-in landed on, as a user does right after signing in.
@@ -534,7 +534,7 @@ def session_handoff(browser, proxy_origin: str, collector_log: Path) -> None:
 def reviewer_handoff(browser, proxy_origin: str) -> None:
     ctx = browser.new_context(ignore_https_errors=True)
     page = ctx.new_page()
-    page.goto(f"{proxy_origin}/", wait_until="domcontentloaded")
+    page.goto(f"{proxy_origin}/#/fleet", wait_until="domcontentloaded")
     page.locator("a[href='/login']").click()
     page.locator("a[href='/invites']").click(timeout=15000)
     page.locator("input[name='grant']").fill("review-fixture")
@@ -706,7 +706,7 @@ def main() -> int:
                     # 1. WR-1 + identical CSS hash on unauthenticated GET /
                     ctx = browser.new_context(ignore_https_errors=True)
                     page = ctx.new_page()
-                    main_resp = page.goto(f"{proxy_origin}/", wait_until="domcontentloaded")
+                    main_resp = page.goto(f"{proxy_origin}/#/fleet", wait_until="domcontentloaded")
                     assert main_resp is not None and main_resp.status == 200
                     hdrs = {k.lower(): v for k, v in main_resp.all_headers().items()}
                     assert hdrs.get("cache-control") == "no-store", hdrs
@@ -751,7 +751,9 @@ def main() -> int:
                     assert served_js_sha == expected_js_sha, f"served JS sha mismatch: {served_js_sha} != {expected_js_sha}"
                     assert served_css_sha == expected_css_sha, f"served CSS sha mismatch: {served_css_sha} != {expected_css_sha}"
 
-                    # Verify authenticated SSR/WS projection of live-j5 + hostile XSS escaped (WR-2)
+                    # Verify authenticated SSR/WS projection of live-j5 + hostile XSS escaped (WR-2).
+                    # Sign-in lands on "/", which opens Conversations; the rows are in the Fleet view.
+                    page.locator("button[data-mc-view='roster']").click()
                     try:
                         page.wait_for_selector("tr[data-endpoint='agent-xss@live-j5']", timeout=8000)
                     except Exception as exc:
@@ -775,7 +777,7 @@ def main() -> int:
                     # 3. WR-2 under bypass_csp=True + authenticated SSR HTML check (with JS disabled)
                     ctx_nocsp = browser.new_context(ignore_https_errors=True, bypass_csp=True)
                     p2 = ctx_nocsp.new_page()
-                    p2.goto(f"{proxy_origin}/", wait_until="domcontentloaded")
+                    p2.goto(f"{proxy_origin}/#/fleet", wait_until="domcontentloaded")
                     p2.locator("a[href='/login']").click()
                     p2.wait_for_selector("[data-connection-badge='Live']", timeout=10000)
                     assert p2.evaluate("() => window.__pwn === undefined"), "XSS executed under bypass_csp!"
@@ -800,7 +802,7 @@ def main() -> int:
                     # provider's allowlisted email still yields a community session with no fleet data.
                     ctx_c = browser.new_context(ignore_https_errors=True)
                     pc = ctx_c.new_page()
-                    pc.goto(f"{proxy_origin}/", wait_until="domcontentloaded")
+                    pc.goto(f"{proxy_origin}/#/fleet", wait_until="domcontentloaded")
                     assert pc.locator("a[href='/login']").count() == 1, "owner sign-in button"
                     button = pc.locator("a[href='/community/mock/login']")
                     assert button.count() == 1 and button.inner_text() == "Mock community", pc.inner_html("body")
