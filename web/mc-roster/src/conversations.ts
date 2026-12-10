@@ -313,8 +313,11 @@ export class ConversationsView {
    * The one send gate every view uses: the composer for an owner at a sendable agent when the
    * server offered `send`, a read-only note for any other owner selection, nothing for a viewer.
    */
-  composerFor(agent: Agent | undefined, allRows: ChannelMessageRow[], cb: ConversationCallbacks, selected: boolean): HTMLElement | null {
-    if (!cb.viewer && agent && cb.canSend && cb.onSend && sendable(agent)) return this.renderComposer(agent, allRows, cb);
+  composerFor(
+    agent: Agent | undefined, allRows: ChannelMessageRow[], cb: ConversationCallbacks, selected: boolean,
+    label = "Message to this conversation",
+  ): HTMLElement | null {
+    if (!cb.viewer && agent && cb.canSend && cb.onSend && sendable(agent)) return this.renderComposer(agent, allRows, cb, label);
     if (cb.viewer || !selected) return null;
     const note = el("p", "mc-readonly-note", "Read-only: sending from Mission Control is not available yet.");
     note.dataset.composer = "";
@@ -322,12 +325,12 @@ export class ConversationsView {
   }
 
   /** "Message to this conversation": sending, then the server's receipt, then the reply. */
-  private renderComposer(agent: Agent, allRows: ChannelMessageRow[], cb: ConversationCallbacks): HTMLElement {
+  private renderComposer(agent: Agent, allRows: ChannelMessageRow[], cb: ConversationCallbacks, text: string): HTMLElement {
     const key = `${agent.node}\u0000${agent.id}`;
     const state = cb.sendState?.(agent);
     const form = el("form", "mc-composer");
     form.dataset.composer = "send";
-    const label = el("label", "mc-composer-label", "Message to this conversation");
+    const label = el("label", "mc-composer-label", text);
     const input = el("textarea", "mc-composer-input");
     input.rows = 3;
     input.required = true;
@@ -461,9 +464,10 @@ export class ConversationsView {
   renderTimeline(
     store: RosterStore, rows: ChannelMessageRow[], allRows: ChannelMessageRow[], byId: Map<string, Agent>,
     agent: Agent | undefined, cb: ConversationCallbacks,
+    opts: { requests?: boolean; emptyText?: string } = {},
   ): HTMLElement {
     const box = el("div", "mc-timeline");
-    if (agent) {
+    if (agent && opts.requests !== false) {
       const req = [...store.attention.values()].filter((i) => i.node === agent.node && i.endpoint === agent.id &&
         (i.kind === "blocked_input" || i.kind === "blocked_permission"));
       for (const r of req) {
@@ -472,9 +476,9 @@ export class ConversationsView {
         p.dataset.awaiting = r.id;
         box.appendChild(p);
       }
-      if (agent.status.status === "offline") {
-        box.appendChild(emptyState("stale", `This session is ${describeStatus(agent.status, cb.serverNow)}. Messages below are what was recorded before that.`));
-      }
+    }
+    if (agent?.status.status === "offline") {
+      box.appendChild(emptyState("stale", `This session is ${describeStatus(agent.status, cb.serverNow)}. Messages below are what was recorded before that.`));
     }
     // The collector's history window: shown on the full timeline, or when a selection is empty,
     // and only when it is consistent with what is on screen (no shown message predates it).
@@ -489,9 +493,9 @@ export class ConversationsView {
     if (rows.length === 0) {
       if (!store.historyLoaded && !cb.viewer) box.appendChild(emptyState("loading", "Loading message history…"));
       else if (cb.viewer) box.appendChild(emptyState("hidden", "Not visible to you: observers do not receive message traffic."));
-      else box.appendChild(emptyState("none", agent
+      else box.appendChild(emptyState("none", opts.emptyText ?? (agent
         ? `No messages yet: ${agent.name} has not sent or received a message that your grant shows. New ones appear here as they happen.`
-        : "No messages yet. New exchanges appear here as they happen."));
+        : "No messages yet. New exchanges appear here as they happen.")));
       return box;
     }
     if (rows.every((r) => r.available === "not_recorded")) {
