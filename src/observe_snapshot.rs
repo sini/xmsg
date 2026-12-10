@@ -63,6 +63,7 @@ pub(crate) fn collect(state: &std::sync::Arc<FedState>) -> (Vec<SnapshotRecord>,
         source_at: Option<i64>,
         stored: Option<String>,
     }
+    // Drop the `state.db` guard before `runtime_snapshot_state` re-locks it for activity reads.
     let plugin_rows = match state.db.try_lock() {
         Ok(db) => {
             let result = (|| -> rusqlite::Result<Vec<PluginSessionRow>> {
