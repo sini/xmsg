@@ -938,11 +938,9 @@ impl RuntimeConfig {
                 .profiles
                 .iter()
                 .any(|profile| profile.id == d.profile_id && profile.claude_auto_without_bypass)
-                && (d.resolved.environment.backend != crate::protocol::EnvironmentBackend::Headless
-                    || p.native_mode != "auto"
-                    || p.arguments.iter().any(bypass_argument))
+                && (p.native_mode != "auto" || p.arguments.iter().any(bypass_argument))
             {
-                return Err(format!("control.defaults[{index}]: claude_auto_without_bypass needs a headless ACP launch with native_mode auto and no bypass argument"));
+                return Err(format!("control.defaults[{index}]: claude_auto_without_bypass needs native_mode auto and no bypass argument"));
             }
         }
         Ok(())
@@ -1782,5 +1780,26 @@ mod tests {
             .unwrap()
             .get("claude_auto_without_bypass")
             .is_none());
+    }
+
+    // The admin ReplacePolicy path validates only the owner policy, so the terminal refusal
+    // must hold there and not only in the file's check-config.
+    #[test]
+    fn owner_policy_layer_refuses_claude_auto_without_bypass_on_a_terminal_template() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = auto_without_bypass_config(root.path());
+        assert_eq!(config.control.validate(), Ok(()));
+        config.control.defaults[0].resolved.environment.backend =
+            crate::protocol::EnvironmentBackend::Multiplexer {
+                adapter: crate::protocol::MultiplexerKind::Tmux,
+            };
+        assert_eq!(
+            config.control.validate(),
+            Err(ErrorCode::InvalidConfiguration)
+        );
+        let err = config.control.validate_config(false).unwrap_err();
+        assert!(err.contains("claude_auto_without_bypass"), "{err}");
+        config.control.profiles[0].claude_auto_without_bypass = false;
+        assert_eq!(config.control.validate(), Ok(()));
     }
 }
