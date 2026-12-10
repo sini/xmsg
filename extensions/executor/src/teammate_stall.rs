@@ -43,7 +43,7 @@ impl NoticeLimits {
 
 // n is the stall and s is the session at its current generation.
 const CURRENT: &str = "
-    ((n.reason='awaiting_approval' AND n.due_at<=?1 AND s.state IN ('awaiting_approval','needs_human')
+    (((n.reason='awaiting_approval' AND n.due_at<=?1 AND s.state IN ('awaiting_approval','needs_human')
       AND EXISTS (SELECT 1 FROM native_pending p JOIN approvals a ON a.id=p.approval_id
         WHERE p.session_id=n.session_id AND p.generation=n.generation
           AND p.approval_id=n.event_key AND p.state='pending' AND a.consumed=0 AND a.expires_at>?1))
@@ -59,16 +59,18 @@ const CURRENT: &str = "
         WHERE e.session_id=n.session_id AND e.generation=n.generation AND CAST(e.cursor AS TEXT)=n.event_key
           AND e.cursor=(SELECT MAX(v.cursor) FROM execution_events v
             WHERE v.session_id=n.session_id AND v.generation=n.generation
-              AND json_extract(v.event,'$.native_event.event')='prompt_finished'))
-      AND NOT EXISTS (SELECT 1 FROM interrupts i WHERE i.session_id=n.session_id
-        AND i.generation=n.generation AND i.state NOT IN ('turn_finished','replaced')))
+              AND json_extract(v.event,'$.native_event.event')='prompt_finished')))
      OR (n.reason='awaiting_choice' AND n.due_at<=?1 AND EXISTS (SELECT 1 FROM native_choices c
         WHERE c.choice_id=n.event_key AND c.session_id=n.session_id AND c.generation=n.generation
           AND c.state='pending' AND json_extract(c.record,'$.expires_at')>?1))
      OR (n.reason='process_exit' AND s.state IN ('ended','stopped','failed')
       AND NOT EXISTS (SELECT 1 FROM teammate_stalls newer
         WHERE newer.session_id=n.session_id AND newer.generation=n.generation
-          AND newer.reason=n.reason AND newer.rowid>n.rowid)))";
+          AND newer.reason=n.reason AND newer.rowid>n.rowid)))
+     -- Status reads an open interrupt as unknown, with no input or idle stall to page for.
+     AND (n.reason IN ('provider_refusal','process_exit') OR NOT EXISTS (SELECT 1 FROM interrupts i
+        WHERE i.session_id=n.session_id AND i.generation=n.generation
+          AND i.state NOT IN ('turn_finished','replaced'))))";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -107,6 +109,13 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), ErrorCode> {
     let tx = db
         .unchecked_transaction()
         .map_err(journal::metadata_error)?;
+    let reason_budget: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='stall_notice_reason_budget')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(journal::metadata_error)?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS teammate_stalls(
             id TEXT PRIMARY KEY, session_id TEXT NOT NULL, generation INTEGER NOT NULL,
@@ -120,8 +129,6 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), ErrorCode> {
          CREATE TABLE IF NOT EXISTS stall_notice_registration(
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), refused INTEGER NOT NULL);
          INSERT OR IGNORE INTO stall_notice_registration VALUES(1,0);
-         CREATE TABLE IF NOT EXISTS stall_notice_budget(
-            session_id TEXT PRIMARY KEY, started INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS stall_notice_reason_budget(
             session_id TEXT NOT NULL, reason TEXT NOT NULL, started INTEGER NOT NULL,
             PRIMARY KEY(session_id,reason));",
@@ -137,10 +144,9 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), ErrorCode> {
              ALTER TABLE teammate_stalls ADD COLUMN recorded_at INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE teammate_stalls ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE teammate_stalls ADD COLUMN next_attempt INTEGER NOT NULL DEFAULT 0;
-             UPDATE teammate_stalls SET recorded_at=last_activity;
-             INSERT OR IGNORE INTO stall_notice_budget
-                SELECT session_id,count(*) FROM teammate_stalls WHERE attempted IS NOT NULL GROUP BY session_id;",
-        ).map_err(journal::metadata_error)?;
+             UPDATE teammate_stalls SET recorded_at=last_activity;",
+        )
+        .map_err(journal::metadata_error)?;
     }
     let due_migrated: bool = tx
         .query_row(
@@ -152,6 +158,15 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), ErrorCode> {
     if !due_migrated {
         tx.execute_batch(
             "ALTER TABLE teammate_stalls ADD COLUMN due_at INTEGER NOT NULL DEFAULT 0;",
+        )
+        .map_err(journal::metadata_error)?;
+    }
+    if !reason_budget {
+        // Carry the budget already spent into the per-reason table, so an upgrade resets none.
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO stall_notice_reason_budget
+                SELECT session_id,reason,count(*) FROM teammate_stalls
+                 WHERE attempted IS NOT NULL GROUP BY session_id,reason;",
         )
         .map_err(journal::metadata_error)?;
     }
