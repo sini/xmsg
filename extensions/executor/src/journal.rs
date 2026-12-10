@@ -57,7 +57,10 @@ pub(crate) fn lead_input_digest(request: &ControlRequest) -> Result<String, Erro
     Ok(hex::encode(Sha256::digest(bytes)))
 }
 pub(crate) fn is_remote_effect(request: &ControlRequest) -> bool {
-    matches!(request.action.verb(), Verb::Dispatch | Verb::Stop)
+    matches!(
+        request.action.verb(),
+        Verb::Dispatch | Verb::Stop | Verb::Interrupt | Verb::Replace
+    )
 }
 
 pub(crate) fn remote_input_digest(

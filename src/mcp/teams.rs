@@ -177,7 +177,7 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
             return response("unavailable", "executor_unreachable");
         }
         Err(ExchangeError::MalformedRequest) => return response("refused", "request_too_large"),
-        Err(ExchangeError::Ambiguous) => return uncertain(),
+        Err(ExchangeError::Ambiguous | ExchangeError::NodeRefused(_)) => return uncertain(),
     };
     let Ok(reply) = serde_json::from_slice::<Value>(&line) else {
         return uncertain();

@@ -308,7 +308,7 @@ async fn effect_verbs_are_refused_and_audited() {
         json!({"allow":["observe","executor_observe","execute","approve","live_view","pane"]}),
     );
     let execution = json!({"kind":"execution","session_id":"session-1","generation":1});
-    for verb in ["send", "steer", "interrupt", "resume", "replace"] {
+    for verb in ["send", "steer", "resume"] {
         let request = json!({"version":1,"request_id":format!("{verb}-1"),"target":execution,
             "verb":verb,"args":{},"deadline":null});
         assert_eq!(
@@ -835,7 +835,7 @@ fn remote_executor_configuration_allows_only_staged_commands_on_observed_direct_
     relayed["node"] = json!("leaf.node");
     assert!(refused(json!([relayed]), None).contains("direct source"));
     for (field, value) in [
-        ("commands", json!(["replace"])),
+        ("commands", json!(["resume"])),
         ("commands", json!(["approve"])),
         ("poll_ms", json!(0)),
     ] {
@@ -1772,4 +1772,74 @@ fn rs1b_validate_remote_executors_relay_rules() {
     assert!(mission_control(json!([no_obs]), None)
         .validate_remote_executors_sources(relay_only)
         .is_err());
+}
+
+fn lifecycle_effect(verb: &str) -> Value {
+    let (target, args) = if verb == "interrupt" {
+        (
+            json!({"kind":"turn","session_id":"session-1","generation":1,"turn_id":"turn-2"}),
+            json!({}),
+        )
+    } else {
+        (
+            json!({"kind":"execution","session_id":"session-1","generation":1}),
+            json!({"reason":"interrupted"}),
+        )
+    };
+    let mut body = call(
+        json!({"version":1,"request_id":format!("mc-{verb}-1"),"target":target,
+        "verb":verb,"args":args,"deadline":null}),
+    );
+    body["requested_at"] = json!(REQUESTED_AT);
+    body
+}
+
+// R2: interrupt and replace are effects under the `execute` right. An observe-only peer, even with
+// `executor_observe`, and a call without `requested_at` are refused with 0 executor bytes.
+#[tokio::test]
+async fn r2_interrupt_and_replace_need_execute_and_requested_at() {
+    for verb in ["interrupt", "replace"] {
+        let body = lifecycle_effect(verb);
+        let denied = Node::new(observer());
+        assert_eq!(
+            post(&denied.fed, &denied.router, &body).await,
+            refused(),
+            "{verb}"
+        );
+        assert_eq!(denied.connections(), 0, "{verb}");
+        assert_eq!(denied.audit()[1].2.as_deref(), Some("no_right"), "{verb}");
+
+        let node = Node::new(executor());
+        let mut missing_time = body.clone();
+        missing_time.as_object_mut().unwrap().remove("requested_at");
+        assert_eq!(
+            post(&node.fed, &node.router, &missing_time).await,
+            refused()
+        );
+        assert_eq!(node.connections(), 0, "{verb}");
+        assert_eq!(
+            node.audit()[1].2.as_deref(),
+            Some("missing_requested_at"),
+            "{verb}"
+        );
+
+        let answer = post(&node.fed, &node.router, &body).await;
+        assert_eq!(answer["forwarded"], true, "{verb}: {answer}");
+        assert_eq!(node.connections(), 1, "{verb}");
+        assert_eq!(
+            *node.executor.lines.lock().unwrap(),
+            [json!({"request":body["call"]["request"], "remote": {
+                "principal":PRINCIPAL, "peer":"collector", "requested_at":REQUESTED_AT
+            }})]
+        );
+        let db = node.fed.db.lock().unwrap();
+        let class: String = db
+            .query_row(
+                "SELECT class FROM executor_forward_audit ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(class, "effect", "{verb}");
+    }
 }

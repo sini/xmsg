@@ -33,11 +33,11 @@ export const FEATURES: Record<string, FeatureEntry> = {
 	},
 	'mission-control.remote-executor-commands': {
 		id: 'mission-control.remote-executor-commands',
-		title: 'Mission Control remote Launch and Stop',
+		title: 'Mission Control remote Launch, Stop, Interrupt and Restart',
 		owner: 'sini',
 		plannedSince: '2026-12-06',
 		evidence: [{ path: 'src/mission_control/command.rs', anchor: 'async fn submit_remote_executor' }],
-		note: 'Off by default. A direct node and explicit command grants are required.',
+		note: 'Off by default. A direct node and explicit command grants are required. Interrupt and Restart are planned.',
 	},
 	'mission-control.remote-executor-approval': {
 		id: 'mission-control.remote-executor-approval',

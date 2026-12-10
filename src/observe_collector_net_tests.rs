@@ -192,6 +192,11 @@ impl Fixture {
             .collect();
     }
 
+    /// The next request is read up to its headers, then the connection closes with no answer.
+    pub(crate) fn cut_after_headers(&self) {
+        *self.reply.lock().unwrap() = VecDeque::from([Vec::new()]);
+    }
+
     pub(crate) async fn wait_for_requests(&self, count: usize) {
         while self.requests.load(Ordering::SeqCst) < count {
             self.request_started.notified().await;
