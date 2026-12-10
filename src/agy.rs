@@ -2693,12 +2693,36 @@ pub async fn run_register_server(
     run_register_server_with_listener(listener, state, my_uid, trusted_svc_exes).await
 }
 
+/// Runs the registration socket server without spawning `run_agy_proc_watcher`, for hook tests
+/// that assert hook-specific registration metadata without racing the background proc watcher.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_register_server_without_watcher(
+    sock_path: PathBuf,
+    state: Arc<crate::http::AppState>,
+    my_uid: u32,
+    trusted_svc_exes: HashMap<String, PathBuf>,
+) -> io::Result<()> {
+    let listener = bind_register_listener(&sock_path, my_uid).await?;
+    run_register_server_inner(listener, state, my_uid, trusted_svc_exes, false).await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_register_server_with_listener(
     listener: tokio::net::UnixListener,
     state: Arc<crate::http::AppState>,
     my_uid: u32,
     trusted_svc_exes: HashMap<String, PathBuf>,
+) -> io::Result<()> {
+    run_register_server_inner(listener, state, my_uid, trusted_svc_exes, true).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_register_server_inner(
+    listener: tokio::net::UnixListener,
+    state: Arc<crate::http::AppState>,
+    my_uid: u32,
+    trusted_svc_exes: HashMap<String, PathBuf>,
+    spawn_watcher: bool,
 ) -> io::Result<()> {
     let config = state.agy_config.clone();
     let store = state.agy_store.clone();
@@ -2711,20 +2735,28 @@ pub async fn run_register_server_with_listener(
         Arc::new(tokio::sync::RwLock::new(HashMap::new()));
 
     let (arm_tx, arm_rx) = tokio::sync::mpsc::unbounded_channel::<(String, Option<String>)>();
-    let watcher_config = config.clone();
-    let watcher_store = store.clone();
-    let watcher_db = db.clone();
-    tokio::spawn(async move {
-        run_agy_proc_watcher(
-            watcher_config,
-            watcher_store,
-            watcher_db,
-            my_uid,
-            arm_rx,
-            reply_ttl,
-        )
-        .await;
-    });
+    if spawn_watcher {
+        let watcher_config = config.clone();
+        let watcher_store = store.clone();
+        let watcher_db = db.clone();
+        tokio::spawn(async move {
+            run_agy_proc_watcher(
+                watcher_config,
+                watcher_store,
+                watcher_db,
+                my_uid,
+                arm_rx,
+                reply_ttl,
+            )
+            .await;
+        });
+    } else {
+        // Keep `arm_rx` alive so `arm_tx.send(...)` in the check path stays non-failing.
+        tokio::spawn(async move {
+            let mut arm_rx = arm_rx;
+            while arm_rx.recv().await.is_some() {}
+        });
+    }
 
     loop {
         let (stream, _) = match listener.accept().await {
