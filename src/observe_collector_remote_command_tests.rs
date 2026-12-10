@@ -4057,6 +4057,8 @@ impl RemoteLifecycle {
             "actor":{"iss":POLL_ISSUER,"sub":POLL_SUBJECT}
         }))
         .unwrap();
+        // As the collector's load does: a switch that refuses the verbs refuses the whole node.
+        assert_eq!(remote.validate(true), Ok(()));
         let mut settings = crate::mission_control::tests::config(&oidc.issuer());
         settings.remote_executors.push(remote.clone());
         let (issuer, authority, owner) = crate::mission_control::tests::remote_command_fixture(
