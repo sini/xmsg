@@ -60,6 +60,8 @@ pub enum ErrorCode {
     InvalidConfiguration,
     #[error("unknown_target")]
     UnknownTarget,
+    #[error("not_found")]
+    NotFound,
     #[error("credential_denied")]
     CredentialDenied,
     #[serde(alias = "human_required")]
@@ -819,6 +821,9 @@ impl ControlService {
                 args,
                 self.clock.now(),
             );
+        }
+        if let crate::protocol::Action::Lookup(args) = &call.request.action {
+            return journal.lookup_attested(principal.id(), &args.request_id);
         }
         if let crate::protocol::Action::VerifyHandoff(args) = &call.request.action {
             let outcome = crate::handoff::verify_handoff_tx1(

@@ -240,6 +240,7 @@
   "handoff::tests::a5_a6_lineage_enforcement_and_lineage_before_key",
   "handoff::tests::a7_listing_failures_and_query_parameters",
   "handoff::tests::a8_a9_a10_immutable_replay_conflicts_and_phase_order",
+  "handoff::tests::lookup_returns_admitted_dispatch_read_only_refuses_missing_with_not_found_and_preserves_replay_conflict",
   "harness_model_and_cross_host_environment_are_distinct",
   "launch_environment::tests::environment_is_fixed_and_has_no_arbitrary_provider_or_model_passthrough",
   "launch_environment::tests::owned_alternate_home_is_refused_and_canonical_alias_is_allowed",
