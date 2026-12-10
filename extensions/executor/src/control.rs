@@ -170,8 +170,13 @@ impl OwnerConfig {
         if !(1..=256).contains(&limits.per_session)
             || !(1..=16).contains(&limits.attempts)
             || !(1..=365).contains(&limits.retention_days)
+            || !(60..=86_400).contains(&limits.idle_after_secs)
+            || limits.input_wait_secs > 86_400
+            // prune could otherwise delete a row before it falls due.
+            || u64::from(limits.idle_after_secs.max(limits.input_wait_secs))
+                >= u64::from(limits.retention_days) * 86_400
         {
-            return Err("control.stall_notice_limits: expected per_session 1–256, attempts 1–16, retention_days 1–365".into());
+            return Err("control.stall_notice_limits: expected per_session 1–256, attempts 1–16, retention_days 1–365, idle_after_secs 60–86400, input_wait_secs 0–86400, each bound less than retention_days × 86400".into());
         }
         for (team, lead) in &self.stall_leads {
             if !self.defaults.iter().any(|entry| &entry.team_id == team)

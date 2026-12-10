@@ -4226,7 +4226,8 @@ fn status_attention_follows_the_persisted_stop_reason() {
             .db
             .query_row("SELECT COUNT(*) FROM teammate_stalls", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(events, i64::from(stop == "refusal"), "{stop}");
+        // Every stop but `cancelled` records a row; an idle row is not due at 105.
+        assert_eq!(events, 1, "{stop}");
         let status = attention_status(&f);
         assert_eq!(status.state, crate::protocol::SessionState::Background);
         assert_eq!(status.attention.state, expected, "{stop}");
@@ -5286,7 +5287,10 @@ fn lc10_command_replies_match_real_wire_vectors() {
 
 #[test]
 fn u2_list_carries_coarse_pending_approval_and_clears_on_expiry_or_decide() {
-    let mut f = fixture();
+    // The approval stall is reported at park time only with no input wait.
+    let mut f = fixture_with_control(false, i64::MAX, Some(16), None, None, &mut |control| {
+        control.stall_notice_limits.input_wait_secs = 0;
+    });
     let secret = "ghp_secret1234567890";
     let call = pending_decision_titled(
         &mut f,
@@ -7325,5 +7329,138 @@ fn remote_approval_rechecks_grant_and_revocation_before_native_response() {
             assert!(wire.is_empty(), "revoked approval wrote a native answer");
             assert_eq!(native_state(&f, &approval_id), "pending");
         }
+    }
+}
+
+fn bind_stall_lead(f: &Fixture) {
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "INSERT INTO stall_lead_bindings VALUES('session-1',1,'lead@fixture.node')",
+            [],
+        )
+        .unwrap();
+}
+fn stall_notices_at(f: &Fixture, now: i64, delivered: bool) -> Vec<(String, String, String)> {
+    let mut sends = vec![];
+    crate::teammate_stall::notify_one_at_with_liveness(
+        &f.service,
+        now,
+        &mut |_| Some(true),
+        &mut |lead, text, key| {
+            sends.push((lead.to_owned(), text.to_owned(), key.to_owned()));
+            delivered
+        },
+    )
+    .unwrap();
+    sends
+}
+fn stall_at(f: &Fixture, now: i64) -> Option<crate::teammate_stall::Stall> {
+    crate::execution::journal_reports(
+        &f.service.journal.lock().unwrap().db,
+        &Target::Session {
+            session_id: "session-1".into(),
+        },
+        now,
+    )
+    .unwrap()
+    .0
+    .attention
+    .stall
+}
+
+#[test]
+fn an_idle_teammate_with_unfinished_work_notifies_the_lead_once_the_bound_passes() {
+    // The turn ends at 103; idle_after_secs defaults to 600.
+    for stop in ["end_turn", "max_tokens"] {
+        let mut f = fixture();
+        finish_queued_with(&mut f, stop);
+        bind_stall_lead(&f);
+        assert_eq!(stall_at(&f, 702), None, "{stop}");
+        assert!(stall_notices_at(&f, 702, true).is_empty(), "{stop}");
+        assert_eq!(
+            stall_at(&f, 703),
+            Some(crate::teammate_stall::Stall {
+                reason: crate::teammate_stall::Reason::IdleUnfinished,
+                last_activity: 103,
+                notice_registration_refused: false,
+                notice_exhausted: false,
+            }),
+            "{stop}"
+        );
+        let failed = stall_notices_at(&f, 703, false);
+        assert_eq!(failed.len(), 1, "{stop}");
+        assert_eq!(failed[0].0, "lead@fixture.node");
+        assert!(failed[0].1.contains("idle_unfinished"), "{}", failed[0].1);
+        let retried = stall_notices_at(&f, 708, true);
+        assert_eq!(retried, failed, "{stop}: a retry changed its key");
+        assert!(stall_notices_at(&f, 2_000, true).is_empty(), "{stop}");
+    }
+}
+
+#[test]
+fn a_new_turn_or_a_stop_before_the_bound_sends_no_idle_notice() {
+    for state in ["working", "stopped"] {
+        let mut f = fixture();
+        finish_queued_with(&mut f, "end_turn");
+        bind_stall_lead(&f);
+        // The session leaves `background` as a new turn or a stop moves it.
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .execute("UPDATE sessions SET state=?1", [state])
+            .unwrap();
+        assert!(stall_notices_at(&f, 703, true).is_empty(), "{state}");
+    }
+}
+
+#[test]
+fn refusal_and_cancelled_turns_and_an_open_interrupt_send_no_idle_notice() {
+    let mut f = fixture();
+    finish_queued_with(&mut f, "refusal");
+    bind_stall_lead(&f);
+    let reasons: Vec<String> = {
+        let journal = f.service.journal.lock().unwrap();
+        let mut statement = journal
+            .db
+            .prepare("SELECT reason FROM teammate_stalls")
+            .unwrap();
+        statement
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(reasons, ["provider_refusal"]);
+    let sent = stall_notices_at(&f, 2_000, true);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].1.contains("provider_refusal"), "{}", sent[0].1);
+    assert!(stall_notices_at(&f, 3_000, true).is_empty());
+
+    let mut f = fixture();
+    finish_queued_with(&mut f, "cancelled");
+    bind_stall_lead(&f);
+    assert!(stall_notices_at(&f, 2_000, true).is_empty());
+
+    for open in ["stop_unqualified", "requested"] {
+        let mut f = fixture();
+        finish_queued_with(&mut f, "end_turn");
+        bind_stall_lead(&f);
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .execute(
+                "INSERT OR REPLACE INTO interrupts VALUES('session-1',1,'turn-2',?1,103)",
+                [open],
+            )
+            .unwrap();
+        assert!(stall_notices_at(&f, 2_000, true).is_empty(), "{open}");
     }
 }

@@ -1211,6 +1211,37 @@ test("attention.blocked decodes owner_onboarding_required strictly and rejects u
   assert.throws(() => decodeBlocked({ reason: "owner_onboarding_required", screen: "other" }), DecodeError);
 });
 
+test("attention.stall decodes every executor reason and labels each Requests row", async () => {
+  const { STALL_LABELS } = await import("../web/mc-roster/src/protocol.ts");
+  const decodeStall = (reason) => decodeServerMessage(JSON.stringify({
+    v: 1, type: "snapshot", sub: "exec", part: 0, final: true, stream_epoch: "test",
+    cursor: "cursor", server_at: 1, truncated: false, nodes: [],
+    executor: {
+      node: "local", delivery: "live", observed_at: 1, available: { state: "ok" }, truncated: false,
+      sessions: [{
+        session_id: "session-stall", generation: 1, team_id: "test", harness: "codex",
+        repo_identity: "repo", base_revision: "a".repeat(40), state: "background",
+        attention: {
+          state: "turn_ended", stop_reason: "end_turn", not_supported: [], refused_permissions: 0,
+          stall: { reason, last_activity: 1 },
+        },
+        ready: true, address: null, observed_at: 1,
+      }],
+      templates: [],
+    },
+  })).executor.sessions[0].attention.stall.reason;
+  for (const [reason, label] of [
+    ["idle_unfinished", "idle with unfinished work"],
+    ["awaiting_choice", "needs a human: choice"],
+    ["unrecognized", "needs attention"],
+    ["provider_refusal", "provider refusal"],
+    ["process_exit", "process exited"],
+  ]) {
+    assert.equal(STALL_LABELS[decodeStall(reason)], label);
+  }
+  assert.throws(() => decodeStall("not_a_wire_reason"), DecodeError);
+});
+
 test("shared route: views and session-identity selections round-trip; live links and junk are not routes", async () => {
   const { formatRoute, parseRoute } = await import("../web/mc-roster/src/route.ts");
   const cases = [

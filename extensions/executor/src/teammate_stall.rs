@@ -9,6 +9,8 @@ pub struct NoticeLimits {
     pub per_session: u32,
     pub attempts: u32,
     pub retention_days: u32,
+    pub idle_after_secs: u32,
+    pub input_wait_secs: u32,
 }
 
 impl Default for NoticeLimits {
@@ -17,6 +19,8 @@ impl Default for NoticeLimits {
             per_session: 3,
             attempts: 3,
             retention_days: 7,
+            idle_after_secs: 600,
+            input_wait_secs: 300,
         }
     }
 }
@@ -25,11 +29,19 @@ impl NoticeLimits {
     pub(crate) fn is_default(&self) -> bool {
         *self == Self::default()
     }
+
+    fn due_after(&self, reason: Reason) -> i64 {
+        i64::from(match reason {
+            Reason::AwaitingApproval | Reason::AwaitingChoice => self.input_wait_secs,
+            Reason::IdleUnfinished => self.idle_after_secs,
+            Reason::ProviderRefusal | Reason::ProcessExit => 0,
+        })
+    }
 }
 
 // n is the stall and s is the session at its current generation.
 const CURRENT: &str = "
-    ((n.reason='awaiting_approval' AND s.state IN ('awaiting_approval','needs_human')
+    ((n.reason='awaiting_approval' AND n.due_at<=?1 AND s.state IN ('awaiting_approval','needs_human')
       AND EXISTS (SELECT 1 FROM native_pending p JOIN approvals a ON a.id=p.approval_id
         WHERE p.session_id=n.session_id AND p.generation=n.generation
           AND p.approval_id=n.event_key AND p.state='pending' AND a.consumed=0 AND a.expires_at>?1))
@@ -40,6 +52,17 @@ const CURRENT: &str = "
           AND e.cursor=(SELECT MAX(v.cursor) FROM execution_events v
             WHERE v.session_id=n.session_id AND v.generation=n.generation
               AND json_extract(v.event,'$.native_event.event')='prompt_finished')))
+     OR (n.reason='idle_unfinished' AND n.due_at<=?1 AND s.state='background'
+      AND EXISTS (SELECT 1 FROM execution_events e
+        WHERE e.session_id=n.session_id AND e.generation=n.generation AND CAST(e.cursor AS TEXT)=n.event_key
+          AND e.cursor=(SELECT MAX(v.cursor) FROM execution_events v
+            WHERE v.session_id=n.session_id AND v.generation=n.generation
+              AND json_extract(v.event,'$.native_event.event')='prompt_finished'))
+      AND NOT EXISTS (SELECT 1 FROM interrupts i WHERE i.session_id=n.session_id
+        AND i.generation=n.generation AND i.state NOT IN ('turn_finished','replaced')))
+     OR (n.reason='awaiting_choice' AND n.due_at<=?1 AND EXISTS (SELECT 1 FROM native_choices c
+        WHERE c.choice_id=n.event_key AND c.session_id=n.session_id AND c.generation=n.generation
+          AND c.state='pending' AND json_extract(c.record,'$.expires_at')>?1))
      OR (n.reason='process_exit' AND s.state IN ('ended','stopped','failed')
       AND NOT EXISTS (SELECT 1 FROM teammate_stalls newer
         WHERE newer.session_id=n.session_id AND newer.generation=n.generation
@@ -51,6 +74,8 @@ pub enum Reason {
     ProviderRefusal,
     AwaitingApproval,
     ProcessExit,
+    IdleUnfinished,
+    AwaitingChoice,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -70,6 +95,8 @@ impl Reason {
             Self::ProviderRefusal => "provider_refusal",
             Self::AwaitingApproval => "awaiting_approval",
             Self::ProcessExit => "process_exit",
+            Self::IdleUnfinished => "idle_unfinished",
+            Self::AwaitingChoice => "awaiting_choice",
         }
     }
 }
@@ -92,7 +119,10 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), ErrorCode> {
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), refused INTEGER NOT NULL);
          INSERT OR IGNORE INTO stall_notice_registration VALUES(1,0);
          CREATE TABLE IF NOT EXISTS stall_notice_budget(
-            session_id TEXT PRIMARY KEY, started INTEGER NOT NULL);",
+            session_id TEXT PRIMARY KEY, started INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS stall_notice_reason_budget(
+            session_id TEXT NOT NULL, reason TEXT NOT NULL, started INTEGER NOT NULL,
+            PRIMARY KEY(session_id,reason));",
     )
     .map_err(journal::metadata_error)?;
     let migrated: bool = tx.query_row(
@@ -110,6 +140,19 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), ErrorCode> {
                 SELECT session_id,count(*) FROM teammate_stalls WHERE attempted IS NOT NULL GROUP BY session_id;",
         ).map_err(journal::metadata_error)?;
     }
+    let due_migrated: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('teammate_stalls') WHERE name='due_at')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(journal::metadata_error)?;
+    if !due_migrated {
+        tx.execute_batch(
+            "ALTER TABLE teammate_stalls ADD COLUMN due_at INTEGER NOT NULL DEFAULT 0;",
+        )
+        .map_err(journal::metadata_error)?;
+    }
     tx.commit().map_err(journal::metadata_error)
 }
 
@@ -125,7 +168,7 @@ pub(crate) fn prune(db: &Connection, now: i64, session: Option<&str>) -> Result<
     ), params![now, cutoff, session]).map_err(journal::metadata_error)?;
     if session.is_none() {
         db.execute(
-            "DELETE FROM stall_notice_budget AS b WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id=b.session_id)",
+            "DELETE FROM stall_notice_reason_budget AS b WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id=b.session_id)",
             [],
         ).map_err(journal::metadata_error)?;
     }
@@ -169,8 +212,8 @@ fn record_at(
     .map_err(|_| ErrorCode::Storage)?;
     prune(db, at, Some(&identity.session_id))?;
     db.execute(
-        "INSERT OR IGNORE INTO teammate_stalls(id,session_id,generation,reason,last_activity,lead,event_key,recorded_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        "INSERT OR IGNORE INTO teammate_stalls(id,session_id,generation,reason,last_activity,lead,event_key,recorded_at,due_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
         params![
             hex::encode(Sha256::digest(key)),
             identity.session_id,
@@ -180,6 +223,7 @@ fn record_at(
             lead,
             event,
             at,
+            last_activity.saturating_add(policy.stall_notice_limits.due_after(reason)),
         ],
     )
     .map_err(journal::metadata_error)?;
@@ -218,8 +262,10 @@ pub(crate) fn status(
                LEFT JOIN stall_lead_bindings bound
                       ON bound.session_id=n.session_id AND bound.generation=n.generation
                LEFT JOIN json_each(?6) l ON l.key=s.team_id
-               LEFT JOIN stall_notice_budget b ON b.session_id=n.session_id
-              WHERE n.session_id=?2 AND n.generation=?3 AND n.reason=?4
+               LEFT JOIN stall_notice_reason_budget b ON b.session_id=n.session_id AND b.reason=n.reason
+              WHERE n.session_id=?2 AND n.generation=?3 AND n.reason=?4 AND n.due_at<=?1
+                -- A choice row outlives its answer, and its attention state stays working.
+                AND (n.reason<>'awaiting_choice' OR {CURRENT})
               ORDER BY ({CURRENT}) DESC,n.rowid DESC LIMIT 1"
         ),
         params![
@@ -291,7 +337,7 @@ fn next_notice(
            FROM teammate_stalls n JOIN sessions s ON s.id=n.session_id AND s.generation=n.generation
            LEFT JOIN stall_lead_bindings bound ON bound.session_id=n.session_id AND bound.generation=n.generation
            LEFT JOIN json_each(?2) l ON l.key=s.team_id
-           LEFT JOIN stall_notice_budget b ON b.session_id=n.session_id
+           LEFT JOIN stall_notice_reason_budget b ON b.session_id=n.session_id AND b.reason=n.reason
           WHERE n.attempted IS NULL AND n.next_attempt<=?1 AND n.attempts<?3
             AND coalesce(bound.address,l.value) IS NOT NULL
             AND (n.attempts>0 OR coalesce(b.started,0)<?4)
@@ -358,9 +404,9 @@ pub(crate) fn notify_one_at_with_liveness(
     };
     if attempts == 0 {
         tx.execute(
-            "INSERT INTO stall_notice_budget VALUES(?1,1)
-               ON CONFLICT(session_id) DO UPDATE SET started=started+1",
-            [&session],
+            "INSERT INTO stall_notice_reason_budget VALUES(?1,?2,1)
+               ON CONFLICT(session_id,reason) DO UPDATE SET started=started+1",
+            [&session, &reason],
         )
         .map_err(journal::metadata_error)?;
     }

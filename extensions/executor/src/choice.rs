@@ -318,6 +318,13 @@ impl Journal {
         )
         .map_err(storage)?;
         tx.execute("INSERT INTO audit(principal,request_id,event,at) VALUES(?1,?2,'native_choice_created',?3)",params![principal,record.choice_id,now]).map_err(storage)?;
+        crate::teammate_stall::record(
+            &tx,
+            &native.identity,
+            crate::teammate_stall::Reason::AwaitingChoice,
+            &record.choice_id,
+            now,
+        )?;
         tx.commit().map_err(storage)?;
         Ok(record)
     }

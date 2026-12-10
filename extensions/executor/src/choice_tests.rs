@@ -1039,3 +1039,129 @@ fn typed_choice_replayed_choose_after_restart_writes_no_second_frame() {
     );
     assert_eq!(state(&f, &record.choice_id), "response_submitted");
 }
+
+fn choice_notices_at(f: &Fixture, now: i64) -> usize {
+    let mut sends = 0;
+    crate::teammate_stall::notify_one_at_with_liveness(
+        &f.service,
+        now,
+        &mut |_| Some(true),
+        &mut |_, text, _| {
+            assert!(text.contains("awaiting_choice"), "{text}");
+            sends += 1;
+            true
+        },
+    )
+    .unwrap();
+    sends
+}
+fn choice_stall_at(f: &Fixture, now: i64) -> crate::protocol::Attention {
+    crate::execution::journal_reports(
+        &f.service.journal.lock().unwrap().db,
+        &Target::Session {
+            session_id: "session-1".into(),
+        },
+        now,
+    )
+    .unwrap()
+    .0
+    .attention
+}
+/// A choice parked at 103 under `input_wait_secs: 30`, inside the fixture's 170 deadline.
+fn choice_with_lead(id: i64) -> (Fixture, ChoiceRecord) {
+    let mut f = fixture_with_control(false, i64::MAX, Some(16), None, None, &mut |control| {
+        control.profiles[0].typed_choices = true;
+        control.stall_notice_limits.input_wait_secs = 30;
+        control.grants.push(Grant {
+            principal: "worker".into(),
+            verb: Verb::Choose,
+            target: GrantTarget::Session {
+                session_id: "session-1".into(),
+                generation: 1,
+            },
+        });
+    });
+    f.driver.fixture_typed_choices();
+    let turn = queue(&f);
+    assert!(submit(&mut f, turn, EPOCH).0.unwrap());
+    let record = park(&mut f, id, case(CLAUDE, "one_question"));
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "INSERT INTO stall_lead_bindings VALUES('session-1',1,'lead@fixture.node')",
+            [],
+        )
+        .unwrap();
+    (f, record)
+}
+
+#[test]
+fn typed_choice_left_unanswered_past_the_bound_is_an_awaiting_choice_stall() {
+    let (f, record) = choice_with_lead(80);
+    assert!(record.expires_at > 133);
+    let early = choice_stall_at(&f, 132);
+    assert_eq!(early.stall, None);
+    assert_eq!(choice_notices_at(&f, 132), 0);
+    let due = choice_stall_at(&f, 133);
+    assert_eq!(due.state, crate::protocol::AttentionState::Working);
+    assert_eq!(
+        due.stall,
+        Some(crate::teammate_stall::Stall {
+            reason: crate::teammate_stall::Reason::AwaitingChoice,
+            last_activity: 103,
+            notice_registration_refused: false,
+            notice_exhausted: false,
+        })
+    );
+    assert_eq!(choice_notices_at(&f, 133), 1);
+    assert_eq!(choice_notices_at(&f, 160), 0);
+}
+
+#[test]
+fn an_answered_withdrawn_or_expired_choice_sends_no_stall_notice() {
+    let (f, record) = choice_with_lead(81);
+    assert_eq!(
+        choose(
+            &f,
+            choose_request("answer", &record, answers(&[("question_0", &["Alpha 1"])])),
+            103
+        ),
+        None
+    );
+    assert_eq!(state(&f, &record.choice_id), "decision_recorded");
+    assert_eq!(choice_stall_at(&f, 133).stall, None);
+    assert_eq!(choice_notices_at(&f, 133), 0);
+    assert_eq!(choice_notices_at(&f, 160), 0);
+
+    let (mut f, record) = choice_with_lead(82);
+    f.driver
+        .observe(Frame::Notification(crate::framing::Notification {
+            jsonrpc: "2.0".into(),
+            method: "$/cancel_request".into(),
+            params: Some(json!({"requestId":82})),
+        }))
+        .unwrap();
+    let binding = native(&f);
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .withdraw_choice(&binding, &RequestId::Number(82))
+        .unwrap();
+    assert_eq!(state(&f, &record.choice_id), "withdrawn");
+    assert_eq!(choice_notices_at(&f, 133), 0);
+
+    let (f, record) = choice_with_lead(83);
+    let binding = native(&f);
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .expire_native_choices(&binding, record.expires_at)
+        .unwrap();
+    assert_eq!(state(&f, &record.choice_id), "expired");
+    assert_eq!(choice_notices_at(&f, 133), 0);
+}

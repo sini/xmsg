@@ -9002,13 +9002,20 @@ fn stall_notice_does_not_retry_a_settled_approval() {
         .unwrap();
         j.db.execute(
             "INSERT INTO approvals VALUES('p',?1,1,'turn','digest','2',?2,'once',0)",
-            rusqlite::params![id.session_id, now + 20],
+            rusqlite::params![id.session_id, now + 3_600],
         )
         .unwrap();
         record(&j.db, &id, Reason::AwaitingApproval, "p", now).unwrap();
     }
+    // input_wait_secs defaults to 300: no page at park, one when the bound passes.
+    for early in [now, now + 299] {
+        notify_one_at(&f.service, early, &mut |_, _, _| {
+            panic!("approval paged before input_wait_secs")
+        })
+        .unwrap();
+    }
     let mut sent = false;
-    notify_one_at(&f.service, now, &mut |_, _, _| {
+    notify_one_at(&f.service, now + 300, &mut |_, _, _| {
         sent = true;
         false
     })
@@ -9024,7 +9031,7 @@ fn stall_notice_does_not_retry_a_settled_approval() {
             [],
         )
         .unwrap();
-    notify_one_at(&f.service, now + 5, &mut |_, _, _| {
+    notify_one_at(&f.service, now + 305, &mut |_, _, _| {
         panic!("settled approval retried")
     })
     .unwrap();
@@ -10660,5 +10667,108 @@ fn claude_session_mcp_second_hop_dispatch_admitted() {
         unsafe {
             let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
         }
+    }
+}
+
+#[test]
+fn stall_notice_budget_is_kept_per_reason() {
+    use crate::teammate_stall::{notify_one_at, record, Reason};
+    let now = crate::runtime_process::unix_now().unwrap();
+    let (f, id) = stall_notice_fixture(now, "lead@fixture.node");
+    let mut sends = |at: i64| {
+        let mut count = 0;
+        notify_one_at(&f.service, at, &mut |_, _, _| {
+            count += 1;
+            true
+        })
+        .unwrap();
+        count
+    };
+    let park = |approval: &str, at: i64| {
+        let j = f.service.journal.lock().unwrap();
+        j.db.execute(
+            "UPDATE sessions SET state='awaiting_approval' WHERE id=?1",
+            [&id.session_id],
+        )
+        .unwrap();
+        j.db.execute(
+            "INSERT INTO native_pending VALUES(?1,?2,1,'epoch','turn',?1,?1,'{}','pending')",
+            rusqlite::params![approval, id.session_id],
+        )
+        .unwrap();
+        j.db.execute(
+            "INSERT INTO approvals VALUES(?1,?2,1,'turn','digest','2',?3,'once',0)",
+            rusqlite::params![approval, id.session_id, now + 3_600],
+        )
+        .unwrap();
+        record(&j.db, &id, Reason::AwaitingApproval, approval, at).unwrap();
+    };
+    for (i, approval) in ["p1", "p2", "p3"].iter().enumerate() {
+        let at = now + i as i64;
+        park(approval, at);
+        assert_eq!(sends(at + 300), 1, "{approval}");
+    }
+    park("p4", now + 10);
+    assert_eq!(
+        sends(now + 400),
+        0,
+        "a 4th approval page exceeded per_session"
+    );
+    {
+        let j = f.service.journal.lock().unwrap();
+        j.db.execute("UPDATE native_pending SET state='decision_recorded'", [])
+            .unwrap();
+        j.db.execute(
+            "UPDATE sessions SET state='ended' WHERE id=?1",
+            [&id.session_id],
+        )
+        .unwrap();
+        record(&j.db, &id, Reason::ProcessExit, "exit", now + 500).unwrap();
+    }
+    assert_eq!(
+        sends(now + 500),
+        1,
+        "approval pages starved a process_exit notice"
+    );
+}
+
+#[test]
+fn stall_notice_bounds_default_serialize_unchanged_and_refuse_out_of_range() {
+    let mut config = fixture().config.clone();
+    assert!(config.stall_notice_limits.is_default());
+    assert!(!serde_json::to_string(&config)
+        .unwrap()
+        .contains("stall_notice_limits"));
+    let legacy: crate::control::StallNoticeLimits =
+        serde_json::from_str(r#"{"per_session":3,"attempts":3,"retention_days":7}"#).unwrap();
+    assert!(legacy.is_default());
+    assert_eq!((legacy.idle_after_secs, legacy.input_wait_secs), (600, 300));
+    for (idle, input, retention) in [(60, 0, 1), (86_399, 86_399, 2), (600, 300, 7)] {
+        config.stall_notice_limits.idle_after_secs = idle;
+        config.stall_notice_limits.input_wait_secs = input;
+        config.stall_notice_limits.retention_days = retention;
+        assert_eq!(
+            config.validate_config(false),
+            Ok(()),
+            "{idle} {input} {retention}"
+        );
+    }
+    for (idle, input, retention) in [
+        (59, 300, 7),
+        (86_401, 300, 7),
+        (600, 86_401, 7),
+        (86_400, 300, 1),
+        (600, 86_400, 1),
+    ] {
+        config.stall_notice_limits.idle_after_secs = idle;
+        config.stall_notice_limits.input_wait_secs = input;
+        config.stall_notice_limits.retention_days = retention;
+        assert!(
+            config
+                .validate_config(false)
+                .unwrap_err()
+                .contains("idle_after_secs 60–86400, input_wait_secs 0–86400"),
+            "{idle} {input} {retention}"
+        );
     }
 }
