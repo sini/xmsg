@@ -51,6 +51,27 @@ export interface Thread {
 
 export type Delivery = "sent" | "queued" | "delivered" | "replied" | "failed";
 
+/** One browser send to a conversation, as this tab last saw it. */
+export interface SendView {
+  stage: "sending" | "admitted" | "refused" | "unknown";
+  text: string;
+  code?: string;
+  messageId?: string;
+}
+
+const PLAIN_UUID = /^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$/;
+
+/**
+ * UX only: the conversations a send can name (a Claude or Codex session's own uuid address with a
+ * current activity reading). The server binds and authorizes every send itself.
+ */
+export function sendable(agent: Agent): boolean {
+  const at = agent.id.lastIndexOf("@");
+  return (agent.harness === "claude" || agent.harness === "codex") && at > 0 &&
+    agent.id.slice(at + 1) === agent.node && PLAIN_UUID.test(agent.id.slice(0, at)) &&
+    agent.entry.activity !== undefined;
+}
+
 const HIDDEN = new Set(["removed_retained", "denied"]);
 
 function shortId(id: string): string {
@@ -141,6 +162,10 @@ export interface ConversationCallbacks {
   onLoadMessageBody?: (node: string, messageId: string) => void;
   /** Detail for the selected agent; the renderer owns sessions, commands and approvals. */
   renderAgentDetail: (agent: Agent) => HTMLElement;
+  /** The server offered `send` (UX only). */
+  canSend?: boolean;
+  sendState?: (agent: Agent) => SendView | undefined;
+  onSend?: (agent: Agent, text: string) => void;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
@@ -179,6 +204,8 @@ export class ConversationsView {
    */
   private drawerClosedFor: string | null = null;
   private drawerOpenFor: string | null = null;
+  /** Unsent composer text per conversation, kept across the once-a-second re-render. */
+  private readonly drafts = new Map<string, string>();
 
   render(store: RosterStore, cb: ConversationCallbacks): HTMLElement {
     const agents = listAgents(store);
@@ -253,7 +280,9 @@ export class ConversationsView {
         : "Not visible to you: this agent is not on a node your grant shows, or the node masks its history."));
     } else {
       main.appendChild(this.renderTimeline(store, rows, allRows, byId, agent, cb));
-      if (!cb.viewer && hasDetail) {
+      if (!cb.viewer && agent && cb.canSend && cb.onSend && sendable(agent)) {
+        main.appendChild(this.renderComposer(agent, allRows, cb));
+      } else if (!cb.viewer && hasDetail) {
         const note = el("p", "mc-readonly-note", "Read-only: sending from Mission Control is not available yet.");
         note.dataset.composer = "";
         main.appendChild(note);
@@ -283,6 +312,52 @@ export class ConversationsView {
     this.primed = store.historyLoaded;
     for (const r of allRows) this.newestSeen = Math.max(this.newestSeen, r.first_at);
     return shell;
+  }
+
+  /** "Message to this conversation": sending, then the server's receipt, then the reply. */
+  private renderComposer(agent: Agent, allRows: ChannelMessageRow[], cb: ConversationCallbacks): HTMLElement {
+    const key = `${agent.node}\u0000${agent.id}`;
+    const state = cb.sendState?.(agent);
+    const form = el("form", "mc-composer");
+    form.dataset.composer = "send";
+    const label = el("label", "mc-composer-label", "Message to this conversation");
+    const input = el("textarea", "mc-composer-input");
+    input.rows = 3;
+    input.required = true;
+    input.dataset.executorField = "send-text";
+    input.id = "mc-composer-text";
+    label.htmlFor = input.id;
+    input.value = this.drafts.get(key) ?? "";
+    input.addEventListener("input", () => this.drafts.set(key, input.value));
+    const send = el("button", "mc-btn", state?.stage === "sending" ? "Sending…" : "Send");
+    send.type = "submit";
+    send.dataset.action = "Send message";
+    send.disabled = state?.stage === "sending";
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const text = input.value.trim();
+      if (!text || state?.stage === "sending") return;
+      this.drafts.delete(key);
+      cb.onSend?.(agent, text);
+    });
+    form.append(label, input, send);
+    if (state) {
+      const replied = state.messageId !== undefined && allRows.some((row) => row.message_id === state.messageId &&
+        (row.reply_id !== undefined || row.stages.some((s) => s.kind === "reply_recorded")));
+      const shown = replied ? "replied" : state.stage;
+      const status = el("p", `mc-composer-status mc-composer-${shown}`, {
+        sending: "Sending…",
+        admitted: "Sent: the daemon accepted the message. A reply appears in this conversation when it arrives.",
+        replied: "Sent, and the conversation replied.",
+        refused: `Not sent: ${(state.code ?? "refused").replaceAll("_", " ")}.`,
+        unknown: "Delivery unknown: check this conversation before sending again.",
+      }[shown]);
+      status.setAttribute("role", "status");
+      status.dataset.sendState = shown;
+      if (state.messageId) status.dataset.messageId = state.messageId;
+      form.appendChild(status);
+    }
+    return form;
   }
 
   private threadTitle(thread: Thread, byId: Map<string, Agent>): string {

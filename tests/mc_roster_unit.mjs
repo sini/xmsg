@@ -1277,3 +1277,30 @@ test("status vocabulary: an executor held at an owner onboarding screen needs a 
   assert.deepEqual(executorStatus(row, true), { status: "needs_human", label: "Needs owner: agy terms screen", verifiedAt: 5 });
   assert.equal(executorStatus({ ...row, attention: { ...row.attention, blocked: undefined } }, true).status, "running");
 });
+
+test("browser send: the receipt message and the send presentation decode strictly", () => {
+  const receipt = {
+    v: 1, type: "receipt", re: 3, request_id: "a".repeat(32), receipt_id: "r_1", outcome: "admitted", at: 1,
+    message: { id: "m1", address: "5a1e0c2d-0000-4000-8000-0000000000a1@n1" },
+  };
+  const decoded = decodeServerMessage(JSON.stringify(receipt), 262144, true);
+  assert.deepEqual(decoded.message, receipt.message);
+  for (const message of [{ ...receipt.message, principal: "p" }, { id: 7, address: "a@n" }, "m1"]) {
+    assert.throws(() => decodeServerMessage(JSON.stringify({ ...receipt, message }), 262144, true), DecodeError);
+  }
+  const prepared = {
+    v: 1, type: "prepared", re: 2, request_id: "a".repeat(32), intent: "i", expires_at: 1, digest: "sha256:x",
+    presentation: {
+      verb: "send", node: "n1", endpoint: "5a1e0c2d-0000-4000-8000-0000000000a1@n1", incarnation: 3,
+      state_epoch: "0a1b2c3d4e5f60718293a4b5c6d7e8f9", params: [{ name: "text", value: "hi" }],
+    },
+  };
+  assert.equal(decodeServerMessage(JSON.stringify(prepared), 262144, true).presentation.endpoint, prepared.presentation.endpoint);
+  for (const presentation of [
+    { ...prepared.presentation, from: "mission-control" },
+    { ...prepared.presentation, params: [{ name: "brief", value: "hi" }] },
+    { ...prepared.presentation, endpoint: undefined },
+  ]) {
+    assert.throws(() => decodeServerMessage(JSON.stringify({ ...prepared, presentation }), 262144, true), DecodeError);
+  }
+});

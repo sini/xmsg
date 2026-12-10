@@ -16,7 +16,7 @@ import { advertisedEndpoint, endpointSelection, executorSelection, sessionPanel 
 import type { TreeSelection } from "./session-panel.ts";
 import type { ChannelMessageRow, ChannelRow } from "./projection.ts";
 import type { EndpointEntry, ExecutorSessionRow, ExecutorView, HarnessPage, HarnessText, NodeView } from "./protocol.ts";
-import { ConversationsView, statusDot, type Agent } from "./conversations.ts";
+import { ConversationsView, statusDot, type Agent, type SendView } from "./conversations.ts";
 import type { RouteSelection, View } from "./route.ts";
 import {
   busConnection, describeStatus, executorStatus, feedSignal, formatAttentionBlocked, nodeSignal, sessionAttachments, sessionSignal,
@@ -153,6 +153,8 @@ export interface RenderCallbacks {
   onLoadHistory?: () => void;
   onLoadTranscript?: (node: string, messageId: string, after?: number) => void;
   onLoadMessageBody?: (node: string, messageId: string) => void;
+  sendState?: (agent: Agent) => SendView | undefined;
+  onSend?: (agent: Agent, text: string) => void;
 }
 
 export class RosterRenderer {
@@ -540,6 +542,9 @@ export class RosterRenderer {
       rerender: () => this.render(store, Date.now(), cb),
       onLoadMessageBody: cb.onLoadMessageBody,
       renderAgentDetail: (agent) => this.renderAgentDetail(store, agent, serverNow, cb),
+      canSend: store.capabilities.includes("send"),
+      sendState: cb.sendState,
+      onSend: cb.onSend,
     });
   }
 

@@ -6,6 +6,7 @@ import { CLIENT_DEFAULTS, RosterStore, transcriptKey } from "./projection.ts";
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "./protocol.ts";
 import type { HarnessPage, ServerMessage } from "./protocol.ts";
 import { RosterRenderer } from "./render.ts";
+import type { Agent, SendView } from "./conversations.ts";
 import { executorTargets, hostGroup } from "./tree.ts";
 import { formatRoute, parseRoute, type Route, type RouteSelection, type View } from "./route.ts";
 
@@ -17,6 +18,10 @@ const RECONNECT_MAX_ATTEMPTS = CLIENT_DEFAULTS.reconnect_max_attempts;
 /** `#live/<node>/<session_id>/<generation>` */
 function liveHash(): RegExpExecArray | null {
   return /^#live\/([A-Za-z0-9._-]{1,128})\/([A-Za-z0-9._-]{1,128})\/([1-9][0-9]{0,15})$/.exec(window.location.hash);
+}
+
+function sendKey(node: string, id: string): string {
+  return `${node}\u0000${id}`;
 }
 
 class MissionControlClient {
@@ -80,6 +85,10 @@ class MissionControlClient {
     number,
     { key: string; requestId: string; choice: "approve" | "deny"; phase: "prepare" | "commit" }
   >();
+  /** Browser sends by conversation, and the frames and requests that belong to them. */
+  private readonly sends = new Map<string, SendView & { requestId: string; lookups: number }>();
+  private readonly pendingSends = new Map<number, string>();
+  private readonly sendByRequest = new Map<string, string>();
   private readonly pendingByRequestId = new Map<
     string,
     { key: string; choice: "approve" | "deny" }
@@ -295,6 +304,8 @@ class MissionControlClient {
       },
       onLoadTranscript: (node, messageId, after) => this.requestTranscript(node, messageId, after),
       onLoadMessageBody: (node, messageId) => this.requestMessageBody(node, messageId),
+      sendState: (agent) => this.sends.get(sendKey(agent.node, agent.id)),
+      onSend: (agent, text) => this.sendMessage(agent, text),
     });
   }
 
@@ -689,6 +700,84 @@ class MissionControlClient {
     }
   }
 
+  /** One send, prepared and committed as soon as the server binds it; the server decides. */
+  private sendMessage(agent: Agent, text: string): void {
+    if (this.viewer || !this.store.wsOpen || !this.store.capabilities.includes("send")) return;
+    const key = sendKey(agent.node, agent.id);
+    const activity = agent.entry.activity;
+    if (!activity || this.sends.get(key)?.stage === "sending") return;
+    const requestId = this.randomRequestId();
+    const id = this.nextId++;
+    const frame = {
+      v: 1, type: "prepare", id, request_id: requestId,
+      requested_at: Math.floor(this.store.nowServerMs(Date.now())), verb: "send",
+      target: { node: agent.node, endpoint: agent.id, state_epoch: activity.state_epoch, incarnation: activity.incarnation },
+      params: { text },
+    };
+    if (utf8ByteLength(JSON.stringify(frame)) > this.maxClientMessageBytes) {
+      this.sends.set(key, { stage: "refused", code: "message_too_large", text, requestId, lookups: 0 });
+    } else {
+      this.pendingSends.set(id, key);
+      this.sendByRequest.set(requestId, key);
+      this.sends.set(key, { stage: "sending", text, requestId, lookups: 0 });
+      this.sendJson(frame);
+    }
+    this.renderNow();
+  }
+
+  private receiveSend(msg: ServerMessage): boolean {
+    if (msg.type === "prepared" && msg.re !== undefined && this.pendingSends.has(msg.re)) {
+      const key = this.pendingSends.get(msg.re)!;
+      this.pendingSends.delete(msg.re);
+      const state = this.sends.get(key);
+      if (!state || state.requestId !== msg.request_id) return true;
+      const [node, endpoint] = key.split("\u0000");
+      if (msg.presentation.verb !== "send" || msg.presentation.node !== node || msg.presentation.endpoint !== endpoint ||
+          msg.presentation.params[0]?.value !== state.text) {
+        this.sends.set(key, { ...state, stage: "refused", code: "prepared_mismatch" });
+      } else {
+        const commit = this.nextId++;
+        this.pendingSends.set(commit, key);
+        this.sendJson({ v: 1, type: "commit", id: commit, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });
+      }
+      this.renderNow();
+      return true;
+    }
+    if (msg.type === "receipt") {
+      const key = this.sendByRequest.get(msg.request_id);
+      const state = key ? this.sends.get(key) : undefined;
+      if (!key || !state || state.requestId !== msg.request_id) return false;
+      if (msg.re !== undefined) this.pendingSends.delete(msg.re);
+      if (msg.outcome === "admitted") {
+        this.sends.set(key, { ...state, stage: "admitted", messageId: msg.message?.id });
+      } else if (msg.outcome === "refused") {
+        this.sends.set(key, { ...state, stage: "refused", code: msg.code ?? "denied" });
+      } else if (state.lookups >= 10) {
+        this.sends.set(key, { ...state, stage: "unknown" });
+      } else {
+        // In flight: the settled receipt is pushed; a lookup covers a push this connection missed.
+        this.sends.set(key, { ...state, lookups: state.lookups + 1 });
+        window.setTimeout(() => {
+          if (this.sends.get(key)?.stage !== "sending") return;
+          const lookup = this.nextId++;
+          this.pendingSends.set(lookup, key);
+          this.sendJson({ v: 1, type: "lookup", id: lookup, request_id: msg.request_id });
+        }, 2000);
+      }
+      this.renderNow();
+      return true;
+    }
+    if (msg.type === "error" && msg.re !== undefined && this.pendingSends.has(msg.re)) {
+      const key = this.pendingSends.get(msg.re)!;
+      this.pendingSends.delete(msg.re);
+      const state = this.sends.get(key);
+      if (state?.stage === "sending") this.sends.set(key, { ...state, stage: "refused", code: msg.code });
+      this.renderNow();
+      return true;
+    }
+    return false;
+  }
+
   private prepareCommand(request: ExecutorCommand): void {
     if (this.viewer || this.command || !executorCommandEnabled(this.store, request.target.node, request.verb)) return;
     const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
@@ -824,6 +913,7 @@ class MissionControlClient {
               "activity",
               "executor",
               "commands",
+              "send",
               "transcript",
               "harness_transcript",
               "message_body",
@@ -883,6 +973,7 @@ class MissionControlClient {
           this.subscriptionLimit = Math.min(16, msg.limits.subscriptions_per_connection);
         }
         if (this.receivePane(msg)) return;
+        if (this.receiveSend(msg)) return;
         const detailBefore = this.store.selectedDetailSub;
         if (msg.type === "prepared" && msg.re !== undefined) {
           const pending = this.pendingCommands.get(msg.re);

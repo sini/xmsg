@@ -532,6 +532,13 @@ main:has(.mc-convo) .mc-views { margin-bottom: 0.6rem; }
 .mc-convo-head p { margin: 0.1rem 0 0; }
 .mc-drawer-close { display: block; margin: 0 0 0.4rem auto; min-height: 2rem; }
 .mc-readonly-note { margin: 0.6rem 0 0; font-size: 0.85rem; color: var(--sl-color-gray-3); }
+.mc-composer { display: grid; gap: 0.4rem; margin: 0.6rem 0 0; }
+.mc-composer-label { font-size: 0.85rem; font-weight: 600; }
+.mc-composer-input { width: 100%; min-height: 4.5rem; resize: vertical; font: inherit; padding: 0.5rem; }
+.mc-composer .mc-btn { justify-self: end; min-height: 44px; }
+.mc-composer-status { margin: 0; font-size: 0.85rem; color: var(--sl-color-gray-3); }
+.mc-composer-replied { color: var(--sl-color-blue); }
+.mc-composer-refused, .mc-composer-unknown { color: var(--sl-color-red); }
 
 .mc-timeline {
   display: grid;

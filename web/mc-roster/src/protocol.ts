@@ -302,7 +302,7 @@ const ERROR_CODE = new Set([
 const EXECUTOR_VERBS = new Set(["dispatch", "stop", "decide"]);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const COMMAND_TRANSPORT_PHASES = new Set(["connecting", "sent"]);
-const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "live_view", "pane_view", "transcript", "harness_transcript", "message_body"]);
+const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "live_view", "pane_view", "transcript", "harness_transcript", "message_body"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 
@@ -531,8 +531,12 @@ export type PreparedCommand = {
   expires_at: number;
   digest: string;
   presentation: {
-    verb: ExecutorVerb;
+    verb: ExecutorVerb | "send";
     node: string;
+    /** A send's resolved conversation address and the activity pair it was bound to. */
+    endpoint?: string;
+    incarnation?: number;
+    state_epoch?: string;
     selector: Record<string, unknown>;
     params: { name: string; value: unknown }[];
     template?: ExecutorTemplateRow;
@@ -552,6 +556,8 @@ export type CommandReceipt = {
   at: number;
   lookup?: boolean;
   executor?: unknown;
+  /** An admitted send's message, as the daemon recorded it. */
+  message?: { id: string; address: string };
 };
 
 export interface LiveRow {
@@ -1166,6 +1172,41 @@ function decodeExecutorView(raw: unknown): ExecutorView {
   };
 }
 
+function decodePreparedSend(o: Record<string, unknown>): PreparedCommand {
+  asObject(o, "prepared", new Set(["v", "type", "re", "request_id", "intent", "expires_at", "digest", "presentation"]));
+  const p = asObject(o.presentation, "prepared.presentation",
+    new Set(["verb", "node", "endpoint", "incarnation", "state_epoch", "selector", "params"]));
+  const selector = p.selector === undefined ? {}
+    : asObject(p.selector, "prepared.presentation.selector", new Set(["kind", "session_id", "generation"]));
+  if (p.selector !== undefined) {
+    if (selector.kind !== "execution") throw new DecodeError("prepared send requires an execution selector");
+    asString(selector.session_id, "prepared.selector.session_id");
+    asInt(selector.generation, "prepared.selector.generation", 1);
+  }
+  return {
+    v: 1,
+    type: "prepared",
+    re: asInt(o.re, "prepared.re", 1),
+    request_id: asString(o.request_id, "prepared.request_id"),
+    intent: asString(o.intent, "prepared.intent"),
+    expires_at: asInt(o.expires_at, "prepared.expires_at", 0),
+    digest: asString(o.digest, "prepared.digest"),
+    presentation: {
+      verb: "send",
+      node: asString(p.node, "prepared.presentation.node"),
+      endpoint: asString(p.endpoint, "prepared.presentation.endpoint"),
+      incarnation: asInt(p.incarnation, "prepared.presentation.incarnation", 0),
+      state_epoch: asString(p.state_epoch, "prepared.presentation.state_epoch"),
+      selector,
+      params: asArray(p.params, "prepared.presentation.params").map((item) => {
+        const field = asObject(item, "prepared parameter", new Set(["name", "value"]));
+        if (field.name !== "text") throw new DecodeError("prepared send carries only its text");
+        return { name: "text", value: asString(field.value, "prepared send text") };
+      }),
+    },
+  };
+}
+
 export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_MESSAGE_BYTES, commands = false): ServerMessage {
   if (utf8ByteLength(raw) > maxBytes) {
     throw new DecodeError(`server message exceeds ${maxBytes} bytes`);
@@ -1293,6 +1334,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
     case "prepared": {
       if (!commands) throw new DecodeError("unsolicited prepared command");
       asObject(o, "prepared", new Set(["v", "type", "re", "request_id", "intent", "expires_at", "digest", "presentation"]));
+      if ((o.presentation as { verb?: unknown } | null)?.verb === "send") return decodePreparedSend(o);
       const p = asObject(o.presentation, "prepared.presentation", new Set(["verb", "node", "selector", "params", "template", "attention"]));
       const verb = asEnum<ExecutorVerb>(p.verb, EXECUTOR_VERBS, "prepared.presentation.verb");
       const selector = asObject(p.selector, "prepared.presentation.selector", new Set(
@@ -1330,7 +1372,9 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
     }
     case "receipt": {
       if (!commands) throw new DecodeError("unsolicited command receipt");
-      asObject(o, "receipt", new Set(["v", "type", "re", "request_id", "receipt_id", "outcome", "transport_phase", "code", "at", "lookup", "executor"]));
+      asObject(o, "receipt", new Set(["v", "type", "re", "request_id", "receipt_id", "outcome", "transport_phase", "code", "at", "lookup", "executor", "message"]));
+      const message = o.message === undefined ? undefined
+        : asObject(o.message, "receipt.message", new Set(["id", "address"]));
       return {
         v: 1,
         type: "receipt",
@@ -1344,6 +1388,9 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         at: asInt(o.at, "receipt.at", 0),
         lookup: o.lookup === undefined ? undefined : asBool(o.lookup, "receipt.lookup"),
         executor: o.executor,
+        ...(message === undefined ? {} : {
+          message: { id: asString(message.id, "receipt.message.id"), address: asString(message.address, "receipt.message.address") },
+        }),
       };
     }
     case "harness_transcript": {

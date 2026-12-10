@@ -111,6 +111,10 @@ class Fixture:
         self.frames = []
         self.seq = 100
         self.cond = threading.Condition()
+        # Browser send: None offers no `send`; "admit" and "refuse" answer a commit that way.
+        self.send_mode = None
+        self.viewer = False
+        self.prepared = {}
 
     def shell(self) -> bytes:
         return (
@@ -121,7 +125,7 @@ class Fixture:
             "<header class=\"mc-shell-bar\"><h1>Mission Control</h1><nav class=\"mc-shell-actions\">"
             "<form method=\"post\" action=\"/logout\"><input type=\"hidden\" name=\"csrf\" value=\"tok\">"
             "<button class=\"mc-btn\" type=\"submit\">Sign out</button></form></nav></header>"
-            "<div id=\"mc-live\"></div><div id=\"mc-ssr\"></div></main></body></html>"
+            f"<div id=\"mc-live\"{' data-viewer=\"true\"' if self.viewer else ''}></div><div id=\"mc-ssr\"></div></main></body></html>"
         ).encode()
 
     def push(self, node, ev):
@@ -135,7 +139,8 @@ class Fixture:
         if t == "hello":
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "hello", "re": msg["id"], "protocol": 1,
-                "capabilities": ["observe", "activity", "executor", "commands", "transcript", "message_body"],
+                "capabilities": ["observe", "activity", "executor", "commands", "transcript", "message_body"]
+                + (["send"] if self.send_mode else []),
                 "connection": "c_1", "actor": {"principal": "p_1", "display": "owner", "class": "browser"},
                 "lease_expires_at": NOW_MS + 600000, "server_at": NOW_MS,
                 "limits": {"max_client_message_bytes": 16384, "max_server_message_bytes": 262144,
@@ -150,6 +155,35 @@ class Fixture:
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "message_body", "re": msg["id"], "node": msg["node"], "message_id": msg["message_id"],
                 "body": {"created_at": NOW - 600, "text": text, "truncated": False} if text else None}))
+        elif t == "prepare" and msg["verb"] == "send":
+            target = msg["target"]
+            self.prepared[msg["request_id"]] = target["endpoint"]
+            ws_send_text(conn, json.dumps({
+                "v": 1, "type": "prepared", "re": msg["id"], "request_id": msg["request_id"],
+                "intent": "intent_s", "digest": "sha256:" + "c" * 64, "expires_at": NOW_MS + 60000,
+                "presentation": {"verb": "send", "node": target["node"], "endpoint": target["endpoint"],
+                                 "incarnation": target["incarnation"], "state_epoch": target["state_epoch"],
+                                 "params": [{"name": "text", "value": msg["params"]["text"]}]}}))
+        elif t == "commit" and msg["request_id"] in self.prepared:
+            endpoint = self.prepared[msg["request_id"]]
+            receipt = {"v": 1, "type": "receipt", "request_id": msg["request_id"], "receipt_id": "r_send", "at": NOW_MS}
+            ws_send_text(conn, json.dumps({**receipt, "re": msg["id"], "outcome": "effect_unknown"}))
+
+            def settle():
+                if self.send_mode == "refuse":
+                    ws_send_text(conn, json.dumps({**receipt, "outcome": "refused", "code": "not_found_or_denied"}))
+                    return
+                ws_send_text(conn, json.dumps({**receipt, "outcome": "admitted",
+                                               "message": {"id": "m-mc", "address": endpoint}}))
+                time.sleep(0.6)
+                node = endpoint.rsplit("@", 1)[1]
+                # The sender is an anonymous label, so the export names no `from` (or `to`, for the reply).
+                sent = event(20, NOW - 1, "message_recorded", None, endpoint, "m-mc", "not_recorded", outcome="delivered")
+                self.push(node, {k: v for k, v in sent.items() if v is not None})
+                time.sleep(0.6)
+                reply = event(21, NOW, "reply_recorded", endpoint, None, "m-mc", "not_recorded", reply_id=1, outcome="pushed")
+                self.push(node, {k: v for k, v in reply.items() if v is not None})
+            threading.Timer(0.8, settle).start()
         elif t == "prepare":
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "prepared", "re": msg["id"], "request_id": msg["request_id"],
@@ -558,6 +592,84 @@ def screenshots(browser, origin, fx, out: Path):
         context.close()
 
 
+def cell_send_owner(browser, origin, fx):
+    """An owner sends; the composer shows sending, then the receipt, then the reply."""
+    fx.send_mode = "admit"
+    context, page = open_page(browser, origin, fx)
+    try:
+        agent_button(page, "xmsg-design-2a").click()
+        replies_before = page.locator(".mc-bubble .mc-kind").count()
+        composer = page.locator("form[data-composer='send']")
+        expect(composer).to_contain_text("Message to this conversation")
+        page.get_by_label("Message to this conversation").fill("Status of the conversations preview?")
+        before = len(fx.frames)
+        page.locator("[data-action='Send message']").click()
+        status = composer.locator("[data-send-state]")
+        expect(status).to_have_attribute("data-send-state", "sending")
+        expect(status).to_have_attribute("data-send-state", "admitted", timeout=4000)
+        expect(status).to_have_attribute("data-message-id", "m-mc")
+        expect(status).to_have_attribute("data-send-state", "replied", timeout=4000)
+        expect(page.locator(".mc-bubble .mc-kind")).to_have_count(replies_before + 1)
+        sent = [f for f in fx.frames[before:] if f.get("type") in ("prepare", "commit")]
+        assert [f["type"] for f in sent] == ["prepare", "commit"], sent
+        assert sent[0]["verb"] == "send" and sent[0]["target"]["endpoint"] == ORCH, sent[0]
+        assert "selector" not in sent[0]["target"], sent[0]
+        assert not page.errors, page.errors
+    finally:
+        fx.send_mode = None
+        context.close()
+
+
+def cell_send_refused(browser, origin, fx):
+    fx.send_mode = "refuse"
+    context, page = open_page(browser, origin, fx)
+    try:
+        agent_button(page, "docs-review-c1").click()
+        page.get_by_label("Message to this conversation").fill("Please review.")
+        page.locator("[data-action='Send message']").click()
+        status = page.locator("form[data-composer='send'] [data-send-state]")
+        expect(status).to_have_attribute("data-send-state", "refused", timeout=4000)
+        expect(status).to_have_text("Not sent: not found or denied.")
+    finally:
+        fx.send_mode = None
+        context.close()
+
+
+def cell_send_viewer(browser, origin, fx):
+    """A viewer gets no composer, even from a server that offers send, and even at a routed agent."""
+    fx.send_mode, fx.viewer = "admit", True
+    before = len(fx.frames)
+    context = browser.new_context()
+    page = context.new_page()
+    try:
+        page.goto(f"{origin}/#/conversations/agent/{WS1}/{ORCH}", wait_until="domcontentloaded")
+        page.wait_for_selector("[data-tree-key]", timeout=8000)
+        page.wait_for_timeout(1200)
+        expect(page.locator("form[data-composer='send'], textarea, [data-action='Send message']")).to_have_count(0)
+        assert not [f for f in fx.frames[before:] if f.get("type") == "prepare" and f.get("verb") == "send"]
+    finally:
+        fx.send_mode, fx.viewer = None, False
+        context.close()
+
+
+def cell_send_not_offered(browser, origin, fx):
+    """Without the server's `send`, an owner keeps the read-only note; agy is never a send target."""
+    context, page = open_page(browser, origin, fx)
+    try:
+        agent_button(page, "xmsg-design-2a").click()
+        expect(page.locator("[data-composer]")).to_have_text("Read-only: sending from Mission Control is not available yet.")
+    finally:
+        context.close()
+    fx.send_mode = "admit"
+    context, page = open_page(browser, origin, fx)
+    try:
+        page.locator(".mc-convo-rail [data-agent]").filter(has_text="agy session").click()
+        expect(page.locator("form[data-composer='send']")).to_have_count(0)
+    finally:
+        fx.send_mode = None
+        context.close()
+
+
 CELLS = [
     ("names render instead of UUIDs", cell_names),
     ("detail follows the selection (no mixed node)", cell_selection),
@@ -570,6 +682,10 @@ CELLS = [
     ("tablet: chat first, drawer on request, lanes by pane width", cell_tablet_chat_first),
     ("keyboard: arrow keys move, Enter selects, focus stays on the selection", cell_keyboard),
     ("light theme uses the light tokens", cell_light),
+    ("send: an owner sees sending, the receipt, then the reply", cell_send_owner),
+    ("send: a refusal is rendered", cell_send_refused),
+    ("send: a viewer gets no composer", cell_send_viewer),
+    ("send: no server capability, or not a conversation, keeps it read-only", cell_send_not_offered),
 ]
 
 
