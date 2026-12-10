@@ -566,6 +566,24 @@ pub struct ServeArgs {
     /// Existing enrolled identity directory and automatic renewal state
     #[arg(long)]
     pub enroll_state: Option<PathBuf>,
+
+    /// Set only by an embedding process (Mission Control): the leaf hands it the router instead of
+    /// binding a listener, and stops when it closes `shutdown`.
+    #[arg(skip)]
+    pub embed: Option<Embed>,
+}
+
+/// The handoff between an embedded leaf and the process that runs it. The embedded leaf binds no
+/// socket and registers no signal handler: the embedder owns the process's signals.
+pub struct Embed {
+    pub router: tokio::sync::oneshot::Sender<axum::Router>,
+    pub shutdown: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl std::fmt::Debug for Embed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Embed")
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -800,7 +818,10 @@ fn main_from_args(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?
-                .block_on(xmsg::observe_collector::run(args))?;
+                .block_on(xmsg::observe_collector::run_with(
+                    args,
+                    Some(Box::new(embedded_leaf)),
+                ))?;
         }
         Commands::MissionControl(args) => {
             tokio::runtime::Builder::new_multi_thread()
@@ -1730,7 +1751,62 @@ fn run_hook_agy(args: RegisterAgyArgs) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
+/// Mission Control's embedded leaf: `serve --leaf` as the fixed principal `svc:mission-control`,
+/// run on the collector's runtime, its router handed back in process.
+fn embedded_leaf(
+    config: xmsg::mission_control::LeafSendConfig,
+    shutdown: tokio::sync::oneshot::Receiver<()>,
+) -> xmsg::observe_collector::LeafStart {
+    Box::pin(async move {
+        use clap::{CommandFactory, FromArgMatches};
+        let mut argv: Vec<std::ffi::OsString> = vec![
+            "xmsg-embedded-leaf".into(),
+            "--leaf".into(),
+            "--leaf-principal".into(),
+            xmsg::mission_control::LEAF_PRINCIPAL.into(),
+        ];
+        for (flag, value) in [
+            ("--fed-cert", config.cert),
+            ("--fed-key", config.key),
+            ("--peers-file", config.peers_file),
+            ("--db-path", config.state_dir.join("xmsg.db")),
+            ("--sessions-dir", config.state_dir.join("sessions")),
+            ("--agent-sock", config.runtime_dir.join("agent.sock")),
+            (
+                "--leaf-register-sock",
+                config.runtime_dir.join("register.sock"),
+            ),
+        ] {
+            argv.push(flag.into());
+            argv.push(value.into());
+        }
+        // The collector's environment configures the collector, never the leaf it embeds.
+        let matches = ServeArgs::command()
+            .mut_args(|arg| arg.env(None))
+            .try_get_matches_from(argv)
+            .map_err(|error| error.to_string())?;
+        let mut args = ServeArgs::from_arg_matches(&matches).map_err(|error| error.to_string())?;
+        let (router, handed) = tokio::sync::oneshot::channel();
+        args.embed = Some(Embed { router, shutdown });
+        let leaf = tokio::spawn(async move { run_serve(args).await.map_err(|e| e.to_string()) });
+        match handed.await {
+            Ok(router) => Ok(xmsg::observe_collector::LeafRunning {
+                router,
+                exited: Box::pin(async move {
+                    let _ = leaf.await;
+                }),
+            }),
+            Err(_) => Err(match leaf.await {
+                Ok(Err(error)) => error,
+                Ok(Ok(())) => "the leaf stopped before it started".to_owned(),
+                Err(error) => error.to_string(),
+            }),
+        }
+    })
+}
+
 async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let embed = args.embed.take();
     // Sample actual effective kernel umask before spawning concurrent work (A3 / M-S9d).
     let effective_umask = xmsg::install_paths::sample_effective_umask();
 
@@ -1772,6 +1848,9 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
         xmsg::enroll_ca::initialize_ca_dir(directory, xmsg::enroll::WallClock.now())?;
     }
 
+    if embed.is_some() && !args.leaf {
+        return Err("an embedded server must be a leaf".into());
+    }
     if args.leaf {
         if args.fed_listen.is_some() {
             return Err(
@@ -1780,7 +1859,7 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
                     .into(),
             );
         }
-        if args.listen.is_none() {
+        if args.listen.is_none() && embed.is_none() {
             return Err("`--leaf` requires `--listen`".to_string().into());
         }
         if args.leaf_principal.is_none() {
@@ -1804,7 +1883,8 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
                 .unwrap_or_else(|| EnvFilter::new("info")),
         )
         .with_target(false)
-        .init();
+        .try_init()
+        .ok();
 
     // A9: nothing assigns a node name by hand. The flag is gone (clap refuses it); the
     // environment variable that fed it is refused here rather than silently ignored.
@@ -1909,21 +1989,27 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
         None => None,
     };
 
-    let mut activated = xmsg::systemd::take_activated_sockets(&xmsg::systemd::ActivatedConfig {
-        fed_listen: fed_listen_addr,
-        listen: args.listen.as_deref(),
-        agent_sock: Some(agent_sock_path.as_path()),
-        register_sock: if args.leaf {
-            leaf_reg_sock_path.as_deref().unwrap_or(&register_sock_path)
-        } else {
-            register_sock_path.as_path()
-        },
-        http_sock: if args.leaf {
-            None
-        } else {
-            Some(http_sock_path.as_path())
-        },
-    })?;
+    // No inherited descriptor belongs to an embedded leaf, and it must not unset the embedding
+    // process's environment while that process runs other threads.
+    let mut activated = if embed.is_some() {
+        xmsg::systemd::ActivatedSockets::default()
+    } else {
+        xmsg::systemd::take_activated_sockets(&xmsg::systemd::ActivatedConfig {
+            fed_listen: fed_listen_addr,
+            listen: args.listen.as_deref(),
+            agent_sock: Some(agent_sock_path.as_path()),
+            register_sock: if args.leaf {
+                leaf_reg_sock_path.as_deref().unwrap_or(&register_sock_path)
+            } else {
+                register_sock_path.as_path()
+            },
+            http_sock: if args.leaf {
+                None
+            } else {
+                Some(http_sock_path.as_path())
+            },
+        })?
+    };
 
     // Systemd activation requires explicit endpoint paths; collect adopted Unix paths to lock
     // and exclude from legacy probe, bind, publication, and cleanup (G3 / M-S1g).
@@ -2085,9 +2171,21 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
         },
     );
 
-    let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    // An embedded leaf registers no signal: tokio's registration replaces the default action for
+    // the whole process, so it would take SIGTERM from the process that embeds it.
+    let (stop, handoff, sighup) = match embed {
+        Some(Embed { router, shutdown }) => (Stop::Caller(shutdown), Some(router), None),
+        None => {
+            use tokio::signal::unix::{signal, SignalKind};
+            let sigterm = signal(SignalKind::terminate())?;
+            let sigint = signal(SignalKind::interrupt())?;
+            (
+                Stop::Signals(sigterm, sigint),
+                None,
+                Some(signal(SignalKind::hangup())?),
+            )
+        }
+    };
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut bg_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mailbox_ttl = args.reply_ttl;
@@ -2630,7 +2728,7 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
         None => xmsg::harnesses::HarnessRegistry::disabled(),
     };
 
-    {
+    if let Some(mut sighup) = sighup {
         let reloader_sighup = reloader_for_sighup.clone();
         let context_db = db.clone();
         let harnesses_sighup = harnesses_reg.clone();
@@ -2782,9 +2880,11 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
         }
     }
 
+    let embedded = handoff.is_some();
     let agent_ep = resolved.agent_sock.as_ref().expect("agent endpoint");
     let agent_listener = match activated.agent.take() {
-        Some(listener) => listener,
+        _ if embedded => None,
+        Some(listener) => Some(listener),
         None => {
             let (listener, _) = xmsg::runtime_lock::bind_and_publish_socket(
                 &state_lock,
@@ -2796,17 +2896,21 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
                 &mut owner_record,
                 my_uid,
             )?;
-            listener
+            Some(listener)
         }
     };
     let agent_state = state.clone();
-    bg_tasks.push(tokio::spawn(async move {
-        if let Err(e) =
-            xmsg::agent::run_agent_server_with_listener(agent_listener, agent_state, my_uid).await
-        {
-            tracing::error!("agent server error: {e}");
-        }
-    }));
+    // An embedded leaf exposes no socket: nothing local can register as, or send as, its principal.
+    if let Some(agent_listener) = agent_listener {
+        bg_tasks.push(tokio::spawn(async move {
+            if let Err(e) =
+                xmsg::agent::run_agent_server_with_listener(agent_listener, agent_state, my_uid)
+                    .await
+            {
+                tracing::error!("agent server error: {e}");
+            }
+        }));
+    }
 
     if !args.leaf {
         let reg_ep = resolved.register_sock.as_ref().expect("register endpoint");
@@ -2850,7 +2954,8 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
             .as_ref()
             .expect("leaf_register endpoint");
         let leaf_reg_listener = match activated.register.take() {
-            Some(listener) => listener,
+            _ if embedded => None,
+            Some(listener) => Some(listener),
             None => {
                 let (listener, _) = xmsg::runtime_lock::bind_and_publish_socket(
                     &state_lock,
@@ -2862,24 +2967,25 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
                     &mut owner_record,
                     my_uid,
                 )?;
-                listener
+                Some(listener)
             }
         };
-        let leaf_p = args.leaf_principal.clone().unwrap();
-        let leaf_state = state.clone();
-
-        bg_tasks.push(tokio::spawn(async move {
-            if let Err(e) = xmsg::svc::run_leaf_register_server_with_listener(
-                leaf_reg_listener,
-                leaf_state,
-                my_uid,
-                leaf_p,
-            )
-            .await
-            {
-                tracing::error!("leaf register server error: {e}");
-            }
-        }));
+        if let Some(leaf_reg_listener) = leaf_reg_listener {
+            let leaf_p = args.leaf_principal.clone().unwrap();
+            let leaf_state = state.clone();
+            bg_tasks.push(tokio::spawn(async move {
+                if let Err(e) = xmsg::svc::run_leaf_register_server_with_listener(
+                    leaf_reg_listener,
+                    leaf_state,
+                    my_uid,
+                    leaf_p,
+                )
+                .await
+                {
+                    tracing::error!("leaf register server error: {e}");
+                }
+            }));
+        }
 
         if let Some(ref fs) = fed_state {
             for peer_name in fs.current_peers().keys() {
@@ -2901,27 +3007,39 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
             }
         }
 
-        let tcp_addr = args.listen.as_deref().unwrap();
-        let tcp_listener = match activated.listen.take() {
-            Some(listener) => listener,
-            None => tokio::net::TcpListener::bind(tcp_addr).await?,
-        };
-        let actual_tcp_addr = tcp_listener.local_addr()?;
-        info!(listen = %actual_tcp_addr, "starting leaf tcp http server");
-        let mut shutdown_rx_leaf = shutdown_rx.clone();
-        let leaf_task = tokio::spawn(async move {
-            let server = axum::serve(tcp_listener, app);
-            let shutdown_fut = async move {
-                let _ = shutdown_rx_leaf.wait_for(|&v| v).await;
-            };
-            if let Err(e) = server.with_graceful_shutdown(shutdown_fut).await {
-                tracing::error!("leaf tcp http server error: {e}");
+        let mut server_tasks = Vec::new();
+        match handoff {
+            // The embedder calls the router in process: no listener, so no peer to attribute.
+            Some(router) => {
+                info!("embedded leaf ready");
+                xmsg::discovery::spawn(fed_state.clone(), discovery_listen);
+                if router.send(app).is_err() {
+                    return Err("the embedding process stopped before the leaf started".into());
+                }
             }
-        });
-
-        xmsg::discovery::spawn(fed_state.clone(), discovery_listen);
-        xmsg::systemd::notify_ready();
-        run_shutdown_drain(sigterm, sigint, shutdown_tx, bg_tasks, vec![leaf_task], db).await?;
+            None => {
+                let tcp_addr = args.listen.as_deref().unwrap();
+                let tcp_listener = match activated.listen.take() {
+                    Some(listener) => listener,
+                    None => tokio::net::TcpListener::bind(tcp_addr).await?,
+                };
+                let actual_tcp_addr = tcp_listener.local_addr()?;
+                info!(listen = %actual_tcp_addr, "starting leaf tcp http server");
+                let mut shutdown_rx_leaf = shutdown_rx.clone();
+                server_tasks.push(tokio::spawn(async move {
+                    let server = axum::serve(tcp_listener, app);
+                    let shutdown_fut = async move {
+                        let _ = shutdown_rx_leaf.wait_for(|&v| v).await;
+                    };
+                    if let Err(e) = server.with_graceful_shutdown(shutdown_fut).await {
+                        tracing::error!("leaf tcp http server error: {e}");
+                    }
+                }));
+                xmsg::discovery::spawn(fed_state.clone(), discovery_listen);
+                xmsg::systemd::notify_ready();
+            }
+        }
+        run_shutdown_drain(stop, shutdown_tx, bg_tasks, server_tasks, db).await?;
         drop(endpoint_locks);
         drop(state_lock);
         return Ok(());
@@ -2999,7 +3117,7 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
 
     xmsg::discovery::spawn(fed_state.clone(), discovery_listen);
     xmsg::systemd::notify_ready();
-    run_shutdown_drain(sigterm, sigint, shutdown_tx, bg_tasks, server_tasks, db).await?;
+    run_shutdown_drain(stop, shutdown_tx, bg_tasks, server_tasks, db).await?;
     drop(endpoint_locks);
     drop(state_lock);
     Ok(())
@@ -3029,35 +3147,48 @@ fn detect_process_manager_hint() -> Option<String> {
     )
 }
 
+/// What ends a server: its own signals, or (an embedded leaf) the embedder closing `shutdown`.
+enum Stop {
+    Signals(tokio::signal::unix::Signal, tokio::signal::unix::Signal),
+    Caller(tokio::sync::oneshot::Receiver<()>),
+}
+
 async fn run_shutdown_drain(
-    mut sigterm: tokio::signal::unix::Signal,
-    mut sigint: tokio::signal::unix::Signal,
+    stop: Stop,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     bg_tasks: Vec<tokio::task::JoinHandle<()>>,
     server_tasks: Vec<tokio::task::JoinHandle<()>>,
     db: Arc<Mutex<rusqlite::Connection>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Wait for first signal
-    let sig_name = tokio::select! {
-        _ = sigterm.recv() => "SIGTERM",
-        _ = sigint.recv() => "SIGINT",
-    };
-    xmsg::systemd::notify_stopping();
-    info!("shutdown signal received ({sig_name}), starting graceful drain");
-
-    // Spawn listener for second signal to exit immediately non-zero
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = sigterm.recv() => {
-                tracing::warn!("second SIGTERM received during shutdown, exiting immediately");
-                std::process::exit(128 + 15);
-            }
-            _ = sigint.recv() => {
-                tracing::warn!("second SIGINT received during shutdown, exiting immediately");
-                std::process::exit(128 + 2);
-            }
+    match stop {
+        Stop::Caller(shutdown) => {
+            let _ = shutdown.await;
+            info!("embedding process stopping, starting graceful drain");
         }
-    });
+        Stop::Signals(mut sigterm, mut sigint) => {
+            // Wait for first signal
+            let sig_name = tokio::select! {
+                _ = sigterm.recv() => "SIGTERM",
+                _ = sigint.recv() => "SIGINT",
+            };
+            xmsg::systemd::notify_stopping();
+            info!("shutdown signal received ({sig_name}), starting graceful drain");
+
+            // Spawn listener for second signal to exit immediately non-zero
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = sigterm.recv() => {
+                        tracing::warn!("second SIGTERM received during shutdown, exiting immediately");
+                        std::process::exit(128 + 15);
+                    }
+                    _ = sigint.recv() => {
+                        tracing::warn!("second SIGINT received during shutdown, exiting immediately");
+                        std::process::exit(128 + 2);
+                    }
+                }
+            });
+        }
+    }
 
     let _ = tokio::task::spawn_blocking(|| xmsg::discovery::stop(Duration::from_secs(1))).await;
     // 1. Notify axum servers to stop accepting connections and drain

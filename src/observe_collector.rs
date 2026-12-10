@@ -1124,7 +1124,37 @@ async fn poll_remote_executor(
     }
 }
 
+/// A started embedded leaf: the router browser send calls in process, and a future that completes
+/// when the leaf has exited.
+pub struct LeafRunning {
+    pub router: axum::Router,
+    pub exited: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+}
+
+/// The embedded leaf's start: its router once it is up, or why it could not start.
+pub type LeafStart =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<LeafRunning, String>> + Send>>;
+
+/// Starts Mission Control's embedded leaf. The collector closes the receiver to stop it.
+pub type LeafStarter = Box<
+    dyn FnOnce(
+            crate::mission_control::LeafSendConfig,
+            tokio::sync::oneshot::Receiver<()>,
+        ) -> LeafStart
+        + Send,
+>;
+
+/// How long the collector waits for its embedded leaf to drain on shutdown.
+const LEAF_DRAIN: Duration = Duration::from_secs(8);
+
 pub async fn run(args: Args) -> Result<(), Error> {
+    run_with(args, None).await
+}
+
+/// The collector, with the embedded leaf `mission_control.send.leaf` starts through `leaf`.
+/// Without a starter, a configured leaf never comes up and every send settles
+/// `executor_unreachable`.
+pub async fn run_with(args: Args, leaf: Option<LeafStarter>) -> Result<(), Error> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     if let Some(Action::Admin(action)) = args.action {
         return crate::mission_control::admin::run(action, |file| {
@@ -1148,6 +1178,9 @@ pub async fn run(args: Args) -> Result<(), Error> {
         .await
         .map_err(Error::Admin);
     }
+    // The collector owns SIGTERM (an embedded leaf registers none): it stops, and stops the leaf.
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|_| Error::Listener)?;
     let config_file = args
         .config
         .ok_or_else(|| Error::Configuration("--config is required".into()))?;
@@ -1329,14 +1362,63 @@ pub async fn run(args: Args) -> Result<(), Error> {
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .map_err(|_| Error::Listener)?;
+    let leaf = state
+        .issuer
+        .as_ref()
+        .and_then(|issuer| issuer.send_leaf())
+        .zip(leaf)
+        .map(|((config, slot), starter)| start_leaf(config, slot, starter));
     let _tasks = background_tasks(client, state.clone());
-    tokio::select! {
+    let result = tokio::select! {
         result = serve(listener, state, tls) => result,
         exit = issuer_tasks.join_next(), if !issuer_tasks.is_empty() => {
             exit.and_then(Result::ok).unwrap_or(Err(Error::Listener))
         },
         _ = tokio::signal::ctrl_c() => Ok(()),
+        _ = sigterm.recv() => Ok(()),
+    };
+    if let Some((stop, exited)) = leaf {
+        drop(stop);
+        let _ = tokio::time::timeout(LEAF_DRAIN, exited).await;
     }
+    result
+}
+
+/// Starts the embedded leaf without holding up the collector. Send is published only while the
+/// leaf is up: starting, failed and exited all leave the slot empty, so a send settles
+/// `executor_unreachable` and hello omits `send`. A leaf that fails never stops the collector.
+fn start_leaf(
+    config: crate::mission_control::LeafSendConfig,
+    slot: crate::mission_control::LeafRouter,
+    starter: LeafStarter,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (done, exited) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        match starter(config, stopped).await {
+            Ok(LeafRunning { router, exited }) => {
+                if let Ok(mut current) = slot.write() {
+                    *current = Some(router);
+                }
+                exited.await;
+                if let Ok(mut current) = slot.write() {
+                    *current = None;
+                }
+                tracing::warn!(
+                    "Mission Control's embedded leaf exited: browser send is unavailable"
+                );
+            }
+            Err(error) => tracing::error!(
+                %error,
+                "Mission Control's embedded leaf did not start: browser send is unavailable"
+            ),
+        }
+        let _ = done.send(());
+    });
+    (stop, exited)
 }
 
 impl crate::mission_control::upstream::TranscriptFetcher for Client {

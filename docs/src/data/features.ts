@@ -760,6 +760,17 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-12-05',
 		note: 'Read-only executor session observation via executor list verb and Mission Control executor scope.',
 	},
+	'mission-control.send-leaf': {
+		id: 'mission-control.send-leaf',
+		title: 'Mission Control browser send through an embedded xmsg leaf',
+		owner: 'sini',
+		plannedSince: '2026-12-10',
+		evidence: [
+			{ path: 'src/mission_control/send.rs', anchor: 'pub(super) async fn post_leaf(' },
+			{ path: 'src/observe_collector.rs', anchor: 'pub async fn run_with(' },
+		],
+		note: 'Off by default: needs mission_control.send.leaf and a fleet leaf identity. For a collector in a pod.',
+	},
 	'mission-control.browser-send': {
 		id: 'mission-control.browser-send',
 		title: 'Mission Control browser send to an observed conversation',
@@ -769,7 +780,7 @@ export const FEATURES: Record<string, FeatureEntry> = {
 			{ path: 'src/mission_control/send.rs', anchor: 'pub(super) fn post(' },
 			{ path: 'web/mc-roster/src/conversations.ts', anchor: 'Message to this conversation' },
 		],
-		note: 'Off by default: needs mission_control.send.http_socket. Claude conversations only.',
+		note: 'Off by default: needs mission_control.send (leaf or http_socket). Claude conversations only.',
 	},
 	'mission-control.executor-commands': {
 		id: 'mission-control.executor-commands',
