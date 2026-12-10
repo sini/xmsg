@@ -1966,6 +1966,9 @@ impl Issuer {
             if !binding.consumed {
                 let tx = state.conn.transaction().map_err(store_error)?;
                 store::consume_intent(&tx, &hash).map_err(store_error)?;
+                // A second intent for a settled choose keeps metadata only, as its first did.
+                store::scrub_choice_answers(&tx, Some((&record.principal, request_id)))
+                    .map_err(store_error)?;
                 tx.commit().map_err(store_error)?;
             }
             return if row.digest == digest {
@@ -4573,6 +4576,18 @@ pub(super) mod tests {
             let moved = commit(&issuer, &native.record, "http", &approved).unwrap();
             assert_eq!(moved.body["code"], code, "{name}: {}", moved.body);
         }
+        // The row moved to an identical re-ask before the prepare: refused, nothing frozen.
+        observe_choice(&issuer, |row| {
+            row.pending_choice.as_mut().unwrap().choice_id = "d".repeat(32)
+        });
+        let moved = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_choose(8, 1, "turn-2", CHOICE, alpha()),
+        )
+        .unwrap();
+        assert_eq!(moved.body["code"], "target_changed", "{}", moved.body);
         // The same choice, unchanged, whose expiry passes between prepare and commit.
         let expires = now_ms() / 1000 + 1;
         let soon = move |row: &mut super::super::executor_wire::ExecutorSessionRow| {
@@ -5223,6 +5238,76 @@ pub(super) mod tests {
         }
         assert_eq!(count(), 0, "recovered: picked values at rest");
         drop(held);
+
+        // Intents prepared twice before the first commit: the later commits reach the settled
+        // reservation (a replay, and a conflict with other picks) and keep no picked value.
+        observe_choice(&issuer, big.clone());
+        let at = now_ms();
+        let mut other = picks.clone();
+        other["question_0"].as_array_mut().unwrap().pop();
+        let first = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_choose_at(55, at, 1, "turn-2", CHOICE, picks.clone()),
+        )
+        .unwrap();
+        let again = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_choose_at(55, at, 1, "turn-2", CHOICE, picks.clone()),
+        )
+        .unwrap();
+        let changed = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_choose_at(55, at, 1, "turn-2", CHOICE, other),
+        )
+        .unwrap();
+        assert_eq!(
+            (again.body["type"].as_str(), changed.body["type"].as_str()),
+            (Some("prepared"), Some("prepared"))
+        );
+        let pending = commit(&issuer, &native.record, "http", &first).unwrap();
+        let (mut stream, call) = accept_call().await;
+        let id = call["request"]["request_id"].as_str().unwrap().to_owned();
+        let reply =
+            include_str!("../../tests/vectors/executor-lifecycle/v1/choose_admitted_reply.json")
+                .replace("\"vec-choose-ok\"", &format!("\"{id}\""));
+        stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        let receipt = issuer
+            .await_executor_receipt(&native.record, pending)
+            .await
+            .unwrap();
+        assert_eq!(receipt.body["outcome"], "admitted", "{}", receipt.body);
+        // Positive control: the unused intents still hold the values until they are committed.
+        assert!(
+            count() >= 16,
+            "the second and third intents hold no canary before commit"
+        );
+        let replay = commit(&issuer, &native.record, "http", &again).unwrap();
+        assert_eq!(replay.body["outcome"], "admitted", "{}", replay.body);
+        let conflict = commit(&issuer, &native.record, "http", &changed).unwrap();
+        assert_eq!(conflict.body["code"], "conflict", "{}", conflict.body);
+        let consumed: i64 = issuer
+            .authority
+            .locked()
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT count(*) FROM command_intents WHERE consumed = 1 AND json_type(request_json, '$.executor.params.answers') IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            (count(), consumed),
+            (0, 0),
+            "second intents: picked values at rest"
+        );
+        assert!(no_connection(&listener).await, "a later intent resubmitted");
     }
 
     fn executor_replace(id: u128, generation: u64) -> PreparedRequest {

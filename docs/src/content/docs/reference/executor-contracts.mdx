@@ -1422,7 +1422,12 @@ salt (`request_digest`) is beside them, so a reader can confirm an option it
 guesses; they are binding data, not secrecy. `last_choice` (`{choice_id,
 state}`) names the newest choice of the generation past `pending` and what
 became of it: `decision_recorded`, `response_submitting`, `response_submitted`,
-`unknown`, `cancelled`, `expired`, `withdrawn` or `turn_ended`.
+`unknown`, `cancelled`, `expired`, `withdrawn` or `turn_ended`. Upgrade Mission
+Control (and every collector that polls this executor, remote pollers included)
+before or together with the executor: a Mission Control built before these
+fields refuses a `list` that carries them. That refusal lasts while a choice is
+pending and, through `last_choice`, for the rest of the generation once any
+choice has settled.
 
 **The `choice` read.** `choice` returns one pending choice's form, for a caller
 about to answer it. Its target is the choice's turn and its arguments are
