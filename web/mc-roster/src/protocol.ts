@@ -299,7 +299,7 @@ const ERROR_CODE = new Set([
   "unavailable",
   "internal",
 ]);
-const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "decide"]);
+const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "replace", "decide"]);
 const INTERRUPT_STATES = new Set(["requested", "protocol_cancelled", "turn_finished", "stop_unqualified", "prompt_failed", "transport_lost", "replaced"] as const);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const COMMAND_TRANSPORT_PHASES = new Set(["connecting", "sent"]);
@@ -534,7 +534,7 @@ export interface ExecutorTemplateRow {
   profile_id?: string;
 }
 
-export type ExecutorVerb = "dispatch" | "stop" | "interrupt" | "decide";
+export type ExecutorVerb = "dispatch" | "stop" | "interrupt" | "replace" | "decide";
 
 export interface ExecutorView {
   node: string;
@@ -1389,7 +1389,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         asInt(selector.generation, "prepared.selector.generation", 1);
         asString(selector.turn_id, "prepared.selector.turn_id");
       } else {
-        if (selector.kind !== "execution") throw new DecodeError("prepared stop requires execution selector");
+        if (selector.kind !== "execution") throw new DecodeError(`prepared ${verb} requires execution selector`);
         asString(selector.session_id, "prepared.selector.session_id");
         asInt(selector.generation, "prepared.selector.generation", 1);
       }

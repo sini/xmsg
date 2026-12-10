@@ -1821,6 +1821,20 @@ fn node_sessions_interrupt_grant_admits_interrupt_and_still_refuses_dispatch() {
         denial(&f.service.lifecycle(peer(), dispatch, 103).unwrap()).as_deref(),
         Some("grant_denied")
     );
+    let stop = ControlRequest {
+        version: 1,
+        request_id: "node-stop".into(),
+        target: Some(Target::Execution {
+            session_id: "session-1".into(),
+            generation: 1,
+        }),
+        action: Action::Stop(Default::default()),
+        deadline: None,
+    };
+    assert_eq!(
+        denial(&f.service.lifecycle(peer(), stop, 104).unwrap()).as_deref(),
+        Some("grant_denied")
+    );
 }
 
 /// Compare `actual` with a pinned shared vector; `XMSG_WRITE_EXECUTOR_VECTORS=1` rewrites it.
@@ -1933,6 +1947,43 @@ fn interrupt_replies_and_lists_match_real_wire_vectors() {
         "list_reply_interrupted.json",
         &interrupted,
         include_str!("../../../tests/vectors/executor-lifecycle/v1/list_reply_interrupted.json"),
+    );
+    set_grants(
+        &f,
+        vec![Grant {
+            principal: "worker".into(),
+            verb: Verb::Replace,
+            target: GrantTarget::Session {
+                session_id: "session-1".into(),
+                generation: 1,
+            },
+        }],
+    );
+    let replace_admitted = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: 1,
+                request_id: "vec-replace-ok".into(),
+                target: Some(Target::Execution {
+                    session_id: "session-1".into(),
+                    generation: 1,
+                }),
+                action: Action::Replace(crate::protocol::ReplaceArgs {
+                    reason: crate::protocol::ReplaceReason::Interrupted,
+                    note: None,
+                }),
+                deadline: None,
+            },
+            106,
+        )
+        .unwrap();
+    assert_eq!(denial(&replace_admitted), None);
+    pinned(
+        "replace_admitted_reply.json",
+        &wire(replace_admitted),
+        include_str!("../../../tests/vectors/executor-lifecycle/v1/replace_admitted_reply.json"),
     );
 
     let mut idle = choice_fixture(false, false);
