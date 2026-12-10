@@ -10128,32 +10128,13 @@ fn claude_session_mcp_injects_server_and_launch_nonce() {
             })
         );
 
-        // The child adapter process received a 32-hex XMSG_EXECUTOR_LAUNCH nonce in its environment.
-        let mut found_nonce = None;
-        for entry in fs::read_dir("/proc").unwrap().flatten() {
-            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-                continue;
-            };
-            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-                continue;
-            };
-            let Some((_, rest)) = stat.rsplit_once(')') else {
-                continue;
-            };
-            let ppid = rest
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse::<u32>().ok());
-            if ppid == Some(launched[0]) {
-                if let Ok(env_raw) = fs::read(format!("/proc/{pid}/environ")) {
-                    for item in env_raw.split(|&b| b == 0) {
-                        if let Some(val) = item.strip_prefix(b"XMSG_EXECUTOR_LAUNCH=") {
-                            found_nonce = Some(String::from_utf8_lossy(val).into_owned());
-                        }
-                    }
-                }
-            }
-        }
+        // The adapter process received a 32-hex XMSG_EXECUTOR_LAUNCH nonce in its environment, as
+        // the adapter itself recorded it at startup.
+        let adapter_env: serde_json::Value =
+            serde_json::from_slice(&fs::read(trace.with_extension("native-env")).unwrap()).unwrap();
+        let found_nonce = adapter_env["XMSG_EXECUTOR_LAUNCH"]
+            .as_str()
+            .map(str::to_owned);
         let nonce = found_nonce.expect("adapter child must receive XMSG_EXECUTOR_LAUNCH");
         assert_eq!(nonce.len(), 32);
         assert!(nonce.chars().all(|c| c.is_ascii_hexdigit()));

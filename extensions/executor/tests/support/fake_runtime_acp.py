@@ -12,7 +12,7 @@ base = os.path.splitext(trace)[0]
 with open(base + ".fd-expected", encoding="utf-8") as source:
     expected = json.load(source)
 with open(base + ".native-env", "w", encoding="utf-8") as output:
-    keys = ["CODEX_PATH", "CLAUDE_CODE_EXECUTABLE"]
+    keys = ["CODEX_PATH", "CLAUDE_CODE_EXECUTABLE", "XMSG_EXECUTOR_LAUNCH"]
     if "pass-env" in sys.argv[3:]:
         keys += ["XDG_RUNTIME_DIR", "SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS",
                  "G3_UNLISTED", "G3_UNSET", "XMSG_EXECUTOR_G3_FIXTURE"]

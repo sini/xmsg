@@ -1246,6 +1246,11 @@ the session's readiness deadline (`ready_by`); transient read errors or a
 truncated walk end the sweep without a result, and a live resolved binding is
 never revoked by an empty sweep.
 
+The descendant walk and the boot identity are Linux-only. On macOS the sweep
+sees only the adapter process and has no boot identity, so a match is never
+bound: `harness_address` is recorded `refused` with reason `stale`, never as a
+resolved address.
+
 ### Handoff verification (`verify_handoff`)
 
 Handoff verification (`verify_handoff`), `bus.list_socket`, and
