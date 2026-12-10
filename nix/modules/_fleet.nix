@@ -45,6 +45,11 @@ let
     in
     if n.owner != null then n.owner else userOf name;
 
+  # A leaf's observation hub: its relay's hub, else its `observeHub`; null when it has neither.
+  leafHubOf =
+    fleet: l:
+    if builtins.hasAttr l fleet.relays then fleet.relays.${l}.via else fleet.nodes.${l}.observeHub;
+
   defaultIdentityFor =
     fleet: name: n:
     let
@@ -436,7 +441,7 @@ let
           cn = nodes.${c};
           nn = nodes.${n};
           isLeaf = nn.kind == "leaf";
-          leafHub = f.relays.${n}.via;
+          leafHub = leafHubOf f n;
           via =
             hub:
             let
@@ -454,8 +459,9 @@ let
               in
               r
               // {
+                relay = leafHub != null;
                 error =
-                  if !(builtins.hasAttr n f.relays) then
+                  if leafHub == null then
                     "F9b: collector '${c}' cannot reach leaf '${n}': it has no relay hub"
                   else if r.address == null then
                     "F9b: collector '${c}' cannot reach leaf '${n}': its relay hub '${leafHub}' is not directly reachable (collector: ${showList cn.networks}, hub: ${
@@ -498,7 +504,7 @@ let
           legacy =
             if isLeaf then
               {
-                relay = builtins.hasAttr n f.relays;
+                relay = leafHub != null;
                 hub = leafHub;
                 address = addressFor cn leafHub nodes.${leafHub};
                 error = null;
@@ -650,7 +656,7 @@ let
                   p:
                   isDeclared p
                   && nodes.${p}.kind == "collector"
-                  && builtins.hasAttr name fleet.relays
+                  && leafHubOf fleet name != null
                   && (fleet.grants.${name}.${p}.allow or [ ]) == [ "observe" ];
                 partners = lib.unique (
                   (lib.filter (p: !(isLeafObserveCollector p)) (
@@ -719,10 +725,10 @@ let
                   gIsNode = isDeclared g && nodes.${g}.kind == "node";
                   gIsLeaf = isDeclared g && nodes.${g}.kind == "leaf";
                   relayHub =
-                    if gIsLeaf && builtins.hasAttr g fleet.relays && isDeclared fleet.relays.${g}.via then
-                      fleet.relays.${g}.via
-                    else
-                      null;
+                    let
+                      h = if gIsLeaf then leafHubOf fleet g else null;
+                    in
+                    if h != null && isDeclared h then h else null;
                   hubOwner = if relayHub != null then ownerOf fleet relayHub else null;
                   grantorOwner =
                     if !isDeclared g then
@@ -1061,17 +1067,29 @@ let
           name: n:
           let
             h = n.observeHub;
+            hubMsgs =
+              if !isDeclared h then
+                [ "F9e: observeHub of '${name}' names undeclared '${h}'" ]
+              else if nodes.${h}.kind != "node" then
+                [ "F9e: observeHub of '${name}' names non-node '${h}' (${nodes.${h}.kind})" ]
+              else
+                lib.optional (h == name) "F9e: observeHub of '${name}' names the node itself";
           in
           if h == null then
             [ ]
+          else if n.kind == "leaf" then
+            if builtins.hasAttr name fleet.relays then
+              [ "F9e: leaf '${name}' sets observeHub and has a relay; the relay's hub is its observation hub" ]
+            else if hubMsgs != [ ] then
+              hubMsgs
+            else
+              lib.optional (
+                effectiveGrant fleet h name == null || effectiveGrant fleet name h == null
+              ) "F9e: observeHub of leaf '${name}' names '${h}', which is not peered with it both ways"
           else if n.kind != "node" then
             [ "F9e: observeHub is set on '${name}', which is not a node" ]
-          else if !isDeclared h then
-            [ "F9e: observeHub of '${name}' names undeclared '${h}'" ]
-          else if nodes.${h}.kind != "node" then
-            [ "F9e: observeHub of '${name}' names non-node '${h}' (${nodes.${h}.kind})" ]
           else
-            lib.optional (h == name) "F9e: observeHub of '${name}' names the node itself"
+            hubMsgs
         ) nodes
       );
       derivedPlan = lib.filter (e: nodes.${e.collector}.networks != null) (planOf fleet);
@@ -1201,8 +1219,8 @@ let
           relayedLeafGrants =
             if viewer.kind == "node" && n.kind == "collector" then
               lib.filter (g: g != null) (
-                map (l: if (f.relays.${l}.via or null) == self then effectiveGrant f l nName else null) (
-                  builtins.attrNames f.relays
+                map (l: if leafHubOf f l == self then effectiveGrant f l nName else null) (
+                  lib.filter (l: f.nodes.${l}.kind == "leaf") (builtins.attrNames f.nodes)
                 )
               )
             else

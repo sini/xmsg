@@ -1960,6 +1960,174 @@ let
     }
   ];
 
+  # A reply-only leaf with no relay entry names its observation hub with `observeHub`.
+  observeHubLeafFleet = {
+    trustDomain = "example.org";
+    ca = "/etc/xmsg/ca/root.crt";
+    nodes = {
+      "alice.hub".address = "hub.example.net:7788";
+      "alice.desk".address = "desk.example.net:7788";
+      "bob.node".address = "bob.example.net:7788";
+      "alice.collector".kind = "collector";
+      "guard.leaves" = {
+        kind = "leaf";
+        observeHub = "alice.hub";
+      };
+    };
+    grants = {
+      "alice.hub"."guard.leaves" = {
+        mailbox = true;
+        allow = [ "reply" ];
+        targets = [ "guard" ];
+      };
+      "guard.leaves" = {
+        "alice.hub".allow = [ "reply" ];
+        "alice.collector".allow = [ "observe" ];
+      };
+    };
+  };
+  withLeaf =
+    v:
+    observeHubLeafFleet
+    // {
+      nodes = observeHubLeafFleet.nodes // {
+        "guard.leaves" = observeHubLeafFleet.nodes."guard.leaves" // v;
+      };
+    };
+  # Messages of `fleet.check`; a cell that throws reads as a failure, not an aborted suite.
+  checkMsgs = value: map (c: c.message) (fleet.check value);
+  tryOk =
+    v:
+    let
+      r = builtins.tryEval v;
+    in
+    r.success && r.value;
+  hubId = "spiffe://example.org/host/hub/user/alice";
+  guardId = "spiffe://example.org/ns/leaves/sa/guard";
+  guardTriple = {
+    hub = hubId;
+    leaf = guardId;
+    collector = "spiffe://example.org/host/collector/user/alice";
+  };
+  observeHubPeers = fleet.peersFor {
+    fleet = observeHubLeafFleet;
+    self = "alice.hub";
+  };
+  observeHubLeafChecks = [
+    {
+      name = "C1 observeHub on a reply-only leaf passes fleet.check";
+      ok = tryOk (checkMsgs observeHubLeafFleet == [ ]);
+    }
+    {
+      name = "C2 observeHub leaf derives its collector source and reverse_observe on hub and leaf";
+      ok = tryOk (
+        fleet.collectorSourcesFor {
+          fleet = observeHubLeafFleet;
+          self = "alice.collector";
+        } == [
+          {
+            node = "guard.leaves";
+            outbound_only = true;
+            relay = {
+              hub = hubId;
+              leaf = guardId;
+              address = "hub.example.net:7788";
+              ca = "/etc/xmsg/ca/root.crt";
+            };
+          }
+        ]
+        &&
+          fleet.reverseObserveFor {
+            fleet = observeHubLeafFleet;
+            self = "alice.hub";
+          } == {
+            hub_enabled = true;
+            routes = [ guardTriple ];
+          }
+        &&
+          fleet.reverseObserveFor {
+            fleet = observeHubLeafFleet;
+            self = "guard.leaves";
+          } == {
+            leaf_enabled = true;
+            routes = [ guardTriple ];
+          }
+      );
+    }
+    {
+      name = "C3 observeHub leaf puts an observe-only collector entry on its hub";
+      ok = tryOk ((observeHubPeers."alice.collector".allow or null) == [ "observe" ]);
+    }
+    {
+      name = "C4 observeHub adds no messaging right to the hub's leaf entry";
+      ok = tryOk ((observeHubPeers."guard.leaves".allow or null) == [ "reply" ]);
+    }
+    {
+      name = "C5 observeHub owned by another user is refused by the F5 hub-owner rule";
+      ok = tryOk (
+        checkMsgs (
+          withLeaf {
+            owner = "alice";
+            observeHub = "bob.node";
+          }
+          // {
+            grants = observeHubLeafFleet.grants // {
+              "bob.node"."guard.leaves" = {
+                mailbox = true;
+                allow = [ "reply" ];
+              };
+              "guard.leaves" = observeHubLeafFleet.grants."guard.leaves" // {
+                "bob.node".allow = [ "reply" ];
+              };
+            };
+          }
+        ) == [
+          "F5: grant 'guard.leaves' -> collector 'alice.collector' is relayed via 'bob.node' which is not owned by 'alice'"
+        ]
+      );
+    }
+    {
+      name = "C6 observeHub naming a hub not peered both ways is refused";
+      ok = tryOk (
+        checkMsgs (withLeaf {
+          observeHub = "alice.desk";
+        }) == [
+          "F9e: observeHub of leaf 'guard.leaves' names 'alice.desk', which is not peered with it both ways"
+        ]
+      );
+    }
+    {
+      name = "C7 a leaf with both observeHub and a relay entry is refused";
+      ok = tryOk (
+        builtins.elem
+          "F9e: leaf 'guard.leaves' sets observeHub and has a relay; the relay's hub is its observation hub"
+          (
+            checkMsgs (
+              observeHubLeafFleet
+              // {
+                relays."guard.leaves" = {
+                  via = "alice.hub";
+                  to = [ ];
+                };
+              }
+            )
+          )
+      );
+    }
+    (expectFault "F9e observeHub of a leaf names an undeclared hub"
+      "F9e: observeHub of 'guard.leaves' names undeclared 'nobody.node'"
+      (withLeaf {
+        observeHub = "nobody.node";
+      })
+    )
+    (expectFault "F9e observeHub of a leaf names a non-node"
+      "F9e: observeHub of 'guard.leaves' names non-node 'alice.collector' (collector)"
+      (withLeaf {
+        observeHub = "alice.collector";
+      })
+    )
+  ];
+
   # A transcript grant renders `observe_transcript` on the leaf's and on its hub's collector entry.
   transcriptFleet = serviceAndLeafObserveFleet // {
     grants = serviceAndLeafObserveFleet.grants // {
@@ -2175,6 +2343,7 @@ let
     ++ noBypassChecks
     ++ u2Checks
     ++ serviceAndLeafObserveChecks
+    ++ observeHubLeafChecks
     ++ transcriptChecks
     ++ publicOverridesChecks
     ++ publicChecks
