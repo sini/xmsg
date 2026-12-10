@@ -1507,3 +1507,168 @@ fn a_readopted_session_with_an_open_interrupt_reads_unknown_not_working() {
     );
     assert!(!report.ready_for_work);
 }
+
+/// The disk state a crash between `submit_choice`'s two phases leaves: phase one's statement
+/// committed, no phase two. It is the same in both windows (before or after the frame write).
+fn crash_after_phase_one(f: &Fixture, choice: &str) {
+    let moved = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE native_choices SET state='response_submitting' WHERE choice_id=?1 AND state='decision_recorded'",
+            [choice],
+        )
+        .unwrap();
+    assert_eq!(moved, 1);
+}
+/// A canary choice answered and then crashed mid-submit; the picked token is on disk.
+fn submitting_canary_choice(id: i64) -> (Fixture, ChoiceRecord, Canaries) {
+    let (f, record, _, canaries) = answered_canary_choice(id, 0);
+    crash_after_phase_one(&f, &record.choice_id);
+    assert_eq!(state(&f, &record.choice_id), "response_submitting");
+    assert!(journal_bytes_hold(&f, &canaries.picked_token));
+    (f, record, canaries)
+}
+/// The daemon records the generation's process gone (`mark_exited`, as `settle_runtime_exit`).
+fn reap(f: &Fixture) {
+    let mut journal = f.service.journal.lock().unwrap();
+    let observed = journal.execution("session-1", 1).unwrap().unwrap();
+    journal
+        .mark_exited(&observed.identity, observed.cursor, 104)
+        .unwrap();
+}
+/// Every stall notice sent at `now`, by its text, over four sweeps.
+fn stall_notices_at(f: &Fixture, now: i64) -> Vec<String> {
+    let mut texts = vec![];
+    for _ in 0..4 {
+        crate::teammate_stall::notify_one_at_with_liveness(
+            &f.service,
+            now,
+            &mut |_| Some(true),
+            &mut |_, text, _| {
+                texts.push(text.to_owned());
+                true
+            },
+        )
+        .unwrap();
+    }
+    texts
+}
+
+#[test]
+fn typed_choice_stop_after_phase_one_scrubs_the_answer() {
+    let (f, record, canaries) = submitting_canary_choice(110);
+    reap(&f);
+    assert_ne!(state(&f, &record.choice_id), "response_submitting");
+    assert!(!journal_bytes_hold(&f, &canaries.picked_token));
+}
+
+#[test]
+fn typed_choice_stop_after_phase_one_reads_unknown_never_not_delivered() {
+    let (f, record, _) = submitting_canary_choice(111);
+    reap(&f);
+    assert_eq!(state(&f, &record.choice_id), "unknown");
+}
+
+#[test]
+fn typed_choice_stop_before_phase_one_reads_cancelled_and_scrubs() {
+    let (f, record, _, canaries) = answered_canary_choice(112, 0);
+    assert!(journal_bytes_hold(&f, &canaries.picked_token));
+    reap(&f);
+    assert_eq!(state(&f, &record.choice_id), "cancelled");
+    assert!(!journal_bytes_hold(&f, &canaries.picked_token));
+}
+
+#[test]
+fn typed_choice_stop_with_a_pending_choice_sends_only_process_exit() {
+    let (f, record) = choice_with_lead(113);
+    reap(&f);
+    let notices = stall_notices_at(&f, 133);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("process_exit"), "{notices:?}");
+    assert_eq!(state(&f, &record.choice_id), "cancelled");
+}
+
+#[test]
+fn typed_choice_transport_loss_after_phase_one_reads_unknown() {
+    // The control: the sweep and the scrub trigger are live for an unwritten answer.
+    let (f, record, _, canaries) = answered_canary_choice(114, 0);
+    let binding = native(&f);
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .native_transport_unknown(&binding)
+        .unwrap();
+    assert_eq!(state(&f, &record.choice_id), "unknown");
+    assert!(!journal_bytes_hold(&f, &canaries.picked_token));
+
+    let (f, record, canaries) = submitting_canary_choice(115);
+    let binding = native(&f);
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .native_transport_unknown(&binding)
+        .unwrap();
+    assert_eq!(state(&f, &record.choice_id), "unknown");
+    assert!(!journal_bytes_hold(&f, &canaries.picked_token));
+}
+
+#[test]
+fn typed_choice_mode_change_after_phase_one_reads_unknown() {
+    let (f, record, canaries) = submitting_canary_choice(116);
+    let binding = native(&f);
+    let event = crate::acp::Event::ModeObserved {
+        native_session_id: binding.native_session_id.clone(),
+        mode_id: "another-mode".into(),
+    };
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .observe_native(&binding, &f.driver, &event, None, &|| Ok(104))
+        .unwrap();
+    assert_eq!(state(&f, &record.choice_id), "unknown");
+    assert!(!journal_bytes_hold(&f, &canaries.picked_token));
+}
+
+#[test]
+fn typed_choice_sites_beside_a_live_supervisor_keep_a_submitting_row() {
+    let (mut f, record, canaries) = submitting_canary_choice(117);
+    settle(&mut f, &record, "interrupted");
+    assert_eq!(state(&f, &record.choice_id), "response_submitting");
+    assert!(journal_bytes_hold(&f, &canaries.picked_token));
+
+    let (f, record, canaries) = submitting_canary_choice(118);
+    {
+        let mut journal = f.service.journal.lock().unwrap();
+        let tx = journal.db.transaction().unwrap();
+        crate::approval::disable_pending(&tx).unwrap();
+        tx.commit().unwrap();
+    }
+    assert_eq!(state(&f, &record.choice_id), "response_submitting");
+    assert!(journal_bytes_hold(&f, &canaries.picked_token));
+}
+
+#[test]
+fn typed_choice_submitting_row_is_never_submitted_again() {
+    let (mut f, record, canaries) = submitting_canary_choice(119);
+    let (sent, wire) = write_choice(&mut f, &record.choice_id, 104);
+    assert_eq!(sent, Err(ErrorCode::AlreadyConsumed));
+    assert_eq!(frames(&wire).len(), 0);
+    assert_eq!(state(&f, &record.choice_id), "unknown");
+    assert!(!journal_bytes_hold(&f, &canaries.picked_token));
+}
+
+#[test]
+fn typed_choice_restart_keeps_a_submitting_row() {
+    // Its supervisor may be alive and readopted, and still owns the row.
+    let (mut f, record, canaries) = submitting_canary_choice(120);
+    restart(&mut f);
+    assert_eq!(state(&f, &record.choice_id), "response_submitting");
+    assert!(journal_bytes_hold(&f, &canaries.picked_token));
+}

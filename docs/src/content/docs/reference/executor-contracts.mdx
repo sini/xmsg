@@ -1413,6 +1413,13 @@ choices). The request's replay digest stays, so an exact retry still returns
 the recorded receipt and a changed request under the same id is still refused
 `request_conflict`.
 
+If the runtime process dies, or its transport is lost while the answer is being
+written, the executor cannot tell whether the agent received it. The choice
+then reads `unknown` ("delivery unknown: check the session"), its answer is
+emptied, and the answer is never sent again. A recorded answer whose runtime
+stops before writing begins reads `cancelled`, as does a choice still waiting
+for an answer when its runtime stops (planned, with typed choices).
+
 ### Live events read
 
 The `events` verb is planned. It is a read-only page of one generation's
