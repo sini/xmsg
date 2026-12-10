@@ -1069,7 +1069,12 @@ The `choice_withdrawn`, `already_consumed` and `pending_mismatch` codes are
 refusals on the bare error path too: the executor returns them before it
 commits anything. After a `choose` command settles, its stored request keeps
 `answer_digest` in place of `answers`; the digests of the request cover only
-`answer_digest`, so a replayed prepare or commit gives the stored outcome.
+`answer_digest`, so a replayed prepare or commit gives the stored outcome. The
+answers leave the reservation and every intent committed for it, including one
+committed after it settled, and the store runs with `secure_delete` on, so the
+freed pages that held them are zeroed. `answer_digest` is a replay check, not a
+secret: its salt (the request digest) is stored beside it and a question has at
+most 16 options, so the answer can be recovered by guessing.
 
 #### Planned browser send
 

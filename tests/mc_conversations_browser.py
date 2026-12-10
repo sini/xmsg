@@ -550,6 +550,8 @@ def cell_choose(browser, origin, fx):
          "pending_choice": {"choice_id": "choice-live", "expires_at": NOW + 600, "selects": 2}},
         {**row, "session_id": "gone-session", "generation": 1, "turn_id": "turn-1",
          "pending_choice": {"choice_id": "choice-gone", "expires_at": NOW + 600, "selects": 1}},
+        {**row, "session_id": "closing-session", "generation": 4, "turn_id": "turn-4",
+         "pending_choice": {"choice_id": "choice-live", "expires_at": NOW + 600, "selects": 2}},
     ]
     context, page = open_page(browser, origin, fx)
     try:
@@ -588,6 +590,24 @@ def cell_choose(browser, origin, fx):
         while not [f for f in fx.frames[before:] if f.get("type") == "commit"] and time.time() < deadline:
             time.sleep(0.05)
         assert [f for f in fx.frames[before:] if f.get("type") == "commit"], "the confirm click sent no commit"
+
+        # A form read while the choice was pending is not answerable once the choice closes.
+        closing = page.locator("[data-executor-choice*='closing-session']")
+        closing.locator("[data-choice-action='answer']").click()
+        expect(closing.locator("form[data-choice-form]")).to_have_count(1)
+        sub = [f for f in fx.frames if f.get("type") == "subscribe" and f["scope"].get("kind") == "executor"
+               and f["scope"].get("node") == BOX][-1]["sub"]
+        closed = [dict(r) for r in EXECUTOR["sessions"]]
+        for r in closed:
+            if r["session_id"] == "closing-session":
+                r.pop("pending_choice")
+                r["last_choice"] = {"choice_id": "choice-live", "state": "response_submitted"}
+        fx.seq += 1
+        ws_send_text(fx.conns[-1], json.dumps({
+            "v": 1, "type": "event", "sub": sub, "seq": fx.seq, "cursor": f"{sub}_c{fx.seq}", "at": NOW_MS,
+            "delta": {"kind": "executor_changed", **{**EXECUTOR, "sessions": closed}}}))
+        expect(closing).to_contain_text("No longer pending")
+        expect(closing.locator("form, [data-choice-action='submit']")).to_have_count(0)
 
         gone = page.locator("[data-executor-choice*='gone-session']")
         gone.locator("[data-choice-action='answer']").click()

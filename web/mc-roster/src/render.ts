@@ -1426,7 +1426,10 @@ export class RosterRenderer {
         b.addEventListener("click", onClick);
         row.appendChild(b);
       };
-      if (!ui || ui.stage === "unavailable" || ui.stage === "closed" || ui.stage === "error") {
+      if ((ui?.stage === "form" || ui?.stage === "review") && !shown) {
+        // A form read while the choice was pending is never answerable once it is not the current one.
+        status("No longer pending");
+      } else if (!ui || ui.stage === "unavailable" || ui.stage === "closed" || ui.stage === "error") {
         if (shown && canAnswer && cb.onChoice) {
           const open = cb.onChoice.open;
           button("Answer", "answer", ui?.stage === "unavailable", () => open(ev.node, sess));

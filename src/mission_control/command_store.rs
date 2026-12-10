@@ -289,7 +289,7 @@ pub(super) fn transition(
 /// consumed intent in the transaction that writes the final state. Its digests cover
 /// `answer_digest`, never the values, so replay is unchanged. `None` scrubs every settled row.
 /// The store runs with `secure_delete`, so the freed pages that held the values are zeroed.
-fn scrub_choice_answers(conn: &Connection, request: Option<(&str, &str)>) -> Result<()> {
+pub(super) fn scrub_choice_answers(conn: &Connection, request: Option<(&str, &str)>) -> Result<()> {
     let (principal, request_id) = request.unzip();
     conn.execute(
         "UPDATE command_reservations
