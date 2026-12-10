@@ -21,6 +21,7 @@ message bus with durable custody across hosts and pods.
 - **Sign out after a session ends.** Sign out works even when an upgrade, an administrator or expiry has already ended the session. A page that has lost its session offers Sign in, and a page restored from the browser's back-forward cache reloads. [Sign in and sign out](#sign-in-and-sign-out).
 - **Planned Conversations view.** Mission Control will open on a conversation view: named agents and threads, a chat timeline of who messaged whom with each message's delivery state, and a detail pane that always belongs to the selection. [Conversations](#planned-conversations-view).
 - **Planned Workspace view.** Scan every session for what it needs in plain words, open a request you can decide in one click, and work in one area per session that labels the live transcript and the xmsg conversation apart. [Workspace](#planned-workspace-view).
+- **Planned session controls label.** Each session says how it was launched and why a control is missing, for example "Launched outside Mission Control: you can message it, and control it from its own terminal." for a Claude session you started in tmux. [Session controls label](#planned-session-controls-label).
 - **Planned browser send.** An owner can send a message from the Conversations view to a Claude conversation the collector observes, and follow it from sending to its receipt and the reply. [Send a message](#planned-browser-send).
 - **Planned pane view.** Owners will be able to watch an opted-in local tmux pane as read-only text in Mission Control. Anything visible in that pane, including secrets, may appear in the browser.
 
@@ -107,9 +108,13 @@ Mission Control opens on **Conversations**. The other views (**Fleet**, **Channe
   fields (endpoint ID, node, activity epoch, delivery and executor session) are under **Diagnostics**.
 - **Attachments.** The detail lists each of the session's attachments separately: transcript, prompt,
   approvals, terminal view and terminal input. When one is absent, the detail says why. For example, a
-  native session with no terminal says so and never offers keystroke input.
+  native session with no terminal says so and never offers keystroke input. With the planned
+  [session controls label](#planned-session-controls-label), the list opens with one sentence saying how
+  the session was launched, and it also lists stop, interrupt, restart and choices.
 - **Actions.** **Stop session** is enabled only for an executor-managed session on a node where your
-  grant includes stop. Otherwise it is disabled and the reason is shown next to it. When the collector
+  grant includes stop. Otherwise it is disabled and the reason is shown next to it. With the
+  [session controls label](#planned-session-controls-label), that reason is the one the session's
+  **Stop** row gives, so the button and the list cannot disagree. When the collector
   offers send and the selection is a Claude conversation, a composer under the timeline sends
   a message to it ([browser send](#planned-browser-send)). Otherwise the timeline is read-only.
 - **Keyboard and touch.** Arrow keys move through the rail, and Enter or Space selects. Focus stays
@@ -155,6 +160,38 @@ The `#live/<node>/<session>/<generation>` links still open the live view in **Fl
 Motion marks only real events: a message arriving, a delivery being confirmed and a reply landing.
 Loading history animates nothing. With the system's reduce-motion setting on, nothing animates.
 
+## Planned session controls label
+
+<Status id="mission-control.session-controls" />
+
+This label is built and tested but not yet deployed. Every Mission Control control (Stop, Approve and
+Deny) acts through the executor that runs the session. A session you started yourself, in tmux or any
+terminal, has no executor row, so Mission Control can show it and, for Claude, message it, but cannot
+stop it. The label says which case a session is in and why a control is missing.
+
+The session detail in **Conversations**, the **Fleet** session panel and the Workspace **Capabilities**
+summary open with one sentence:
+
+- **Launched outside Mission Control.** For example, a Claude session you started in tmux reads
+  "Launched outside Mission Control: you can message it, and control it from its own terminal." A
+  Codex or agy session reads "you can read it here" instead, because Mission Control sends only to
+  Claude sessions.
+- **Run by the executor on a node.** The sentence names what you can do here, for example "You can
+  stop it here." When the executor's status is stale, it says controls return when the executor reports
+  again.
+- **Cannot tell yet.** While the node's executor list is loading the sentence says it is checking.
+  When the executor is unavailable, or lists more sessions than Mission Control shows, it says it
+  cannot tell. A browser without executor status says so, and an observer reads only that observers
+  can read the session but not control it.
+
+The rows below the sentence are transcript, message, approvals, stop, interrupt, restart, choices,
+terminal view and terminal input. Each control row gives the reason it is unavailable: control it from
+the session's own terminal, the node has not turned the command on, this browser is not granted
+commands, or the execution has already ended. Interrupt, restart and choices read "Not available from
+Mission Control yet." The **Message** row gives the same reason as the read-only note under the
+conversation. The label is display only: it adds no data, verb or permission, and the executor still
+checks every command.
+
 ## Planned Workspace view
 
 <Status id="mission-control.workspace-view" />
@@ -197,7 +234,9 @@ Workspace is built to scan the fleet and act on what is waiting.
   is needed, and two sources, each labelled:
   - **Live transcript**: most sessions have none here, and the work area says why ("Not available for
     this session: …"). When one is available, it points you to the **Fleet** view.
-    **Capabilities** lists each attachment and why it is absent. Workspace never shows output or
+    **Capabilities** lists each attachment and why it is absent. With the
+    [session controls label](#planned-session-controls-label), its summary line is the sentence saying how
+    the session was launched, so it reads with the list collapsed. Workspace never shows output or
     telemetry it does not have.
   - **xmsg conversation**: messages to and from this session. An empty conversation says **No
     messages visible to you**, because your grant may not show every message.
@@ -254,7 +293,10 @@ recorded failure reason. **Stop** on a tmux session sends the
 configured quit keys first. If the pane does not exit within the executor's
 close timeout, the executor stops it and reports the fallback. Bus endpoints
 listed only in the roster are observe-only. Node detail explains when the
-executor is absent, still loading, unreachable, or refusing access.
+executor is absent, still loading, unreachable, or refusing access. With the
+[session controls label](#planned-session-controls-label), the session panel also
+says how the session was launched and lists each control with the reason it is
+absent.
 
 A fresh complete snapshot clears recovered gap notices. If an open tab
 still shows an old notice, reload it to fetch the latest snapshot.

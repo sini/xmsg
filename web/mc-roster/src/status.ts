@@ -5,7 +5,7 @@
  */
 import { formatAgeMs, plainReason } from "./projection.ts";
 import type { RosterStore } from "./projection.ts";
-import type { EndpointEntry, ExecutorAttentionBlock, ExecutorSessionRow, NodeView } from "./protocol.ts";
+import type { EndpointEntry, ExecutorAttentionBlock, ExecutorSessionRow, ExecutorVerb, NodeView } from "./protocol.ts";
 
 export type SessionStatus = "running" | "background" | "idle" | "needs_human" | "offline" | "unknown";
 
@@ -198,7 +198,114 @@ export function sessionSignal(store: RosterStore): Signal & { counts: Record<Ses
   return { state, counts, short, text: text + hint };
 }
 
-export type AttachmentCapability = "transcript" | "prompt" | "approval" | "terminal_view" | "terminal_input";
+/**
+ * How a session was launched, as far as this browser can tell. Every control verb binds only to
+ * an executor row, so this says which controls can exist. It is a browser join of the endpoint
+ * address against the node's executor list: no scope carries a launch origin.
+ */
+export type LaunchOriginKind =
+  | "observer" | "no_access" | "executor" | "no_executor" | "executor_unavailable" | "checking" | "unknown" | "external";
+
+export interface LaunchOrigin {
+  kind: LaunchOriginKind;
+  executor?: ExecutorSessionRow;
+  /** The executor view is `ok`; false for a stale or absent view. */
+  live: boolean;
+  harness: string;
+}
+
+const ENDED_STATES = ["stopped", "closed", "failed"];
+
+/** The first matching rule wins; an executor row beats a stale rejection. */
+export function launchOrigin(store: RosterStore, node: string, address: string, harness: string, viewer: boolean): LaunchOrigin {
+  const origin = (kind: LaunchOriginKind, executor?: ExecutorSessionRow, live = false) => ({ kind, executor, live, harness });
+  if (viewer) return origin("observer");
+  if (!store.capabilities.includes("executor")) return origin("no_access");
+  const view = store.executors.get(node);
+  const row = view && view.available.state !== "refused" ? view.sessions.find((r) => r.address === address) : undefined;
+  if (row) return origin("executor", row, view!.available.state === "ok");
+  const rejection = store.executorRejections.get(node);
+  if (rejection === "not_found_or_denied") return origin("no_executor");
+  if (rejection !== undefined || view?.available.state === "refused" || view?.available.state === "unreachable") {
+    return origin("executor_unavailable");
+  }
+  // An executor session can reach the bus before the executor's list carries its address.
+  if (!view || view.sessions.some((r) => r.address === null && r.harness === harness && !ENDED_STATES.includes(r.state))) {
+    return origin("checking");
+  }
+  return origin(view.truncated ? "unknown" : "external");
+}
+
+export type ControlVerb = "stop" | "interrupt" | "restart" | "decide" | "choose";
+
+const CONTROL_VERBS: ControlVerb[] = ["stop", "interrupt", "restart", "decide", "choose"];
+const VERB_PHRASE: Record<ControlVerb, string> = {
+  stop: "stop it", interrupt: "interrupt it", restart: "restart it",
+  decide: "answer its permission prompts", choose: "answer its questions",
+};
+// Verbs with a Mission Control button in this build; the others read "not yet".
+const BUILT_VERBS = new Set<ControlVerb>(["stop", "decide"]);
+
+function whereItRuns(harness: string): string {
+  return ["claude", "codex", "agy"].includes(harness) ? "its own terminal" : "where it runs";
+}
+
+/** Why `verb` is unavailable for this session, or null when it is available. A verb's row and button read this. */
+export function controlReason(verb: ControlVerb, origin: LaunchOrigin, store: RosterStore, node: string): string | null {
+  if (!origin) throw new Error("controlReason: a launch origin is required");
+  switch (origin.kind) {
+    case "external": case "no_executor": return `Not from Mission Control: ${VERB_PHRASE[verb]} from ${whereItRuns(origin.harness)}.`;
+    case "observer": return `Observers cannot ${VERB_PHRASE[verb]}.`;
+    case "no_access": return "Not granted: this browser has no executor status.";
+    case "checking": return `Checking executor status for ${node}.`;
+    case "unknown": return "Cannot tell: the executor list is truncated.";
+    case "executor_unavailable": return `Executor status unavailable for ${node}.`;
+  }
+  if (!origin.live) return `Executor status unavailable for ${node}.`;
+  if (!BUILT_VERBS.has(verb)) return "Not available from Mission Control yet.";
+  if (!store.capabilities.includes("commands")) return "Commands are not granted to this browser.";
+  if (!store.executors.get(node)?.commands?.includes(verb as ExecutorVerb)) {
+    return `${verb[0].toUpperCase()}${verb.slice(1)} is not turned on for ${node}.`;
+  }
+  if (verb === "stop" && origin.executor && ENDED_STATES.includes(origin.executor.state)) return "This execution has already ended.";
+  return null;
+}
+
+/** Why this browser cannot message the session, or null when it can. The composer's read-only note reads this. */
+export function messageReason(canSend: boolean, harness: string, sendable: boolean): string | null {
+  if (canSend && sendable) return null;
+  if (!canSend) return "This browser is not granted send.";
+  if (harness !== "claude") return "Mission Control sends only to Claude sessions so far.";
+  return "Not a conversation Mission Control can send to: no Claude session address with a current activity reading.";
+}
+
+function joinPhrases(items: string[]): string {
+  return items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`;
+}
+
+/** The one sentence shown before a session's rows: how it was launched and where it is controlled. */
+export function launchSummary(store: RosterStore, origin: LaunchOrigin, node: string, sendable: boolean): string {
+  if (!origin) throw new Error("launchSummary: a launch origin is required");
+  const where = whereItRuns(origin.harness);
+  const reach = messageReason(store.capabilities.includes("send"), origin.harness, sendable) === null
+    ? "you can message it" : "you can read it here";
+  switch (origin.kind) {
+    case "external": return `Launched outside Mission Control: ${reach}, and control it from ${where}.`;
+    case "no_executor": return `${node} has no executor connected to Mission Control: ${reach}, and control it from ${where}.`;
+    case "executor_unavailable": return `The executor on ${node} is unavailable, so Mission Control cannot tell whether it runs this session.`;
+    case "checking": return `Checking whether the executor on ${node} runs this session.`;
+    case "unknown": return `The executor on ${node} lists more sessions than Mission Control shows, so it cannot tell whether it runs this one.`;
+    case "no_access": return "This browser is not granted executor status, so it cannot tell how this session was launched.";
+    case "observer": return "Observers can read this session but not control it.";
+  }
+  if (!origin.live) return `Run by the executor on ${node}, whose status is unavailable: controls return when it reports again.`;
+  const verbs = CONTROL_VERBS.filter((v) => controlReason(v, origin, store, node) === null).map((v) => VERB_PHRASE[v]);
+  return verbs.length ? `Run by the executor on ${node}. You can ${joinPhrases(verbs)} here.`
+    : `Run by the executor on ${node}; its controls are not turned on for this node.`;
+}
+
+export type AttachmentCapability =
+  | "transcript" | "prompt" | "approval" | "stop" | "interrupt" | "restart" | "choose" | "terminal_view" | "terminal_input";
 
 export interface Attachment {
   capability: AttachmentCapability;
@@ -209,44 +316,55 @@ export interface Attachment {
 }
 
 /**
- * A session's attachments, each its own capability and each possibly absent. A native (no-PTY)
- * session has no terminal; nothing here implies keystroke control over one.
+ * A session's attachments and controls, each its own capability and each possibly absent. A native
+ * (no-PTY) session has no terminal; nothing here implies keystroke control over one.
  */
 export function sessionAttachments(store: RosterStore, opts: {
   viewer: boolean;
   harness: string;
   registered: boolean;
-  executor?: ExecutorSessionRow;
-  executorLive: boolean;
+  origin: LaunchOrigin;
+  node: string;
+  /** `conversations.ts::sendable` for this session. */
+  sendable: boolean;
   paneNode: boolean;
 }): Attachment[] {
+  // The web client is not type-checked: a caller on the old signature must fail loudly.
+  if (!opts.origin) throw new Error("sessionAttachments: a launch origin is required");
   const caps = store.capabilities;
+  const { origin, node } = opts;
+  const executor = origin.executor;
   const transcriptHarness = ["codex", "claude", "agy"].includes(opts.harness);
   const transcript = opts.viewer ? "observers do not receive transcripts"
     : !transcriptHarness ? `no transcript reader for ${opts.harness}`
     : !caps.includes("harness_transcript") ? "transcript access is not granted to this browser"
     : !opts.registered ? "waiting for a registered session" : null;
-  const approval = opts.viewer ? "observers cannot decide approvals"
-    : !opts.executor ? "approvals are decided only for executor-managed sessions"
-    : !caps.includes("commands") ? "commands are not granted to this browser"
-    : !opts.executorLive ? "executor status unavailable" : null;
-  const tmux = opts.executor?.backend === "tmux";
+  const message = origin.kind === "observer" ? "Observers cannot message sessions"
+    : messageReason(caps.includes("send"), origin.harness, opts.sendable);
+  const tmux = executor?.backend === "tmux";
   const terminalView = opts.viewer ? "observers cannot view terminals"
-    : !opts.executor ? "not executor-managed: no terminal attachment"
+    : !executor ? "not executor-managed: no terminal attachment"
     : !tmux ? "native session: it has no terminal"
     : !caps.includes("pane_view") || !opts.paneNode ? "terminal view is not granted for this node"
-    : !opts.executorLive ? "executor status unavailable" : null;
+    : !origin.live ? "executor status unavailable" : null;
+  const control = (capability: AttachmentCapability, verb: ControlVerb, label: string, availableNote: string): Attachment => {
+    const reason = controlReason(verb, origin, store, node);
+    return { capability, label, available: reason === null, note: reason ?? availableNote };
+  };
   return [
     { capability: "transcript", label: "Transcript", available: transcript === null,
       note: transcript ?? "recorded harness history, read from its node on request" },
-    { capability: "prompt", label: "Prompt", available: false,
-      note: "Mission Control has no browser send for this session" },
-    { capability: "approval", label: "Approvals", available: approval === null,
-      note: approval ?? "approve or deny pending tool requests" },
+    { capability: "prompt", label: "Message", available: message === null,
+      note: message ?? "Send a message from Mission Control" },
+    control("approval", "decide", "Approvals", "Approve or deny its tool requests in Requests"),
+    control("stop", "stop", "Stop", "Stop this execution"),
+    control("interrupt", "interrupt", "Interrupt", ""),
+    control("restart", "restart", "Restart", ""),
+    control("choose", "choose", "Choices", ""),
     { capability: "terminal_view", label: "Terminal view", available: terminalView === null,
       note: terminalView ?? "read-only terminal snapshot" },
     { capability: "terminal_input", label: "Terminal input", available: false,
-      note: !opts.executor ? "no terminal attachment is known for this session"
+      note: !executor ? "no terminal attachment is known for this session"
         : !tmux ? "native session: no keystroke input exists"
         : "not available: terminal input needs an owner input lease" },
   ];

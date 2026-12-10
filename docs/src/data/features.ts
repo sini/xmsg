@@ -779,6 +779,14 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		evidence: [{ path: 'web/mc-roster/src/workspace.ts', anchor: 'export class WorkspaceView' }],
 		note: 'Reads the existing session, activity and message data. Adds no server verb or grant.',
 	},
+	'mission-control.session-controls': {
+		id: 'mission-control.session-controls',
+		title: 'Mission Control session controls label',
+		owner: 'sini',
+		plannedSince: '2026-12-10',
+		evidence: [{ path: 'web/mc-roster/src/status.ts', anchor: 'export function launchOrigin(' }],
+		note: 'Says how each session was launched and why a control is missing. Display only: adds no server verb or grant.',
+	},
 	'mission-control.executor-commands': {
 		id: 'mission-control.executor-commands',
 		title: 'Mission Control dispatch and stop on the local executor',

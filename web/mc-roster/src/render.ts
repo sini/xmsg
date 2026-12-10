@@ -17,11 +17,12 @@ import type { TreeSelection } from "./session-panel.ts";
 import type { ChannelMessageRow, ChannelRow } from "./projection.ts";
 import type { EndpointEntry, ExecutorSessionRow, ExecutorView, HarnessPage, HarnessText, NodeView } from "./protocol.ts";
 import { STALL_LABELS } from "./protocol.ts";
-import { ConversationsView, statusDot, type Agent, type ConversationCallbacks, type SendView } from "./conversations.ts";
-import { attachmentList, WorkspaceView } from "./workspace.ts";
+import { ConversationsView, sendable, statusDot, type Agent, type ConversationCallbacks, type SendView } from "./conversations.ts";
+import { attachmentList, launchLine, WorkspaceView } from "./workspace.ts";
 import type { RouteSelection, View } from "./route.ts";
 import {
-  busConnection, describeStatus, executorStatus, feedSignal, formatAttentionBlocked, nodeSignal, sessionAttachments, sessionSignal,
+  busConnection, controlReason, describeStatus, executorStatus, feedSignal, formatAttentionBlocked, launchOrigin, nodeSignal,
+  sessionAttachments, sessionSignal, type LaunchOrigin,
 } from "./status.ts";
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -624,9 +625,11 @@ export class RosterRenderer {
     }
 
     box.appendChild(el("h4", undefined, "Attached to this session"));
-    box.appendChild(attachmentList(sessionAttachments(store, {
+    const origin = launchOrigin(store, agent.node, agent.id, agent.harness, this.viewer);
+    const canMessage = sendable(agent);
+    box.append(launchLine(store, origin, agent.node, canMessage), attachmentList(sessionAttachments(store, {
       viewer: this.viewer, harness: agent.harness, registered: agent.entry.descriptor.state === "registered",
-      executor, executorLive, paneNode: cb.paneNodes.has(agent.node),
+      origin, node: agent.node, sendable: canMessage, paneNode: cb.paneNodes.has(agent.node),
     })));
 
     box.appendChild(el("h4", undefined, "Actions"));
@@ -648,14 +651,12 @@ export class RosterRenderer {
       }
       actions.appendChild(wrap);
     };
-    const ended = executor && ["stopped", "closed", "failed"].includes(executor.state);
-    const stopReason = !executor ? "Not executor-managed: Mission Control cannot stop this session."
-      : ended ? "This execution has already ended."
-      : !executorCommandEnabled(store, agent.node, "stop") ? "Your grant does not include stop on this node."
-      : cb.command ? "Another command is in progress." : null;
-    action("Stop session", stopReason, executor ? () => cb.onPrepare({
+    // The row's predicate, plus the one transient a button has on its own.
+    const stopReason = controlReason("stop", origin, store, agent.node) ?? (cb.command ? "Another command is in progress." : null);
+    const stopRow = origin.executor;
+    action("Stop session", stopReason, stopRow ? () => cb.onPrepare({
       verb: "stop",
-      target: { node: agent.node, selector: { kind: "execution", session_id: executor.session_id, generation: executor.generation } },
+      target: { node: agent.node, selector: { kind: "execution", session_id: stopRow.session_id, generation: stopRow.generation } },
       params: {},
     }) : undefined);
     const fleet = el("button", "mc-btn", "Open in Fleet view");
@@ -1580,6 +1581,17 @@ export class RosterRenderer {
         panel.appendChild(this.renderAttachCommand(executor.attach_command));
       }
     }
+    // An endpoint selection joins on its address, so an executor session shows as one either way.
+    const origin: LaunchOrigin = descriptor && data.address
+      ? launchOrigin(store, node.node, data.address, descriptor.harness, this.viewer)
+      : { kind: "executor", executor, live: data.executorLive, harness: executor!.harness };
+    const canMessage = descriptor && data.endpoint
+      ? sendable({ id: descriptor.id, harness: descriptor.harness, node: node.node, entry: data.endpoint } as Agent) : false;
+    panel.append(el("h3", undefined, "Attached to this session"), launchLine(store, origin, node.node, canMessage),
+      attachmentList(sessionAttachments(store, {
+        viewer: this.viewer, harness: origin.harness, registered: descriptor?.state === "registered",
+        origin, node: node.node, sendable: canMessage, paneNode: cb.paneNodes.has(node.node),
+      })));
     const publicOverride = cb.renderPublicOverride?.();
     if (publicOverride) panel.appendChild(publicOverride);
     const context = !this.viewer && descriptor?.context;

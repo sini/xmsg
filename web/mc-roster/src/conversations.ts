@@ -9,7 +9,7 @@ import type { EndpointEntry } from "./protocol.ts";
 import type { RouteSelection } from "./route.ts";
 import { hostGroup } from "./tree.ts";
 import {
-  describeStatus, endpointStatus, formatWhen, nodeIsStale, STATUS_RANK, type StatusReading,
+  describeStatus, endpointStatus, formatWhen, messageReason, nodeIsStale, STATUS_RANK, type StatusReading,
 } from "./status.ts";
 
 /** Must match the drawer breakpoint in mc-roster.css. */
@@ -319,7 +319,10 @@ export class ConversationsView {
   ): HTMLElement | null {
     if (!cb.viewer && agent && cb.canSend && cb.onSend && sendable(agent)) return this.renderComposer(agent, allRows, cb, label);
     if (cb.viewer || !selected) return null;
-    const note = el("p", "mc-readonly-note", "Read-only: sending from Mission Control is not available yet.");
+    // The same reason the session's Message row gives, so the two cannot disagree.
+    const canSend = Boolean(cb.canSend && cb.onSend);
+    const note = el("p", "mc-readonly-note", `Read-only: ${agent ? messageReason(canSend, agent.harness, sendable(agent))
+      : "sending from Mission Control is not available yet."}`);
     note.dataset.composer = "";
     return note;
   }

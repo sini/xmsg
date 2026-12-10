@@ -378,7 +378,7 @@ def cell_composer_owner_claude(browser, origin, fx):
             agent(page, node, eid).click()
             expect(page.locator(".mc-ws-pane form[data-composer='send'], .mc-ws-pane textarea")).to_have_count(0)
             expect(page.locator(".mc-ws-pane [data-composer]")).to_have_text(
-                "Read-only: sending from Mission Control is not available yet.")
+                "Read-only: Mission Control sends only to Claude sessions so far.")
         assert not page.errors, page.errors
     finally:
         fx.send_mode = None
@@ -690,7 +690,40 @@ def screenshots(browser, origin, fx, out: Path, prefix: str):
     fx.send_mode = None
 
 
+def _rows(scope):
+    return scope.locator("[data-capability]").evaluate_all(
+        "els => els.map(e => [e.dataset.capability, e.dataset.available, e.textContent])")
+
+
+def cell_capabilities_origin(browser, origin, fx):
+    """W1: the launch-origin sentence reads with Capabilities collapsed, over the same rows as Conversations."""
+    for node, eid, kind, sentence in (
+        (BOX, BUILD, "executor", f"Run by the executor on {BOX}. You can stop it here."),
+        (WS1, ORCH, "external",
+         "Launched outside Mission Control: you can read it here, and control it from its own terminal."),
+    ):
+        context, page = open_page(browser, origin, f"#/workspace/agent/{node}/{eid}")
+        try:
+            pane_is(page, node, eid)
+            caps = page.locator(".mc-ws-pane details.mc-ws-caps")
+            expect(caps).not_to_have_attribute("open", "")
+            line = caps.locator("summary [data-launch-origin]")
+            expect(line).to_have_attribute("data-launch-origin", kind)
+            expect(line).to_have_text(sentence)
+            expect(line).to_be_visible()
+            caps.locator("summary").click()
+            workspace_rows = _rows(caps)
+            page.goto(f"{origin}/#/conversations/agent/{node}/{eid}", wait_until="domcontentloaded")
+            detail = page.locator("[data-agent-detail]")
+            expect(detail.locator("[data-launch-origin]")).to_have_text(sentence)
+            assert _rows(detail) == workspace_rows, (eid, _rows(detail), workspace_rows)
+            assert len(workspace_rows) == 9, workspace_rows
+        finally:
+            context.close()
+
+
 CELLS = [
+    ("W1 Capabilities: the launch origin reads while collapsed, over the Conversations rows", cell_capabilities_origin),
     ("selection is shared with Conversations and Fleet through the URL", cell_shared_selection),
     ("host workspace and session are kept across views", cell_host_kept),
     ("the list says what each session needs, in plain words, with freshness", cell_needs_in_list),

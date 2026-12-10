@@ -3,14 +3,13 @@
  * work in one focused pane. It reads the same projection and the same URL selection as
  * Conversations, and reuses its timeline and composer; it adds no data, no verb and no permission.
  */
-import { el, listAgents, statusDot, type Agent, type ConversationCallbacks, type ConversationsView } from "./conversations.ts";
+import { el, listAgents, sendable, statusDot, type Agent, type ConversationCallbacks, type ConversationsView } from "./conversations.ts";
 import { formatAgeMs } from "./projection.ts";
 import type { ChannelMessageRow, RosterStore } from "./projection.ts";
-import type { ExecutorSessionRow } from "./protocol.ts";
 import type { RouteSelection, View } from "./route.ts";
 import {
-  describeStatus, endpointStatus, executorStatus, formatAttentionBlocked, formatWhen, sessionAttachments, STATUS_TEXT,
-  type Attachment,
+  describeStatus, endpointStatus, executorStatus, formatAttentionBlocked, formatWhen, launchOrigin, launchSummary,
+  sessionAttachments, STATUS_TEXT, type Attachment, type LaunchOrigin,
 } from "./status.ts";
 
 const MAX_TABS = 8;
@@ -105,6 +104,15 @@ export function needOf(agent: Agent, blocker: Blocker | null, viewer: boolean): 
     case "offline": return agent.status.label === "ended" ? { need: "ended", text: "Ended" } : { need: "lost", text: "Lost contact" };
     default: return { need: "unknown", text: "No activity reported" };
   }
+}
+
+/** The launch-origin sentence shown before a session's rows. */
+export function launchLine(
+  store: RosterStore, origin: LaunchOrigin, node: string, canMessage: boolean, tag: "p" | "span" = "p",
+): HTMLElement {
+  const line = el(tag, "mc-launch-origin", launchSummary(store, origin, node, canMessage));
+  line.dataset.launchOrigin = origin.kind;
+  return line;
 }
 
 export function attachmentList(attachments: readonly Attachment[]): HTMLElement {
@@ -559,7 +567,7 @@ export class WorkspaceView {
     pane.appendChild(head);
 
     if (blocker) pane.appendChild(this.renderRequest(agent, blocker, cb));
-    pane.appendChild(this.renderTranscriptSource(store, agent, executor, executorLive, cb));
+    pane.appendChild(this.renderTranscriptSource(store, agent, cb));
 
     const thread = el("section", "mc-ws-thread mc-convo-main");
     thread.setAttribute("aria-label", "xmsg conversation");
@@ -618,13 +626,15 @@ export class WorkspaceView {
    * here, and the pane says so: it never shows output or telemetry it does not have.
    */
   private renderTranscriptSource(
-    store: RosterStore, agent: Agent, executor: ExecutorSessionRow | undefined, executorLive: boolean, cb: WorkspaceCallbacks,
+    store: RosterStore, agent: Agent, cb: WorkspaceCallbacks,
   ): HTMLElement {
     const box = el("section", "mc-ws-attach");
     box.dataset.source = "transcript";
+    const origin = launchOrigin(store, agent.node, agent.id, agent.harness, cb.viewer);
+    const canMessage = sendable(agent);
     const atts = sessionAttachments(store, {
       viewer: cb.viewer, harness: agent.harness, registered: agent.entry.descriptor.state === "registered",
-      executor, executorLive, paneNode: cb.paneNodes.has(agent.node),
+      origin, node: agent.node, sendable: canMessage, paneNode: cb.paneNodes.has(agent.node),
     });
     const viewable = atts.filter((a) => a.available && (a.capability === "transcript" || a.capability === "terminal_view"));
     box.appendChild(el("h3", "mc-ws-source", "Live transcript"));
@@ -642,7 +652,10 @@ export class WorkspaceView {
       box.appendChild(open);
     }
     const details = el("details", "mc-ws-caps");
-    details.appendChild(el("summary", undefined, "Capabilities"));
+    // The sentence is the summary's text, so it reads with the list collapsed.
+    const summary = el("summary", undefined, "Capabilities: ");
+    summary.appendChild(launchLine(store, origin, agent.node, canMessage, "span"));
+    details.appendChild(summary);
     details.appendChild(attachmentList(atts));
     box.appendChild(details);
     return box;

@@ -1382,3 +1382,136 @@ test("workspace: agents group by host then node in roster order; a selection res
   assert.equal(workspaceAgent(store, agents, { kind: "thread", thread: "t:x" }, false), undefined);
   assert.equal(workspaceAgent(store, agents, null, false), undefined);
 });
+
+// Launch origin and the session control rows: every fixture is a hand-built store on node "n".
+function originFixture({ view, rejection, caps = ["executor", "commands", "harness_transcript", "send"] } = {}) {
+  const store = new RosterStore();
+  store.capabilities = caps;
+  if (view) store.executors.set("n", view);
+  if (rejection) store.executorRejections.set("n", rejection);
+  return store;
+}
+const originRow = (extra = {}) => ({
+  session_id: "s1", generation: 1, team_id: "t", harness: "claude", repo_identity: "r", base_revision: "a".repeat(40),
+  state: "working", ready: true, address: "a@n", observed_at: 5, backend: "tmux",
+  attention: { state: "unknown", stop_reason: null, not_supported: [], refused_permissions: 0 }, ...extra,
+});
+const originView = (state, commands, sessions = [originRow()], extra = {}) => ({
+  node: "n", delivery: "live", observed_at: 1, available: state === "refused" ? { state, code: "x" } : { state },
+  truncated: false, sessions, templates: [], commands, ...extra,
+});
+async function originRows(store, address, { harness = "claude", viewer = false, sendable = false } = {}) {
+  const { launchOrigin, sessionAttachments } = await import("../web/mc-roster/src/status.ts");
+  const origin = launchOrigin(store, "n", address, harness, viewer);
+  const rows = sessionAttachments(store, { viewer, harness, registered: true, origin, node: "n", sendable, paneNode: false });
+  return { origin, rows, row: (cap) => rows.find((r) => r.capability === cap) };
+}
+
+test("L1 launch origin: each rule yields its kind, and an executor row beats a stale rejection", async () => {
+  const { launchOrigin } = await import("../web/mc-roster/src/status.ts");
+  const kind = (store, address = "a@n", viewer = false, harness = "claude") => launchOrigin(store, "n", address, harness, viewer).kind;
+  const ok = originView("ok", ["stop", "decide"]);
+  assert.equal(kind(originFixture({ view: ok }), "a@n", true), "observer");
+  assert.equal(kind(originFixture({ view: ok, caps: ["commands"] })), "no_access");
+  assert.equal(kind(originFixture({ view: ok })), "executor");
+  assert.equal(kind(originFixture({ view: ok, rejection: "not_found_or_denied" })), "executor", "rule 3 before rule 4");
+  assert.equal(kind(originFixture({ rejection: "not_found_or_denied" })), "no_executor");
+  assert.equal(kind(originFixture({ rejection: "unavailable" })), "executor_unavailable");
+  assert.equal(kind(originFixture({ view: originView("refused", [], [originRow()]) })), "executor_unavailable");
+  assert.equal(kind(originFixture({ view: originView("unreachable", [], []) })), "executor_unavailable");
+  assert.equal(kind(originFixture({})), "checking");
+  assert.equal(kind(originFixture({ view: originView("ok", [], [originRow({ address: null })]) }), "b@n"), "checking");
+  assert.equal(kind(originFixture({ view: originView("ok", [], [originRow({ address: null, state: "stopped" })]) }), "b@n"), "external");
+  assert.equal(kind(originFixture({ view: originView("ok", [], [originRow({ address: null })]) }), "b@n", false, "codex"), "external");
+  assert.equal(kind(originFixture({ view: originView("ok", [], [], { truncated: true }) }), "b@n"), "unknown");
+  assert.equal(kind(originFixture({ view: originView("ok", [], []) }), "b@n"), "external");
+});
+
+test("L2 not loaded: an executor session whose node view has not arrived reads Checking, never external", async () => {
+  const { origin, rows } = await originRows(originFixture({}), "a@n");
+  assert.equal(origin.kind, "checking");
+  for (const cap of ["approval", "stop", "interrupt", "restart", "choose"]) {
+    const r = rows.find((x) => x.capability === cap);
+    assert.deepEqual([r.available, r.note], [false, "Checking executor status for n."], cap);
+  }
+});
+
+test("L3 decide follows node config: Approvals is unavailable when the node does not offer decide", async () => {
+  const { row } = await originRows(originFixture({ view: originView("ok", ["dispatch", "stop"]) }), "a@n");
+  assert.deepEqual([row("approval").available, row("approval").note], [false, "Decide is not turned on for n."]);
+  const on = await originRows(originFixture({ view: originView("ok", ["decide"]) }), "a@n");
+  assert.deepEqual([on.row("approval").available, on.row("approval").note], [true, "Approve or deny its tool requests in Requests"]);
+});
+
+test("L4 message agrees with the composer: send capability, harness and sendable each decide", async () => {
+  const { messageReason } = await import("../web/mc-roster/src/status.ts");
+  const view = originView("ok", ["decide"]);
+  const sendableClaude = await originRows(originFixture({ view }), "a@n", { sendable: true });
+  assert.deepEqual([sendableClaude.row("prompt").label, sendableClaude.row("prompt").available], ["Message", true]);
+  const noSend = await originRows(originFixture({ view, caps: ["executor", "commands"] }), "a@n", { sendable: true });
+  assert.equal(noSend.row("prompt").note, "This browser is not granted send.");
+  const codex = await originRows(originFixture({ view: originView("ok", [], []) }), "b@n", { harness: "codex" });
+  assert.equal(codex.row("prompt").note, "Mission Control sends only to Claude sessions so far.");
+  const notConversation = await originRows(originFixture({ view }), "a@n");
+  assert.match(notConversation.row("prompt").note, /^Not a conversation Mission Control can send to/);
+  assert.equal(messageReason(true, "claude", false), notConversation.row("prompt").note, "the composer note reads the same function");
+});
+
+test("L5 external summary: the sentence says message or read by what this browser can send", async () => {
+  const { launchSummary, launchOrigin } = await import("../web/mc-roster/src/status.ts");
+  const store = originFixture({ view: originView("ok", [], []) });
+  assert.equal(launchSummary(store, launchOrigin(store, "n", "b@n", "claude", false), "n", true),
+    "Launched outside Mission Control: you can message it, and control it from its own terminal.");
+  assert.equal(launchSummary(store, launchOrigin(store, "n", "b@n", "codex", false), "n", false),
+    "Launched outside Mission Control: you can read it here, and control it from its own terminal.");
+  assert.equal(launchSummary(store, launchOrigin(store, "n", "b@n", "pi", false), "n", false),
+    "Launched outside Mission Control: you can read it here, and control it from where it runs.");
+  const nx = originFixture({ rejection: "not_found_or_denied" });
+  assert.equal(launchSummary(nx, launchOrigin(nx, "n", "b@n", "claude", false), "n", true),
+    "n has no executor connected to Mission Control: you can message it, and control it from its own terminal.");
+});
+
+test("L6 unbuilt verbs: interrupt, restart and choose are listed and unavailable", async () => {
+  const live = await originRows(originFixture({ view: originView("ok", ["stop", "decide"]) }), "a@n");
+  for (const cap of ["interrupt", "restart", "choose"]) {
+    assert.deepEqual([live.row(cap).available, live.row(cap).note], [false, "Not available from Mission Control yet."], cap);
+  }
+  const external = await originRows(originFixture({ view: originView("ok", [], []) }), "b@n");
+  assert.equal(external.row("interrupt").note, "Not from Mission Control: interrupt it from its own terminal.");
+  assert.equal(external.row("choose").note, "Not from Mission Control: answer its questions from its own terminal.");
+  assert.deepEqual(live.rows.map((r) => r.capability),
+    ["transcript", "prompt", "approval", "stop", "interrupt", "restart", "choose", "terminal_view", "terminal_input"]);
+});
+
+test("L7 truncated: an executor list with more sessions than shown reads unknown, not external", async () => {
+  const { origin, row } = await originRows(originFixture({ view: originView("ok", ["stop"], [], { truncated: true }) }), "b@n");
+  assert.equal(origin.kind, "unknown");
+  assert.equal(row("stop").note, "Cannot tell: the executor list is truncated.");
+});
+
+test("L8 stale: a stale executor view keeps the origin but no control", async () => {
+  const { origin, row } = await originRows(originFixture({ view: originView("unreachable", ["stop", "decide"]) }), "a@n");
+  assert.deepEqual([origin.kind, origin.live], ["executor", false]);
+  for (const cap of ["stop", "approval"]) {
+    assert.deepEqual([row(cap).available, row(cap).note], [false, "Executor status unavailable for n."], cap);
+  }
+});
+
+test("L9 observer: the observer sentence, and no row names an executor, node config or origin", async () => {
+  const { launchSummary } = await import("../web/mc-roster/src/status.ts");
+  const store = originFixture({ view: originView("ok", ["stop", "decide"], [], { truncated: true }) });
+  const { origin, rows } = await originRows(store, "b@n", { viewer: true });
+  assert.equal(origin.kind, "observer");
+  assert.equal(launchSummary(store, origin, "n", false), "Observers can read this session but not control it.");
+  for (const r of rows) {
+    assert.equal(r.available, false, r.capability);
+    assert.doesNotMatch(r.note, /executor|turned on|launched|Mission Control can send/i, r.capability);
+  }
+});
+
+test("session rows: a caller without a launch origin fails loudly", async () => {
+  const { sessionAttachments } = await import("../web/mc-roster/src/status.ts");
+  assert.throws(() => sessionAttachments(originFixture({}), {
+    viewer: false, harness: "claude", registered: true, executor: undefined, executorLive: false, paneNode: false,
+  }), /launch origin is required/);
+});

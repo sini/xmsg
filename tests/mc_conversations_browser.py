@@ -114,6 +114,9 @@ class Fixture:
         # Browser send: None offers no `send`; "admit" and "refuse" answer a commit that way.
         self.send_mode = None
         self.viewer = False
+        # Capabilities the hello withholds, and an error code that refuses the buildbox executor scope.
+        self.drop_caps = []
+        self.executor_reject = None
         self.prepared = {}
 
     def shell(self) -> bytes:
@@ -139,8 +142,8 @@ class Fixture:
         if t == "hello":
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "hello", "re": msg["id"], "protocol": 1,
-                "capabilities": ["observe", "activity", "executor", "commands", "transcript", "message_body"]
-                + (["send"] if self.send_mode else []),
+                "capabilities": [c for c in ["observe", "activity", "executor", "commands", "transcript", "message_body"]
+                                 + (["send"] if self.send_mode else []) if c not in self.drop_caps],
                 "connection": "c_1", "actor": {"principal": "p_1", "display": "owner", "class": "browser"},
                 "lease_expires_at": NOW_MS + 600000, "server_at": NOW_MS,
                 "limits": {"max_client_message_bytes": 16384, "max_server_message_bytes": 262144,
@@ -192,6 +195,10 @@ class Fixture:
                                  "selector": msg["target"]["selector"], "params": []}}))
         elif t == "subscribe":
             kind = msg["scope"]["kind"]
+            if kind == "executor" and msg["scope"]["node"] == BOX and self.executor_reject:
+                ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"], "code": self.executor_reject,
+                                               "fatal": False}))
+                return
             ws_send_text(conn, json.dumps({"v": 1, "type": "subscribed", "re": msg["id"], "sub": msg["sub"],
                                            "mode": "snapshot", "stream_epoch": "e1"}))
             snap = {"v": 1, "type": "snapshot", "sub": msg["sub"], "part": 0, "final": True, "stream_epoch": "e1",
@@ -209,6 +216,8 @@ class Fixture:
                 ]
             elif kind == "executor":
                 node = msg["scope"]["node"]
+                if node == BOX and EXECUTOR is None:
+                    return  # subscribed, but the executor's first snapshot has not arrived
                 snap["executor"] = EXECUTOR if node == BOX else {**EXECUTOR, "node": node, "sessions": [], "commands": []}
             ws_send_text(conn, json.dumps(snap))
 
@@ -396,11 +405,12 @@ def cell_actions(browser, origin, fx):
     context, page = open_page(browser, origin, fx)
     try:
         agent_button(page, "xmsg-design-2a").click()
-        expect(page.locator("[data-composer]")).to_have_text("Read-only: sending from Mission Control is not available yet.")
+        expect(page.locator("[data-composer]")).to_have_text("Read-only: This browser is not granted send.")
         expect(page.locator("textarea, [data-action='Send a message']")).to_have_count(0)
         stop = page.locator("[data-action='Stop session']")
         expect(stop).to_be_disabled()
-        expect(page.locator("#" + stop.get_attribute("aria-describedby"))).to_contain_text("Not executor-managed")
+        expect(page.locator("#" + stop.get_attribute("aria-describedby"))).to_have_text(
+            "Not from Mission Control: stop it from its own terminal.")
         expect(page.locator("[data-capability='terminal_input']")).to_have_attribute("data-available", "false")
         agent_button(page, "nix-config-b5").click()
         expect(page.locator("[data-action='Stop session']")).to_be_enabled()
@@ -657,7 +667,7 @@ def cell_send_not_offered(browser, origin, fx):
     context, page = open_page(browser, origin, fx)
     try:
         agent_button(page, "xmsg-design-2a").click()
-        expect(page.locator("[data-composer]")).to_have_text("Read-only: sending from Mission Control is not available yet.")
+        expect(page.locator("[data-composer]")).to_have_text("Read-only: This browser is not granted send.")
     finally:
         context.close()
     fx.send_mode = "admit"
@@ -666,9 +676,116 @@ def cell_send_not_offered(browser, origin, fx):
         page.locator(".mc-convo-rail [data-agent]").filter(has_text="agy session").click()
         expect(page.locator("form[data-composer='send']")).to_have_count(0)
         agent_button(page, "docs-review-c1").click()
-        expect(page.locator("[data-composer]")).to_have_text("Read-only: sending from Mission Control is not available yet.")
+        expect(page.locator("[data-composer]")).to_have_text("Read-only: Mission Control sends only to Claude sessions so far.")
+        expect(page.locator("[data-capability='prompt']")).to_contain_text("Mission Control sends only to Claude sessions so far.")
     finally:
         fx.send_mode = None
+        context.close()
+
+
+def _executor_variant(**changes):
+    return {**EXECUTOR, **changes}
+
+
+def _session_row(**changes):
+    return {**EXECUTOR["sessions"][0], **changes}
+
+
+# Each launch-origin fixture on the buildbox Codex session: (name, fixture settings, origin, Stop note).
+# `None` as the note means Stop is available; an absent executor snapshot is the "not loaded yet" case.
+ORIGIN_FIXTURES = [
+    ("external", {"executor": _executor_variant(sessions=[])}, "external",
+     "Not from Mission Control: stop it from its own terminal."),
+    ("executor, stop turned on", {}, "executor", None),
+    ("executor, only decide turned on", {"executor": _executor_variant(commands=["decide"])}, "executor",
+     f"Stop is not turned on for {BOX}."),
+    ("executor, ended", {"executor": _executor_variant(sessions=[_session_row(state="stopped")])}, "executor",
+     "This execution has already ended."),
+    ("executor, stale", {"executor": _executor_variant(available={"state": "unreachable"})}, "executor",
+     f"Executor status unavailable for {BOX}."),
+    ("executor unavailable", {"executor": _executor_variant(available={"state": "unreachable"}, sessions=[])},
+     "executor_unavailable", f"Executor status unavailable for {BOX}."),
+    ("no executor", {"reject": "not_found_or_denied"}, "no_executor",
+     "Not from Mission Control: stop it from its own terminal."),
+    ("not loaded", {"executor": None}, "checking", f"Checking executor status for {BOX}."),
+    ("unaddressed executor row", {"executor": _executor_variant(sessions=[_session_row(address=None, ready=False)])},
+     "checking", f"Checking executor status for {BOX}."),
+    ("truncated", {"executor": _executor_variant(sessions=[], truncated=True)}, "unknown",
+     "Cannot tell: the executor list is truncated."),
+    ("no executor status", {"drop": ["executor"]}, "no_access", "Not granted: this browser has no executor status."),
+    ("observer", {"viewer": True}, "observer", "Observers cannot stop it."),
+]
+
+
+class _origin_fixture:
+    def __init__(self, fx, settings):
+        self.fx, self.settings = fx, settings
+
+    def __enter__(self):
+        global EXECUTOR
+        self.saved = EXECUTOR
+        EXECUTOR = self.settings.get("executor", EXECUTOR)
+        self.fx.executor_reject = self.settings.get("reject")
+        self.fx.drop_caps = self.settings.get("drop", [])
+        self.fx.viewer = self.settings.get("viewer", False)
+
+    def __exit__(self, *_):
+        global EXECUTOR
+        EXECUTOR = self.saved
+        self.fx.executor_reject, self.fx.drop_caps, self.fx.viewer = None, [], False
+
+
+def cell_one_predicate(browser, origin, fx):
+    """L10: with no command in flight, the Stop button and the Stop row give one answer for every origin."""
+    for name, settings, kind, note in ORIGIN_FIXTURES:
+        with _origin_fixture(fx, settings):
+            context = browser.new_context()
+            try:
+                page = context.new_page()
+                errors = []
+                page.on("pageerror", lambda e: errors.append(str(e)))
+                # An observer has no Conversations view and no Stop button: its rows are read in Fleet.
+                view = "fleet" if fx.viewer else "conversations"
+                page.goto(f"{origin}/#/{view}/agent/{BOX}/{BUILD}", wait_until="domcontentloaded")
+                detail = page.locator("[data-session-panel='endpoint']" if fx.viewer else "[data-agent-detail]")
+                try:
+                    expect(detail.locator("[data-launch-origin]")).to_have_attribute("data-launch-origin", kind)
+                except AssertionError as e:
+                    raise AssertionError(f"{name}: {e}") from e
+                row = detail.locator("[data-capability='stop']")
+                stop = detail.locator("[data-action='Stop session']")
+                if note is None:
+                    expect(row).to_have_attribute("data-available", "true")
+                    expect(stop).to_be_enabled()
+                    continue
+                expect(row).to_have_attribute("data-available", "false")
+                expect(row.locator(".mc-muted")).to_have_text(note)
+                if fx.viewer:
+                    expect(stop).to_have_count(0)
+                    continue
+                expect(stop).to_be_disabled()
+                why = page.locator("#" + stop.get_attribute("aria-describedby"))
+                assert why.inner_text() == row.locator(".mc-muted").inner_text(), (name, why.inner_text())
+                assert not errors, (name, errors)
+            finally:
+                context.close()
+
+
+def cell_fleet_endpoint_join(browser, origin, fx):
+    """L12: the Fleet panel for an endpoint selection of an executor session finds its executor row."""
+    context = browser.new_context()
+    try:
+        page = context.new_page()
+        page.goto(f"{origin}/#/fleet/agent/{BOX}/{BUILD}", wait_until="domcontentloaded")
+        panel = page.locator("[data-session-panel='endpoint']")
+        expect(panel.locator("h2")).to_have_text("nix-config-b5")
+        expect(panel.locator("[data-launch-origin]")).to_have_attribute("data-launch-origin", "executor")
+        expect(panel.locator("[data-launch-origin]")).to_have_text(f"Run by the executor on {BOX}. You can stop it here.")
+        expect(panel.locator("[data-capability='stop']")).to_have_attribute("data-available", "true")
+        page.goto(f"{origin}/#/fleet/agent/{WS1}/{ORCH}", wait_until="domcontentloaded")
+        expect(page.locator("[data-session-panel='endpoint'] [data-launch-origin]")).to_have_attribute(
+            "data-launch-origin", "external")
+    finally:
         context.close()
 
 
@@ -688,6 +805,8 @@ CELLS = [
     ("send: a refusal is rendered", cell_send_refused),
     ("send: a viewer gets no composer", cell_send_viewer),
     ("send: no server capability, or not a conversation, keeps it read-only", cell_send_not_offered),
+    ("L10 one predicate: the Stop button and its row agree for every launch origin", cell_one_predicate),
+    ("L12 Fleet: an endpoint selection of an executor session reads its executor origin", cell_fleet_endpoint_join),
 ]
 
 
