@@ -1640,7 +1640,9 @@ fn executor_refusal(code: String, durable_denial: bool) -> ExecutorOutcome {
         | "deadline_expired"
         | "malformed_frame"
         | "approval_channel_required"
-        | "credential_denied" => refused("executor_refused", Some(code)),
+        | "credential_denied"
+        // Returned before the admission transaction: nothing was written, so it can be retried.
+        | "journal_busy" => refused("executor_refused", Some(code)),
         _ if durable_denial => refused("executor_refused", Some(bound_str(&code))),
         _ => ExecutorOutcome::EffectUnknown,
     }
@@ -2545,6 +2547,43 @@ mod tests {
                 expected
             );
         }
+    }
+
+    /// The executor answers `journal_busy` only when it could not take its journal before the
+    /// admission transaction, so nothing was written: a definite refusal, never `effect_unknown`.
+    #[tokio::test]
+    async fn journal_busy_is_a_definite_refusal_on_both_carriers() {
+        let busy = || refused("executor_refused", Some("journal_busy".into()));
+        let stop = || ExecutorAction::Stop {
+            session_id: "session-1",
+            generation: 2,
+            graceful: false,
+        };
+        let local = command_roundtrip(
+            "mc-1",
+            stop(),
+            "{\"status\":\"error\",\"code\":\"journal_busy\"}\n",
+        )
+        .await
+        .0;
+        let remote = submit_executor_action("mc-1", stop(), |_| async {
+            remote_effect_reply(Ok(
+                br#"{"forwarded":true,"reply":{"status":"error","code":"journal_busy"}}"#.to_vec(),
+            ))
+        })
+        .await;
+        let mut denial: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/vectors/executor-lifecycle/v1/stop_stale_generation_reply.json"
+        ))
+        .unwrap();
+        denial["result"]["request_id"] = "mc-1".into();
+        denial["result"]["receipt"]["request_id"] = "mc-1".into();
+        denial["result"]["receipt"]["authorization"]["code"] = "journal_busy".into();
+        let durable = command_roundtrip("mc-1", stop(), &format!("{denial}\n"))
+            .await
+            .0;
+        // local bare error, remote bare error, durable denial receipt
+        assert_eq!((local, remote, durable), (busy(), busy(), busy()));
     }
 
     #[test]

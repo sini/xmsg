@@ -1040,8 +1040,12 @@ A correlated executor `ok` reply with `allowed` and `durable` means
 `admitted`, with the executor receipt and any dispatch session ID. A durable
 denial with `not_admitted` becomes `refused`, including `target_changed`
 for a stale generation or changed template. A refused connection before
-writing becomes `executor_unreachable`. A broken reply after a possible
-write or an unclassified server error stays `effect_unknown`.
+writing becomes `executor_unreachable`. An executor `journal_busy` error,
+local or forwarded by a remote node, becomes `refused` with
+`executor_refused` and executor code `journal_busy`: the executor returns it
+before it records anything, so sending the command again is safe. A broken
+reply after a possible write or an unclassified server error stays
+`effect_unknown`.
 
 Commit replies at durable handoff on either carrier. When an executor
 outcome is still pending, the current receipt is `effect_unknown`. An active remote
