@@ -57,6 +57,33 @@ pub(crate) fn collect(state: &std::sync::Arc<FedState>) -> (Vec<SnapshotRecord>,
             .filter(|name| !name.is_empty())
             .map(std::path::PathBuf::from)
     });
+    let plugin_rows = match state.db.try_lock() {
+        Ok(db) => {
+            let result =
+                (|| -> rusqlite::Result<Vec<(String, String, Option<i64>, Option<String>)>> {
+                    let mut statement = db.prepare(
+                    "SELECT substr(address,1,513),substr(harness,1,33),registered_at,substr(session,1,257) FROM plugin_sessions ORDER BY registered_at DESC LIMIT 201",
+                )?;
+                    let mut rows = statement.query([])?;
+                    let mut out = Vec::new();
+                    while let Some(row) = rows.next()? {
+                        out.push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
+                    }
+                    Ok(out)
+                })();
+            match result {
+                Ok(rows) => rows,
+                Err(_) => {
+                    partial = true;
+                    Vec::new()
+                }
+            }
+        }
+        Err(_) => {
+            partial = true;
+            Vec::new()
+        }
+    };
     let connection = database.and_then(|database| {
         let connection = rusqlite::Connection::open_with_flags(
             database,
@@ -116,6 +143,22 @@ pub(crate) fn collect(state: &std::sync::Arc<FedState>) -> (Vec<SnapshotRecord>,
             })();
             partial |= result.is_err();
         }
+    }
+    for (id, source, source_at, stored) in plugin_rows {
+        let context = connection
+            .as_ref()
+            .and_then(|db| project(db, &id, &source, Surface::Observe));
+        let activity = crate::activity::runtime_snapshot_state(&state.db, &id);
+        records.push(SnapshotRecord {
+            id,
+            kind: EndpointKind::Instance,
+            harness: harness(&harnesses, &source),
+            state: RegistrationState::Registered,
+            source_at,
+            label: stored.as_deref().filter(|s| !s.is_empty()).map(label),
+            context,
+            activity,
+        });
     }
     if let Ok(store) = state.svc_store.try_read() {
         for value in store.values().take(SOURCE_ROWS) {

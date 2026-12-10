@@ -1090,12 +1090,19 @@ async fn snapshot_bounds_source_work_before_projecting_the_catalog() {
                 )
                 .unwrap();
             connection.execute("INSERT INTO codex_roots(root_id,codex_home,owner_pid,owner_starttime,generation,label,registered_at) VALUES(?1,'/synthetic',0,'synthetic',1,'synthetic',?2)",rusqlite::params![codex,xmsg::storage::now_epoch_secs()]).unwrap();
-            // Live claims sort after the seen rows, so the 200-endpoint page holds only stored metadata.
+            // Live claims and plugin sessions sort after the seen rows, so the 200-endpoint page holds only stored metadata.
             let claim = format!("f{index:07x}-cccc-4111-8111-111111111111");
             connection
                 .execute(
                     "INSERT INTO instance_claims(id,pid,proc_start,suffix,created_at) VALUES(?1,?2,'synthetic',1,?3)",
                     rusqlite::params![claim, 10_000 + index, xmsg::storage::now_epoch_secs()],
+                )
+                .unwrap();
+            let plugin = format!("f{index:07x}-dddd-4111-8111-111111111111");
+            connection
+                .execute(
+                    "INSERT INTO plugin_sessions(address,conn,harness,session,registered_at,pid,reg) VALUES(?1,?2,'hermes','synthetic',?3,?4,'')",
+                    rusqlite::params![plugin, format!("c-{index}"), xmsg::storage::now_epoch_secs(), 20_000 + index],
                 )
                 .unwrap();
         }
@@ -1109,7 +1116,7 @@ async fn snapshot_bounds_source_work_before_projecting_the_catalog() {
             .controls
             .snapshot_candidates
             .load(std::sync::atomic::Ordering::SeqCst),
-        603,
+        804,
         "snapshot exceeded bounded metadata-source work"
     );
     assert!(

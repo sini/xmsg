@@ -462,3 +462,60 @@ async fn live_agy_row_keeps_state_and_label() {
     assert_eq!(row["harness"], "agy");
     assert_eq!(row["label"], "synthetic-agy");
 }
+
+const LIVE_PLUGIN: &str = "00000000-eeee-4111-8111-111111111111";
+
+fn live_plugin_fixture(
+    temp: &tempfile::TempDir,
+    with_seen: bool,
+    observe_labels: bool,
+) -> PostAuthFixture {
+    let fixture = PostAuthFixture::with_options(
+        rusqlite::Connection::open(temp.path().join("observe.sqlite")).unwrap(),
+        Vec::new(),
+        observe_labels,
+    );
+    {
+        let db = fixture.state.db.lock().unwrap();
+        let now = crate::storage::now_epoch_secs();
+        db.execute(
+            "INSERT INTO plugin_sessions (address, conn, harness, session, registered_at, pid, reg) VALUES (?1, 'conn-1', 'hermes', 'synthetic-plugin', ?2, 4243, '')",
+            rusqlite::params![LIVE_PLUGIN, now],
+        )
+        .unwrap();
+        if with_seen {
+            crate::storage::mark_live(&db, LIVE_PLUGIN, "hermes", now).unwrap();
+        }
+    }
+    fixture
+}
+
+#[tokio::test]
+async fn live_plugin_session_exports_registered_and_labelled() {
+    for with_seen in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = live_plugin_fixture(&temp, with_seen, true);
+        let (status, page) = fixture.snapshot("?v=2&labels=true").await;
+        assert_eq!(status, 200);
+        let row = endpoint(&page, LIVE_PLUGIN).expect("live plugin session missing from snapshot");
+        assert_eq!(row["state"], "registered");
+        assert_eq!(row["harness"], "hermes");
+        assert_eq!(row["label"], "synthetic-plugin");
+    }
+}
+
+#[tokio::test]
+async fn live_plugin_label_needs_observe_labels() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = live_plugin_fixture(&temp, false, false);
+    for query in ["?v=2&labels=true", "?v=2"] {
+        let (status, page) = fixture.snapshot(query).await;
+        assert_eq!(status, 200);
+        let row = endpoint(&page, LIVE_PLUGIN).expect("live plugin session missing from snapshot");
+        assert_eq!(row["state"], "registered");
+        assert!(
+            row.get("label").is_none(),
+            "label leaked without observe_labels"
+        );
+    }
+}
