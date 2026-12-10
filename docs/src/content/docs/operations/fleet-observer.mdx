@@ -986,8 +986,10 @@ accepts `"observe"` grants from:
 - any node `<owner>.<host>` whose implicit owner is `<owner>`;
 - any service node `<service>.<host>` whose explicit `owner = "<owner>"` matches
   the collector's owner (grants from a node held by another owner are refused);
-- any leaf `<leaf>.leaves` behind a hub `<owner>.<hub>` whose relay hub is owned
-  by `<owner>`, and whose explicit `owner` (if set) also matches `<owner>`.
+- any leaf `<leaf>.leaves` whose observation hub is owned by `<owner>`, and whose
+  explicit `owner` (if set) also matches `<owner>`. The observation hub is the
+  leaf's relay hub (`relays.<leaf>.via`), or its `observeHub` when it has no
+  relay entry.
 
 From a leaf's `"observe"` grant, `lib.fleet` automatically derives:
 
@@ -1085,6 +1087,34 @@ For `sini.collector`, `collectorSourcesFor` emits a direct source for
   }
 ]
 ```
+
+A leaf that the hub never sends to (for example a reply-only guard) needs no
+`relays` entry to be observed. A `relays` entry would cost the hub `send` on its
+grant to the leaf and add `forward` to it. Name the observation hub with
+`observeHub` instead:
+
+```nix
+nodes."guard.leaves" = {
+  kind = "leaf";
+  owner = "alice";
+  observeHub = "alice.hub";
+};
+grants = {
+  "alice.hub"."guard.leaves" = {
+    mailbox = true;
+    allow = [ "reply" ];
+  };
+  "guard.leaves"."alice.hub".allow = [ "reply" ];
+  "guard.leaves"."alice.collector".allow = [ "observe" ];
+};
+```
+
+The leaf derives the same three renderings as a relayed leaf: the hub's
+`reverse_observe` route and `alice.collector` entry, the leaf's `reverse_observe`
+route, and the collector's `outbound_only` relay source. The hub's entry for the
+leaf keeps `"allow": ["reply"]`. `fleet.check` refuses (`F9e`) an `observeHub` on
+a leaf that also has a `relays` entry, or one naming a hub that is not peered
+with the leaf both ways; the hub's owner must be the collector's owner (`F5`).
 
 ## Session activity export
 

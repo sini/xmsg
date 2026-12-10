@@ -31,7 +31,7 @@ A fleet value holds public topology data only (never private keys):
 - **F2**: every node's name matches the name derived from its SPIFFE identity; no `node` is named `<u>.collector`.
 - **F3**: node identities are unique and contain no `*` wildcard.
 - **F4**: leaves link only `node`s (at least one); every `node` has a valid `host:port` (or `[ipv6]:port`) address; leaf-to-hub grants or relays require `mailbox = true` on the hub's grant to the leaf; `mailbox = true` appears only on grants to leaves.
-- **F5**: `observe` grants go only from a user's `node` to that user's `collector`, with `allow = [ "observe" ]` and no `targets`/`principals`; collectors grant nothing and take no part in relays.
+- **F5**: `observe` grants go only from a `node` or `leaf` to a `collector` with the same owner, with `allow` holding `observe` plus at most the executor rights (`executor_observe`, `execute`, `approve`, `live_view`, `pane`) and no `targets`/`principals`. A grantor's owner is its `owner` when set, else for a leaf its observation hub's owner, else its name's user part; a collector's owner is its `owner`, else its name's user part. A leaf's observation hub (its `relays.<leaf>.via`, else its `observeHub`) must have the collector's owner too. Meshes grant no `observe`; collectors grant nothing and take no part in relays.
 - **F6**: mesh members are `node`s, at least two per mesh.
 - **F7**: relays satisfy pairwise consent (`acceptRelayed` on every `to` node, uniform `to` sets per hub, `send` on `G(H, L)` and `G(R, H)`, non-empty `G(H, R)`).
 - **F8**: explicit grants and meshes do not set `forward`, `relayed`, or `relay`; `observeLabels` requires `observe`; `targets`/`principals` contain no empty strings or retired prefixes (`svc:`, `session:`, `claude:`, `agy:`, `pi:`, `http:`).
@@ -100,7 +100,8 @@ With `networks` set, `lib.fleet` routes each node that grants the collector `obs
    collector's order). The unlabelled `address` never counts.
 2. **Through a hub** otherwise. The hub is the node's `observeHub` when set, else the first `acceptRelayed` hub, in
    declared order, that the collector reaches directly. The collector dials the hub's address on the first shared
-   network. A leaf keeps its `relays.<leaf>.via` hub, which the collector must also reach directly.
+   network. A leaf keeps its `relays.<leaf>.via` hub, or its `observeHub` when it has no relay entry; the collector
+   must also reach that hub directly.
 3. **An evaluation error** (`F9b`) otherwise, naming the collector, the node and both network lists.
 
 The route renders in three places from one plan: the collector's `relay` source, the hub's `reverse_observe`
@@ -119,13 +120,19 @@ messages to, or one whose message hub the collector cannot reach). It is consult
 `F9c` checks that the hub and the node peer both ways, which does not prove the hub can dial the node: a hub that
 cannot surfaces at runtime as `Unavailable` for that node.
 
+A leaf with no `relays` entry (one whose messaging does not need the hub to send it anything, such as a reply-only
+leaf) names its observation hub with `observeHub`. It is the leaf's hub for observation only: the hub gets the
+collector entry and the `reverse_observe` route, and its grant to the leaf gains no right (a `relays` entry adds
+`forward` and needs `send`). This applies with or without the collector's `networks`. A leaf that has a `relays` entry
+observes through that relay's hub and must not set `observeHub`.
+
 | Rule | Refuses |
 | --- | --- |
 | `F9a` | `networks` on anything other than a collector; an empty or duplicate network name |
 | `F9b` | a node with no direct network and no reachable hub; an `observeHub` or leaf relay hub the collector cannot reach directly |
 | `F9c` | a chosen hub that is not a `node`, is the node itself, is not peered with the node both ways, lacks `observe` on its collector grant or any of `observeLabels`, `observeTranscript`, `observePublic` and `executor_observe` the node grants, or has another owner than the collector |
 | `F9d` | a relayed node whose collector entry would carry the collector's `from` (a relayed read refuses it) |
-| `F9e` | `observeHub` on a non-`node`, or naming an undeclared node, a non-`node` or the node itself |
+| `F9e` | `observeHub` on a collector, or naming an undeclared node, a non-`node` or the node itself; on a leaf, `observeHub` together with a `relays` entry, or naming a hub not peered with the leaf both ways |
 | `F9f` | a rendered peers map with `leaf: true` on a non-leaf entry |
 
 `F9b`–`F9d` and `F9f` apply only while some collector sets `networks`. `F9a`–`F9f` are distinct from the mesh rule
