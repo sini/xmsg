@@ -3017,14 +3017,14 @@ mod tests {
                 .and_then(|cfg| cfg.validate(Some("example.node")))
         };
         assert_eq!(local("replace"), Ok(()));
-        let remote = serde_json::json!([{
+        let remote: super::RemoteExecutorConfig = serde_json::from_value(serde_json::json!({
             "node":"other.node","observe":true,"commands":["replace"],
-            "cert":"/etc/xmsg/c.pem","key":"/etc/xmsg/k.pem","ca":"/etc/xmsg/ca.pem",
-            "host":"other.node","port":9429,"server_name":"other.node"
-        }]);
-        assert!(
-            serde_json::from_value::<Vec<super::RemoteExecutorConfig>>(remote).is_err(),
-            "remote executor accepted replace"
+            "actor":{"iss":"https://issuer.example.test","sub":"collector"}
+        }))
+        .unwrap();
+        assert_eq!(
+            remote.validate(true),
+            Err("mission_control.remote_executors node 'other.node': commands require observe and support only dispatch, stop or decide".into())
         );
     }
 
