@@ -1221,11 +1221,15 @@ struct Canaries {
     unpicked: String,
 }
 /// One choice whose question, picked label and unpicked label are fresh tokens, answered with
-/// the picked one: the `choose` admission is recorded and the frame not yet written.
-fn answered_canary_choice(id: i64) -> (Fixture, ChoiceRecord, ControlRequest, Canaries) {
+/// the picked one: the `choose` admission is recorded and the frame not yet written. `pad`
+/// lengthens the picked label, so the admission row spills to an overflow page.
+fn answered_canary_choice(
+    id: i64,
+    pad: usize,
+) -> (Fixture, ChoiceRecord, ControlRequest, Canaries) {
     let canaries = Canaries {
         question: token("question"),
-        picked: token("picked"),
+        picked: format!("{}{}", token("picked"), "p".repeat(pad)),
         unpicked: token("unpicked"),
     };
     let mut params = case(CLAUDE, "one_question");
@@ -1323,10 +1327,16 @@ const SETTLE_ROUTES: [&str; 5] = [
 
 #[test]
 fn a_settled_choice_leaves_no_question_or_label_in_the_journal_bytes() {
-    for route in SETTLE_ROUTES {
-        let (mut f, record, _, canaries) = answered_canary_choice(84);
+    for (route, pad) in SETTLE_ROUTES
+        .iter()
+        .flat_map(|route| [(*route, 0), (*route, 3500)])
+    {
+        let (mut f, record, _, canaries) = answered_canary_choice(84, pad);
         // The positive control: while the frame is unwritten, the picked value is on disk.
-        assert!(journal_bytes_hold(&f, &canaries.picked), "{route}: control");
+        assert!(
+            journal_bytes_hold(&f, &canaries.picked),
+            "{route}/{pad}: control"
+        );
         let settled = settle(&mut f, &record, route);
         assert_eq!(state(&f, &record.choice_id), settled, "{route}");
         for (role, value) in [
@@ -1336,7 +1346,7 @@ fn a_settled_choice_leaves_no_question_or_label_in_the_journal_bytes() {
         ] {
             assert!(
                 !journal_bytes_hold(&f, value),
-                "{route}: the {role} is still in the journal bytes"
+                "{route}/{pad}: the {role} is still in the journal bytes"
             );
         }
         // The terminal metadata stays: the choice row, its answer digest and its admission.
@@ -1372,7 +1382,7 @@ fn a_settled_choice_leaves_no_question_or_label_in_the_journal_bytes() {
 #[test]
 fn a_settled_choice_still_replays_an_exact_retry_and_refuses_changed_input() {
     for route in SETTLE_ROUTES {
-        let (mut f, record, request, canaries) = answered_canary_choice(85);
+        let (mut f, record, request, canaries) = answered_canary_choice(85, 0);
         let first = f
             .service
             .journal
@@ -1406,7 +1416,7 @@ fn a_settled_choice_still_replays_an_exact_retry_and_refuses_changed_input() {
 #[test]
 fn a_restart_while_a_choice_is_pending_keeps_its_answer_until_it_settles() {
     for route in SETTLE_ROUTES {
-        let (mut f, record, _, canaries) = answered_canary_choice(86);
+        let (mut f, record, _, canaries) = answered_canary_choice(86, 0);
         restart(&mut f);
         assert_eq!(state(&f, &record.choice_id), "decision_recorded", "{route}");
         assert!(
