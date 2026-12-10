@@ -1833,11 +1833,9 @@ fn f1_real_scratch_daemon_listing_verifies_pass_mismatch_and_two_holders() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let claude_sh = root.path().join("claude");
-    std::os::unix::fs::symlink("/bin/sh", &claude_sh).unwrap();
 
     let spawn_tagged_holder = |_label: &str, conv_id: &str| -> (DaemonGuard, String) {
-        let mut child = Command::new(&claude_sh)
+        let mut child = Command::new("/bin/sh")
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", root.path())
