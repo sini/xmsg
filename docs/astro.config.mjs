@@ -155,6 +155,7 @@ export default defineConfig({
 						{ label: 'Fleet Observer', slug: 'operations/fleet-observer' },
 						{ label: 'Enabling the public observer', slug: 'operations/enabling-public-observer' },
 						{ label: 'Owner-attachable tmux teammates', slug: 'operations/owner-tmux-teammates' },
+						{ label: 'Operate Agents from Mission Control', slug: 'operations/operate-agents-from-mission-control' },
 						{ label: 'OCI & Docker', slug: 'operations/docker' },
 						{ label: 'Kubernetes & Helm', slug: 'operations/helm-and-kubernetes' },
 						{ label: 'Mission Control in Kubernetes (planned)', slug: 'operations/mission-control-kubernetes' },

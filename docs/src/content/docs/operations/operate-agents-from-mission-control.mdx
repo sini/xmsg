@@ -1,0 +1,283 @@
+---
+title: Operate your agents from Mission Control
+description: A walkthrough for the person running the fleet. See who needs you, message an agent, answer a request, interrupt and restart a turn, and read every state label Mission Control shows.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import Status from '../../../components/Status.astro';
+
+I run several agent sessions at once, on more than one machine, and most of the time they don't
+need me. Mission Control is where I find out which ones do and act on them without opening a
+terminal for each. This page walks through that loop: see who needs you, talk to an agent,
+answer what it asked, and stop or restart it when it goes wrong. It also explains what each label
+means and what Mission Control refuses to do.
+
+Each feature carries a status badge. Features that show as planned are built or specified but
+not yet on `main`, so they may still change.
+
+You need a running collector and an owner sign-in. Set those up with
+[Fleet Observer](/operations/fleet-observer/) or
+[Mission Control in Kubernetes](/operations/mission-control-kubernetes/). Your
+[grant](/mission-control/#mission-control-grants) decides which actions you get. Every write
+action is off until you turn it on.
+
+## See who needs you
+
+Start with the banner. Its **Sessions** reading counts sessions across every node in view. It
+says, for example, `2 of 14 need a human`, or `14, none need a human` when no one does. Expand it
+to see the full count by state.
+
+**Conversations** lists agents by name, and sessions that need a person sort first. A Claude
+session appears under its label as soon as it registers, before it has ever released its claim.
+Live plugin sessions appear too. When two sources describe one session, the live record wins and
+keeps the label. Labels need the node's `observe_labels` grant. Without it, the agent shows its
+harness and a short ID, marked **label unavailable from this node**.
+
+**Requests** lists everything waiting on a person:
+
+- sessions waiting for input or for permission, with how long they have waited;
+- approvals an executor-managed teammate has parked, with the tool, the expiry and **Approve** or
+  **Deny** when your grant allows a decision;
+- managed teammates that have stalled, with the reason and their last activity. The reasons are
+  listed under [what the labels mean](#what-the-labels-mean).
+
+### The Workspace view
+
+<Status id="mission-control.workspace-view" />
+
+The Workspace view groups agents by host, then by node. Each host shows its session count and how
+many sessions need a human. When some do, a **N need a human** button filters to those sessions and
+opens the first one. The selected agent's card says **Waiting on a person**, with what it is waiting
+for and since when. When your browser can make that decision, the card offers **Decide in
+Requests**. When it can't, the card says **Still open. Mission Control cannot answer this request:
+answer it in the session.**
+
+Workspace, Conversations and Fleet share one selection, so switching views keeps the agent you
+picked.
+
+## What "No verified requests" means
+
+<Status id="mission-control.workspace-view" />
+
+When nothing is waiting, the Workspace view chooses its words carefully:
+
+- **No one is waiting on a person** means every session you can see is reporting and none is
+  waiting.
+- **No verified requests** means Mission Control can't promise that. It always comes with the
+  reason: `3 sessions are not reporting, so a request there would not show`, or
+  `no sessions are visible to you`.
+
+A session that stops reporting may be waiting for you. Mission Control only knows what nodes report,
+so it won't call a silent session "not waiting". When you see **No verified requests**, check the
+banner's **Node reports** reading for the host that went quiet.
+
+## Talk to an agent
+
+<Status id="mission-control.browser-send" />
+
+Select a Claude session in **Conversations**. If the collector offers send, a box labelled
+**Message to this conversation** appears under the timeline. Type the message and select **Send**.
+The box shows **Sending…**, then the collector's receipt. When the agent's reply arrives, the
+message is marked **replied**.
+
+- **Who sees the box.** Owners, and anyone whose grant includes `send` for that session, its node or
+  the fleet. Viewers and community observers never see it. The collector checks the grant again
+  before it sends.
+- **Where it goes.** To the conversation, by the Claude session ID the collector observes on that
+  node. Mission Control sends to the address the node reported, not to anything the browser
+  supplied. Codex, Antigravity, pi, opencode and Hermes sessions, subagents and services can't be
+  reached from the box yet.
+- **Who it's from.** The agent sees the message from `mission-control`. The collector's audit log
+  records who sent it.
+- **Turning it on.** Send is off until you set `mission_control.send.http_socket` to the daemon on
+  the collector's host. See [browser send setup](/operations/fleet-observer/#planned-browser-send).
+
+### Send from the Kubernetes pod
+
+<Status id="mission-control.send-from-pod" />
+
+A collector running as a Kubernetes pod has no daemon next to it, so it can't send today. I plan to
+give the collector its own fleet leaf inside its process. Send will then work from the pod, and the
+recipient will see the message from `mission-control@<leaf node>`, a service, rather than from an
+anonymous local caller. Replies come back to that leaf. The existing `http_socket` setting stays as
+the option for a collector that runs on a host.
+
+## Answer a prompt or a choice
+
+What you can answer from Mission Control depends on what is asking.
+
+- **A parked approval on a managed teammate.** Use **Approve** or **Deny** in **Requests** or in
+  the session detail. Approve allows that one request once. Deny rejects it once, or cancels it if
+  the tool offers no reject-once option. Both go through a review and a confirmation, and both are
+  bound to the exact request: if it expires or changes first, the decision is refused and you
+  refresh. Approvals on remote nodes need their own setup; see
+  [remote approvals](/mission-control/#remote-approvals).
+- **A prompt in an unmanaged session.** A Claude, Codex or Antigravity session you started yourself
+  can show **needs input** or **needs permission**, but Mission Control can't answer it. Answer it in
+  that session.
+- **An Antigravity first-run screen.** A launch held at **Needs owner: agy terms screen** (or
+  `theme` or `login`) is answered in the session's terminal.
+
+### Typed choices
+
+<Status id="mission-control.choose" />
+
+Some teammates ask a structured question, such as "Which branch should I use?" with a fixed set of
+options. **Requests** will show it as **needs a choice (2 questions) · expires in …**. Select
+**Answer**, and Mission Control reads the question from the live session and shows each question
+with its options as radio buttons or checkboxes. **Submit answer** becomes available once every
+required question has a value. You review your picks and confirm before anything is sent.
+
+The receipt first reads **Answer recorded, not yet delivered**, then **Answered** once the
+teammate takes it. If the choice moved on first, you see **No longer pending**, **Withdrawn by the
+agent**, **Already answered or closed** or **Expired**, and nothing was sent.
+
+Two rules hold throughout. You can only pick among the options offered: a free-text field is never
+shown and never filled. And once the choice settles (answered, withdrawn, expired, cancelled or
+ended with its turn), only metadata is kept. The executor already empties the stored answer when a
+choice settles. Mission Control will do the same with its own copy, so a later look-up shows
+**your answer is not retained**. If the session can't be reached to read the question, the request
+stays pending with **Answer in the session**. Mission Control never builds a form from memory.
+
+## Interrupt and restart a turn
+
+**Stop session** ends a managed execution, on this node or on a
+[remote node](/mission-control/#remote-launch-and-stop). It is enabled only when your grant
+includes stop. Otherwise it is disabled, with the reason beside it. Interrupt and restart are the
+gentler tools.
+
+### Interrupt
+
+<Status id="mission-control.interrupt" />
+
+**Interrupt turn** sits beside **Stop session** in the session detail. It cancels the turn the
+detail shows, by its exact session, generation and turn, with the same review and confirmation as
+Stop. When it is unavailable, it says why:
+
+- **No active turn**
+- **Terminal-backed session: interrupt is not supported**
+- **An interrupt is already open**
+- **Interrupt is not enabled for this node**
+
+An admitted interrupt reads **Cancel requested**. That means the executor recorded it, not that the
+turn has stopped. Watch the readiness line, which follows the executor's own report:
+
+| Readiness line | What it means |
+| --- | --- |
+| Cancel requested | The executor has the interrupt; the turn hasn't confirmed yet. |
+| Turn cancelled, not ready: restart to continue | The turn was cancelled. Restart to give it new work. |
+| Unknown: restart to continue | The executor can't prove how the turn ended. Restart is the safe way on. |
+| Turn finished first | The turn ended on its own before the interrupt reached it. |
+| Replaced by a new generation, not ready | A restart has replaced this generation. |
+| Ready for work | The executor says the session can take new work. |
+| Not ready for work | Anything else, including an executor too old to say. |
+
+**Resume** is shown but always disabled: **Not supported by the executor.**
+
+To enable interrupt, list `interrupt` in the node's `mission_control.executor.commands`. The
+executor must also allow it: give `interrupt` on `{"kind": "node_sessions"}` for any session on the
+node, or add it to a template's `lifecycle_verbs` for sessions Mission Control launches. See the
+[Mission Control boundary](/reference/executor-contracts/#mission-control-boundary).
+
+### Restart
+
+<Status id="mission-control.restart" />
+
+While an interrupt is open, the detail offers **Restart**: "starts a new generation; the
+conversation does not resume". The executor launches the new generation only after it has proved
+the old one stopped. The new generation then appears in the session list. Restart is only admitted
+for sessions launched from a template whose `lifecycle_verbs` include `replace`.
+
+### On remote nodes
+
+<Status id="mission-control.remote-interrupt-restart" />
+
+At first, interrupt and restart work only on the collector's own node. A remote session shows them
+disabled with the reason. Bringing them to remote nodes reuses the remote Stop path. The node grants
+the collector peer `execute`, and the remote executor grants the signed-in owner's identity. Remote
+interrupt can then reach any session the grant covers. Remote restart reaches only sessions that
+the same owner launched through the same collector.
+
+## When a command doesn't go through
+
+Every action ends in a receipt. Read it before you try again.
+
+| Receipt | What happened | What to do |
+| --- | --- | --- |
+| `admitted` | The executor or daemon durably took it. | Watch the session for the effect. |
+| `refused`, `target_changed` | The session moved on (a new turn or generation, or a changed activity reading) before you confirmed. Nothing was sent. | Re-read the session and decide again. |
+| `refused`, `executor_refused` with `journal_busy` | The executor was busy and recorded nothing. | Send it again. It is safe. |
+| `refused`, other codes | The executor or node refused it, for example for a missing grant. | Fix the cause; resending won't help. |
+| `executor_unreachable` | Nothing reached the executor or daemon. | Check the node, then send again. |
+| `effect_unknown`, "may have run" | The connection broke after the request was written. | Check the session before acting. Mission Control never resends on its own. |
+
+On a remote node, the receipt reads **Waiting for the executor** until the request is written.
+
+## What the labels mean
+
+Every state carries the time it was last verified, for example `running, verified 3s ago`. A
+session that stopped reporting shows when it was last seen: `stale since 14:02 UTC (5m ago)`.
+
+**Session states**, the same in every view:
+
+| Label | Meaning |
+| --- | --- |
+| running | In a turn. |
+| starting | A managed launch is still starting. |
+| awaiting background work | Its turn is waiting on background work it started. |
+| idle | Waiting for its next message. **idle, scheduled wake** means it set a timer. |
+| needs input / needs permission | The harness is blocked on a person. Counted as needing a human. |
+| needs approval | A managed teammate parked an approval. Counted as needing a human. |
+| Needs owner: agy `<screen>` screen | An Antigravity launch is held at a first-run screen. |
+| stale | Its node stopped reporting, its activity report aged out, or the executor's status is unavailable. |
+| ended | The session released its address. |
+| stopped, closed, failed | A managed execution ended. |
+| service | A bus service. Services don't report activity. |
+| activity unavailable | The node reports no activity, or has activity reporting off. |
+| unknown | The node reported nothing that settles the state. While an interrupt is open, a managed session reads unknown until the interrupt closes. |
+
+A managed session also shows its bus connection: **connected** (with its address) or **not
+connected**. Connected means registered on the bus. It doesn't mean ready for work; the
+[readiness line](#interrupt) answers that.
+
+**Stall reasons** on Requests, for managed teammates:
+
+| Label | Meaning |
+| --- | --- |
+| provider refusal | The model provider refused the turn. Reported at once. |
+| process exited | The teammate's process ended unexpectedly. Reported at once. |
+| needs approval | A parked approval is still pending. |
+| idle with unfinished work | The turn ended and the teammate has been idle for the bound (default 10 minutes) with its unit not settled. |
+| needs a human: choice | A typed choice has gone unanswered for the bound (default 5 minutes). |
+| needs attention | A stall reason this version of Mission Control doesn't recognise. |
+
+<Status id="teams.idle-choice-stalls" /> The two bounds are the executor's
+`control.stall_notice_limits.idle_after_secs` and `input_wait_secs`. See
+[teammate stall signals](/reference/executor-contracts/#planned-teammate-stall-signals). Requests also
+reports **lead notice registration refused** and **lead notice retries exhausted** when the lead
+could not be paged.
+
+## What Mission Control never does
+
+- **It never makes up output.** A transcript, terminal or message body appears only when its node
+  kept it and your grant shows it. Otherwise the panel says why: **Metadata only**, **Not visible to
+  you**, or **stale since** a time. A session with no terminal never offers keystroke input.
+- **It never invents a form or an answer.** A choice shows only what the live session offers. When
+  the session can't be read, the request stays open with **Answer in the session**.
+- **It never puts free text into a choice.** You pick from offered options, and nothing else is
+  sent.
+- **It never calls silence "nothing waiting".** It says **No verified requests** and names the
+  sessions it can't see.
+- **It never resends on its own.** An outcome it can't confirm stays `effect_unknown`, and it is
+  never shown as answered or done.
+- **It never pretends to resume.** **Resume** stays disabled, and **Restart** says plainly that the
+  conversation starts over.
+- **It never keeps an answer after the choice settles.** Only metadata remains.
+- **It never sends to an address you typed.** A message goes to the address the node reported for
+  the conversation you selected.
+
+<Aside>
+Mission Control is a trusted operator surface for your own agents. Its write actions are off until
+you enable them. The executor and the node each check every action again on top of your
+browser grant.
+</Aside>
