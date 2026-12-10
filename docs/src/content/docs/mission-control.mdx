@@ -186,7 +186,11 @@ Workspace is built to scan the fleet and act on what is waiting.
   - Viewers see who is waiting, without a decision or an instruction.
 - **Who needs a person.** The top row starts with a count, for example **1 needs a human**. Select
   it to list only those sessions and open the first one, with keyboard focus on its request. Select it
-  again to list every session.
+  again to list every session. When nothing is waiting, it says **No one is waiting on a person** only
+  if every session is reporting. If some session lost contact or reports no activity, it says **No
+  verified requests** and how many sessions are not reporting, because a request there would not show.
+- **Filters.** While a host or the waiting-on-a-person filter is on, **Clear filters** turns both
+  off.
 - **Host workspaces and background work.** One button per host, plus **All hosts**, narrows the list.
   The top row also counts sessions that are running and sessions awaiting background work.
 - **Tabs.** Each session you open becomes a tab above the work area. The tab row scrolls and brings
@@ -206,7 +210,9 @@ Workspace is built to scan the fleet and act on what is waiting.
   interrupt a session, answer a choice, or type into a terminal.
 - **Screen sizes.** A desktop keeps the host list beside the work area. A portrait tablet puts the
   list behind one session picker and gives the conversation the full width. A phone shows one pane at
-  a time: the list, or the session with **← All sessions** to go back.
+  a time: the list, or the session with **← Back to sessions**. Going back keeps your filters and
+  your selection, and the list then also shows the other sessions under **Other sessions**, so any
+  session is one tap away.
 - **Keyboard and touch.** Arrow keys move through the list, and Enter or Space selects. In the tab
   row, the left and right arrow keys switch sessions, Home and End jump to the first and last tab, and
   Delete closes a tab. Escape closes the session picker. Every control is at least 44 pixels tall for

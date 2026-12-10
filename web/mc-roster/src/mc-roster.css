@@ -930,3 +930,10 @@ main:has(.mc-ws) .mc-views { margin-bottom: 0.5rem; }
 .mc-ws-back:focus-visible, .mc-ws-row-action:focus-visible { outline: 2px solid var(--sl-color-accent); outline-offset: 2px; }
 /* The request the Workspace opened, in Requests. */
 .mc-request-selected { outline: 2px solid var(--sl-color-orange); outline-offset: 4px; border-radius: 4px; }
+.mc-ws-needs-none[data-visibility="incomplete"] { color: var(--sl-color-gray-1); font-weight: 600; }
+.mc-ws-needs-hint { font-size: 0.8rem; color: var(--sl-color-gray-3); }
+.mc-ws-clear { justify-self: start; min-height: 2.75rem; }
+.mc-ws-others { display: none; gap: 0.3rem; margin-top: 0.5rem; padding-top: 0.4rem; border-top: 1px dashed var(--sl-color-gray-5); }
+@media (max-width: 30rem) {
+  .mc-ws-others { display: grid; }
+}

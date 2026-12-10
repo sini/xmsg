@@ -25,6 +25,9 @@ from mc_conversations_browser import (  # noqa: E402
 # One session whose node reports no activity for it: the view must say unknown, not guess.
 SILENT = f"6c7d8e90-6666-4c2d-8a41-0b5d2e7f9c16@{WS1}"
 _base_nodes = convo.nodes
+# "default": one blocker, a stale laptop, one unreported session. "quiet": no blocker, the same gaps.
+# "healthy": no blocker and every session reporting.
+MODE = {"fleet": "default"}
 
 
 def nodes():
@@ -34,7 +37,27 @@ def nodes():
     out[0]["endpoints"].append(silent)
     # The stale laptop's last report was a blocked session: stale is never shown as attention.
     out[2]["endpoints"][0]["activity"] = act("blocked", NOW - 2400, block="input")
+    if MODE["fleet"] != "default":
+        out[1]["endpoints"][1]["activity"] = act("idle", NOW - 120)
+    if MODE["fleet"] == "healthy":
+        silent["activity"] = act("idle", NOW - 60)
+        out[2].update(status="healthy", delivery="live", last_source_at=NOW_MS - 3000)
+        for ep in out[2]["endpoints"]:
+            ep["activity"] = act("idle", NOW - 60)
     return out
+
+
+class fleet:
+    """Serve another synthetic fleet shape for the length of a `with` block."""
+
+    def __init__(self, mode):
+        self.mode = mode
+
+    def __enter__(self):
+        MODE["fleet"] = self.mode
+
+    def __exit__(self, *_):
+        MODE["fleet"] = "default"
 
 
 convo.nodes = nodes
@@ -63,15 +86,19 @@ class WorkspaceFixture(Fixture):
         self.extra_caps = []
 
     def reply(self, conn, msg):
-        if msg.get("type") != "hello" or not self.extra_caps:
+        if not self.extra_caps and MODE["fleet"] == "default":
             return super().reply(conn, msg)
         send = convo.ws_send_text
 
-        def with_caps(c, text):
+        def adjusted(c, text):
             frame = json.loads(text)
-            frame["capabilities"] += self.extra_caps
+            if frame.get("type") == "hello":
+                frame["capabilities"] += self.extra_caps
+            if "attention" in frame and MODE["fleet"] != "default":
+                frame["attention"] = [a for a in frame["attention"] if a.get("endpoint") != OPS and
+                                      (MODE["fleet"] != "healthy" or a["kind"] != "node_stale")]
             send(c, json.dumps(frame))
-        convo.ws_send_text = with_caps
+        convo.ws_send_text = adjusted
         try:
             super().reply(conn, msg)
         finally:
@@ -156,7 +183,7 @@ def cell_host_kept(browser, origin, fx):
         expect(page.locator(".mc-convo-main")).to_have_attribute("data-timeline-for", pane_for(BOX, BUILD))
         page.locator("[data-mc-view='workspace']").click()
         expect(page.locator(".mc-ws-host[data-workspace='buildbox']")).to_have_attribute("aria-pressed", "true")
-        expect(page.locator(".mc-ws-rail [data-ws-agent]")).to_have_count(2)
+        expect(page.locator(".mc-ws-groups [data-ws-agent]")).to_have_count(2)
         pane_is(page, BOX, BUILD)
     finally:
         context.close()
@@ -179,7 +206,7 @@ def cell_needs_in_list(browser, origin, fx):
             expect(row).to_have_attribute("data-need", need)
             expect(row.locator(".mc-ws-need")).to_have_text(re.compile("^" + re.escape(text) + r"( · \d+[smh])?$"))
         expect(page.locator("[data-fleet-freshness]")).to_have_text(
-            re.compile(r"^8 sessions on 3 hosts · newest report \d+s ago · 2 lost contact$"))
+            re.compile(r"^8 sessions on 3 hosts · newest report \d+s ago · 2 lost contact · 1 not reporting activity$"))
     finally:
         context.close()
 
@@ -240,12 +267,13 @@ def cell_needs_jump(browser, origin, fx):
         page.keyboard.press("Enter")
         expect(jump).to_have_attribute("aria-pressed", "true")
         pane_is(page, BOX, OPS)
-        expect(page.locator(".mc-ws-rail [data-ws-agent]")).to_have_count(1)
+        expect(page.locator(".mc-ws-groups [data-ws-agent]")).to_have_count(1)
+        expect(page.locator("[data-others]")).to_be_hidden()  # strict filter above phone width
         expect(page.locator("[data-fleet-freshness]")).to_contain_text("Showing 1 of 8 sessions")
         page.wait_for_timeout(1200)  # focus survives the once-a-second re-render
         assert page.evaluate("document.activeElement.dataset.requestCard") == "", "focus is not on the request card"
         page.locator("[data-needs-jump]").click()
-        expect(page.locator(".mc-ws-rail [data-ws-agent]")).to_have_count(8)
+        expect(page.locator(".mc-ws-groups [data-ws-agent]")).to_have_count(8)
     finally:
         context.close()
 
@@ -439,7 +467,7 @@ def cell_phone(browser, origin, fx):
         expect(page.locator(".mc-ws-bar")).to_be_hidden()
         expect(page.locator("[data-ws-picker]")).to_be_hidden()
         back = page.locator("[data-ws-back]")
-        expect(back).to_be_visible()
+        expect(back).to_have_text("← Back to sessions")
         assert back.bounding_box()["height"] >= 44
         back.tap()
         expect(page.locator(".mc-ws-rail")).to_be_visible()
@@ -463,6 +491,77 @@ def cell_phone(browser, origin, fx):
         assert strip[0] - 1 <= cur[0] and cur[1] <= strip[1] + 1, ("current tab clipped", strip, cur)
     finally:
         context.close()
+
+
+def cell_phone_back_keeps_filters(browser, origin, fx):
+    """Phone: Back keeps the filter and the selection, Clear filters is one tap, and any session is one tap away."""
+    context, page = open_page(browser, origin, f"#/workspace/agent/{WS1}/{ORCH}",
+                              viewport={"width": 390, "height": 844}, has_touch=True)
+    try:
+        page.locator("[data-ws-back]").tap()
+        jump = page.locator("[data-needs-jump]")
+        jump.tap()
+        pane_is(page, BOX, OPS)
+        page.locator("[data-ws-back]").tap()
+        expect(jump).to_have_attribute("aria-pressed", "true")
+        expect(page.locator(".mc-ws-groups [data-ws-agent]")).to_have_count(1)
+        expect(page.locator("[data-clear-filters]")).to_be_visible()
+        # A session the filter hides is still one tap away.
+        agent(page, WS1, REVIEW).tap()
+        pane_is(page, WS1, REVIEW)
+        page.locator("[data-ws-back]").tap()
+        jump.tap()  # filter off
+        expect(page.locator("[data-clear-filters]")).to_have_count(0)
+        # The same with a host selected.
+        page.locator(".mc-ws-host[data-workspace='buildbox']").tap()
+        agent(page, BOX, BUILD).tap()
+        pane_is(page, BOX, BUILD)
+        page.locator("[data-ws-back]").tap()
+        expect(page.locator(".mc-ws-host[data-workspace='buildbox']")).to_have_attribute("aria-pressed", "true")
+        expect(page.locator(".mc-ws-groups [data-ws-agent]")).to_have_count(2)
+        agent(page, WS1, QUIET).tap()
+        pane_is(page, WS1, QUIET)
+        page.locator("[data-ws-back]").tap()
+        clear = page.locator("[data-clear-filters]")
+        assert clear.bounding_box()["height"] >= 44
+        clear.tap()
+        expect(page.locator(".mc-ws-groups [data-ws-agent]")).to_have_count(8)
+        expect(page.locator("[data-clear-filters]")).to_have_count(0)
+        # Back never dropped the selection: a wider screen shows the same session.
+        assert f"#/workspace/agent/{WS1}/" in page.url, page.url
+        page.set_viewport_size({"width": 1180, "height": 820})
+        pane_is(page, WS1, QUIET)
+        expect(page.locator(".mc-ws-pane")).to_be_visible()
+    finally:
+        context.close()
+
+
+def cell_honest_emptiness(browser, origin, fx):
+    """No verified request is not "nobody is waiting" while a session is lost or unknown; no flag is invented."""
+    with fleet("quiet"):
+        context, page = open_page(browser, origin, f"#/workspace/agent/{LAP}/{TRAVEL}")
+        try:
+            none = page.locator("[data-needs-jump]")
+            expect(none).to_have_attribute("data-needs-jump", "0")
+            expect(none).to_have_attribute("data-visibility", "incomplete")
+            expect(none).to_have_text("No verified requests")
+            expect(page.locator("[data-visibility-hint]")).to_have_text(
+                "3 sessions are not reporting, so a request there would not show")
+            expect(page.locator(".mc-ws-row-blocked, [data-request-card], [data-row-decide], [data-row-answer]")).to_have_count(0)
+            expect(agent(page, LAP, TRAVEL)).to_have_attribute("data-need", "lost")
+            expect(agent(page, WS1, SILENT)).to_have_attribute("data-need", "unknown")
+        finally:
+            context.close()
+    with fleet("healthy"):
+        context, page = open_page(browser, origin)
+        try:
+            none = page.locator("[data-needs-jump]")
+            expect(none).to_have_attribute("data-visibility", "complete")
+            expect(none).to_have_text("No one is waiting on a person")
+            expect(page.locator("[data-visibility-hint]")).to_have_count(0)
+            expect(page.locator("[data-fleet-freshness]")).to_have_text(re.compile(r"^8 sessions on 3 hosts · newest report \d+s ago$"))
+        finally:
+            context.close()
 
 
 def cell_first_message(browser, origin, fx):
@@ -525,6 +624,26 @@ def screenshots(browser, origin, fx, out: Path, prefix: str):
                         shot(page, f"owner-{scheme}-{size}-blocker-{label}")
                     finally:
                         context.close()
+            for mode in ("quiet", "healthy"):
+                with fleet(mode):
+                    context, page = open_page(browser, origin, f"#/workspace/agent/{WS1}/{REVIEW}", **ctx)
+                    try:
+                        expect(page.locator("[data-needs-jump]")).to_have_attribute("data-needs-jump", "0")
+                        if w <= 480:
+                            page.locator("[data-ws-back]").click()
+                        shot(page, f"owner-{scheme}-{size}-empty-{mode}")
+                    finally:
+                        context.close()
+            if w <= 480:
+                context, page = open_page(browser, origin, f"#/workspace/agent/{WS1}/{ORCH}", **ctx)
+                try:
+                    page.locator("[data-ws-back]").click()
+                    page.locator("[data-needs-jump]").click()
+                    page.locator("[data-ws-back]").click()
+                    expect(page.locator("[data-clear-filters]")).to_be_visible()
+                    shot(page, f"owner-{scheme}-{size}-back-filtered")
+                finally:
+                    context.close()
             fx.viewer = True
             with executor(DECIDABLE):
                 context, page = open_page(browser, origin, f"#/workspace/agent/{BOX}/{OPS}", **ctx)
@@ -553,6 +672,8 @@ CELLS = [
     ("keyboard: rail arrows, tab arrows switch sessions, Delete closes a tab", cell_keyboard),
     ("portrait: picker instead of the rail, full-width pane, whole current tab", cell_portrait),
     ("phone: one pane with a way back to every session", cell_phone),
+    ("phone back: keeps filters and selection, clear in one tap", cell_phone_back_keeps_filters),
+    ("honest emptiness: no verified requests vs nobody waiting", cell_honest_emptiness),
     ("tablet landscape: the first message is high on screen", cell_first_message),
 ]
 
