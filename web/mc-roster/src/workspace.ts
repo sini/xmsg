@@ -84,6 +84,11 @@ export function blockerOf(store: RosterStore, agent: Agent, viewer: boolean, ser
   };
 }
 
+/** Sessions whose state is not known right now: lost contact or never reported. Ended ones are known. */
+export function notReporting(agents: readonly Agent[]): number {
+  return agents.filter((a) => (a.status.status === "offline" && a.status.label !== "ended") || a.status.status === "unknown").length;
+}
+
 export type Need = "decide" | "answer" | "waiting" | "working" | "background" | "idle" | "lost" | "ended" | "unknown";
 
 /** What a session needs, in plain words, for the list. */
@@ -182,7 +187,7 @@ export class WorkspaceView {
     const main = el("section", "mc-ws-main");
     main.setAttribute("aria-label", "Focused session");
     if (agent) {
-      const back = el("button", "mc-ws-back", "← All sessions");
+      const back = el("button", "mc-ws-back", "← Back to sessions");
       back.type = "button";
       back.dataset.wsBack = "";
       back.dataset.railKey = "ws-back";
@@ -221,9 +226,18 @@ export class WorkspaceView {
       });
       bar.appendChild(jump);
     } else {
-      const none = el("span", "mc-ws-needs-none", "No one is waiting on a person");
+      // "Nobody is waiting" is only true when every session is reporting; otherwise say what is known.
+      const blind = notReporting(agents);
+      const none = el("span", "mc-ws-needs-none", blind || agents.length === 0 ? "No verified requests" : "No one is waiting on a person");
       none.dataset.needsJump = "0";
+      none.dataset.visibility = blind || agents.length === 0 ? "incomplete" : "complete";
       bar.appendChild(none);
+      if (blind || agents.length === 0) {
+        const hint = el("span", "mc-ws-needs-hint", agents.length === 0 ? "no sessions are visible to you"
+          : `${blind} session${blind === 1 ? " is" : "s are"} not reporting, so a request there would not show`);
+        hint.dataset.visibilityHint = "";
+        bar.appendChild(hint);
+      }
     }
     const hosts = el("div", "mc-ws-hosts");
     const button = (label: string, host: string | null, agentsHere: Agent[]) => {
@@ -277,12 +291,14 @@ export class WorkspaceView {
     const times = agents.map((a) => a.status.verifiedAt).filter((t): t is number => t !== undefined);
     const hosts = new Set(agents.map((a) => a.host)).size;
     const lost = agents.filter((a) => a.status.status === "offline" && a.status.label !== "ended").length;
+    const unknown = agents.filter((a) => a.status.status === "unknown").length;
     const parts = [
       shown === agents.length ? `${agents.length} session${agents.length === 1 ? "" : "s"} on ${hosts} host${hosts === 1 ? "" : "s"}`
         : `Showing ${shown} of ${agents.length} sessions`,
       times.length ? `newest report ${ago(cb.serverNow, Math.max(...times))}` : "no activity reported yet",
     ];
     if (lost) parts.push(`${lost} lost contact`);
+    if (unknown) parts.push(`${unknown} not reporting activity`);
     const p = el("p", "mc-ws-freshness", parts.join(" · "));
     p.dataset.fleetFreshness = String(agents.length);
     return p;
@@ -303,7 +319,7 @@ export class WorkspaceView {
         return;
       }
       if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-      const items = Array.from(rail.querySelectorAll<HTMLElement>("[data-ws-agent]"));
+      const items = Array.from(rail.querySelectorAll<HTMLElement>("[data-ws-agent]")).filter((e) => e.offsetParent !== null);
       const at = items.indexOf(event.target as HTMLElement);
       if (at < 0) return;
       event.preventDefault();
@@ -311,16 +327,24 @@ export class WorkspaceView {
     });
     const list = el("div", "mc-ws-groups");
     if (this.needsOnly) list.appendChild(el("p", "mc-ws-filter-note", "Showing only sessions waiting on a person."));
+    const filtered = this.needsOnly || this.workspace !== null;
+    const others: Agent[] = [];
     let count = 0;
     for (const g of groups) {
-      if (this.workspace !== null && g.host !== this.workspace) continue;
+      if (this.workspace !== null && g.host !== this.workspace) {
+        others.push(...g.nodes.flatMap((n) => n.agents));
+        continue;
+      }
       const section = el("section", "mc-ws-group");
       section.dataset.host = g.host;
       section.appendChild(el("h3", "mc-rail-head", g.host));
       for (const n of g.nodes) {
         const ul = el("ul", "mc-rail-list");
         for (const a of n.agents) {
-          if (this.needsOnly && !needs.includes(a)) continue;
+          if (this.needsOnly && !needs.includes(a)) {
+            others.push(a);
+            continue;
+          }
           ul.appendChild(this.renderRow(a, blockers.get(a) ?? null, selected, cb));
         }
         if (!ul.childElementCount) continue;
@@ -330,7 +354,30 @@ export class WorkspaceView {
       }
       if (section.childElementCount > 1) list.appendChild(section);
     }
-    rail.append(this.freshness(agents, count, cb), list);
+    rail.appendChild(this.freshness(agents, count, cb));
+    if (filtered) {
+      const clear = el("button", "mc-btn mc-btn-small mc-ws-clear", "Clear filters");
+      clear.type = "button";
+      clear.dataset.clearFilters = "";
+      clear.dataset.railKey = "ws-clear";
+      clear.addEventListener("click", () => {
+        this.needsOnly = false;
+        this.workspace = null;
+        cb.rerender();
+      });
+      rail.appendChild(clear);
+    }
+    rail.appendChild(list);
+    if (others.length) {
+      // Shown on a phone only: a filtered list there must not hide every other session behind two taps.
+      const rest = el("section", "mc-ws-others");
+      rest.dataset.others = String(others.length);
+      rest.appendChild(el("h3", "mc-rail-head", "Other sessions"));
+      const ul = el("ul", "mc-rail-list");
+      for (const a of others) ul.appendChild(this.renderRow(a, blockers.get(a) ?? null, selected, cb));
+      rest.appendChild(ul);
+      rail.appendChild(rest);
+    }
     if (agents.length === 0) {
       const p = el("p", "mc-empty-state", "No sessions visible to you: no node in your grant reports one.");
       p.dataset.emptyState = "hidden";
