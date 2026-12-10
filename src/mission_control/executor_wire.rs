@@ -244,7 +244,7 @@ impl ExecutorConfig {
         for verb in &self.commands {
             if !matches!(
                 verb.as_str(),
-                "dispatch" | "stop" | "interrupt" | "replace" | "decide"
+                "dispatch" | "stop" | "interrupt" | "replace" | "choose" | "decide"
             ) {
                 return Err(format!(
                     "mission_control.executor.commands contains unsupported verb '{verb}'"
@@ -395,6 +395,66 @@ pub(crate) struct ExecutorSessionRow {
     /// The executor's readiness for new work; never derived from `ready` or `state`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ready_for_work: bool,
+    /// The newest pending typed choice; projected per record before it leaves Mission Control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_choice: Option<PendingChoice>,
+    /// The newest settled typed choice and its state; projected per record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_choice: Option<LastChoice>,
+}
+
+/// A pending typed choice as a browser row shows it: its id, expiry and question count. The
+/// binding (turn, request digest, policy revision, option digests) stays in this process and is
+/// never serialized, so no browser frame or relay carries it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PendingChoice {
+    pub choice_id: String,
+    /// Executor seconds.
+    pub expires_at: i64,
+    /// How many questions the choice asks.
+    pub selects: usize,
+    #[serde(skip)]
+    pub binding: Option<ChoiceBinding>,
+}
+
+/// What `bind_executor` checks a `choose` against and freezes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ChoiceBinding {
+    pub turn_id: String,
+    pub request_digest: String,
+    pub policy_revision: String,
+    pub selects: Vec<SelectShape>,
+}
+
+/// One select's shape and salted option digests, mirrored from the executor's status.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SelectShape {
+    pub name: String,
+    pub multi: bool,
+    pub required: bool,
+    pub options: Vec<String>,
+}
+
+/// The executor's pending-choice summary, mirrored strictly.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PendingChoiceSummary {
+    pub choice_id: String,
+    pub turn_id: String,
+    pub expires_at: i64,
+    pub request_digest: String,
+    pub policy_revision: String,
+    pub selects: Vec<SelectShape>,
+}
+
+/// The newest settled choice of a generation, mirrored from the executor's status.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LastChoice {
+    pub choice_id: String,
+    pub state: String,
 }
 
 /// The executor's interrupt record for a generation's last interrupt.
@@ -764,6 +824,8 @@ pub(crate) struct StatusReport {
     /// Readiness for new work, distinct from bus `ready`; absent reads as not ready.
     #[serde(default)]
     pub ready_for_work: bool,
+    #[serde(default)]
+    pub last_choice: Option<LastChoice>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -851,6 +913,8 @@ pub(crate) struct Attention {
     pub last_decision: Option<serde_json::Value>,
     #[serde(default)]
     pub pending_approval: Option<PendingApprovalSummary>,
+    #[serde(default)]
+    pub pending_choice: Option<PendingChoiceSummary>,
     #[serde(default)]
     pub blocked: Option<AttentionBlock>,
 }
@@ -1049,6 +1113,23 @@ impl ExecutorPoller {
                                 state: i.state,
                             }),
                             ready_for_work: item.status.ready_for_work,
+                            pending_choice: item.status.attention.pending_choice.map(|p| {
+                                PendingChoice {
+                                    choice_id: bound_str(&p.choice_id),
+                                    expires_at: p.expires_at,
+                                    selects: p.selects.len(),
+                                    binding: Some(ChoiceBinding {
+                                        turn_id: p.turn_id,
+                                        request_digest: p.request_digest,
+                                        policy_revision: p.policy_revision,
+                                        selects: p.selects,
+                                    }),
+                                }
+                            }),
+                            last_choice: item.status.last_choice.map(|c| LastChoice {
+                                choice_id: bound_str(&c.choice_id),
+                                state: bound_str(&c.state),
+                            }),
                         });
                     }
                     let mut templates = Vec::new();
@@ -1393,6 +1474,119 @@ fn validate_approval_reply(reply: &serde_json::Value) -> Result<(), ApprovalChan
     }
 }
 
+/// One option of a typed choice as the executor's `choice` read returns it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChoiceOption {
+    pub value: String,
+    pub title: String,
+}
+
+/// One select of a typed choice. Free-text properties are never in the executor's reply.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChoiceSelect {
+    pub name: String,
+    pub title: Option<String>,
+    pub multi: bool,
+    pub required: bool,
+    pub options: Vec<ChoiceOption>,
+}
+
+/// The live form of a pending choice. Forwarded to the asking browser and never kept.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChoiceView {
+    pub choice_id: String,
+    pub expires_at: i64,
+    pub message: String,
+    pub selects: Vec<ChoiceSelect>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum ChoiceRead {
+    View(ChoiceView),
+    /// The choice is no longer answerable: the executor's code says why.
+    Closed(String),
+    /// The form could not be read (no runtime, a timeout, a refusal); the choice may still be
+    /// pending and is answered in the session.
+    Unavailable,
+}
+
+const CHOICE_READ_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Reads a pending choice's live form over the local lifecycle socket; writes nothing.
+pub(crate) fn read_choice(
+    socket: &Path,
+    session_id: &str,
+    generation: u64,
+    turn_id: &str,
+    choice_id: &str,
+) -> ChoiceRead {
+    let request_id = format!(
+        "choice-{}",
+        ulid::Ulid::new().to_string().to_ascii_lowercase()
+    );
+    let call = serde_json::json!({"request": {
+        "version": 1, "request_id": request_id, "verb": "choice",
+        "target": {"kind": "turn", "session_id": session_id, "generation": generation, "turn_id": turn_id},
+        "args": {"choice_id": choice_id}, "deadline": null,
+    }});
+    let reply = encode(&call).and_then(|payload| {
+        exchange_with_limit_hook::<ChoiceReply>(
+            socket,
+            &payload,
+            MAX_REPLY_BYTES,
+            CHOICE_READ_TIMEOUT,
+            || {},
+        )
+    });
+    choice_read_outcome(reply, &request_id, choice_id)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ChoiceReply {
+    request_id: String,
+    #[serde(default)]
+    choice: Option<ChoiceView>,
+}
+
+fn choice_read_outcome(
+    reply: Result<WireReply<ChoiceReply>, ExchangeError>,
+    request_id: &str,
+    choice_id: &str,
+) -> ChoiceRead {
+    match reply {
+        Ok(WireReply::Ok { result }) => match (result.request_id, result.choice) {
+            (id, Some(view))
+                if id == request_id
+                    && view.choice_id == choice_id
+                    && (1..=4).contains(&view.selects.len())
+                    && view
+                        .selects
+                        .iter()
+                        .all(|select| (1..=16).contains(&select.options.len())) =>
+            {
+                ChoiceRead::View(view)
+            }
+            _ => ChoiceRead::Unavailable,
+        },
+        Ok(WireReply::Error { code })
+            if matches!(
+                code.as_str(),
+                "stale_turn"
+                    | "stale_generation"
+                    | "already_consumed"
+                    | "choice_withdrawn"
+                    | "deadline_expired"
+            ) =>
+        {
+            ChoiceRead::Closed(code)
+        }
+        _ => ChoiceRead::Unavailable,
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct LocalExecutorSubmitter {
     socket: PathBuf,
@@ -1417,6 +1611,13 @@ pub(super) enum ExecutorAction<'a> {
     Replace {
         session_id: &'a str,
         generation: u64,
+    },
+    Choose {
+        session_id: &'a str,
+        generation: u64,
+        turn_id: &'a str,
+        choice: &'a super::command_wire::FrozenChoice,
+        answers: &'a std::collections::BTreeMap<String, Vec<String>>,
     },
 }
 
@@ -1472,6 +1673,13 @@ enum LifecycleVerb<'a> {
     Interrupt {},
     Replace {
         reason: &'static str,
+    },
+    Choose {
+        choice_id: &'a str,
+        request_digest: &'a str,
+        policy_revision: &'a str,
+        expires_at: i64,
+        answers: &'a std::collections::BTreeMap<String, Vec<String>>,
     },
 }
 
@@ -1577,6 +1785,26 @@ where
             },
             LifecycleVerb::Replace {
                 reason: "interrupted",
+            },
+        ),
+        ExecutorAction::Choose {
+            session_id,
+            generation,
+            turn_id,
+            choice,
+            answers,
+        } => (
+            LifecycleTarget::Turn {
+                session_id: session_id.into(),
+                generation,
+                turn_id: turn_id.into(),
+            },
+            LifecycleVerb::Choose {
+                choice_id: &choice.choice_id,
+                request_digest: &choice.request_digest,
+                policy_revision: &choice.policy_revision,
+                expires_at: choice.expires_at,
+                answers,
             },
         ),
     };
@@ -1718,6 +1946,10 @@ fn executor_refusal(code: String, durable_denial: bool) -> ExecutorOutcome {
     match code.as_str() {
         "human_required" => refused("executor_refused", Some("approval_channel_required".into())),
         "stale_generation" | "stale_turn" => refused("target_changed", None),
+        // The executor refuses these inside its admission transaction, before any commit (only
+        // `metadata_error` can follow its `tx.commit()`), so even a bare reply means no effect.
+        "choice_withdrawn" | "already_consumed" => refused("target_changed", Some(code)),
+        "pending_mismatch" => refused("executor_refused", Some(code)),
         code if is_attestation_refusal(code) => refused("unattested", None),
         "grant_denied"
         | "not_found_or_denied"
@@ -3029,5 +3261,168 @@ mod tests {
                 expected
             );
         }
+    }
+
+    // K1: the local switch admits choose and still refuses a verb it does not know; a remote
+    // node keeps refusing choose with the remote executors' message.
+    #[test]
+    fn mc_choose_switch_admits_choose_locally_only() {
+        let local = |verb: &str| {
+            ExecutorConfig {
+                lifecycle_socket: "/run/xmsg/lifecycle.sock".into(),
+                node: "fixture.node".into(),
+                observe: true,
+                commands: vec![verb.into()],
+                poll_ms: 5000,
+                approval_socket: None,
+                approval_credential_file: None,
+            }
+            .validate(None)
+        };
+        assert_eq!(local("choose"), Ok(()));
+        assert_eq!(
+            local("resume"),
+            Err("mission_control.executor.commands contains unsupported verb 'resume'".into())
+        );
+        let remote: RemoteExecutorConfig = serde_json::from_value(serde_json::json!({
+            "node":"other.node","observe":true,"commands":["choose"],
+            "actor":{"iss":"https://issuer.example.test","sub":"collector"}
+        }))
+        .unwrap();
+        assert_eq!(
+            remote.validate(true),
+            Err("mission_control.remote_executors node 'other.node': commands require observe and support only dispatch, stop or decide".into())
+        );
+    }
+
+    // K9: choose outcomes from the executor's own replies. Withdrawn and consumed read "target
+    // changed" with the executor's code, on the durable and the bare path alike; a bare
+    // `pending_mismatch` is a refusal; only a reply lost after the write is `effect_unknown`.
+    #[tokio::test]
+    async fn mc_choose_outcomes_follow_the_executor_receipt() {
+        let frozen = super::super::command_wire::FrozenChoice {
+            choice_id: "c".repeat(32),
+            expires_at: 170,
+            policy_revision: "1".into(),
+            request_digest: "d".repeat(64),
+            turn_id: "turn-2".into(),
+        };
+        let answers: std::collections::BTreeMap<String, Vec<String>> =
+            [("question_0".to_owned(), vec!["Alpha 1".to_owned()])].into();
+        let choose_on = |turn_id| ExecutorAction::Choose {
+            session_id: "session-1",
+            generation: 1,
+            turn_id,
+            choice: &frozen,
+            answers: &answers,
+        };
+        let choose = || choose_on("turn-2");
+        for (id, turn, vector, expected) in [
+            (
+                "vec-choose-withdrawn",
+                "turn-2",
+                include_str!(
+                    "../../tests/vectors/executor-lifecycle/v1/choose_withdrawn_reply.json"
+                ),
+                refused("target_changed", Some("choice_withdrawn".into())),
+            ),
+            (
+                "vec-choose-consumed",
+                "turn-2",
+                include_str!(
+                    "../../tests/vectors/executor-lifecycle/v1/choose_consumed_reply.json"
+                ),
+                refused("target_changed", Some("already_consumed".into())),
+            ),
+            (
+                "vec-choose-stale",
+                "turn-1",
+                include_str!(
+                    "../../tests/vectors/executor-lifecycle/v1/choose_stale_turn_reply.json"
+                ),
+                refused("target_changed", None),
+            ),
+        ] {
+            let (outcome, call) = command_roundtrip(id, choose_on(turn), vector).await;
+            assert_eq!(outcome, expected, "{id}");
+            assert_eq!(call["request"]["verb"], "choose");
+        }
+        for (code, expected) in [
+            (
+                "choice_withdrawn",
+                refused("target_changed", Some("choice_withdrawn".into())),
+            ),
+            (
+                "already_consumed",
+                refused("target_changed", Some("already_consumed".into())),
+            ),
+            (
+                "pending_mismatch",
+                refused("executor_refused", Some("pending_mismatch".into())),
+            ),
+        ] {
+            let bare = format!("{{\"status\":\"error\",\"code\":\"{code}\"}}\n");
+            assert_eq!(
+                command_roundtrip("mc-1", choose(), &bare).await.0,
+                expected,
+                "{code}"
+            );
+        }
+        assert_eq!(
+            command_roundtrip("mc-1", choose(), "").await.0,
+            ExecutorOutcome::EffectUnknown
+        );
+        let (outcome, _) = command_roundtrip(
+            "vec-choose-ok",
+            choose(),
+            include_str!("../../tests/vectors/executor-lifecycle/v1/choose_admitted_reply.json"),
+        )
+        .await;
+        assert!(
+            matches!(outcome, ExecutorOutcome::Admitted { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    // The poller copies a parked choice's binding into the row and `last_choice` beside it, from
+    // the executor's own lists.
+    #[test]
+    fn mc_choose_row_carries_the_choice_binding_and_last_choice() {
+        let pending = interrupt_row(
+            include_str!(
+                "../../tests/vectors/executor-lifecycle/v1/list_reply_pending_choice.json"
+            ),
+            "vec-list-pending-choice",
+        );
+        let choice = pending.pending_choice.as_ref().unwrap();
+        assert_eq!(
+            (choice.choice_id.as_str(), choice.selects),
+            ("c".repeat(32).as_str(), 1)
+        );
+        let binding = choice.binding.as_ref().unwrap();
+        assert_eq!(
+            (binding.turn_id.as_str(), binding.policy_revision.as_str()),
+            ("turn-2", "1")
+        );
+        assert_eq!(binding.selects[0].options.len(), 3);
+        let wire = serde_json::to_value(&pending).unwrap();
+        assert_eq!(
+            wire["pending_choice"],
+            serde_json::json!({"choice_id":"c".repeat(32),"expires_at":170,"selects":1})
+        );
+        let answered = interrupt_row(
+            include_str!(
+                "../../tests/vectors/executor-lifecycle/v1/list_reply_choice_answered.json"
+            ),
+            "vec-list-choice-answered",
+        );
+        assert_eq!(answered.pending_choice, None);
+        assert_eq!(
+            answered.last_choice,
+            Some(LastChoice {
+                choice_id: "c".repeat(32),
+                state: "response_submitted".into()
+            })
+        );
     }
 }

@@ -1,5 +1,7 @@
 import type { RosterStore } from "./projection.ts";
-import type { CommandReceipt, ExecutorSessionRow, ExecutorVerb, InterruptState, PreparedCommand } from "./protocol.ts";
+import type {
+  ChoiceForm, CommandReceipt, ExecutorSessionRow, ExecutorVerb, InterruptState, PreparedCommand,
+} from "./protocol.ts";
 
 export type ExecutorCommand =
   | {
@@ -127,4 +129,91 @@ export function reviewText(value: unknown): string {
   return (JSON.stringify(value, null, 2) ?? "").replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (char) =>
     char === "\n" ? "\n" : `\\u{${char.codePointAt(0)!.toString(16)}}`,
   );
+}
+
+/** Picked values per select name; a select with no value is unanswered. */
+export type ChoicePicks = Record<string, string[]>;
+
+/** One Requests answer, from the read of its form to its receipt. */
+export type ChoiceUi = {
+  node: string;
+  session_id: string;
+  generation: number;
+  turn_id: string;
+  choice_id: string;
+} & (
+  | { stage: "reading"; correlation: number }
+  | { stage: "unavailable" }
+  | { stage: "closed"; code: string }
+  | { stage: "form"; form: ChoiceForm; picks: ChoicePicks }
+  | { stage: "preparing"; form: ChoiceForm; picks: ChoicePicks; requestId: string; correlation: number }
+  | { stage: "review"; form: ChoiceForm; picks: ChoicePicks; requestId: string; prepared: PreparedCommand }
+  | { stage: "committing"; form: ChoiceForm; picks: ChoicePicks; requestId: string; correlation: number }
+  | { stage: "receipt"; form: ChoiceForm; picks: ChoicePicks; requestId: string; receipt: CommandReceipt }
+  | { stage: "error"; message: string }
+);
+
+/** "Submit answer" is enabled once every required select, and at least one select, has a value. */
+export function choiceSubmitReady(form: ChoiceForm, picks: ChoicePicks): boolean {
+  const answered = form.selects.filter((select) => (picks[select.name]?.length ?? 0) > 0);
+  return answered.length > 0 &&
+    form.selects.every((select) => !select.required || (picks[select.name]?.length ?? 0) > 0) &&
+    answered.every((select) => select.multi || picks[select.name].length === 1);
+}
+
+/** The answers a prepare carries: answered selects only, values in the form's order. */
+export function choiceAnswers(form: ChoiceForm, picks: ChoicePicks): ChoicePicks {
+  const answers: ChoicePicks = {};
+  for (const select of form.selects) {
+    const values = select.options.map((option) => option.value).filter((value) => picks[select.name]?.includes(value));
+    if (values.length > 0) answers[select.name] = values;
+  }
+  return answers;
+}
+
+/** The label for a refused read or answer: the choice is closed, or answered elsewhere. */
+export function choiceClosedLabel(code: string, executorCode?: string): string {
+  switch (executorCode ?? code) {
+    case "choice_withdrawn": return "Withdrawn by the agent";
+    case "already_consumed": return "Already answered or closed";
+    case "stale_turn":
+    case "stale_generation":
+    case "target_changed": return "No longer pending";
+    case "expired":
+    case "deadline_expired": return "Expired";
+    case "not_supported": return "Typed choices are off for this session";
+    default: return `Executor refused: ${executorCode ?? code}`;
+  }
+}
+
+const UNDELIVERED = new Set(["cancelled", "expired", "withdrawn", "turn_ended"]);
+
+/** What became of an answer: admission records it; only the executor's `last_choice` delivers it. */
+export function choiceDelivery(choiceId: string, last: ExecutorSessionRow["last_choice"]): string {
+  if (!last) return "Answer recorded, not yet delivered";
+  if (last.choice_id !== choiceId) return "Answer recorded; delivery no longer tracked";
+  if (last.state === "response_submitted") return "Answered";
+  if (last.state === "unknown") return "Delivery unknown";
+  if (UNDELIVERED.has(last.state)) return `Not delivered: ${last.state}`;
+  return "Answer recorded, not yet delivered";
+}
+
+/** The Requests label for a choose receipt, never "Answered" from the receipt alone. */
+export function choiceReceiptLabel(
+  receipt: CommandReceipt, choiceId: string, last: ExecutorSessionRow["last_choice"],
+): string {
+  if (receipt.outcome === "admitted") return choiceDelivery(choiceId, last);
+  if (receipt.outcome === "refused") {
+    const executor = receipt.executor as { code?: unknown } | undefined;
+    return choiceClosedLabel(receipt.code ?? "denied", typeof executor?.code === "string" ? executor.code : undefined);
+  }
+  if (receipt.outcome === "effect_unknown" && receipt.re === undefined) {
+    const scope = last?.choice_id === choiceId ? ` · ${choiceDelivery(choiceId, last)}` : "";
+    return `Outcome unknown${scope}`;
+  }
+  return "Submitting…";
+}
+
+export function choiceKey(node: string, sessionId: string, generation: number, choiceId: string): string {
+  return `${node}:${sessionId}:${generation}:${choiceId}`;
 }

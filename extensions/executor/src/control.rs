@@ -212,13 +212,14 @@ impl OwnerConfig {
                         | crate::protocol::Verb::Stop
                         | crate::protocol::Verb::Interrupt
                         | crate::protocol::Verb::Approve
+                        | crate::protocol::Verb::Choose
                         | crate::protocol::Verb::Events
                         | crate::protocol::Verb::Pane
                 )
             {
                 let verb = serde_json::to_string(&grant.verb).unwrap_or_default();
                 return Err(format!(
-                    "control.grants[{index}].target: node_sessions does not take verb {verb}; it is valid only with status, result, stop, interrupt, approve, events or pane"
+                    "control.grants[{index}].target: node_sessions does not take verb {verb}; it is valid only with status, result, stop, interrupt, approve, choose, events or pane"
                 ));
             }
         }
@@ -276,6 +277,7 @@ impl OwnerConfig {
                     crate::protocol::Verb::Send
                         | crate::protocol::Verb::Steer
                         | crate::protocol::Verb::Interrupt
+                        | crate::protocol::Verb::Choose
                         | crate::protocol::Verb::Resume
                         | crate::protocol::Verb::Stop
                         | crate::protocol::Verb::Replace
@@ -377,6 +379,8 @@ pub struct ControlReply {
     pub events: Option<crate::protocol::EventsPage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_receipt: Option<crate::protocol::HandoffReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<crate::protocol::ChoiceView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -882,6 +886,11 @@ impl ControlService {
                 self.clock.now(),
             );
         }
+        if let crate::protocol::Action::Choice(args) = &call.request.action {
+            let read = journal.choice_read(&principal, &call.request, args, self.clock.now())?;
+            drop(journal);
+            return read.ask(deadline);
+        }
         let old_timeout: u32 = journal
             .db
             .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
@@ -947,6 +956,11 @@ impl ControlService {
         }
         if let crate::protocol::Action::List(args) = &request.action {
             return journal.list_attested(principal.id(), &request.request_id, args, now);
+        }
+        if let crate::protocol::Action::Choice(args) = &request.action {
+            let read = journal.choice_read(&principal, &request, args, now)?;
+            drop(journal);
+            return read.ask(std::time::Instant::now() + crate::supervisor::CHOICE_READ_TIMEOUT);
         }
         journal.admit_attested(&principal, &input, &request, now)
     }

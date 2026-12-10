@@ -639,6 +639,7 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
             last_refused_permission: None,
             last_decision: None,
             pending_approval: None,
+            pending_choice: None,
             blocked: None,
         },
         ready: true,
@@ -654,6 +655,7 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
         interrupt: None,
         ready_for_work: false,
         harness_address: None,
+        last_choice: None,
     };
     let closed = serde_json::to_value(StatusReport {
         state: SessionState::Closed,

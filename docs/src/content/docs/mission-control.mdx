@@ -394,6 +394,65 @@ Confirming sends `replace` on `Execution{session_id, generation}` with
 `lifecycle_verbs` delegation (never `node_sessions`), and only when the
 session's interrupt is open.
 
+## Planned answering a typed choice
+
+<Status id="mission-control.executor-commands" />
+
+Answering an agent's typed choice from Mission Control is planned and not yet
+released. When a headless session's agent asks a question with fixed options
+(Claude's `AskUserQuestion`, Codex's `requestUserInput`) and its owner profile
+has [typed choices](/reference/executor-contracts/#typed-choices) on, the
+session's row in **Requests** reads **needs a choice (n questions) · expires
+in …**. The row shows only the choice's id, expiry and question count; the
+question itself is not in it.
+
+**Answer** reads the question from the session's live runtime and shows the
+form: its message and, per question, a radio group (pick one) or a check-box
+group (pick any), required ones marked. There is no free-text field, and
+optional free-text parts of the question are never shown or filled. **Submit
+answer** is enabled once every required question has a pick. It prepares the
+answer and shows the picked options; nothing is sent until you click **Confirm
+answer**. The question you read is kept nowhere: Mission Control forwards it to
+your browser and drops it.
+
+If the runtime is gone or does not answer, the row stays **pending · Answer in
+the session** with **Answer** disabled, and no form is shown. You can still
+answer in the session.
+
+| Receipt or executor report | Requests label |
+| --- | --- |
+| admitted | Answer recorded, not yet delivered |
+| then the executor reports it delivered | Answered |
+| delivery unknown | Delivery unknown |
+| cancelled (an interrupt won), expired, withdrawn or the turn ended | Not delivered: … |
+| a newer choice is now the session's last | Answer recorded; delivery no longer tracked |
+| the choice moved, or a different turn or generation is current | No longer pending |
+| the agent withdrew the question | Withdrawn by the agent |
+| already answered, cancelled or expired | Already answered or closed |
+| past its expiry | Expired |
+| typed choices off for the session | Typed choices are off for this session |
+| reply lost after it was sent | Outcome unknown |
+
+A choice expired by the executor's sweep reads **Already answered or closed**,
+not **Expired**. An admitted receipt is not the answer: only the executor's
+own report says it reached the agent.
+
+It is enabled only for a record that may operate the node (not a viewer or the
+public observer; a machine record with `operate` qualifies), when the node's
+`mission_control.executor.commands` lists `choose`, and for the collector's own
+node, never a remote executor. Viewers and the public observer never see a
+choice's id. The executor must also admit it: grant the collector's principal
+`choose` on `{"kind": "node_sessions"}`, or include `choose` in the template's
+`lifecycle_verbs` for sessions Mission Control launches. Linking a choice from
+the Workspace view is a later change.
+
+Once the answer settles (admitted, refused or outcome unknown), Mission Control
+keeps its metadata only: the picked values are removed from its store in the
+same transaction, and the store zeroes freed pages. It keeps a salted digest of
+the answer so a repeated request replays; with the salt stored beside it and at
+most 16 options per question, the digest is a replay check, not a secret. A
+lookup after that shows **your answer is not retained**.
+
 ## Remote Launch and Stop
 
 <Status id="mission-control.remote-executor-commands" />

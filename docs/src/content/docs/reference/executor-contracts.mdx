@@ -1396,9 +1396,11 @@ expiry and policy revision, and the current policy. Refusals write no frame:
 | `choice_withdrawn` | The adapter withdrew the request with `$/cancel_request` |
 
 `choose` is a grant verb of its own. It is in no default template's
-`lifecycle_verbs` and cannot take a `node_sessions` grant; grant it per session.
-Whoever holds the grant may answer, agents included. A replayed `choose` (the
-same request id) returns the recorded receipt and writes nothing.
+`lifecycle_verbs`; grant it per session. Taking it on a `{"kind":
+"node_sessions"}` grant and in a template's `lifecycle_verbs`, the two routes
+`interrupt` has, is planned and not yet released. Whoever holds the grant may
+answer, agents included. A replayed `choose` (the same request id) returns the
+recorded receipt and writes nothing.
 
 An expired choice, a choice the journal cannot record, and a withdrawn choice
 are each answered `{"action":"cancel"}`. The journal keeps a choice's metadata
@@ -1406,6 +1408,41 @@ only: ids, binding, state, select names and sha256 digests of the request,
 options and answer. The message, labels and answer values stay with the live
 runtime, and the `choose` admission keeps the request as every control request
 does.
+
+The following parts are planned and not yet released.
+
+**Pending choice in `status`.** A session's `status` (and its `list` row) carries
+`attention.pending_choice` while a choice of the current generation is pending
+and unexpired: the newest one, with `choice_id`, `turn_id`, `expires_at`,
+`request_digest`, `policy_revision` and `selects` (each select's `name`,
+`multi`, `required` and the salted digests of its option values). It is journal
+metadata only, never the message, a label or a value. The digests reach every
+`status` and `list` reader of that session, remote pollers included, and the
+salt (`request_digest`) is beside them, so a reader can confirm an option it
+guesses; they are binding data, not secrecy. `last_choice` (`{choice_id,
+state}`) names the newest choice of the generation past `pending` and what
+became of it: `decision_recorded`, `response_submitting`, `response_submitted`,
+`unknown`, `cancelled`, `expired`, `withdrawn` or `turn_ended`.
+
+**The `choice` read.** `choice` returns one pending choice's form, for a caller
+about to answer it. Its target is the choice's turn and its arguments are
+`{"choice_id":…}`. It needs the caller's current `choose` grant on that target,
+and it writes nothing: no `requests`, `admissions` or `audit` row. The executor
+checks what `choose` checks before any answer (the profile flag, the binding,
+the live turn, the policy, pending and unexpired) and refuses with the same
+code, with no content. Then it asks the session's runtime over its supervisor
+socket, and the runtime answers from the live driver only when the journal row
+is pending, was parked on the runtime's current transport epoch, and the
+driver's outstanding request under that native id has the same request digest;
+a restarted transport numbers its requests afresh, so the native id alone can
+name another question. The reply is `{"choice":{"choice_id","expires_at",
+"message","selects"}}`, each select with its `name`, `title`, `multi`,
+`required` and `options` (`value` and `title`). Free-text companions are not
+selects, so they are never in it. When the form cannot be read (no runtime, a
+refused connection, no answer within 3 seconds, a runtime that closes without
+answering or refuses the read) the reply is `not_found` with no content, and
+the choice may still be answerable in the session. A remote principal cannot
+send `choice` or `choose`: the remote gate refuses both `not_supported`.
 
 ### Live events read
 
@@ -1657,12 +1694,12 @@ outcome metadata.
 A remote principal finds only the grants written for it. Without one it sees
 only the sessions it dispatched. The opt-in grant target
 `{"kind": "node_sessions"}` matches every execution and turn on this executor,
-whoever dispatched it; it loads only with `status`, `result`, `stop`, `interrupt`, `approve`, `events`, or `pane`, so a
+whoever dispatched it; it loads only with `status`, `result`, `stop`, `interrupt`, `approve`, `choose`, `events`, or `pane`, so a
 `node_sessions` grant with any other verb, `dispatch` included, is a
 configuration error. It never makes the caller `owner`. Accepting
-`interrupt` on `node_sessions` is planned and not yet released. A remote
-principal still cannot send `interrupt`: the remote gate refuses it
-`not_supported` before admission.
+`interrupt` and `choose` on `node_sessions` is planned and not yet released. A
+remote principal still cannot send `interrupt` or `choose`: the remote gate
+refuses them `not_supported` before admission.
 
 ## Mission Control boundary
 
@@ -1698,6 +1735,20 @@ admitted interrupt means `interrupt.state` is `requested`, not that the turn
 stopped; Mission Control reads what became of it from `interrupt` and
 `ready_for_work` in later `list` replies. Remote nodes and pane sessions are
 not offered interrupt. `resume` stays outside the Mission Control boundary.
+
+Mission Control `choose` is planned and not yet released. With `choose` in the
+node's `mission_control.executor.commands`, the collector reads a pending
+choice's form with `choice` and submits `choose` on the `turn` target it
+displayed. Its arguments are the `choice_id`, `request_digest`,
+`policy_revision` and `expires_at` it froze from `attention.pending_choice` at
+prepare, plus the picked `answers`; no free text is ever sent. The executor
+admits both under the grant routes `interrupt` has, a `node_sessions` grant for
+`choose` or `choose` in the template's `lifecycle_verbs`. A `choice_withdrawn`
+or `already_consumed` denial, durable or bare, is shown as `target_changed`
+with the executor's code; a bare `pending_mismatch` is an executor refusal. An
+admitted `choose` means the decision is recorded (`decision_recorded`), not
+delivered; Mission Control reads delivery from `last_choice`. Remote nodes and
+pane sessions are not offered `choose`.
 
 When Mission Control dispatches, its requested `template_identity` pins the
 displayed template, selected owner profile and policy revision. It covers the

@@ -462,6 +462,19 @@ pub(crate) fn journal_reports(
         .and_then(|count| u64::try_from(count).ok())
         .filter(|count| *count > 0);
     let exit_cause = runtime_exit_cause(db, session, generation)?;
+    let last_choice = db
+        .query_row(
+            "SELECT choice_id,state FROM native_choices WHERE session_id=?1 AND generation=?2 AND state!='pending' ORDER BY rowid DESC LIMIT 1",
+            params![session, integer(generation)?],
+            |r| {
+                Ok(crate::protocol::LastChoice {
+                    choice_id: r.get(0)?,
+                    state: r.get(1)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(storage)?;
     let replacement_status: Option<(i64, i64, String, String)> = db
         .query_row(
             "SELECT admission_id,from_generation,state,reason FROM replacements WHERE session_id=?1 ORDER BY admission_id DESC LIMIT 1",
@@ -583,6 +596,7 @@ pub(crate) fn journal_reports(
             exit_cause,
             attach,
             harness_address,
+            last_choice,
         },
         NormalizedResult {
             session_id: session.clone(),
@@ -686,6 +700,29 @@ fn attention(
     } else {
         None
     };
+    // The newest unexpired pending choice, as `pending_approval` takes the parked request: the
+    // journal's metadata only, so the message, labels and values never reach a status reader.
+    let pending_choice = db
+        .query_row(
+            "SELECT record FROM native_choices WHERE session_id=?1 AND generation=?2 AND state='pending' AND json_extract(record,'$.expires_at')>?3 ORDER BY rowid DESC LIMIT 1",
+            params![session, generation, now],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(storage)?
+        .map(|raw| -> Result<_, ErrorCode> {
+            let record: crate::choice::ChoiceRecord =
+                serde_json::from_str(&raw).map_err(storage)?;
+            Ok(crate::protocol::PendingChoiceSummary {
+                choice_id: record.choice_id,
+                turn_id: record.turn_id,
+                expires_at: record.expires_at,
+                request_digest: record.request_digest,
+                policy_revision: record.policy_revision.to_string(),
+                selects: record.selects,
+            })
+        })
+        .transpose()?;
     use crate::teammate_stall::Reason;
     let stall_reason = match (&attention_state, stop_reason.as_deref()) {
         (AttentionState::AwaitingApproval, _) => Some(Reason::AwaitingApproval),
@@ -729,6 +766,7 @@ fn attention(
         last_refused_permission,
         last_decision,
         pending_approval,
+        pending_choice,
         blocked,
     })
 }

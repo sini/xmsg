@@ -1441,3 +1441,68 @@ test("restart: the enable rule and review matching for replace{interrupted}", as
   }), undefined, true);
   assert.equal(decoded.presentation.verb, "replace");
 });
+
+test("choose: submit readiness, answer order, outcome and delivery labels, and strict decode", async () => {
+  const { choiceAnswers, choiceReceiptLabel, choiceSubmitReady } = await import("../web/mc-roster/src/commands.ts");
+  const form = {
+    choice_id: "c", expires_at: 2, message: "Pick",
+    selects: [
+      { name: "a", title: "A", multi: false, required: true, options: [{ value: "x", title: "X" }, { value: "y", title: "Y" }] },
+      { name: "b", title: null, multi: true, required: false, options: [{ value: "p", title: "P" }, { value: "q", title: "Q" }] },
+    ],
+  };
+  assert.equal(choiceSubmitReady(form, {}), false);
+  assert.equal(choiceSubmitReady(form, { b: ["p"] }), false, "a required select is unanswered");
+  assert.equal(choiceSubmitReady(form, { a: ["x"] }), true);
+  assert.equal(choiceSubmitReady(form, { a: ["x", "y"] }), false, "two values for a single select");
+  assert.deepEqual(choiceAnswers(form, { a: ["x"], b: ["q", "p"], c: ["z"] }), { a: ["x"], b: ["p", "q"] });
+
+  // K10: admission records the answer; only the executor's `last_choice` says it was delivered.
+  const receipt = (outcome, extra = {}) => ({ v: 1, type: "receipt", request_id: "r", receipt_id: "rc", outcome, at: 1, ...extra });
+  const last = (state, choice_id = "c") => ({ choice_id, state });
+  const admitted = receipt("admitted");
+  assert.equal(choiceReceiptLabel(admitted, "c", undefined), "Answer recorded, not yet delivered");
+  assert.equal(choiceReceiptLabel(admitted, "c", last("decision_recorded")), "Answer recorded, not yet delivered");
+  assert.equal(choiceReceiptLabel(admitted, "c", last("response_submitting")), "Answer recorded, not yet delivered");
+  assert.equal(choiceReceiptLabel(admitted, "c", last("response_submitted")), "Answered");
+  assert.equal(choiceReceiptLabel(admitted, "c", last("unknown")), "Delivery unknown");
+  assert.equal(choiceReceiptLabel(admitted, "c", last("cancelled")), "Not delivered: cancelled");
+  assert.equal(choiceReceiptLabel(admitted, "c", last("response_submitted", "d")), "Answer recorded; delivery no longer tracked");
+  const refused = (code, executor) => receipt("refused", { code, ...(executor ? { executor: { request_id: "x", code: executor } } : {}) });
+  assert.equal(choiceReceiptLabel(refused("target_changed", "choice_withdrawn"), "c"), "Withdrawn by the agent");
+  assert.equal(choiceReceiptLabel(refused("target_changed", "already_consumed"), "c"), "Already answered or closed");
+  assert.equal(choiceReceiptLabel(refused("target_changed"), "c"), "No longer pending");
+  assert.equal(choiceReceiptLabel(refused("expired"), "c"), "Expired");
+  assert.equal(choiceReceiptLabel(refused("executor_refused", "deadline_expired"), "c"), "Expired");
+  assert.equal(choiceReceiptLabel(refused("executor_refused", "not_supported"), "c"), "Typed choices are off for this session");
+  assert.equal(choiceReceiptLabel(refused("executor_refused", "grant_denied"), "c"), "Executor refused: grant_denied");
+  assert.equal(choiceReceiptLabel(receipt("effect_unknown"), "c", undefined), "Outcome unknown");
+  assert.equal(choiceReceiptLabel(receipt("effect_unknown"), "c", last("response_submitted")), "Outcome unknown · Answered");
+
+  const row = {
+    session_id: "s", generation: 1, team_id: "t", harness: "claude", repo_identity: "r", base_revision: "b".repeat(40),
+    state: "working", attention: { state: "working", stop_reason: null, not_supported: [], refused_permissions: 0 },
+    ready: true, address: null, observed_at: 1, turn_id: "turn-2",
+  };
+  const decode = (fields) => decodeServerMessage(JSON.stringify({
+    v: 1, type: "snapshot", sub: "exec", part: 0, final: true, stream_epoch: "test",
+    cursor: "cursor", server_at: 1, truncated: false, nodes: [],
+    executor: { node: "local", delivery: "live", observed_at: 1, available: { state: "ok" },
+      truncated: false, sessions: [{ ...row, ...fields }], templates: [], commands: ["choose"] },
+  })).executor.sessions[0];
+  const decoded = decode({ pending_choice: { choice_id: "c", expires_at: 9, selects: 2 }, last_choice: last("unknown") });
+  assert.deepEqual([decoded.pending_choice, decoded.last_choice], [{ choice_id: "c", expires_at: 9, selects: 2 }, last("unknown")]);
+  assert.throws(() => decode({ pending_choice: { choice_id: "c", expires_at: 9, selects: 2, request_digest: "d" } }), DecodeError);
+  const view = (fields) => decodeServerMessage(JSON.stringify({
+    v: 1, type: "choice_view", re: 3, node: "local", session_id: "s", generation: 1, turn_id: "turn-2", choice_id: "c", ...fields,
+  }), 262144, true);
+  assert.deepEqual(view({ outcome: "pending", choice: form }).choice, form);
+  assert.equal(view({ outcome: "unavailable" }).choice, undefined);
+  assert.throws(() => view({ outcome: "unavailable", choice: form }), DecodeError);
+  assert.throws(() => view({ outcome: "pending", choice: { ...form, selects: [...form.selects, ...form.selects, form.selects[0]] } }), DecodeError);
+  const textField = { ...form, selects: [{ ...form.selects[0], options: [{ value: "x", title: "X", text: "free" }] }] };
+  assert.throws(() => view({ outcome: "pending", choice: textField }), DecodeError);
+  assert.throws(() => decodeServerMessage(JSON.stringify({
+    v: 1, type: "choice_view", re: 3, node: "local", session_id: "s", generation: 1, turn_id: "t", choice_id: "c", outcome: "unavailable",
+  }), 262144, false), DecodeError);
+});

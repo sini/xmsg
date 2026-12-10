@@ -165,6 +165,7 @@ pub(crate) fn verify_handoff_tx2(
         list: None,
         events: None,
         handoff_receipt: Some(receipt.clone()),
+        choice: None,
     };
 
     let receipt_json = serde_json::to_string(&receipt).map_err(storage)?;

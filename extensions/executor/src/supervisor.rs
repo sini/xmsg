@@ -443,7 +443,7 @@ fn runtime_component(session: &str, generation: u64) -> String {
 
 /// The supervisor socket for an execution. A supervisor launched before the short layout keeps
 /// its socket at the old path, which is used while it is the only one present.
-fn supervisor_socket(root: &Path, session: &str, generation: u64) -> PathBuf {
+pub(crate) fn supervisor_socket(root: &Path, session: &str, generation: u64) -> PathBuf {
     let socket = root
         .join(runtime_component(session, generation))
         .join(SUPERVISOR_SOCKET);
@@ -543,7 +543,24 @@ pub(crate) enum SupervisorRequest {
         approval_id: String,
         transport_epoch: String,
     },
+    /// The live form of a pending typed choice, answered from the runtime's driver only when the
+    /// journal row is pending on this transport epoch with the driver's request digest.
+    ReadChoice {
+        identity: ExecutionIdentity,
+        transport_epoch: String,
+        choice_id: String,
+    },
 }
+/// The runtime's answer to `ReadChoice`; a refused read gets no reply at all.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SupervisorChoice {
+    pub(crate) identity: ExecutionIdentity,
+    pub(crate) choice_id: String,
+    pub(crate) form: crate::acp::form::Form,
+}
+/// How long the daemon waits for a runtime's `ReadChoice` answer before it reads `not_found`.
+pub(crate) const CHOICE_READ_TIMEOUT: Duration = Duration::from_secs(3);
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ChildManifest {
@@ -750,6 +767,46 @@ fn call_with_bus(
         return Err(SupervisorError::Protocol);
     }
     Ok(hello)
+}
+
+/// Asks a session's runtime for a pending choice's live form over its supervisor socket. Every
+/// failure (no socket, a refused connect, the deadline, EOF from a runtime that refused or does
+/// not know the request) is an error; the caller reports it `not_found` with no content.
+pub(crate) fn read_choice(
+    root: &Path,
+    identity: &ExecutionIdentity,
+    transport_epoch: &str,
+    choice_id: &str,
+    deadline: std::time::Instant,
+) -> Result<crate::acp::form::Form, SupervisorError> {
+    let socket = supervisor_socket(root, &identity.session_id, identity.generation);
+    let meta = fs::symlink_metadata(&socket)?;
+    if !meta.file_type().is_socket()
+        || meta.uid() != xmsg::client::current_uid()
+        || meta.mode() & 0o077 != 0
+    {
+        return Err(SupervisorError::Protocol);
+    }
+    let expires = deadline.min(std::time::Instant::now() + CHOICE_READ_TIMEOUT);
+    let mut stream = xmsg::client::caller_attribution::connect(&socket, expires)
+        .map_err(|_| SupervisorError::Unknown)?;
+    if crate::unix::peer(&stream)?.uid != xmsg::client::current_uid() {
+        return Err(SupervisorError::Protocol);
+    }
+    frame_until(
+        &mut stream,
+        &SupervisorRequest::ReadChoice {
+            identity: identity.clone(),
+            transport_epoch: transport_epoch.to_owned(),
+            choice_id: choice_id.to_owned(),
+        },
+        expires,
+    )?;
+    let reply: SupervisorChoice = read_frame_until(&stream, expires)?;
+    if reply.identity != *identity || reply.choice_id != choice_id {
+        return Err(SupervisorError::Protocol);
+    }
+    Ok(reply.form)
 }
 
 pub(crate) fn attach_existing(
@@ -2363,14 +2420,17 @@ fn run_fixture_supervisor_until(
             | SupervisorRequest::Stop { identity }
             | SupervisorRequest::ReadEvents { identity, .. }
             | SupervisorRequest::SubmitNative { identity, .. }
-            | SupervisorRequest::SubmitDecision { identity, .. } => identity,
+            | SupervisorRequest::SubmitDecision { identity, .. }
+            | SupervisorRequest::ReadChoice { identity, .. } => identity,
         };
         if expected != &manifest.identity {
             continue;
         }
         if matches!(
             request,
-            SupervisorRequest::SubmitNative { .. } | SupervisorRequest::SubmitDecision { .. }
+            SupervisorRequest::SubmitNative { .. }
+                | SupervisorRequest::SubmitDecision { .. }
+                | SupervisorRequest::ReadChoice { .. }
         ) {
             continue;
         }

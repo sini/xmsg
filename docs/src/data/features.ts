@@ -773,7 +773,7 @@ export const FEATURES: Record<string, FeatureEntry> = {
 	},
 	'mission-control.executor-commands': {
 		id: 'mission-control.executor-commands',
-		title: 'Mission Control dispatch, stop and interrupt on the local executor',
+		title: 'Mission Control dispatch, stop, interrupt and typed-choice answers on the local executor',
 		owner: 'sini',
 		plannedSince: '2026-12-05',
 		evidence: [
@@ -782,8 +782,10 @@ export const FEATURES: Record<string, FeatureEntry> = {
 			{ path: 'web/mc-roster/src/render.ts', anchor: 'Full access runs without approval prompts.' },
 			{ path: 'src/mission_control/command.rs', anchor: 'launch_unsafe_required' },
 			{ path: 'web/mc-roster/src/commands.ts', anchor: 'export function workReadiness(' },
+			{ path: 'src/mission_control/command_store.rs', anchor: 'fn scrub_choice_answers(' },
+			{ path: 'web/mc-roster/src/commands.ts', anchor: 'export function choiceReceiptLabel(' },
 		],
-		note: 'Interrupt is local only and off unless the node lists it; resume is not offered.',
+		note: 'Interrupt and choose are local only and off unless the node lists them; resume is not offered. Choose needs an executor that reports pending_choice and serves the choice read.',
 	},
 	'public-observer.selection': {
 		id: 'public-observer.selection',
