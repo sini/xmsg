@@ -643,8 +643,8 @@ def cell_send_viewer(browser, origin, fx):
     page = context.new_page()
     try:
         page.goto(f"{origin}/#/conversations/agent/{WS1}/{ORCH}", wait_until="domcontentloaded")
-        page.wait_for_selector("[data-tree-key]", timeout=8000)
-        page.wait_for_timeout(1200)
+        page.wait_for_selector(".mc-banner [data-signal='feed'][data-signal-state='connected']", timeout=8000)
+        page.wait_for_timeout(1500)
         expect(page.locator("form[data-composer='send'], textarea, [data-action='Send message']")).to_have_count(0)
         assert not [f for f in fx.frames[before:] if f.get("type") == "prepare" and f.get("verb") == "send"]
     finally:
