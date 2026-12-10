@@ -6,6 +6,7 @@ on:
   pull_request:
     branches: [main]
     paths: ['extensions/executor/**', 'src/**', 'Cargo.toml', '.github/workflows/executor-contracts.yml']
+  workflow_dispatch:
 concurrency:
   # Pushes share one group per branch so a newer push replaces an older queued run;
   # a running main run is never cancelled. Manual dispatches keep their own group.
