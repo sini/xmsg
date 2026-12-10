@@ -53,6 +53,7 @@ fn setup_node(node: &str, peer_cfg: PeerConfig) -> (TempDir, Arc<FedState>, Conf
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(60),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let cfg = Config {
@@ -1074,6 +1075,7 @@ async fn u4a_m12_leaf_observe_public_opt_in_and_m13_no_config_refusal() {
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(60),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
     let cfg_leaf = Config {
         public_roots: vec![dir_leaf.path().join("pub")],
@@ -1406,6 +1408,7 @@ async fn u4a_relay_public_read_clears_has_more_when_release_withdraws_items() {
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(60),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
     let cfg_leaf = Config {
         public_roots: vec![dir_leaf.path().join("pub")],
@@ -2021,6 +2024,7 @@ async fn u5b_relay_reply_audit_before_release() {
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(60),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
     let cfg_leaf = Config {
         public_roots: vec![leaf_root.join("pub")],
@@ -2495,6 +2499,7 @@ fn public_body_leaf_fixture() -> (TempDir, Arc<FedState>, Config) {
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(60),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
     let cfg_leaf = Config {
         public_roots: vec![dir_leaf.path().join("pub")],

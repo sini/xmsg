@@ -99,6 +99,7 @@ async fn malicious_upstream_cannot_return_more_than_the_requested_chunk() {
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     };
     let exact = xmsg::fed::fetch_attachment_chunk(
         &state,

@@ -272,6 +272,7 @@ async fn create_test_node_with_map(
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let fed_listener = match listener_opt {
@@ -714,6 +715,7 @@ async fn test_oracle_1_from_cidr_allowlist_enforced() {
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let res1 = send_federated_message(&fed_state_a1, "host-b", &envelope1).await;
@@ -822,6 +824,7 @@ async fn test_oracle_1_from_cidr_allowlist_enforced() {
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let res2 = send_federated_message(&fed_state_a2, "host-b", &envelope2).await;
@@ -939,6 +942,7 @@ async fn test_oracle_2_from_absent_pin_only_accepted() {
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let res = send_federated_message(&fed_state_a, "host-b", &envelope).await;
@@ -1097,6 +1101,7 @@ async fn test_oracle_4_reply_route_source_check() {
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let reply = FedReplyEnvelope {
@@ -1331,6 +1336,7 @@ async fn test_oracle_6_anonymous_from_with_colon_gives_400() {
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let res = send_federated_message(&fed_state_a, "host-b", &envelope).await;
@@ -1422,6 +1428,7 @@ async fn test_oracle_7_root_harness_rejected_and_badge_spoof_sanitized() {
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     // 1. XA5 (harness gate v0 P8): the wire carries no harness, so the receiver reads only
@@ -1566,6 +1573,7 @@ async fn test_n4_attested_name_ascii_only_u0387() {
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let env_u0387 = FedEnvelope {
@@ -1674,6 +1682,7 @@ async fn test_oracle_8_no_forward_rejected() {
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let env = FedEnvelope {
@@ -1782,6 +1791,7 @@ async fn test_oracle_9_forged_reply_id_gives_403() {
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let forged_reply = FedReplyEnvelope {
@@ -1937,6 +1947,7 @@ async fn test_oracle_10_duplicate_id_delivered_once() {
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let dup_id = ulid::Ulid::new().to_string();
@@ -2067,6 +2078,7 @@ async fn test_oracle_11_rate_limit_429() {
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     // Send 20 messages (principal limit is 20/min)
@@ -2271,6 +2283,7 @@ async fn test_amendment_a_peer_without_send_gets_403_op_denied() {
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let env = FedEnvelope {
@@ -2646,6 +2659,7 @@ fn make_client_fed_state(
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     })
 }
 
@@ -4011,6 +4025,7 @@ async fn test_n1_offsource_flood_leaves_legit_bucket_intact() {
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let legit_addr = l.local_addr().unwrap();

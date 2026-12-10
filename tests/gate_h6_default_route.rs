@@ -988,6 +988,7 @@ async fn test_oracle_7_removed_pull_loop_exits_on_reload() {
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let active_pull_loops = Arc::new(Mutex::new(HashSet::new()));
@@ -1115,6 +1116,7 @@ async fn test_oracle_8_reload_adds_pull_loop() {
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let active_pull_loops = Arc::new(Mutex::new(HashSet::new()));

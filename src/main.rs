@@ -2395,6 +2395,7 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
             dynamic_tls: Default::default(),
             reply_ttl,
             list_queries: Default::default(),
+            plugin_snapshot_cache: Default::default(),
         });
 
         if let Some(path) = &args.harness_transcript_config {

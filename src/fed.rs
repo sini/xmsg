@@ -3831,6 +3831,7 @@ pub struct FedState {
     /// How long an instance stays parked after it was last live (A14), for `list`.
     pub reply_ttl: Duration,
     pub list_queries: ListQueries,
+    pub plugin_snapshot_cache: crate::observe_snapshot::PluginSnapshotCache,
 }
 
 impl FedState {
@@ -10652,6 +10653,7 @@ mod locator_readonly_tests {
             dynamic_tls: Arc::new(std::sync::RwLock::new(None)),
             reply_ttl: state.reply_ttl,
             list_queries: ListQueries::default(),
+            plugin_snapshot_cache: Default::default(),
         }
     }
     #[tokio::test]

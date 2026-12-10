@@ -884,6 +884,7 @@ mod tests {
             dynamic_tls: Default::default(),
             reply_ttl: app.reply_ttl,
             list_queries: Default::default(),
+            plugin_snapshot_cache: Default::default(),
         });
         Arc::get_mut(app).unwrap().fed_state = Some(fed.clone());
         crate::mesh::remember(app, recipient, "unreachable.fixture");

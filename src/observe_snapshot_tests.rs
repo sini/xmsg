@@ -89,6 +89,7 @@ impl PostAuthFixture {
             dynamic_tls: Default::default(),
             reply_ttl: Duration::from_secs(7 * 86400),
             list_queries: Default::default(),
+            plugin_snapshot_cache: Default::default(),
         });
         let router = crate::observe_fed::router(state.clone());
         let controls = crate::observe_fed::test_hooks::controls(&state);
@@ -518,4 +519,78 @@ async fn live_plugin_label_needs_observe_labels() {
             "label leaked without observe_labels"
         );
     }
+}
+
+#[tokio::test]
+async fn live_plugin_contention_reuses_fresh_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = live_plugin_fixture(&temp, false, true);
+    let (records, _) = crate::observe_snapshot::collect(&fixture.state);
+    assert!(
+        records.iter().any(|record| record.id == LIVE_PLUGIN),
+        "initial snapshot missing live plugin session"
+    );
+    let _guard = fixture.state.db.lock().unwrap();
+    let (records, partial) = crate::observe_snapshot::collect(&fixture.state);
+    assert!(partial);
+    assert!(
+        records.iter().any(|record| record.id == LIVE_PLUGIN),
+        "contended snapshot dropped fresh cached plugin session"
+    );
+}
+
+#[tokio::test]
+async fn live_plugin_contention_drops_expired_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = live_plugin_fixture(&temp, false, true);
+    let now = std::time::Instant::now();
+    let (records, _) = crate::observe_snapshot::collect_at(&fixture.state, now);
+    assert!(
+        records.iter().any(|record| record.id == LIVE_PLUGIN),
+        "initial snapshot missing live plugin session"
+    );
+    let _guard = fixture.state.db.lock().unwrap();
+    let after =
+        now + crate::observe_snapshot::PLUGIN_CACHE_MAX_AGE + std::time::Duration::from_millis(1);
+    let (records, partial) = crate::observe_snapshot::collect_at(&fixture.state, after);
+    assert!(partial);
+    assert!(
+        !records.iter().any(|record| record.id == LIVE_PLUGIN),
+        "contended snapshot kept expired cached plugin session"
+    );
+}
+
+#[tokio::test]
+async fn live_plugin_unregistered_disappears_on_next_good_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = live_plugin_fixture(&temp, false, true);
+    let now = std::time::Instant::now();
+    let (records, _) = crate::observe_snapshot::collect_at(&fixture.state, now);
+    assert!(
+        records.iter().any(|record| record.id == LIVE_PLUGIN),
+        "initial snapshot missing live plugin session"
+    );
+    {
+        let db = fixture.state.db.lock().unwrap();
+        db.execute(
+            "DELETE FROM plugin_sessions WHERE address = ?1",
+            rusqlite::params![LIVE_PLUGIN],
+        )
+        .unwrap();
+    }
+    let next = now + std::time::Duration::from_secs(1);
+    let (records, _) = crate::observe_snapshot::collect_at(&fixture.state, next);
+    assert!(
+        !records.iter().any(|record| record.id == LIVE_PLUGIN),
+        "unregistered plugin session remained after next successful read"
+    );
+    let _guard = fixture.state.db.lock().unwrap();
+    let (records, _) = crate::observe_snapshot::collect_at(
+        &fixture.state,
+        next + std::time::Duration::from_secs(1),
+    );
+    assert!(
+        !records.iter().any(|record| record.id == LIVE_PLUGIN),
+        "unregistered plugin session reappeared from stale cache on contention"
+    );
 }

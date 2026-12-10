@@ -409,6 +409,7 @@ async fn create_fed_test_node(
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let fed_listener = match listener_opt {

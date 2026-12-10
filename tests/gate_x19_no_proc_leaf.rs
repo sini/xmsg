@@ -149,6 +149,7 @@ async fn start_hub_with_svc_receiver(
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -291,6 +292,7 @@ async fn start_leaf_with_unavailable_proc(
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let app_state = Arc::new(AppState {

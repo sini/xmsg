@@ -623,6 +623,7 @@ async fn f5_hub_pull_and_handoff_step_enforce_check_origin_and_control_chars() {
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
     let hub_srv = tokio::spawn(run_fed_listener(hub_listener, hub_fed_state.clone()));
 
@@ -711,6 +712,7 @@ async fn f5_hub_pull_and_handoff_step_enforce_check_origin_and_control_chars() {
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let pull_handle = tokio::spawn(run_outbound_peer_pull_loop(

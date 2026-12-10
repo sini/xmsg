@@ -3,6 +3,48 @@ use crate::observe_export::{EndpointKind, Harness, RegistrationState, SnapshotRe
 use crate::session_context::{project, Surface};
 
 const SOURCE_ROWS: usize = 201;
+/// Maximum age of cached `plugin_sessions` rows reused when `state.db.try_lock()` contends
+/// (2x the ~30s remote collector snapshot pull cadence; any good read replaces it).
+pub(crate) const PLUGIN_CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Clone)]
+struct PluginSessionRow {
+    id: String,
+    source: String,
+    source_at: Option<i64>,
+    stored: Option<String>,
+}
+
+struct CachedPluginRows {
+    rows: Vec<PluginSessionRow>,
+    read_at: std::time::Instant,
+}
+
+/// Cached `plugin_sessions` rows reused across momentary `state.db` lock contention.
+#[derive(Default)]
+pub struct PluginSnapshotCache(std::sync::Mutex<Option<CachedPluginRows>>);
+
+impl PluginSnapshotCache {
+    fn store(&self, rows: &[PluginSessionRow], read_at: std::time::Instant) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = Some(CachedPluginRows {
+                rows: rows.to_vec(),
+                read_at,
+            });
+        }
+    }
+
+    fn load_fresh(&self, now: std::time::Instant) -> Vec<PluginSessionRow> {
+        let Ok(guard) = self.0.lock() else {
+            return Vec::new();
+        };
+        guard
+            .as_ref()
+            .filter(|cached| now.saturating_duration_since(cached.read_at) <= PLUGIN_CACHE_MAX_AGE)
+            .map(|cached| cached.rows.clone())
+            .unwrap_or_default()
+    }
+}
 
 fn harness(reg: &crate::harnesses::HarnessRegistry, value: &str) -> Harness {
     match value {
@@ -47,6 +89,13 @@ fn claude_labels(
 }
 
 pub(crate) fn collect(state: &std::sync::Arc<FedState>) -> (Vec<SnapshotRecord>, bool) {
+    collect_at(state, std::time::Instant::now())
+}
+
+pub(crate) fn collect_at(
+    state: &std::sync::Arc<FedState>,
+    now: std::time::Instant,
+) -> (Vec<SnapshotRecord>, bool) {
     let harnesses = crate::harnesses::for_db(&state.db);
     let mut records = Vec::new();
     // A cached catalog cannot enumerate filesystem-only registrations.
@@ -57,12 +106,6 @@ pub(crate) fn collect(state: &std::sync::Arc<FedState>) -> (Vec<SnapshotRecord>,
             .filter(|name| !name.is_empty())
             .map(std::path::PathBuf::from)
     });
-    struct PluginSessionRow {
-        id: String,
-        source: String,
-        source_at: Option<i64>,
-        stored: Option<String>,
-    }
     // Drop the `state.db` guard before `runtime_snapshot_state` re-locks it for activity reads.
     let plugin_rows = match state.db.try_lock() {
         Ok(db) => {
@@ -83,7 +126,10 @@ pub(crate) fn collect(state: &std::sync::Arc<FedState>) -> (Vec<SnapshotRecord>,
                 Ok(out)
             })();
             match result {
-                Ok(rows) => rows,
+                Ok(rows) => {
+                    state.plugin_snapshot_cache.store(&rows, now);
+                    rows
+                }
                 Err(_) => {
                     partial = true;
                     Vec::new()
@@ -92,7 +138,7 @@ pub(crate) fn collect(state: &std::sync::Arc<FedState>) -> (Vec<SnapshotRecord>,
         }
         Err(_) => {
             partial = true;
-            Vec::new()
+            state.plugin_snapshot_cache.load_fresh(now)
         }
     };
     let connection = database.and_then(|database| {

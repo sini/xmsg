@@ -255,6 +255,7 @@ pub(crate) fn node_state(
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     })
 }
 
