@@ -71,6 +71,33 @@ If you copy an existing state directory into the volume, stop every writer first
 the files owned by `runAsUser` before the pod starts. `prepare` runs as that user, so it can
 fix modes but not ownership, and the pod fails to start on a file owned by anyone else.
 
+## Planned browser send from the pod
+
+<Status id="mission-control.send-leaf" />
+
+The pod has no xmsg daemon, so `send.http_socket` has nothing to point at. Use the embedded leaf
+(`send.leaf`, [configuration](/operations/fleet-observer/#planned-browser-send)) instead: the
+collector process runs an xmsg leaf as the service `mission-control` and reaches its hub over
+federation mTLS. There is no sidecar and no shared socket.
+
+- **Identity.** Give the leaf its own fleet identity, separate from the collector's observe identity
+  in `tls.existingSecret`, for example `mission-control.collector` with the SPIFFE URI
+  `ns/collector/sa/mission-control`. The collector's own identity keeps `observe` only.
+- **Fleet.** Declare the leaf on its hub with the rights `send` and `reply`, relayed to the nodes
+  whose owner sessions it may reach, as the xmsg gateway's leaf is. Its relay targets must be the
+  same set as the hub's other relays, because each relayed node accepts relays from the hub as a
+  whole. Do not add it to the hub's route members: a route grants `list` and lets every member send
+  to it.
+- **Secrets.** Put the leaf's certificate and key, and its rendered peers file, in Secrets and name
+  them in `collector.secrets`. `prepare` copies them to `/etc/xmsg-collector/<name>/`.
+- **Storage.** Point `state_dir` at a directory under `/var/lib/xmsg/collector`, on the PVC, so the
+  leaf's mailbox and idempotency keys survive a restart. The chart mounts a memory `emptyDir` at
+  `/run` and sets `XDG_RUNTIME_DIR=/run`; point `runtime_dir` under it.
+- **Deploy order.** Deploy an image that has the embedded leaf before you add `send.leaf` to
+  `collector.json`: an older collector refuses the whole configuration, read-only views included. To
+  roll the image back, remove `send.leaf` first. Removing `send` at any point returns send to
+  `unavailable`.
+
 ## Certificate rotation
 
 The collector reads its certificates only at start. The chart therefore renders a CronJob

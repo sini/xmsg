@@ -482,7 +482,7 @@ must both allow the read. [Configure remote pane access](/operations/fleet-obser
 
 <Status id="mission-control.browser-send" />
 
-With `mission_control.send.http_socket` set ([configure it](/operations/fleet-observer/#planned-browser-send)),
+With `mission_control.send` set ([configure it](/operations/fleet-observer/#planned-browser-send)),
 the Conversations view shows **Message to this conversation** under the timeline of a selected Claude
 session. Type the text and select **Send**. The composer shows **Sending…**, then the
 collector's receipt, then **replied** when the conversation's reply arrives on the exchange stream.
@@ -498,16 +498,30 @@ collector's receipt, then **replied** when the conversation's reply arrives on t
   node reported, never to the text the browser sent. Antigravity, pi, opencode and Hermes sessions,
   subagents, services and forked addresses (`<id>~2`) are not reachable from the composer. Codex
   threads are not reachable yet either.
-- **How it is sent.** The collector posts one `POST /v1/messages` to the daemon on its own host, from
-  the fixed label `mission-control`. The recipient sees it from `mission-control · anon@<node>`. The
-  label is for display only: the person who sent the message is recorded in the collector's audit log,
-  with the request, receipt and message ids.
+- **How it is sent.** The collector sends one `POST /v1/messages`, through one of two transports:
+  - **The embedded leaf** (`send.leaf`, planned). The collector
+    runs an xmsg leaf inside its own process, as the fixed service `mission-control` on its own
+    fleet leaf node, and calls it without a socket. The leaf sends through its hub over federation
+    mTLS. The recipient sees the service `mission-control@<leaf node>`. No other process can send
+    as that service, because the embedded leaf exposes no socket. This is the transport for a
+    collector that runs as a [Kubernetes pod](/operations/mission-control-kubernetes/#planned-browser-send-from-the-pod).
+  - **The daemon's socket** (`send.http_socket`). The collector posts to the daemon on its own host,
+    from the fixed label `mission-control`. The recipient sees it from `mission-control · anon@<node>`.
+
+  Either way, the sender shown is for display only: the person who sent the message is recorded in
+  the collector's audit log, with the request, receipt and message ids.
+- **Replies.** The conversation's reply is shown in the timeline from the target node's exchange
+  stream, joined to the message by its reply id. With the embedded leaf, the reply is also delivered
+  to the `mission-control` service: the hub holds it in the leaf's mailbox, and the leaf stores it.
 - **Receipts and refusals.** `admitted` carries the message id the daemon assigned. A target that is
   absent, ambiguous, uncertain or outside your grant is `not_found_or_denied`. A target whose activity
   epoch or incarnation moved since the browser read it is `target_changed`: read the conversation again
-  and resend. A daemon that could not be reached before any byte was written is
-  `executor_unreachable`. Anything after that is `effect_unknown`, and Mission Control never sends it
-  again on its own.
+  and resend. A daemon that could not be reached before any byte was written, or an embedded leaf
+  that is still starting, failed to start or has stopped, is `executor_unreachable`; the collector
+  offers `send` only while the leaf is up. A refusal made before the message is stored (`400`, `403`,
+  `404`, `409`, `410` or `429`) is `refused`. Anything else, including a hub that stopped or
+  answered without a readable body, is `effect_unknown`, and Mission Control never sends it again on
+  its own. Text is limited to 32 KiB once JSON-encoded, checked when the send is prepared.
 - **Limits.** A conversation resumed in a new process between two collector polls still receives the
   message, because it is the same conversation. The activity pair is a consistency check, not proof of
   who holds the address: any process running as the same user can report activity for any address on

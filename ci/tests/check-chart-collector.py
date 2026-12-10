@@ -155,6 +155,18 @@ def main():
           args[:1] == ["observe-collector"] and arg(args, "--listen") == "0.0.0.0:9428",
           str(args))
 
+    # The embedded leaf's runtime directory: a memory emptyDir at /run, named by XDG_RUNTIME_DIR,
+    # since the root filesystem is read-only.
+    runtime = [v for v in pod.get("volumes", []) if v["name"] == "runtime"]
+    run_mounts = [m for m in col.get("volumeMounts", []) if m.get("mountPath") == "/run"]
+    check("collector: /run is a memory emptyDir",
+          len(runtime) == 1 and runtime[0].get("emptyDir") == {"medium": "Memory"}
+          and [m["name"] for m in run_mounts] == ["runtime"] and not run_mounts[0].get("readOnly"),
+          f"volumes={runtime} mounts={run_mounts}")
+    check("collector: XDG_RUNTIME_DIR=/run",
+          {"name": "XDG_RUNTIME_DIR", "value": "/run"} in col.get("env", []),
+          str(col.get("env")))
+
     # Probes: GET /healthz over HTTPS on the listener.
     for kind in ("readinessProbe", "livenessProbe"):
         probe = col.get(kind, {}).get("httpGet", {})
