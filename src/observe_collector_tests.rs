@@ -3869,7 +3869,7 @@ async fn mission_control_exact_fixture_refuses_unattested_and_recovers_historica
         "state_epoch":"0a1b2c3d4e5f60718293a4b5c6d7e8f9","incarnation":3,
         "selector":{"kind":"execution","session_id":"exec-alpha","generation":7}
     });
-    authority.grant(&native.record.principal, target.clone());
+    authority.bind(target.clone());
     let f = Fixture::with_issuer(false, true, Some(issuer), None).await;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -3961,7 +3961,7 @@ async fn mission_control_sc14_default_silent_http_work_does_not_hold_http_admiss
         "state_epoch":"0a1b2c3d4e5f60718293a4b5c6d7e8f9","incarnation":3,
         "selector":{"kind":"execution","session_id":"exec-alpha","generation":7}
     });
-    authority.grant(&records[0].record.principal, target.clone());
+    authority.bind(target.clone());
     let f = Fixture::command_fixture(issuer).await;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -4050,14 +4050,11 @@ async fn mission_control_sc7_activity_never_prepares_a_command() {
         crate::mission_control::tests::exact_command_transport_fixture(&oidc, &dir).await;
     let (_, native, _) =
         crate::mission_control::tests::transport_owner_records(&issuer, &oidc.issuer());
-    authority.grant(
-        &native.record.principal,
-        json!({
-            "node":"fixture.node","endpoint":"agent@fixture.node",
-            "state_epoch":"0a1b2c3d4e5f60718293a4b5c6d7e8f9","incarnation":3,
-            "selector":{"kind":"execution","session_id":"exec-alpha","generation":7}
-        }),
-    );
+    authority.bind(json!({
+        "node":"fixture.node","endpoint":"agent@fixture.node",
+        "state_epoch":"0a1b2c3d4e5f60718293a4b5c6d7e8f9","incarnation":3,
+        "selector":{"kind":"execution","session_id":"exec-alpha","generation":7}
+    }));
     let f = Fixture::command_fixture(issuer).await;
     let hub = f.state.read_hub.as_ref().unwrap();
     let mut socket = VectorSocket::open(&f, &native.handle).await;

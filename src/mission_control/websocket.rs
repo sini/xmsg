@@ -216,6 +216,7 @@ async fn session(
         .community_capabilities(&record)
         .contains(&super::authority::CommunityCapability::PublicTranscripts);
     let commands = issuer.advertises_commands(&record);
+    let sends = issuer.advertises_send(&record);
     let observe_executor = !viewer
         && (issuer
             .config
@@ -253,6 +254,7 @@ async fn session(
         "activity",
         "executor",
         "commands",
+        "send",
         "live_view",
         "pane_view",
         "transcript",
@@ -271,6 +273,7 @@ async fn session(
     })
     .filter(|name| *name != "executor" || observe_executor)
     .filter(|name| *name != "commands" || commands)
+    .filter(|name| *name != "send" || sends)
     .filter(|name| *name != "live_view" || live_view.is_some() || remote_live)
     .filter(|name| *name != "pane_view" || pane_config.is_some() || !remote_pane_nodes.is_empty())
     .filter(|name| *name != "transcript" || transcript)

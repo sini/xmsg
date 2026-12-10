@@ -1300,7 +1300,9 @@ pub async fn run(args: Args) -> Result<(), Error> {
             )
             .map_err(|_| Error::Storage)?;
         }
-        Some(Arc::new(hub))
+        let hub = Arc::new(hub);
+        issuer.set_send_view(hub.clone());
+        Some(hub)
     } else {
         None
     };

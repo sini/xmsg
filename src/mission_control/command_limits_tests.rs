@@ -92,7 +92,7 @@ impl Harness {
         );
         issuer.recover_commands().unwrap();
         let (owner, native, _) = transport_owner_records(&issuer, &oidc.issuer());
-        authority.grant(&native.record.principal, target());
+        authority.bind(target());
         let now = command::now_ms();
         authority.freeze_clock(now);
         Self {
@@ -141,7 +141,7 @@ impl Harness {
                 });
         }
         self.authority.clear_bindings();
-        self.authority.grant(&issued.record.principal, target());
+        self.authority.bind(target());
         issued
     }
 

@@ -18,6 +18,7 @@ use super::executor_wire::{
     ExecutorAction, ExecutorAvailability, ExecutorConfig, ExecutorOutcome, ExecutorView,
     LocalExecutorSubmitter, RemoteActorConfig, RemoteExecutorConfig, TransportPhase,
 };
+use super::send::{self as plane_a, SendOutcome};
 use super::Issuer;
 
 pub(super) struct UnattestedSubmitter;
@@ -97,6 +98,8 @@ pub(super) struct Commands {
     remote_client: std::sync::OnceLock<Arc<crate::observe_collector_net::Client>>,
     transport_phases: Arc<Mutex<HashMap<String, watch::Sender<TransportPhase>>>>,
     approval_channel: Option<ApprovalChannelConfig>,
+    send: Option<plane_a::SendConfig>,
+    send_view: std::sync::OnceLock<Arc<super::upstream::ReadHub>>,
     #[cfg(test)]
     before_decide_handoff: Mutex<
         Option<(
@@ -203,7 +206,6 @@ pub(crate) struct ExactCommandAuthorityFixture {
     pub(super) writes: Mutex<Vec<Phase>>,
     before_submit: Mutex<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>>,
     handoff: Mutex<Option<Arc<CommandHandoffGate>>>,
-    pub(super) grants: std::sync::Mutex<Vec<(String, String, String)>>,
     pub(super) bindings: std::sync::Mutex<Vec<Target>>,
 }
 
@@ -249,13 +251,9 @@ impl ExactCommandAuthorityFixture {
         self.sequence.store(1, std::sync::atomic::Ordering::SeqCst);
     }
 
-    pub(crate) fn grant(&self, principal: &str, target: Value) {
+    /// A current binding for `target`; entitlement comes from the record's own grants.
+    pub(crate) fn bind(&self, target: Value) {
         let target: Target = serde_json::from_value(target).unwrap();
-        self.grants.lock().unwrap().push((
-            principal.to_owned(),
-            target.node.clone(),
-            target.endpoint.clone(),
-        ));
         self.bindings.lock().unwrap().push(target);
     }
 
@@ -274,6 +272,8 @@ impl Commands {
             remote_client: std::sync::OnceLock::new(),
             transport_phases: Arc::default(),
             approval_channel: None,
+            send: None,
+            send_view: std::sync::OnceLock::new(),
             #[cfg(test)]
             before_decide_handoff: Mutex::default(),
             work: Arc::default(),
@@ -409,6 +409,37 @@ impl Commands {
         }
     }
 
+    pub(super) fn with_send(mut self, send: Option<plane_a::SendConfig>) -> Self {
+        self.send = send;
+        self
+    }
+
+    /// The collector's current node records, the one source a plane-A send binds against.
+    pub(super) fn set_send_view(&self, hub: Arc<super::upstream::ReadHub>) {
+        let _ = self.send_view.set(hub);
+    }
+
+    pub(super) fn send_configured(&self) -> bool {
+        self.send.is_some()
+    }
+
+    fn send_available(&self) -> bool {
+        #[cfg(test)]
+        if self.fixture.is_some() {
+            return true;
+        }
+        self.send.is_some()
+    }
+
+    /// Plane-A sends go to the daemon unless a test double owns submission.
+    fn submits_sends(&self) -> bool {
+        #[cfg(test)]
+        if self.double.is_some() {
+            return false;
+        }
+        self.send.is_some()
+    }
+
     pub(super) fn with_remotes(mut self, configs: &[RemoteExecutorConfig]) -> Self {
         self.remotes = configs
             .iter()
@@ -487,7 +518,10 @@ impl Commands {
         if self.fixture.is_some() {
             return true;
         }
-        self.executor.is_some() || self.approval_channel.is_some() || !self.remotes.is_empty()
+        self.executor.is_some()
+            || self.approval_channel.is_some()
+            || !self.remotes.is_empty()
+            || self.send.is_some()
     }
 
     pub(super) fn advertises_to(&self, record: &Record) -> bool {
@@ -716,7 +750,7 @@ impl Commands {
                     self.bind_executor(&mut s.clone(), request.verb_str())
                         .map(drop)
                 } else {
-                    self.binding(&s.target)
+                    self.binding(&s.target).map(drop)
                 }
             }
             StoredCommandRequest::Decide(_) => Ok(()),
@@ -738,50 +772,32 @@ impl Commands {
         }
     }
 
-    fn allows(&self, record: &Record, target: &Target) -> bool {
+    /// The plane-A binding: `Ok` is the resolved address the message goes to.
+    fn binding(&self, target: &Target) -> Result<String, &'static str> {
         #[cfg(test)]
-        {
-            self.fixture.as_ref().is_some_and(|fixture| {
-                fixture.grants.lock().is_ok_and(|grants| {
-                    grants.iter().any(|(principal, node, endpoint)| {
-                        principal == &record.principal
-                            && node == &target.node
-                            && endpoint == &target.endpoint
-                    })
-                })
-            })
-        }
-        #[cfg(not(test))]
-        {
-            let _ = (record, target);
-            false
-        }
-    }
-
-    fn binding(&self, target: &Target) -> Result<(), &'static str> {
-        #[cfg(test)]
-        {
-            let fixture = self.fixture.as_ref().ok_or("denied")?;
+        if let Some(fixture) = &self.fixture {
             let bindings = fixture.bindings.lock().map_err(|_| "denied")?;
             let mut candidates = bindings.iter().filter(|binding| {
                 binding.node == target.node && binding.endpoint == target.endpoint
             });
             let binding = candidates.next().ok_or("denied")?;
-            if candidates.next().is_some()
-                || binding.selector.session_id != target.selector.session_id
-            {
+            let session = |target: &Target| {
+                target
+                    .selector
+                    .as_ref()
+                    .map(|selector| selector.session_id.clone())
+            };
+            if candidates.next().is_some() || session(binding) != session(target) {
                 return Err("denied");
             }
             if binding != target {
                 return Err("target_changed");
             }
-            Ok(())
+            return Ok(binding.endpoint.clone());
         }
-        #[cfg(not(test))]
-        {
-            let _ = target;
-            Err("denied")
-        }
+        let hub = self.send_view.get().ok_or("denied")?;
+        hub.with_node(&target.node, |node| plane_a::resolve(node, target))
+            .unwrap_or(Err("denied"))
     }
 }
 
@@ -902,8 +918,12 @@ fn stored(
         body["code"] = json!(code);
     }
     if let Some(executor) = &item.executor_json {
-        if let Ok(value) = serde_json::from_str::<Value>(executor) {
-            body["executor"] = value;
+        if let Ok(mut value) = serde_json::from_str::<Value>(executor) {
+            // A plane-A send stores the daemon's `{id, address}`; executor bodies never carry it.
+            match value.get_mut("message").map(Value::take) {
+                Some(message) => body["message"] = message,
+                None => body["executor"] = value,
+            }
         }
     }
     if lookup {
@@ -993,7 +1013,7 @@ impl Issuer {
                     }
                     Grants::Machine { .. } | Grants::Granted { .. } | Grants::Community => false,
                 };
-                if !in_grant || !self.commands.allows(&record, target) {
+                if !in_grant || state.node_masked(&target.node) {
                     return Err(Refusal::NOT_FOUND);
                 }
                 Ok(record)
@@ -1271,26 +1291,33 @@ impl Issuer {
                                 Err(_) => return Err(Refusal::NOT_FOUND),
                             }
                         } else {
-                            if let Err(code) = self.commands.binding(&send.target) {
-                                return if code == "target_changed" {
-                                    refused(
+                            // Without a submitter a prepared send could only settle `unattested`.
+                            if !self.commands.send_available() {
+                                return Err(Refusal::UNAVAILABLE);
+                            }
+                            let to = match self.commands.binding(&send.target) {
+                                Ok(to) => to,
+                                Err(code @ "target_changed") => {
+                                    return refused(
                                         &self.commands,
                                         id,
                                         &request_id,
                                         code,
                                         at,
                                         Some(StoredCommandRequest::Send(send)),
-                                    )
-                                } else {
-                                    Err(Refusal::NOT_FOUND)
-                                };
-                            }
+                                    );
+                                }
+                                Err(_) => return Err(Refusal::NOT_FOUND),
+                            };
                             let target = &send.target;
-                            let presentation = json!({
-                                "verb":"send","node":target.node,"endpoint":target.endpoint,
+                            let mut presentation = json!({
+                                "verb":"send","node":target.node,"endpoint":to,
                                 "incarnation":target.incarnation,"state_epoch":target.state_epoch,
-                                "selector":target.selector,"params":[{"name":"text","value":send.params.text}]
+                                "params":[{"name":"text","value":send.params.text}]
                             });
+                            if let Some(selector) = &target.selector {
+                                presentation["selector"] = json!(selector);
+                            }
                             (StoredCommandRequest::Send(send), presentation)
                         }
                     }
@@ -1714,6 +1741,7 @@ impl Issuer {
             Ok(()) if is_executor || is_decide => (Phase::Submitting, None),
             #[cfg(test)]
             Ok(()) if self.commands.double.is_some() => (Phase::Submitting, None),
+            Ok(()) if self.commands.submits_sends() => (Phase::Submitting, None),
             Ok(()) => (Phase::Refused, Some(self.commands.local.refusal())),
         };
         let transport =
@@ -1739,6 +1767,12 @@ impl Issuer {
                 self.spawn_decide(row.clone(), frozen.clone(), slot);
                 return Ok(stored(&self.commands, id, &row, false, request));
             }
+        }
+        if to == Phase::Submitting && self.commands.submits_sends() {
+            drop(state);
+            let reply = stored(&self.commands, id, &row, false, request.clone());
+            self.spawn_send_submission(row, request, slot);
+            return Ok(reply);
         }
         #[cfg(test)]
         if to == Phase::Submitting {
@@ -1796,6 +1830,125 @@ impl Issuer {
             };
             issuer.settle_executor(row, request, request_id, outcome);
         });
+    }
+
+    /// Plane A: one `POST /v1/messages` to the daemon, after a last entitlement and binding check.
+    fn spawn_send_submission(
+        self: &Arc<Self>,
+        row: Reservation,
+        request: StoredCommandRequest,
+        slot: WorkSlot,
+    ) {
+        let issuer = self.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            let key = executor_request_id(&row.principal, &row.request_id);
+            let StoredCommandRequest::Send(send) = &request else {
+                return;
+            };
+            let to = {
+                let Ok(state) = issuer.authority.locked() else {
+                    return;
+                };
+                issuer
+                    .command_entitled_stored(&state, &row.record_id, &request)
+                    .map_err(|_| "denied")
+                    .and_then(|_| issuer.commands.binding(&send.target))
+            };
+            let outcome = match (to, issuer.commands.send.as_ref()) {
+                (Err(code), _) => SendOutcome::Refused(code),
+                (Ok(_), None) => SendOutcome::Refused("unattested"),
+                (Ok(to), Some(config)) => {
+                    let socket = config.http_socket.clone();
+                    let (text, key) = (send.params.text.clone(), key.clone());
+                    tokio::task::spawn_blocking(move || plane_a::post(&socket, &to, &text, &key))
+                        .await
+                        .unwrap_or(SendOutcome::EffectUnknown)
+                }
+            };
+            issuer.settle_send(row, request, key, outcome);
+        });
+    }
+
+    fn settle_send(
+        &self,
+        row: Reservation,
+        request: StoredCommandRequest,
+        key: String,
+        outcome: SendOutcome,
+    ) {
+        let Ok(mut state) = self.authority.locked() else {
+            return;
+        };
+        let (phase, code, message) = match outcome {
+            SendOutcome::Admitted { id, address } => (
+                Phase::Admitted,
+                None,
+                Some(json!({"id": id, "address": address})),
+            ),
+            SendOutcome::Refused(code) => (Phase::Refused, Some(code), None),
+            SendOutcome::EffectUnknown => (Phase::EffectUnknown, None, None),
+        };
+        let now = self.commands.now();
+        let grant_name = state.grant_name(&row.record_id).ok().flatten();
+        let Ok(tx) = state.conn.transaction() else {
+            return;
+        };
+        let transitioned = store::transition(
+            &tx,
+            &row.principal,
+            &row.request_id,
+            store::Transition {
+                from: Phase::Submitting,
+                to: phase,
+                code,
+                now,
+                held_at: None,
+            },
+        );
+        if !matches!(transitioned, Ok(true))
+            || message.as_ref().is_some_and(|message| {
+                tx.execute(
+                    "INSERT INTO command_executor_receipts (receipt_id, body) VALUES (?1, ?2)",
+                    rusqlite::params![row.receipt_id, json!({"message": message}).to_string()],
+                )
+                .is_err()
+            })
+            || tx
+                .execute(
+                    "INSERT INTO audit(at, action, principal, record_id, node, endpoint, verb, request_id, executor_request_id, receipt_id, outcome, code, grant_name, message_id)
+                     VALUES (?1, 'command_settle', ?2, ?3, ?4, ?5, 'send', ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    rusqlite::params![
+                        now / 1_000,
+                        row.principal,
+                        row.record_id,
+                        request.node(),
+                        request.endpoint(),
+                        row.request_id,
+                        key,
+                        row.receipt_id,
+                        match phase {
+                            Phase::Admitted => "admitted",
+                            Phase::Refused => "refused",
+                            _ => "effect_unknown",
+                        },
+                        code,
+                        grant_name,
+                        message.as_ref().and_then(|message| message["id"].as_str()),
+                    ],
+                )
+                .is_err()
+            || tx.commit().is_err()
+        {
+            return;
+        }
+        if let Ok(Some(settled)) = store::reservation(&state.conn, &row.principal, &row.request_id)
+        {
+            state.publish_command(
+                &row.record_id,
+                stored(&self.commands, None, &settled, false, request),
+            );
+        }
     }
 
     fn publish_transport_phase(&self, row: &Reservation, request: &StoredCommandRequest) {
@@ -1977,8 +2130,41 @@ impl Issuer {
         })
     }
 
+    /// UX only: the hello `send` capability. Authority stays with `command_entitled`.
+    pub(super) fn advertises_send(&self, record: &Record) -> bool {
+        if !self.commands.send_configured()
+            || matches!(record.class, Class::Viewer | Class::Community)
+        {
+            return false;
+        }
+        let scoped = |scope: &[Scope]| {
+            scope.iter().any(|allowed| {
+                matches!(
+                    allowed,
+                    Scope::Fleet | Scope::Node { .. } | Scope::Session { .. }
+                )
+            })
+        };
+        let send = record
+            .grants
+            .has_permission(super::authority::Permission::Send);
+        match &record.grants {
+            Grants::Owner => true,
+            Grants::Delegated { grant } => {
+                grant.expires_at > crate::storage::now_epoch_secs()
+                    && self.authority.delegated_rate_allowed(grant.rate)
+                    && grant.verbs.iter().any(|verb| {
+                        verb == "send" || (self.authority.delegated_wildcards() && verb == "*")
+                    })
+            }
+            Grants::Granted { scope, .. } | Grants::Machine { scope, .. } => send && scoped(scope),
+            Grants::Community => false,
+        }
+    }
+
     pub(super) fn advertises_commands(&self, record: &Record) -> bool {
-        self.commands.advertises_to(record)
+        self.advertises_send(record)
+            || self.commands.advertises_to(record)
             || self.commands.remotes.iter().any(|remote| {
                 !remote.approve_identities.is_empty()
                     && self.decide_allowed(record, &remote.node, None)
@@ -2449,14 +2635,14 @@ impl Issuer {
                 Ok(()) if decision == HeldDecision::Decline => (Phase::Refused, Some("declined")),
                 Ok(()) => {
                     slot = Some(self.commands.work_slot(&row.record_id, &self.config)?);
+                    let submits = self.commands.submits_sends();
                     #[cfg(test)]
-                    if self.commands.double.is_some() {
+                    let submits = submits || self.commands.double.is_some();
+                    if submits {
                         (Phase::Submitting, None)
                     } else {
                         (Phase::Refused, Some(self.commands.local.refusal()))
                     }
-                    #[cfg(not(test))]
-                    (Phase::Refused, Some(self.commands.local.refusal()))
                 }
             }
         };
@@ -2475,24 +2661,29 @@ impl Issuer {
         .map_err(store_error)?
         {
             #[cfg(test)]
-            {
-                self.commands.record_phase(to);
-                if let Some(settled) =
-                    store::reservation(&state.conn, principal, request_id).map_err(store_error)?
-                {
-                    if to == Phase::Submitting {
-                        self.spawn_command_double(
-                            settled,
-                            request,
-                            slot.take().expect("submit owns a slot"),
-                        );
-                    } else {
-                        state.publish_command(
-                            &row.record_id,
-                            stored(&self.commands, None, &settled, false, request),
-                        );
-                    }
+            self.commands.record_phase(to);
+            if to == Phase::Submitting {
+                let settled = store::reservation(&state.conn, principal, request_id)
+                    .map_err(store_error)?
+                    .ok_or(Refusal::UNAVAILABLE)?;
+                let slot = slot.take().expect("submit owns a slot");
+                #[cfg(test)]
+                if self.commands.double.is_some() {
+                    self.spawn_command_double(settled, request, slot);
+                    return Ok(());
                 }
+                drop(state);
+                self.spawn_send_submission(settled, request, slot);
+                return Ok(());
+            }
+            #[cfg(test)]
+            if let Some(settled) =
+                store::reservation(&state.conn, principal, request_id).map_err(store_error)?
+            {
+                state.publish_command(
+                    &row.record_id,
+                    stored(&self.commands, None, &settled, false, request),
+                );
             }
         }
         drop(slot);
@@ -3606,7 +3797,7 @@ pub(super) mod tests {
         let (issuer, fixture, double) =
             super::super::tests::command_double_transport_fixture(&oidc, &dir).await;
         let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
-        fixture.grant(&native.record.principal, target());
+        fixture.bind(target());
         let at = now_ms();
         fixture.freeze_clock(at);
         for (case, separate, differs) in [(1, false, false), (2, true, false), (3, true, true)] {
@@ -3689,7 +3880,7 @@ pub(super) mod tests {
                     }];
                 }
             });
-        fixture.grant(&delegated.record.principal, target());
+        fixture.bind(target());
         let at = now_ms();
         fixture.freeze_clock(at);
         for (case, confirm) in [(10, false), (11, true)] {
@@ -3778,7 +3969,7 @@ pub(super) mod tests {
         let mut changed_target = target();
         changed_target["incarnation"] = json!(4);
         fixture.clear_bindings();
-        fixture.grant(&delegated.record.principal, changed_target);
+        fixture.bind(changed_target);
         issuer
             .decide_command_for_test(&delegated.record.principal, &changed, true)
             .unwrap();
@@ -3856,7 +4047,7 @@ pub(super) mod tests {
         let (issuer, fixture, double) =
             super::super::tests::command_double_transport_fixture(&oidc, &dir).await;
         let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
-        fixture.grant(&native.record.principal, target());
+        fixture.bind(target());
         fixture.abandon.store(true, Ordering::SeqCst);
         let at = now_ms();
         let maximum = issuer.config.command_reserved_max_per_record as u128;
@@ -3913,7 +4104,7 @@ pub(super) mod tests {
                 super::super::tests::command_double_transport_fixture(&oidc, &dir).await;
             let (_, native, _) =
                 super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
-            fixture.grant(&native.record.principal, target());
+            fixture.bind(target());
             let frozen = request(1, now_ms(), "ordered");
             let id = frozen.request_id().to_owned();
             let prepared = prepare(&issuer, &native.record, "http", frozen).unwrap();
@@ -3975,7 +4166,7 @@ pub(super) mod tests {
         let (issuer, fixture) =
             super::super::tests::exact_command_transport_fixture(&oidc, &dir).await;
         let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
-        fixture.grant(&native.record.principal, target());
+        fixture.bind(target());
         let at = now_ms();
         fixture.freeze_clock(at);
         let command = request(2, at, "historical");
@@ -4044,7 +4235,7 @@ pub(super) mod tests {
         let (issuer, fixture, double) =
             super::super::tests::command_double_transport_fixture(&oidc, &dir).await;
         let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
-        fixture.grant(&native.record.principal, target());
+        fixture.bind(target());
         let at = now_ms();
         fixture.freeze_clock(at);
         let prepared =
@@ -4080,7 +4271,7 @@ pub(super) mod tests {
                 super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
             for change in 0..3 {
                 fixture.clear_bindings();
-                fixture.grant(&native.record.principal, target());
+                fixture.bind(target());
                 let frozen = request(50 + change, now_ms(), "generation");
                 let prepared = prepare(&issuer, &native.record, transport, frozen).unwrap();
                 let mut updated = target();
@@ -4090,7 +4281,7 @@ pub(super) mod tests {
                     _ => updated["selector"]["generation"] = json!(8),
                 }
                 fixture.clear_bindings();
-                fixture.grant(&native.record.principal, updated);
+                fixture.bind(updated);
                 let answer = commit(&issuer, &native.record, transport, &prepared).unwrap();
                 assert_eq!(
                     answer.body["code"], "target_changed",
@@ -4109,7 +4300,7 @@ pub(super) mod tests {
             super::super::tests::exact_command_transport_fixture(&oidc, &dir).await;
         let (_, native, delegated) =
             super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
-        fixture.grant(&native.record.principal, target());
+        fixture.bind(target());
         let at = now_ms();
         for (id, carrier) in [(1, "http"), (2, "ws-fixture")] {
             let original = request(id, at, "original");
@@ -4137,11 +4328,6 @@ pub(super) mod tests {
                     }];
                 }
             });
-        fixture.grants.lock().unwrap().push((
-            delegated.record.principal.clone(),
-            "fixture.node".to_owned(),
-            "claude-1@fixture.node".to_owned(),
-        ));
         let other = prepare(
             &issuer,
             &delegated.record,
@@ -4167,7 +4353,7 @@ pub(super) mod tests {
             super::super::tests::exact_command_transport_fixture(&oidc, &dir).await;
         let (browser, native, _) =
             super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
-        fixture.grant(&native.record.principal, target());
+        fixture.bind(target());
         let at = now_ms();
         fixture.freeze_clock(at);
         for case in 1..=4 {
@@ -4218,7 +4404,7 @@ pub(super) mod tests {
             super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
         assert_eq!(browser.record.principal, native.record.principal);
         assert_ne!(browser.record.record_id, native.record.record_id);
-        fixture.grant(&native.record.principal, target());
+        fixture.bind(target());
         let at = now_ms();
         fixture.freeze_clock(at);
 
@@ -4325,7 +4511,7 @@ pub(super) mod tests {
                     }];
                 }
             });
-        fixture.grant(&delegated.record.principal, target());
+        fixture.bind(target());
         let at = now_ms();
         fixture.freeze_clock(at);
         let prepared = prepare(
@@ -4351,7 +4537,7 @@ pub(super) mod tests {
         let (issuer, fixture, double) =
             super::super::tests::command_double_transport_fixture(&oidc, &dir).await;
         let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
-        fixture.grant(&native.record.principal, target());
+        fixture.bind(target());
         let at = now_ms();
         fixture.freeze_clock(at);
 

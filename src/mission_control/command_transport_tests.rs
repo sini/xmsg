@@ -181,8 +181,8 @@ async fn g2_g7_operator_reads_and_commands_within_the_grant_after_device_approva
     let mut outside = target();
     outside["node"] = json!("outside.node");
     outside["endpoint"] = json!("claude-1@outside.node");
-    commands.grant(&native.principal, inside.clone());
-    commands.grant(&native.principal, outside.clone());
+    commands.bind(inside.clone());
+    commands.bind(outside.clone());
     let at = now_epoch_secs() * 1_000;
     commands.freeze_clock(at);
     for (target, request_id, expected_status, expected_type) in [
@@ -604,8 +604,8 @@ async fn sc9_http_and_ws_share_initial_handoff_and_settled_lookup() {
     let websocket = Carrier::new(ws_issuer, &oidc).await;
     let target = target();
     let prepared_at = now_epoch_secs() * 1000;
-    for (carrier, fixture) in [(&http, &http_fixture), (&websocket, &ws_fixture)] {
-        fixture.grant(&carrier.principal, target.clone());
+    for fixture in [&http_fixture, &ws_fixture] {
+        fixture.bind(target.clone());
         fixture.freeze_clock(prepared_at);
         fixture.enable_deterministic_ids();
     }
@@ -725,9 +725,9 @@ impl CommandTransport {
     }
 }
 
-fn change_binding(fixture: &ExactCommandAuthorityFixture, principal: &str, target: Value) {
+fn change_binding(fixture: &ExactCommandAuthorityFixture, target: Value) {
     fixture.clear_bindings();
-    fixture.grant(principal, target);
+    fixture.bind(target);
 }
 
 #[tokio::test]
@@ -737,9 +737,8 @@ async fn oq13_exact_authority_checks_live_bindings_only_for_fresh_work() {
         let store = tempfile::tempdir().unwrap();
         let (issuer, fixture) = exact_command_transport_fixture(&oidc, &store).await;
         let carrier = Carrier::new(issuer, &oidc).await;
-        let principal = carrier.principal.clone();
         let target = target();
-        fixture.grant(&principal, target.clone());
+        fixture.bind(target.clone());
         let at = now_epoch_secs() * 1000;
         let socket = if websocket {
             Some(carrier.ws().await)
@@ -757,7 +756,7 @@ async fn oq13_exact_authority_checks_live_bindings_only_for_fresh_work() {
         next_generation["selector"]["generation"] = json!(8);
         let stale = transport.prepare(4, prepare(STALE_ID, at, &target)).await;
         assert_eq!(stale["type"], "prepared");
-        change_binding(&fixture, &principal, next_generation.clone());
+        change_binding(&fixture, next_generation.clone());
         let denied = transport.commit(5, &stale).await;
         assert_eq!(denied["code"], "target_changed");
         assert_eq!(denied["outcome"], "refused");
@@ -779,7 +778,7 @@ async fn oq13_exact_authority_checks_live_bindings_only_for_fresh_work() {
 
         let mut rebound = target.clone();
         rebound["selector"]["session_id"] = json!("exec-beta");
-        change_binding(&fixture, &principal, rebound);
+        change_binding(&fixture, rebound);
         assert_eq!(transport.lookup(11, REQUEST_ID).await, recovered);
         assert_eq!(transport.prepare(12, original).await, recovered);
         assert_eq!(transport.commit(13, &prepared).await, recovered);
@@ -793,16 +792,11 @@ async fn oq13_same_node_mismatch_and_ambiguity_do_not_mint_intents() {
     let (issuer, fixture) = exact_command_transport_fixture(&oidc, &store).await;
     let carrier = Carrier::new(issuer.clone(), &oidc).await;
     let target = target();
-    fixture.grant(&carrier.principal, target.clone());
+    fixture.bind(target.clone());
     let at = now_epoch_secs() * 1000;
 
     let mut endpoint_mismatch = target.clone();
     endpoint_mismatch["endpoint"] = json!("claude-2@fixture.node");
-    fixture.grants.lock().unwrap().push((
-        carrier.principal.clone(),
-        "fixture.node".to_owned(),
-        "claude-2@fixture.node".to_owned(),
-    ));
     let mut session_mismatch = target.clone();
     session_mismatch["selector"]["session_id"] = json!("exec-beta");
     let expected = carrier
@@ -827,7 +821,7 @@ async fn oq13_same_node_mismatch_and_ambiguity_do_not_mint_intents() {
         ws_denied
     );
 
-    fixture.grant(&carrier.principal, target.clone());
+    fixture.bind(target.clone());
     assert_eq!(
         carrier
             .post("prepare", prepare(REQUEST_ID, at, &target))
@@ -840,7 +834,7 @@ async fn oq13_same_node_mismatch_and_ambiguity_do_not_mint_intents() {
     );
     assert_eq!(counters(&issuer), (0, 0, 0));
 
-    change_binding(&fixture, &carrier.principal, target.clone());
+    change_binding(&fixture, target.clone());
     let (status, prepared) = carrier
         .post("prepare", prepare(REQUEST_ID, at, &target))
         .await;
@@ -877,7 +871,7 @@ async fn sc9_intents_are_bound_to_carrier_connection_and_credential_record() {
         .unwrap();
     assert_eq!(native.record.principal, other.record.principal);
     assert_ne!(native.record.record_id, other.record.record_id);
-    fixture.grant(&native.record.principal, target());
+    fixture.bind(target());
     let collector = Fixture::command_fixture(issuer.clone()).await;
     let carrier = Carrier {
         collector,
@@ -1001,12 +995,7 @@ async fn sc8_lookup_is_reauthorized_and_read_only_past_the_ring() {
     let owner = browser.record.principal.clone();
     let target = target();
     let foreign = delegated(&issuer, &owner, grant("foreign-holder", &[&target]));
-    fixture.grant(&native.record.principal, target.clone());
-    fixture.grants.lock().unwrap().push((
-        foreign.record.principal.clone(),
-        target["node"].as_str().unwrap().to_owned(),
-        target["endpoint"].as_str().unwrap().to_owned(),
-    ));
+    fixture.bind(target.clone());
     let machine = issuer
         .authority
         .mint_machine(&owner, "readonly", vec![Scope::Fleet], None, 5)
@@ -1069,7 +1058,7 @@ async fn sc10_sc16_command_only_holder_recovers_without_an_owner_session() {
         let owner = browser.record.principal.clone();
         let target = target();
         let actor = delegated(&issuer, &owner, grant("command-only-holder", &[&target]));
-        fixture.grant(&actor.record.principal, target.clone());
+        fixture.bind(target.clone());
         issuer.authority.revoke(&browser.record.record_id).unwrap();
         issuer.authority.revoke(&native.record.record_id).unwrap();
         let actor_record = actor.record.record_id.clone();
@@ -1129,7 +1118,7 @@ async fn sc10_sc16_command_only_holder_recovers_without_an_owner_session() {
 
         let mut changed = target.clone();
         changed["incarnation"] = json!(4);
-        change_binding(&fixture, &carrier.principal, changed);
+        change_binding(&fixture, changed);
         assert_eq!(carrier.post("prepare", request.clone()).await.1, expected);
         assert_eq!(ws_exchange(&mut socket, 6, request.clone()).await, expected);
         assert_eq!(carrier.lookup(REQUEST_ID).await, expected);
@@ -1176,8 +1165,8 @@ async fn sc11_delegated_command_bounds_refuse_without_submission() {
     bounds.rate = 1;
     let actor = delegated(&issuer, &owner, bounds.clone());
     let record_id = actor.record.record_id.clone();
-    fixture.grant(&actor.record.principal, target.clone());
-    fixture.grant(&actor.record.principal, other_target.clone());
+    fixture.bind(target.clone());
+    fixture.bind(other_target.clone());
     let machine = issuer
         .authority
         .mint_machine(&owner, "read", vec![Scope::Fleet], None, 5)
@@ -1330,8 +1319,8 @@ async fn sc16_narrowed_incumbent_denies_prepare_and_commit_without_consuming() {
             grant("narrowed-holder", &[&first_target, &second_target]),
         );
         let record_id = actor.record.record_id.clone();
-        fixture.grant(&actor.record.principal, first_target.clone());
-        fixture.grant(&actor.record.principal, second_target.clone());
+        fixture.bind(first_target.clone());
+        fixture.bind(second_target.clone());
         let carrier = Carrier::with_issued(issuer.clone(), actor).await;
         let at = now_epoch_secs() * 1000;
         fixture.freeze_clock(at);
@@ -1438,7 +1427,7 @@ async fn sc16_new_grant_cannot_recover_or_redrive_prior_grant() {
     let target = target();
     let actor = delegated(&issuer, &owner, grant("same-holder", &[&target]));
     let original_record = actor.record.record_id.clone();
-    fixture.grant(&actor.record.principal, target.clone());
+    fixture.bind(target.clone());
     let carrier = Carrier::with_issued(issuer.clone(), actor).await;
     let at = now_epoch_secs() * 1000;
     fixture.freeze_clock(at);
@@ -1460,7 +1449,7 @@ async fn sc16_new_grant_cannot_recover_or_redrive_prior_grant() {
     let different = delegated(&issuer, &owner, grant("another-holder", &[&target]));
     assert_ne!(replacement.record.principal, carrier.principal);
     for actor in [&replacement, &different] {
-        change_binding(&fixture, &actor.record.principal, target.clone());
+        change_binding(&fixture, target.clone());
         let missing = carrier.lookup_wire(&actor.handle, REQUEST_ID).await;
         assert_eq!(missing.0, StatusCode::NOT_FOUND);
         assert_eq!(missing, carrier.lookup_wire(&actor.handle, STALE_ID).await);
@@ -1548,7 +1537,7 @@ async fn sc16_http_and_ws_reply_handoff_recheck_stored_entitlement() {
         grant("handoff-holder", &[&target]),
     );
     let record_id = actor.record.record_id.clone();
-    fixture.grant(&actor.record.principal, target.clone());
+    fixture.bind(target.clone());
     let carrier = Carrier::with_issued(issuer.clone(), actor).await;
     let at = now_epoch_secs() * 1000;
     fixture.freeze_clock(at);
@@ -1563,7 +1552,7 @@ async fn sc16_http_and_ws_reply_handoff_recheck_stored_entitlement() {
 
     let mut current = target.clone();
     current["incarnation"] = json!(4);
-    change_binding(&fixture, &carrier.principal, current);
+    change_binding(&fixture, current);
     assert_eq!(carrier.lookup(REQUEST_ID).await, expected);
 
     let http_gate = fixture.arm_command_handoff();
@@ -1621,7 +1610,7 @@ async fn sc16_queued_final_push_is_fenced_without_changing_the_settled_row() {
             grant("push-holder", &[&target]),
         );
         let record_id = actor.record.record_id.clone();
-        fixture.grant(&actor.record.principal, target.clone());
+        fixture.bind(target.clone());
         let carrier = Carrier::with_issued(issuer.clone(), actor).await;
         let at = now_epoch_secs() * 1000;
         fixture.freeze_clock(at);
@@ -1667,7 +1656,7 @@ async fn sc5_private_client_recovers_a_real_collector_commit_after_response_loss
     let dir = tempfile::tempdir().unwrap();
     let (issuer, authority, double) = command_double_transport_fixture(&oidc, &dir).await;
     let carrier = Carrier::new(issuer.clone(), &oidc).await;
-    authority.grant(&carrier.principal, target());
+    authority.bind(target());
     let mut payload = prepare(REQUEST_ID, now_epoch_secs() * 1000, &target());
     payload["id"] = json!(2);
     let origin = reqwest::Url::parse(&carrier.collector.url).unwrap();
@@ -1743,7 +1732,7 @@ async fn command_budget_refusals_use_the_real_http_and_websocket_envelopes() {
         let (issuer, fixture) = exact_command_transport_fixture(&oidc, &store).await;
         let carrier = Carrier::new(issuer.clone(), &oidc).await;
         let target = target();
-        fixture.grant(&carrier.principal, target.clone());
+        fixture.bind(target.clone());
         let at = now_epoch_secs() * 1000;
         fixture.freeze_clock(at);
         let socket = if websocket {
@@ -1839,7 +1828,7 @@ async fn delegated_double_carrier(
     let mut bounds = grant("rate-test", &[&target]);
     bounds.rate = rate;
     let actor = delegated(&issuer, &browser.record.principal, bounds);
-    fixture.grant(&actor.record.principal, target.clone());
+    fixture.bind(target.clone());
     let carrier = Carrier::with_issued(issuer.clone(), actor).await;
     (oidc, store, issuer, fixture, double, carrier, target)
 }
@@ -2259,8 +2248,8 @@ async fn g2_machine_token_with_send_permission_executes_command_within_scope() {
             Some(vec![Permission::Send]),
         )
         .unwrap();
-    commands.grant(&scoped_send.record.principal, target_a.clone());
-    commands.grant(&scoped_send.record.principal, target_b.clone());
+    commands.bind(target_a.clone());
+    commands.bind(target_b.clone());
     let send_carrier = Carrier::with_issued(issuer.clone(), scoped_send).await;
     let (status_a, ok_a) = send_carrier
         .post("prepare", prepare(REQUEST_ID, at, &target_a))
@@ -2339,12 +2328,12 @@ async fn g2_delegated_wildcards_and_rate_ceiling() {
         &owner,
         grant("independent", &[&independent_target]),
     );
-    commands.grant(&independent.record.principal, independent_target.clone());
+    commands.bind(independent_target.clone());
     let independent = Carrier::with_issued(issuer.clone(), independent).await;
     let issued = delegated(&issuer, &owner, wild);
     let record_id = issued.record.record_id.clone();
-    commands.grant(&issued.record.principal, target_a.clone());
-    commands.grant(&issued.record.principal, target_b.clone());
+    commands.bind(target_a.clone());
+    commands.bind(target_b.clone());
     let carrier = Carrier::with_issued(issuer.clone(), issued).await;
     let (status_a, ok_a) = carrier
         .post("prepare", prepare(REQUEST_ID, at, &target_a))
@@ -2622,7 +2611,7 @@ async fn previously_minted_wildcard_refused_at_use(endpoint: &str) {
             .await;
     issuer.authority.allow_synthetic_for_test(&issued.handle);
     commands.freeze_clock(at);
-    commands.grant(&issued.record.principal, target_a.clone());
+    commands.bind(target_a.clone());
     let carrier = Carrier::with_issued(issuer, issued).await;
     let (status, denied) = carrier
         .post("prepare", prepare(REQUEST_ID, at, &target_a))

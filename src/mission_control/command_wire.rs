@@ -67,7 +67,9 @@ pub(super) struct Target {
     pub endpoint: String,
     pub incarnation: u64,
     pub node: String,
-    pub selector: Selector,
+    /// Optional for a plane-A send only; executor commands always carry one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<Selector>,
     pub state_epoch: String,
 }
 
@@ -175,11 +177,11 @@ impl ExecutorPrepare {
                 endpoint: String::new(),
                 incarnation: 0,
                 state_epoch: String::new(),
-                selector: Selector {
+                selector: Some(Selector {
                     generation,
                     kind: SelectorKind::Execution,
                     session_id,
-                },
+                }),
             },
             params: Params {
                 text: String::new(),
@@ -278,10 +280,7 @@ impl PreparedRequest {
                     && valid_request_id(&r.request_id)
                     && authority::valid_endpoint(&r.target.node, &r.target.endpoint)
                     && valid_request_id(&r.target.state_epoch)
-                    && r.target.selector.generation != 0
-                    && !r.target.selector.session_id.is_empty()
-                    && r.target.selector.session_id.len() <= 128
-                    && !r.target.selector.session_id.chars().any(char::is_control)
+                    && r.target.selector.as_ref().is_none_or(valid_selector)
                     && !r.params.text.is_empty()
                     && r.params.text.len() <= MAX_EXECUTOR_TEXT_BYTES
             }
@@ -289,9 +288,11 @@ impl PreparedRequest {
                 valid_request_id(&r.request_id)
                     && authority::valid_endpoint(&r.target.node, &r.target.endpoint)
                     && valid_request_id(&r.target.state_epoch)
-                    && !r.target.selector.session_id.is_empty()
-                    && r.target.selector.session_id.len() <= 128
-                    && !r.target.selector.session_id.chars().any(char::is_control)
+                    && r.target.selector.as_ref().is_some_and(|selector| {
+                        !selector.session_id.is_empty()
+                            && selector.session_id.len() <= 128
+                            && !selector.session_id.chars().any(char::is_control)
+                    })
             }
             Self::Decide(r) => {
                 valid_request_id(&r.request_id)
@@ -653,7 +654,10 @@ mod tests {
         for generation in [1_u64, (1 << 53) - 1] {
             let raw = PREPARE.replace("\"generation\":7", &format!("\"generation\":{generation}"));
             let request = prep(raw.as_bytes());
-            assert_eq!(request.target.selector.generation, generation);
+            assert_eq!(
+                request.target.selector.as_ref().unwrap().generation,
+                generation
+            );
             assert!(String::from_utf8(
                 StoredCommandRequest::Send(request.clone()).canonical_bytes()
             )
@@ -707,7 +711,10 @@ mod tests {
     fn oq13_session_id_limits_utf8_bytes() {
         let at_limit = "é".repeat(64);
         let raw = PREPARE.replace("exec-alpha", &at_limit);
-        assert_eq!(prep(raw.as_bytes()).target.selector.session_id, at_limit);
+        assert_eq!(
+            prep(raw.as_bytes()).target.selector.unwrap().session_id,
+            at_limit
+        );
         let over_limit = PREPARE.replace("exec-alpha", &(at_limit + "x"));
         assert_eq!(
             parse(over_limit.as_bytes()).err().map(|error| error.code),
@@ -844,7 +851,7 @@ mod tests {
             let selector = match &request {
                 PreparedRequest::Send(s)
                 | PreparedRequest::Dispatch(s)
-                | PreparedRequest::Stop(s) => &s.target.selector,
+                | PreparedRequest::Stop(s) => s.target.selector.as_ref().unwrap(),
                 PreparedRequest::Decide(d) => &d.target.selector,
             };
             assert_eq!(

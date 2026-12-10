@@ -1,0 +1,345 @@
+//! Plane-A send: Mission Control posts one message to the same-UID daemon's `http.sock`, addressed
+//! to a conversation the collector currently observes.
+
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use super::command_wire::Target;
+use super::protocol::{Node, Status};
+use crate::activity::model::{ActivityReason, ActivityState};
+use crate::observe_export::Harness;
+
+/// `mission_control.send`: where a plane-A send is posted.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SendConfig {
+    /// The same-UID daemon's `http.sock`.
+    pub http_socket: PathBuf,
+}
+
+/// The fixed sender label. It is display only: the audit row is the attribution of record.
+pub(super) const SENDER: &str = "mission-control";
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Resolves a plane-A target against the collector's current record of its node. `Ok` is the
+/// descriptor id the message goes to; `denied` is every non-match (absent, ambiguous, excluded
+/// class, uncertain activity, other session); `target_changed` is an exact match whose activity
+/// pair moved.
+pub(super) fn resolve(node: Option<&Node>, target: &Target) -> Result<String, &'static str> {
+    // A restored or lagging view is `Stale`, never `Healthy`.
+    let node = node
+        .filter(|node| node.node == target.node && node.status == Status::Healthy)
+        .ok_or("denied")?;
+    let mut matches = node
+        .endpoints
+        .iter()
+        .filter(|endpoint| endpoint.descriptor.id == target.endpoint);
+    let endpoint = matches.next().ok_or("denied")?;
+    if matches.next().is_some() {
+        return Err("denied");
+    }
+    let descriptor = &endpoint.descriptor;
+    let key = descriptor
+        .id
+        .rsplit_once('@')
+        .filter(|(_, at)| *at == target.node)
+        .map(|(key, _)| key)
+        .ok_or("denied")?;
+    // Only Claude and Codex addresses name one conversation; a plain uuid excludes forks,
+    // subaddresses and services.
+    if descriptor.node != target.node
+        || !matches!(descriptor.harness, Harness::Claude | Harness::Codex)
+        || !crate::client::is_uuid_shaped(key)
+    {
+        return Err("denied");
+    }
+    let activity = endpoint
+        .activity
+        .as_ref()
+        .filter(|activity| endpoint.activity_stale == Some(false) && activity.is_valid())
+        .ok_or("denied")?;
+    if activity.state == ActivityState::Unknown
+        && matches!(
+            activity.reason,
+            Some(
+                ActivityReason::Contradictory
+                    | ActivityReason::Unverified
+                    | ActivityReason::RegistryUnavailable
+                    | ActivityReason::IncarnationEnded
+                    | ActivityReason::EvidenceLost
+            )
+        )
+    {
+        return Err("denied");
+    }
+    if target
+        .selector
+        .as_ref()
+        .is_some_and(|selector| selector.session_id != key)
+    {
+        return Err("denied");
+    }
+    if activity.state_epoch != target.state_epoch
+        || activity.incarnation != target.incarnation
+        || target
+            .selector
+            .as_ref()
+            .is_some_and(|selector| selector.generation != activity.incarnation)
+    {
+        return Err("target_changed");
+    }
+    Ok(descriptor.id.clone())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SendOutcome {
+    Admitted { id: String, address: String },
+    Refused(&'static str),
+    EffectUnknown,
+}
+
+/// One `POST /v1/messages`. Nothing written is `executor_unreachable`; anything after the first
+/// byte that is not a clear answer is `effect_unknown`, and is never sent again.
+pub(super) fn post(socket: &Path, to: &str, text: &str, key: &str) -> SendOutcome {
+    let body = serde_json::json!({"to": to, "text": text, "from": SENDER, "idempotency_key": key})
+        .to_string();
+    let request = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let Ok(mut stream) = UnixStream::connect(socket) else {
+        return SendOutcome::Refused("executor_unreachable");
+    };
+    if stream.set_read_timeout(Some(TIMEOUT)).is_err()
+        || stream.set_write_timeout(Some(TIMEOUT)).is_err()
+    {
+        return SendOutcome::Refused("executor_unreachable");
+    }
+    let bytes = request.as_bytes();
+    let mut written = 0;
+    while written < bytes.len() {
+        match stream.write(&bytes[written..]) {
+            Ok(n) if n > 0 => written += n,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            _ if written == 0 => return SendOutcome::Refused("executor_unreachable"),
+            _ => return SendOutcome::EffectUnknown,
+        }
+    }
+    let mut response = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => response.extend_from_slice(&buffer[..n]),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return SendOutcome::EffectUnknown,
+        }
+        if response.len() > MAX_RESPONSE_BYTES {
+            return SendOutcome::EffectUnknown;
+        }
+        if complete(&response) {
+            break;
+        }
+    }
+    answer(&response)
+}
+
+fn split(response: &[u8]) -> Option<(&str, &[u8])> {
+    let at = response.windows(4).position(|w| w == b"\r\n\r\n")?;
+    Some((
+        std::str::from_utf8(&response[..at]).ok()?,
+        &response[at + 4..],
+    ))
+}
+
+fn content_length(head: &str) -> Option<usize> {
+    head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse().ok())?
+    })
+}
+
+fn complete(response: &[u8]) -> bool {
+    split(response)
+        .is_some_and(|(head, body)| content_length(head).is_some_and(|n| body.len() >= n))
+}
+
+fn answer(response: &[u8]) -> SendOutcome {
+    let Some((head, body)) = split(response) else {
+        return SendOutcome::EffectUnknown;
+    };
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok());
+    let body = content_length(head).map_or(body, |n| &body[..n.min(body.len())]);
+    match status {
+        Some(202) => serde_json::from_slice::<crate::client::wire::SendResult>(body).map_or(
+            SendOutcome::EffectUnknown,
+            |sent| SendOutcome::Admitted {
+                id: sent.message_id,
+                address: sent.address,
+            },
+        ),
+        Some(400..=499) => SendOutcome::Refused("denied"),
+        _ => SendOutcome::EffectUnknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::activity::ActivityDescriptor;
+    use crate::observe_export::{EndpointDescriptor, EndpointKind, RegistrationState};
+    use serde_json::json;
+
+    const ID: &str = "0199cecf-0123-7000-8000-000000000123";
+    const EPOCH: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+
+    fn endpoint(id: &str, harness: Harness) -> super::super::protocol::Endpoint {
+        super::super::protocol::Endpoint {
+            descriptor: EndpointDescriptor {
+                id: id.into(),
+                node: "n1".into(),
+                kind: EndpointKind::Instance,
+                harness,
+                state: RegistrationState::Registered,
+                source_at: None,
+                label: None,
+                context: None,
+                activity: None,
+            },
+            activity: Some(ActivityDescriptor {
+                state: ActivityState::Idle,
+                block: None,
+                reason: None,
+                state_epoch: EPOCH.into(),
+                incarnation: 3,
+                revision: 1,
+                changed_at: 1,
+                fresh_at: 1,
+            }),
+            activity_stale: Some(false),
+        }
+    }
+
+    fn node(endpoints: Vec<super::super::protocol::Endpoint>) -> Node {
+        serde_json::from_value(json!({
+            "node":"n1","status":"healthy","delivery":"live","history_hidden":false,
+            "endpoints":[],"endpoints_truncated":false,"exchanges":[],"source_gaps":[]
+        }))
+        .map(|mut node: Node| {
+            node.endpoints = endpoints;
+            node
+        })
+        .unwrap()
+    }
+
+    fn target(endpoint: &str) -> Target {
+        serde_json::from_value(json!({
+            "node":"n1","endpoint":endpoint,"state_epoch":EPOCH,"incarnation":3
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn resolve_matches_exactly_and_fails_closed() {
+        let x = format!("{ID}@n1");
+        let current = node(vec![endpoint(&x, Harness::Claude)]);
+        assert_eq!(resolve(Some(&current), &target(&x)), Ok(x.clone()));
+        assert_eq!(resolve(None, &target(&x)), Err("denied"));
+        assert_eq!(
+            resolve(Some(&current), &target(&x.to_uppercase())),
+            Err("denied")
+        );
+        let mut stale = node(vec![endpoint(&x, Harness::Claude)]);
+        stale.status = Status::Stale;
+        assert_eq!(resolve(Some(&stale), &target(&x)), Err("denied"));
+        for harness in [
+            Harness::Pi,
+            Harness::Agy,
+            Harness::Opencode,
+            Harness::Unknown,
+        ] {
+            let other = node(vec![endpoint(&x, harness)]);
+            assert_eq!(resolve(Some(&other), &target(&x)), Err("denied"));
+        }
+        for id in [format!("{ID}~2@n1"), format!("{ID}/child@n1")] {
+            let fork = node(vec![endpoint(&id, Harness::Claude)]);
+            assert_eq!(resolve(Some(&fork), &target(&id)), Err("denied"), "{id}");
+        }
+        let twice = node(vec![
+            endpoint(&x, Harness::Claude),
+            endpoint(&x, Harness::Claude),
+        ]);
+        assert_eq!(resolve(Some(&twice), &target(&x)), Err("denied"));
+        for reason in [
+            ActivityReason::Contradictory,
+            ActivityReason::Unverified,
+            ActivityReason::RegistryUnavailable,
+            ActivityReason::IncarnationEnded,
+            ActivityReason::EvidenceLost,
+        ] {
+            let mut uncertain = node(vec![endpoint(&x, Harness::Claude)]);
+            let activity = uncertain.endpoints[0].activity.as_mut().unwrap();
+            activity.state = ActivityState::Unknown;
+            activity.reason = Some(reason);
+            assert_eq!(resolve(Some(&uncertain), &target(&x)), Err("denied"));
+        }
+        let mut lagging = node(vec![endpoint(&x, Harness::Codex)]);
+        lagging.endpoints[0].activity_stale = Some(true);
+        assert_eq!(resolve(Some(&lagging), &target(&x)), Err("denied"));
+        let mut moved = target(&x);
+        moved.incarnation = 4;
+        assert_eq!(resolve(Some(&current), &moved), Err("target_changed"));
+        let mut moved = target(&x);
+        moved.state_epoch = "f".repeat(32);
+        assert_eq!(resolve(Some(&current), &moved), Err("target_changed"));
+        let mut other_session = target(&x);
+        other_session.selector = serde_json::from_value(
+            json!({"kind":"execution","session_id":"exec-alpha","generation":3}),
+        )
+        .unwrap();
+        assert_eq!(resolve(Some(&current), &other_session), Err("denied"));
+        let mut same_session = target(&x);
+        same_session.selector =
+            serde_json::from_value(json!({"kind":"execution","session_id":ID,"generation":3}))
+                .unwrap();
+        assert_eq!(resolve(Some(&current), &same_session), Ok(x));
+    }
+
+    #[test]
+    fn post_reads_the_daemon_answer() {
+        let ok = b"HTTP/1.1 202 Accepted\r\ncontent-length: 57\r\n\r\n{\"message_id\":\"m1\",\"address\":\"a@n\",\"outcome\":\"delivered\"}";
+        assert_eq!(
+            answer(ok),
+            SendOutcome::Admitted {
+                id: "m1".into(),
+                address: "a@n".into()
+            }
+        );
+        assert_eq!(
+            answer(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 2\r\n\r\n{}"),
+            SendOutcome::Refused("denied")
+        );
+        assert_eq!(
+            answer(b"HTTP/1.1 500 Oops\r\ncontent-length: 2\r\n\r\n{}"),
+            SendOutcome::EffectUnknown
+        );
+        assert_eq!(answer(b"HTTP/1.1 202"), SendOutcome::EffectUnknown);
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            post(&dir.path().join("absent.sock"), "a@n", "t", "k"),
+            SendOutcome::Refused("executor_unreachable")
+        );
+    }
+}

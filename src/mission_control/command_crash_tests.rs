@@ -108,7 +108,7 @@ async fn child(role: &str) {
         .unwrap();
     let (issuer, fixture, double) = open(&root, &issuer_url, client).await;
     let (_, native, _) = super::tests::transport_owner_records(&issuer, &issuer_url);
-    fixture.grant(&native.record.principal, target());
+    fixture.bind(target());
     fixture.abandon.store(role == "reserved", Ordering::SeqCst);
     let at = command::now_ms();
     fixture.freeze_clock(at);
@@ -244,7 +244,7 @@ async fn crash_and_recover(
     timeout(TIMEOUT, process.kill()).await.unwrap().unwrap();
 
     let (issuer, fixture, double) = open(directory.path(), &issuer_url, oidc.http_client()).await;
-    fixture.grant(principal, target());
+    fixture.bind(target());
     let recovered = load(directory.path(), principal);
     assert_eq!(recovered.state, after);
     assert_eq!(recovered.receipt_id, original.receipt_id);

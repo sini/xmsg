@@ -47,14 +47,11 @@ impl Harness {
         let oidc = Oidc::new_at(crate::storage::now_epoch_secs()).await;
         let (issuer, authority, double) = command_double_transport_fixture(&oidc, &directory).await;
         let (_, owner, _) = transport_owner_records(&issuer, &oidc.issuer());
-        authority.grant(
-            &owner.record.principal,
-            json!({
-                "node": "fixture.node", "endpoint": "claude-1@fixture.node",
-                "state_epoch": "0a1b2c3d4e5f60718293a4b5c6d7e8f9", "incarnation": 3,
-                "selector": {"kind": "execution", "session_id": "exec-alpha", "generation": 7}
-            }),
-        );
+        authority.bind(json!({
+            "node": "fixture.node", "endpoint": "claude-1@fixture.node",
+            "state_epoch": "0a1b2c3d4e5f60718293a4b5c6d7e8f9", "incarnation": 3,
+            "selector": {"kind": "execution", "session_id": "exec-alpha", "generation": 7}
+        }));
         let clock = command::now_ms();
         authority.freeze_clock(clock);
         let collector = Fixture::command_fixture(issuer.clone()).await;

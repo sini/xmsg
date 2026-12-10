@@ -52,6 +52,7 @@ mod protocol;
 pub mod public_projection;
 #[allow(dead_code, reason = "Mission Control transport integration")]
 mod request;
+mod send;
 pub(crate) mod stream;
 pub(crate) mod transport;
 #[allow(
@@ -206,6 +207,9 @@ pub struct Config {
     /// Executors on other nodes, reached through each node's federation listener.
     #[serde(default)]
     pub remote_executors: Vec<executor_wire::RemoteExecutorConfig>,
+    /// Browser send: the same-UID daemon's `http.sock` a plane-A message is posted to.
+    #[serde(default)]
+    pub(crate) send: Option<send::SendConfig>,
     #[serde(default)]
     pub(crate) live_view: Option<live_view::LiveViewConfig>,
     /// Community sign-in; off unless `enable` is set.
@@ -876,7 +880,8 @@ impl Issuer {
 
     pub fn start(prepared: Prepared, authority: Arc<Authority>) -> Arc<Self> {
         let commands = command::Commands::configured(prepared.config.executor.clone())
-            .with_remotes(&prepared.config.remote_executors);
+            .with_remotes(&prepared.config.remote_executors)
+            .with_send(prepared.config.send.clone());
         let requests = Arc::new(tokio::sync::Semaphore::new(
             prepared.config.pending_handshakes_global,
         ));
@@ -928,6 +933,11 @@ impl Issuer {
         client: Arc<crate::observe_collector_net::Client>,
     ) {
         self.commands.set_remote_client(client);
+    }
+
+    /// The node records a browser send binds against: the same hub the projection reads.
+    pub(crate) fn set_send_view(&self, hub: Arc<upstream::ReadHub>) {
+        self.commands.set_send_view(hub);
     }
 
     pub(crate) fn observe_executor(&self, view: &mut executor_wire::ExecutorView) {

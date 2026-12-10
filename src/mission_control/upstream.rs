@@ -219,6 +219,18 @@ impl ReadHub {
         Ok(())
     }
 
+    /// Reads the current record of one node, as the projection holds it.
+    pub(super) fn with_node<T>(
+        &self,
+        node: &str,
+        read: impl FnOnce(Option<&Node>) -> T,
+    ) -> Option<T> {
+        let state = self.state.lock().ok()?;
+        Some(read(
+            state.hub.nodes_ref().get(node).map(|node| node.as_ref()),
+        ))
+    }
+
     pub(crate) fn mask_poll(&self, node: &str, denied: bool, now: i64) -> Result<(), ()> {
         let mut state = self.state.lock().map_err(|_| ())?;
         state.poll.remove(node);

@@ -258,3 +258,44 @@ async fn n6_community_record_is_refused_on_every_owner_only_route() {
     // The owner path is unchanged beside it.
     assert_eq!(login(&issuer, &oidc).await.status(), StatusCode::OK);
 }
+
+/// S2 (public observer): with a send submitter configured, the hello `send` capability and the
+/// command carrier still go only to records that may send; a community record gets neither.
+#[tokio::test]
+async fn s2_community_record_is_never_offered_send() {
+    let oidc = Fixture::new_at(now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut settings = config(&oidc.issuer());
+    settings.community.enable = true;
+    settings.send = Some(send::SendConfig {
+        http_socket: directory.path().join("http.sock"),
+    });
+    let issuer = issuer_with_config(&oidc, &directory, false, settings).await;
+    issuer
+        .authority
+        .apply_community_providers(HashMap::from([(PROVIDER.into(), DIGEST.into())]))
+        .unwrap();
+    let claims = VerifiedClaims {
+        provider: "https://community.fixture.test".into(),
+        iss: "https://community.fixture.test".into(),
+        sub: "member".into(),
+        email: Some("alice@example.org".into()),
+        email_verified: true,
+        hd: None,
+        groups: Vec::new(),
+        preferred_username: None,
+    };
+    let community = issuer
+        .authority
+        .login_community(PROVIDER, DIGEST, &claims)
+        .unwrap()
+        .record;
+    let (owner, _, _) = tests::transport_owner_records(&issuer, &oidc.issuer());
+    assert!(
+        issuer.advertises_send(&owner.record),
+        "positive control: the owner is offered send"
+    );
+    assert!(issuer.advertises_commands(&owner.record));
+    assert!(!issuer.advertises_send(&community));
+    assert!(!issuer.advertises_commands(&community));
+}

@@ -905,6 +905,7 @@ impl Authority {
                 "grant_name",
                 "receipt_id",
                 "after_cursor",
+                "message_id",
             ] {
                 let present: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('audit') WHERE name = ?)",
