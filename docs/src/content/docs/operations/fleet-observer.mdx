@@ -191,7 +191,7 @@ Send these HTTP/1.1 requests over verified mTLS to `owner.node`'s existing
 `--fed-listen` listener, using the authorized collector identity:
 
 ```http
-GET /fed/v2/observe/events?v=1&after=0&limit=100 HTTP/1.1
+GET /fed/v2/observe/events?v=2&after=0&limit=100 HTTP/1.1
 Host: owner.node:7788
 
 ```
@@ -204,7 +204,7 @@ hexadecimal characters. A scope fingerprint detects policy changes and is not
 an authorization token. Keep `labels` consistent across continuation requests.
 
 ```http
-GET /fed/v2/observe/snapshot?v=1&labels=false HTTP/1.1
+GET /fed/v2/observe/snapshot?v=2&labels=false HTTP/1.1
 Host: owner.node:7788
 
 ```
@@ -317,10 +317,10 @@ origin/IP headers cannot replace either TLS identity or IP witness.
 A collector service using its configured mTLS identity may call the hub directly:
 
 ```http
-GET /fed/v2/observe/relay/leaf.leaves/events?v=1&after=0&limit=100 HTTP/1.1
+GET /fed/v2/observe/relay/leaf.leaves/events?v=2&after=0&limit=100 HTTP/1.1
 Host: hub.example.org:7788
 
-GET /fed/v2/observe/relay/leaf.leaves/snapshot?v=1&labels=false HTTP/1.1
+GET /fed/v2/observe/relay/leaf.leaves/snapshot?v=2&labels=false HTTP/1.1
 Host: hub.example.org:7788
 
 ```

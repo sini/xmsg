@@ -425,7 +425,7 @@ ACK or body/transcript readers. Outbound-only leaves are unsupported. See
 | `scope` | absent | If present, 64 lowercase hex characters; required with positive `after`. |
 | `labels` | `false` | Labels require both request opt-in and `observe_labels` on the grant. |
 
-`GET /fed/v2/observe/events?v=1&after=0&limit=100` starts a retained-history
+`GET /fed/v2/observe/events?v=2&after=0&limit=100` starts a retained-history
 backfill, including when `after` is omitted. Continue with the response's `epoch`,
 `scope` and `next` as the next `epoch`, `scope` and `after`. An old epoch or cursor
 ahead resets the read; changed scope resets backfill with `scope_changed`.
@@ -469,7 +469,7 @@ collector. An unpatched older binary may reject newer pages or stored rows; a
 downgrade to one does not gain the fallback. See the
 [mixed-kind example](/operations/fleet-observer/#read-newer-event-kinds).
 
-`GET /fed/v2/observe/snapshot?v=1&labels=false` accepts only `v` and `labels`.
+`GET /fed/v2/observe/snapshot?v=2&labels=false` accepts only `v` and `labels`.
 Its object has `v`, `node`, `scope`, `observed_at`, `endpoints`, `truncated` and
 `available`. Here `available` is the enum `available`, `partial` or `unavailable`.
 Each descriptor has `id`, `node`, `kind`, `harness` and `state`, with optional
