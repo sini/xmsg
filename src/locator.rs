@@ -89,6 +89,19 @@ pub fn update_native(
     Ok(())
 }
 
+pub fn fill_env_if_missing(
+    conn: &rusqlite::Connection,
+    address: &str,
+    env: &Environment,
+) -> rusqlite::Result<()> {
+    let env = serde_json::to_string(&env.sanitized()).expect("environment serializes");
+    conn.execute(
+        "UPDATE locator_metadata SET env=?2 WHERE address=?1 AND env IS NULL",
+        params![address, env],
+    )?;
+    Ok(())
+}
+
 pub fn forget(conn: &rusqlite::Connection, address: &str) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM locator_metadata WHERE address=?1", [address])?;
     Ok(())

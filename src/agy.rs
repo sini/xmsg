@@ -2693,36 +2693,12 @@ pub async fn run_register_server(
     run_register_server_with_listener(listener, state, my_uid, trusted_svc_exes).await
 }
 
-/// Runs the registration socket server without spawning `run_agy_proc_watcher`, for hook tests
-/// that assert hook-specific registration metadata without racing the background proc watcher.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_register_server_without_watcher(
-    sock_path: PathBuf,
-    state: Arc<crate::http::AppState>,
-    my_uid: u32,
-    trusted_svc_exes: HashMap<String, PathBuf>,
-) -> io::Result<()> {
-    let listener = bind_register_listener(&sock_path, my_uid).await?;
-    run_register_server_inner(listener, state, my_uid, trusted_svc_exes, false).await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn run_register_server_with_listener(
     listener: tokio::net::UnixListener,
     state: Arc<crate::http::AppState>,
     my_uid: u32,
     trusted_svc_exes: HashMap<String, PathBuf>,
-) -> io::Result<()> {
-    run_register_server_inner(listener, state, my_uid, trusted_svc_exes, true).await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_register_server_inner(
-    listener: tokio::net::UnixListener,
-    state: Arc<crate::http::AppState>,
-    my_uid: u32,
-    trusted_svc_exes: HashMap<String, PathBuf>,
-    spawn_watcher: bool,
 ) -> io::Result<()> {
     let config = state.agy_config.clone();
     let store = state.agy_store.clone();
@@ -2735,28 +2711,20 @@ async fn run_register_server_inner(
         Arc::new(tokio::sync::RwLock::new(HashMap::new()));
 
     let (arm_tx, arm_rx) = tokio::sync::mpsc::unbounded_channel::<(String, Option<String>)>();
-    if spawn_watcher {
-        let watcher_config = config.clone();
-        let watcher_store = store.clone();
-        let watcher_db = db.clone();
-        tokio::spawn(async move {
-            run_agy_proc_watcher(
-                watcher_config,
-                watcher_store,
-                watcher_db,
-                my_uid,
-                arm_rx,
-                reply_ttl,
-            )
-            .await;
-        });
-    } else {
-        // Keep `arm_rx` alive so `arm_tx.send(...)` in the check path stays non-failing.
-        tokio::spawn(async move {
-            let mut arm_rx = arm_rx;
-            while arm_rx.recv().await.is_some() {}
-        });
-    }
+    let watcher_config = config.clone();
+    let watcher_store = store.clone();
+    let watcher_db = db.clone();
+    tokio::spawn(async move {
+        run_agy_proc_watcher(
+            watcher_config,
+            watcher_store,
+            watcher_db,
+            my_uid,
+            arm_rx,
+            reply_ttl,
+        )
+        .await;
+    });
 
     loop {
         let (stream, _) = match listener.accept().await {
@@ -2836,17 +2804,35 @@ async fn run_register_server_inner(
                             }
                             notify_agy_escrow();
                         }
-                        let has_creds = {
+                        let locator_env = v.get("env").cloned().and_then(|value| {
+                            serde_json::from_value::<crate::locator::Environment>(value).ok()
+                        });
+                        let (has_creds, session_keys): (bool, Vec<String>) = {
                             let store_lock = store_clone.read().unwrap();
-                            store_lock.values().any(|info| {
-                                (info.conversation_id == conv_id || info.session_key == conv_id)
-                                    && info
-                                        .credentials
-                                        .as_ref()
-                                        .map(|c| !c.is_stale)
-                                        .unwrap_or(false)
-                            })
+                            let keys: Vec<String> = store_lock
+                                .values()
+                                .filter(|info| {
+                                    (info.conversation_id == conv_id || info.session_key == conv_id)
+                                        && info
+                                            .credentials
+                                            .as_ref()
+                                            .map(|c| !c.is_stale)
+                                            .unwrap_or(false)
+                                })
+                                .map(|info| info.session_key.clone())
+                                .collect();
+                            (!keys.is_empty(), keys)
                         };
+                        if has_creds {
+                            if let Some(ref env) = locator_env {
+                                if let Ok(conn) = db_clone.lock() {
+                                    for key in &session_keys {
+                                        let _ =
+                                            crate::locator::fill_env_if_missing(&conn, key, env);
+                                    }
+                                }
+                            }
+                        }
                         let (watching, stand_down) = if has_creds {
                             stand_down_counts_clone.write().await.remove(conv_id);
                             (false, false)

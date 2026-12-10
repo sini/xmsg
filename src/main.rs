@@ -1338,6 +1338,7 @@ fn check_session_has_credentials(
             "action": "check",
             "conversation_id": conv_id,
             "label": label,
+            "env": xmsg::locator::own_environment(),
         });
         if writeln!(stream, "{payload}").is_ok() && stream.flush().is_ok() {
             let mut reader = BufReader::new(stream);
