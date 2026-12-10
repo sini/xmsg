@@ -375,6 +375,7 @@ fn node_sessions_accepts_stop_but_refuses_dispatch_and_later_verbs() {
         Verb::Status,
         Verb::Result,
         Verb::Stop,
+        Verb::Interrupt,
         Verb::Approve,
         Verb::Events,
     ] {

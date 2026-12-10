@@ -1,5 +1,5 @@
 import { TrafficGraphRenderer, TRAFFIC_WINDOW_MS, trafficRows, trafficWindowLabel, type TrafficSelection } from "./traffic-graph.ts";
-import { executorCommandEnabled, reviewText } from "./commands.ts";
+import { executorCommandEnabled, interruptReason, reviewText, workReadiness } from "./commands.ts";
 import type { CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import {
   type LiveState,
@@ -609,6 +609,9 @@ export class RosterRenderer {
     if (executor) {
       const reading = executorStatus(executor, executorLive);
       box.appendChild(el("p", "mc-muted", `Executor: ${describeStatus(reading, serverNow)}`));
+      const work = el("p", "mc-muted", workReadiness(executor));
+      work.dataset.workReadiness = executor.interrupt?.state ?? (executor.ready_for_work ? "ready" : "not_ready");
+      box.appendChild(work);
     }
 
     const requests = [...store.attention.values()].filter((i) => i.node === agent.node && i.endpoint === agent.id &&
@@ -662,6 +665,15 @@ export class RosterRenderer {
       target: { node: agent.node, selector: { kind: "execution", session_id: executor.session_id, generation: executor.generation } },
       params: {},
     }) : undefined);
+    const interruptWhy = interruptReason(executor, executorCommandEnabled(store, agent.node, "interrupt"), Boolean(cb.command));
+    action("Interrupt turn", interruptWhy, executor?.turn_id ? () => cb.onPrepare({
+      verb: "interrupt",
+      target: { node: agent.node, selector: {
+        kind: "turn", session_id: executor.session_id, generation: executor.generation, turn_id: executor.turn_id!,
+      } },
+      params: {},
+    }) : undefined);
+    action("Resume", "Not supported by the executor.");
     const fleet = el("button", "mc-btn", "Open in Fleet view");
     fleet.type = "button";
     fleet.addEventListener("click", () => {
@@ -1864,7 +1876,9 @@ export class RosterRenderer {
     const canDispatch = !this.viewer && executorCommandEnabled(store, nodeName, "dispatch");
     const canStop = !this.viewer && executorCommandEnabled(store, nodeName, "stop");
     if (!this.viewer && cb.command?.request.target.node === nodeName) {
-      const canCommit = cb.command.request.verb === "dispatch" ? canDispatch : canStop;
+      const canCommit = cb.command.request.verb === "dispatch" ? canDispatch
+        : cb.command.request.verb === "stop" ? canStop
+        : executorCommandEnabled(store, nodeName, cb.command.request.verb);
       box.appendChild(this.renderCommand(cb.command, canCommit, serverNowMs, cb));
     }
     if (canDispatch && ev.templates.length > 0) {
@@ -2085,7 +2099,7 @@ export class RosterRenderer {
 
   private renderCommand(command: CommandState, canCommit: boolean, serverNowMs: number, cb: RenderCallbacks): HTMLElement {
     const box = el("section", "mc-command");
-    const verb = command.request.verb === "dispatch" ? "Launch" : "Stop";
+    const verb = command.request.verb === "dispatch" ? "Launch" : command.request.verb === "interrupt" ? "Interrupt" : "Stop";
     box.setAttribute("aria-label", `${verb} command`);
     if (command.stage === "preparing" || command.stage === "committing") {
       box.appendChild(el("p", undefined, command.stage === "preparing" ? "Preparing command…" : "Waiting for receipt…"));
@@ -2109,6 +2123,9 @@ export class RosterRenderer {
         const warning = el("p", "mc-warn", `${verb} may have run. The executor did not confirm the outcome.`);
         warning.setAttribute("role", "alert");
         box.appendChild(warning);
+      } else if (command.request.verb === "interrupt" && command.receipt.outcome === "admitted") {
+        // Admission is not the cancellation; the executor scope reports what became of it.
+        box.appendChild(el("p", undefined, "Cancel requested"));
       }
       box.appendChild(el("pre", "mc-command-review", reviewText(command.receipt)));
     } else {

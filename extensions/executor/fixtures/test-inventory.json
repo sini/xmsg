@@ -100,6 +100,8 @@
   "choice::tests::a_settled_choice_leaves_no_question_or_label_in_the_journal_bytes",
   "choice::tests::a_settled_choice_still_replays_an_exact_retry_and_refuses_changed_input",
   "choice::tests::an_answered_withdrawn_or_expired_choice_sends_no_stall_notice",
+  "choice::tests::interrupt_replies_and_lists_match_real_wire_vectors",
+  "choice::tests::node_sessions_interrupt_grant_admits_interrupt_and_still_refuses_dispatch",
   "choice::tests::typed_choice_and_approval_ids_never_cross",
   "choice::tests::typed_choice_choose_refusals_each_have_a_code_and_one_frame_total",
   "choice::tests::typed_choice_choose_while_cancelling_is_a_stale_turn",

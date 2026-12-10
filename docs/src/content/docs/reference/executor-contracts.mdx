@@ -1679,9 +1679,12 @@ outcome metadata.
 A remote principal finds only the grants written for it. Without one it sees
 only the sessions it dispatched. The opt-in grant target
 `{"kind": "node_sessions"}` matches every execution and turn on this executor,
-whoever dispatched it; it loads only with `status`, `result`, `stop`, `approve`, `events`, or `pane`, so a
+whoever dispatched it; it loads only with `status`, `result`, `stop`, `interrupt`, `approve`, `events`, or `pane`, so a
 `node_sessions` grant with any other verb, `dispatch` included, is a
-configuration error. It never makes the caller `owner`.
+configuration error. It never makes the caller `owner`. Accepting
+`interrupt` on `node_sessions` is planned and not yet released. A remote
+principal still cannot send `interrupt`: the remote gate refuses it
+`not_supported` before admission.
 
 ## Mission Control boundary
 
@@ -1699,6 +1702,24 @@ attests the same-UID collector as `owner`; a caller bridge can attest it under
 the corresponding policy. The collector withholds the command capability
 until it verifies an allowed observation. The executor independently checks
 each request and rechecks effect-time authority.
+
+Mission Control `interrupt` is planned and not yet released. With
+`interrupt` in the node's `mission_control.executor.commands`, the collector
+submits `interrupt` on the `turn` target it displayed (session, generation and
+turn), with empty `args`. The executor admits it under either grant route:
+
+- a `node_sessions` grant for `interrupt` to the collector's principal, for any
+  session on the node, whoever dispatched it;
+- a session delegation, when the collector's principal dispatched the session
+  from a template whose `lifecycle_verbs` include `interrupt`.
+
+A Team grant never matches a turn. Without either route the executor answers
+`grant_denied`, which Mission Control shows as executor refused. A
+`stale_generation` or `stale_turn` denial is shown as `target_changed`. An
+admitted interrupt means `interrupt.state` is `requested`, not that the turn
+stopped; Mission Control reads what became of it from `interrupt` and
+`ready_for_work` in later `list` replies. Remote nodes and pane sessions are
+not offered interrupt. `resume` stays outside the Mission Control boundary.
 
 When Mission Control dispatches, its requested `template_identity` pins the
 displayed template, selected owner profile and policy revision. It covers the

@@ -176,6 +176,12 @@ Interactive actions and remote views use the signed-in owner's verified issuer a
   `remote:sini.collector/<iss>#<sub>` principal. Grant `dispatch` separately on
   each permitted team template to the poll actor and the interactive owner so the
   template appears and the launch can be admitted.
+- Planned turn interrupt is not offered through this remote path: the collector
+  refuses `interrupt` in `remote_executors` commands, and the executor refuses it
+  from a remote principal. A same-host collector gets it from an `interrupt` grant
+  on `{"kind": "node_sessions"}` to its own principal (`owner` under owner trust),
+  or from `interrupt` in the template's `lifecycle_verbs` for sessions it launches.
+  See [turn interrupt](/mission-control/#planned-turn-interrupt).
 - Set `observe_pane: true` on the executor's tmux multiplexer to enable the pane source.
   See the [remote executor configuration](/operations/fleet-observer/#observe-remote-executor-sessions)
   and [executor grant rules](/reference/executor-contracts/#remote-principal).
