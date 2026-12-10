@@ -735,16 +735,24 @@ impl ControlService {
             if !self.owner_trust {
                 return Err(ErrorCode::AttestationUnavailable);
             }
-            use crate::protocol::Verb;
-            if !matches!(
-                call.request.action.verb(),
-                Verb::List
-                    | Verb::Status
-                    | Verb::Result
-                    | Verb::Dispatch
-                    | Verb::Stop
-                    | Verb::Events
-            ) {
+            use crate::protocol::{Action, ReplaceReason, Verb};
+            // The only hop that restricts a remote `replace` reason: the node forwards any reason.
+            let interrupted_replace = matches!(
+                &call.request.action,
+                Action::Replace(args) if args.reason == ReplaceReason::Interrupted
+            );
+            if !interrupted_replace
+                && !matches!(
+                    call.request.action.verb(),
+                    Verb::List
+                        | Verb::Status
+                        | Verb::Result
+                        | Verb::Dispatch
+                        | Verb::Stop
+                        | Verb::Events
+                        | Verb::Interrupt
+                )
+            {
                 return Err(ErrorCode::NotSupported);
             }
         }

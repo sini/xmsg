@@ -410,7 +410,6 @@ fn executor_remote_gate_refuses_every_unstaged_verb_before_admission() {
     for (verb, target, args) in [
         ("send", &execution, json!({"text":"fixture"})),
         ("steer", &turn, json!({"text":"fixture"})),
-        ("interrupt", &turn, json!({})),
         ("resume", &execution, json!({"kind":"reconnect"})),
         ("replace", &execution, json!({"reason":"operator"})),
         (
@@ -635,5 +634,254 @@ fn r4_remote_events_use_the_events_grant_and_recheck_revocation() {
             assert_eq!(reply["code"], "grant_denied", "{reply}");
             assert!(reply["result"].is_null(), "{reply}");
         }
+    }
+}
+
+// Remote interrupt and restart (Mission Control on a remote executor).
+const OTHER_REMOTE: &str = "remote:collector.fixture/https://issuer.fixture#subject-2";
+
+fn as_remote_at(service: &ControlService, principal: &str, at: i64, request: Value) -> Value {
+    call(
+        service,
+        json!({"request": request, "remote": {"principal": principal, "peer": PEER, "requested_at": at}}),
+    )
+}
+fn interrupt_request(id: &str, turn: &str) -> Value {
+    json!({"version":1,"request_id":id,"target":{"kind":"turn","session_id":"session-1",
+        "generation":1,"turn_id":turn},"verb":"interrupt","args":{},"deadline":null})
+}
+fn replace_request(id: &str, reason: &str) -> Value {
+    json!({"version":1,"request_id":id,"target":{"kind":"execution","session_id":"session-1",
+        "generation":1},"verb":"replace","args":{"reason":reason},"deadline":null})
+}
+/// The denial code of a receipt, or the bare error code; `None` when admitted.
+fn refusal(reply: &Value) -> Option<String> {
+    let code = if reply["status"] == "error" {
+        &reply["code"]
+    } else {
+        &reply["result"]["receipt"]["authorization"]["code"]
+    };
+    code.as_str().map(str::to_owned)
+}
+/// The interrupt record's state as the journal reports it, whoever dispatched the session.
+fn interrupt_state_of(service: &ControlService) -> Value {
+    let journal = service.journal.lock().unwrap();
+    let report = crate::execution::journal_reports(
+        &journal.db,
+        &Target::Session {
+            session_id: "session-1".into(),
+        },
+        NOW,
+    )
+    .unwrap()
+    .0;
+    serde_json::to_value(report.interrupt.map(|i| i.state)).unwrap()
+}
+/// Launches session-1 (admission 1, already dispatched) in `service`'s journal and starts
+/// `turn-2` from the owner's send: the active turn the interrupt cells need.
+fn start_turn(f: &mut Fixture, service: &ControlService) {
+    let at = NOW;
+    {
+        let mut journal = service.journal.lock().unwrap();
+        let lease = journal.reserve_launch(1, at).unwrap();
+        journal.commit_spawn_intent(&lease, at).unwrap();
+        journal
+            .bind_native(
+                &crate::lifecycle::NativeBinding {
+                    identity: lease.identity.clone(),
+                    native_session_id: "native".into(),
+                    transport_epoch: crate::lifecycle::tests::EPOCH.into(),
+                    native_mode: "default".into(),
+                    native_model_id: f.driver.observed_model_id().unwrap().to_owned(),
+                    expires_at: at + 3600,
+                },
+                at,
+            )
+            .unwrap();
+        journal
+            .mark_running(&lease.identity, std::process::id(), 0, at)
+            .unwrap();
+    }
+    let send = json!({"version":1,"request_id":"owner-send","target":{"kind":"execution",
+        "session_id":"session-1","generation":1},"verb":"send","args":{"text":"queued content"},"deadline":null});
+    let sent = as_owner(service, send);
+    assert_eq!(state(&sent), "allowed", "{sent}");
+    let id: i64 = service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT id FROM admissions WHERE request_id='owner-send'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    service
+        .journal
+        .lock()
+        .unwrap()
+        .queue_native(id, &|| Ok(at))
+        .unwrap();
+    let (mut writer, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
+    let submitted = {
+        let mut io = crate::supervisor::DeadlineIo::new(
+            &mut writer,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        service.journal.lock().unwrap().submit_native(
+            id,
+            &mut f.driver,
+            crate::lifecycle::tests::EPOCH,
+            &|| Ok(at),
+            &mut io,
+        )
+    };
+    drop(writer);
+    std::io::Read::read_to_end(&mut reader, &mut vec![]).unwrap();
+    assert_eq!(submitted, Ok(true));
+}
+/// Owner trust, `extra` grants, `replace` in the template's lifecycle verbs, and the owner's
+/// own send grant on session-1 (so the owner can start a turn on a session it did not dispatch).
+fn lifecycle_configuration(f: &Fixture, extra: Vec<Grant>, name: &str) -> RuntimeConfig {
+    let mut c = configuration(f, true, extra);
+    c.paths.journal = c.paths.journal.with_extension(name);
+    c.control.defaults[0].lifecycle_verbs.push(Verb::Replace);
+    c.control.grants.push(grant(
+        OWNER_PRINCIPAL,
+        Verb::Send,
+        GrantTarget::Session {
+            session_id: "session-1".into(),
+            generation: 1,
+        },
+    ));
+    c
+}
+
+// R3: the remote gate stages `interrupt` and `replace` only with `reason: "interrupted"`; both
+// reach admission (here `stale_turn` and `grant_denied`, no active turn and no grant).
+#[test]
+fn executor_remote_gate_admits_interrupt_and_interrupted_replace_only() {
+    let f = base();
+    let service = service(&configuration(&f, true, vec![]));
+    assert_eq!(
+        state(&as_owner(&service, dispatch_request("owner-d"))),
+        "allowed"
+    );
+    let interrupt = as_remote(&service, interrupt_request("remote-int", "turn-1"));
+    assert_eq!(
+        refusal(&interrupt).as_deref(),
+        Some("stale_turn"),
+        "{interrupt}"
+    );
+    let replace = as_remote(&service, replace_request("remote-rep", "interrupted"));
+    assert_eq!(
+        refusal(&replace).as_deref(),
+        Some("grant_denied"),
+        "{replace}"
+    );
+    for reason in ["operator", "context_exhausted"] {
+        let refused = as_remote(&service, replace_request(&format!("rep-{reason}"), reason));
+        assert_eq!(refused["code"], "not_supported", "{reason}: {refused}");
+    }
+}
+
+// R4: the grant forms for a remote principal on an active turn. `node_sessions` admits interrupt
+// on a session someone else dispatched and never replace; the `lifecycle_verbs` delegation
+// admits both, only for the principal that dispatched the session.
+#[test]
+fn remote_interrupt_and_restart_follow_the_per_verb_grant_forms() {
+    // (a) node_sessions: an owner-dispatched session.
+    let mut f = base();
+    let service = service(&lifecycle_configuration(
+        &f,
+        vec![grant(REMOTE, Verb::Interrupt, GrantTarget::NodeSessions {})],
+        "node-sessions",
+    ));
+    assert_eq!(
+        state(&as_owner(&service, dispatch_request("owner-d"))),
+        "allowed"
+    );
+    start_turn(&mut f, &service);
+    let interrupt = as_remote(&service, interrupt_request("ns-int", "turn-2"));
+    assert_eq!(refusal(&interrupt), None, "{interrupt}");
+    assert_eq!(interrupt_state_of(&service), "requested");
+    let replace = as_remote(&service, replace_request("ns-rep", "interrupted"));
+    assert_eq!(
+        refusal(&replace).as_deref(),
+        Some("grant_denied"),
+        "{replace}"
+    );
+    drop(service);
+
+    // (b) and (c): a session P dispatched; P' (another sub) holds its own team dispatch grant.
+    let mut f = base();
+    let service = self::service(&lifecycle_configuration(
+        &f,
+        vec![
+            grant(REMOTE, Verb::Dispatch, team()),
+            grant(OTHER_REMOTE, Verb::Dispatch, team()),
+        ],
+        "delegated",
+    ));
+    let dispatched = as_remote(&service, dispatch_request("remote-d"));
+    assert_eq!(state(&dispatched), "allowed", "{dispatched}");
+    start_turn(&mut f, &service);
+    let at = NOW * 1000;
+    for (id, request) in [
+        ("other-int", interrupt_request("other-int", "turn-2")),
+        ("other-rep", replace_request("other-rep", "interrupted")),
+    ] {
+        let reply = as_remote_at(&service, OTHER_REMOTE, at, request);
+        assert_eq!(
+            refusal(&reply).as_deref(),
+            Some("grant_denied"),
+            "{id}: {reply}"
+        );
+    }
+    let interrupt = as_remote(&service, interrupt_request("p-int", "turn-2"));
+    assert_eq!(refusal(&interrupt), None, "{interrupt}");
+    assert_eq!(interrupt_state_of(&service), "requested");
+    let replace = as_remote(&service, replace_request("p-rep", "interrupted"));
+    assert_eq!(refusal(&replace), None, "{replace}");
+}
+
+// R5: a remote interrupt or replace is a remote effect: replay precedes freshness, the input
+// digest binds `requested_at`, and an old frame is refused.
+#[test]
+fn remote_interrupt_and_replace_are_fresh_replayable_remote_effects() {
+    let mut f = base();
+    let service = service(&lifecycle_configuration(
+        &f,
+        vec![grant(REMOTE, Verb::Dispatch, team())],
+        "fresh",
+    ));
+    assert_eq!(
+        state(&as_remote(&service, dispatch_request("remote-d"))),
+        "allowed"
+    );
+    start_turn(&mut f, &service);
+    let now = NOW * 1000;
+    for (verb, request) in [
+        ("interrupt", interrupt_request as fn(&str, &str) -> Value),
+        ("replace", |id: &str, _: &str| {
+            replace_request(id, "interrupted")
+        }),
+    ] {
+        let original = request(&format!("{verb}-1"), "turn-2");
+        let admitted = as_remote_at(&service, REMOTE, now, original.clone());
+        assert_eq!(refusal(&admitted), None, "{verb}: {admitted}");
+        let again = as_remote_at(&service, REMOTE, now, original.clone());
+        assert_eq!(again["result"]["replayed"], true, "{verb}: {again}");
+        let moved = as_remote_at(&service, REMOTE, now + 1, original);
+        assert_eq!(moved["code"], "request_conflict", "{verb}: {moved}");
+        let old = as_remote_at(
+            &service,
+            REMOTE,
+            now - 86_400_001,
+            request(&format!("{verb}-old"), "turn-2"),
+        );
+        assert_eq!(old["code"], "deadline_expired", "{verb}: {old}");
     }
 }
