@@ -2288,6 +2288,8 @@ if failures == [ ] then
                 assertions = lib.mkOption {{ default = [ ]; }};
                 warnings = lib.mkOption {{ default = [ ]; }};
                 systemd.services = lib.mkOption {{ default = {{ }}; }};
+                users.users = lib.mkOption {{ default = {{ }}; }};
+                users.groups = lib.mkOption {{ default = {{ }}; }};
                 networking.firewall.allowedTCPPorts = lib.mkOption {{ default = [ ]; }};
               }};
             }})

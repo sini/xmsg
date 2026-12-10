@@ -198,7 +198,7 @@
               '';
           nixos-instances = import ./nix/test-instances.nix {
             inherit pkgs;
-            nixosModule = self.nixosModules.xmsg;
+            nixosModule = nxModule;
             package = packages.${pkgs.stdenv.hostPlatform.system}.default;
           };
         }

@@ -237,6 +237,20 @@ let
       ];
     }).config.networking.firewall.allowedTCPPorts;
 
+  # services.xmsg.instances, evaluated (never built) on x86_64-linux.
+  nixosInstances =
+    instances:
+    (nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        xmsg.nixosModules.xmsg
+        { services.xmsg.instances = instances; }
+      ];
+    }).config;
+  nxExec =
+    cfg: name:
+    builtins.unsafeDiscardStringContext cfg.systemd.services."xmsg-${name}".serviceConfig.ExecStart;
+
   # programs.xmsg.server.sockets.dir: the fixture with every consumer a socket pin reaches (the
   # activity hook and one exec service on), and the same fixture pinned.
   pinFixture = {
@@ -2146,6 +2160,108 @@ in
             "programs.xmsg.server.executorForward.socket: executor.sock is not an absolute path."
             "programs.xmsg.server.executorForward.approvalSocket: approval.sock is not an absolute path."
             "programs.xmsg.server.executorForward.approvalCredentialFile: approval.cred is not an absolute path."
+          ];
+        };
+      };
+
+    # services.xmsg.instances: the unit fields a system daemon depends on, per instance.
+    test-nixos-instances =
+      let
+        c = nixosInstances {
+          a.activity = {
+            enable = true;
+            correlated = true;
+          };
+          b = {
+            createUser = false;
+            user = "svc-b";
+            group = "svc-b";
+            extraArgs = [ "--svc-queue-cap" ];
+            federation = {
+              enable = true;
+              port = 7799;
+              cert = "/etc/xmsg/b.crt";
+              key = "/run/keys/b.key";
+            };
+          };
+        };
+        sc = n: c.systemd.services."xmsg-${n}".serviceConfig;
+        env = n: c.systemd.services."xmsg-${n}".environment;
+        bExec = nxExec c "b";
+      in
+      {
+        expr = {
+          aExec = nxExec c "a";
+          bFed = map (f: lib.hasInfix f bExec) [
+            "--fed-listen 0.0.0.0:7799"
+            "--fed-cert /etc/xmsg/b.crt"
+            "--fed-key /run/keys/b.key"
+            "--peers-file "
+          ];
+          bTail = lib.hasSuffix " --svc-queue-cap" bExec;
+          bActivity = lib.hasInfix "--activity" bExec;
+          a = {
+            inherit (sc "a")
+              User
+              Group
+              Type
+              RuntimeDirectory
+              RuntimeDirectoryMode
+              RuntimeDirectoryPreserve
+              StateDirectory
+              ProtectProc
+              ;
+            inherit (env "a") XDG_RUNTIME_DIR XMSG_DB_PATH XMSG_HTTP_SOCK;
+          };
+          bUser = (sc "b").User;
+          # createUser declares a's account and group; b's (createUser = false) are left alone.
+          aUser = {
+            inherit (c.users.users.xmsg-a) isSystemUser group;
+          };
+          declared = map (n: c.users.users ? ${n} || c.users.groups ? ${n}) [
+            "xmsg-a"
+            "svc-b"
+          ];
+          listenRefused = lib.filter (lib.hasPrefix "services.xmsg.") (
+            failedAssertions (nixosInstances {
+              l.listen = "127.0.0.1:9000";
+            })
+          );
+        };
+        expected = {
+          aExec = "${exe} serve --activity --activity-correlated";
+          bFed = [
+            true
+            true
+            true
+            true
+          ];
+          bTail = true;
+          bActivity = false;
+          a = {
+            User = "xmsg-a";
+            Group = "xmsg-a";
+            Type = "notify";
+            RuntimeDirectory = "xmsg-a";
+            RuntimeDirectoryMode = "0700";
+            RuntimeDirectoryPreserve = "yes";
+            StateDirectory = "xmsg-a";
+            ProtectProc = "invisible";
+            XDG_RUNTIME_DIR = "/run/xmsg-a";
+            XMSG_DB_PATH = "/var/lib/xmsg-a/xmsg.db";
+            XMSG_HTTP_SOCK = "/run/xmsg-a/xmsg/http.sock";
+          };
+          bUser = "svc-b";
+          aUser = {
+            isSystemUser = true;
+            group = "xmsg-a";
+          };
+          declared = [
+            true
+            false
+          ];
+          listenRefused = [
+            "services.xmsg.instances.l: TCP listen (--listen / XMSG_LISTEN / listen) is forbidden unless allowTcpListen = true."
           ];
         };
       };

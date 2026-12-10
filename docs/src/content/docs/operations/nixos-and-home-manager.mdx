@@ -272,6 +272,7 @@ a usage example.
 | `package` | `package` | `packages.<system>.default` | `xmsg` package for this instance. |
 | `user` | `str` | `"xmsg-<name>"` | System user owning runtime dir, state dir, and sockets. |
 | `group` | `str` | `config.user` | Primary group for `xmsg-<name>.service`. |
+| `createUser` | `bool` | `true` | Declare `user` as a system user in `group`, and declare `group`. |
 | `home` | `nullOr str` | `"/var/lib/xmsg-<name>"` | `HOME` environment variable; `null` omits `HOME`. |
 | `runtimeDir` | `str` (`/run/*`) | `"/run/xmsg-<name>"` | `RuntimeDirectory` (`0700`) and `XDG_RUNTIME_DIR`. |
 | `stateDir` | `str` (`/var/lib/*`) | `"/var/lib/xmsg-<name>"` | `StateDirectory` (`0700`); holds `xmsg.db` (`XMSG_DB_PATH`). |
@@ -282,6 +283,8 @@ a usage example.
 | `sockets.register` | `nullOr str` | `"<runtimeDir>/xmsg/register.sock"` | `XMSG_REGISTER_SOCK` pinned registration socket path. |
 | `allowTcpListen` | `bool` | `false` | Permit `--listen` / `XMSG_LISTEN` / `listen`. |
 | `listen` | `nullOr str` | `null` | `XMSG_LISTEN` TCP address; requires `allowTcpListen = true`. |
+| `activity.enable` | `bool` | `false` | `--activity`: hook-derived session activity export. |
+| `activity.correlated` | `bool` | `false` | `--activity-correlated` (needs `activity.enable`). |
 | `extraArgs` | `listOf str` | `[ ]` | Extra CLI arguments appended to `xmsg serve`. |
 | `extraEnvironment` | `attrsOf str` | `{ }` | Extra environment variables for `xmsg-<name>.service`. |
 | `federation.enable` | `bool` | `false` | Enable `--fed-listen`, `--fed-cert`, `--fed-key`, `--peers-file`. |
