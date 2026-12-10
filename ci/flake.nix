@@ -71,6 +71,10 @@
               };
               checks.package = xmsg.packages.${system}.default;
               checks.fleet = xmsg.checks.${system}.fleet;
+              # The services.xmsg.instances VM test (two system daemons, sockets, `xmsg list`).
+              checks.nixos-instances =
+                nixpkgs.lib.mkIf pkgs.stdenv.hostPlatform.isLinux
+                  xmsg.checks.${system}.nixos-instances;
             };
         }
       ];

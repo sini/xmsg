@@ -243,20 +243,32 @@ For dedicated system-user daemons on NixOS (such as isolated worker or service t
 {
   imports = [ inputs.xmsg.nixosModules.xmsg ];
 
-  users.groups.xmsg-worker = { };
-  users.users.xmsg-worker = {
-    isSystemUser = true;
-    group = "xmsg-worker";
+  # Runs xmsg-worker.service as the system user xmsg-worker, which the module declares.
+  services.xmsg.instances.worker = {
+    activity.enable = true; # xmsg serve --activity
+    sessionsDirs = [ "/var/lib/xmsg-worker/.claude/sessions" ];
   };
 
-  services.xmsg.instances.worker = {
-    user = "xmsg-worker";
-    group = "xmsg-worker";
+  # A second, isolated bus whose account is declared elsewhere.
+  services.xmsg.instances.bot = {
+    createUser = false;
+    user = "my-bot";
+    group = "my-bot";
+    federation = {
+      enable = true;
+      port = 7791;
+      cert = ./bot.crt;
+      key = "/run/secrets/xmsg-bot.key"; # a runtime path, never the store
+    };
   };
 }
 ```
 
 Each enabled instance runs `xmsg-<name>.service` (`Type = "notify"`) with:
+
+- **Its own account:** `createUser` (default `true`) declares `user` as a system user with
+  primary group `group`, and declares `group`. Set it to `false` when the account is declared
+  elsewhere.
 
 - **Owner-private runtime & state directories:** `RuntimeDirectory` and `StateDirectory` are
   configured with mode `0700` owned by `user:group`, with `RuntimeDirectoryPreserve = "yes"` and
@@ -272,6 +284,15 @@ Each enabled instance runs `xmsg-<name>.service` (`Type = "notify"`) with:
 - **System-unit hardening:** Runs with `ProtectSystem = "strict"`, `ProtectHome = true`,
   `NoNewPrivileges = true`, `ProtectProc = "invisible"`, `ProcSubset = "pid"`, and `UMask = "0077"`
   so callers sharing the instance UID can still be attested via `/proc/<pid>`.
+- **Typed serve flags, with an escape hatch:** `activity.enable` and `activity.correlated` pass
+  `--activity` and `--activity-correlated`, federation options pass `--fed-*` and `--peers-file`,
+  and `extraArgs` appends any other `xmsg serve` flag verbatim.
+
+Clients reach an instance as its user, with the instance's runtime directory:
+
+```sh
+sudo -u xmsg-worker env XDG_RUNTIME_DIR=/run/xmsg-worker xmsg list
+```
 
 See [NixOS & Home Manager](/operations/nixos-and-home-manager/#nixos-system-services) for the full
 option reference.

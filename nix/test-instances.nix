@@ -11,26 +11,21 @@ pkgs.testers.runNixOSTest {
     {
       imports = [ nixosModule ];
 
-      users.groups.xmsg-alpha = { };
-      users.users.xmsg-alpha = {
-        isSystemUser = true;
-        group = "xmsg-alpha";
-      };
-
       users.groups.xmsg-beta = { };
       users.users.xmsg-beta = {
         isSystemUser = true;
         group = "xmsg-beta";
       };
 
+      # alpha: the module declares its default user and group; beta's are declared above.
       services.xmsg.instances = {
         alpha = {
           inherit package;
-          user = "xmsg-alpha";
-          group = "xmsg-alpha";
+          activity.enable = true;
         };
         beta = {
           inherit package;
+          createUser = false;
           user = "xmsg-beta";
           group = "xmsg-beta";
         };
@@ -54,6 +49,12 @@ pkgs.testers.runNixOSTest {
             machine.succeed(f"test -S /run/xmsg-{name}/xmsg/http.sock")
 
     check_dirs()
+
+    # Typed serve flags reach the running process.
+    alpha_cmd = machine.succeed("tr '\\0' ' ' < /proc/$(systemctl show -P MainPID xmsg-alpha.service)/cmdline")
+    assert "--activity" in alpha_cmd, f"alpha lacks --activity: {alpha_cmd}"
+    beta_cmd = machine.succeed("tr '\\0' ' ' < /proc/$(systemctl show -P MainPID xmsg-beta.service)/cmdline")
+    assert "--activity" not in beta_cmd, f"beta has --activity: {beta_cmd}"
 
     # No TCP listener by default (allowTcpListen = false).
     tcp_listeners = machine.succeed("ss -tlnH").strip()

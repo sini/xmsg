@@ -673,6 +673,7 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		title: 'NixOS system-user xmsg serve instances',
 		owner: 'sini',
 		evidence: [{ path: 'nix/modules/nixos.nix', anchor: 'options.services.xmsg.instances = mkOption' }],
+		note: 'Each instance declares its own system user by default (createUser) and takes typed serve flags (activity, federation) plus extraArgs.',
 		plannedSince: '2026-11-23',
 	},
 	'fleet-observer.retention': {

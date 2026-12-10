@@ -55,6 +55,11 @@ let
           defaultText = lib.literalExpression "config.user";
           description = "Primary group for this instance's systemd service.";
         };
+        createUser = mkOption {
+          type = types.bool;
+          default = true;
+          description = "Declare `user` as a system user whose primary group is `group`, and declare `group`. Set false when the account is declared elsewhere.";
+        };
         home = mkOption {
           type = types.nullOr types.str;
           default = "/var/lib/xmsg-${name}";
@@ -110,6 +115,18 @@ let
           type = types.nullOr types.str;
           default = null;
           description = "`XMSG_LISTEN` TCP address (`host:port`). Requires `allowTcpListen = true`.";
+        };
+        activity = {
+          enable = mkOption {
+            type = types.bool;
+            default = false;
+            description = "`--activity`: enable optional hook-derived session activity export.";
+          };
+          correlated = mkOption {
+            type = types.bool;
+            default = false;
+            description = "`--activity-correlated`: use correlated PostToolUse prompt resolution when native IDs are proven. Needs `activity.enable`.";
+          };
         };
         extraArgs = mkOption {
           type = types.listOf types.str;
@@ -282,6 +299,8 @@ let
           ]
           ++ svcExeArgs
           ++ fedArgs
+          ++ lib.optionals icfg.activity.enable [ "--activity" ]
+          ++ lib.optionals (icfg.activity.enable && icfg.activity.correlated) [ "--activity-correlated" ]
           ++ icfg.extraArgs
         );
         Type = "notify";
@@ -346,6 +365,16 @@ in
       networking.firewall.allowedTCPPorts = [ fedCfg.port ];
     })
     (mkIf (instances != { }) {
+      users.users = lib.mapAttrs' (
+        _: icfg:
+        lib.nameValuePair icfg.user {
+          isSystemUser = true;
+          inherit (icfg) group;
+        }
+      ) (lib.filterAttrs (_: icfg: icfg.createUser) instances);
+      users.groups = lib.mapAttrs' (_: icfg: lib.nameValuePair icfg.group { }) (
+        lib.filterAttrs (_: icfg: icfg.createUser) instances
+      );
       assertions = lib.concatLists (
         lib.mapAttrsToList (
           name: icfg:
