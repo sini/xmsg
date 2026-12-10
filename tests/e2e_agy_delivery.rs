@@ -15,8 +15,14 @@ use write_exe::write_exe;
 use xmsg::agy::{dev_major, dev_minor, new_agy_store, AgyConfig, AgyCredentials};
 use xmsg::http::{build_router, AppState};
 
+// This process is the attested agy root of the hook tests, and the register server's proc
+// watcher registers any descendant carrying agy credentials, including a sibling test's child.
+// The tests run one at a time so no sibling child is harvested before a hook registers.
+static AGY_ROOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_agy_delivery_env_isolation_and_credentials_lifecycle() {
+    let _agy_root = AGY_ROOT.lock().await;
     let tmp = tempdir().unwrap();
     let proc_root = tmp.path().join("proc");
     let proc_locks = tmp.path().join("locks");
@@ -252,6 +258,7 @@ exit 0
 
 #[tokio::test]
 async fn xa6_exit_zero_body_with_trigger_phrases_delivers_without_stale_and_records_message() {
+    let _agy_root = AGY_ROOT.lock().await;
     let tmp = tempdir().unwrap();
     let proc_root = tmp.path().join("proc");
     let proc_locks = tmp.path().join("locks");
@@ -409,6 +416,7 @@ exit 0
 
 #[tokio::test]
 async fn xa6_genuine_auth_failure_marks_stale_queues_records_message_rearms_watcher_and_flushes() {
+    let _agy_root = AGY_ROOT.lock().await;
     let tmp = tempdir().unwrap();
     let proc_root = tmp.path().join("proc");
     let proc_locks = tmp.path().join("locks");
@@ -815,6 +823,7 @@ async fn assert_nonzero_exit_not_stale(stdout_payload: &str, stderr_payload: &st
 
 #[tokio::test]
 async fn xa6_nonzero_exit_phrases_in_response_without_error_field_not_stale() {
+    let _agy_root = AGY_ROOT.lock().await;
     assert_nonzero_exit_not_stale(
         r#"{
   "response": {
@@ -832,6 +841,7 @@ async fn xa6_nonzero_exit_phrases_in_response_without_error_field_not_stale() {
 
 #[tokio::test]
 async fn xa6_nonzero_exit_non_json_stdout_with_phrases_not_stale() {
+    let _agy_root = AGY_ROOT.lock().await;
     assert_nonzero_exit_not_stale(
         "rpc error: code = Unauthenticated desc = unauthenticated: invalid CSRF token; code = Unavailable; connection refused; Connection refused\n",
         "",
@@ -841,6 +851,7 @@ async fn xa6_nonzero_exit_non_json_stdout_with_phrases_not_stale() {
 
 #[tokio::test]
 async fn xa6_nonzero_exit_phrases_on_stderr_with_non_auth_error_not_stale() {
+    let _agy_root = AGY_ROOT.lock().await;
     assert_nonzero_exit_not_stale(
         r#"{
   "response": {},
@@ -884,6 +895,7 @@ fn in_minimal_path_child(test: &str, child_var: &str) -> bool {
 // No --agy-exe: delivery runs the attested holder's own executable, not a PATH lookup.
 #[tokio::test]
 async fn delivery_runs_the_holder_exe_under_minimal_path_without_agy_exe() {
+    let _agy_root = AGY_ROOT.lock().await;
     if !in_minimal_path_child(
         "delivery_runs_the_holder_exe_under_minimal_path_without_agy_exe",
         "XMSG_AGY_HOLDER_CHILD",
@@ -897,6 +909,7 @@ async fn delivery_runs_the_holder_exe_under_minimal_path_without_agy_exe() {
 // Holderless platform (macOS today) with a pin: falls back to the first pinned exe.
 #[tokio::test]
 async fn delivery_without_a_holder_falls_back_to_the_first_pinned_exe() {
+    let _agy_root = AGY_ROOT.lock().await;
     if !in_minimal_path_child(
         "delivery_without_a_holder_falls_back_to_the_first_pinned_exe",
         "XMSG_AGY_PINNED_CHILD",
@@ -909,6 +922,7 @@ async fn delivery_without_a_holder_falls_back_to_the_first_pinned_exe() {
 
 #[tokio::test]
 async fn explicit_agy_bin_wins_over_holder_and_pin() {
+    let _agy_root = AGY_ROOT.lock().await;
     let ran = deliver_with(true, true, true).await;
     assert!(
         ran.explicit && !ran.holder && !ran.pinned,
@@ -1060,6 +1074,7 @@ fn hook_test_app_state(agy_config: AgyConfig, agy_store: xmsg::agy::AgyStore) ->
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pre_invocation_hook_registers_delivery_and_flushes_queued_message_without_model_command() {
+    let _agy_root = AGY_ROOT.lock().await;
     use std::io::Write as _;
     use std::os::unix::io::AsRawFd as _;
 
@@ -1235,6 +1250,7 @@ exit 0
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pre_invocation_hook_from_non_descendant_is_refused_without_leaking_canary() {
+    let _agy_root = AGY_ROOT.lock().await;
     use std::io::Write as _;
     use std::os::unix::io::AsRawFd as _;
 
@@ -1373,6 +1389,7 @@ async fn pre_invocation_hook_from_non_descendant_is_refused_without_leaking_cana
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pre_invocation_hook_keeps_registration_identity_stable_across_turns() {
+    let _agy_root = AGY_ROOT.lock().await;
     use std::io::Write as _;
     use std::os::unix::io::AsRawFd as _;
 

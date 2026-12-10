@@ -3446,37 +3446,64 @@ mod tests {
             .unwrap();
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = srv.join();
-        assert!(
-            matches!(
+        let status = || {
+            crate::execution::journal_reports(
+                &f.service.journal.lock().unwrap().db,
+                &crate::protocol::Target::Session {
+                    session_id: "session-1".into(),
+                },
+                1_700_000_000,
+            )
+            .unwrap()
+            .0
+        };
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                matches!(
+                    session.harness_resolver.as_ref().unwrap().resolution,
+                    HarnessResolution::Resolved(_)
+                ),
+                "resolution={:?}",
+                session.harness_resolver.as_ref().unwrap().resolution
+            );
+            let status = status();
+            assert_eq!(status.address, None);
+            assert_eq!(
+                status.harness_address,
+                Some(crate::protocol::HarnessAddressReport {
+                    state: crate::protocol::HarnessAddressState::Resolved,
+                    address: Some("4fd3fa5f-c905-4caa-8417-a47d5b514890@fixture.local".into()),
+                    reason: None,
+                })
+            );
+        }
+        // Without a boot identity (macOS) the same unique live match fails closed: the address
+        // is refused, never resolved.
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(crate::supervisor::boot_id(), None);
+            assert_eq!(
                 session.harness_resolver.as_ref().unwrap().resolution,
-                HarnessResolution::Resolved(_)
-            ),
-            "resolution={:?}",
-            session.harness_resolver.as_ref().unwrap().resolution
-        );
-
-        let status = crate::execution::journal_reports(
-            &f.service.journal.lock().unwrap().db,
-            &crate::protocol::Target::Session {
-                session_id: "session-1".into(),
-            },
-            1_700_000_000,
-        )
-        .unwrap()
-        .0;
-        assert_eq!(status.address, None);
-        assert_eq!(
-            status.harness_address,
-            Some(crate::protocol::HarnessAddressReport {
-                state: crate::protocol::HarnessAddressState::Resolved,
-                address: Some("4fd3fa5f-c905-4caa-8417-a47d5b514890@fixture.local".into()),
-                reason: None,
-            })
-        );
+                HarnessResolution::Refused("stale".into())
+            );
+            let status = status();
+            assert_eq!(status.address, None);
+            assert_eq!(
+                status.harness_address,
+                Some(crate::protocol::HarnessAddressReport {
+                    state: crate::protocol::HarnessAddressState::Refused,
+                    address: None,
+                    reason: Some("stale".into()),
+                })
+            );
+        }
         let _ = session.backend.kill();
         let _ = session.backend.wait();
     }
 
+    // Needs a grandchild in the owned-descendant walk, which is Linux-only.
+    #[cfg(target_os = "linux")]
     #[test]
     fn refresh_harness_address_ignores_partial_lookup_errors_and_fires_ready_by_timeout() {
         let f = idle_fixture(65536);
