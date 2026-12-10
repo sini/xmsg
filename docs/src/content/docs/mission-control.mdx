@@ -454,6 +454,18 @@ on `{"kind": "node_sessions"}` for any session on the node, or include
 `interrupt` in the template's `lifecycle_verbs` for sessions Mission Control
 launches. See the [Mission Control boundary](/reference/executor-contracts/#mission-control-boundary).
 
+### Planned restart after interrupt
+
+Restart after an interrupt is planned and not yet released.
+
+On a headless session whose interrupt is open (`requested`, `protocol_cancelled`,
+`stop_unqualified`, `prompt_failed`, or `transport_lost`), the detail panel
+offers **Restart** ("starts a new generation; the conversation does not resume").
+Confirming sends `replace` on `Execution{session_id, generation}` with
+`reason: "interrupted"`; `replace` is admitted only through template
+`lifecycle_verbs` delegation (never `node_sessions`), and only when the
+session's interrupt is open.
+
 ## Remote Launch and Stop
 
 <Status id="mission-control.remote-executor-commands" />

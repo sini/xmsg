@@ -242,7 +242,10 @@ impl ExecutorConfig {
         }
         let mut seen = std::collections::BTreeSet::new();
         for verb in &self.commands {
-            if !matches!(verb.as_str(), "dispatch" | "stop" | "interrupt" | "decide") {
+            if !matches!(
+                verb.as_str(),
+                "dispatch" | "stop" | "interrupt" | "replace" | "decide"
+            ) {
                 return Err(format!(
                     "mission_control.executor.commands contains unsupported verb '{verb}'"
                 ));
@@ -413,6 +416,22 @@ pub(crate) enum InterruptState {
     PromptFailed,
     TransportLost,
     Replaced,
+    #[serde(other)]
+    Unknown,
+}
+
+impl InterruptState {
+    /// Closed allowlist of open-interrupt states that may trigger a `replace{interrupted}` restart.
+    pub(crate) fn is_restartable(self) -> bool {
+        match self {
+            Self::Requested
+            | Self::ProtocolCancelled
+            | Self::StopUnqualified
+            | Self::PromptFailed
+            | Self::TransportLost => true,
+            Self::TurnFinished | Self::Replaced | Self::Unknown => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1395,6 +1414,10 @@ pub(super) enum ExecutorAction<'a> {
         generation: u64,
         turn_id: &'a str,
     },
+    Replace {
+        session_id: &'a str,
+        generation: u64,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -1447,6 +1470,9 @@ enum LifecycleVerb<'a> {
         mode: Option<&'static str>,
     },
     Interrupt {},
+    Replace {
+        reason: &'static str,
+    },
 }
 
 #[derive(Serialize)]
@@ -1540,6 +1566,18 @@ where
                 turn_id: turn_id.into(),
             },
             LifecycleVerb::Interrupt {},
+        ),
+        ExecutorAction::Replace {
+            session_id,
+            generation,
+        } => (
+            LifecycleTarget::Execution {
+                session_id: session_id.into(),
+                generation,
+            },
+            LifecycleVerb::Replace {
+                reason: "interrupted",
+            },
         ),
     };
     let dispatch = matches!(action, LifecycleVerb::Dispatch { .. });
@@ -2956,5 +2994,79 @@ mod tests {
         )
         .await;
         assert_eq!(outcome, ExecutorOutcome::EffectUnknown);
+    }
+
+    #[test]
+    fn lc_b2_replace_switch_admits_replace_locally_only() {
+        let local = |verb: &str| {
+            let mut raw = serde_json::json!({
+                "node": "example.node",
+                "lifecycle_socket": "/run/xmsg/executor.sock",
+                "observe": true,
+                "commands": [verb],
+            });
+            if verb == "dispatch" {
+                raw["templates"] = serde_json::json!([{
+                    "team_id": "t", "harness": "codex",
+                    "model": {"provider":"p","id":"m"},
+                    "base_revision": "0".repeat(40),
+                }]);
+            }
+            serde_json::from_value::<super::ExecutorConfig>(raw)
+                .map_err(|e| e.to_string())
+                .and_then(|cfg| cfg.validate(Some("example.node")))
+        };
+        assert_eq!(local("replace"), Ok(()));
+        let remote = serde_json::json!([{
+            "node":"other.node","observe":true,"commands":["replace"],
+            "cert":"/etc/xmsg/c.pem","key":"/etc/xmsg/k.pem","ca":"/etc/xmsg/ca.pem",
+            "host":"other.node","port":9429,"server_name":"other.node"
+        }]);
+        assert!(
+            serde_json::from_value::<Vec<super::RemoteExecutorConfig>>(remote).is_err(),
+            "remote executor accepted replace"
+        );
+    }
+
+    #[tokio::test]
+    async fn lc_b2_replace_outcomes_follow_the_executor_receipt() {
+        let replace = || ExecutorAction::Replace {
+            session_id: "session-1",
+            generation: 1,
+        };
+        let admitted =
+            include_str!("../../tests/vectors/executor-lifecycle/v1/replace_admitted_reply.json");
+        let (outcome, call) = command_roundtrip("vec-replace-ok", replace(), admitted).await;
+        assert_eq!(call["request"]["verb"], "replace");
+        assert_eq!(call["request"]["args"]["reason"], "interrupted");
+        assert_eq!(
+            call["request"]["target"],
+            serde_json::json!({"kind":"execution","session_id":"session-1","generation":1})
+        );
+        let ExecutorOutcome::Admitted {
+            receipt,
+            session_id: None,
+        } = outcome
+        else {
+            panic!("expected an admitted replace, got {outcome:?}");
+        };
+        assert_eq!(receipt["admission"]["state"], "durable");
+
+        for (reply, expected) in [
+            (
+                "{\"status\":\"error\",\"code\":\"stale_generation\"}\n",
+                refused("target_changed", None),
+            ),
+            (
+                "{\"status\":\"error\",\"code\":\"grant_denied\"}\n",
+                refused("executor_refused", Some("grant_denied".into())),
+            ),
+            ("", ExecutorOutcome::EffectUnknown),
+        ] {
+            assert_eq!(
+                command_roundtrip("mc-1", replace(), reply).await.0,
+                expected
+            );
+        }
     }
 }

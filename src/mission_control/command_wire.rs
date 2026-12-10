@@ -45,6 +45,7 @@ pub(super) enum Verb {
     Dispatch,
     Stop,
     Interrupt,
+    Replace,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -117,10 +118,23 @@ pub(super) struct DispatchParams {
 #[serde(deny_unknown_fields)]
 pub(super) struct StopParams {}
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ReplaceReason {
+    Interrupted,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReplaceParams {
+    pub reason: ReplaceReason,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(untagged)]
 pub(super) enum ExecutorParams {
     Dispatch(DispatchParams),
+    Replace(ReplaceParams),
     Stop(StopParams),
 }
 
@@ -193,6 +207,14 @@ impl ExecutorPrepare {
             ) if bounded_id(session_id) && bounded_id(turn_id) && *generation != 0 => {
                 (session_id.clone(), *generation)
             }
+            (
+                Verb::Replace,
+                ExecutorSelector::Execution {
+                    session_id,
+                    generation,
+                },
+                ExecutorParams::Replace(_),
+            ) if bounded_id(session_id) && *generation != 0 => (session_id.clone(), *generation),
             _ => return None,
         };
         let inner = SendPreparedRequest {
@@ -223,6 +245,7 @@ impl ExecutorPrepare {
             Verb::Dispatch => PreparedRequest::Dispatch(inner),
             Verb::Stop => PreparedRequest::Stop(inner),
             Verb::Interrupt => PreparedRequest::Interrupt(inner),
+            Verb::Replace => PreparedRequest::Replace(inner),
             Verb::Send => return None,
         })
     }
@@ -235,6 +258,7 @@ pub(super) enum PreparedRequest {
     Dispatch(SendPreparedRequest),
     Stop(SendPreparedRequest),
     Interrupt(SendPreparedRequest),
+    Replace(SendPreparedRequest),
     Decide(DecidePreparedRequest),
 }
 
@@ -244,9 +268,11 @@ impl PreparedRequest {
     }
     pub(super) fn client_digest(&self) -> String {
         let ex = match self {
-            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) | Self::Interrupt(s) => {
-                s.executor.as_ref()
-            }
+            Self::Send(s)
+            | Self::Dispatch(s)
+            | Self::Stop(s)
+            | Self::Interrupt(s)
+            | Self::Replace(s) => s.executor.as_ref(),
             Self::Decide(_) => None,
         };
         if ex.is_none_or(|executor| executor.template.is_none()) {
@@ -254,7 +280,11 @@ impl PreparedRequest {
         }
         let mut unbound = self.clone();
         match &mut unbound {
-            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) | Self::Interrupt(s) => {
+            Self::Send(s)
+            | Self::Dispatch(s)
+            | Self::Stop(s)
+            | Self::Interrupt(s)
+            | Self::Replace(s) => {
                 s.executor.as_mut().unwrap().template = None;
             }
             Self::Decide(_) => {}
@@ -270,32 +300,42 @@ impl PreparedRequest {
 
     pub(super) fn request_id(&self) -> &str {
         match self {
-            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) | Self::Interrupt(r) => &r.request_id,
+            Self::Send(r)
+            | Self::Dispatch(r)
+            | Self::Stop(r)
+            | Self::Interrupt(r)
+            | Self::Replace(r) => &r.request_id,
             Self::Decide(r) => &r.request_id,
         }
     }
 
     pub(super) fn requested_at(&self) -> u64 {
         match self {
-            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) | Self::Interrupt(r) => {
-                r.requested_at
-            }
+            Self::Send(r)
+            | Self::Dispatch(r)
+            | Self::Stop(r)
+            | Self::Interrupt(r)
+            | Self::Replace(r) => r.requested_at,
             Self::Decide(r) => r.requested_at,
         }
     }
     pub(super) fn node(&self) -> &str {
         match self {
-            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) | Self::Interrupt(r) => {
-                &r.target.node
-            }
+            Self::Send(r)
+            | Self::Dispatch(r)
+            | Self::Stop(r)
+            | Self::Interrupt(r)
+            | Self::Replace(r) => &r.target.node,
             Self::Decide(r) => &r.target.node,
         }
     }
     pub(super) fn endpoint(&self) -> Option<&str> {
         match self {
-            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) | Self::Interrupt(r) => {
-                Some(&r.target.endpoint)
-            }
+            Self::Send(r)
+            | Self::Dispatch(r)
+            | Self::Stop(r)
+            | Self::Interrupt(r)
+            | Self::Replace(r) => Some(&r.target.endpoint),
             Self::Decide(_) => None,
         }
     }
@@ -305,6 +345,7 @@ impl PreparedRequest {
             Self::Dispatch(_) => "dispatch",
             Self::Stop(_) => "stop",
             Self::Interrupt(_) => "interrupt",
+            Self::Replace(_) => "replace",
             Self::Decide(_) => "decide",
         }
     }
@@ -319,7 +360,7 @@ impl PreparedRequest {
                     && !r.params.text.is_empty()
                     && r.params.text.len() <= MAX_EXECUTOR_TEXT_BYTES
             }
-            Self::Dispatch(r) | Self::Stop(r) | Self::Interrupt(r) => {
+            Self::Dispatch(r) | Self::Stop(r) | Self::Interrupt(r) | Self::Replace(r) => {
                 valid_request_id(&r.request_id)
                     && authority::valid_endpoint(&r.target.node, &r.target.endpoint)
                     && valid_request_id(&r.target.state_epoch)
@@ -409,6 +450,7 @@ pub(super) enum StoredCommandRequest {
     Dispatch(SendPreparedRequest),
     Stop(SendPreparedRequest),
     Interrupt(SendPreparedRequest),
+    Replace(SendPreparedRequest),
     Decide(FrozenDecide),
 }
 
@@ -419,6 +461,7 @@ impl StoredCommandRequest {
             PreparedRequest::Dispatch(s) => Self::Dispatch(s.clone()),
             PreparedRequest::Stop(s) => Self::Stop(s.clone()),
             PreparedRequest::Interrupt(s) => Self::Interrupt(s.clone()),
+            PreparedRequest::Replace(s) => Self::Replace(s.clone()),
             PreparedRequest::Decide(d) => Self::Decide(FrozenDecide {
                 remote_actor: None,
                 approval: FrozenApproval {
@@ -456,17 +499,19 @@ impl StoredCommandRequest {
             verb: &'static str,
         }
         match self {
-            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) | Self::Interrupt(s) => {
-                serde_json::to_vec(&CanonicalSend {
-                    executor: &s.executor,
-                    params: &s.params,
-                    request_id: &s.request_id,
-                    requested_at: s.requested_at,
-                    target: &s.target,
-                    verb: self.verb_str(),
-                })
-                .expect("canonical send request contains only safe JSON")
-            }
+            Self::Send(s)
+            | Self::Dispatch(s)
+            | Self::Stop(s)
+            | Self::Interrupt(s)
+            | Self::Replace(s) => serde_json::to_vec(&CanonicalSend {
+                executor: &s.executor,
+                params: &s.params,
+                request_id: &s.request_id,
+                requested_at: s.requested_at,
+                target: &s.target,
+                verb: self.verb_str(),
+            })
+            .expect("canonical send request contains only safe JSON"),
             Self::Decide(f) => serde_json::to_vec(&CanonicalDecide {
                 approval: &f.approval,
                 remote_actor: &f.remote_actor,
@@ -486,9 +531,11 @@ impl StoredCommandRequest {
 
     pub(super) fn client_digest(&self) -> String {
         let ex = match self {
-            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) | Self::Interrupt(s) => {
-                s.executor.as_ref()
-            }
+            Self::Send(s)
+            | Self::Dispatch(s)
+            | Self::Stop(s)
+            | Self::Interrupt(s)
+            | Self::Replace(s) => s.executor.as_ref(),
             Self::Decide(_) => None,
         };
         if ex.is_none_or(|executor| executor.template.is_none()) {
@@ -496,7 +543,11 @@ impl StoredCommandRequest {
         }
         let mut unbound = self.clone();
         match &mut unbound {
-            Self::Send(s) | Self::Dispatch(s) | Self::Stop(s) | Self::Interrupt(s) => {
+            Self::Send(s)
+            | Self::Dispatch(s)
+            | Self::Stop(s)
+            | Self::Interrupt(s)
+            | Self::Replace(s) => {
                 s.executor.as_mut().unwrap().template = None;
             }
             Self::Decide(_) => {}
@@ -506,34 +557,44 @@ impl StoredCommandRequest {
 
     pub(super) fn request_id(&self) -> &str {
         match self {
-            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) | Self::Interrupt(r) => &r.request_id,
+            Self::Send(r)
+            | Self::Dispatch(r)
+            | Self::Stop(r)
+            | Self::Interrupt(r)
+            | Self::Replace(r) => &r.request_id,
             Self::Decide(f) => &f.request.request_id,
         }
     }
 
     pub(super) fn requested_at(&self) -> u64 {
         match self {
-            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) | Self::Interrupt(r) => {
-                r.requested_at
-            }
+            Self::Send(r)
+            | Self::Dispatch(r)
+            | Self::Stop(r)
+            | Self::Interrupt(r)
+            | Self::Replace(r) => r.requested_at,
             Self::Decide(f) => f.request.requested_at,
         }
     }
 
     pub(super) fn node(&self) -> &str {
         match self {
-            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) | Self::Interrupt(r) => {
-                &r.target.node
-            }
+            Self::Send(r)
+            | Self::Dispatch(r)
+            | Self::Stop(r)
+            | Self::Interrupt(r)
+            | Self::Replace(r) => &r.target.node,
             Self::Decide(f) => &f.request.target.node,
         }
     }
 
     pub(super) fn endpoint(&self) -> Option<&str> {
         match self {
-            Self::Send(r) | Self::Dispatch(r) | Self::Stop(r) | Self::Interrupt(r) => {
-                Some(&r.target.endpoint)
-            }
+            Self::Send(r)
+            | Self::Dispatch(r)
+            | Self::Stop(r)
+            | Self::Interrupt(r)
+            | Self::Replace(r) => Some(&r.target.endpoint),
             Self::Decide(_) => None,
         }
     }
@@ -544,12 +605,16 @@ impl StoredCommandRequest {
             Self::Dispatch(_) => "dispatch",
             Self::Stop(_) => "stop",
             Self::Interrupt(_) => "interrupt",
+            Self::Replace(_) => "replace",
             Self::Decide(_) => "decide",
         }
     }
 
     pub(super) fn is_executor(&self) -> bool {
-        matches!(self, Self::Dispatch(_) | Self::Stop(_) | Self::Interrupt(_))
+        matches!(
+            self,
+            Self::Dispatch(_) | Self::Stop(_) | Self::Interrupt(_) | Self::Replace(_)
+        )
     }
 }
 
@@ -615,7 +680,7 @@ pub(super) fn decode(
         Some("prepare") => {
             let request = if matches!(
                 value["verb"].as_str(),
-                Some("dispatch" | "stop" | "interrupt")
+                Some("dispatch" | "stop" | "interrupt" | "replace")
             ) {
                 serde_json::from_value::<ExecutorPrepare>(value)
                     .map_err(|_| bad(id))?
@@ -793,6 +858,7 @@ mod tests {
             "dispatch",
             "steer",
             "interrupt",
+            "replace",
             "resume",
             "stop",
             "status",
@@ -901,7 +967,8 @@ mod tests {
                 PreparedRequest::Send(s)
                 | PreparedRequest::Dispatch(s)
                 | PreparedRequest::Stop(s)
-                | PreparedRequest::Interrupt(s) => s.target.selector.as_ref().unwrap(),
+                | PreparedRequest::Interrupt(s)
+                | PreparedRequest::Replace(s) => s.target.selector.as_ref().unwrap(),
                 PreparedRequest::Decide(d) => &d.target.selector,
             };
             assert_eq!(
@@ -988,5 +1055,54 @@ mod tests {
             Some(Code::BadMessage)
         );
         assert!(prepare("stop", &execution, serde_json::json!({})).is_ok());
+    }
+
+    #[test]
+    fn lc_b2_replace_decode_requires_execution_selector_and_interrupted_reason() {
+        let execution = serde_json::json!({"kind":"execution","session_id":"s","generation":1});
+        let turn = serde_json::json!({"kind":"turn","session_id":"s","generation":1,"turn_id":"t"});
+        let prepare = |selector: &serde_json::Value, params: serde_json::Value| {
+            let raw = serde_json::json!({
+                "id": 1,
+                "v": 1, "type": "prepare", "verb": "replace",
+                "request_id": "0102030405060708090a0b0c0d0e0f10",
+                "requested_at": 1_700_000_000_000_u64,
+                "target": {"node": "cortex.example", "selector": selector},
+                "params": params,
+            });
+            parse(raw.to_string().as_bytes())
+        };
+        let Ok(CommandRequest::Prepare {
+            request: PreparedRequest::Replace(request),
+            ..
+        }) = prepare(&execution, serde_json::json!({"reason":"interrupted"}))
+        else {
+            panic!("replace with execution selector and interrupted reason did not decode")
+        };
+        let stored = StoredCommandRequest::Replace(request);
+        assert_eq!(stored.verb_str(), "replace");
+        assert!(stored.is_executor());
+        assert!(String::from_utf8(stored.canonical_bytes())
+            .unwrap()
+            .contains("\"verb\":\"replace\""));
+        for (selector, params) in [
+            (&turn, serde_json::json!({"reason":"interrupted"})),
+            (&execution, serde_json::json!({"reason":"operator"})),
+            (
+                &execution,
+                serde_json::json!({"reason":"context_exhausted"}),
+            ),
+            (&execution, serde_json::json!({})),
+            (
+                &execution,
+                serde_json::json!({"reason":"interrupted","note":"x"}),
+            ),
+        ] {
+            assert_eq!(
+                prepare(selector, params.clone()).err().map(|e| e.code),
+                Some(Code::BadMessage),
+                "{selector} {params}"
+            );
+        }
     }
 }

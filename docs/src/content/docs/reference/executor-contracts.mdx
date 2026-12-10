@@ -1178,7 +1178,9 @@ a serve restart.
 While an interrupt is open and the state is `unknown`, the result's remaining
 work reads "replace (interrupted) to continue; the conversation restarts".
 
-The route to new work is `replace` with `reason: "interrupted"`. It runs the
+The route to new work is `replace` with `reason: "interrupted"` (planned for
+Mission Control **Restart** on open interrupts, via `lifecycle_verbs`
+delegation only). It runs the
 lane-replacement fence, so generation `N + 1` launches only once `N` is proved
 stopped. Its first prompt says the previous turn was interrupted, gives the
 worktree facts, and tells the agent to wait for the next message. It never

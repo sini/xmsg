@@ -462,6 +462,48 @@ def cell_interrupt(browser, origin, fx):
         EXECUTOR["commands"], EXECUTOR["sessions"] = saved
 
 
+def cell_restart(browser, origin, fx):
+    saved = EXECUTOR["commands"], EXECUTOR["sessions"]
+    EXECUTOR["commands"] = ["stop", "interrupt", "replace"]
+    EXECUTOR["sessions"] = [{
+        "session_id": "ops-session", "generation": 2, "turn_id": "turn-7", "team_id": "t",
+        "harness": "codex", "repo_identity": "repo", "base_revision": "0" * 40, "state": "working",
+        "attention": {"state": "working", "stop_reason": None, "not_supported": [], "refused_permissions": 0},
+        "ready": True, "address": "fleet-ops-e2@node-1", "observed_at": NOW,
+    }]
+    context, page = open_page(browser, origin, fx)
+    try:
+        agent_button(page, "fleet-ops-e2").click()
+        restart = page.locator("[data-action='Restart']")
+        expect(restart).to_be_disabled()
+        expect(page.locator("#" + restart.get_attribute("aria-describedby"))).to_contain_text("offered only after an interrupt")
+
+        EXECUTOR["sessions"] = [{
+            **EXECUTOR["sessions"][0],
+            "interrupt": {"turn_id": "turn-7", "state": "protocol_cancelled"},
+            "ready_for_work": False,
+        }]
+        page.reload(wait_until="domcontentloaded")
+        agent_button(page, "fleet-ops-e2").click()
+        expect(restart).to_be_enabled()
+        expect(page.locator("#" + restart.get_attribute("aria-describedby"))).to_have_text(
+            "starts a new generation; the conversation does not resume")
+        before = len(fx.frames)
+        restart.click()
+        expect(page.get_by_role("button", name="Confirm restart")).to_be_visible()
+        sent = fx.frames[before:]
+        prepared = [f for f in sent if f.get("type") == "prepare"]
+        assert prepared and prepared[0]["verb"] == "replace", sent
+        assert prepared[0]["target"]["selector"] == {
+            "kind": "execution", "session_id": "ops-session", "generation": 2}, prepared[0]
+        assert prepared[0]["params"] == {"reason": "interrupted"}, prepared[0]
+        assert not [f for f in sent if f.get("type") == "commit"], "a restart committed before its confirmation"
+        assert not page.errors, page.errors
+    finally:
+        context.close()
+        EXECUTOR["commands"], EXECUTOR["sessions"] = saved
+
+
 def cell_chronology(browser, origin, fx):
     context, page = open_page(browser, origin, fx)
     try:
@@ -801,6 +843,7 @@ CELLS = [
     ("each empty state has its explanation", cell_empty_states),
     ("disabled actions show a reason", cell_actions),
     ("interrupt: offered only on a headless turn, prepared without a commit, resume unsupported", cell_interrupt),
+    ("restart: offered only after an interrupt, labelled a restart, prepared without a commit", cell_restart),
     ("reduced motion disables animation", cell_motion),
     ("messages are in order and the history cutoff agrees with them", cell_chronology),
     ("tablet touch: the detail is a drawer that opens and closes", cell_drawer_touch),

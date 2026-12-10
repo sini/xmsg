@@ -760,6 +760,33 @@ impl Commands {
                 }
                 presentation["attention"] = json!(row.attention);
             }
+            (
+                ExecutorSelector::Execution {
+                    session_id,
+                    generation,
+                },
+                ExecutorParams::Replace(_),
+            ) => {
+                let row = view
+                    .sessions
+                    .iter()
+                    .find(|row| row.session_id == *session_id)
+                    .ok_or("denied")?;
+                if row.generation != *generation {
+                    return Err("target_changed");
+                }
+                if row.pre_launch_failure.is_some()
+                    || row.backend == Some(super::executor_wire::ExecutorBackend::Tmux)
+                    || !row
+                        .interrupt
+                        .as_ref()
+                        .is_some_and(|interrupt| interrupt.state.is_restartable())
+                {
+                    return Err("denied");
+                }
+                presentation["params"] = json!([{"name":"reason","value":"interrupted"}]);
+                presentation["attention"] = json!(row.attention);
+            }
             _ => return Err("denied"),
         }
         Ok(presentation)
@@ -770,7 +797,8 @@ impl Commands {
             StoredCommandRequest::Send(s)
             | StoredCommandRequest::Dispatch(s)
             | StoredCommandRequest::Stop(s)
-            | StoredCommandRequest::Interrupt(s) => {
+            | StoredCommandRequest::Interrupt(s)
+            | StoredCommandRequest::Replace(s) => {
                 if s.executor.is_some() {
                     self.bind_executor(&mut s.clone(), request.verb_str())
                         .map(drop)
@@ -976,7 +1004,8 @@ impl Issuer {
             PreparedRequest::Send(send)
             | PreparedRequest::Dispatch(send)
             | PreparedRequest::Stop(send)
-            | PreparedRequest::Interrupt(send) => {
+            | PreparedRequest::Interrupt(send)
+            | PreparedRequest::Replace(send) => {
                 let target = &send.target;
                 if let Some(executor) = &send.executor {
                     if executor
@@ -1097,6 +1126,9 @@ impl Issuer {
             StoredCommandRequest::Interrupt(send) => {
                 self.command_entitled(state, record_id, &PreparedRequest::Interrupt(send.clone()))
             }
+            StoredCommandRequest::Replace(send) => {
+                self.command_entitled(state, record_id, &PreparedRequest::Replace(send.clone()))
+            }
             StoredCommandRequest::Decide(frozen) => {
                 let record = self.command_entitled(
                     state,
@@ -1205,6 +1237,7 @@ impl Issuer {
                             PreparedRequest::Dispatch(_)
                                 | PreparedRequest::Stop(_)
                                 | PreparedRequest::Interrupt(_)
+                                | PreparedRequest::Replace(_)
                         )
                     })
                     .map(|r| executor_request_id(&record.principal, r.request_id()))
@@ -1276,6 +1309,7 @@ impl Issuer {
                         PreparedRequest::Dispatch(s) => Some(StoredCommandRequest::Dispatch(s)),
                         PreparedRequest::Stop(s) => Some(StoredCommandRequest::Stop(s)),
                         PreparedRequest::Interrupt(s) => Some(StoredCommandRequest::Interrupt(s)),
+                        PreparedRequest::Replace(s) => Some(StoredCommandRequest::Replace(s)),
                         PreparedRequest::Decide(_) => None,
                     };
                     return refused(
@@ -1429,6 +1463,25 @@ impl Issuer {
                                     code,
                                     at,
                                     Some(StoredCommandRequest::Interrupt(send)),
+                                );
+                            }
+                            Err("executor_unreachable" | "executor_refused") => {
+                                return Err(Refusal::UNAVAILABLE)
+                            }
+                            Err(_) => return Err(Refusal::NOT_FOUND),
+                        }
+                    }
+                    PreparedRequest::Replace(mut send) => {
+                        match self.commands.bind_executor(&mut send, "replace") {
+                            Ok(presentation) => (StoredCommandRequest::Replace(send), presentation),
+                            Err(code @ ("target_changed" | "unattested")) => {
+                                return refused(
+                                    &self.commands,
+                                    id,
+                                    &request_id,
+                                    code,
+                                    at,
+                                    Some(StoredCommandRequest::Replace(send)),
                                 );
                             }
                             Err("executor_unreachable" | "executor_refused") => {
@@ -2043,7 +2096,8 @@ impl Issuer {
             StoredCommandRequest::Send(s)
             | StoredCommandRequest::Dispatch(s)
             | StoredCommandRequest::Stop(s)
-            | StoredCommandRequest::Interrupt(s) => s.executor.as_ref(),
+            | StoredCommandRequest::Interrupt(s)
+            | StoredCommandRequest::Replace(s) => s.executor.as_ref(),
             StoredCommandRequest::Decide(_) => None,
         };
         let Some(executor) = executor else {
@@ -2086,6 +2140,17 @@ impl Issuer {
                 session_id,
                 generation: *generation,
                 turn_id,
+            },
+            (
+                ExecutorSelector::Execution {
+                    session_id,
+                    generation,
+                },
+                ExecutorParams::Replace(_),
+                None,
+            ) => ExecutorAction::Replace {
+                session_id,
+                generation: *generation,
             },
             _ => return denied,
         };
@@ -4123,6 +4188,261 @@ pub(super) mod tests {
         assert!(
             no_connection(&listener).await,
             "a refused interrupt reached the executor"
+        );
+    }
+
+    fn executor_replace(id: u128, generation: u64) -> PreparedRequest {
+        let raw = json!({
+            "v":1,"type":"prepare","verb":"replace","request_id":format!("{id:032x}"),
+            "requested_at":now_ms(),
+            "target":{"node":"fixture.node","selector":{"kind":"execution","session_id":"session-1","generation":generation}},
+            "params":{"reason":"interrupted"}
+        });
+        let CommandRequest::Prepare { request, .. } = super::super::command_wire::decode(
+            &serde_json::to_vec(&raw).unwrap(),
+            16,
+            4096,
+            super::super::command_wire::Carrier::Http,
+        )
+        .unwrap() else {
+            panic!("expected replace")
+        };
+        request
+    }
+
+    fn observe_interrupt(
+        issuer: &Issuer,
+        generation: u64,
+        interrupt: Option<super::super::executor_wire::InterruptState>,
+        backend: Option<&str>,
+    ) {
+        let mut row = json!({
+            "session_id":"session-1","generation":generation,"turn_id":"turn-2","team_id":"team-a",
+            "harness":"codex","repo_identity":"approved-repo","base_revision":"a".repeat(40),
+            "state":"working","attention":{"state":"working","stop_reason":null,"not_supported":[],"refused_permissions":0},
+            "ready":true,"address":"worker@fixture.node","observed_at":now_ms()
+        });
+        if let Some(backend) = backend {
+            row["backend"] = json!(backend);
+        }
+        if let Some(state) = interrupt {
+            row["interrupt"] = json!({"turn_id":"turn-2","state":state});
+        }
+        let mut view = attested_view();
+        view.commands = vec!["replace".into()];
+        view.sessions.push(serde_json::from_value(row).unwrap());
+        issuer.observe_executor(&mut view);
+    }
+
+    // B2 and Fix 7: restart requires an open interrupt (allowlist, so unknown/closed states are
+    // denied before any I/O), binds the exact generation, and submits replace{interrupted} once.
+    #[tokio::test]
+    async fn lc_b2_restart_requires_open_interrupt_and_exact_generation() {
+        use super::super::executor_wire::InterruptState;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (issuer, listener) = interrupt_issuer(&oidc, &dir, &["replace"]).await;
+        let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+
+        // Healthy session (no interrupt) -> denied before I/O.
+        observe_interrupt(&issuer, 1, None, None);
+        assert_eq!(
+            prepare(&issuer, &native.record, "ws", executor_replace(1, 1)).err(),
+            Some(Refusal::NOT_FOUND),
+            "healthy session was offered a restart"
+        );
+        // Closed and unknown interrupt states -> denied before I/O.
+        for state in [
+            InterruptState::TurnFinished,
+            InterruptState::Replaced,
+            InterruptState::Unknown,
+        ] {
+            observe_interrupt(&issuer, 1, Some(state), None);
+            assert_eq!(
+                prepare(&issuer, &native.record, "ws", executor_replace(2, 1)).err(),
+                Some(Refusal::NOT_FOUND),
+                "{state:?} was offered a restart"
+            );
+        }
+        // Tmux backend -> denied before I/O.
+        observe_interrupt(
+            &issuer,
+            1,
+            Some(InterruptState::ProtocolCancelled),
+            Some("tmux"),
+        );
+        assert_eq!(
+            prepare(&issuer, &native.record, "ws", executor_replace(3, 1)).err(),
+            Some(Refusal::NOT_FOUND),
+            "tmux session was offered a restart"
+        );
+        // Unknown state deserialized from wire -> Unknown -> denied.
+        let unknown_status: super::super::executor_wire::InterruptStatus =
+            serde_json::from_value(json!({"turn_id":"turn-2","state":"future_state"})).unwrap();
+        assert_eq!(unknown_status.state, InterruptState::Unknown);
+        assert!(!unknown_status.state.is_restartable());
+        assert!(no_connection(&listener).await);
+
+        // Open interrupt on generation 1 -> prepare + commit on generation 1 -> admitted once.
+        observe_interrupt(&issuer, 1, Some(InterruptState::ProtocolCancelled), None);
+        let prepared = prepare(&issuer, &native.record, "http", executor_replace(4, 1)).unwrap();
+        assert_eq!(prepared.body["presentation"]["verb"], "replace");
+        assert_eq!(
+            prepared.body["presentation"]["params"],
+            json!([{"name":"reason","value":"interrupted"}])
+        );
+
+        // Generation bumped before commit -> target_changed with 0 socket I/O.
+        observe_interrupt(&issuer, 2, Some(InterruptState::ProtocolCancelled), None);
+        let stale = commit(&issuer, &native.record, "http", &prepared).unwrap();
+        assert_eq!(stale.body["code"], "target_changed");
+        assert!(no_connection(&listener).await);
+
+        // Fresh prepare on generation 2 -> commit reaches executor once with replace{interrupted}.
+        let approved = prepare(&issuer, &native.record, "http", executor_replace(5, 2)).unwrap();
+        let pending = commit(&issuer, &native.record, "http", &approved).unwrap();
+
+        let (stream, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
+                .await
+                .expect("executor never received replace")
+                .unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        let call: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(call["request"]["verb"], "replace");
+        assert_eq!(
+            call["request"]["target"],
+            json!({"kind":"execution","session_id":"session-1","generation":2})
+        );
+        assert_eq!(call["request"]["args"], json!({"reason":"interrupted"}));
+        let expected_id = executor_request_id(&native.record.principal, &format!("{:032x}", 5));
+        assert_eq!(call["request"]["request_id"], expected_id);
+
+        let vector =
+            include_str!("../../tests/vectors/executor-lifecycle/v1/replace_admitted_reply.json");
+        let mut response: Value = serde_json::from_str(vector).unwrap();
+        response["result"]["request_id"] = call["request"]["request_id"].clone();
+        response["result"]["receipt"]["request_id"] = call["request"]["request_id"].clone();
+        response["result"]["receipt"]["target"] = call["request"]["target"].clone();
+        response["result"]["receipt"]["admission"]["generation"] = json!(2);
+        let mut bytes = serde_json::to_vec(&response).unwrap();
+        bytes.push(b'\n');
+        stream.get_mut().write_all(&bytes).await.unwrap();
+
+        let receipt = issuer
+            .await_executor_receipt(&native.record, pending)
+            .await
+            .unwrap();
+        assert_eq!(receipt.body["outcome"], "admitted");
+        let replay = commit(&issuer, &native.record, "http", &approved).unwrap();
+        assert_eq!(receipt.body["executor"], replay.body["executor"]);
+        assert!(no_connection(&listener).await);
+    }
+
+    // B2 entitlement: replace uses the same Operate predicate as stop/interrupt, before any I/O.
+    #[tokio::test]
+    async fn lc_b2_restart_entitlement_is_checked_before_io() {
+        use super::super::authority::{Permission, Scope};
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (stop_only, _stop_listener) =
+            interrupt_issuer(&oidc, &dir, &["stop", "interrupt"]).await;
+        let (_, native_stop, _) =
+            super::super::tests::transport_owner_records(&stop_only, &oidc.issuer());
+        observe_interrupt(
+            &stop_only,
+            1,
+            Some(super::super::executor_wire::InterruptState::ProtocolCancelled),
+            None,
+        );
+        assert_eq!(
+            prepare(
+                &stop_only,
+                &native_stop.record,
+                "ws",
+                executor_replace(10, 1)
+            )
+            .err(),
+            Some(Refusal::NOT_FOUND),
+            "a node whose commands lack replace prepared one"
+        );
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let (issuer, listener) = interrupt_issuer(&oidc, &dir2, &["replace"]).await;
+        let (owner, native, delegated) =
+            super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        observe_interrupt(
+            &issuer,
+            1,
+            Some(super::super::executor_wire::InterruptState::ProtocolCancelled),
+            None,
+        );
+        let node_scope = vec![Scope::Node {
+            node: "fixture.node".into(),
+        }];
+        let machine = |name: &str, permissions: Vec<Permission>| {
+            issuer
+                .authority
+                .mint_machine_with_permissions(
+                    &owner.record.principal,
+                    name,
+                    node_scope.clone(),
+                    None,
+                    3,
+                    Some(permissions),
+                )
+                .unwrap()
+                .record
+        };
+        let operator = machine("replace-operate", vec![Permission::Operate]);
+        assert_eq!(
+            prepare(&issuer, &operator, "http", executor_replace(11, 1))
+                .unwrap()
+                .body["type"],
+            "prepared",
+            "a machine record with operate on the node is entitled"
+        );
+        let observer = machine("replace-observe", vec![Permission::ExecutorObserve]);
+        assert_eq!(
+            prepare(&issuer, &observer, "http", executor_replace(12, 1)).err(),
+            Some(Refusal::NOT_FOUND),
+            "a machine record without operate prepared a replace"
+        );
+        assert!(prepare(&issuer, &delegated.record, "http", executor_replace(13, 1)).is_err());
+        for (id, class) in [
+            (14, super::super::authority::Class::Viewer),
+            (15, super::super::authority::Class::Community),
+        ] {
+            let mut record = owner.record.clone();
+            record.class = class;
+            issuer
+                .authority
+                .edit_fixture_record(&record.record_id, |stored| *stored = record.clone());
+            assert!(
+                prepare(&issuer, &record, "ws", executor_replace(id, 1)).is_err(),
+                "{class:?} prepared a replace"
+            );
+        }
+        issuer
+            .authority
+            .edit_fixture_record(&owner.record.record_id, |stored| {
+                *stored = owner.record.clone()
+            });
+        let approved = prepare(&issuer, &native.record, "http", executor_replace(16, 1)).unwrap();
+        issuer.authority.revoke(&native.record.record_id).unwrap();
+        assert!(
+            commit(&issuer, &native.record, "http", &approved)
+                .map(|reply| reply.body["outcome"] != "admitted")
+                .unwrap_or(true),
+            "a revoked record committed a replace"
+        );
+        assert!(
+            no_connection(&listener).await,
+            "a refused replace reached the executor"
         );
     }
 
