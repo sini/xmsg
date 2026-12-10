@@ -1018,7 +1018,7 @@ verb for a conversation the collector observes:
 The `selector` is optional for `send` only; when present, its `session_id` must
 be the conversation's id and its `generation` the incarnation. The target binds
 by exact equality against the collector's current, healthy view of that node:
-one Claude or Codex endpoint whose id is a plain uuid at that node, with current
+one Claude endpoint whose id is a plain uuid at that node, with current
 activity that is not `unknown` for `contradictory`, `unverified`,
 `registry_unavailable`, `incarnation_ended` or `evidence_lost`. Any other target
 is `not_found_or_denied` with no intent. A matching endpoint whose

@@ -1397,6 +1397,10 @@ async fn s4b_non_matches_are_not_found() {
             "excluded harness (pi, verified activity)",
             send.target(PI, INCARNATION),
         ),
+        (
+            "Codex thread (excluded in this slice)",
+            send.target(Y, INCARNATION),
+        ),
         ("fork address", send.target(&format!("{X}~2"), INCARNATION)),
         ("case-only difference", upper),
     ]

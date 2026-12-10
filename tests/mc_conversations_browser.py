@@ -624,7 +624,7 @@ def cell_send_refused(browser, origin, fx):
     fx.send_mode = "refuse"
     context, page = open_page(browser, origin, fx)
     try:
-        agent_button(page, "docs-review-c1").click()
+        agent_button(page, "release-notes-d4").click()
         page.get_by_label("Message to this conversation").fill("Please review.")
         page.locator("[data-action='Send message']").click()
         status = page.locator("form[data-composer='send'] [data-send-state]")
@@ -653,7 +653,7 @@ def cell_send_viewer(browser, origin, fx):
 
 
 def cell_send_not_offered(browser, origin, fx):
-    """Without the server's `send`, an owner keeps the read-only note; agy is never a send target."""
+    """Without the server's `send`, an owner keeps the read-only note; agy and Codex are never targets."""
     context, page = open_page(browser, origin, fx)
     try:
         agent_button(page, "xmsg-design-2a").click()
@@ -665,6 +665,8 @@ def cell_send_not_offered(browser, origin, fx):
     try:
         page.locator(".mc-convo-rail [data-agent]").filter(has_text="agy session").click()
         expect(page.locator("form[data-composer='send']")).to_have_count(0)
+        agent_button(page, "docs-review-c1").click()
+        expect(page.locator("[data-composer]")).to_have_text("Read-only: sending from Mission Control is not available yet.")
     finally:
         fx.send_mode = None
         context.close()

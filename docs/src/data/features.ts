@@ -759,7 +759,7 @@ export const FEATURES: Record<string, FeatureEntry> = {
 			{ path: 'src/mission_control/send.rs', anchor: 'pub(super) fn post(' },
 			{ path: 'web/mc-roster/src/conversations.ts', anchor: 'Message to this conversation' },
 		],
-		note: 'Off by default: needs mission_control.send.http_socket. Claude and Codex conversations only.',
+		note: 'Off by default: needs mission_control.send.http_socket. Claude conversations only.',
 	},
 	'mission-control.executor-commands': {
 		id: 'mission-control.executor-commands',

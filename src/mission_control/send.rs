@@ -51,10 +51,10 @@ pub(super) fn resolve(node: Option<&Node>, target: &Target) -> Result<String, &'
         .filter(|(_, at)| *at == target.node)
         .map(|(key, _)| key)
         .ok_or("denied")?;
-    // Only Claude and Codex addresses name one conversation; a plain uuid excludes forks,
-    // subaddresses and services.
+    // Only a Claude session's address is shown to name one conversation (Codex root reuse is not
+    // yet tested, so it stays out); a plain uuid excludes forks, subaddresses and services.
     if descriptor.node != target.node
-        || !matches!(descriptor.harness, Harness::Claude | Harness::Codex)
+        || !matches!(descriptor.harness, Harness::Claude)
         || !crate::client::is_uuid_shaped(key)
     {
         return Err("denied");
@@ -265,6 +265,7 @@ mod tests {
         stale.status = Status::Stale;
         assert_eq!(resolve(Some(&stale), &target(&x)), Err("denied"));
         for harness in [
+            Harness::Codex,
             Harness::Pi,
             Harness::Agy,
             Harness::Opencode,
@@ -295,7 +296,7 @@ mod tests {
             activity.reason = Some(reason);
             assert_eq!(resolve(Some(&uncertain), &target(&x)), Err("denied"));
         }
-        let mut lagging = node(vec![endpoint(&x, Harness::Codex)]);
+        let mut lagging = node(vec![endpoint(&x, Harness::Claude)]);
         lagging.endpoints[0].activity_stale = Some(true);
         assert_eq!(resolve(Some(&lagging), &target(&x)), Err("denied"));
         let mut moved = target(&x);

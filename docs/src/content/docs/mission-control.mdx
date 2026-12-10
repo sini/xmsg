@@ -20,7 +20,7 @@ message bus with durable custody across hosts and pods.
 - **Sign out right after signing in.** Sign out no longer fails with "request refused" in Safari, Chrome and other browsers. Each refused sign-out is now recorded in the audit log with its reason. [Sign in and sign out](#sign-in-and-sign-out).
 - **Sign out after a session ends.** Sign out works even when an upgrade, an administrator or expiry has already ended the session. A page that has lost its session offers Sign in, and a page restored from the browser's back-forward cache reloads. [Sign in and sign out](#sign-in-and-sign-out).
 - **Planned Conversations view.** Mission Control will open on a conversation view: named agents and threads, a chat timeline of who messaged whom with each message's delivery state, and a detail pane that always belongs to the selection. [Conversations](#planned-conversations-view).
-- **Planned browser send.** An owner can send a message from the Conversations view to a Claude or Codex conversation the collector observes, and follow it from sending to its receipt and the reply. [Send a message](#planned-browser-send).
+- **Planned browser send.** An owner can send a message from the Conversations view to a Claude conversation the collector observes, and follow it from sending to its receipt and the reply. [Send a message](#planned-browser-send).
 - **Planned pane view.** Owners will be able to watch an opted-in local tmux pane as read-only text in Mission Control. Anything visible in that pane, including secrets, may appear in the browser.
 
 ## The honest boundary
@@ -109,7 +109,7 @@ Mission Control opens on **Conversations**. The other views (**Fleet**, **Channe
   native session with no terminal says so and never offers keystroke input.
 - **Actions.** **Stop session** is enabled only for an executor-managed session on a node where your
   grant includes stop. Otherwise it is disabled and the reason is shown next to it. When the collector
-  offers send and the selection is a Claude or Codex conversation, a composer under the timeline sends
+  offers send and the selection is a Claude conversation, a composer under the timeline sends
   a message to it ([browser send](#planned-browser-send)). Otherwise the timeline is read-only.
 - **Keyboard and touch.** Arrow keys move through the rail, and Enter or Space selects. Focus stays
   on the selected entry. Rail entries are at least 44 pixels tall for touch.
@@ -415,7 +415,7 @@ must both allow the read. [Configure remote pane access](/operations/fleet-obser
 
 With `mission_control.send.http_socket` set ([configure it](/operations/fleet-observer/#planned-browser-send)),
 the Conversations view shows **Message to this conversation** under the timeline of a selected Claude
-or Codex session. Type the text and select **Send**. The composer shows **Sending…**, then the
+session. Type the text and select **Send**. The composer shows **Sending…**, then the
 collector's receipt, then **replied** when the conversation's reply arrives on the exchange stream.
 
 - **Who can send.** An owner, and a record whose grant includes `send` for the target: a scoped
@@ -424,10 +424,11 @@ collector's receipt, then **replied** when the conversation's reply arrives on t
   appears only when the collector offers `send`. That offer is a display hint: the collector checks
   the grant again when it prepares, commits and posts the message. Delegated records stay disabled.
 - **What a send reaches.** The message goes to the conversation, not to a turn. Its address is the
-  Claude session id or the Codex thread id that the collector currently observes on that node, with
+  Claude session id that the collector currently observes on that node, with
   a current activity reading. Mission Control matches the address exactly and sends to the address the
   node reported, never to the text the browser sent. Antigravity, pi, opencode and Hermes sessions,
-  subagents, services and forked addresses (`<id>~2`) are not reachable from the composer.
+  subagents, services and forked addresses (`<id>~2`) are not reachable from the composer. Codex
+  threads are not reachable yet either.
 - **How it is sent.** The collector posts one `POST /v1/messages` to the daemon on its own host, from
   the fixed label `mission-control`. The recipient sees it from `mission-control · anon@<node>`. The
   label is for display only: the person who sent the message is recorded in the collector's audit log,
