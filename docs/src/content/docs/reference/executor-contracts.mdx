@@ -1221,19 +1221,27 @@ runtime validation require a configured `bus` with a pinned
 `bus.xmsg_executable` (no `search_path` fallback) and refuse non-Claude or
 multiplexer profiles.
 
-At launch, the executor injects a per-generation 32-hex
-`XMSG_EXECUTOR_LAUNCH` nonce directly onto the adapter `Command` after
-`launch_environment.apply` (so `pass_env` continues to refuse `XMSG_EXECUTOR_*`),
-and passes an `xmsg-session` MCP server (`<bus.xmsg_executable> mcp --agent-sock <bus.agent_socket>`)
-on `session/new` / `session/load` alongside the executor's `xmsg`
-(`content-mcp`) server. Because the executor's `xmsg` content server shadows any
-plugin-scoped `xmsg` server, `xmsg-session` is the session's only registration.
+At launch, the executor verifies `bus.xmsg_executable`, injects a
+per-generation 32-hex `XMSG_EXECUTOR_LAUNCH` nonce directly onto the adapter
+`Command` after `launch_environment.apply` (so `pass_env` continues to refuse
+`XMSG_EXECUTOR_*`), and passes an `xmsg-session` MCP server
+(`<bus.xmsg_executable> mcp --agent-sock <bus.agent_socket>`) on `session/new` /
+`session/load` alongside the executor's `xmsg` (`content-mcp`) server. A
+user-level `xmsg` MCP entry is shadowed by the executor's `xmsg` content server,
+whereas a plugin-scoped `xmsg` server is namespaced by its plugin and is not
+shadowed by `xmsg` alone. Because every `xmsg mcp` process spawned inside the
+session inherits `XMSG_EXECUTOR_LAUNCH`, `spawn` is refused (`managed_spawn`)
+for every `xmsg mcp` in the session, including any plugin-scoped `xmsg mcp`.
 
 After `session/new` / `session/load`, the executor sweeps owned descendants
 (`/proc/<pid>/task/*/children`) at a 1 s cadence calling
 `lookup_executor_launch` and records `harness_addresses` (`pending`, `resolved`,
 or `refused` with reason `none`, `multiple`, `stale`, `unrelated`, or
-`changed`), separate from `bus_addresses`, exposed on `StatusReport.harness_address`.
+`changed`), separate from `bus_addresses`, exposed on
+`StatusReport.harness_address`. `none` is recorded only if no match resolves by
+the session's readiness deadline (`ready_by`); transient read errors or a
+truncated walk end the sweep without a result, and a live resolved binding is
+never revoked by an empty sweep.
 
 ### Typed choices
 

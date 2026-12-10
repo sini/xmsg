@@ -10145,6 +10145,14 @@ fn claude_session_mcp_injects_server_and_launch_nonce() {
     let nonce = found_nonce.expect("adapter child must receive XMSG_EXECUTOR_LAUNCH");
     assert_eq!(nonce.len(), 32);
     assert!(nonce.chars().all(|c| c.is_ascii_hexdigit()));
+    assert!(
+        nonce
+            .bytes()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            > 1,
+        "nonce must not be a constant repeated byte: {nonce}"
+    );
 
     for pid in launched {
         unsafe {
@@ -10154,19 +10162,340 @@ fn claude_session_mcp_injects_server_and_launch_nonce() {
 }
 
 #[test]
-fn claude_session_mcp_second_hop_dispatch_admitted() {
+fn claude_session_mcp_corrupted_xmsg_pin_fails_before_spawn() {
+    use crate::runtime_config::{
+        PinnedExecutable, ProgramConfig, RuntimeConfig, ServicePaths, WorkspaceConfig,
+    };
+    use sha2::{Digest, Sha256};
+
     let f = fixture();
+    let mut runtime = fake_runtime(&f);
+    let python = runtime
+        .fixture
+        .as_ref()
+        .unwrap()
+        .python
+        .canonicalize()
+        .unwrap();
+    let pinned = PinnedExecutable {
+        sha256: hex::encode(Sha256::digest(fs::read(&python).unwrap())),
+        path: python,
+    };
+    let pin = crate::capability::builtin_pins()
+        .unwrap()
+        .pins
+        .remove(0)
+        .pin;
+    let fake_xmsg = f.dir.path().join("xmsg-bin");
+    fs::write(&fake_xmsg, b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&fake_xmsg, fs::Permissions::from_mode(0o755)).unwrap();
+    let xmsg_pin = PinnedExecutable {
+        sha256: hex::encode(Sha256::digest(fs::read(&fake_xmsg).unwrap())),
+        path: fake_xmsg.clone(),
+    };
+    // Corrupt the pinned xmsg binary after recording its digest so launch-time verify() fails.
+    fs::write(&fake_xmsg, b"#!/bin/sh\nexit 1\n").unwrap();
+
     let mut config = f.config.clone();
     config.profiles[0].claude_session_mcp = true;
+    let resolved = &mut config.defaults[0].resolved;
+    resolved.harness = pin.harness.clone();
+    resolved.qualification.pin_id = pin.id.clone();
+    resolved.qualification.adapter_version = pin.adapter_version.clone();
+    resolved.qualification.runtime_version = pin.runtime_version.clone();
+    resolved.qualification.native_mode = "default".into();
+    let model = resolved.model.clone();
+    let workspace = resolved.workspace.clone();
+    let root = f.dir.path();
+    let bus_dir = root.join("bus");
+    fs::create_dir(&bus_dir).unwrap();
+    fs::set_permissions(&bus_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut configuration = RuntimeConfig {
+        owner_trust: false,
+        startup_timeout_ms: None,
+        onboarding_timeout_ms: None,
+        remote_request_max_age_secs: None,
+        remote_clock_skew_secs: None,
+        multiplexers: vec![],
+        bus: Some(crate::content::BusConfig {
+            node: local_node_name(),
+            register_socket: bus_dir.join("register.sock"),
+            agent_socket: bus_dir.join("agent.sock"),
+            auto_input: false,
+            xmsg_executable: Some(xmsg_pin),
+        }),
+        version: 1,
+        control: config,
+        paths: ServicePaths {
+            journal: root.join("pin-corrupt-journal.db"),
+            lifecycle_socket: root.join("lifecycle"),
+            owner_socket: root.join("owner"),
+            approval_socket: root.join("approval.sock"),
+            attribution_socket: root.join("attribution"),
+            runtime_root: runtime.root.clone(),
+            owner_credential_file: root.join("owner-proof"),
+            approval_credential_file: root.join("approval-proof"),
+        },
+        programs: vec![ProgramConfig {
+            modes: Default::default(),
+            pin_id: pin.id.clone(),
+            adapter: pinned.clone(),
+            native: pinned,
+            arguments: vec![
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/support/fake_runtime_acp.py")
+                    .to_string_lossy()
+                    .into_owned(),
+                root.join("corrupt-pin-trace.jsonl")
+                    .to_string_lossy()
+                    .into_owned(),
+                root.join("corrupt-pin-barrier")
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+            native_mode: "default".into(),
+            model,
+            native_model_id: "fake-model".into(),
+            terminal: None,
+        }],
+        workspaces: vec![WorkspaceConfig {
+            repo_id: workspace.repo_identity,
+            repository: root.join("repo"),
+            approved_root: root.join("worktrees"),
+            base_revision: workspace.base_revision,
+            destination_selector: workspace.destination_selector,
+        }],
+        launch_environment: crate::launch_environment::LaunchEnvironment {
+            search_path: vec![std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .find(|directory| directory.join("git").is_file())
+                .unwrap()],
+            account_home: None,
+            pass_env: Vec::new(),
+        },
+    };
+    let digest = configuration
+        .effective_digest(&configuration.control.defaults[0].resolved)
+        .unwrap();
+    configuration.control.defaults[0]
+        .resolved
+        .qualification
+        .effective_config_digest = digest;
+    let executor = Arc::new(
+        crate::runtime_config::ExecutableArtifact::observe(&std::env::current_exe().unwrap())
+            .unwrap(),
+    );
+    let (host, kernel) = crate::runtime_policy::runtime_envelope().unwrap();
+    let now = crate::runtime_process::unix_now().unwrap();
+    let record = crate::eligibility::AdapterQualification {
+        key: configuration.control.defaults[0]
+            .resolved
+            .qualification
+            .clone(),
+        adapter_sha256: configuration.programs[0].adapter.sha256.clone(),
+        native_sha256: configuration.programs[0].native.sha256.clone(),
+        executor_sha256: executor.sha256.clone(),
+        capabilities: vec![
+            crate::capability::Capability::StrictSteer,
+            crate::capability::Capability::Reconnect,
+        ],
+        host,
+        uid: xmsg::client::current_uid(),
+        operating_system: std::env::consts::OS.into(),
+        architecture: std::env::consts::ARCH.into(),
+        kernel,
+        policy_revision: 1,
+        expires_at: now + 60,
+        revoked: false,
+    };
     let service = ControlService::open(
-        &f.dir.path().join("journal2.db"),
+        &configuration.paths.journal,
         xmsg::client::current_uid(),
-        config,
+        configuration.control.clone(),
         ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
     )
     .unwrap()
     .fixture_attributed("worker");
-    let now = 1_700_000_000;
+    service.journal.lock().unwrap().runtime_policy =
+        Some(Arc::new(crate::runtime_policy::RuntimePolicy::fixture(
+            configuration.clone(),
+            vec![record],
+            executor,
+        )));
+    runtime.fixture.as_mut().unwrap().acp_configuration = Some(configuration);
+
+    let admit = service
+        .lifecycle(
+            peer(),
+            ControlRequest::dispatch("req-corrupt-pin".into(), "brief".into()),
+            now,
+        )
+        .unwrap();
+    assert!(admit.dispatch.is_some());
+
+    let mut launched = Vec::new();
+    let err = SupervisorController::new(runtime)
+        .start_admitted_tracked(&service, 1, &|| Ok(now), &mut launched)
+        .unwrap_err();
+    assert!(
+        !root.join("corrupt-pin-trace.jsonl").exists(),
+        "must fail before spawning harness; err={err:?}"
+    );
+    for pid in launched {
+        unsafe {
+            let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+}
+
+#[test]
+fn claude_session_mcp_second_hop_dispatch_admitted() {
+    use crate::runtime_config::{
+        PinnedExecutable, ProgramConfig, RuntimeConfig, ServicePaths, WorkspaceConfig,
+    };
+    use sha2::{Digest, Sha256};
+
+    let f = fixture();
+    let mut runtime = fake_runtime(&f);
+    let python = runtime
+        .fixture
+        .as_ref()
+        .unwrap()
+        .python
+        .canonicalize()
+        .unwrap();
+    let pinned = PinnedExecutable {
+        sha256: hex::encode(Sha256::digest(fs::read(&python).unwrap())),
+        path: python,
+    };
+    let pin = crate::capability::builtin_pins()
+        .unwrap()
+        .pins
+        .remove(0)
+        .pin;
+    let trace = f.dir.path().join("hop1-wire.jsonl");
+    let barrier_path = f.dir.path().join("hop1-barrier");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake_runtime_acp.py");
+
+    let mut config = f.config.clone();
+    config.profiles[0].claude_session_mcp = true;
+    let resolved = &mut config.defaults[0].resolved;
+    resolved.harness = pin.harness.clone();
+    resolved.qualification.pin_id = pin.id.clone();
+    resolved.qualification.adapter_version = pin.adapter_version.clone();
+    resolved.qualification.runtime_version = pin.runtime_version.clone();
+    resolved.qualification.native_mode = "default".into();
+    let model = resolved.model.clone();
+    let workspace = resolved.workspace.clone();
+    let root = f.dir.path();
+    let bus_dir = root.join("bus");
+    fs::create_dir(&bus_dir).unwrap();
+    fs::set_permissions(&bus_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut configuration = RuntimeConfig {
+        owner_trust: false,
+        startup_timeout_ms: None,
+        onboarding_timeout_ms: None,
+        remote_request_max_age_secs: None,
+        remote_clock_skew_secs: None,
+        multiplexers: vec![],
+        bus: Some(crate::content::BusConfig {
+            node: local_node_name(),
+            register_socket: bus_dir.join("register.sock"),
+            agent_socket: bus_dir.join("agent.sock"),
+            auto_input: false,
+            xmsg_executable: Some(pinned.clone()),
+        }),
+        version: 1,
+        control: config,
+        paths: ServicePaths {
+            journal: root.join("hop-journal.db"),
+            lifecycle_socket: root.join("lifecycle"),
+            owner_socket: root.join("owner"),
+            approval_socket: root.join("approval.sock"),
+            attribution_socket: root.join("attribution"),
+            runtime_root: runtime.root.clone(),
+            owner_credential_file: root.join("owner-proof"),
+            approval_credential_file: root.join("approval-proof"),
+        },
+        programs: vec![ProgramConfig {
+            modes: Default::default(),
+            pin_id: pin.id.clone(),
+            adapter: pinned.clone(),
+            native: pinned,
+            arguments: vec![
+                script.to_string_lossy().into_owned(),
+                trace.to_string_lossy().into_owned(),
+                barrier_path.to_string_lossy().into_owned(),
+            ],
+            native_mode: "default".into(),
+            model,
+            native_model_id: "fake-model".into(),
+            terminal: None,
+        }],
+        workspaces: vec![WorkspaceConfig {
+            repo_id: workspace.repo_identity,
+            repository: root.join("repo"),
+            approved_root: root.join("worktrees"),
+            base_revision: workspace.base_revision,
+            destination_selector: workspace.destination_selector,
+        }],
+        launch_environment: crate::launch_environment::LaunchEnvironment {
+            search_path: vec![std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .find(|directory| directory.join("git").is_file())
+                .unwrap()],
+            account_home: None,
+            pass_env: Vec::new(),
+        },
+    };
+    let digest = configuration
+        .effective_digest(&configuration.control.defaults[0].resolved)
+        .unwrap();
+    configuration.control.defaults[0]
+        .resolved
+        .qualification
+        .effective_config_digest = digest;
+    let executor = Arc::new(
+        crate::runtime_config::ExecutableArtifact::observe(&std::env::current_exe().unwrap())
+            .unwrap(),
+    );
+    let (host, kernel) = crate::runtime_policy::runtime_envelope().unwrap();
+    let now = crate::runtime_process::unix_now().unwrap();
+    let record = crate::eligibility::AdapterQualification {
+        key: configuration.control.defaults[0]
+            .resolved
+            .qualification
+            .clone(),
+        adapter_sha256: configuration.programs[0].adapter.sha256.clone(),
+        native_sha256: configuration.programs[0].native.sha256.clone(),
+        executor_sha256: executor.sha256.clone(),
+        capabilities: vec![
+            crate::capability::Capability::StrictSteer,
+            crate::capability::Capability::Reconnect,
+        ],
+        host,
+        uid: xmsg::client::current_uid(),
+        operating_system: std::env::consts::OS.into(),
+        architecture: std::env::consts::ARCH.into(),
+        kernel,
+        policy_revision: 1,
+        expires_at: now + 60,
+        revoked: false,
+    };
+    let service = ControlService::open(
+        &configuration.paths.journal,
+        xmsg::client::current_uid(),
+        configuration.control.clone(),
+        ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
+    )
+    .unwrap()
+    .fixture_attributed("worker");
+    service.journal.lock().unwrap().runtime_policy =
+        Some(Arc::new(crate::runtime_policy::RuntimePolicy::fixture(
+            configuration.clone(),
+            vec![record],
+            executor,
+        )));
+    runtime.fixture.as_mut().unwrap().acp_configuration = Some(configuration);
+
     let first_hop = service
         .lifecycle(
             peer(),
@@ -10175,6 +10504,37 @@ fn claude_session_mcp_second_hop_dispatch_admitted() {
         )
         .unwrap();
     assert!(first_hop.dispatch.is_some());
+
+    let mut launched = Vec::new();
+    SupervisorController::new(runtime)
+        .start_admitted_tracked(&service, 1, &|| Ok(now), &mut launched)
+        .unwrap();
+    assert_eq!(launched.len(), 1);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let session_new_frame = loop {
+        if let Ok(raw) = fs::read_to_string(&trace) {
+            if let Some(found) = raw.lines().find_map(|line| {
+                let v: serde_json::Value = serde_json::from_str(line).ok()?;
+                (v["method"] == "session/new").then_some(v)
+            }) {
+                break found;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for session/new"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let servers = session_new_frame["params"]["mcpServers"]
+        .as_array()
+        .expect("mcpServers");
+    assert!(
+        servers.iter().any(|s| s["name"] == "xmsg-session"),
+        "first hop must carry xmsg-session: {servers:?}"
+    );
+
     // Second-hop dispatch for a successor on the same team is admitted on the lifecycle socket.
     let (mut client, server) = UnixStream::pair().unwrap();
     server.set_nonblocking(true).unwrap();
@@ -10186,10 +10546,6 @@ fn claude_session_mcp_second_hop_dispatch_admitted() {
         "second-hop".into(),
     ))
     .unwrap();
-    eprintln!(
-        "LIFECYCLE_DISPATCH_REQ={}",
-        String::from_utf8_lossy(&req_bytes)
-    );
     let mut wire = req_bytes;
     wire.push(b'\n');
     client.write_all(&wire).unwrap();
@@ -10197,9 +10553,14 @@ fn claude_session_mcp_second_hop_dispatch_admitted() {
     service.handle_lifecycle_connection(server).unwrap();
     let mut resp_raw = String::new();
     std::io::Read::read_to_string(&mut client, &mut resp_raw).unwrap();
-    eprintln!("LIFECYCLE_DISPATCH_RESP={}", resp_raw.trim());
     let resp: serde_json::Value = serde_json::from_str(resp_raw.trim()).unwrap();
     assert_eq!(resp["status"], "ok");
     assert_eq!(resp["result"]["receipt"]["admission"]["state"], "durable");
     assert_eq!(resp["result"]["dispatch"]["session_id"], "session-2");
+
+    for pid in launched {
+        unsafe {
+            let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
 }

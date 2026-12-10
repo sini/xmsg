@@ -1923,6 +1923,68 @@ mod tests {
         let err = config.control.validate_config(true).unwrap_err();
         assert!(err.contains("claude_session_mcp"), "got: {err}");
 
+        // Non-headless (multiplexer) profiles refuse claude_session_mcp.
+        config.control.profiles[0].harness = crate::protocol::Harness::Claude;
+        config.control.defaults = serde_json::from_value(serde_json::json!([
+            {
+                "team_id": "team-mux",
+                "profile_id": "claude-profile",
+                "resolved": {
+                    "harness": "claude",
+                    "model": { "provider": "anthropic", "name": "claude-sonnet" },
+                    "environment": {
+                        "id": "claude-safe",
+                        "executor": "local",
+                        "host": "localhost",
+                        "backend": { "multiplexer": { "adapter": "tmux" } },
+                        "project": "repo",
+                        "profile": "claude-profile"
+                    },
+                    "profile": {
+                        "mode": "safe",
+                        "owner_selection_required": false,
+                        "protections": {
+                            "hard_denials": { "state": "unknown", "reason": "fixture" },
+                            "approval_checkpoints": { "state": "unknown", "reason": "fixture" }
+                        }
+                    },
+                    "qualification": {
+                        "pin_id": config.programs[0].pin_id,
+                        "adapter_version": "1",
+                        "runtime_version": "1",
+                        "protocol_version": 1,
+                        "profile": "safe",
+                        "native_mode": "default",
+                        "review_mode": "approval_channel_only",
+                        "protocol_schema": "acp-v1",
+                        "model": { "provider": "anthropic", "name": "claude-sonnet" },
+                        "effective_config_digest": "a".repeat(64)
+                    },
+                    "workspace": {
+                        "repo_identity": "repo",
+                        "base_revision": "a".repeat(40),
+                        "destination_selector": "dest",
+                        "context_refs": []
+                    },
+                    "required_capabilities": [],
+                    "budget": {
+                        "worker_slots": 1,
+                        "reviewer_slots": 0,
+                        "max_wall_ms": 60000,
+                        "max_content_bytes": 65536,
+                        "max_prompt_turns": 4
+                    }
+                },
+                "lifecycle_verbs": ["send"]
+            }
+        ]))
+        .unwrap();
+        let err = config.claude_session_mcp_refusal().unwrap();
+        assert!(
+            err.contains("only supported for headless claude ACP profiles"),
+            "got: {err}"
+        );
+
         // XMSG_EXECUTOR_LAUNCH remains refused in launch_environment.pass_env.
         config.launch_environment.pass_env = vec!["XMSG_EXECUTOR_LAUNCH".into()];
         assert!(config.launch_environment.validate_config().is_err());
