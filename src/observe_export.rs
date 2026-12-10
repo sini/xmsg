@@ -1126,14 +1126,26 @@ pub fn project_snapshot_with_activity(
         if let Some(previous) = endpoints.get_mut(&id) {
             let identity_conflict =
                 previous.kind != descriptor.kind || previous.harness != descriptor.harness;
-            if identity_conflict || previous.state != descriptor.state {
+            // A live registration supersedes a seen or released row for the same session.
+            let inactive =
+                |state| matches!(state, RegistrationState::Seen | RegistrationState::Released);
+            let registered = !identity_conflict
+                && descriptor.state == RegistrationState::Registered
+                && inactive(previous.state);
+            let superseded = !identity_conflict
+                && previous.state == RegistrationState::Registered
+                && inactive(descriptor.state);
+            if registered {
+                previous.state = RegistrationState::Registered;
+                previous.label = descriptor.label.clone().or(previous.label.take());
+            } else if identity_conflict || (previous.state != descriptor.state && !superseded) {
                 previous.kind = EndpointKind::Unknown;
                 previous.harness = Harness::Unknown;
                 previous.state = RegistrationState::Unknown;
                 previous.label = None;
                 partial = true;
-            } else if previous.label != descriptor.label {
-                previous.label = None;
+            } else if previous.label.is_none() {
+                previous.label = descriptor.label.clone();
             }
             if identity_conflict || previous.context != descriptor.context {
                 previous.context = None;
@@ -1978,19 +1990,42 @@ mod tests {
                 "conflict label leaked"
             );
         }
-        let a = candidate(ID);
+    }
+    #[test]
+    fn snapshot_duplicate_keeps_a_label() {
+        let a = SnapshotRecord {
+            label: None,
+            ..candidate(ID)
+        };
         let b = SnapshotRecord {
             label: Some("different".into()),
-            ..a.clone()
+            ..candidate(ID)
         };
-        let w = serde_json::to_value(
-            project_snapshot(&scope(None, true), vec![a, b], NOW, false).unwrap(),
-        )
-        .unwrap();
-        assert!(
-            w["endpoints"][0].get("label").is_none(),
-            "duplicate labels fabricated"
-        );
+        for rows in [vec![a.clone(), b.clone()], vec![b, a]] {
+            let w = serde_json::to_value(
+                project_snapshot(&scope(None, true), rows, NOW, false).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(w["endpoints"][0]["label"], "different", "label dropped");
+        }
+    }
+    #[test]
+    fn snapshot_registered_supersedes_seen() {
+        let live = candidate(ID);
+        let seen = SnapshotRecord {
+            state: RegistrationState::Seen,
+            label: None,
+            ..candidate(ID)
+        };
+        for rows in [vec![seen.clone(), live.clone()], vec![live, seen]] {
+            let w = serde_json::to_value(
+                project_snapshot(&scope(None, true), rows, NOW, false).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(w["endpoints"][0]["state"], "registered");
+            assert_eq!(w["endpoints"][0]["harness"], "claude");
+            assert_eq!(w["endpoints"][0]["label"], "private label");
+        }
     }
     #[test]
     fn epoch_and_ahead_resets_are_independent() {

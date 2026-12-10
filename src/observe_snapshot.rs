@@ -81,6 +81,11 @@ pub(crate) fn collect(state: &std::sync::Arc<FedState>) -> (Vec<SnapshotRecord>,
                 EndpointKind::Instance,
                 RegistrationState::Seen,
             ),
+            (
+                "SELECT substr(id || CASE WHEN suffix>1 THEN '~'||suffix ELSE '' END,1,513),'claude',created_at,NULL FROM instance_claims WHERE released=0 ORDER BY created_at DESC LIMIT 201",
+                EndpointKind::Instance,
+                RegistrationState::Registered,
+            ),
         ] {
             let result = (|| -> rusqlite::Result<()> {
                 let mut statement = connection.prepare(sql)?;
