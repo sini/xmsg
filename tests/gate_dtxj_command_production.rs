@@ -1270,6 +1270,17 @@ async fn s3_revoked_or_out_of_grant_never_reaches_the_daemon() {
     let (status, refused) = send.commit(&send.handle, &prepared).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "S3 masked node: {refused}");
     assert_eq!(refused["code"], "not_found_or_denied", "S3: {refused}");
+    // The HTTP reply is rechecked again before it is written, so the status alone cannot tell the
+    // commit-time refusal from a later one: the refusal happens before anything is reserved.
+    let reserved: i64 = rusqlite::Connection::open(send.state.join("authority.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM command_reservations WHERE request_id = ?1",
+            [REQUEST_B],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(reserved, 0, "S3: a refused commit reserved its request");
     sleep(Duration::from_millis(300)).await;
     assert_eq!(
         send.counted.count.load(Ordering::SeqCst),
