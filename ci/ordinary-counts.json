@@ -129,6 +129,7 @@
       {"tests": 2, "desc": "HA9-Claude hook attestation ack: fast exit with ack and delivery on delayed accept"},
       {"tests": 3, "desc": "Mission Control browser send binding, daemon answer, and community send capability tests"},
       {"tests": 8, "desc": "Mission Control browser send production cells against a real daemon, and their HTTP child entry"},
+      {"tests": 6, "desc": "Mission Control turn interrupt switch, decode, row, outcome, binding and entitlement cells"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

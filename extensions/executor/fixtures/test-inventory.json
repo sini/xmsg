@@ -94,6 +94,8 @@
   "check_config_requires_a_configured_systemd_run_to_be_present",
   "check_config_requires_the_pinned_multiplexer_and_names_unimplemented_adapters",
   "check_config_selects_two_codex_modes_under_one_pin",
+  "choice::tests::interrupt_replies_and_lists_match_real_wire_vectors",
+  "choice::tests::node_sessions_interrupt_grant_admits_interrupt_and_still_refuses_dispatch",
   "choice::tests::typed_choice_and_approval_ids_never_cross",
   "choice::tests::typed_choice_choose_refusals_each_have_a_code_and_one_frame_total",
   "choice::tests::typed_choice_choose_while_cancelling_is_a_stale_turn",
