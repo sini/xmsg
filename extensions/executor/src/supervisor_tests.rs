@@ -10738,6 +10738,144 @@ fn stall_notice_budget_is_kept_per_reason() {
     );
 }
 
+/// A journal from before the per-reason budget (and one from before `event_key`) keeps the
+/// budget its sessions already spent: the upgrade seeds the new table from the notices attempted.
+#[test]
+fn an_exhausted_notice_budget_survives_the_journal_upgrade() {
+    use crate::teammate_stall::{initialize, notify_one_at, record, Reason};
+    let now = crate::runtime_process::unix_now().unwrap();
+    for (arm, downgrade) in [
+        (
+            "before the reason budget",
+            "DROP TABLE stall_notice_reason_budget;",
+        ),
+        (
+            "before event_key",
+            "DROP TABLE stall_notice_reason_budget;
+             ALTER TABLE teammate_stalls DROP COLUMN event_key;
+             ALTER TABLE teammate_stalls DROP COLUMN recorded_at;
+             ALTER TABLE teammate_stalls DROP COLUMN attempts;
+             ALTER TABLE teammate_stalls DROP COLUMN next_attempt;",
+        ),
+    ] {
+        let (f, id) = stall_notice_fixture(now, "lead@fixture.node");
+        let sends = |at: i64| {
+            let mut count = 0;
+            notify_one_at(&f.service, at, &mut |_, _, _| {
+                count += 1;
+                true
+            })
+            .unwrap();
+            count
+        };
+        let park = |approval: &str, at: i64| {
+            let j = f.service.journal.lock().unwrap();
+            j.db.execute(
+                "UPDATE sessions SET state='awaiting_approval' WHERE id=?1",
+                [&id.session_id],
+            )
+            .unwrap();
+            j.db.execute(
+                "INSERT INTO native_pending VALUES(?1,?2,1,'epoch','turn',?1,?1,'{}','pending')",
+                rusqlite::params![approval, id.session_id],
+            )
+            .unwrap();
+            j.db.execute(
+                "INSERT INTO approvals VALUES(?1,?2,1,'turn','digest','2',?3,'once',0)",
+                rusqlite::params![approval, id.session_id, now + 3_600],
+            )
+            .unwrap();
+            record(&j.db, &id, Reason::AwaitingApproval, approval, at).unwrap();
+        };
+        for (i, approval) in ["p1", "p2", "p3"].iter().enumerate() {
+            let at = now + i as i64;
+            park(approval, at);
+            assert_eq!(sends(at + 300), 1, "{arm}: {approval}");
+        }
+        {
+            let j = f.service.journal.lock().unwrap();
+            j.db.execute_batch(downgrade).unwrap();
+            initialize(&j.db).unwrap();
+        }
+        park("p4", now + 10);
+        assert_eq!(
+            sends(now + 400),
+            0,
+            "{arm}: the upgrade reset an exhausted budget"
+        );
+        {
+            let j = f.service.journal.lock().unwrap();
+            let started: i64 =
+                j.db.query_row(
+                    "SELECT coalesce((SELECT started FROM stall_notice_reason_budget
+                       WHERE session_id=?1 AND reason='awaiting_approval'),0)",
+                    [&id.session_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(started, 3, "{arm}");
+        }
+    }
+}
+
+/// Status reads a session with an open interrupt as unknown, so no approval page goes out for it.
+#[test]
+fn an_open_interrupt_holds_the_approval_page() {
+    use crate::teammate_stall::{notify_one_at, record, Reason};
+    let now = crate::runtime_process::unix_now().unwrap();
+    let (f, id) = stall_notice_fixture(now, "lead@fixture.node");
+    let sends = |at: i64| {
+        let mut count = 0;
+        notify_one_at(&f.service, at, &mut |_, _, _| {
+            count += 1;
+            true
+        })
+        .unwrap();
+        count
+    };
+    {
+        let j = f.service.journal.lock().unwrap();
+        j.db.execute(
+            "UPDATE sessions SET state='awaiting_approval' WHERE id=?1",
+            [&id.session_id],
+        )
+        .unwrap();
+        j.db.execute(
+            "INSERT INTO native_pending VALUES('p1',?1,1,'epoch','turn','p1','p1','{}','pending')",
+            [&id.session_id],
+        )
+        .unwrap();
+        j.db.execute(
+            "INSERT INTO approvals VALUES('p1',?1,1,'turn','digest','2',?2,'once',0)",
+            rusqlite::params![id.session_id, now + 3_600],
+        )
+        .unwrap();
+        j.db.execute(
+            "INSERT INTO interrupts VALUES(?1,1,'turn','protocol_cancelled',?2)",
+            rusqlite::params![id.session_id, now],
+        )
+        .unwrap();
+        record(&j.db, &id, Reason::AwaitingApproval, "p1", now).unwrap();
+    }
+    assert_eq!(
+        sends(now + 300),
+        0,
+        "an approval page went out under an open interrupt"
+    );
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute("UPDATE interrupts SET state='turn_finished'", [])
+        .unwrap();
+    assert_eq!(
+        sends(now + 300),
+        1,
+        "a closed interrupt still held the page"
+    );
+}
+
 #[test]
 fn stall_notice_bounds_default_serialize_unchanged_and_refuse_out_of_range() {
     let mut config = fixture().config.clone();

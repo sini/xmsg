@@ -1076,8 +1076,8 @@ fn choice_stall_at(f: &Fixture, now: i64) -> crate::protocol::Attention {
     .0
     .attention
 }
-/// A choice parked at 103 under `input_wait_secs: 30`, inside the fixture's 170 deadline.
-fn choice_with_lead(id: i64) -> (Fixture, ChoiceRecord) {
+/// One live prompt (`turn-2`) under `input_wait_secs: 30`, with a bound lead.
+fn lead_fixture() -> Fixture {
     let mut f = fixture_with_control(false, i64::MAX, Some(16), None, None, &mut |control| {
         control.profiles[0].typed_choices = true;
         control.stall_notice_limits.input_wait_secs = 30;
@@ -1093,7 +1093,6 @@ fn choice_with_lead(id: i64) -> (Fixture, ChoiceRecord) {
     f.driver.fixture_typed_choices();
     let turn = queue(&f);
     assert!(submit(&mut f, turn, EPOCH).0.unwrap());
-    let record = park(&mut f, id, case(CLAUDE, "one_question"));
     f.service
         .journal
         .lock()
@@ -1104,6 +1103,12 @@ fn choice_with_lead(id: i64) -> (Fixture, ChoiceRecord) {
             [],
         )
         .unwrap();
+    f
+}
+/// A choice parked at 103 under `input_wait_secs: 30`, inside the fixture's 170 deadline.
+fn choice_with_lead(id: i64) -> (Fixture, ChoiceRecord) {
+    let mut f = lead_fixture();
+    let record = park(&mut f, id, case(CLAUDE, "one_question"));
     (f, record)
 }
 
@@ -1506,6 +1511,83 @@ fn a_readopted_session_with_an_open_interrupt_reads_unknown_not_working() {
         crate::protocol::AttentionState::Unknown
     );
     assert!(!report.ready_for_work);
+}
+
+/// After a protocol cancel the interrupt stays open and the re-adopted session keeps its turn,
+/// but the driver answers a new elicitation `cancel` without parking it. A pending choice under
+/// an open interrupt (seeded below) reads unknown in Status, and the lead is not paged for it.
+#[test]
+fn a_choice_under_an_open_interrupt_pages_no_lead() {
+    let mut f = lead_fixture();
+    register_bus(&f);
+    interrupt(&mut f);
+    reply_prompt(&mut f, json!({"stopReason":"cancelled"}));
+    let identity = native(&f).identity;
+    let cursor: i64 = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT cursor FROM executions WHERE session_id='session-1' AND generation=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .readopt_running(
+            &identity,
+            std::process::id(),
+            u64::try_from(cursor).unwrap(),
+            105,
+        )
+        .unwrap();
+    let events = f
+        .driver
+        .observe(elicit(90, case(CLAUDE, "one_question")))
+        .unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, crate::acp::Event::PendingChoice { .. })),
+        "a choice parked after a protocol cancel: {events:?}"
+    );
+
+    let (f, record) = choice_with_lead(91);
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "INSERT INTO interrupts VALUES('session-1',1,?1,'protocol_cancelled',103)",
+            [&record.turn_id],
+        )
+        .unwrap();
+    let due = choice_stall_at(&f, 133);
+    assert_eq!(due.state, crate::protocol::AttentionState::Unknown);
+    assert_eq!(due.stall, None);
+    assert_eq!(
+        choice_notices_at(&f, 133),
+        0,
+        "a choice page went out that no view corroborates"
+    );
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute("UPDATE interrupts SET state='turn_finished'", [])
+        .unwrap();
+    assert_eq!(
+        choice_notices_at(&f, 133),
+        1,
+        "a closed interrupt still held the page"
+    );
 }
 
 /// The disk state a crash between `submit_choice`'s two phases leaves: phase one's statement

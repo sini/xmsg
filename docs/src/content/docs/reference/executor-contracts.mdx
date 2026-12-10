@@ -1009,7 +1009,11 @@ daemon refuses registration, the executor logs the refusal once, reports it
 in Status attention, and backs off before retrying. Teams without a
 lead still appear in Mission Control Requests. Each session can start at most `control.stall_notice_limits.per_session`
 distinct notices for each reason (default 3, range 1–256), across generations,
-so one frequent reason cannot starve another. With five reasons a session
+so one frequent reason cannot starve another. A journal upgraded from the
+single per-session budget starts each reason's count at the notices it had
+already attempted for that reason, so the upgrade resets no spent budget.
+While the session has an open interrupt, Status reads it as `unknown`, and no
+`awaiting_approval`, `awaiting_choice` or `idle_unfinished` notice goes out for it. With five reasons a session
 sends at most five times that many notices. A failed send
 retries only while its stall is current. Each attempt uses the execution's
 bound lead when present, and the team's current `stall_leads` entry for an
@@ -1118,6 +1122,9 @@ admitted `stop` on the same generation cancels a pending replacement.
 carries the `replacement` record (`repo_identity`, `worktree`, `base_revision`,
 `result_revision`, `dirty`, `task`, `last_result`, `last_stop_reason`, `reason`,
 `note`, `from_generation`, `to_generation`, planned `prior_generation`, `recorded_at`).
+`prior_generation` is set only when generation `N` was itself produced by a
+replacement: it is that replacement's `from_generation`, so `N - 1`. It is
+absent when `N` came from a dispatch.
 
 ### Interrupt record and readiness for work
 
@@ -1409,7 +1416,9 @@ options and answer. The message and labels stay with the live runtime. The
 choice is answered, withdrawn, expired, cancelled by an interrupt, ended with
 its turn or lost with its transport, the admission's `answers` are emptied in
 the same transaction and the overwritten bytes are zeroed (planned, with typed
-choices). The request's replay digest stays, so an exact retry still returns
+choices). Transport loss settles a choice that is pending or recorded. A choice
+whose answer frame is being written when the transport is lost keeps its
+answers until planned submit recovery settles it. The request's replay digest stays, so an exact retry still returns
 the recorded receipt and a changed request under the same id is still refused
 `request_conflict`.
 

@@ -450,19 +450,27 @@ collector's receipt, then **replied** when the conversation's reply arrives on t
   its node's agent socket. That stays inside the same-user trust boundary. Run the collector as a user
   service, not inside an agent session, so that its messages are anonymous.
 
-## Planned Mission Control command protocol
+## Mission Control command protocol
 
-The command protocol is planned. The production collector keeps the command
-capability unavailable. Command UX is deferred, with a private test path for
-native client review and reconciliation.
+<Status id="mission-control.executor-commands" />
 
-The v1 design allows one command, `send`, with plain text and an explicit
-execution selector. A client retains the original request ID, timestamp, and
-payload. It prepares the action and reviews the full frozen text and exact
-destination, including the pinned session and generation, before committing.
-For example, a review might show “Check the task status.” addressed to
-`claude-1@laptop`, executor session `exec-alpha`, generation 7. The review is
-inert plain text and visibly escapes control and bidirectional characters.
+Every Mission Control command goes through the same prepare and commit
+protocol. Each verb is off until its configuration is present, and the
+collector offers only the verbs that are configured:
+
+- `dispatch` and `stop` on the collector's local executor, enabled under
+  `mission_control.executor.commands`. Direct nodes use
+  [Remote Launch and Stop](#remote-launch-and-stop).
+- `send` to an observed Claude conversation, enabled by
+  `mission_control.send.http_socket`. See [Planned browser send](#planned-browser-send).
+
+A client retains the original request ID, timestamp, and payload. It prepares
+the action and reviews the frozen text and exact destination before
+committing. A `stop` names its execution by exact session and generation, for
+example executor session `exec-alpha`, generation 7. A `send` binds to the
+conversation's address, activity epoch and incarnation, so its execution
+selector is optional. The review is inert plain text and visibly escapes
+control and bidirectional characters.
 
 The receipt records the command decision or an uncertain outcome. Admission
 and observed effects are separate. After a lost response, recover the receipt
