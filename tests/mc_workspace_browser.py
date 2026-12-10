@@ -141,6 +141,12 @@ def agent(page, node, eid):
     return page.locator(f".mc-ws-rail [data-ws-agent='{key(node, eid)}']")
 
 
+def box(page, selector):
+    """Measure in one DOM read: the page re-renders every second, so a located element can detach."""
+    return page.evaluate("""s => { const e = document.querySelector(s); if (!e) return null;
+        const r = e.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; }""", selector)
+
+
 def pane_is(page, node, eid):
     expect(page.locator(".mc-ws-pane")).to_have_attribute("data-pane-for", pane_for(node, eid))
 
@@ -441,7 +447,7 @@ def cell_portrait(browser, origin, fx):
         heights = page.locator("[data-ws-picker], [role='tab'], .mc-ws-host, [data-needs-jump]").evaluate_all(
             "bs => bs.map(b => b.getBoundingClientRect().height)")
         assert min(heights) >= 44, heights
-        pane = page.locator(".mc-ws-pane").bounding_box()
+        pane = box(page, ".mc-ws-pane")
         assert pane["width"] >= 820 - 2 * 24 - 2, pane
         page.wait_for_timeout(300)
         strip, cur = page.evaluate("""() => {
@@ -468,11 +474,11 @@ def cell_phone(browser, origin, fx):
         expect(page.locator("[data-ws-picker]")).to_be_hidden()
         back = page.locator("[data-ws-back]")
         expect(back).to_have_text("← Back to sessions")
-        assert back.bounding_box()["height"] >= 44
+        assert box(page, "[data-ws-back]")["height"] >= 44
         back.tap()
         expect(page.locator(".mc-ws-rail")).to_be_visible()
         expect(page.locator(".mc-ws-pane")).to_be_hidden()
-        rail = page.locator(".mc-ws-rail").bounding_box()
+        rail = box(page, ".mc-ws-rail")
         assert rail["width"] >= 390 - 2 * 10 - 2, rail
         agent(page, WS1, REVIEW).tap()
         pane_is(page, WS1, REVIEW)
@@ -523,7 +529,8 @@ def cell_phone_back_keeps_filters(browser, origin, fx):
         pane_is(page, WS1, QUIET)
         page.locator("[data-ws-back]").tap()
         clear = page.locator("[data-clear-filters]")
-        assert clear.bounding_box()["height"] >= 44
+        expect(clear).to_be_visible()
+        assert box(page, "[data-clear-filters]")["height"] >= 44
         clear.tap()
         expect(page.locator(".mc-ws-groups [data-ws-agent]")).to_have_count(8)
         expect(page.locator("[data-clear-filters]")).to_have_count(0)
@@ -570,7 +577,7 @@ def cell_first_message(browser, origin, fx):
     try:
         first = page.locator(".mc-ws-thread .mc-bubble").first
         expect(first).to_be_visible()
-        top = first.bounding_box()["y"]
+        top = box(page, ".mc-ws-thread .mc-bubble")["y"]
         assert top < 520, f"first message at y={top}"
         print(f"    first message at y={top:.0f}")
         # Wide screens keep the rail; the picker and the back button are for narrow ones.
