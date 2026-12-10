@@ -554,6 +554,27 @@ executor owner trust or configure a trusted caller bridge, and grant the
 corresponding `status`, `dispatch`, and `stop` access. The collector withholds
 commands until it verifies an allowed executor observation.
 
+### Planned browser send
+
+<Status id="mission-control.browser-send" />
+
+To let Mission Control send a message to an observed Claude or Codex conversation from the browser,
+point the collector at the daemon's HTTP socket on its own host:
+
+```json
+{
+  "send": {
+    "http_socket": "/run/user/1000/xmsg/http.sock"
+  }
+}
+```
+
+`mission_control.send` is optional and accepts only `http_socket`. Without it, the collector refuses a
+send at prepare with `unavailable` and does not offer `send` in its hello. Run the collector as the
+daemon's user, as a user service rather than from inside an agent session: the daemon attributes an
+untraced local caller as anonymous, and the collector sends as `mission-control`. See
+[browser send](/mission-control/#planned-browser-send) for who can send and what it reaches.
+
 ### Upstream re-validation
 
 An unset `upstream_token_key_file` disables offline access and upstream

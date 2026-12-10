@@ -1000,6 +1000,39 @@ Mission Control includes that executor ID in its command audit. A prepare
 against an unavailable or stale executor view returns `unavailable` before
 creating an intent, so the client can retry with the same request ID.
 
+#### Planned browser send
+
+<Status id="mission-control.browser-send" />
+
+With `mission_control.send.http_socket` set, `prepare` also accepts the `send`
+verb for a conversation the collector observes:
+
+```json
+{"v":1,"type":"prepare","id":4,"request_id":"6f1e2d3c4b5a69788796a5b4c3d2e1f0",
+ "requested_at":1795000000500,"verb":"send",
+ "target":{"node":"laptop","endpoint":"<uuid>@laptop",
+           "state_epoch":"0a1b2c3d4e5f60718293a4b5c6d7e8f9","incarnation":3},
+ "params":{"text":"Check the task status."}}
+```
+
+The `selector` is optional for `send` only; when present, its `session_id` must
+be the conversation's id and its `generation` the incarnation. The target binds
+by exact equality against the collector's current, healthy view of that node:
+one Claude or Codex endpoint whose id is a plain uuid at that node, with current
+activity that is not `unknown` for `contradictory`, `unverified`,
+`registry_unavailable`, `incarnation_ended` or `evidence_lost`. Any other target
+is `not_found_or_denied` with no intent. A matching endpoint whose
+`state_epoch` or `incarnation` differs is a `refused` receipt with
+`target_changed`. Without `send.http_socket`, prepare returns `unavailable`.
+
+The hello offers `send` (with `commands`) to a record that could send. It is a
+display hint only. A commit returns `effect_unknown` while the post is in
+flight; read the settled receipt by lookup or from the WebSocket push. An
+`admitted` send receipt carries `message: {id, address}` from the daemon's
+`SendResult`. The collector posts one `POST /v1/messages` with `from:
+"mission-control"` and `idempotency_key` set to the same `mc-` request hash, and
+audits the settlement as `command_settle` with that key and the message id.
+
 A correlated executor `ok` reply with `allowed` and `durable` means
 `admitted`, with the executor receipt and any dispatch session ID. A durable
 denial with `not_admitted` becomes `refused`, including `target_changed`

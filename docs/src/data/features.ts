@@ -750,6 +750,17 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-12-05',
 		note: 'Read-only executor session observation via executor list verb and Mission Control executor scope.',
 	},
+	'mission-control.browser-send': {
+		id: 'mission-control.browser-send',
+		title: 'Mission Control browser send to an observed conversation',
+		owner: 'sini',
+		plannedSince: '2026-12-09',
+		evidence: [
+			{ path: 'src/mission_control/send.rs', anchor: 'pub(super) fn post(' },
+			{ path: 'web/mc-roster/src/conversations.ts', anchor: 'Message to this conversation' },
+		],
+		note: 'Off by default: needs mission_control.send.http_socket. Claude and Codex conversations only.',
+	},
 	'mission-control.executor-commands': {
 		id: 'mission-control.executor-commands',
 		title: 'Mission Control dispatch and stop on the local executor',
