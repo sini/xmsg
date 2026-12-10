@@ -555,8 +555,10 @@ class MissionControlClient {
 
   private syncExecutorSubs(): void {
     if (!this.store.wsOpen) return;
+    // The Workspace list shows what each session needs, so it reads every node's executor, as Requests does.
     const targets = new Set(!this.viewer && this.store.capabilities.includes("executor")
-      ? executorTargets(this.store, this.expandedNodes, this.hiddenHosts, this.view === "requests", this.subscriptionLimit)
+      ? executorTargets(this.store, this.expandedNodes, this.hiddenHosts,
+        this.view === "requests" || this.view === "workspace", this.subscriptionLimit)
       : []);
     for (const [node, sub] of this.executorSubs) {
       if (targets.has(node)) continue;
